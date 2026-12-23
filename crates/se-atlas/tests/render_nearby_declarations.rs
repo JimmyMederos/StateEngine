@@ -24,6 +24,7 @@ fn symbol(line: u32, end: u32) -> OutlineSymbol {
             start_byte: 0,
             end_byte: 0,
         },
+        members: None,
     }
 }
 

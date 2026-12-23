@@ -70,7 +70,7 @@ pub(super) fn line_use(
 
 /// Each place `code` holds `name` whole, by the language's own idea of what
 /// a name may hold: `total` is not in `sub-total` where `-` is a letter.
-fn mentions(spec: &Spec, code: &str, name: &str, exact: bool) -> Vec<(usize, usize)> {
+pub(super) fn mentions(spec: &Spec, code: &str, name: &str, exact: bool) -> Vec<(usize, usize)> {
     let (lower_code, lower_name);
     let (text, needle) = if exact {
         (code, name)
@@ -151,7 +151,9 @@ impl Mention<'_> {
                 (!assigned && read).then_some(K::ValueUse)
             }
             TargetProfile::Type => Some(K::TypeUse),
-            TargetProfile::Value | TargetProfile::File => Some(K::ValueUse),
+            TargetProfile::Value | TargetProfile::File | TargetProfile::Member(_) => {
+                Some(K::ValueUse)
+            }
         }
     }
 

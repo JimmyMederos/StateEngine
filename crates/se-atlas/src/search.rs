@@ -36,6 +36,7 @@ mod rank;
 mod read;
 pub(crate) mod ref_lines;
 mod ref_listed;
+pub(crate) mod ref_members;
 mod ref_scope;
 mod run;
 mod scan;
@@ -50,6 +51,7 @@ use crate::index::{
 };
 pub use confirm::{FileRead, hit_text};
 pub use fuzzy::spellings;
+pub(crate) use fuzzy::{max_distance, osa_distance};
 pub use idea::Ideas;
 pub use rank::Signal;
 use std::time::{Duration, Instant};

@@ -16,7 +16,7 @@ use se_atlas::{
         blocks::{Home, homes},
         cochange::{Companions, companions},
         leftovers::{Leftovers, Mentions, file_leftovers, leftovers, mentions},
-        names::NameDelta,
+        names::{NameDelta, Texts, changed_names},
     },
 };
 use se_types::{AgentId, Result};
@@ -75,6 +75,13 @@ impl Root {
                 .and_then(|mut select| select.query_row([path], |row| row.get(0)).optional())
                 .map_err(|e| sqlite(&e))
         })
+    }
+
+    /// What a diff did to the names its files declare, and whether some of
+    /// them were not compared.
+    pub(crate) fn changed_names(&self, texts: &[Texts<'_>]) -> Result<(Vec<NameDelta>, bool)> {
+        self.shared
+            .with_reader(|reader| changed_names(reader, texts).map_err(|e| index_error(&e)))
     }
 
     /// What still says a name the diff took from its file, by `deadline`.

@@ -1,6 +1,7 @@
 //! Rows of the index a search reads: files by id, all files in scope, and
 //! the lines declaring symbols.
 use crate::index::{Result, extract::flags};
+use crate::query::target::MEMBER_KINDS;
 use crate::search::{
     Scope,
     rank::Origin,
@@ -126,16 +127,24 @@ pub(crate) fn declared_lines(
         row.get::<_, i64>(at)
             .map(|line| u32::try_from(line).unwrap_or(0))
     };
+    // Not a member's line, nor one that only a macro call names: its text is
+    // often a row of a long table.
+    let declares =
+        format!("COALESCE(kind, 0) NOT IN {MEMBER_KINDS} AND COALESCE(accuracy, 0) < 16");
     let mut out: HashMap<i64, Vec<u32>> = HashMap::new();
     if files.len() > DECLARED_BY_FILE {
-        let mut select = conn.prepare_cached("SELECT file, line FROM sym ORDER BY file, line")?;
+        let mut select = conn.prepare_cached(&format!(
+            "SELECT file, line FROM sym WHERE {declares} ORDER BY file, line"
+        ))?;
         let mut rows = select.query([])?;
         while let Some(row) = rows.next()? {
             out.entry(row.get(0)?).or_default().push(line(row, 1)?);
         }
         return Ok(out);
     }
-    let mut select = conn.prepare_cached("SELECT line FROM sym WHERE file=?1 ORDER BY line")?;
+    let mut select = conn.prepare_cached(&format!(
+        "SELECT line FROM sym WHERE file=?1 AND {declares} ORDER BY line"
+    ))?;
     for file in files {
         let lines = select.query_map([file.id], |row| line(row, 0))?;
         out.insert(file.id, lines.collect::<rusqlite::Result<_>>()?);

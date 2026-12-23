@@ -5,12 +5,14 @@
 //! never offered as a possible user of it. A test often carries the name of
 //! what it tests, so a test file's own declaration says nothing of the kind.
 use super::{
-    TargetOf, WalkBounds, dir_of, matched_symbol_entries, symbol_importers_with_chains,
+    TargetOf, WalkBounds, dir_of,
+    made::{Judge, Verdict},
+    matched_symbol_entries, symbol_importers_with_chains,
     target::symbol_scope,
 };
 use crate::index::{
     Result,
-    extract::{SymbolKind, display_name, flags, reexport::ReexportSpec},
+    extract::{SymbolKind, display_name, flags, reexport::ReexportSpec, rust::macros::CallArg},
     store::ReadSnapshot,
 };
 use crate::search::Budget;
@@ -80,7 +82,7 @@ fn rivals(snapshot: &ReadSnapshot<'_>, target: &TargetOf, name: &str) -> Result<
     let among_tests = defining.iter().all(|file| file.flags & flags::TEST != 0);
     let lower = name.to_lowercase();
     let mut select = snapshot.connection().prepare_cached(
-        "SELECT s.file, f.path, s.sig FROM sym s
+        "SELECT s.file, f.path, s.sig, s.accuracy FROM sym s
          JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file
          WHERE v.tok=?1 AND s.parent IS NULL AND COALESCE(s.kind, 0) != ?2
            AND f.lang NOT IN ('c', 'cpp')
@@ -102,13 +104,29 @@ fn rivals(snapshot: &ReadSnapshot<'_>, target: &TargetOf, name: &str) -> Result<
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
             ))
         },
     )?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut judge = Judge::default();
     for row in rows {
-        let (file, path, sig) = row?;
+        let (file, path, sig, accuracy) = row?;
+        // A name merely passed to a macro is a use of it.
+        if let Some(arg) = accuracy.and_then(CallArg::from_code)
+            && !matches!(
+                judge.verdict(
+                    snapshot.connection(),
+                    &path,
+                    sig.as_deref().unwrap_or(""),
+                    arg
+                )?,
+                Verdict::Declares { .. }
+            )
+        {
+            continue;
+        }
         if !own.contains(&file) && display_name(sig.as_deref(), &lower) == name && seen.insert(file)
         {
             out.push(Rival { file, path });

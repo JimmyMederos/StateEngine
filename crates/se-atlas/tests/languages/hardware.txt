@@ -83,6 +83,7 @@ kernel void warp(device float *out [[buffer(0)]], uint id [[thread_position_in_g
 }
 @@ has
 4 struct Ray
+4 field dir
 5 function bend_ray
 6 function warp
 @@ calls bend_ray 7

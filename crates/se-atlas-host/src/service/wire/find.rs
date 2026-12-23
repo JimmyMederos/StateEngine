@@ -556,7 +556,7 @@ fn symbol_key(conn: &Connection, path: &str, line: u32) -> Result<Option<[u8; 32
     let blob: Option<Vec<u8>> = conn
         .prepare_cached(
             "SELECT s.key FROM sym s JOIN files f ON f.id = s.file
-             WHERE f.path=?1 AND s.line=?2 ORDER BY s.id LIMIT 1",
+             WHERE f.path=?1 AND s.line=?2 ORDER BY s.kind IN (21, 22), s.id LIMIT 1",
         )
         .and_then(|mut select| {
             select

@@ -138,6 +138,7 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
             name: format!("declaration_number_{line}"),
             kind: SymbolKind::Function,
             span: span(line),
+            members: None,
         })
         .collect();
     let outline = Outline {
@@ -176,6 +177,7 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
         focus: Some(InspectFocus::Candidates {
             items: vec![candidate(1), candidate(9)],
             capped: false,
+            members: 0,
         }),
         outline: Some(answer(Read::Present { value: outline })?),
         refs: Some(unknown()?),

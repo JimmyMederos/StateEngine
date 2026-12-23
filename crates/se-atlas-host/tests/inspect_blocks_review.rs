@@ -57,6 +57,11 @@ fn a_type_is_one_choice_with_its_impl_blocks_under_it() -> TestResult {
                 "beta/src/show.rs",
                 "use outside::Session;\nimpl crate::Show for Session {\n    fn show(&self) {}\n}\n",
             ),
+            // Members of the name are counted, never listed among the types.
+            (
+                "beta/src/error.rs",
+                "pub enum Failure {\n    Session(u8),\n    Other,\n}\npub enum Loss {\n    Session,\n}\n",
+            ),
         ],
     )?;
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
@@ -64,7 +69,7 @@ fn a_type_is_one_choice_with_its_impl_blocks_under_it() -> TestResult {
     let rendered = text(run(&live, AtlasRead::Inspect(input))?, Surface::Cli)?;
     assert!(
         rendered.starts_with(
-            "2 definitions and 1 separate impl block of Session; inspect one by its path:line\n"
+            "2 definitions and 1 separate impl block of Session; inspect one by its path:line; 2 members too: Type.Session\n"
         ),
         "{rendered}"
     );
@@ -84,6 +89,7 @@ fn a_type_is_one_choice_with_its_impl_blocks_under_it() -> TestResult {
     let Some(InspectFocus::Candidates { items, .. }) = &found.value.focus else {
         return Err("not a list to choose from".into());
     };
+    assert!(!rendered.contains("error.rs"), "{rendered}");
     let blocks: Vec<usize> = items.iter().map(|item| item.blocks.len()).collect();
     assert_eq!(blocks.iter().sum::<usize>(), 4, "{items:?}");
     let apart: Vec<_> = items.iter().filter_map(|item| item.apart).collect();

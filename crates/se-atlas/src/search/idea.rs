@@ -24,6 +24,7 @@ use crate::index::{
     extract::{SymbolKind, display_name},
     store::ReadSnapshot,
 };
+use crate::query::made::{Judge, settled};
 use crate::search::{
     Budget, Hit, HitField, HitSource, KindFilter, MAX_LIMIT, MatchKind, PageEnd, Scope,
     SearchOutcome, SearchRequest, Slice,
@@ -277,18 +278,24 @@ fn meanings(terms: &[Term]) -> Meanings {
 }
 
 /// The definitions of a file a description can be about, by line.
-fn definitions(snapshot: &ReadSnapshot<'_>, file: &Choice) -> Result<Vec<Definition>> {
+fn definitions(
+    snapshot: &ReadSnapshot<'_>,
+    file: &Choice,
+    judge: &mut Judge,
+) -> Result<Vec<Definition>> {
     struct Row {
         id: i64,
         parent: Option<i64>,
         kind: Option<SymbolKind>,
+        accuracy: Option<i64>,
         line: u32,
         end: u32,
         name: String,
         header: String,
     }
     let mut select = snapshot.connection().prepare_cached(
-        "SELECT s.id, s.parent, s.kind, s.line, coalesce(s.end_line, s.line), v.tok, s.sig
+        "SELECT s.id, s.parent, s.kind, s.line, coalesce(s.end_line, s.line), v.tok, s.sig,
+                s.accuracy
          FROM sym s JOIN vocab v ON v.id = s.name WHERE s.file=?1 ORDER BY s.line, s.id",
     )?;
     let rows = select
@@ -299,6 +306,7 @@ fn definitions(snapshot: &ReadSnapshot<'_>, file: &Choice) -> Result<Vec<Definit
                 id: row.get(0)?,
                 parent: row.get(1)?,
                 kind: SymbolKind::from_code(row.get(2)?),
+                accuracy: row.get(7)?,
                 line: u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
                 end: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
                 name: display_name(header.as_deref(), &lower),
@@ -309,7 +317,14 @@ fn definitions(snapshot: &ReadSnapshot<'_>, file: &Choice) -> Result<Vec<Definit
     let by_id: HashMap<i64, usize> = rows.iter().enumerate().map(|(at, r)| (r.id, at)).collect();
     let mut out = Vec::new();
     for row in &rows {
-        let Some(kind) = row.kind.filter(|kind| answers(*kind, file.headings)) else {
+        let Some(kind) = row.kind else { continue };
+        // A name passed to a macro is a definition only if the macro makes it one.
+        let stored = (kind.code(), Some(row.header.as_str()), row.accuracy);
+        let made = settled(judge, snapshot.connection(), &file.path, stored)?;
+        let Some(kind) = made
+            .and_then(SymbolKind::from_code)
+            .filter(|kind| answers(*kind, file.headings))
+        else {
             continue;
         };
         let (mut owners, mut in_tests) = (Vec::new(), false);
@@ -390,12 +405,13 @@ impl Task<'_> {
                 .map(|_| scope.spawn(|| self.weigh(&receive)))
                 .collect();
             let mut all = Found::default();
+            let mut judge = Judge::default();
             let sent = files.into_iter().try_for_each(|file| {
                 if self.budget.expired() {
                     all.outcome.deadline_reached = true;
                     return Ok(());
                 }
-                let definitions = definitions(snapshot, &file)?;
+                let definitions = definitions(snapshot, &file, &mut judge)?;
                 let path = file.path;
                 // Sending fails only when every worker is gone, which joining
                 // them reports.

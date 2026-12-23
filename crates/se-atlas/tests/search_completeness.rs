@@ -594,3 +594,24 @@ fn data_generated_and_vendored_files_come_after_the_code() -> TestResult {
     assert_eq!(places(&outcome)[0], ("src/b.rs".to_owned(), 1));
     Ok(())
 }
+
+#[test]
+fn a_name_that_is_nowhere_is_answered_as_a_complete_no() -> TestResult {
+    // More files hold the name's words one by one than any one search read
+    // when their number had a cap.
+    let files: Files = (0..400)
+        .map(|n| {
+            let text = format!("// nothing like this, at all: {n}\nfn like_this_{n}() {{}}\n");
+            (format!("src/f{n:03}.rs"), text)
+        })
+        .collect();
+    let repo = build("nowhere", &files)?;
+    for query in ["nothing_like_this_at_all", "NothingLikeThisAtAll", "qqzzxx"] {
+        let outcome = run(&repo, &request(query))?;
+        assert_eq!(outcome.matches, 0, "{query}: {outcome:?}");
+        assert_eq!(outcome.files_unread, 0, "{query}: {outcome:?}");
+        assert!(!outcome.matches_at_least(), "{query}: {outcome:?}");
+        assert!(!outcome.stopped_early(), "{query}: {outcome:?}");
+    }
+    Ok(())
+}

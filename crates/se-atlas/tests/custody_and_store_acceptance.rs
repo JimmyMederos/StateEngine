@@ -789,9 +789,10 @@ fn go_forward_parent_persists_parent_and_order_independent_key() -> TestResult {
         [
             (SymbolKind::Method, "Start", Some("Server")),
             (SymbolKind::Struct, "Server", None),
+            (SymbolKind::Field, "Name", Some("Server")),
         ]
     );
-    assert_eq!(ex_a.symbols[0].key, ex_b.symbols[1].key);
+    assert_eq!(ex_a.symbols[0].key, ex_b.symbols[2].key);
     assert_eq!(ex_a.symbols[1].key, ex_b.symbols[0].key);
 
     let repo = TempDir::new("go-fwd-repo")?;

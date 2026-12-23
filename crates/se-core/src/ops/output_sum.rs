@@ -82,6 +82,7 @@ macro_rules! output_types {
 }
 output_types! {
 AtlasAugment => AtlasAugment, AtlasHookOutput;
+AtlasAsk => AtlasAsk, AtlasAskOutput;
 AtlasFind => AtlasFind, AtlasFindOutput;
 AtlasInspect => AtlasInspect, AtlasInspectOutput;
 AtlasRefs => AtlasRefs, AtlasRefsOutput;

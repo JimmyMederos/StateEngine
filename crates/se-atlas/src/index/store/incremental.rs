@@ -393,8 +393,12 @@ fn in_line_order(symbols: HashMap<Vec<u8>, Existing>) -> Vec<(Vec<u8>, Existing)
     symbols
 }
 
-/// The history row of a symbol that left the file.
+/// The history row of a symbol that left the file; none for a member, whose
+/// type's own change tells it.
 fn removed_change(key: &[u8], old: Existing) -> Option<SymbolChange> {
+    if old.kind.is_some_and(SymbolKind::is_member) {
+        return None;
+    }
     Some(SymbolChange {
         key: <[u8; 32]>::try_from(key).ok()?,
         kind: ChangeKind::Removed,
@@ -436,14 +440,18 @@ fn diff_symbols(
             let name = write::intern_token(tx, &symbol.name.to_lowercase(), true)?.0;
             write::insert_symbol(&mut insert, symbol, file, parent, name, accuracy)?;
             ids[index] = Some(tx.last_insert_rowid());
-            diff.added.push(symbol.key);
-            changed.push(change(symbol, ChangeKind::Added));
+            // A member's edit is told as its type's own body change.
+            if !symbol.kind.is_member() {
+                diff.added.push(symbol.key);
+                changed.push(change(symbol, ChangeKind::Added));
+            }
             continue;
         };
-        if old.sig_hash != symbol.sig_hash {
+        let own = !symbol.kind.is_member();
+        if own && old.sig_hash != symbol.sig_hash {
             diff.signature_changed.push(symbol.key);
             changed.push(change(symbol, ChangeKind::SignatureChanged));
-        } else if old.body_hash != symbol.body_hash {
+        } else if own && old.body_hash != symbol.body_hash {
             diff.body_changed.push(symbol.key);
             changed.push(change(symbol, ChangeKind::BodyChanged));
         }
@@ -458,7 +466,7 @@ fn diff_symbols(
                 parent,
                 symbol.line,
                 symbol.end_line,
-                accuracy,
+                write::accuracy_code(symbol, accuracy),
                 exported,
                 symbol.sig,
                 symbol.sig_hash,

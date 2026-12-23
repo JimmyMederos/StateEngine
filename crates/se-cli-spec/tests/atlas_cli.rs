@@ -202,6 +202,82 @@ fn language_go_is_accepted_by_atlas_find() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+fn ask(args: &[&str]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    use se_types::code::AtlasText as _;
+    let args = se_cli_spec::spell_out_question(args.iter().map(Into::into).collect());
+    let matches = se_cli_spec::cli_command().try_get_matches_from(args)?;
+    let AnyOp::AtlasAsk(input) = se_cli_spec::from_matches(&matches)? else {
+        return Err("not a question".into());
+    };
+    let texts = input.query.as_slice().iter();
+    Ok(texts.map(|text| text.as_str().to_owned()).collect())
+}
+
+#[test]
+fn a_question_needs_no_subcommand() -> Result<(), Box<dyn std::error::Error>> {
+    for (args, wanted) in [
+        (&["se", "atlas", "parse_config"][..], &["parse_config"][..]),
+        (
+            &["se", "atlas", "parse_config", "Store::open"],
+            &["parse_config", "Store::open"],
+        ),
+        (
+            &["se", "--home", "atlas", "atlas", "--json", "src/lib.rs:4"],
+            &["src/lib.rs:4"],
+        ),
+        (
+            &["se", "atlas", "--budget", "9000", "retry after a timeout"],
+            &["retry after a timeout"],
+        ),
+        (
+            &["se", "atlas", "where", "is", "the", "map", "built"],
+            &["where is the map built"],
+        ),
+        (
+            &["se", "atlas", "--section", "refs", "parse_config"],
+            &["parse_config"],
+        ),
+        (
+            &["se", "atlas", "callers", "of", "parse_config"],
+            &["callers of parse_config"],
+        ),
+        (
+            &["se", "atlas", "trace", "from", "main", "to", "run"],
+            &["trace from main to run"],
+        ),
+        (&["se", "atlas", "search", "retry loop"], &["retry loop"]),
+        (&["se", "atlas", "search"], &["search"]),
+        (&["se", "atlas", "ask", "map"], &["map"]),
+        (&["se", "atlas", "--", "map"], &["map"]),
+    ] {
+        assert_eq!(ask(args)?, wanted, "{args:?}");
+    }
+    let nine = [
+        "se", "atlas", "a1", "b1", "c1", "d1", "e1", "f1", "g1", "h1", "i1",
+    ];
+    let refused = ask(&nine).err().ok_or("nine questions were accepted")?;
+    assert!(
+        refused.to_string().contains("1 to 8 questions"),
+        "{refused}"
+    );
+    Ok(())
+}
+
+#[test]
+fn subcommands_and_bare_help_keep_their_meaning() {
+    for args in [
+        &["se", "atlas"][..],
+        &["se", "atlas", "--json"],
+        &["se", "atlas", "map"],
+        &["se", "atlas", "--json", "find", "alpha"],
+        &["se", "status"],
+        &["se", "msg", "send", "atlas", "parse_config"],
+    ] {
+        let given: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        assert_eq!(se_cli_spec::spell_out_question(given.clone()), given);
+    }
+}
+
 #[test]
 fn the_three_trace_commands_name_their_ends() -> Result<(), Box<dyn std::error::Error>> {
     let AnyOp::AtlasTrace(way) = decode(&["se", "atlas", "trace", "main", "Store::open"])? else {

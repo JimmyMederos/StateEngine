@@ -154,6 +154,7 @@ impl Side {
         }
         let text = decode::text(bytes)?;
         let lines = classify(Grammar::detect_in(path, &text), &text);
+        // A field or enum value changes the type it belongs to.
         let owners = owners(&extracted.symbols, lines.len());
         Some(Self {
             symbols: extracted.symbols,
@@ -166,6 +167,7 @@ impl Side {
         self.symbols
             .iter()
             .enumerate()
+            .filter(|(_, symbol)| !symbol.kind.is_member())
             .map(|(at, symbol)| (&symbol.key, at))
     }
 
@@ -274,7 +276,9 @@ fn names_code(kind: SymbolKind) -> bool {
 /// The innermost symbol of each line: the shortest span, then the child, then
 /// the later one, as a `path:line` lookup picks it.
 fn owners(symbols: &[Symbol], count: usize) -> Vec<Option<usize>> {
-    let mut order: Vec<usize> = (0..symbols.len()).collect();
+    let mut order: Vec<usize> = (0..symbols.len())
+        .filter(|&at| !symbols[at].kind.is_member())
+        .collect();
     order.sort_by_key(|&at| {
         let symbol = &symbols[at];
         let child = symbol.parent.is_some();
@@ -381,6 +385,23 @@ mod tests {
         );
         let outside = BASE.replace("use std::fmt;", "pub use std::fmt;");
         assert_eq!(names(&outside, &[(1, 1)], &[(1, 1)]), None);
+    }
+
+    #[test]
+    fn an_edit_in_a_table_language_is_read_past_blank_lines() {
+        let base = "require 'json'\n\ndef load(path)\n  path\nend\n\ndef keep\n  1\nend\n";
+        let current = base.replace("  path\n", "  path.strip\n");
+        let found = touched(&Edit {
+            path: "lib/a.rb",
+            base: base.as_bytes(),
+            current: current.as_bytes(),
+            removed: &[(4, 4)],
+            added: &[(4, 4)],
+        });
+        let names: Vec<String> = found
+            .map(|found| found.symbols.into_iter().map(|s| s.name).collect())
+            .unwrap_or_default();
+        assert_eq!(names, ["load"]);
     }
 
     #[test]
