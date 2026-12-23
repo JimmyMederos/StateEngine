@@ -404,8 +404,8 @@ fn kind_of(word: &str) -> Option<SymbolKind> {
             SymbolKind::Class
         } else if ends("impl") {
             SymbolKind::Impl
-        } else if what.is_empty()
-            || ends("n n- p un un* subst ine method generic alias delegate guard")
+        } else if matches!(what, "" | "n" | "n-" | "p" | "un" | "un*")
+            || ends("subst routine method generic alias delegate guard guardp")
         {
             SymbolKind::Function
         } else {

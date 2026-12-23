@@ -115,6 +115,7 @@ push_site "a"
 @@ calls push_site 5
 @@ notes/meeting.rec
 We met on Tuesday to talk about the function of the new team.
+definition of done: agreed (all three parts).
 The class of 2024 will join us, and the module for training is ready.
 
 Define the scope first. Test the plan (twice) before we start.
