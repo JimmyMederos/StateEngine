@@ -109,6 +109,13 @@ const CASES: &[Case<'_>] = &[
         )],
         &[("build_dir", &["lib/Out.pm:3", "lib/Out.pm:4"])],
     ),
+    (
+        &[(
+            "page.html",
+            "<p>sizes</p>\n<script>\nfunction headerLen() { return 1 }\nlet last = 9-headerLen()\n</script>\n",
+        )],
+        &[("headerLen", &["page.html:4"])],
+    ),
     // `-` belongs to the name in the languages below.
     (
         &[(
@@ -246,5 +253,51 @@ fn a_search_for_a_hyphenated_word_finds_it_in_every_language() -> TestResult {
     ];
     assert_eq!(find("app-server")?, everywhere);
     assert_eq!(find("server")?, everywhere);
+    Ok(())
+}
+
+/// Letters written with marks of their own (Hindi, Thai, a decomposed `ö`)
+/// stay in one word in the index and in a query alike.
+#[test]
+fn a_word_with_combining_marks_is_found_in_text_and_as_a_name() -> TestResult {
+    let long = "กำหนดค่าเซิร์ฟเวอร์".repeat(4);
+    let docs = format!("यह सेटिंग्स बदलें।\nเปิด การตั้งค่า ใหม่\n{long}\nDie gro\u{308}\u{df}e zählt.\n");
+    let files = [
+        ("docs/guide.md", docs.as_str()),
+        (
+            "web/size.ts",
+            "export function gro\u{308}\u{df}e() { return 1 }\nexport const last = 9-gro\u{308}\u{df}e()\n",
+        ),
+    ];
+    let repo = TestRepo::build("marks", &files)?;
+    let reader = repo.reader()?;
+    for (query, expected) in [
+        ("सेटिंग्स", vec!["docs/guide.md:1"]),
+        ("\"सेटिंग्स बदलें\"", vec!["docs/guide.md:1"]),
+        ("การตั้งค่า", vec!["docs/guide.md:2"]),
+        (long.as_str(), vec!["docs/guide.md:3"]),
+        (
+            "gro\u{308}\u{df}e",
+            vec!["docs/guide.md:4", "web/size.ts:1", "web/size.ts:2"],
+        ),
+    ] {
+        let mut request = SearchRequest::new(query);
+        request.deadline = Duration::from_secs(60);
+        let found = search(&reader, &repo.root, &request)?;
+        let mut lines: Vec<String> = found
+            .hits
+            .iter()
+            .map(|hit| format!("{}:{}", hit.path, hit.line))
+            .collect();
+        lines.sort();
+        lines.dedup();
+        assert_eq!(lines, expected, "{query}");
+    }
+    let name = Target::Auto("gro\u{308}\u{df}e".into());
+    let Answer::Found(uses) = refs(&reader, &repo.root, &RefsRequest::new(name))? else {
+        return Err("the name is not found".into());
+    };
+    let lines = uses.groups.iter().flat_map(|group| &group.lines);
+    assert_eq!(lines.map(|line| line.line).collect::<Vec<_>>(), [2]);
     Ok(())
 }
