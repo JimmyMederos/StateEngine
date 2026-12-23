@@ -9,7 +9,7 @@ mod outcome;
 mod reading;
 pub use ask::*;
 pub(crate) use outcome::*;
-pub use reading::{Reading, calls, questions, read, typed, unscoped};
+pub use reading::{Reading, calls, path_like, questions, read, typed, unscoped};
 pub use trace::{AtlasCallers, AtlasCalls, AtlasTrace, AtlasTraceOutput};
 fn bytes() -> u32 {
     16384
@@ -25,14 +25,15 @@ fn yes() -> bool {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AtlasOptions {
-    /// Select one registered worktree when the admitted project has several.
+    /// Worktree ID, when the project has several.
     #[serde(default)]
     pub root: Option<RootId>,
     #[serde(default)]
     pub cursor: Option<AtlasCursor>,
-    /// Page size; defaults: find 20 (8 for guesses from a description),
-    /// refs/impact/changes 50, outline 300.
-    /// Inspect applies it as every section's cap (defaults 100, 20, 20, 10).
+    /// Page size, when the default is too small.
+    /// Defaults: find 20 (8 for guesses from a description), refs/impact/changes
+    /// 50, outline 300. Inspect applies it as every section's cap (defaults
+    /// 100, 20, 20, 10).
     #[serde(default)]
     pub limit: Option<u16>,
     #[serde(default = "bytes")]
@@ -41,19 +42,27 @@ pub struct AtlasOptions {
     pub format: AtlasFormat,
     #[serde(default)]
     pub explain: bool,
-    /// Exit 2 whenever the answer is incomplete or stale, even with hits.
+    /// Fail (exit 2) when the answer is incomplete or stale, even with hits.
     #[serde(default)]
     pub require_complete: bool,
 }
+/// What to do about an option outside its range.
+const LEAVE_OUT: &str = "Give a value in that range, or leave it out for the default.";
+/// What to do about a cursor nothing continues from.
+const NO_CURSOR: &str = "Ask again without the cursor; for more, raise the limit or byte budget.";
 impl AtlasOptions {
     /// `(default, max)` is the family's page size, one of the `ATLAS_*_PAGE` pairs.
     pub fn budget(&self, (default, max): (u16, u16)) -> Result<QueryBudget> {
         let limit = self.limit.unwrap_or(default);
-        if !(1024..=ATLAS_MAX_BYTES).contains(&self.byte_budget) || !(1..=max).contains(&limit) {
+        if !(1..=max).contains(&limit) {
+            return Err(SeError::invalid("Atlas limit", &format!("1..{max}")).advise(LEAVE_OUT));
+        }
+        if !(1024..=ATLAS_MAX_BYTES).contains(&self.byte_budget) {
             return Err(SeError::invalid(
-                "Atlas limit or byte_budget",
-                &format!("limit 1..{max}; budget 1024..262144 UTF-8 bytes including the envelope"),
-            ));
+                "Atlas byte_budget",
+                "1024..262144 UTF-8 bytes including the envelope",
+            )
+            .advise(LEAVE_OUT));
         }
         // The reader measures Answer<Read<T>>; reserve the family's envelope.
         se_types::code::Validate.query_budget(limit, self.byte_budget - 192)
@@ -132,7 +141,8 @@ impl AtlasRefs {
             return Err(SeError::invalid(
                 "Atlas refs target",
                 "a symbol, file or positional target and at most five reference kinds",
-            ));
+            )
+            .advise("Name one target; leave the kinds out for all of them."));
         }
         target(&self.target)?;
         Ok(RefsQuery {
@@ -225,7 +235,7 @@ impl DiffImpact {
 impl AtlasImpact {
     pub fn plan(&self) -> Result<ImpactPlan> {
         if !(1..=3).contains(&self.depth) {
-            return Err(SeError::invalid("impact depth", "1..3"));
+            return Err(SeError::invalid("Atlas impact depth", "1..3").advise(LEAVE_OUT));
         }
         let budget = self.options.budget(ATLAS_LIST_PAGE)?;
         match (&self.target, &self.diff) {
@@ -250,16 +260,19 @@ impl AtlasImpact {
             }
             (None, Some(_)) => Err(SeError::invalid(
                 "Atlas impact diff with a cursor",
-                "one diff answer without a cursor; narrow it with depth 1 or a larger byte budget",
-            )),
+                "one diff answer without a cursor",
+            )
+            .advise("Ask again without the cursor; for less, use depth 1.")),
             (Some(_), Some(_)) => Err(SeError::invalid(
                 "Atlas impact target together with diff",
                 "either a target or a diff base for the changed files, not both",
-            )),
+            )
+            .advise("Ask about the target, or about the diff, one at a time.")),
             (None, None) => Err(SeError::invalid(
                 "Atlas impact target",
                 "a symbol name, file path or path and line, or a diff base for the changed files",
-            )),
+            )
+            .advise("Name what is about to change, or pass a diff base such as HEAD.")),
         }
     }
 }
@@ -310,7 +323,8 @@ impl AtlasChanges {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AtlasOutline {
-    pub path: RelativePath,
+    /// A file, the end of its path, or a name it declares.
+    pub path: QueryText,
     #[serde(flatten)]
     pub options: AtlasOptions,
 }
@@ -318,7 +332,7 @@ impl AtlasOutline {
     pub fn query(&self) -> Result<OutlineQuery> {
         unpaged("outline", &self.options)?;
         Ok(OutlineQuery {
-            path: self.path.clone(),
+            path: RelativePath::new(self.path.as_str())?,
             next: None,
             budget: self.options.budget(ATLAS_OUTLINE_PAGE)?,
         })
@@ -334,7 +348,14 @@ macro_rules! validate_by_query {
         }
     )+};
 }
-validate_by_query!(AtlasFind, AtlasRefs, AtlasChanges, AtlasOutline);
+validate_by_query!(AtlasFind, AtlasRefs, AtlasChanges);
+impl Validate for AtlasOutline {
+    /// The path is read against the index, which knows what it ends or names.
+    fn validate(&self) -> Result<()> {
+        unpaged("outline", &self.options)?;
+        self.options.budget(ATLAS_OUTLINE_PAGE).map(|_| ())
+    }
+}
 fn scope(paths: &[RelativePath], languages: &[Language]) -> Result<SearchScope> {
     if paths.len() > 32 || languages.len() > 32 {
         return Err(SeError::invalid(
@@ -355,9 +376,10 @@ fn unpaged(family: &str, options: &AtlasOptions) -> Result<()> {
         Some(_) => Err(SeError::invalid(
             &format!("Atlas {family} cursor"),
             &format!(
-                "no cursor: {family} answers one page; only refs, changes and find continue from a more: cursor (raise the limit or byte budget instead)"
+                "no cursor: {family} answers one page; only refs, changes and find continue from a more: cursor"
             ),
-        )),
+        )
+        .advise(NO_CURSOR)),
     }
 }
 fn target(target: &AtlasTarget) -> Result<()> {
@@ -477,7 +499,8 @@ impl AtlasInspect {
                 return Err(SeError::invalid(
                     "Atlas inspect cursor",
                     "a pageable section with its cursor: refs or changes, as the more: line names it",
-                ));
+                )
+                .advise("Name the section the more: line printed the cursor for."));
             }
             (Some(_), Some(section @ (InspectSection::Outline | InspectSection::Impact))) => {
                 return Err(SeError::invalid(
@@ -486,14 +509,16 @@ impl AtlasInspect {
                         "no cursor for the {} section, which answers one page; only refs and changes continue from a cursor",
                         section.name()
                     ),
-                ));
+                )
+                .advise(NO_CURSOR));
             }
         }
         if !(INSPECT_MIN_BYTES..=ATLAS_MAX_BYTES).contains(&self.options.byte_budget) {
             return Err(SeError::invalid(
                 "Atlas inspect byte_budget",
                 "8192..262144 UTF-8 bytes, shared by its definition and four sections",
-            ));
+            )
+            .advise(LEAVE_OUT));
         }
         if let AtlasTarget::Symbol(selector) = &self.target {
             se_types::code::Validate.selector(selector.clone())?;

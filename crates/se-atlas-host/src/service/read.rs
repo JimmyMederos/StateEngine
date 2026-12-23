@@ -224,6 +224,14 @@ impl Root {
         })
     }
 
+    /// Indexed paths inside `folder`, and whether there are more.
+    #[cfg(feature = "listener")]
+    pub fn paths_inside(&self, folder: &str, limit: usize) -> Result<(Vec<String>, bool)> {
+        self.shared.with_reader(|reader| {
+            se_atlas::query::paths_inside(reader, folder, limit).map_err(|e| index_error(&e))
+        })
+    }
+
     /// The orientation map of this root, from SQL alone. `current` is false
     /// while the index builds, catches up or holds files changed since.
     /// `None` when the map could not be read before `deadline`.

@@ -18,18 +18,48 @@ pub(super) fn module_dir(from: &str) -> String {
     let dir = dir_of(from);
     let name = &from[dir.len()..];
     let stem = name.strip_suffix(".rs").unwrap_or(name);
-    if matches!(stem, "lib" | "main" | "mod") {
+    if matches!(stem, "lib" | "main" | "mod") || holds_targets(dir) {
         dir.to_owned()
     } else {
         format!("{dir}{stem}/")
     }
 }
 
+/// Whether every Rust file right in `dir` is the root of a crate of its own:
+/// a test, benchmark, example or program.
+fn holds_targets(dir: &str) -> bool {
+    let (above, folder) = split_folder(dir);
+    match folder {
+        "bin" => split_folder(above).1 == "src",
+        folder => TARGETS.contains(&folder) && !format!("/{above}").contains("/src/"),
+    }
+}
+
+const TARGETS: [&str; 3] = ["tests", "benches", "examples"];
+
+/// The last folder of `dir` and what stands before it.
+fn split_folder(dir: &str) -> (&str, &str) {
+    let above = dir_of(dir.trim_end_matches('/'));
+    (above, dir[above.len()..].trim_end_matches('/'))
+}
+
 pub(super) fn crate_root(from: &str) -> Option<String> {
     if from.starts_with("src/") {
         return Some("src/".to_owned());
     }
-    from.rfind("/src/").map(|at| from[..at + 5].to_owned())
+    if let Some(at) = from.rfind("/src/") {
+        return Some(from[..at + 5].to_owned());
+    }
+    // The files beside a test, benchmark or example belong to it.
+    let mut dir = dir_of(from);
+    while !dir.is_empty() {
+        let (above, folder) = split_folder(dir);
+        if TARGETS.contains(&folder) {
+            return Some(dir.to_owned());
+        }
+        dir = above;
+    }
+    None
 }
 
 /// Resolve `.` and `..` segments; `None` when the path leaves the root.

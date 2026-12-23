@@ -1,31 +1,36 @@
 //! Rust module paths, followed the way the compiler does: from the crate
 //! root, a parent, a sibling `mod` or another crate, down through modules and
-//! what each passes on. The index records where most import paths lead; this
-//! also follows `#[path]` modules, `super` out of them, and names a parent
-//! brings into scope for its children, which it does not.
-use super::{
-    imports::{Bound, Imports},
-    resolve::{Code, package_of},
-    source::Source,
-    text::{byte_before, ident_byte, word_end},
+//! what each passes on. The index records the file of every `mod` and where
+//! most import paths lead; this also follows paths through modules kept
+//! elsewhere, and names a parent brings into scope for its children.
+use super::{imports::Bound, resolve::Code, source::Source};
+use crate::index::{Result, store::ReadSnapshot};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
 };
-use crate::index::{Result, extract::find_word, store::ReadSnapshot};
-use crate::query::dir_of;
-use rusqlite::OptionalExtension;
-use std::{collections::HashMap, rc::Rc};
 
 /// Modules and re-exports followed for one path.
 const MAX_STEPS: usize = 12;
-/// Files with a `#[path]` module looked at to find who mounts a file.
-const MAX_MOUNTERS: usize = 24;
+
+/// A file whose every name another brings into scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Glob {
+    pub file: i64,
+    /// Whoever brings in the other file's names gets these too.
+    pub public: bool,
+    /// It holds the other file, which then sees what it keeps private.
+    pub above: bool,
+}
 
 /// What module lookups have settled so far.
 #[derive(Default)]
 pub(super) struct Modules {
     bound: HashMap<(i64, String), Rc<[Bound]>>,
-    below: HashMap<(i64, String), Rc<[i64]>>,
-    globs: HashMap<i64, Rc<[i64]>>,
+    below: HashMap<(i64, String, bool), Rc<[i64]>>,
+    globs: HashMap<i64, Rc<[Glob]>>,
     parents: HashMap<i64, Rc<[i64]>>,
+    namespaces: HashMap<(i64, String), Option<i64>>,
     /// Every library's root file by its crate name.
     libraries: Option<HashMap<String, i64>>,
 }
@@ -56,7 +61,7 @@ impl Code<'_> {
     }
 
     /// Files whose every name `file` brings into scope.
-    pub(super) fn globs(&mut self, file: i64) -> Result<Rc<[i64]>> {
+    pub(super) fn globs(&mut self, file: i64) -> Result<Rc<[Glob]>> {
         if let Some(known) = self.modules.globs.get(&file) {
             return Ok(Rc::clone(known));
         }
@@ -64,15 +69,32 @@ impl Code<'_> {
             return Ok(Rc::from([]));
         };
         self.modules.globs.insert(file, Rc::from([]));
-        let mut out = imports.globs.clone();
-        for path in imports.glob_uses() {
-            for found in self.module_at(file, &split(path))? {
-                if !out.contains(&found) && found != file {
-                    out.push(found);
+        let whole = imports.globs.iter().map(|&file| Glob {
+            file,
+            public: true,
+            above: false,
+        });
+        let mut out: Vec<Glob> = whole.collect();
+        for glob in imports.glob_uses() {
+            let steps = split(&glob.path);
+            let near = matches!(steps.first(), Some(&("super" | "crate")));
+            for found in self.module_at(file, &steps)? {
+                if found != file {
+                    let above = near && self.holds(found, file)?;
+                    let known = out.iter_mut().find(|known| known.file == found);
+                    let next = Glob {
+                        file: found,
+                        public: glob.public,
+                        above,
+                    };
+                    match known {
+                        Some(known) => known.public |= glob.public,
+                        None => out.push(next),
+                    }
                 }
             }
         }
-        let out: Rc<[i64]> = out.into();
+        let out: Rc<[Glob]> = out.into();
         self.modules.globs.insert(file, Rc::clone(&out));
         Ok(out)
     }
@@ -139,7 +161,7 @@ impl Code<'_> {
             "super" => self.parents_of(file)?.to_vec(),
             "crate" => vec![self.crate_root(file)?],
             name => {
-                let mut near = self.modules_below(file, name, MAX_STEPS)?.to_vec();
+                let mut near = self.modules_below(file, name, MAX_STEPS, true)?.to_vec();
                 if near.is_empty() {
                     near.extend(self.library(file, name)?);
                 }
@@ -151,7 +173,7 @@ impl Code<'_> {
             for file in at {
                 let found = match step {
                     "super" => self.parents_of(file)?,
-                    step => self.modules_below(file, step, MAX_STEPS)?,
+                    step => self.modules_below(file, step, MAX_STEPS, true)?,
                 };
                 next.extend(found.iter().copied());
             }
@@ -163,9 +185,15 @@ impl Code<'_> {
     }
 
     /// Modules in scope in `file` as `name`: declared there, imported, or
-    /// brought in by a glob.
-    fn modules_below(&mut self, file: i64, name: &str, left: usize) -> Result<Rc<[i64]>> {
-        let key = (file, name.to_owned());
+    /// brought in by a glob. From `inside` it, what it keeps private counts.
+    fn modules_below(
+        &mut self,
+        file: i64,
+        name: &str,
+        left: usize,
+        inside: bool,
+    ) -> Result<Rc<[i64]>> {
+        let key = (file, name.to_owned(), inside);
         if let Some(known) = self.modules.below.get(&key) {
             return Ok(Rc::clone(known));
         }
@@ -180,16 +208,16 @@ impl Code<'_> {
                 match bound {
                     Bound::Module { file } => out.push(*file),
                     Bound::Name { file: from, name } if *from != file => {
-                        out.extend(self.modules_below(*from, name, left - 1)?.iter());
+                        out.extend(self.modules_below(*from, name, left - 1, true)?.iter());
                     }
                     _ => {}
                 }
             }
-            for &from in self.globs(file)?.iter() {
-                if !out.is_empty() {
-                    break;
+            for from in self.globs(file)?.iter() {
+                if out.is_empty() && (inside || from.public) {
+                    let below = self.modules_below(from.file, name, left - 1, from.above)?;
+                    out.extend(below.iter());
                 }
-                out.extend(self.modules_below(from, name, left - 1)?.iter());
             }
         }
         if out.is_empty()
@@ -211,7 +239,7 @@ impl Code<'_> {
         if let Some(known) = self.modules.parents.get(&file) {
             return Ok(Rc::clone(known));
         }
-        let mut found = self
+        let found = self
             .snapshot
             .connection()
             .prepare_cached(
@@ -219,56 +247,107 @@ impl Code<'_> {
             )?
             .query_map([file], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
-        if found.is_empty() {
-            for mounter in self.mounters(file)? {
-                let mounts = self
-                    .imports_of(mounter)?
-                    .is_some_and(|imports| imports.mounts(file));
-                if mounts {
-                    found.push(mounter);
-                }
-            }
-        }
         let found: Rc<[i64]> = found.into();
         self.modules.parents.insert(file, Rc::clone(&found));
         Ok(found)
     }
 
-    /// Files with a module the index could not place that also hold the
-    /// file's name, as the text of a `#[path]` does.
-    fn mounters(&mut self, file: i64) -> Result<Vec<i64>> {
-        let path = self.defs.path(file)?;
-        let stem = path.strip_suffix("/mod.rs").unwrap_or(&path);
-        let stem = stem.rsplit('/').next().unwrap_or(stem);
-        let stem = stem.strip_suffix(".rs").unwrap_or(stem).to_lowercase();
-        let Some(token) = self.snapshot.token_id(&stem)? else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::new();
-        for (holder, _) in self.snapshot.read_postings(token)? {
-            let unplaced = self
-                .snapshot
-                .connection()
-                .prepare_cached(
-                    "SELECT 1 FROM imp WHERE file=?1 AND target_file IS NULL
-                     AND spelling GLOB 'mod *' LIMIT 1",
-                )?
-                .query_row([holder], |_| Ok(()))
-                .optional()?;
-            if unplaced.is_some() {
-                out.push(holder);
+    /// Whether `file` is a module somewhere below `above`.
+    fn holds(&mut self, above: i64, file: i64) -> Result<bool> {
+        let mut seen = HashSet::from([file]);
+        let mut open = vec![file];
+        while let Some(at) = open.pop().filter(|_| !self.sources.expired()) {
+            for &parent in self.parents_of(at)?.iter() {
+                if parent == above {
+                    return Ok(true);
+                }
+                if seen.insert(parent) {
+                    open.push(parent);
+                }
             }
         }
-        // The mounter of a shared file is most likely near it.
-        let package = package_of(&path).to_owned();
-        let mut near = Vec::new();
-        for holder in out {
-            let far = package_of(&self.defs.path(holder)?) != package;
-            near.push((far, holder));
+        Ok(false)
+    }
+
+    /// The module a dotted path written in `file` names: `a.b` as imported,
+    /// or a namespace and what it passes on.
+    pub(super) fn dotted_module(&mut self, file: i64, path: &str) -> Result<Option<i64>> {
+        if let Some(found) = self.imports_of(file)?.and_then(|i| i.module(path)) {
+            return Ok(Some(found));
         }
-        near.sort_unstable();
-        near.truncate(MAX_MOUNTERS);
-        Ok(near.into_iter().map(|(_, holder)| holder).collect())
+        let mut at = file;
+        for (index, step) in path.split('.').enumerate() {
+            let bound = self.bound(at, step)?;
+            let direct = bound.iter().find_map(|bound| match bound {
+                Bound::Module { file } => Some(*file),
+                _ => None,
+            });
+            let passed = bound.iter().find_map(|bound| match bound {
+                Bound::Name { file, name } => Some((*file, name.clone())),
+                _ => None,
+            });
+            let next = match (direct, passed) {
+                (Some(file), _) => Some(file),
+                (None, Some((file, name))) => self.submodule(file, &name)?,
+                (None, None) if index > 0 => self.submodule(at, step)?,
+                (None, None) => None,
+            };
+            let Some(next) = next else {
+                return Ok(None);
+            };
+            at = next;
+        }
+        Ok(Some(at))
+    }
+
+    /// The module `package` declares, imports or passes on as `name`. Files
+    /// that pass each other's names on are each looked in once.
+    pub(super) fn submodule(&mut self, package: i64, name: &str) -> Result<Option<i64>> {
+        let mut seen: HashSet<(i64, String)> = HashSet::new();
+        let mut open = vec![(package, name.to_owned())];
+        while let Some((package, name)) = open.pop() {
+            if self.sources.expired() || !seen.insert((package, name.clone())) {
+                continue;
+            }
+            let path = self.defs.path(package)?;
+            if let Some(folder) = path.strip_suffix("__init__.py") {
+                for path in [
+                    format!("{folder}{name}.py"),
+                    format!("{folder}{name}/__init__.py"),
+                ] {
+                    if let Some(file) = self.defs.file_at(&path)? {
+                        return Ok(Some(file));
+                    }
+                }
+                continue;
+            }
+            let Some(imports) = self.imports_of(package)? else {
+                continue;
+            };
+            // `export * as name from`, or a namespace import passed on. What
+            // it exports under the name comes before what it imports, and
+            // both before what it passes on whole.
+            open.extend(
+                imports
+                    .export_globs
+                    .iter()
+                    .rev()
+                    .map(|from| (*from, name.clone())),
+            );
+            let mut bound = imports.exported(&name).to_vec();
+            bound.extend_from_slice(&self.bound(package, &name)?);
+            for bound in bound {
+                match bound {
+                    Bound::Module { file } => return Ok(Some(file)),
+                    Bound::Name { file, name } if file != package => {
+                        open.push((file, name));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the first word of `path` is a crate or module the index does
@@ -280,6 +359,47 @@ impl Code<'_> {
         let local = matches!(head, "crate" | "self" | "super")
             || head.starts_with(|c: char| c.is_uppercase());
         Ok(!local && self.module_at(file, &[head])?.is_empty())
+    }
+
+    /// The file holding `namespace name { .. }` that `file` declares or
+    /// passes on. Files that pass each other's names on are looked in once.
+    pub(super) fn namespace(&mut self, file: i64, name: &str) -> Result<Option<i64>> {
+        let key = (file, name.to_owned());
+        if let Some(known) = self.modules.namespaces.get(&key) {
+            return Ok(*known);
+        }
+        let mut seen: HashSet<(i64, String)> = HashSet::new();
+        let mut open = vec![key.clone()];
+        let mut found = None;
+        while let Some((file, name)) = open.pop() {
+            if self.sources.expired() || !seen.insert((file, name.clone())) {
+                continue;
+            }
+            let source = self.sources.get(file)?;
+            if source.is_some_and(|source| source.has_inline(&name)) {
+                found = Some(file);
+                break;
+            }
+            let Some(imports) = self.imports_of(file)? else {
+                continue;
+            };
+            open.extend(
+                imports
+                    .export_globs
+                    .iter()
+                    .rev()
+                    .map(|from| (*from, name.clone())),
+            );
+            let named = imports.exported(&name).iter().rev();
+            open.extend(named.filter_map(|bound| match bound {
+                Bound::Name { file, name } => Some((*file, name.clone())),
+                Bound::Default { .. } | Bound::Module { .. } | Bound::Outside => None,
+            }));
+        }
+        if !self.sources.expired() {
+            self.modules.namespaces.insert(key, found);
+        }
+        Ok(found)
     }
 
     fn crate_root(&mut self, file: i64) -> Result<i64> {
@@ -335,153 +455,5 @@ fn split(path: &str) -> Vec<&str> {
 
 /// Inline `mod name { .. }` blocks around byte `at`.
 pub(super) fn inline_depth(source: &Source, at: usize) -> usize {
-    source.inline_modules(source.line_of(at)).len()
-}
-
-/// The lines each `mod name;` or `mod name {` stands on.
-fn declaring(source: &Source) -> HashMap<&str, Vec<u32>> {
-    let text = source.masked();
-    let mut out: HashMap<&str, Vec<u32>> = HashMap::new();
-    for (at, _) in text.match_indices("mod ") {
-        let start = at + 4;
-        if let Some(name) = text.get(start..word_end(text, start))
-            && !name.is_empty()
-            && !ident_byte(byte_before(text, at))
-        {
-            out.entry(name).or_default().push(source.line_of(at));
-        }
-    }
-    out
-}
-
-/// The files `mod name;` on `line` may keep its code in, as the compiler
-/// looks for them: in a folder named for each inline module around it, unless
-/// a `#[path = ".."]` says otherwise.
-fn homes(source: &Source, name: &str, line: u32) -> Vec<String> {
-    let path: &str = &source.path;
-    let beside = dir_of(path);
-    // The root of a crate, and every file right under these folders is one.
-    let folder = beside.rsplit('/').next();
-    let root = matches!(folder, Some("tests" | "benches" | "examples" | "bin"))
-        || matches!(
-            path.rsplit('/').next(),
-            Some("lib.rs" | "main.rs" | "mod.rs")
-        );
-    let mut home = match root {
-        true => beside.to_owned(),
-        false => path.strip_suffix(".rs").unwrap_or(path).to_owned(),
-    };
-    let around = source.inline_modules(line);
-    for (name, line) in &around {
-        home = joined(&home, path_above(source, *line).unwrap_or(name));
-    }
-    match path_above(source, line) {
-        Some(path) if around.is_empty() => vec![joined(beside, path)],
-        Some(path) => vec![joined(&home, path)],
-        None => vec![
-            joined(&home, &format!("{name}.rs")),
-            joined(&home, &format!("{name}/mod.rs")),
-        ],
-    }
-}
-
-/// What a `#[path = ".."]` among the attributes above `line` says.
-fn path_above(source: &Source, line: u32) -> Option<&str> {
-    const MAX_ABOVE: u32 = 12;
-    for above in (line.saturating_sub(MAX_ABOVE).max(1)..line).rev() {
-        let written = source.line(above).trim();
-        if let Some(path) = path_value(written) {
-            return Some(path);
-        }
-        // Another item ends this one's attributes.
-        if written.ends_with([';', '}', '{']) || written.is_empty() {
-            break;
-        }
-    }
-    None
-}
-
-/// `x` of `#[path = "x"]`, alone or inside a `cfg_attr`.
-fn path_value(line: &str) -> Option<&str> {
-    if !line.starts_with("#[") {
-        return None;
-    }
-    let at = find_word(line, "path")?;
-    let value = line.get(at + 4..)?.trim_start().strip_prefix('=')?;
-    let value = value.trim_start().strip_prefix('"')?;
-    value.split('"').next()
-}
-
-pub(super) fn joined(folder: &str, path: &str) -> String {
-    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
-    for part in path.split(['/', '\\']) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    parts.join("/")
-}
-
-/// The module tables of a Rust file: its `mod` declarations, whichever way
-/// each names its file.
-pub(super) fn declared(
-    snapshot: &ReadSnapshot<'_>,
-    source: &Source,
-    placed: impl Iterator<Item = (String, Option<i64>)>,
-) -> Result<HashMap<String, Vec<i64>>> {
-    let mut out: HashMap<String, Vec<i64>> = HashMap::new();
-    let mut lines = None;
-    for (name, file) in placed {
-        let files = out.entry(name.clone()).or_default();
-        files.extend(file);
-        let lines = lines.get_or_insert_with(|| declaring(source));
-        let lines = lines.get(name.as_str()).map_or(&[][..], Vec::as_slice);
-        // The index keeps one row for a name several inline modules declare.
-        if file.is_some() && lines.len() < 2 {
-            continue;
-        }
-        for path in lines.iter().flat_map(|line| homes(source, &name, *line)) {
-            let found: Option<i64> = snapshot
-                .connection()
-                .prepare_cached("SELECT id FROM files WHERE path=?1")?
-                .query_row([path], |row| row.get(0))
-                .optional()?;
-            files.extend(found.filter(|found| !files.contains(found)));
-        }
-    }
-    Ok(out)
-}
-
-impl Imports {
-    /// Whether one of this file's modules is `file`.
-    fn mounts(&self, file: i64) -> bool {
-        self.mods.values().any(|files| files.contains(&file))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_mounted_module_is_found_beside_the_file_that_mounts_it() {
-        assert_eq!(
-            path_value("#[path = \"../rebind/mail.rs\"]"),
-            Some("../rebind/mail.rs")
-        );
-        assert_eq!(
-            path_value("#[cfg_attr(unix, path = \"unix.rs\")]"),
-            Some("unix.rs")
-        );
-        assert_eq!(path_value("#[doc = \"path\"]"), None);
-        assert_eq!(
-            joined("crates/core/src/ops", "../rebind/mail.rs"),
-            "crates/core/src/rebind/mail.rs"
-        );
-        assert_eq!(joined("", "./a/b.rs"), "a/b.rs");
-    }
+    source.inline_modules(source.line_of(at))
 }

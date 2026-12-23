@@ -17,8 +17,10 @@ use se_types::{
     Read, Result, SeError,
     code::{
         Answer, AtlasTarget, CoverageReason, IndexSummary, RelativePath, Trace, TraceCall,
-        TraceEnd, TraceGap, TraceLink, TraceLooked, TracePlace, TraceQuery, TraceRole, TraceWays,
+        TraceEnd, TraceGap, TraceLink, TraceLooked, TracePlace, TraceQuery, TraceRole,
+        TraceUnparsed, TraceWays,
     },
+    terminal::line,
 };
 
 pub(crate) fn trace(
@@ -62,7 +64,7 @@ pub(crate) fn trace(
                 };
                 let hint = match suggestions.is_empty() {
                     true => String::new(),
-                    false => format!("; did you mean: {}", suggestions.join(", ")),
+                    false => format!("; did you mean: {}", line(&suggestions.join(", "))),
                 };
                 let wanted =
                     format!("an indexed path, path:line, path::name or exact symbol name{hint}");
@@ -87,7 +89,8 @@ pub(crate) fn trace(
             return Err(SeError::invalid(
                 "Atlas trace target",
                 &format!(
-                    "a function, method, class or file; {name} is a {what}, {why} (se atlas refs lists its uses)"
+                    "a function, method, class or file; {} is a {what}, {why} (se atlas refs lists its uses)",
+                    line(&name)
                 ),
             ));
         }
@@ -104,6 +107,12 @@ pub(crate) fn trace(
         && !found.deadline_reached
         && !pending
         && found.unfollowed.is_none()
+        && found.unparsed.is_empty()
+        && value
+            .from
+            .iter()
+            .chain(&value.to)
+            .all(|end| end.omitted == 0)
         && found.reads.unreadable + found.reads.unread + found.reads.partly + found.reads.moved
             == 0
         && value.places.iter().all(|place| !place.unfollowed);
@@ -122,6 +131,7 @@ fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) {
         ),
         (pending || reads.moved > 0, CoverageReason::StaleSnapshot),
         (found.unfollowed.is_some(), CoverageReason::UnresolvedImport),
+        (!found.unparsed.is_empty(), CoverageReason::ParseErrors),
     ] {
         if met {
             index.note(reason);
@@ -139,8 +149,15 @@ fn wire(found: &engine::Trace) -> Result<Trace> {
             name: end.shown.clone(),
             places: end.places.iter().copied().map(count).collect(),
             declarations: count(end.declarations),
+            omitted: 0,
         })
     };
+    let unparsed = found.unparsed.first().map(|first| {
+        Ok::<_, SeError>(TraceUnparsed {
+            files: found.unparsed.len() as u64,
+            first: RelativePath::new(first)?,
+        })
+    });
     Ok(Trace {
         from: end(&found.from),
         to: end(&found.to),
@@ -152,6 +169,7 @@ fn wire(found: &engine::Trace) -> Result<Trace> {
         unclear_uses: found.unclear.uses as u64,
         outside_names: found.unclear.outside as u64,
         files_read: found.reads.read as u64,
+        unparsed: unparsed.transpose()?,
         complete: false,
     })
 }
@@ -217,26 +235,41 @@ fn ways(ways: &Ways) -> TraceWays {
 }
 
 /// Keep the calls nearest the function asked about: at most `most`, and as
-/// many as `max_bytes` holds. Ways are never cut; they are few and short.
+/// many as `max_bytes` holds. Functions with nothing to list go before calls
+/// do, down to [`QUIET`] of them. Ways are never cut; they are few and short.
 fn fit(index: &IndexSummary, value: &mut Trace, most: usize, max_bytes: usize) {
-    if value.ways.is_some() {
-        return;
-    }
     let total = value.calls.len();
-    let mut kept = total.min(most);
+    let tree = value.ways.is_none();
+    let mut kept = if tree { total.min(most) } else { total };
+    let mut quiet = usize::MAX;
     loop {
-        keep(value, kept);
-        if kept == 0 || size(&answer(index, Read::Present { value: &*value })) <= max_bytes {
+        keep(value, kept, quiet);
+        if size(&answer(index, Read::Present { value: &*value })) <= max_bytes {
             break;
         }
-        kept = kept * 3 / 4;
+        let idle = [&value.from, &value.to]
+            .into_iter()
+            .flatten()
+            .map(|end| end.places.len())
+            .sum::<usize>();
+        match quiet {
+            usize::MAX => quiet = idle / 2,
+            quiet_now if quiet_now > QUIET => quiet = quiet_now / 2,
+            _ if tree && kept > 0 => kept = kept * 3 / 4,
+            1.. => quiet /= 2,
+            0 => break,
+        }
     }
     value.omitted_calls = (total - kept) as u64;
 }
 
-/// Drop every call after the first `kept`, then the places nothing names. A
-/// place whose own calls went is no longer followed.
-fn keep(value: &mut Trace, kept: usize) {
+/// Functions with nothing to list that are still named when calls are cut.
+const QUIET: usize = 8;
+
+/// Drop every call after the first `kept`, all but `quiet` of each end's
+/// functions no call names, then the places nothing names. A place whose own
+/// calls went is no longer followed.
+fn keep(value: &mut Trace, kept: usize, quiet: usize) {
     let dropped = value.calls.split_off(kept.min(value.calls.len()));
     let downwards = value.from.is_some();
     for call in &dropped {
@@ -246,15 +279,43 @@ fn keep(value: &mut Trace, kept: usize) {
         }
     }
     let mut named = vec![false; value.places.len()];
-    let ends = value.from.iter().chain(&value.to);
-    let used = ends
-        .flat_map(|end| end.places.iter().copied())
-        .chain(value.calls.iter().flat_map(|call| [call.from, call.to]));
-    for place in used.collect::<Vec<_>>() {
-        if let Some(named) = named.get_mut(place as usize) {
+    let mut name = |place: u32| {
+        let slot = named.get_mut(place as usize);
+        slot.is_some_and(|named| !std::mem::replace(named, true))
+    };
+    let calls = value.calls.iter();
+    for place in calls.flat_map(|call| [call.from, call.to]) {
+        name(place);
+    }
+    if let Some(TraceWays::None(TraceGap {
+        nearest: Some((from, to)),
+        ..
+    })) = &value.ways
+    {
+        name(*from);
+        name(*to);
+    }
+    for end in value.from.iter_mut().chain(&mut value.to) {
+        let (before, mut left) = (end.places.len(), quiet);
+        end.places.retain(|place| {
+            let idle = name(*place);
+            let stays = !idle || left > 0;
+            left = left.saturating_sub(usize::from(idle));
+            stays
+        });
+        end.omitted += count(before - end.places.len());
+    }
+    renumber(value);
+}
+
+/// Drop the places nothing names, and count the rest anew.
+fn renumber(value: &mut Trace) {
+    let mut named = vec![false; value.places.len()];
+    numbers(value, |place| {
+        if let Some(named) = named.get_mut(*place as usize) {
             *named = true;
         }
-    }
+    });
     let mut moved = Vec::with_capacity(named.len());
     let mut next = 0;
     for named in &named {
@@ -266,16 +327,26 @@ fn keep(value: &mut Trace, kept: usize) {
         at += 1;
         named.get(at - 1).copied().unwrap_or(false)
     });
-    let to = |place: &mut u32| {
+    numbers(value, |place| {
         if let Some(moved) = moved.get(*place as usize) {
             *place = *moved;
         }
-    };
+    });
+}
+
+/// Every number in the answer that stands for a place.
+fn numbers(value: &mut Trace, mut each: impl FnMut(&mut u32)) {
     for call in &mut value.calls {
-        to(&mut call.from);
-        to(&mut call.to);
+        each(&mut call.from);
+        each(&mut call.to);
     }
     for end in value.from.iter_mut().chain(&mut value.to) {
-        end.places.iter_mut().for_each(to);
+        end.places.iter_mut().for_each(&mut each);
+    }
+    if let Some(TraceWays::None(gap)) = &mut value.ways
+        && let Some((from, to)) = &mut gap.nearest
+    {
+        each(from);
+        each(to);
     }
 }

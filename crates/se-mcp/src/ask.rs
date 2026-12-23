@@ -6,9 +6,9 @@ use se_atlas::{
     render::{self, Surface, escape},
 };
 use se_core::ops::{
-    AskAnswer, AskReply, AtlasAskOutput, FileList, INSPECT_MIN_BYTES, LiveScan, ReadAs,
+    AskAnswer, AskReply, AtlasAskOutput, FileList, INSPECT_MIN_BYTES, LiveScan, Missing, ReadAs,
 };
-use se_types::{SeError, code::*};
+use se_types::{SeError, code::*, terminal};
 
 /// The longest question repeated in a heading.
 const QUESTION_BYTES: usize = 160;
@@ -57,6 +57,14 @@ pub(super) fn text(
 
 /// How the question was read, naming it when there are several.
 fn heading(answer: &AskAnswer, several: bool) -> String {
+    if let Some(missing) = &answer.missing {
+        let missed = missed(answer, missing);
+        return if several {
+            format!("## {missed}\n")
+        } else {
+            format!("[{missed}]\n")
+        };
+    }
     let read_as = match answer.read_as {
         ReadAs::File => "file",
         ReadAs::Line => "the code at this line",
@@ -65,14 +73,13 @@ fn heading(answer: &AskAnswer, several: bool) -> String {
         ReadAs::Regex => "regex",
         ReadAs::Description => "description; best matches first",
         ReadAs::Files => "several files end in this path",
+        ReadAs::Folder => "folder; these files are in it",
+        ReadAs::Elsewhere => "name; that file does not define it, this is where it is defined",
         ReadAs::DefinesName => {
             "file; the name asked with it was looked up here, ask the file alone for the rest of it"
         }
-        ReadAs::UnknownName if matches!(&answer.reply, AskReply::Find(v) if v.nothing()) => {
-            "no such name, path or text"
-        }
-        ReadAs::UnknownName => "no such name or path; searched for it instead",
-        ReadAs::UnknownScope => "no such name in that scope; searched for its last part instead",
+        ReadAs::UnknownName | ReadAs::UnknownPath => "not in the index; searched for it instead",
+        ReadAs::UnknownScope => "not in that scope; searched for its last part instead",
         ReadAs::Callers => "who calls it",
         ReadAs::Calls => "what it calls",
         ReadAs::CallPath => "how one reaches the other",
@@ -81,10 +88,35 @@ fn heading(answer: &AskAnswer, several: bool) -> String {
     if !several {
         return format!("[read as: {read_as}]\n");
     }
-    let question = escape(answer.question.as_str());
-    let end = question.floor_char_boundary(QUESTION_BYTES);
-    let more = if end < question.len() { "…" } else { "" };
-    format!("## {}{more} [{read_as}]\n", &question[..end])
+    let question = terminal::preview_line(answer.question.as_str(), QUESTION_BYTES, "…");
+    format!("## {question} [{read_as}]\n")
+}
+
+/// What the index does not have, the nearest names it does have, and what the
+/// answer shows instead.
+fn missed(answer: &AskAnswer, missing: &Missing) -> String {
+    let name = terminal::preview_line(&missing.name, QUESTION_BYTES, "…");
+    let here = match &answer.reply {
+        AskReply::Find(found) if !found.answer.index.negative_complete() => {
+            "in what is indexed so far"
+        }
+        _ => "here",
+    };
+    let what = match (answer.read_as, &missing.file) {
+        (ReadAs::UnknownPath, _) => format!("no file `{name}` {here}"),
+        (_, Some(file)) => format!("no definition of `{name}` in {}", escape(file)),
+        (_, None) => format!("no definition of `{name}` {here}"),
+    };
+    let close = match missing.close.as_slice() {
+        [] => String::new(),
+        close => format!("; close names: {}", escape(&close.join(", "))),
+    };
+    let then = match &answer.reply {
+        AskReply::Find(found) if found.nothing() => "no file or text has it either",
+        _ if answer.read_as == ReadAs::UnknownScope => "searched the files for its last part",
+        _ => "searched the files for it",
+    };
+    format!("{what}{close}; {then}")
 }
 
 fn body(
@@ -144,7 +176,7 @@ fn files(found: &FileList) -> String {
         text.push('\n');
     }
     if !found.complete {
-        text.push_str("[more files end this way: ask with more of the path]\n");
+        text.push_str("[more files: ask with more of the path]\n");
     }
     text
 }
@@ -162,7 +194,7 @@ fn scan(found: &LiveScan) -> String {
             text.push_str(&format!(
                 "  L{} {}\n",
                 line.line,
-                se_types::terminal::preview_line(line.text.trim(), QUESTION_BYTES, " …")
+                terminal::preview_line(line.text.trim(), QUESTION_BYTES, " …")
             ));
         }
     }

@@ -38,7 +38,7 @@ pub mod threads;
 pub mod touched;
 pub mod trace;
 
-pub use ending::paths_ending;
+pub use ending::{paths_ending, paths_inside};
 pub use intra::{SAME_FILE_CALLERS, SameFileCallers, same_file_callers};
 pub(crate) use reexports::{
     WalkBounds, WalkStop, importers, importers_with_chains, match_qualifiers, matched_scan_names,

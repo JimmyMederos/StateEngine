@@ -1,5 +1,6 @@
 //! Ask: each question goes to the query that fits what it looks like, and a
 //! name or text the index does not have is searched for in the same call.
+use super::target::{LISTED, Meant, auto, meant, relative, spellings};
 use crate::{
     atlas_runtime::read_port::AtlasOwnerPort,
     service::{RecordCheck, Root, wire::size},
@@ -33,8 +34,6 @@ const SCAN_LINES: u16 = 20;
 /// Rows a description or an unknown name answers with, unless the call says
 /// otherwise: past the first few they are guesses.
 const GUESS_ROWS: u16 = 10;
-/// Files listed at most when several end in the path asked for.
-const FILES: u16 = 20;
 
 /// Give an index that is still starting a moment to become readable. It holds
 /// no store read, and an index that is ready, disabled or failed costs none.
@@ -73,6 +72,7 @@ fn each(
         AskAnswer {
             question: question.clone(),
             read_as,
+            missing: None,
             reply,
         }
     });
@@ -105,13 +105,6 @@ fn scoped(target: &str) -> bool {
     target.split('/').count() == 2 && !target.contains('.')
 }
 
-/// `shop.core/pay` as `shop.core::pay`.
-fn in_namespace(target: &str) -> Option<String> {
-    let (scope, name) = target.split_once('/')?;
-    let plain = !scope.is_empty() && !name.is_empty() && !name.contains(['/', '.', ':']);
-    plain.then(|| format!("{scope}::{name}"))
-}
-
 fn refused(reading: &Reading, error: SeError) -> (ReadAs, AskReply) {
     (looks(reading), AskReply::Refused(Box::new(error.body)))
 }
@@ -140,13 +133,15 @@ pub(super) fn ask(
     let mut output = each(input, |question, reading| {
         let reading = &asked.as_typed(question, reading);
         let answered = if Instant::now() < until {
-            match asked.follow(question) {
+            // One question that fails leaves the others their answers.
+            let named = super::asked::shown("ask", question.as_str());
+            engine.contained(&named, || match asked.follow(question) {
                 Ok(Some(found)) => Ok(found),
                 Ok(None) => asked
                     .answer(reading)
                     .map(|found| asked.or_live(reading, found)),
                 Err(error) => Err(error),
-            }
+            })
         } else {
             Err(SeError::new(Detail::DeadlineExceeded(
                 details::DeadlineExceeded {
@@ -157,6 +152,25 @@ pub(super) fn ask(
         };
         answered.unwrap_or_else(|error| refused(reading, error))
     });
+    for answer in &mut output.answers {
+        match answer.read_as {
+            ReadAs::UnknownName | ReadAs::UnknownPath | ReadAs::UnknownScope => {}
+            // `where is save used in main.rs` never said main.rs defines it.
+            ReadAs::Elsewhere if answer.question.as_str().trim().contains(' ') => {
+                answer.read_as = ReadAs::Name;
+                continue;
+            }
+            _ => continue,
+        }
+        if let Reading::Target(target) = read(answer.question.as_str())
+            && let Ok(Meant::Unknown(unknown)) = meant(engine, &target, 1)
+        {
+            if unknown.path && answer.read_as == ReadAs::UnknownName {
+                answer.read_as = ReadAs::UnknownPath;
+            }
+            answer.missing = Some(unknown.missing);
+        }
+    }
     if input.options.format == AtlasFormat::Json {
         fit(&mut output, input.options.byte_budget);
     }
@@ -199,8 +213,9 @@ impl Asked<'_> {
             Reading::Target(target) => self.target(target),
             _ if self.section.is_some() => Err(SeError::invalid(
                 "Atlas section",
-                "a question that is one name, path or path:line",
-            )),
+                "only one name, path or path:line has sections; this reads as something to search for",
+            )
+            .advise("Leave the section out, or ask about one name or path.")),
             Reading::Text(text) => self.text(text),
             Reading::Regex(pattern) => match self.find(pattern, None, true) {
                 Ok(found) => Ok((ReadAs::Regex, found.into_reply())),
@@ -252,7 +267,7 @@ impl Asked<'_> {
             .readings()
             .filter_map(
                 |(question, reading)| match self.as_typed(question, &reading) {
-                    Reading::Target(target) => Some(self.relative(&target)),
+                    Reading::Target(target) => Some(relative(self.engine, &target)),
                     Reading::Text(_) | Reading::Regex(_) | Reading::Words(_) => None,
                 },
             )
@@ -280,20 +295,21 @@ impl Asked<'_> {
         known.map_or_else(|| reading.clone(), Reading::Target)
     }
 
+    /// The spelling of `name` that the index has definitions for, unless what
+    /// it was read as is a file.
     fn known(&self, name: &str, reading: &Reading) -> Option<String> {
         let tidied = match reading {
             Reading::Target(target) => Some(target.as_str()),
             Reading::Text(_) | Reading::Regex(_) | Reading::Words(_) => None,
         };
-        let spellings = [
-            (tidied != Some(name)).then(|| name.to_owned()),
-            in_namespace(name),
-            tidied.and_then(in_namespace),
-        ];
-        let path = tidied.filter(|target| target.contains('/'));
-        let file = path.is_some_and(|path| matches!(self.resolved(path), Some(Resolved::File(_))));
-        let mut known = spellings.into_iter().flatten().filter(|_| !file);
-        known.find(|spelling| self.declared(spelling))
+        for spelling in spellings(self.engine, name, tidied) {
+            match self.resolved(&spelling) {
+                Some(Resolved::Symbols { .. }) => return Some(spelling),
+                Some(Resolved::File(_)) => return None,
+                Some(Resolved::NotFound { .. } | Resolved::Refused { .. }) | None => {}
+            }
+        }
+        None
     }
 
     /// Who calls a name, what one calls, or how one reaches another, when the
@@ -306,13 +322,12 @@ impl Asked<'_> {
         let Some(asked) = calls(question.as_str()) else {
             return Ok(None);
         };
-        let end = |name: &String| {
-            let reading = read(name);
-            let known = self.known(name, &reading);
-            known.or_else(|| match reading {
-                Reading::Target(target) if self.declared(&target) => Some(target),
-                _ => None,
-            })
+        let end = |name: &String| match meant(self.engine, name, 1) {
+            Ok(Meant::Known {
+                target,
+                found: Resolved::Symbols { .. },
+            }) => Some(target),
+            _ => None,
         };
         let (from, to) = (asked.from.as_ref().map(end), asked.to.as_ref().map(end));
         if from == Some(None) || to == Some(None) {
@@ -353,7 +368,7 @@ impl Asked<'_> {
     }
 
     fn target(&self, target: &str) -> AtlasResult<(ReadAs, AskReply)> {
-        let target = self.relative(target);
+        let target = relative(self.engine, target);
         if self.homes.iter().any(|(_, file)| *file == target) {
             let files = FileList {
                 index: self.engine.summary()?,
@@ -373,34 +388,36 @@ impl Asked<'_> {
         let continued = self.section();
         if continued != Some(None) {
             let section = continued.flatten();
-            let line = placed(&target);
-            match self.engine.resolve(&auto(&target)?)? {
-                Resolved::File(_) if line => {
-                    return Ok((ReadAs::Line, self.inspect(&target, section)?));
-                }
-                Resolved::File(_) => return Ok((ReadAs::File, self.inspect(&target, section)?)),
-                Resolved::Symbols { .. } => {
-                    let read_as = if line { ReadAs::Line } else { ReadAs::Name };
+            let most = self
+                .options
+                .limit
+                .map_or(LISTED, |limit| limit.max(1).into());
+            match meant(self.engine, &target, most)? {
+                Meant::Known { target, found } => {
+                    let read_as = match found {
+                        _ if placed(&target) => ReadAs::Line,
+                        Resolved::File(_) => ReadAs::File,
+                        Resolved::Symbols { .. }
+                        | Resolved::Refused { .. }
+                        | Resolved::NotFound { .. } => ReadAs::Name,
+                    };
                     return Ok((read_as, self.inspect(&target, section)?));
                 }
-                Resolved::Refused { path } => {
-                    return Err(SeError::invalid(
-                        "Atlas file",
-                        &format!(
-                            "one Atlas may read; {path} looks private and is never read or indexed, so open it yourself if you need it"
-                        ),
-                    ));
+                // The one line a private file gets says so.
+                Meant::Private(target) => {
+                    return Ok((ReadAs::File, self.inspect(&target, section)?));
                 }
-                Resolved::NotFound { .. } => {}
-            }
-            if let Some(found) = self.files_ending(&target, section)? {
-                return Ok(found);
-            }
-            // Not in the file it was said to be in: wherever it is.
-            if let Some((file, name)) = target.split_once("::")
-                && file.contains(['/', '.'])
-            {
-                return self.found(name.to_owned());
+                Meant::Files { paths, more } => {
+                    return Ok((ReadAs::Files, self.files(paths, more)?));
+                }
+                Meant::Folder { paths, more } => {
+                    return Ok((ReadAs::Folder, self.files(paths, more)?));
+                }
+                // Not in the file it was said to be in: wherever it is.
+                Meant::Elsewhere { name, .. } => {
+                    return Ok((ReadAs::Elsewhere, self.found(name)?.1));
+                }
+                Meant::Unknown(_) => {}
             }
         }
         let read_as = if building(&self.engine.summary()?) {
@@ -423,62 +440,13 @@ impl Asked<'_> {
         Ok((read_as, found?.into_reply()))
     }
 
-    /// `text` without the project folder in front, when it is an absolute
-    /// path inside it.
-    fn relative(&self, text: &str) -> String {
-        std::path::Path::new(text)
-            .strip_prefix(&self.engine.spec().source)
-            .ok()
-            .and_then(std::path::Path::to_str)
-            .filter(|rest| !rest.is_empty())
-            .unwrap_or(text)
-            .to_owned()
-    }
-
-    /// The one file whose path ends in `target`, or the several that do.
-    fn files_ending(
-        &self,
-        target: &str,
-        section: Option<InspectSection>,
-    ) -> AtlasResult<Option<(ReadAs, AskReply)>> {
-        let (path, line) = match target.split_once(':') {
-            Some((path, line)) => (path, Some(line)),
-            None => (target, None),
-        };
-        if !path.contains(['/', '.']) {
-            return Ok(None);
-        }
-        let limit = self.options.limit.unwrap_or(FILES).max(1);
-        let (paths, more) = self.engine.paths_ending(path, limit.into())?;
-        // `path::name` is the name in the one such file that declares it.
-        if let Some(name) = line.filter(|line| line.starts_with(':')) {
-            let named = paths.iter().map(|path| format!("{path}:{name}"));
-            let named: Vec<String> = named.filter(|named| self.declared(named)).collect();
-            return match named.as_slice() {
-                [one] => Ok(Some((ReadAs::Name, self.inspect(one, section)?))),
-                _ => Ok(None),
-            };
-        }
-        if let ([one], false) = (paths.as_slice(), more) {
-            let (read_as, whole) = match line {
-                Some(line) => (ReadAs::Line, format!("{one}:{line}")),
-                None => (ReadAs::File, one.clone()),
-            };
-            return Ok(Some((read_as, self.inspect(&whole, section)?)));
-        }
-        let paths = paths
-            .into_iter()
-            .map(RelativePath::new)
-            .collect::<se_types::Result<Vec<_>>>()?;
-        if paths.is_empty() {
-            return Ok(None);
-        }
-        let files = FileList {
+    fn files(&self, paths: Vec<String>, more: bool) -> AtlasResult<AskReply> {
+        let paths = paths.into_iter().map(RelativePath::new);
+        Ok(AskReply::Files(Box::new(FileList {
             index: self.engine.summary()?,
-            paths,
+            paths: paths.collect::<se_types::Result<_>>()?,
             complete: !more,
-        };
-        Ok(Some((ReadAs::Files, AskReply::Files(Box::new(files)))))
+        })))
     }
 
     fn inspect(&self, target: &str, section: Option<InspectSection>) -> AtlasResult<AskReply> {
@@ -542,14 +510,13 @@ impl Asked<'_> {
     }
 
     fn run(&self, input: &AtlasFind) -> AtlasResult<AtlasFindOutput> {
+        let mut query = input.query()?;
+        // The rows cap above is not a page size the caller asked for.
+        query.guesses = self.options.limit.is_none().then_some(ATLAS_GUESS_PAGE);
         Ok(AtlasFindOutput {
-            answer: self.engine.find(&input.query()?, self.records)?,
+            answer: self.engine.find(&query, self.records)?,
         })
     }
-}
-
-fn auto(target: &str) -> AtlasResult<AtlasTarget> {
-    QueryText::new(target).map(AtlasTarget::Auto)
 }
 
 /// Answer from the files themselves while the index has no store to read.
@@ -655,6 +622,49 @@ mod tests {
         assert!(lines(Reading::Target("zz_nothing".into()))?.is_empty());
         assert!(lines(Reading::Target("kept_private".into()))?.is_empty());
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Protects: a name is only said to be nowhere once every file was read.
+    #[test]
+    fn a_name_missing_from_an_unfinished_index_is_not_said_to_be_nowhere()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let said = |state: IndexState| -> Result<String, Box<dyn std::error::Error>> {
+            let mut index = opening()?;
+            index.state = state;
+            index.coverage.discovery_complete = true;
+            let data = Read::Unknown {
+                what: "nothing".into(),
+            };
+            let answer = AskAnswer {
+                question: QueryText::new("save")?,
+                read_as: ReadAs::UnknownName,
+                missing: Some(se_core::ops::Missing {
+                    name: "save".into(),
+                    file: None,
+                    close: vec!["safe".into()],
+                }),
+                reply: AskReply::Find(Box::new(AtlasFindOutput {
+                    answer: crate::service::wire::answer(&index, data),
+                })),
+            };
+            let output = AtlasAskOutput {
+                answers: vec![answer],
+            };
+            let shown = crate::atlas_queries::compact(
+                &output.into(),
+                16384,
+                false,
+                crate::atlas_queries::Surface::Cli,
+            )?;
+            Ok(shown.unwrap_or_default())
+        };
+        let current = said(IndexState::Current)?;
+        let heading = "[no definition of `save` here; close names: safe; ";
+        assert!(current.starts_with(heading), "{current}");
+        let opening = said(IndexState::Opening)?;
+        let heading = "[no definition of `save` in what is indexed so far; ";
+        assert!(opening.starts_with(heading), "{opening}");
         Ok(())
     }
 }

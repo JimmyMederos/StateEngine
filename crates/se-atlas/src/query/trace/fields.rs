@@ -3,7 +3,8 @@
 use super::{
     bindings::{declares_field, expression_end, typed},
     defs::{Def, script},
-    resolve::{Code, bases},
+    methods::bases,
+    resolve::Code,
     source::Source,
     text::{byte_at, byte_before, close_of, ident_byte, pieces, skip_ws, word_before},
     types::Receiver,
@@ -40,12 +41,12 @@ impl Code<'_> {
                     None => Value::Unknown,
                 });
             }
-            Receiver::Outside => return Ok(Value::Outside),
+            Receiver::Foreign(_) | Receiver::Outside => return Ok(Value::Outside),
             Receiver::Bases | Receiver::Unknown => return Ok(Value::Unknown),
         };
         let mut wanted: Vec<Rc<Def>> = self.types_named(&owner.name, owner.file)?;
         let mut seen = 0;
-        while let Some(def) = wanted.pop() {
+        while let Some(def) = wanted.pop().filter(|_| !self.sources.expired()) {
             seen += 1;
             if let Some(value) = self.declared_field(&def, name, fuel)? {
                 return Ok(value);
@@ -79,8 +80,36 @@ impl Code<'_> {
                 })
             }));
         }
+        let key = (owner.id, name.to_owned());
+        let given = match self.fields.get(&key) {
+            Some(known) => *known,
+            None => {
+                let given = self.given(&source, (start, end), name);
+                self.fields.insert(key, given);
+                given
+            }
+        };
+        match given {
+            Some(Given::Typed(from, to)) => Ok(Some(Value::Written(Written {
+                text: text.get(from..to).unwrap_or("").to_owned(),
+                file: source.id,
+            }))),
+            Some(Given::Assigned(end)) => {
+                Ok(Some(self.value(&source, end, fuel.saturating_sub(1))?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Where the body of a type first says what its field `name` is.
+    fn given(&self, source: &Source, (start, end): (usize, usize), name: &str) -> Option<Given> {
+        let text = source.masked();
+        let body = text.get(start..end)?;
         let mut assigned = None;
         for (found, _) in body.match_indices(name) {
+            if self.sources.expired() {
+                break;
+            }
             let at = start + found;
             let stop = at + name.len();
             if ident_byte(byte_before(text, at)) || ident_byte(byte_at(text, stop)) {
@@ -94,22 +123,26 @@ impl Code<'_> {
             if let Some((from, to)) = typed(source.grammar, text, at, stop)
                 && (after_dot || declares_field(source.grammar, text, at))
             {
-                return Ok(Some(Value::Written(Written {
-                    text: text.get(from..to).unwrap_or("").to_owned(),
-                    file: source.id,
-                })));
+                return Some(Given::Typed(from, to));
             }
             let equals = skip_ws(text, stop);
             let single = byte_at(text, equals) == b'=' && byte_at(text, equals + 1) != b'=';
             if single && (after_dot || script(source.grammar)) && assigned.is_none() {
-                assigned = Some(expression_end(source.grammar, text, equals + 1));
+                let end = expression_end(source.grammar, text, equals + 1);
+                assigned = Some(Given::Assigned(end));
             }
         }
-        match assigned {
-            Some(end) => Ok(Some(self.value(&source, end, fuel.saturating_sub(1))?)),
-            None => Ok(None),
-        }
+        assigned
     }
+}
+
+/// What tells the type of a field.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Given {
+    /// The bytes of the type written for it.
+    Typed(usize, usize),
+    /// Where the expression ends that it is given first.
+    Assigned(usize),
 }
 
 /// The type of field `place` of a Rust tuple struct.

@@ -15,13 +15,13 @@ use crate::index::{Result, extract::Grammar};
 use std::rc::Rc;
 
 /// Bytes a pattern, or the head of a `match`, is looked for in.
-const MAX_PATTERN: usize = 600;
-const MAX_ARMS: usize = 12_000;
+pub(super) const MAX_PATTERN: usize = 600;
+pub(super) const MAX_ARMS: usize = 12_000;
 
 /// Where the path of the pattern holding the name at `at` ends:
 /// `Kind::Of(name)`, `Kind::Of { name, .. }` or `Type { field: name }`.
 pub(super) fn pattern_of(text: &str, at: usize) -> Option<usize> {
-    let open = opener(text, at, MAX_PATTERN)?;
+    let open = opener(text, at, MAX_PATTERN).filter(|open| byte_at(text, *open) != b'[')?;
     let path = trim_back(text, open);
     let (name, _) = word_before(text, path);
     let named = name.starts_with(|c: char| c.is_uppercase()) && !matches!(name, "Some" | "Ok");
@@ -56,15 +56,14 @@ pub(super) fn matched(text: &str, at: usize) -> Option<usize> {
 }
 
 /// The bracket open around `at`.
-fn opener(text: &str, at: usize, most: usize) -> Option<usize> {
+pub(super) fn opener(text: &str, at: usize, most: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     for place in (at.saturating_sub(most)..at).rev() {
         match bytes.get(place)? {
             b')' | b']' | b'}' => depth += 1,
             b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
-            b'(' | b'{' => return Some(place),
-            b'[' => return None,
+            b'(' | b'[' | b'{' => return Some(place),
             _ => {}
         }
     }

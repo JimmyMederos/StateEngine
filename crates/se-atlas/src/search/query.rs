@@ -99,7 +99,7 @@ fn parse_text(query: &str) -> Parsed {
             continue;
         }
         for raw in segment.split_whitespace() {
-            if raw.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            if raw.chars().all(|c| c == '_' || tokens::in_part(c)) {
                 let parts: Vec<String> = tokens::split_parts(raw)
                     .into_iter()
                     .map(str::to_lowercase)
@@ -127,7 +127,7 @@ impl Literal {
             .join(" ")
             .to_lowercase();
         let mut parts: Vec<String> = Vec::new();
-        for segment in raw.split(|c: char| !c.is_alphanumeric()) {
+        for segment in raw.split(|c: char| !tokens::in_part(c)) {
             // A long hex run is indexed whole, never by parts.
             if segment.len() >= 16 && segment.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
@@ -137,7 +137,7 @@ impl Literal {
             }
         }
         let mut words: Vec<String> = Vec::new();
-        for word in raw.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        for word in raw.split(|c: char| !(c == '_' || tokens::in_part(c))) {
             if !word.is_empty() {
                 push_unique(&mut words, word.to_lowercase());
             }
@@ -254,8 +254,8 @@ fn flush(run: &mut Vec<u8>, out: &mut Vec<String>) {
 }
 
 fn literal_pieces(literal: &str) -> Vec<String> {
-    let segments: Vec<&str> = literal.split(|c: char| !c.is_alphanumeric()).collect();
-    let ends_in_word = literal.chars().last().is_some_and(char::is_alphanumeric);
+    let segments: Vec<&str> = literal.split(|c: char| !tokens::in_part(c)).collect();
+    let ends_in_word = literal.chars().last().is_some_and(tokens::in_part);
     let mut out = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         // Parts holding other letters never enter the trigram index.

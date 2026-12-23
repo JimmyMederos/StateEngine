@@ -4,14 +4,16 @@
 //! outlives the query, so nothing here can go stale.
 use super::{
     defs::test_file,
+    layout::{Block, blocks, import_spans},
     names::renames,
-    text::{byte_at, byte_before, close_of, ident_byte, skip_ws, word_end},
+    spans::{Listing, Spans},
+    text::{byte_at, byte_before, ident_byte, skip_ws, word_end},
 };
 use crate::index::{
     Result,
     custody::{GuardedRead, IndexSourceRoot},
     decode,
-    extract::{Grammar, SymbolKind, display_name, lex},
+    extract::{Grammar, SymbolKind, display_name, find_word, lex},
     store::ReadSnapshot,
 };
 use crate::search::Budget;
@@ -20,6 +22,7 @@ use std::{
     collections::HashMap,
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
+    thread::ScopedJoinHandle,
 };
 
 /// Files one trace reads at most.
@@ -54,6 +57,12 @@ pub(super) struct Source {
     /// A test file, whose own helpers no other package can call.
     pub test: bool,
     pub symbols: Vec<FileSymbol>,
+    /// Each symbol's place in `symbols`.
+    by_id: HashMap<i64, usize>,
+    /// The places of those that are modules written out here.
+    inline: Vec<usize>,
+    /// Whose code each byte is, once asked for.
+    spans: OnceCell<Spans>,
     text: Text,
 }
 
@@ -86,6 +95,8 @@ struct Coded {
     starts: Vec<usize>,
     /// Import and re-export statements, whose names are not uses.
     imports: Vec<(usize, usize)>,
+    /// Every `{ .. }` block by where it opens, once asked for.
+    blocks: OnceCell<Vec<Block>>,
 }
 
 impl Text {
@@ -112,6 +123,7 @@ impl Text {
                 masked,
                 starts,
                 imports,
+                blocks: OnceCell::new(),
             }
         })
     }
@@ -214,6 +226,11 @@ impl Source {
         self.text.raw.get(start..end).unwrap_or("").trim_end()
     }
 
+    /// The bytes from `from` to `to` as written, strings and all.
+    pub fn written(&self, from: usize, to: usize) -> &str {
+        self.text.raw.get(from..to).unwrap_or("")
+    }
+
     pub fn in_import(&self, at: usize) -> bool {
         let spans = &self.text.code().imports;
         let index = spans.partition_point(|(start, _)| *start <= at);
@@ -232,59 +249,101 @@ impl Source {
             .filter_map(|&(start, end)| Some((start, text.masked.get(start..end)?)))
     }
 
-    /// The text as it is on disk.
-    pub fn raw(&self) -> &str {
-        &self.text.raw
+    /// The `mod name { .. }` and `namespace name { .. }` blocks of the file.
+    fn inline(&self) -> impl Iterator<Item = &FileSymbol> {
+        let places = self.inline.iter();
+        places.filter_map(|place| self.symbols.get(*place))
     }
 
     /// Whether the file holds a `mod name { .. }` or `namespace` block.
     pub fn has_inline(&self, name: &str) -> bool {
-        self.symbols.iter().any(|symbol| {
-            matches!(symbol.kind, SymbolKind::Module | SymbolKind::Namespace)
-                && symbol.name == name
-                && symbol.end_line > symbol.line
-        })
+        self.inline().any(|symbol| symbol.name == name)
     }
 
-    /// The inline `mod name { .. }` blocks around `line`, outermost first,
-    /// each with the line it starts on.
-    pub fn inline_modules(&self, line: u32) -> Vec<(&str, u32)> {
-        let mut around: Vec<_> = self
-            .symbols
-            .iter()
-            .filter(|symbol| symbol.kind == SymbolKind::Module)
-            .filter(|symbol| symbol.end_line > symbol.line && symbol.spans(line))
-            .collect();
-        around.sort_by_key(|symbol| std::cmp::Reverse(symbol.end_line - symbol.line));
-        let named = around
-            .iter()
-            .map(|symbol| (symbol.name.as_str(), symbol.line));
-        named.collect()
+    /// How many inline `mod name { .. }` blocks stand around `line`.
+    pub fn inline_modules(&self, line: u32) -> usize {
+        let modules = self.inline();
+        modules
+            .filter(|symbol| symbol.kind == SymbolKind::Module && symbol.spans(line))
+            .count()
+    }
+
+    /// The innermost `{ .. }` around `at`, as the bytes it spans; the whole
+    /// file outside any.
+    pub fn block(&self, at: usize) -> (usize, usize) {
+        let code = self.text.code();
+        let blocks = code.blocks.get_or_init(|| blocks(&code.masked));
+        let before = blocks.partition_point(|block| block.open < at);
+        let mut inner = before.checked_sub(1).and_then(|last| blocks.get(last));
+        while let Some(block) = inner {
+            if block.close > at {
+                return (block.open, block.close);
+            }
+            inner = block.around.and_then(|around| blocks.get(around));
+        }
+        (0, code.masked.len())
     }
 
     pub fn symbol(&self, id: i64) -> Option<&FileSymbol> {
-        self.symbols.iter().find(|symbol| symbol.id == id)
+        self.symbols.get(*self.by_id.get(&id)?)
     }
 
-    /// The declaration whose code runs at `line`: the innermost function, or
-    /// the innermost constant or type when no function holds it.
-    pub fn enclosing(&self, line: u32) -> Option<&FileSymbol> {
-        let innermost = |keep: fn(SymbolKind) -> bool| {
-            self.symbols
-                .iter()
-                .filter(|symbol| keep(symbol.kind) && symbol.spans(line))
-                .min_by_key(|symbol| (symbol.end_line - symbol.line, std::cmp::Reverse(symbol.id)))
-        };
-        innermost(runs).or_else(|| innermost(holds))
+    fn spans(&self) -> &Spans {
+        self.spans.get_or_init(|| {
+            let code = self.text.code();
+            Spans::read(Listing {
+                grammar: self.grammar,
+                masked: &code.masked,
+                starts: &code.starts,
+                symbols: &self.symbols,
+            })
+        })
     }
 
-    /// Whether `name` is what a declaration on `line` declares. The key in
-    /// `{ load: load() }` shares its line with the call it is given.
-    pub fn declares(&self, name: &str, line: u32) -> bool {
-        self.symbols
-            .iter()
-            .any(|symbol| symbol.line == line && symbol.name == name && !symbol.kind.is_member())
+    /// The declaration whose code stands at byte `at`: the innermost
+    /// function, or the innermost constant or type when no function holds it.
+    pub fn enclosing(&self, at: usize) -> Option<&FileSymbol> {
+        self.symbols.get(self.spans().at(at)?)
     }
+
+    /// Where the code of one of this file's symbols ends.
+    pub fn end_of(&self, id: i64) -> usize {
+        let end = self.by_id.get(&id).and_then(|at| self.spans().end(*at));
+        end.unwrap_or(self.masked().len())
+    }
+
+    /// Whether the declarations on the line of `at` could be told apart.
+    pub fn clear(&self, at: usize) -> bool {
+        self.spans().clear(self.line_of(at))
+    }
+
+    /// Whether the `name` standing at `at` is a declaration's own: the first
+    /// time its line spells it, unless several are declared there.
+    pub fn declared_at(&self, name: &str, at: usize) -> bool {
+        let line = self.line_of(at);
+        let first = self.symbols.partition_point(|symbol| symbol.line < line);
+        // The key in `{ load: load() }` shares its line with what it is given.
+        let on_line = self.symbols.get(first..).unwrap_or_default().iter();
+        let on_line = on_line
+            .take_while(|symbol| symbol.line == line)
+            .any(|symbol| symbol.name == name && !symbol.kind.is_member());
+        on_line
+            && self.spans().names(at, line).unwrap_or_else(|| {
+                let before = self.masked().get(self.start_of(line)..at);
+                before.is_some_and(|before| find_word(before, name).is_none())
+            })
+    }
+}
+
+fn inline_modules(symbols: &[FileSymbol]) -> Vec<usize> {
+    let inline = |symbol: &FileSymbol| {
+        matches!(symbol.kind, SymbolKind::Module | SymbolKind::Namespace)
+            && symbol.end_line > symbol.line
+    };
+    let placed = symbols.iter().zip(0..);
+    placed
+        .filter_map(|(symbol, at)| inline(symbol).then_some(at))
+        .collect()
 }
 
 /// Kinds whose body is code that runs when they are called.
@@ -296,7 +355,7 @@ pub(super) fn runs(kind: SymbolKind) -> bool {
 }
 
 /// Kinds a call can sit in outside any function.
-fn holds(kind: SymbolKind) -> bool {
+pub(super) fn holds(kind: SymbolKind) -> bool {
     matches!(
         kind,
         SymbolKind::Const | SymbolKind::Variable | SymbolKind::Class | SymbolKind::Struct
@@ -357,6 +416,11 @@ impl<'a> Sources<'a> {
         self.budget.expired()
     }
 
+    /// The clock of the trace, for work that looks at it itself.
+    pub fn budget(&self) -> &'a Budget {
+        self.budget
+    }
+
     /// The file, or `None` when it could not be read.
     pub fn get(&mut self, file: i64) -> Result<Option<Rc<Source>>> {
         if !self.known.contains_key(&file) {
@@ -371,12 +435,16 @@ impl<'a> Sources<'a> {
             return Ok(None);
         };
         let Fresh { path, test, text } = *read;
+        let symbols = self.symbols(file)?;
         let source = Rc::new(Source {
             id: file,
             grammar: text.grammar,
             path: Rc::from(path),
             test,
-            symbols: self.symbols(file)?,
+            inline: inline_modules(&symbols),
+            by_id: symbols.iter().zip(0..).map(|(s, at)| (s.id, at)).collect(),
+            spans: OnceCell::new(),
+            symbols,
             text,
         });
         self.known.insert(file, Slot::Whole(Rc::clone(&source)));
@@ -465,7 +533,7 @@ impl<'a> Sources<'a> {
             let text = match text {
                 Fetched::Text(text, idle) => {
                     unused.insert(wanted.id, idle);
-                    text
+                    *text
                 }
                 Fetched::Unreadable => {
                     self.reads.unreadable += 1;
@@ -518,7 +586,7 @@ impl<'a> Sources<'a> {
 
 enum Fetched {
     /// With the names asked about that it does not use.
-    Text(Text, Vec<String>),
+    Text(Box<Text>, Vec<String>),
     Unreadable,
     OutOfTime,
 }
@@ -545,14 +613,20 @@ fn read_all(
         let handles: Vec<_> = (0..readers)
             .map(|_| scope.spawn(move || read_some(root, wanted, used, budget, next)))
             .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or_default())
-            .collect()
+        joined(handles)
     });
     in_order(wanted.len(), parts)
 }
 
+/// What each reader brought back. One that ended early leaves the files it
+/// had taken without an answer, which [`in_order`] counts as unreadable: the
+/// trace then says it is not the whole truth.
+fn joined<T>(readers: Vec<ScopedJoinHandle<'_, Vec<T>>>) -> Vec<Vec<T>> {
+    let ended = readers.into_iter().map(ScopedJoinHandle::join);
+    ended.filter_map(std::result::Result::ok).collect()
+}
+
+/// Every wanted file's own place. One no reader answered for was not read.
 fn in_order(count: usize, parts: Vec<Vec<(usize, Fetched)>>) -> Vec<Fetched> {
     let mut out: Vec<Fetched> = (0..count).map(|_| Fetched::Unreadable).collect();
     for (index, fetched) in parts.into_iter().flatten() {
@@ -593,7 +667,7 @@ fn read_some(
                 text.moved = moved;
                 text.partial = source.prefix_only;
                 let unused = text.look_for(file.names.clone(), used);
-                Fetched::Text(text, unused)
+                Fetched::Text(Box::new(text), unused)
             }
             Ok(GuardedRead::Absent | GuardedRead::Denied | GuardedRead::Refused) | Err(_) => {
                 Fetched::Unreadable
@@ -609,99 +683,25 @@ fn read_some(
     out
 }
 
-/// The import and re-export statements of a file, in order. Each starts a
-/// line and runs to the end of its last bracketed name.
-fn import_spans(grammar: Grammar, masked: &str, starts: &[usize]) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for &start in starts {
-        if out.last().is_some_and(|(_, end)| start < *end) {
-            continue;
-        }
-        let line = masked
-            .get(start..)
-            .and_then(|rest| rest.split('\n').next())
-            .unwrap_or("");
-        let code = line.trim_start();
-        if !imports_names(grammar, code) {
-            continue;
-        }
-        let at = start + (line.len() - code.len());
-        out.push((at, statement_end(grammar, masked, at)));
-    }
-    out
-}
-
-fn imports_names(grammar: Grammar, line: &str) -> bool {
-    let word = &line[..word_end(line, 0)];
-    let after = line[word.len()..].trim_start();
-    match grammar {
-        Grammar::Rust => {
-            let rest = if word == "pub" {
-                let end = (after.starts_with('('))
-                    .then(|| close_of(after, 0))
-                    .flatten()
-                    .map_or(0, |close| close + 1);
-                after[end..].trim_start()
-            } else {
-                line
-            };
-            rest.starts_with("use ") || rest.starts_with("extern crate ")
-        }
-        Grammar::TypeScript | Grammar::JavaScript => match word {
-            "import" => !after.starts_with(['(', '.']),
-            "export" => after.starts_with(['{', '*']) || after.starts_with("type {"),
-            _ => false,
-        },
-        Grammar::Python => matches!(word, "import" | "from"),
-        Grammar::CSharp => word == "using" && !after.starts_with('('),
-        Grammar::Go | Grammar::Java | Grammar::Kotlin => word == "import",
-        _ => false,
-    }
-}
-
-fn statement_end(grammar: Grammar, masked: &str, start: usize) -> usize {
-    let bytes = masked.as_bytes();
-    let mut at = start;
-    while at < bytes.len() {
-        match bytes[at] {
-            b';' => return at + 1,
-            b'\n' if grammar != Grammar::Rust && !continues(grammar, masked, at) => return at,
-            b'{' | b'(' => match close_of(masked, at) {
-                Some(close) => at = close,
-                None => return bytes.len(),
-            },
-            _ => {}
-        }
-        at += 1;
-    }
-    bytes.len()
-}
-
-/// A Python line ending in a backslash, or a JavaScript one ending in a word
-/// that still wants its module, goes on.
-fn continues(grammar: Grammar, masked: &str, newline: usize) -> bool {
-    let before = masked[..newline].trim_end_matches('\r');
-    match grammar {
-        Grammar::Python => before.ends_with('\\'),
-        Grammar::TypeScript | Grammar::JavaScript => {
-            let tail = before.trim_end();
-            tail.ends_with([',', '}']) && !after_newline_starts_statement(masked, newline)
-                || tail
-                    .strip_suffix("from")
-                    .is_some_and(|rest| !rest.ends_with(|c: char| c.is_alphanumeric() || c == '_'))
-        }
-        _ => false,
-    }
-}
-
-fn after_newline_starts_statement(masked: &str, newline: usize) -> bool {
-    let next = masked[newline..].trim_start();
-    !next.starts_with("from")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reader_that_died_leaves_its_files_unread() {
+        let read = |at: usize| (at, Fetched::OutOfTime);
+        let parts = std::thread::scope(|scope| {
+            joined(vec![
+                scope.spawn(|| vec![read(0), read(2)]),
+                scope.spawn(|| panic!("a file no reader survives")),
+            ])
+        });
+        let found = in_order(3, parts);
+        assert!(matches!(
+            found.as_slice(),
+            [Fetched::OutOfTime, Fetched::Unreadable, Fetched::OutOfTime]
+        ));
+    }
 
     #[test]
     fn import_statements_are_found_whole_and_calls_after_them_are_not() {

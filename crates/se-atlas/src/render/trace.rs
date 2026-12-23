@@ -31,14 +31,7 @@ pub fn trace(answer: &Answer<Read<Trace>>, max: usize, surface: Surface) -> Atla
         let shown = Shown {
             value,
             told: !unfollowed(&answer.index),
-            cut_short: answer.index.coverage.reasons.iter().any(|reason| {
-                matches!(
-                    reason,
-                    CoverageReason::TimeLimit
-                        | CoverageReason::ReadFailure
-                        | CoverageReason::ResultLimit
-                )
-            }),
+            so_far: so_far(&answer.index.coverage.reasons, value),
             calls: value.calls.get(..value.calls.len() - cut).unwrap_or(&[]),
             surface,
         };
@@ -62,6 +55,28 @@ pub fn trace(answer: &Answer<Read<Trace>>, max: usize, surface: Surface) -> Atla
     bounded(text(cut), max)
 }
 
+/// What ends a "none found" that is only so far.
+fn so_far(reasons: &[CoverageReason], value: &Trace) -> &'static str {
+    let unread = |reason: &CoverageReason| {
+        matches!(
+            reason,
+            CoverageReason::TimeLimit
+                | CoverageReason::ReadFailure
+                | CoverageReason::ResultLimit
+                | CoverageReason::SourceBytesLimit
+        )
+    };
+    if reasons.iter().any(unread) {
+        " so far: not every file was read"
+    } else if reasons.contains(&CoverageReason::StaleSnapshot) {
+        " so far: the latest edits are not indexed yet"
+    } else if value.unparsed.is_some() {
+        " so far: not every file that holds the name is understood"
+    } else {
+        ""
+    }
+}
+
 fn bounded(text: String, max: usize) -> AtlasResult<String> {
     if text.len() > max {
         return Err(capacity(
@@ -78,8 +93,8 @@ struct Shown<'a> {
     /// Every file followed is of a kind whose calls are followed, so finding
     /// nothing means there is nothing.
     told: bool,
-    /// Files that may hold more calls were left unread.
-    cut_short: bool,
+    /// Why finding nothing does not mean there is nothing, when it does not.
+    so_far: &'static str,
     calls: &'a [TraceCall],
     surface: Surface,
 }
@@ -125,12 +140,16 @@ impl<'a> Shown<'a> {
             );
         }
         let (mut quiet, mut tested) = (Vec::new(), Vec::new());
+        let mut cut = Vec::new();
         let mut branch = Branch::default();
         branch.opened.extend(&end.places);
         let flat = callers && self.flat(end);
         for &root in &end.places {
             if self.under(root, callers).next().is_none() {
-                quiet.push(root);
+                match self.lost(root, callers) {
+                    true => cut.push(root),
+                    false => quiet.push(root),
+                }
                 continue;
             }
             if callers && self.under(root, true).all(|call| self.is_test(call.from)) {
@@ -157,12 +176,9 @@ impl<'a> Shown<'a> {
         };
         let (quiet, untold): (Vec<u32>, Vec<u32>) = quiet.into_iter().partition(known);
         let what = if callers { "callers" } else { "calls" };
-        let so_far = if self.cut_short {
-            " so far: not every file was read"
-        } else {
-            ""
-        };
-        self.quiet(out, &format!("no {what} found{so_far}"), &quiet, end);
+        let none = format!("no {what} found{}", self.so_far);
+        self.quiet(out, &none, &quiet, end);
+        self.quiet(out, &format!("{what} found but cut to fit"), &cut, end);
         let what = if callers {
             "who calls it"
         } else {
@@ -180,11 +196,34 @@ impl<'a> Shown<'a> {
         if callers {
             self.tests(out);
         }
+        self.further(out, end);
+    }
+
+    /// Whether calls of `at` were found and then cut to fit.
+    fn lost(&self, at: u32, callers: bool) -> bool {
+        self.place(at).is_some_and(|place| place.unfollowed)
+            || self.value.calls.iter().any(|call| {
+                let near = if callers { call.to } else { call.from };
+                near == at
+            })
+    }
+
+    /// The end's own functions that did not fit.
+    fn further(&self, out: &mut String, end: &TraceEnd) {
+        if end.omitted > 0 {
+            let s = if end.omitted == 1 { "" } else { "s" };
+            let _ = writeln!(
+                out,
+                "{} further function{s} of {} left out to fit: ask about one of them",
+                end.omitted,
+                escape(&end.name)
+            );
+        }
     }
 
     /// Whether every caller listed calls the one end itself.
     fn flat(&self, end: &TraceEnd) -> bool {
-        let [root] = end.places.as_slice() else {
+        let ([root], 0) = (end.places.as_slice(), end.omitted) else {
             return false;
         };
         let mut listed = self.calls.iter().filter(|call| !self.is_test(call.from));
@@ -332,9 +371,12 @@ impl<'a> Shown<'a> {
     }
 
     fn titled(&self, end: &TraceEnd) -> String {
-        match end.places.as_slice() {
-            [one] => self.at(*one),
-            places => format!("{} ({} functions)", escape(&end.name), places.len()),
+        match (end.places.as_slice(), end.omitted) {
+            ([one], 0) => self.at(*one),
+            (places, omitted) => {
+                let count = places.len() as u64 + u64::from(omitted);
+                format!("{} ({count} functions)", escape(&end.name))
+            }
         }
     }
 
@@ -343,7 +385,7 @@ impl<'a> Shown<'a> {
         let Some(&first) = quiet.first() else {
             return;
         };
-        if end.places.len() == 1 {
+        if end.places.len() == 1 && end.omitted == 0 {
             let entry = self.place(first).map(|place| self.entry(place, first));
             let _ = writeln!(out, "{what}{}", entry.unwrap_or_default());
             return;
@@ -385,6 +427,8 @@ impl<'a> Shown<'a> {
     fn ends(&self, out: &mut String) {
         if let (Some(from), Some(to)) = (&self.value.from, &self.value.to) {
             let _ = writeln!(out, "from {} to {}", self.titled(from), self.titled(to));
+            self.further(out, from);
+            self.further(out, to);
         }
     }
 
@@ -415,7 +459,7 @@ impl<'a> Shown<'a> {
             return;
         }
         if self.told {
-            out.push_str("no way found\n");
+            let _ = writeln!(out, "no way found{}", self.so_far);
         } else {
             let _ = writeln!(
                 out,
@@ -478,6 +522,19 @@ impl<'a> Shown<'a> {
             };
             let s = if ended == 1 { "" } else { "s" };
             let _ = writeln!(out, "{ended} function{s} not followed further: {more}");
+        }
+        if let Some(unparsed) = &value.unparsed {
+            let first = escape(unparsed.first.as_str());
+            let _ = match unparsed.files {
+                1 => writeln!(
+                    out,
+                    "{first} holds these names too, but is minified or not parsed: se atlas refs lists its lines"
+                ),
+                files => writeln!(
+                    out,
+                    "{files} files hold these names too, but are minified or not parsed ({first} first): se atlas refs lists their lines"
+                ),
+            };
         }
         if value.unclear_uses > 0 {
             let _ = writeln!(

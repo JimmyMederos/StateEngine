@@ -1,12 +1,16 @@
 //! What a name means across files: the types in reach of a file, and the
 //! declarations a file offers under a name, its own or passed on from others.
 use super::{
-    defs::Def,
+    defs::{Def, opening},
     imports::Bound,
     resolve::{Code, MAX_PASSES, Reached, package_of},
+    text::{byte_at, close_of},
 };
 use crate::{
-    index::{Result, extract::Grammar},
+    index::{
+        Result,
+        extract::{Grammar, find_word},
+    },
     query::dir_of,
 };
 use std::rc::Rc;
@@ -30,11 +34,8 @@ impl Code<'_> {
         }
         let bound = self.bound(file, name)?;
         let mut found = self.follow(&bound)?;
-        for &glob in self.globs(file)?.iter() {
-            if !found.is_empty() {
-                break;
-            }
-            found = self.passed_on(glob, name)?.to_vec();
+        if found.is_empty() {
+            found = self.all_globbed(file, name)?;
         }
         found.retain(|def| def.is_type());
         if !found.is_empty() {
@@ -67,23 +68,71 @@ impl Code<'_> {
 
     /// What `file` declares as `name`, or passes on from what it imports.
     pub(super) fn passed_on(&mut self, file: i64, name: &str) -> Result<Rc<[Rc<Def>]>> {
-        self.passed_within(file, name, MAX_PASSES)
+        self.passed_within(file, name, MAX_PASSES, true)
     }
 
-    fn passed_within(&mut self, file: i64, name: &str, left: usize) -> Result<Rc<[Rc<Def>]>> {
-        let key = (file, name.to_owned());
+    /// What `file` gets as `name` by importing everything of others.
+    pub(super) fn all_globbed(&mut self, file: i64, name: &str) -> Result<Vec<Rc<Def>>> {
+        self.globbed(file, name, MAX_PASSES + 1, true)
+    }
+
+    /// `inside`: asked for `file` itself or a module it holds, which see what
+    /// it keeps private.
+    fn globbed(
+        &mut self,
+        file: i64,
+        name: &str,
+        left: usize,
+        inside: bool,
+    ) -> Result<Vec<Rc<Def>>> {
+        let mut out: Vec<Rc<Def>> = Vec::new();
+        let globs = self.globs(file)?;
+        let mut parents = 0;
+        for glob in globs.iter().filter(|glob| inside || glob.public) {
+            // A module that several files hold means each one's own.
+            if !out.is_empty() && !(glob.above && parents > 0) {
+                break;
+            }
+            let found = self.passed_within(glob.file, name, left - 1, glob.above)?;
+            parents += usize::from(glob.above && !found.is_empty());
+            for def in found.iter() {
+                if !out.iter().any(|known| known.id == def.id) {
+                    out.push(Rc::clone(def));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn passed_within(
+        &mut self,
+        file: i64,
+        name: &str,
+        left: usize,
+        inside: bool,
+    ) -> Result<Rc<[Rc<Def>]>> {
+        let key = (file, name.to_owned(), inside);
         if let Some(known) = self.passed_on.get(&key) {
             return Ok(Rc::clone(known));
         }
+        if self.sources.expired() {
+            return Ok(Rc::from([]));
+        }
         // Two files passing a name to each other end here.
         self.passed_on.insert(key.clone(), Rc::from([]));
-        let found = self.look_in(file, name, left)?;
+        let found = self.look_in(file, name, left, inside)?;
         let found: Rc<[Rc<Def>]> = found.into();
         self.passed_on.insert(key, Rc::clone(&found));
         Ok(found)
     }
 
-    fn look_in(&mut self, file: i64, name: &str, left: usize) -> Result<Vec<Rc<Def>>> {
+    fn look_in(
+        &mut self,
+        file: i64,
+        name: &str,
+        left: usize,
+        inside: bool,
+    ) -> Result<Vec<Rc<Def>>> {
         let path = self.defs.path(file)?;
         let grammar = Grammar::detect(&path).base();
         let own: Vec<Rc<Def>> = if name == "default" {
@@ -92,7 +141,9 @@ impl Code<'_> {
             let named = self.defs.named(name)?;
             let declared = named.iter().filter(|def| {
                 let same_package = grammar == Grammar::Go && dir_of(&def.path) == dir_of(&path);
-                def.owner.is_none() && (def.file == file || same_package)
+                def.owner.is_none()
+                    && (def.file == file || same_package)
+                    && (inside || !def.keeps_private())
             });
             declared.cloned().collect()
         };
@@ -120,17 +171,27 @@ impl Code<'_> {
                 Bound::Default { file } => (*file, "default"),
                 Bound::Module { .. } | Bound::Outside => continue,
             };
-            out.extend(self.passed_within(from, name, left - 1)?.iter().cloned());
+            out.extend(
+                self.passed_within(from, name, left - 1, true)?
+                    .iter()
+                    .cloned(),
+            );
         }
-        let globs: Rc<[i64]> = match script {
-            true => imports.export_globs.clone().into(),
-            false => self.globs(file)?,
-        };
-        for &from in globs.iter() {
-            if !out.is_empty() || name == "default" {
+        if name == "default" || !out.is_empty() {
+            return Ok(out);
+        }
+        if !script {
+            return self.globbed(file, name, left, inside);
+        }
+        for &from in &imports.export_globs {
+            out.extend(
+                self.passed_within(from, name, left - 1, true)?
+                    .iter()
+                    .cloned(),
+            );
+            if !out.is_empty() {
                 break;
             }
-            out.extend(self.passed_within(from, name, left - 1)?.iter().cloned());
         }
         Ok(out)
     }
@@ -173,21 +234,28 @@ impl Code<'_> {
         Ok(())
     }
 
-    /// The one function with a body that a C or C++ declaration announces,
-    /// or the declaration itself.
+    /// The one function with a body that a C or C++ declaration announces, or
+    /// that a script's overload header is one more signature of; otherwise the
+    /// declaration itself.
     pub(super) fn definition_of(&mut self, def: Rc<Def>) -> Result<Rc<Def>> {
-        let announces = matches!(def.grammar, Grammar::C | Grammar::Cpp) && def.function();
+        let script = super::defs::script(def.grammar);
+        let announces = def.function() && (script || c_family(&def));
         if !announces || self.has_body(&def)? {
             return Ok(def);
         }
         let owner = |def: &Def| def.owner.as_ref().map(|owner| owner.name.clone());
         let mut found = None;
         for other in self.defs.named(&def.name)?.iter() {
-            let same = other.function()
-                && matches!(other.grammar, Grammar::C | Grammar::Cpp)
-                && owner(other) == owner(&def);
-            if same && self.has_body(other)? && found.replace(Rc::clone(other)).is_some() {
+            let same = match script {
+                true => other.file == def.file && other.parent == def.parent,
+                false => c_family(other) && owner(other) == owner(&def),
+            };
+            let defines = same && other.function() && self.has_body(other)?;
+            if defines && found.replace(Rc::clone(other)).is_some() {
                 return Ok(def);
+            }
+            if self.sources.expired() {
+                break;
             }
         }
         Ok(found.unwrap_or(def))
@@ -198,9 +266,47 @@ impl Code<'_> {
             return Ok(false);
         };
         let (start, end) = source.range(def.line, def.end_line);
-        Ok(source
-            .masked()
-            .get(start..end)
-            .is_some_and(|text| text.contains('{')))
+        let text = source.masked().get(start..end).unwrap_or("");
+        Ok(match super::defs::script(def.grammar) {
+            true => script_body(text, &def.name),
+            false => text.contains('{'),
+        })
     }
+}
+
+/// Whether a script function's `text` goes on to a body after its header,
+/// whose own types can be written in the same brackets.
+fn script_body(text: &str, name: &str) -> bool {
+    let Some(open) = opening(text, name) else {
+        return true;
+    };
+    // `name = (..) => ..` has no header without a body.
+    let head = text.get(..open).unwrap_or("");
+    let assigned = head.contains('=') && find_word(head, "function").is_none();
+    let Some(close) = close_of(text, open).filter(|_| !assigned) else {
+        return true;
+    };
+    let mut at = close + 1;
+    let mut before = b')';
+    while at < text.len() {
+        let byte = byte_at(text, at);
+        match byte {
+            b'{' if !matches!(before, b':' | b'|' | b'&' | b'<' | b',') => return true,
+            b'{' | b'(' | b'[' => match close_of(text, at) {
+                Some(close) => at = close,
+                None => return true,
+            },
+            b';' => return false,
+            _ => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            before = byte;
+        }
+        at += 1;
+    }
+    false
+}
+
+fn c_family(def: &Def) -> bool {
+    matches!(def.grammar, Grammar::C | Grammar::Cpp)
 }

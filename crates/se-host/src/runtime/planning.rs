@@ -34,10 +34,13 @@ impl Planner {
         }
     }
     /// Calls that wait or write before they plan, so must hold no store read:
-    /// one that settles expired external leases first, and a question about an
-    /// index that is only just starting.
+    /// one that settles expired external leases first, a call trace waiting its
+    /// turn, and a question about an index that is only just starting.
     pub(super) fn defers(&self, call: &HostedCall) -> bool {
         use se_core::ops::AnyOp;
+        if super::long_read::is_long(&call.input) {
+            return true;
+        }
         match (&call.input, &call.admission.scope) {
             (HostedInput::Operation(AnyOp::ProjectStatus(_) | AnyOp::AgentShow(_)), _) => {
                 super::start::now_unix_micros()

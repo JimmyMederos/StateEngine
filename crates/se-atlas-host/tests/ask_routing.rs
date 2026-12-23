@@ -107,6 +107,11 @@ fn each_question_is_answered_in_the_form_it_reads_as() -> TestResult {
             ReadAs::CallPath,
             "read_header(\"a\")",
         ),
+        (
+            "Store::open to read_header",
+            ReadAs::CallPath,
+            "read_header(path)",
+        ),
         ("who calls first?", ReadAs::Name, "pub fn first()"),
         ("who calls Store?", ReadAs::Name, "pub struct Store;"),
         ("from first to second", ReadAs::Description, "src/uses.rs"),
@@ -220,10 +225,15 @@ fn a_name_with_its_scope_or_marks_is_a_name() -> TestResult {
     }
     // The wrong scope is said to be wrong, and what is there is shown.
     let shown = text(&live, &["g:AlignText"])?;
-    assert!(shown.contains("no such name in that scope"), "{shown}");
+    let missed = "no definition of `g:AlignText` here";
+    assert!(shown.contains(missed), "{shown}");
+    assert!(
+        shown.contains("searched the files for its last part"),
+        "{shown}"
+    );
     assert!(shown.contains("s:AlignText"), "{shown}");
     let shown = text(&live, &["qqz::wwkkxx"])?;
-    assert!(shown.contains("no such name, path or text"), "{shown}");
+    assert!(shown.contains("no file or text has it either"), "{shown}");
     Ok(())
 }
 
@@ -246,13 +256,20 @@ fn an_unknown_name_is_searched_for_in_the_same_call() -> TestResult {
     assert_eq!(found.answers[0].read_as, ReadAs::UnknownName);
     let shown = text(&live, &["read_haeder"])?;
     assert!(
-        shown.starts_with("[read as: no such name or path; searched"),
+        shown.starts_with("[no definition of `read_haeder` here; close names: read_header; searched the files for it]\n"),
         "{shown}"
     );
     assert!(shown.contains("read_header"), "{shown}");
     let shown = text(&live, &["zz_nothing_like_it"])?;
     assert!(
-        shown.starts_with("[read as: no such name, path or text]"),
+        shown.starts_with(
+            "[no definition of `zz_nothing_like_it` here; no file or text has it either]\n"
+        ),
+        "{shown}"
+    );
+    let shown = text(&live, &["src/nowhere.rs"])?;
+    assert!(
+        shown.starts_with("[no file `src/nowhere.rs` here"),
         "{shown}"
     );
     // Text that is nowhere as written is looked for by its words.
@@ -274,8 +291,9 @@ fn several_questions_share_one_answer_and_one_failure_hides_none() -> TestResult
     ] {
         assert!(shown.contains(heading), "{heading} is missing:\n{shown}");
     }
-    let private = shown.split("## .env [name]").nth(1).unwrap_or_default();
-    assert!(private.starts_with("\nno answer: "), "{shown}");
+    let private = shown.split("## .env [file]").nth(1).unwrap_or_default();
+    let said = "\nunknown: .env is private; Atlas never opens it\n## ";
+    assert!(private.starts_with(said), "{shown}");
     assert_eq!(shown.matches("\nindex: ").count(), 1, "{shown}");
     let output = run(&live, input(&asked, AtlasFormat::Compact)?)?;
     assert_eq!(output.atlas_exit(false), Some(0));
@@ -338,5 +356,76 @@ fn several_json_answers_stay_inside_the_byte_budget() -> TestResult {
     let kept = |a: &&se_core::ops::AskAnswer| !matches!(a.reply, AskReply::Refused(_));
     assert_eq!(found.value.answers.len(), 5);
     assert!(found.value.answers.iter().filter(kept).count() >= 1);
+    let refused = found.value.answers.iter().find_map(|a| match &a.reply {
+        AskReply::Refused(error) => Some(error),
+        _ => None,
+    });
+    let refused = refused.ok_or("nothing was left out")?;
+    let next = refused.remedy(&se_types::RenderCx::default())?.text;
+    let refused = format!("{refused}; {next}");
+    assert!(
+        refused.contains("larger than allowed") && refused.contains("--budget"),
+        "says that it is about size, and what to do: {refused}"
+    );
+    Ok(())
+}
+
+/// Protects: an answer that shows every use does not send the reader back for
+/// files that only reach the name through those uses; one that was cut does.
+#[test]
+fn only_a_cut_answer_names_the_impact_section() -> TestResult {
+    let live = LiveRoot::start(
+        "ask-hint",
+        &[
+            ("src/lib.rs", "pub mod base;\npub mod mid;\npub mod top;\n"),
+            ("src/base.rs", "pub fn level() -> u8 {\n    1\n}\n"),
+            (
+                "src/mid.rs",
+                "use crate::base::level;\n\npub fn middle() -> u8 {\n    level()\n}\n\npub fn again() -> u8 {\n    level()\n}\n",
+            ),
+            (
+                "src/top.rs",
+                "use crate::mid::middle;\n\npub fn upper() -> u8 {\n    middle()\n}\n",
+            ),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let whole = text(&live, &["level"])?;
+    assert!(whole.contains("src/mid.rs"), "{whole}");
+    assert!(!whole.contains("--section impact"), "{whole}");
+    let mut one_row = input(&["level"], AtlasFormat::Compact)?;
+    one_row.options.limit = Some(1);
+    let cut = compact(&run(&live, one_row)?, 16384 - 256, false, Surface::Cli)?;
+    let cut = cut.ok_or("no compact text")?;
+    assert!(cut.contains("--section impact"), "{cut}");
+    Ok(())
+}
+
+/// Protects: a description asked as a question gets the same short page of
+/// guesses as find gives, unless the call names a page size.
+#[test]
+fn a_description_gets_as_few_guesses_as_find_gives() -> TestResult {
+    let shop = |n: usize| {
+        format!(
+            "pub struct Shop{n};\n\nimpl Shop{n} {{\n    /// Work out the discount a loyal customer gets on an order.\n    pub fn price{n}(&self) -> u32 {{\n        {n}\n    }}\n}}\n"
+        )
+    };
+    let shops: Vec<(String, String)> = (1..=14)
+        .map(|n| (format!("src/shop{n}.rs"), shop(n)))
+        .collect();
+    let files: Vec<(&str, &str)> = shops
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let live = LiveRoot::start("ask-guesses", &files)?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let asked = "discount for a loyal customer order";
+    let shown = text(&live, &[asked])?;
+    assert_eq!(shown.matches(" · guess: ").count(), 8, "{shown}");
+    let mut named = input(&[asked], AtlasFormat::Compact)?;
+    named.options.limit = Some(12);
+    let shown = compact(&run(&live, named)?, 16384 - 256, false, Surface::Cli)?;
+    let shown = shown.ok_or("no compact text")?;
+    assert_eq!(shown.matches(" · guess: ").count(), 12, "{shown}");
     Ok(())
 }

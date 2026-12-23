@@ -328,7 +328,7 @@ fn custody_and_policy_refuse_links_and_private_files_while_indexing_code() -> Te
             .outline(&outline_query(private)?, &DenyAllRecords)?;
         match out.data {
             Read::Unknown { what } => assert!(
-                what.contains("private file"),
+                what.contains("is private; Atlas never opens it"),
                 "expected private-file refusal for {private}, got: {what}"
             ),
             other => return Err(format!("expected refusal for {private}, got {other:?}").into()),

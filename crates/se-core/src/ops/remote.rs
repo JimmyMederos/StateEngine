@@ -1,7 +1,11 @@
 //! Closed source-client commands. Remote targets never select a local project.
 use super::inputs::{Validate, bounded};
 use schemars::JsonSchema;
-use se_types::{Result, SeError, remote::*};
+use se_types::{
+    Result, SeError,
+    code::{AtlasText as _, QueryText},
+    remote::*,
+};
 use serde::{Deserialize, Serialize};
 
 pub fn validate_alias(host: &str) -> Result<()> {
@@ -214,7 +218,7 @@ pub fn remote_atlas_read(query: &RemoteAtlasQuery) -> Result<super::AtlasRead> {
         }),
         RemoteAtlasQuery::Outline { path, options } => {
             super::AtlasRead::Outline(super::AtlasOutline {
-                path: path.clone(),
+                path: QueryText::new(path.as_str())?,
                 options: super::AtlasOptions::from(options),
             })
         }

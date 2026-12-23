@@ -372,6 +372,14 @@ impl AnyOp {
             )
             || matches!(self, Self::ConfigGet(input) if input.key.starts_with("delegation."))
     }
+    /// Reads that can keep a host job for most of a second: questions about
+    /// calls, which are worked out from source when asked.
+    pub fn is_long_read(&self) -> bool {
+        matches!(
+            self,
+            Self::AtlasTrace(_) | Self::AtlasCallers(_) | Self::AtlasCalls(_)
+        ) || matches!(self, Self::AtlasAsk(input) if input.follows_calls())
+    }
     /// The Chief of Staff's operations the host runs on attached projects.
     pub fn is_chief_routed(&self) -> bool {
         self.chief_route().is_some()

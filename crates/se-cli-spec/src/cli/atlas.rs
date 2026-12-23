@@ -129,8 +129,7 @@ fn scoped(c: Command) -> Command {
         ),
     )
 }
-const TARGET: &str =
-    "A symbol name, path::name, path or path:line; --file or --symbol-id reads it as that";
+const TARGET: &str = "A symbol name, path::name, path or path:line, where the end of a path is enough; --file or --symbol-id reads it as that";
 fn targeted(c: Command) -> Command {
     c.arg(positional("target", 1, false).help(TARGET))
         .arg(value("path").help("File that defines the symbol, or holds the --line position"))
@@ -201,8 +200,16 @@ fn hops(m: &ArgMatches) -> Result<Option<u8>> {
 }
 /// One end of a trace: a path, `path:line` or a name.
 fn end(m: &ArgMatches, id: &str) -> Result<Option<Box<AtlasTarget>>> {
-    let end = AtlasTarget::Auto(QueryText::new(required(m, id)?)?);
-    Ok(Some(Box::new(end)))
+    let Some(end) = text(m, id) else {
+        return Err(SeError::new(Detail::UsageMissingArgument(
+            details::UsageMissingArgument {
+                command: "se atlas trace".into(),
+                argument: "two ends, FROM and TO".into(),
+            },
+        ))
+        .advise("For one end, `se atlas callers NAME` lists who calls it and `se atlas calls NAME` what it calls."));
+    };
+    Ok(Some(Box::new(AtlasTarget::Auto(QueryText::new(end)?))))
 }
 fn decode_trace(name: &str, m: &ArgMatches, options: AtlasOptions) -> Result<AnyOp> {
     Ok(match name {
@@ -349,11 +356,11 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
             } else {
                 "Show declarations and project records linked to this file"
             })
-            .arg(positional("path", 1, true).help("Registered relative path of the file")),
+            .arg(positional("path", 1, true).help("The file: its path, the end of it, or a name it declares")),
         "atlas.trace" => c
             .about("Show the shortest call paths from one function to another")
             .arg(positional("from", 1, true).help(TRACED))
-            .arg(positional("to", 2, true).help("Where the calls should end, spelled the same ways")),
+            .arg(positional("to", 2, false).help("Where the calls should end, spelled the same ways")),
         "atlas.callers" => traced(c, "Show who calls a function and who calls them, with entry points and tests"),
         "atlas.calls" => traced(c, "Show what a function calls and where each is defined"),
         _ => c,
@@ -462,6 +469,7 @@ fn target(m: &ArgMatches) -> Result<AtlasTarget> {
             "Atlas target",
             "a symbol name, --file path, or --path FILE --line N",
         )
+        .advise("Name what to look up, e.g. `se atlas refs Store::open`.")
     })?;
     if flag(m, "file") {
         return Ok(AtlasTarget::File(RelativePath::new(value)?));
@@ -595,7 +603,7 @@ pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -
             })
         }
         "atlas.outline" => AnyOp::AtlasOutline(AtlasOutline {
-            path: RelativePath::new(required(m, "path")?)?,
+            path: QueryText::new(required(m, "path")?)?,
             options,
         }),
         "atlas.trace" | "atlas.callers" | "atlas.calls" => decode_trace(name, m, options)?,

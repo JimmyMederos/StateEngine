@@ -178,3 +178,32 @@ fn a_kind_of_file_whose_calls_are_not_followed_never_reads_as_unused() -> TestRe
     assert!(complete, "{text}");
     live.stop(STOP_TIMEOUT)
 }
+
+/// Whoever wrote the code wrote these names; an error shows their marks.
+#[test]
+fn an_error_never_repeats_a_mark_that_reorders_text() -> TestResult {
+    let mut live = LiveRoot::start(
+        "trace-marks",
+        &[
+            ("src/main.rs", "fn main() {}\nfn hello() {}\n"),
+            ("a.toml", "[one]\n\"key\u{202e}gnp\" = 1\n"),
+            ("w/hello\u{202e}.rs", "pub fn other() {}\n"),
+        ],
+    )?;
+    let root = live.root()?;
+    let _ = wait_current(root, SETTLE_TIMEOUT)?;
+    for (from, to) in [
+        (None, Some("a.toml:2")),
+        (Some("main"), Some("a.toml:2")),
+        (Some("main"), Some("w/hello.rs")),
+        (Some("main"), Some("helo\u{202e}")),
+        (None, Some("w/hello\u{202e}")),
+    ] {
+        let told = match root.trace(&query(from, to, 8_192)?) {
+            Ok(answer) => render::trace(&answer, 8_192, Surface::Tool)?,
+            Err(error) => error.to_string(),
+        };
+        assert!(!told.contains('\u{202e}'), "{from:?} {to:?}: {told:?}");
+    }
+    live.stop(STOP_TIMEOUT)
+}

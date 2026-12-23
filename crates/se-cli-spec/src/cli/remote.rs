@@ -1,4 +1,5 @@
 use super::*;
+use se_types::code::{AtlasText as _, RelativePath};
 use se_types::remote::*;
 const ATLAS_SUBCOMMANDS: &[(&str, &str)] = &[
     ("find", "atlas.find"),
@@ -380,7 +381,7 @@ fn decode_atlas(path: &[String], json: bool, m: &ArgMatches) -> Result<AnyOp> {
             options: RemoteAtlasOptions::from(&v.options),
         },
         AnyOp::AtlasOutline(v) => RemoteAtlasQuery::Outline {
-            path: v.path,
+            path: RelativePath::new(v.path.as_str())?,
             options: RemoteAtlasOptions::from(&v.options),
         },
         AnyOp::AtlasMap(v) => RemoteAtlasQuery::Map {

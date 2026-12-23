@@ -118,7 +118,8 @@ pub(crate) fn check_scope(scope: &SearchScope) -> Result<()> {
         return Err(SeError::invalid(
             "language",
             "a language Atlas reads, such as rust, ruby or cpp",
-        ));
+        )
+        .advise("Name one of those, or leave it out to search every language."));
     }
     Ok(())
 }
@@ -194,6 +195,7 @@ pub(crate) mod cursor {
             "Atlas cursor",
             "a cursor this query returned; repeat the query without it",
         )
+        .advise("Ask again without it; a cursor fits only the question that printed it.")
     }
 }
 

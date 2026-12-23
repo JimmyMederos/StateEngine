@@ -56,38 +56,19 @@ impl Code<'_> {
         if def.exported & 2 == 0 || !script(def.grammar) {
             return Ok(Vec::new());
         }
-        let stem = |path: &str| {
-            let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
-            let stem = file.split('.').next().unwrap_or(file);
-            match stem {
-                "index" => dir.rsplit('/').next().unwrap_or(dir).to_owned(),
-                stem => stem.to_owned(),
-            }
-        };
-        let own = stem(&def.path);
-        // An import the index could not place may still reach this file.
         let mut select = self.snapshot.connection().prepare_cached(
-            "SELECT file, spelling, target_file, reexport, reexport_names FROM imp
-             WHERE target_file=?1
-             UNION ALL
-             SELECT file, spelling, target_file, reexport, reexport_names FROM imp
-             WHERE target_file IS NULL AND spelling LIKE '%' || ?2 || '%'",
+            "SELECT file, reexport, reexport_names FROM imp WHERE target_file=?1",
         )?;
-        let rows = select.query_map(rusqlite::params![def.file, own], |row| {
+        let rows = select.query_map([def.file], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, bool>(3)?,
-                row.get::<_, Option<String>>(4)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, Option<String>>(2)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (file, spelling, target, reexport, names) = row?;
-            if target.is_none() && stem(&spelling) != own {
-                continue;
-            }
+            let (file, reexport, names) = row?;
             let spec = ReexportSpec::decode(reexport, names.as_deref());
             let default = |(name, _): &&(String, String)| name == "default";
             let locals = spec.import_aliases.iter().filter(default);

@@ -14,6 +14,7 @@ use super::{
     lex, markup,
     members::{angle_after, entries_of},
     python, rust,
+    tokens::is_name_char,
 };
 pub(crate) use super::{
     kind::SymbolKind,
@@ -126,6 +127,7 @@ struct BraceScan<'a, 'b> {
     grammar: Grammar,
     text: &'a str,
     masked: &'a str,
+    lists: js_ts::type_args::Lists<'a>,
     classify: Classify,
     builder: &'b mut Builder<'a>,
     stack: Vec<Frame>,
@@ -158,6 +160,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             grammar,
             text,
             masked,
+            lists: js_ts::type_args::Lists::new(masked),
             classify,
             builder,
             stack: Vec::new(),
@@ -334,7 +337,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     /// Where `i` stands to the `<...>` type lists of the header in progress.
     fn type_list(&self, i: usize) -> js_ts::type_args::Position {
         if self.type_lists() {
-            js_ts::type_args::position(self.masked, self.header_start, i)
+            self.lists.position(self.header_start, i)
         } else {
             js_ts::type_args::Position::Outside
         }
@@ -348,8 +351,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     /// holds a type list may run longer than any other.
     fn too_long(&self, lines: u32, start: usize, at: usize) -> bool {
         lines > MAX_TYPED_HEADER_LINES
-            || lines > MAX_HEADER_LINES
-                && !(self.type_lists() && js_ts::type_args::holds_list(self.masked, start, at))
+            || lines > MAX_HEADER_LINES && !(self.type_lists() && self.lists.any(start, at))
     }
 
     fn open_block(&mut self, i: usize) {
@@ -665,6 +667,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             || (last == b'/'
                 && self.javascript()
                 && lex::closes_regex(self.text, self.masked, end))
+            || (last == b'>' && self.javascript() && lex::ends_element(header))
             || is_postfix_end(header.as_bytes(), self.type_lists());
         (!closed && b",([{=+-*/%|&.<>:?!^~\\".contains(&last)) || b"{.)]?:=,|&".contains(&next)
     }
@@ -684,7 +687,7 @@ fn is_postfix_end(bytes: &[u8], type_lists: bool) -> bool {
             !prev.is_ascii_whitespace() && !b",([{=+-*/%|&.<>:?!^~;".contains(prev)
         }
         [.., prev, b'!'] if type_lists => {
-            prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'$' | b')' | b']')
+            super::declared::ident_byte(*prev) || matches!(prev, b')' | b']')
         }
         _ => false,
     }
@@ -694,7 +697,7 @@ fn is_postfix_end(bytes: &[u8], type_lists: bool) -> bool {
 pub(crate) fn ident(text: &str) -> &str {
     let end = text
         .char_indices()
-        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_' || *c == '$'))
+        .find(|(_, c)| !is_name_char(*c))
         .map_or(text.len(), |(at, _)| at);
     &text[..end]
 }
@@ -704,10 +707,7 @@ pub(crate) fn ident(text: &str) -> &str {
 /// `enumerable`).
 pub(crate) fn keyword<'t>(text: &'t str, word: &str) -> Option<&'t str> {
     let rest = text.strip_prefix(word)?;
-    let continues = rest
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    let continues = rest.chars().next().is_some_and(is_name_char);
     (!continues).then_some(rest)
 }
 

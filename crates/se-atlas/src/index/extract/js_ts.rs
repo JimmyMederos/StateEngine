@@ -2,6 +2,8 @@
 //! interfaces, type aliases, enums, namespaces, and arrow functions bound to
 //! `const`/`let`/`var`.
 pub(super) mod members;
+pub(crate) mod projects;
+mod settings;
 pub(super) mod type_args;
 
 use super::outline::{Decl, Scope, SymbolKind, find_word, ident, keyword, skip_group};
@@ -241,7 +243,7 @@ pub(crate) struct DynamicCall<'t> {
 pub(crate) fn js_dynamic_calls<'t>(raw: &'t str, masked: &str) -> Vec<DynamicCall<'t>> {
     let mut out = Vec::new();
     let bytes = masked.as_bytes();
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let ident = super::declared::ident_byte;
     for call in ["require", "import"] {
         for (at, _) in masked.match_indices(call) {
             let prev_b = at.checked_sub(1).map(|p| bytes[p]);
@@ -303,7 +305,7 @@ fn parse_js_dynamic_binding(
         } else if let Some(rest) = before.strip_suffix("await").filter(|r| {
             r.as_bytes()
                 .last()
-                .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$'))
+                .is_none_or(|b| !super::declared::ident_byte(*b))
         }) {
             before = rest.trim_end();
         } else {
@@ -683,8 +685,8 @@ fn dot_default_offset(masked: &str, pos: usize) -> Option<usize> {
         return None;
     }
     let end = pos + "default".len();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-    if bytes.get(end).copied().is_some_and(is_ident) {
+    let ends_later = super::declared::ident_byte;
+    if bytes.get(end).copied().is_some_and(ends_later) {
         return None;
     }
     Some(pos)

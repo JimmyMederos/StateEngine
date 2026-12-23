@@ -39,10 +39,10 @@ impl Questions {
             _ => texts,
         };
         if texts.is_empty() || texts.len() > ASK_QUESTIONS {
-            return Err(SeError::invalid(
-                "Atlas questions",
-                "1 to 8 questions in one call; ask the rest in another",
-            ));
+            return Err(
+                SeError::invalid("Atlas questions", "1 to 8 questions in one call")
+                    .advise("Ask the rest in another call."),
+            );
         }
         Ok(Self(
             texts
@@ -93,6 +93,12 @@ impl JsonSchema for Questions {
 }
 
 impl AtlasAsk {
+    /// Whether any of the questions is about calls.
+    pub fn follows_calls(&self) -> bool {
+        let mut questions = self.query.as_slice().iter();
+        questions.any(|question| reading::calls(question.as_str()).is_some())
+    }
+
     /// Each question as it reads, in order.
     pub fn readings(&self) -> impl Iterator<Item = (&QueryText, Reading)> {
         self.query
@@ -130,13 +136,15 @@ impl Validate for AtlasAsk {
             return Err(SeError::invalid(
                 "Atlas cursor with several questions",
                 "the one question whose more: line printed the cursor",
-            ));
+            )
+            .advise("Ask that question alone with its cursor."));
         }
         if !(INSPECT_MIN_BYTES..=ATLAS_MAX_BYTES).contains(&self.options.byte_budget) {
             return Err(SeError::invalid(
                 "Atlas byte_budget",
                 "8192..262144 UTF-8 bytes, shared by every question",
-            ));
+            )
+            .advise(super::LEAVE_OUT));
         }
         self.options.budget(ATLAS_OUTLINE_PAGE).map(|_| ())
     }
@@ -152,7 +160,21 @@ pub struct AtlasAskOutput {
 pub struct AskAnswer {
     pub question: QueryText,
     pub read_as: ReadAs,
+    /// The name or path the index does not have, when it was searched for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Missing>,
     pub reply: AskReply,
+}
+
+/// A name or path nothing in the index has.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Missing {
+    pub name: String,
+    /// The one file it was looked for in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The nearest spellings the index does have.
+    pub close: Vec<String>,
 }
 
 /// What a question was taken for once the index was asked.
@@ -167,12 +189,19 @@ pub enum ReadAs {
     Description,
     /// Part of a path that several files share.
     Files,
+    /// A folder, answered with the files in it.
+    Folder,
     /// The file that declares a name asked in the same call, so the name was
     /// looked up in it; the file itself is not described.
     DefinesName,
-    /// It looks like a name or path the index does not have, so it was
-    /// searched for instead.
+    /// A name the file given with it does not declare, but another one does.
+    Elsewhere,
+    /// It looks like a name the index does not have, so it was searched for
+    /// instead.
     UnknownName,
+    /// It looks like a path the index does not have, so it was searched for
+    /// instead.
+    UnknownPath,
     /// A name nothing declares or mentions in the scope it was given, so its
     /// last part was searched for.
     UnknownScope,

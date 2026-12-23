@@ -115,11 +115,12 @@ pub(crate) fn parse_cargo_toml(manifest_path: &str, bytes: &[u8]) -> Option<Carg
     })
 }
 
-/// Canonical BLAKE3 digest of all parsed Cargo and Go manifest mappings.
+/// The start of a canonical BLAKE3 digest: all parsed Cargo and Go manifest
+/// mappings.
 pub(crate) fn digest(
     manifest_crates: &std::collections::HashMap<String, CargoCrate>,
     go_modules: &std::collections::HashMap<String, (String, String)>,
-) -> [u8; 32] {
+) -> blake3::Hasher {
     let mut hasher = blake3::Hasher::new();
     let mut crates: Vec<(&str, &CargoCrate)> = manifest_crates
         .iter()
@@ -151,7 +152,7 @@ pub(crate) fn digest(
         hasher.update(dir.as_bytes());
         hasher.update(b"\0");
     }
-    *hasher.finalize().as_bytes()
+    hasher
 }
 
 fn strip_go_comment(line: &str) -> &str {

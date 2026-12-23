@@ -174,11 +174,15 @@ pub(crate) async fn run(
     let generation = context.generation;
     let planning_context = context.clone();
     let plan_deadline = deadline.clone();
+    let long_read = super::long_read::is_long(&admitted.input);
+    // Dropped with this future when the caller leaves, which ends the read.
+    let turn = super::long_read::turn(&context.blocking, long_read, &deadline).await?;
+    let (_waiting, turn) = turn.unzip();
     let (prepared, planning) =
         timings::blocking(&context.blocking, Mode::Finite, &deadline, move || {
             let planner = super::planning::Planner::new(&planning_context);
             let phase = checked_pooled_phase(&reader, generation)?;
-            planner.prepare(phase, admitted, plan_deadline)
+            super::long_read::run(turn, || planner.prepare(phase, admitted, plan_deadline))
         })
         .await?;
     prepared

@@ -8,9 +8,13 @@ use crate::{
     atlas_runtime::{read_port::AtlasOwnerPort, record_fence::RecordFeedTicket},
     delegate_worktree::{agent, own_root},
 };
+use se_atlas::contained::contained;
 use se_core::ops::{AtlasAugment, AtlasHookOutput, AtlasHookTarget};
 use se_store::{Admission, Scope, Snapshot};
 use se_types::{AgentId, Result, code::*};
+
+/// What an error calls the read a hook makes.
+const HINT: &str = "a hint beside an edit or a search";
 
 pub fn owner_augment<R: Snapshot>(
     owner: &AtlasOwnerPort,
@@ -41,9 +45,8 @@ pub fn owner_augment_for<R: Snapshot>(
     };
     // An uncertain index/authority/IO/deadline is no augmentation, never a block.
     // Public Atlas operations retain these errors; this private hint is optional.
-    let text = augment_v5(owner, ticket, input, read, admission, editor, end)
-        .ok()
-        .flatten();
+    let hint = || augment_v5(owner, ticket, input, read, admission, editor, end);
+    let text = contained(HINT, hint, |_| ()).ok().flatten();
     Ok(AtlasHookOutput {
         stdout: text
             .filter(|_| std::time::Instant::now() < end)
@@ -80,7 +83,7 @@ fn augment_v5<R: Snapshot>(
         if let Some(path) = relative(&engine, &path.to_local()?) {
             // An unreadable name leaves the agent's ID to speak for it.
             let name = crate::records::author_name(read, editor).unwrap_or(None);
-            engine.expect_edit(&path, editor, name)?;
+            engine.contained(HINT, || engine.expect_edit(&path, editor, name))?;
         }
     }
     let summary = owner.summary(project, root)?;
@@ -91,7 +94,7 @@ fn augment_v5<R: Snapshot>(
     let counted = owner.records.is_root_current(project, &summary, ticket)?;
     let engine = owner.engine(project, root)?;
     let hook = HookRead::new(principal(admission)?, end).for_editor(editor.cloned());
-    match &input.target {
+    engine.contained(HINT, || match &input.target {
         AtlasHookTarget::Symbol(name) => symbol(&engine, name.as_str(), counted, &hook),
         AtlasHookTarget::File(path) => outline(&engine, &path.to_local()?, counted, &hook),
         AtlasHookTarget::Edit(path) => {
@@ -105,7 +108,7 @@ fn augment_v5<R: Snapshot>(
             };
             Ok(edit::heads_up(&found, counted, now).and_then(|t| encode(&t)))
         }
-    }
+    })
 }
 
 fn encode(text: &str) -> Option<String> {

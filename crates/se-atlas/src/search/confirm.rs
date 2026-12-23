@@ -11,7 +11,10 @@ use crate::index::{
     IndexError, Result,
     custody::{GuardedRead, IndexSourceRoot},
     decode,
-    extract::{Grammar, char_prefix, lex, tokens::boundary},
+    extract::{
+        Grammar, char_prefix, lex,
+        tokens::{boundary, in_part},
+    },
 };
 use crate::search::{SearchOutcome, rank::TermHit};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -122,7 +125,7 @@ impl LineText {
         let text = &self.original;
         let splits = |left: usize| {
             let (previous, current) = (text[left], text[left + 1]);
-            !(previous.is_alphanumeric() && current.is_alphanumeric())
+            !(in_part(previous) && in_part(current))
                 || boundary(previous, current, text.get(left + 2).copied())
         };
         (start == 0 || splits(start - 1)) && (end >= text.len() || splits(end - 1))

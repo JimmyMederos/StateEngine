@@ -89,7 +89,9 @@ impl Store {
         match root.read_guarded_file(path)? {
             GuardedRead::Source(source) => {
                 resolver.insert(path);
-                if resolver.observe_manifest(path, &source.bytes) {
+                let mut changed = resolver.observe_manifest(path, &source.bytes);
+                changed |= path.ends_with(".json") && resolver.follow_settings(root);
+                if changed {
                     self.relink.removed = true;
                 }
                 self.update_file(resolver, path, &source)

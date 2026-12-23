@@ -21,6 +21,8 @@ mod paths;
 mod python;
 pub(crate) mod reexport;
 pub(crate) mod rust;
+pub(crate) mod rust_mods;
+mod stretches;
 mod symbols;
 pub mod tokens;
 
@@ -235,6 +237,21 @@ pub(crate) enum Grammar {
 const SAMPLES: &str = "in example sample dist template orig bak default flow";
 
 impl Grammar {
+    /// Whether `a-b` is one name here rather than a subtraction. Prose,
+    /// templates and files that carry other languages may hold either, so
+    /// their words are listed as if it were not.
+    fn dashed_names(self) -> bool {
+        match self {
+            Self::Shell | Self::Makefile | Self::Dockerfile => true,
+            Self::Toml | Self::Yaml | Self::Json => true,
+            Self::Listed(spec) => {
+                let mixed = generic::listed("jinja handlebars pug", spec.tag);
+                spec.role == generic::Role::Data || spec.name_chars.contains('-') && !mixed
+            }
+            _ => false,
+        }
+    }
+
     /// The language a path alone suggests.
     pub(crate) fn detect(path: &str) -> Self {
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -484,7 +501,9 @@ fn extract_guarded(path: &str, bytes: &[u8], prefix_only: bool) -> Extracted {
     let Some(text) = decode::text(bytes) else {
         return shell(grammar, bytes, flags::BINARY, counts);
     };
-    let missed = tokens::tokenize_bounded(&text, &mut counts, MAX_UNIQUE_TOKENS);
+    let grammar = generic::by_text(path, grammar, &text);
+    let dashed = grammar.dashed_names();
+    let missed = tokens::tokenize_bounded(&text, &mut counts, MAX_UNIQUE_TOKENS, dashed);
     let mut flags = 0;
     if missed.long {
         flags |= flags::LONG_TOKENS;
@@ -492,7 +511,6 @@ fn extract_guarded(path: &str, bytes: &[u8], prefix_only: bool) -> Extracted {
     if prefix_only || missed.distinct {
         flags |= flags::TRUNCATED;
     }
-    let grammar = generic::by_text(path, grammar, &text);
     if minified(&text) {
         return shell(grammar, bytes, flags | flags::MINIFIED, counts);
     }
@@ -639,6 +657,11 @@ fn record_qualified_member_tokens(
         && let Some(pkg) = go::package_name(masked)
     {
         insert_synthetic_token(tokens, format!(".@{pkg}"));
+    }
+    if grammar == Grammar::Rust {
+        for name in rust::raw_names(masked) {
+            insert_synthetic_token(tokens, name.to_owned());
+        }
     }
     let allow_dollar = matches!(grammar, Grammar::JavaScript | Grammar::TypeScript);
     let mut pos = 0usize;
