@@ -140,8 +140,10 @@ fn transcript_event_heading(kind: &str) -> Option<&'static str> {
         "acp-permission-approval" => "Permission approved",
         "acp-autonomous-update" => "Agent continued on its own",
         "acp-helper-update" => "Helper session update",
+        "acp-helper-truncated" => "Helper output truncated",
         "acp-echo-divergence" => "Prompt echo differed",
         "acp-autonomous-truncated" => "Autonomous output truncated",
+        "acp-prompt-error" => "Prompt failed",
         _ => return None,
     })
 }

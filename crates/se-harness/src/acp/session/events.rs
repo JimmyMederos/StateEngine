@@ -1,4 +1,5 @@
 //! Inbound protocol state transitions; no streamed prefix is a sealed turn.
+use super::durability::{carries_content, check_empty_prompt_stderr, update_history, update_usage};
 use super::mode::{ModeOptionPolicy, apply_open_modes, update_config_options, update_mode};
 use super::*;
 use crate::acp::config_options::SelectOptionSlot;
@@ -32,13 +33,18 @@ impl Session {
                 },
             };
             let mut notify = !matches!(&value.message, Message::Update(_));
-            let before_flushable = if notify {
-                0
+            let (before_flushable, before_autonomous) = if notify {
+                (0, false)
             } else {
                 self.lock()
                     .ok()
-                    .and_then(|s| s.active.as_ref().map(Turn::flushable_order_len))
-                    .unwrap_or(0)
+                    .map(|s| {
+                        (
+                            s.active.as_ref().map_or(0, Turn::flushable_order_len),
+                            s.autonomous.as_ref().is_some_and(Turn::has_items),
+                        )
+                    })
+                    .unwrap_or((0, false))
             };
             let handling = self.handle(value.message);
             tokio::pin!(handling);
@@ -61,10 +67,12 @@ impl Session {
             if let Ok(mut state) = self.lock() {
                 state.processed = value.sequence;
                 if !notify
-                    && state
+                    && (state
                         .active
                         .as_ref()
                         .is_some_and(|turn| turn.flushable_order_len() > before_flushable)
+                        || (!before_autonomous
+                            && state.autonomous.as_ref().is_some_and(Turn::has_items)))
                 {
                     notify = true;
                 }
@@ -96,13 +104,14 @@ impl Session {
             message => self.event(message).await,
         }
     }
-    /// Admits a client call that names the established conversation exactly.
     fn reply_cx(&self) -> CallContext {
         CallContext::new(
             self.connection.generation(),
             std::time::Duration::from_secs(10),
         )
     }
+
+    /// Admits a client call that names the established conversation exactly.
     fn admit(
         &self,
         params: &Value,
@@ -415,7 +424,7 @@ impl Session {
                 state.auth_remedy,
                 error_meta,
             );
-            state.retire_prompt_error(record);
+            state.retire_prompt_error(id, record)?;
             self.connection.clear_live_stderr();
             return Ok(());
         }
@@ -452,79 +461,6 @@ impl Session {
         }
         Ok(())
     }
-}
-
-/// `used` is what the session's context holds and `size` its whole window; both
-/// are required, so an update missing either reports nothing.
-fn update_usage(state: &mut State, update: &Value) {
-    if let (Some(used), Some(size)) = (
-        update.get("used").and_then(Value::as_u64),
-        update.get("size").and_then(Value::as_u64),
-    ) {
-        state.context = Some(crate::harness::context_usage::ContextUsage::now(
-            used,
-            Some(size),
-        ));
-    }
-}
-
-fn update_history(state: &mut State, update: &Value) -> Result<()> {
-    let kind = update
-        .get("sessionUpdate")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if matches!(kind, "agent_message_chunk" | "user_message_chunk") {
-        let role = if kind == "agent_message_chunk" {
-            "assistant"
-        } else {
-            "user"
-        };
-        // A non-text block carries no comparable history text.
-        let Some(text) = text(update.get("content"))? else {
-            return Ok(());
-        };
-        let overhead = if text.is_empty()
-            || state
-                .replay
-                .last()
-                .is_some_and(|message| message.role == role)
-        {
-            0
-        } else {
-            role.len() + std::mem::size_of::<CapturedMessage>()
-        };
-        state.replay_bytes = state
-            .replay_bytes
-            .checked_add(text.len())
-            .and_then(|bytes| bytes.checked_add(overhead))
-            .filter(|bytes| *bytes <= 8 * 1024 * 1024)
-            .ok_or_else(|| {
-                failure(
-                    "ACP replay",
-                    "eight-MiB history bound exceeded; no prefix accepted",
-                )
-            })?;
-        append(&mut state.replay, role, text);
-    } else if kind.is_empty() {
-        return Err(failure("ACP replay", "update variant is absent"));
-    }
-    // Other content is not compared on resume; metadata and vendor
-    // extensions carry no conversation text.
-    Ok(())
-}
-
-/// Variants that carry conversation content, which only an owned prompt or
-/// replay may produce. Metadata and vendor extensions are ignored.
-fn carries_content(kind: &str) -> bool {
-    matches!(
-        kind,
-        "agent_message_chunk"
-            | "user_message_chunk"
-            | "agent_thought_chunk"
-            | "tool_call"
-            | "tool_call_update"
-            | "plan"
-    )
 }
 
 fn response_initialize(state: &mut State, result: Value) -> Result<()> {
@@ -633,7 +569,9 @@ fn response_prompt(state: &mut State, id: u64, result: Value) -> Result<()> {
     }
     // A validation failure must retain the original input as uncertain.
     let completed = turn.seal(id, &result)?;
-    state.active = None;
+    if let Some(finished) = state.active.take() {
+        state.sync_carried_tools(&finished);
+    }
     state.phase_started = Some(std::time::Instant::now());
     if state.cancelling == Cancellation::Written {
         state.cancelling = Cancellation::None;
@@ -644,39 +582,6 @@ fn response_prompt(state: &mut State, id: u64, result: Value) -> Result<()> {
     state.completed.push(completed);
 
     Ok(())
-}
-
-/// If an agent ends a prompt with zero messages and zero tools while stderr
-/// recorded a classified quota/auth/context/service failure, surface that
-/// failure instead of reporting a silent idle turn.
-fn check_empty_prompt_stderr(state: &State, connection: &Connection, result: &Value) -> Result<()> {
-    if !matches!(
-        result.get("stopReason").and_then(Value::as_str),
-        Some("end_turn" | "cancelled")
-    ) {
-        return Ok(());
-    }
-    let Some(turn) = state.active.as_ref() else {
-        return Ok(());
-    };
-    if !turn.messages.is_empty() || !turn.tools.is_empty() {
-        return Ok(());
-    }
-    let Some(category) = connection.diagnostics()?.live_stderr_issue else {
-        return Ok(());
-    };
-    let mut err = failure(
-        "ACP operation",
-        format!(
-            "{} (agent ended turn without output after reporting an error; original request is not replayed)",
-            category.summary()
-        ),
-    );
-    err.body = err.body.with_remedy(se_types::Remedy {
-        text: category.next_step("ACP"),
-        command: Some(se_types::Cmd::Manual),
-    });
-    Err(err)
 }
 
 impl Session {

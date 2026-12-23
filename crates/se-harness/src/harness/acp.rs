@@ -17,7 +17,7 @@ use auth::{is_open_auth_failure, open_auth_remedy, select_env_auth_method};
 mod capture;
 pub use crate::driver_session::DriverSession;
 use crate::driver_session::attach_replay;
-pub use capture::Item;
+pub use capture::{AUTONOMOUS_CONT_PREFIX, AUTONOMOUS_PREFIX, Item, strip_autonomous_prefix};
 mod environment;
 mod mail;
 
@@ -625,6 +625,7 @@ impl AdapterBinding for Arc<Binding> {
             }
         };
         let completed = !observed.completed.is_empty();
+        let autonomous_pending = capture && observed.autonomous_pending;
         let active_pending = capture && self.has_unflushed_active(&observed);
         let failure_pending =
             capture && observed.failure.is_some() && !self.failure_reported.load(Ordering::Acquire);
@@ -636,12 +637,23 @@ impl AdapterBinding for Arc<Binding> {
                     && observed.permissions.is_empty(),
             ),
             mail_pending: completed,
-            capture_pending: (completed && capture) || active_pending || failure_pending,
+            capture_pending: (completed && capture)
+                || active_pending
+                || autonomous_pending
+                || failure_pending,
             ..Default::default()
         };
         if !capture {
-            for request in &observed.completed {
-                if let Err(error) = self.session.discard_after_capture_opt_out(*request) {
+            let mut to_discard = observed.completed;
+            if observed.autonomous_pending {
+                match self.session.flush_autonomous() {
+                    Ok(Some(id)) => to_discard.push(id),
+                    Ok(None) => {}
+                    Err(error) => result.failure = Some(error.body),
+                }
+            }
+            for request in to_discard {
+                if let Err(error) = self.session.discard_after_capture_opt_out(request) {
                     result.failure = Some(error.body);
                     break;
                 }

@@ -35,6 +35,13 @@ enum Content {
 /// The largest unrecognised update copied into history. A larger one records
 /// only its size and digest.
 const UNRECOGNIZED_HISTORY_BYTES: usize = 65536;
+pub const AUTONOMOUS_PREFIX: &str = "Agent went on by itself: ";
+pub const AUTONOMOUS_CONT_PREFIX: &str = "Agent went on by itself (continued): ";
+
+pub fn strip_autonomous_prefix(text: &str) -> Option<&str> {
+    text.strip_prefix(AUTONOMOUS_PREFIX)
+        .or_else(|| text.strip_prefix(AUTONOMOUS_CONT_PREFIX))
+}
 impl Item {
     pub fn body(&self, position: Position) -> Result<Body> {
         let (kind, subtype, message) = match &self.content {
@@ -124,6 +131,7 @@ impl Binding {
     pub fn require_capture_settled(&self) -> Result<()> {
         let observed = self.session.observe()?;
         if !observed.completed.is_empty()
+            || observed.autonomous_pending
             || (observed.active_input.is_some()
                 && !self.interrupted_captured.load(Ordering::Acquire))
         {
@@ -285,16 +293,12 @@ fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
                     .get(index)
                     .ok_or_else(|| error("sealed message index differs"))?;
                 if autonomous {
-                    let body = format!(
-                        "Agent went on by itself: {}",
-                        se_types::terminal::text(&message.text)
-                    );
-                    items.push(system_item(
+                    push_autonomous_message_items(
+                        &mut items,
                         input_key,
-                        &format!("autonomous/{index}"),
-                        body.as_bytes().to_vec(),
-                        Content::AutonomousMessage(body),
-                    ));
+                        index,
+                        &se_types::terminal::text(&message.text),
+                    )?;
                 } else {
                     items.push(text_item(
                         input_key,
@@ -423,15 +427,85 @@ fn unrecognized_item(input_key: &str, index: usize, update: &serde_json::Value) 
     ))
 }
 
+fn push_autonomous_message_items(
+    items: &mut Vec<Item>,
+    input_key: &str,
+    index: usize,
+    sanitized: &str,
+) -> Result<()> {
+    let mut probe = Record::new("acp-autonomous-update", None);
+    probe.position = Position {
+        offset: u64::MAX,
+        length: u64::MAX,
+    };
+    probe.message = Some(String::new());
+    let overhead = serde_json::to_string(&probe).map_err(error)?.len();
+    // Stay strictly within both Body::MAX_BYTES (1 MiB) and the host store
+    // writer's 1 MiB materialized group_bytes batch ceiling (which includes
+    // SessionTurn + CaptureProgress metadata alongside the body).
+    let max_record = se_types::Body::MAX_BYTES.min(64 * 1024);
+    let max_json_inner = max_record.saturating_sub(overhead);
+    let mut rest = sanitized;
+    let mut part = 0usize;
+    loop {
+        let prefix = if part == 0 {
+            AUTONOMOUS_PREFIX
+        } else {
+            AUTONOMOUS_CONT_PREFIX
+        };
+        let prefix_json_len: usize = prefix.chars().map(json_char_escaped_len).sum();
+        let limit = max_json_inner.saturating_sub(prefix_json_len);
+        let mut used = 0usize;
+        let mut end = 0usize;
+        for (idx, ch) in rest.char_indices() {
+            let next = used + json_char_escaped_len(ch);
+            if next > limit {
+                break;
+            }
+            used = next;
+            end = idx + ch.len_utf8();
+        }
+        let (chunk, tail) = rest.split_at(end);
+        let body = format!("{prefix}{chunk}");
+        let label = if part == 0 {
+            format!("autonomous/{index}")
+        } else {
+            format!("autonomous/{index}/{part}")
+        };
+        items.push(system_item(
+            input_key,
+            &label,
+            body.as_bytes().to_vec(),
+            Content::AutonomousMessage(body),
+        ));
+        rest = tail;
+        part += 1;
+        if rest.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn json_char_escaped_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
 fn note_item(input_key: &str, index: usize, note: &TurnNote) -> Item {
-    let kind = match note.kind {
-        TurnNoteKind::HelperUpdate => "acp-helper-update",
-        TurnNoteKind::EchoDivergence => "acp-echo-divergence",
-        TurnNoteKind::AutonomousTruncated => "acp-autonomous-truncated",
+    let (kind, prefix) = match note.kind {
+        TurnNoteKind::HelperUpdate => ("acp-helper-update", "note"),
+        TurnNoteKind::HelperTruncated => ("acp-helper-truncated", "note"),
+        TurnNoteKind::EchoDivergence => ("acp-echo-divergence", "echo-divergence"),
+        TurnNoteKind::AutonomousTruncated => ("acp-autonomous-truncated", "note"),
+        TurnNoteKind::PromptError => ("acp-prompt-error", "prompt-error"),
     };
     system_item(
         input_key,
-        &format!("note/{index}"),
+        &format!("{prefix}/{index}"),
         note.text.as_bytes().to_vec(),
         Content::Note {
             kind,

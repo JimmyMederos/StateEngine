@@ -79,6 +79,8 @@ impl LaunchCoordinator {
             || released;
         if final_capture {
             self.drain_final_acp(work, &binding, deadline).await?;
+        } else {
+            let _ = binding.session.flush_autonomous()?;
         }
         let ended = match work.custody.witness() {
             Some(_) => "The native provider exited",

@@ -95,12 +95,19 @@ fn collect_page_turns(
             provider: found,
             role,
             text,
+            vendor_ref,
             ..
         } = &event.body
         else {
             continue;
         };
-        if *found != provider || !matches!(role, Role::User | Role::Assistant) {
+        if *found != provider {
+            continue;
+        }
+        let system_meta = *role == Role::System
+            && vendor_ref.starts_with(se_store::TRANSCRIPT_EVENT_PREFIX)
+            && matches!(text, StoredText::Present(raw) if is_replay_system_candidate(raw));
+        if !matches!(role, Role::User | Role::Assistant) && !system_meta {
             continue;
         }
         let id = process_commit::session_credential_id(session, "capture-source")?;
@@ -120,6 +127,12 @@ fn collect_page_turns(
                 "committed text is erased or unavailable; no input offered",
             ));
         };
+        if system_meta {
+            if let Some(msg) = decode_replay_system_message(text) {
+                selected.push(msg);
+            }
+            continue;
+        }
         let role = if *role == Role::User {
             "user"
         } else {
@@ -132,6 +145,51 @@ fn collect_page_turns(
         });
     }
     Ok(selected)
+}
+
+fn is_replay_system_candidate(raw: &str) -> bool {
+    raw.contains("acp-autonomous-update")
+        || raw.contains("acp-prompt-error")
+        || raw.contains("acp-echo-divergence")
+}
+
+fn decode_replay_system_message(raw: &str) -> Option<CapturedMessage> {
+    let record = se_core::ops::transcript::Record::decode(raw).ok()?;
+    match record.kind.as_str() {
+        "acp-autonomous-update" => {
+            let msg = record.message.as_deref()?;
+            let text = crate::harness::acp::strip_autonomous_prefix(msg).unwrap_or(msg);
+            Some(CapturedMessage {
+                role: "autonomous".into(),
+                text: text.into(),
+            })
+        }
+        "acp-prompt-error" => Some(CapturedMessage {
+            role: "prompt_error".into(),
+            text: String::new(),
+        }),
+        "acp-echo-divergence" => {
+            let echoed = extract_untruncated_echo(record.message.as_deref()?)?;
+            Some(CapturedMessage {
+                role: "echo_alternate".into(),
+                text: echoed.into(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn extract_untruncated_echo(message: &str) -> Option<&str> {
+    let rest = message
+        .strip_prefix("Agent echoed a modified prompt (")
+        .or_else(|| message.strip_prefix("Agent echoed a partial prompt ("))?;
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    let bytes: usize = digits.parse().ok()?;
+    if bytes > 1024 {
+        return None;
+    }
+    let (_, echoed) = rest.split_once("; original input preserved: ")?;
+    (!echoed.is_empty()).then_some(echoed)
 }
 
 fn append_replay_messages(

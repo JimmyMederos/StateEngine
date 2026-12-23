@@ -1,5 +1,6 @@
 //! One retained ACP conversation with a serialized input boundary and an owned
 //! update pump. Replayed history never enters the new-turn capture queue.
+mod durability;
 mod events;
 mod mode;
 pub(crate) mod replay;
@@ -157,6 +158,7 @@ struct State {
     active: Option<Turn>,
     autonomous: Option<Turn>,
     next_autonomous: u64,
+    carried_tools: durability::CarriedTools,
     completed: Vec<CompletedTurn>,
     last_prompt_error: Option<PromptErrorState>,
     prompt_errors: VecDeque<PromptErrorState>,
@@ -167,41 +169,6 @@ struct State {
     phase_started: Option<std::time::Instant>,
     processed: u64,
     failure: Option<ErrorBody>,
-}
-impl State {
-    fn ensure_autonomous(&mut self) -> Result<&mut Turn> {
-        if self.autonomous.is_none() {
-            self.next_autonomous = self
-                .next_autonomous
-                .checked_add(1)
-                .ok_or_else(|| failure("ACP capture", "autonomous turn space exhausted"))?;
-            self.autonomous = Some(Turn::new_autonomous(self.next_autonomous));
-        }
-        self.autonomous
-            .as_mut()
-            .ok_or_else(|| failure("ACP capture", "autonomous turn absent"))
-    }
-    pub(super) fn retire_prompt_error(&mut self, record: PromptErrorState) {
-        self.active = None;
-        self.permissions.retain(|_, p| p.view.response_uncertain);
-        self.cancelling = Cancellation::None;
-        self.phase_started = Some(std::time::Instant::now());
-        self.last_prompt_error = Some(record.clone());
-        if self.prompt_errors.len() >= 16 {
-            let _ = self.prompt_errors.pop_front();
-        }
-        self.prompt_errors.push_back(record);
-    }
-    fn flush_autonomous_into_completed(&mut self) -> Option<u64> {
-        let turn = self.autonomous.take()?;
-        if !turn.has_items() {
-            return None;
-        }
-        let completed = turn.seal_autonomous();
-        let id = completed.request;
-        self.completed.push(completed);
-        Some(id)
-    }
 }
 impl Session {
     pub async fn retain(
@@ -418,8 +385,9 @@ impl Session {
                 .conversation()
                 .map(str::to_owned)
                 .ok_or_else(|| failure("ACP input", "No loaded conversation exists. Launch the agent and wait for readiness before offering this input."))?;
-            let turn = Turn::new(key.clone(), text.clone())?;
+            let mut turn = Turn::new(key.clone(), text.clone())?;
             let flushed = state.flush_autonomous_into_completed().is_some();
+            turn.seed_carried_tools(state.carried_tools.snapshot());
             let prior_phase = state.phase_started;
             state.used_keys.insert(key.clone());
             state.active = Some(turn);
@@ -535,65 +503,6 @@ impl Session {
         self.signal();
         Ok(())
     }
-    /// Snapshot permanently sealed items from the active turn after `from_order`.
-    pub fn active_progress(
-        &self,
-        input_key: &str,
-        from_order: usize,
-    ) -> Result<Option<ActiveProgress>> {
-        let state = self.lock()?;
-        Ok(state
-            .active
-            .as_ref()
-            .filter(|turn| turn.input_key == input_key)
-            .and_then(|turn| turn.active_progress(from_order)))
-    }
-    pub fn completed(&self, request: u64) -> Result<CompletedTurn> {
-        let state = self.lock()?;
-        if let Some(turn) = state.completed.iter().find(|v| v.request == request) {
-            return Ok(turn.clone());
-        }
-        if let Some(err) = state.prompt_errors.iter().find(|e| e.request == request) {
-            return Err(SeError::from(err.error.clone()));
-        }
-        Err(failure("ACP capture", "original completed turn is absent"))
-    }
-    pub fn prompt_error(&self, request: u64) -> Result<Option<PromptErrorState>> {
-        Ok(self
-            .lock()?
-            .prompt_errors
-            .iter()
-            .find(|e| e.request == request)
-            .cloned())
-    }
-    pub fn flush_autonomous(&self) -> Result<Option<u64>> {
-        let flushed = self.lock()?.flush_autonomous_into_completed();
-        if flushed.is_some() {
-            self.notify_owner();
-            self.signal();
-        }
-        Ok(flushed)
-    }
-    /// Called after outside canonical readback, never merely after a write.
-    pub fn acknowledge(&self, request: u64) -> Result<()> {
-        self.remove_completed(request)
-    }
-    /// The caller has the owner’s explicit capture opt-out. No persisted reply
-    /// or delivery witness is claimed when releasing this in-memory payload.
-    pub fn discard_after_capture_opt_out(&self, request: u64) -> Result<()> {
-        self.remove_completed(request)
-    }
-    fn remove_completed(&self, request: u64) -> Result<()> {
-        let mut state = self.lock()?;
-        if state.completed.first().is_none_or(|v| v.request != request) {
-            return Err(failure(
-                "ACP capture",
-                "acknowledge only the original first completed turn",
-            ));
-        }
-        state.completed.remove(0);
-        Ok(())
-    }
     /// Native scope exit must already be witnessed by the caller. Draining
     /// stdout and processing all queued updates precedes final capture/close.
     pub async fn drain(&self, cx: &CallContext) -> Result<()> {
@@ -631,33 +540,6 @@ impl Session {
                 .map_err(|_| failure("ACP drain", "stdout still owned after wait bound"))?
                 .map_err(|_| failure("ACP drain", "stream observation closed"))?;
         }
-    }
-    /// Call only after the stream is drained. This is a provisional
-    /// prefix, never a completed turn or proof the offered input was accepted.
-    pub fn interrupted_prefix(&self) -> Result<Option<(String, Value)>> {
-        let transport = self.connection.diagnostics()?;
-        let state = self.lock()?;
-        let eof_settled = transport.stdout_complete || state.failure.is_some();
-        if !transport.stdout_terminal || !eof_settled || state.processed < transport.events_queued {
-            return Err(failure(
-                "ACP interrupted capture",
-                "complete stream drain is unproved",
-            ));
-        }
-        Ok(state.active.as_ref().map(|turn| {
-            let mut prefix = turn.interrupted_prefix();
-            // Preserve the parsed prefix and its failure together. Neither is
-            // a terminal protocol response or permission to offer more input.
-            prefix["failure"] = json!(state.failure.as_ref().or(transport.failure.as_ref()));
-            prefix["permissions"] = json!(
-                state
-                    .permissions
-                    .values()
-                    .map(|p| &p.view)
-                    .collect::<Vec<_>>()
-            );
-            (turn.input_key.clone(), prefix)
-        }))
     }
     pub async fn finish_input(&self, cx: CallContext) -> Result<()> {
         self.connection.finish_input(cx).await

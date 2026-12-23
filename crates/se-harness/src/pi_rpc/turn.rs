@@ -276,6 +276,7 @@ impl PiTurn {
             order: self.order,
             stop_reason,
             autonomous: false,
+            prompt_error: None,
         }
     }
 

@@ -637,15 +637,15 @@ for line in sys.stdin:
         assert_eq!(auto_turn.messages.len(), 1);
         assert_eq!(auto_turn.messages[0].text, "Background build finished");
         // tool_call(bg-call-1), tool_call_update(bg-call-1), tool_call(bg-call-open),
-        // tool_call_update(prior-call), plus synthetic autonomous_flush settlement for bg-call-open.
-        assert_eq!(auto_turn.tools.len(), 5);
-        let settled_open = auto_turn
+        // and tool_call_update(prior-call); bg-call-open stays honestly unsettled (never fabricated cancelled).
+        assert_eq!(auto_turn.tools.len(), 4);
+        let open_tool = auto_turn
             .tools
             .iter()
             .rev()
             .find(|t| t["toolCallId"] == "bg-call-open")
             .ok_or("missing bg-call-open")?;
-        assert_eq!(settled_open["status"], "cancelled");
+        assert_eq!(open_tool["status"], "in_progress");
         assert_eq!(auto_turn.unrecognized.len(), 1);
         assert_eq!(auto_turn.unrecognized[0]["sessionUpdate"], "plan");
 
@@ -933,6 +933,40 @@ for line in sys.stdin:
             sys.stdout.flush()
 "#;
 
+    async fn send_errored_prompt(
+        session: &Session,
+        key: &str,
+        text: &str,
+    ) -> Check<(u64, se_harness::acp::PromptErrorState)> {
+        let req = session.prompt(key.into(), text.into(), cx()?).await?;
+        wait_until(
+            || {
+                Ok(session
+                    .observe()?
+                    .last_prompt_error
+                    .as_ref()
+                    .is_some_and(|e| e.request == req))
+            },
+            "prompt error recorded",
+        )
+        .await?;
+        let obs = session.observe()?;
+        assert!(obs.failure.is_none(), "{key} must not kill session");
+        assert!(obs.active_input.is_none(), "active turn must be retired");
+        let pe = obs.last_prompt_error.ok_or("missing prompt error state")?;
+        let turn = session.completed(req)?;
+        assert_eq!(turn.stop_reason, "error");
+        assert_eq!(turn.input, text);
+        assert!(turn.prompt_error.is_some());
+        assert!(
+            turn.notes
+                .iter()
+                .any(|n| n.kind == TurnNoteKind::PromptError)
+        );
+        session.acknowledge(req)?;
+        Ok((req, pe))
+    }
+
     #[tokio::test]
     async fn e2e_prompt_errors_surface_structured_limit_and_auth_state_without_killing_session()
     -> Check {
@@ -940,77 +974,21 @@ for line in sys.stdin:
         session.set_auth_remedy("Run provider auth login in your terminal.")?;
 
         // 1. 429 rate-limit error with retry_after + RFC3339 reset_at
-        let r1 = session
-            .prompt("k-429".into(), "trigger-429".into(), cx()?)
-            .await?;
-        wait_until(
-            || {
-                Ok(session
-                    .observe()?
-                    .last_prompt_error
-                    .as_ref()
-                    .is_some_and(|e| e.request == r1))
-            },
-            "429 prompt error recorded",
-        )
-        .await?;
-        let obs1 = session.observe()?;
-        assert!(obs1.failure.is_none(), "429 must not kill session");
-        assert!(obs1.active_input.is_none(), "active turn must be retired");
-        let pe1 = obs1.last_prompt_error.ok_or("missing 429 error state")?;
+        let (r1, pe1) = send_errored_prompt(&session, "k-429", "trigger-429").await?;
         assert_eq!(pe1.category, "usage-limit");
         assert_eq!(pe1.retry_after_secs, Some(45));
         assert_eq!(pe1.reset_at.as_deref(), Some("2026-04-01T12:00:00Z"));
         assert_eq!(session.prompt_error(r1)?, Some(pe1));
-        assert!(
-            session.completed(r1).is_err(),
-            "completed(r1) must return typed error"
-        );
 
-        // 2. 529 overload on same session: extracts retry_after=12 from message, rejects unsafe reset_at
-        let r2 = session
-            .prompt("k-529".into(), "trigger-529".into(), cx()?)
-            .await?;
-        wait_until(
-            || {
-                Ok(session
-                    .observe()?
-                    .last_prompt_error
-                    .as_ref()
-                    .is_some_and(|e| e.request == r2))
-            },
-            "529 prompt error recorded",
-        )
-        .await?;
-        let obs2 = session.observe()?;
-        assert!(obs2.failure.is_none(), "529 must not kill session");
-        let pe2 = obs2.last_prompt_error.ok_or("missing 529 error state")?;
+        // 2. 529 overload on same session: extracts retry_after=12, rejects unsafe reset_at
+        let (_r2, pe2) = send_errored_prompt(&session, "k-529", "trigger-529").await?;
         assert_eq!(pe2.category, "service-unavailable");
         assert_eq!(pe2.retry_after_secs, Some(12));
         assert_eq!(pe2.reset_at, None, "unsafe reset_at must be rejected");
         assert!(!pe2.diagnostic_summary().contains("unsafe-secret-token"));
 
         // 3. -32000 auth error on same session retains configured auth remedy
-        let r3 = session
-            .prompt("k-auth".into(), "trigger-auth".into(), cx()?)
-            .await?;
-        wait_until(
-            || {
-                Ok(session
-                    .observe()?
-                    .last_prompt_error
-                    .as_ref()
-                    .is_some_and(|e| e.request == r3))
-            },
-            "auth prompt error recorded",
-        )
-        .await?;
-        let obs3 = session.observe()?;
-        assert!(
-            obs3.failure.is_none(),
-            "auth prompt error must not kill session"
-        );
-        let pe3 = obs3.last_prompt_error.ok_or("missing auth error state")?;
+        let (_r3, pe3) = send_errored_prompt(&session, "k-auth", "trigger-auth").await?;
         assert_eq!(pe3.category, "authentication-required");
         let remedy3 = pe3.error.remedy(&se_types::RenderCx::default())?;
         assert!(
@@ -1027,8 +1005,8 @@ for line in sys.stdin:
         let obs4 = session.observe()?;
         assert!(obs4.failure.is_none());
         assert!(obs4.last_prompt_error.is_none());
-        let t4 = session.completed(r4)?;
-        assert_eq!(t4.messages[0].text, "Recovered cleanly");
+        assert_eq!(session.completed(r4)?.messages[0].text, "Recovered cleanly");
+        session.acknowledge(r4)?;
 
         // 5. Transport-level invalid JSON MUST still terminate the session fatally
         let _r5 = session

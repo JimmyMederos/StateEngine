@@ -554,6 +554,9 @@ impl Session {
         }
     }
 
+    pub fn flush_autonomous(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
     pub fn completed(&self, request: u64) -> Result<CompletedTurn> {
         self.lock()?
             .completed
