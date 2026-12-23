@@ -98,6 +98,31 @@ impl<'t> Markup<'t> {
     }
 }
 
+/// Whether the `>` that ends `code` closes a whole element, so the statement
+/// may end with it. In `() =>`, `<div>` and `a >` more is to come.
+pub(in crate::index::extract) fn ends_element(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let (mut open, mut closed) = (0usize, false);
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'<' => {
+                closed = bytes.get(at + 1) == Some(&b'/');
+                let tag = !closed && tag_name(bytes, at + 1).is_some();
+                open += usize::from(tag);
+            }
+            b'>' if closed || at > 0 && bytes[at - 1] == b'/' => {
+                open = open.saturating_sub(1);
+                if at + 1 == bytes.len() {
+                    return open == 0;
+                }
+                closed = false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The name of the tag whose name would start at `at`, empty for `<>`.
 fn tag_name(bytes: &[u8], at: usize) -> Option<&[u8]> {
     let rest = bytes.get(at..)?;

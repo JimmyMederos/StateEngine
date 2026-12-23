@@ -740,6 +740,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             || (last == b'/'
                 && self.regex_literals()
                 && lex::closes_regex(self.text, self.masked, end))
+            || (last == b'>' && self.regex_literals() && lex::ends_element(header))
             || is_postfix_end(header.as_bytes(), self.type_lists());
         (!closed && b",([{=+-*/%|&.<>:?!^~\\".contains(&last)) || b"{.)]?:=,|&".contains(&next)
     }

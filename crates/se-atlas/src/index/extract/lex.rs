@@ -3,6 +3,7 @@
 //! delimiter scanner and outline rules never mistake a quoted brace for code.
 //! Newlines survive, so offsets and line numbers stay aligned with the source.
 mod jsx;
+pub(super) use jsx::ends_element;
 mod scripting;
 
 use super::{Grammar, generic::embed};
