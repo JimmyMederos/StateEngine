@@ -33,6 +33,17 @@ impl Planner {
                 .map(|_| context.state_directory.clone()),
         }
     }
+    /// A question about an index that is only just starting waits for it, so
+    /// it runs with no store read held.
+    pub(super) fn waits_for_index(&self, call: &HostedCall) -> bool {
+        let HostedInput::Operation(se_core::ops::AnyOp::AtlasAsk(input)) = &call.input else {
+            return false;
+        };
+        let se_store::Scope::Project(project) = &call.admission.scope else {
+            return false;
+        };
+        crate::atlas_queries::starting(&self.atlas, project, input.options.root.as_ref())
+    }
     pub(super) fn has_reconcilable_external(&self, now_us: i64) -> bool {
         self.external.has_reconcilable_leases(now_us)
     }

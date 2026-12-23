@@ -322,6 +322,15 @@ pub fn search(
     Ok(outcome)
 }
 
+/// Search the files themselves, for a root whose index cannot be read yet.
+pub fn scan(root: &IndexSourceRoot, request: &SearchRequest) -> Result<SearchOutcome> {
+    let budget = Budget::start(request.deadline);
+    let parsed = query::parse(&request.query, request.mode)?;
+    let mut outcome = live::scan(root, request, &parsed, &budget)?;
+    outcome.scan_reason = Some(ScanReason::ColdIndex);
+    Ok(outcome)
+}
+
 /// Whether `kind` keeps a hit on `field`.
 pub(crate) fn keeps(kind: KindFilter, field: HitField) -> bool {
     match kind {

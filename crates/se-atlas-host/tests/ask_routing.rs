@@ -1,0 +1,210 @@
+#![cfg(feature = "listener")]
+//! One question, or several, answered by a live engine in the form each one
+//! needs: a name or place is inspected, everything else is searched for, and
+//! nothing a call cannot answer hides the rest.
+
+mod support;
+
+use se_atlas_host::atlas_queries::{Surface, compact, execute};
+use se_core::ops::{
+    AnyOutput, AskReply, AtlasAsk, AtlasAskOutput, AtlasOptions, AtlasRead, Questions, ReadAs,
+    Validate as _,
+};
+use se_types::code::{AtlasCursor, AtlasFormat, AtlasPrincipal};
+use support::*;
+
+type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
+
+const STORE: &str = "pub struct Store;\n\nimpl Store {\n    /// Open the database file.\n    pub fn open(path: &str) -> Store {\n        read_header(path);\n        Store\n    }\n}\n\npub fn read_header(path: &str) -> usize {\n    // connection refused while reading\n    path.len()\n}\n";
+const USES: &str = "use crate::store::read_header;\n\npub fn first() -> usize {\n    read_header(\"a\")\n}\n\npub fn second() -> usize {\n    read_header(\"b\")\n}\n";
+
+fn start(label: &str) -> Outcome<LiveRoot> {
+    let live = LiveRoot::start(
+        label,
+        &[
+            ("src/lib.rs", "pub mod store;\npub mod uses;\n"),
+            ("src/store.rs", STORE),
+            ("src/uses.rs", USES),
+            ("tests/store.rs", "// retry the header check\n"),
+            ("benches/deep/uses.rs", "pub fn bench() {}\n"),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    Ok(live)
+}
+
+fn input(questions: &[&str], format: AtlasFormat) -> Outcome<AtlasAsk> {
+    let input = AtlasAsk {
+        query: Questions::new(questions.iter().map(|q| (*q).to_owned()).collect())?,
+        options: AtlasOptions {
+            root: None,
+            cursor: None,
+            limit: None,
+            byte_budget: 16384,
+            format,
+            explain: false,
+            require_complete: false,
+        },
+    };
+    input.validate()?;
+    Ok(input)
+}
+
+fn run(live: &LiveRoot, input: AtlasAsk) -> Outcome<AnyOutput> {
+    Ok(execute(
+        live.root()?,
+        &AtlasRead::Ask(input),
+        &DenyAllRecords,
+        &AtlasPrincipal::Guest,
+    )?)
+}
+
+fn answers(live: &LiveRoot, input: AtlasAsk) -> Outcome<AtlasAskOutput> {
+    match run(live, input)? {
+        AnyOutput::AtlasAsk(output) => Ok(output.value),
+        other => Err(format!("not an ask answer: {other:?}").into()),
+    }
+}
+
+fn text(live: &LiveRoot, questions: &[&str]) -> Outcome<String> {
+    let output = run(live, input(questions, AtlasFormat::Compact)?)?;
+    compact(&output, 16384 - 256, false, Surface::Cli)?.ok_or_else(|| "no compact text".into())
+}
+
+#[test]
+fn each_question_is_answered_in_the_form_it_reads_as() -> TestResult {
+    let live = start("ask-forms")?;
+    for (question, read_as, shows) in [
+        ("read_header", ReadAs::Name, "src/uses.rs:4"),
+        ("read_header()", ReadAs::Name, "src/uses.rs:8"),
+        ("who calls read_header?", ReadAs::Name, "src/uses.rs:4"),
+        ("Store::open", ReadAs::Name, "read_header(path);"),
+        ("src/uses.rs", ReadAs::File, "second"),
+        ("deep/uses.rs", ReadAs::File, "bench"),
+        ("deep/uses.rs:1", ReadAs::Line, "bench"),
+        ("uses.rs", ReadAs::Files, "benches/deep/uses.rs"),
+        ("src/uses.rs:8", ReadAs::Line, "second"),
+        ("\"connection refused\"", ReadAs::Text, "L12"),
+        ("fn (first|second)", ReadAs::Regex, "L7"),
+        ("open the database", ReadAs::Description, "src/store.rs"),
+    ] {
+        let found = answers(&live, input(&[question], AtlasFormat::Compact)?)?;
+        let [answer] = found.answers.as_slice() else {
+            return Err(format!("{question}: {} answers", found.answers.len()).into());
+        };
+        assert_eq!(answer.read_as, read_as, "{question}");
+        let shown = text(&live, &[question])?;
+        // Text answers group lines under their file; both spellings place a line.
+        let place = shows.replace(':', "\n  L");
+        assert!(
+            shown.contains(shows) || shown.contains(&place),
+            "{question} lacks {shows}:\n{shown}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_absolute_path_inside_the_project_reads_as_its_file() -> TestResult {
+    let live = start("ask-absolute")?;
+    let path = live.repo.join("src/uses.rs");
+    let path = path.to_str().ok_or("a UTF-8 path")?;
+    let found = answers(&live, input(&[path], AtlasFormat::Compact)?)?;
+    if cfg!(unix) {
+        assert_eq!(found.answers[0].read_as, ReadAs::File);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unknown_name_is_searched_for_in_the_same_call() -> TestResult {
+    let live = start("ask-unknown")?;
+    let found = answers(&live, input(&["read_haeder"], AtlasFormat::Compact)?)?;
+    assert_eq!(found.answers[0].read_as, ReadAs::UnknownName);
+    let shown = text(&live, &["read_haeder"])?;
+    assert!(
+        shown.starts_with("[read as: no such name or path; searched"),
+        "{shown}"
+    );
+    assert!(shown.contains("read_header"), "{shown}");
+    let shown = text(&live, &["zz_nothing_like_it"])?;
+    assert!(
+        shown.starts_with("[read as: no such name, path or text]"),
+        "{shown}"
+    );
+    // Text that is nowhere as written is looked for by its words.
+    let shown = text(&live, &["\"check the header\""])?;
+    assert!(shown.contains("not found as written"), "{shown}");
+    assert!(shown.contains("tests/store.rs"), "{shown}");
+    Ok(())
+}
+
+#[test]
+fn several_questions_share_one_answer_and_one_failure_hides_none() -> TestResult {
+    let live = start("ask-several")?;
+    let asked = ["Store::open", ".env", "fn (first|second)", "read_header"];
+    let shown = text(&live, &asked)?;
+    for heading in [
+        "## Store::open [name]",
+        "## fn (first|second) [regex]",
+        "## read_header [name]",
+    ] {
+        assert!(shown.contains(heading), "{heading} is missing:\n{shown}");
+    }
+    let private = shown.split("## .env [name]").nth(1).unwrap_or_default();
+    assert!(private.starts_with("\nno answer: "), "{shown}");
+    assert_eq!(shown.matches("\nindex: ").count(), 1, "{shown}");
+    let output = run(&live, input(&asked, AtlasFormat::Compact)?)?;
+    assert_eq!(output.atlas_exit(false), Some(0));
+    assert_ne!(output.atlas_exit(true), Some(0));
+    Ok(())
+}
+
+#[test]
+fn a_cursor_continues_the_question_it_was_printed_for() -> TestResult {
+    let live = start("ask-cursor")?;
+    let mut asked = input(&["read_header"], AtlasFormat::Compact)?;
+    asked.options.limit = Some(1);
+    let found = answers(&live, asked.clone())?;
+    let AskReply::Inspect(first) = &found.answers[0].reply else {
+        return Err("a name was not inspected".into());
+    };
+    let refs = present(first.refs.clone().ok_or("no refs")?.data)?;
+    let next = refs.next().ok_or("one row of two left no cursor")?.clone();
+    asked.options.cursor = Some(AtlasCursor::new(next.as_str())?);
+    let found = answers(&live, asked)?;
+    let AskReply::Inspect(second) = &found.answers[0].reply else {
+        return Err("a refs cursor left the name".into());
+    };
+    assert!(second.refs.is_some() && second.focus.is_none() && second.impact.is_none());
+
+    let mut asked = input(&["fn"], AtlasFormat::Compact)?;
+    asked.options.cursor = Some(AtlasCursor::new("fv6_1-")?);
+    let found = answers(&live, asked)?;
+    assert!(matches!(found.answers[0].reply, AskReply::Find(_)));
+
+    let mut several = input(&["fn", "path"], AtlasFormat::Compact)?;
+    several.options.cursor = Some(AtlasCursor::new("fv6_1-")?);
+    assert!(several.validate().is_err(), "one cursor for two questions");
+    Ok(())
+}
+
+#[test]
+fn several_json_answers_stay_inside_the_byte_budget() -> TestResult {
+    let live = start("ask-json")?;
+    let mut asked = input(
+        &["Store", "read_header", "first", "second", "src/uses.rs"],
+        AtlasFormat::Json,
+    )?;
+    asked.options.byte_budget = 8192;
+    let output = run(&live, asked)?;
+    let bytes = serde_json::to_vec(&se_mcp::presented(&output))?.len();
+    assert!(bytes <= 8192, "{bytes} bytes");
+    let AnyOutput::AtlasAsk(found) = output else {
+        return Err("not an ask answer".into());
+    };
+    let kept = |a: &&se_core::ops::AskAnswer| !matches!(a.reply, AskReply::Refused(_));
+    assert_eq!(found.value.answers.len(), 5);
+    assert!(found.value.answers.iter().filter(kept).count() >= 1);
+    Ok(())
+}

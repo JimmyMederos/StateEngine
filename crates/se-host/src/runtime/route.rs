@@ -686,6 +686,7 @@ fn prepare_route(
     // Long polls, host-composed operations and pinned-source capture retain
     // their specialized fresh checks. None may carry this finite pin across awaits.
     let deferred = needs_external_reconcile
+        || planner.waits_for_index(&admitted)
         || hook.is_some()
         || crate::harness_setup::live::needs_reload(&admitted.input, &admitted.admission)
         || admitted.selections.as_ref().is_some_and(|s| s.mail_follow)

@@ -210,6 +210,7 @@ impl Kernel {
         let configuration = self.configuration.as_ref();
         crate::admission::admit_call(&op, cx.admission, terminal, configuration)?;
         match op {
+            AnyOp::AtlasAsk(input) => plan_atlas_read(crate::ops::AtlasRead::Ask(input)),
             AnyOp::AtlasFind(input) => plan_atlas_read(crate::ops::AtlasRead::Find(input)),
             AnyOp::AtlasInspect(input) => plan_atlas_read(crate::ops::AtlasRead::Inspect(input)),
             AnyOp::AtlasRefs(input) => plan_atlas_read(crate::ops::AtlasRead::Refs(input)),

@@ -11,6 +11,7 @@ use se_types::{Cursor, Detail, IdempotencyKey, Result, SeError, details};
 use std::path::PathBuf;
 
 mod atlas;
+pub use atlas::spell_out_question;
 mod config;
 mod decode;
 mod help;
@@ -232,6 +233,7 @@ pub fn cli_command() -> Command {
             root = insert(root, path, meta.name, hidden);
         }
     }
+    root = root.mut_subcommand("atlas", atlas::group);
     // MCP, external-seat lifecycle, blocking mail wait and external turn state
     // are dedicated host transports rather than store catalogue operations.
     crate::transport::commands(root)

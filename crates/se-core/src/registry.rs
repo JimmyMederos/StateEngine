@@ -125,6 +125,7 @@ pub enum HumanKind {
     Import,
     Erasure,
     Remove,
+    AtlasAsk,
     CodeHits,
     Inspect,
     CodeRefs,

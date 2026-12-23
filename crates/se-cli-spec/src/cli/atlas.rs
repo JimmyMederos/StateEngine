@@ -1,6 +1,81 @@
 //! Human CLI selectors become the same bounded inputs used by MCP.
 use super::*;
 use se_types::code::*;
+use std::ffi::OsString;
+
+/// What `se atlas` alone explains: the one form most questions need.
+const ASKING: &str = "\
+Ask about this project's code: a name, a path, path:line, \"exact text\", a regex, or a few words describing it.
+
+  se atlas parse_config                its source, callers, dependents and tests
+  se atlas src/config.rs:120           the code at a line
+  se atlas \"retry after a timeout\"     code that does this, best match first
+  se atlas parse_config Store::open    several questions in one answer
+  se atlas impact --diff               after editing: callers to check, tests to run
+
+An answer is complete unless it says partial, cut or more, so it needs no grep check.";
+
+/// Flags of `se` and `se atlas` whose value is the next argument.
+const VALUED: [&str; 9] = [
+    "--as",
+    "--home",
+    "--project",
+    "-p",
+    "--key",
+    "--root",
+    "--budget",
+    "--cursor",
+    "--limit",
+];
+
+/// The `se atlas` group: a question needs no subcommand.
+pub(super) fn group(c: Command) -> Command {
+    c.long_about(ASKING)
+        .override_usage("se atlas <QUESTION>...\n       se atlas <COMMAND> [OPTIONS]")
+}
+
+/// `se atlas QUESTION...` as `se atlas ask QUESTION...`. A subcommand's own
+/// name keeps its meaning, and `se atlas` alone still shows help.
+pub fn spell_out_question(mut args: Vec<OsString>) -> Vec<OsString> {
+    let Some(atlas) = word(&args, 1).filter(|at| args[*at] == "atlas") else {
+        return args;
+    };
+    let Some(first) = word(&args, atlas + 1) else {
+        return args;
+    };
+    let named = |name: &OsString| {
+        CATALOGUE.iter().any(|meta| {
+            matches!(meta.cli, CliExposure::Leaf { path: ["atlas", leaf], .. } if name == *leaf)
+        })
+    };
+    let quoted = args.get(first - 1).is_some_and(|before| before == "--");
+    // A habit from other tools; alone, the word is itself the question.
+    let habit = args[first] == "search" || args[first] == "grep";
+    if quoted {
+        args.insert(atlas + 1, "ask".into());
+    } else if args[first] == "help" {
+        args.remove(first);
+    } else if habit && word(&args, first + 1).is_some() {
+        args[first] = "ask".into();
+    } else if !named(&args[first]) {
+        args.insert(atlas + 1, "ask".into());
+    }
+    args
+}
+
+/// The first argument from `start` that is neither a flag nor a flag's value.
+fn word(args: &[OsString], start: usize) -> Option<usize> {
+    let mut at = start;
+    while let Some(arg) = args.get(at) {
+        match arg.to_str() {
+            Some("--") => return args.get(at + 1).map(|_| at + 1),
+            Some(flag) if VALUED.contains(&flag) => at += 2,
+            Some(flag) if flag.len() > 1 && flag.starts_with('-') => at += 1,
+            _ => return Some(at),
+        }
+    }
+    None
+}
 fn root(c: Command, remote: bool) -> Command {
     let budget_help = if remote {
         "Most bytes in the answer, 1024..49152 (inspect requires 8192..49152)"
@@ -149,6 +224,15 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
     }
     let c = common(c, remote);
     match name {
+        "atlas.ask" => c
+            .about("Answer names, paths, text, patterns or descriptions; the word ask may be left out")
+            .long_about(ASKING)
+            .arg(
+                Arg::new("question")
+                    .num_args(1..)
+                    .required(true)
+                    .help("A name, path, path:line, \"exact text\", regex or description; up to 8, each quoted if it has spaces"),
+            ),
         "atlas.find" => find_command(c, remote),
         "atlas.inspect" => c
             .about(if remote {
@@ -375,6 +459,10 @@ pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -
     }
     let options = options(m, json, remote)?;
     let op = match name {
+        "atlas.ask" => AnyOp::AtlasAsk(AtlasAsk {
+            query: Questions::new(questions(many(m, "question")))?,
+            options,
+        }),
         "atlas.find" => {
             let (paths, languages) = scope(m)?;
             AnyOp::AtlasFind(AtlasFind {

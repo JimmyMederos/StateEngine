@@ -79,7 +79,8 @@ pub enum Presented<'a> {
 pub fn presented(value: &AnyOutput) -> Presented<'_> {
     if matches!(
         value,
-        AnyOutput::AtlasFind(_)
+        AnyOutput::AtlasAsk(_)
+            | AnyOutput::AtlasFind(_)
             | AnyOutput::AtlasInspect(_)
             | AnyOutput::AtlasRefs(_)
             | AnyOutput::AtlasImpact(_)

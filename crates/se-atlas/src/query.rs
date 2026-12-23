@@ -14,6 +14,7 @@
 pub mod changes;
 pub mod cochange;
 mod covering;
+mod ending;
 mod go_pkg;
 mod homonyms;
 pub mod hooks;
@@ -27,6 +28,7 @@ pub mod refs;
 pub mod target;
 pub mod touched;
 
+pub use ending::paths_ending;
 pub use intra::{SAME_FILE_CALLERS, SameFileCallers, same_file_callers};
 pub(crate) use reexports::{
     WalkBounds, WalkStop, importers, importers_with_chains, match_qualifiers, matched_scan_names,

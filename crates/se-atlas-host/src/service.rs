@@ -27,6 +27,10 @@ mod watch;
 pub(crate) mod wire;
 
 pub(crate) use authorship::RecentEdit;
+#[cfg(feature = "listener")]
+pub(crate) use engine::walk_options;
+#[cfg(feature = "listener")]
+pub(crate) use error::index_error;
 pub(crate) use error::report;
 pub use filter::{Reported, classify};
 pub(crate) use read::HookEdit;
