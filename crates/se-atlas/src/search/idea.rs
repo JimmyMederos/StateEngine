@@ -33,9 +33,10 @@ use parts::{Definition, Dictionary, Meaning, Meanings, Page};
 use score::{Standing, Wanted};
 use std::{
     collections::{HashMap, HashSet},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{Mutex, PoisonError, mpsc},
     thread,
 };
+use words::Kinship;
 
 /// Whether a search may answer with definitions that fit a description.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +55,11 @@ const MAX_IDEAS: usize = 40;
 /// Exact lines shown before the guesses; a definition named exactly always is.
 const LEADING_LINES: usize = 3;
 const MAX_WORKERS: usize = 8;
+/// Files one worker is worth starting for.
+const FILES_PER_WORKER: usize = 8;
+/// The share of the deadline guesses may spend when exact matches are looked
+/// for too, so a slow disk never costs those.
+const DEADLINE_SHARE: f64 = 0.6;
 /// The share of a description, by how telling its words are, that a
 /// definition must speak of to be offered at all.
 const LEAST_COVERED: f64 = 0.3;
@@ -81,10 +87,13 @@ pub(crate) fn text(
         return index::text(snapshot, root, request, words, literals, budget);
     }
     let mut outcome = SearchOutcome::default();
-    let guesses = guess(snapshot, root, request, &ideas, budget, &mut outcome)?;
-    let matched = if request.ideas == Ideas::Only {
-        SearchOutcome::default()
-    } else {
+    if request.ideas == Ideas::Only {
+        let guesses = guess(snapshot, root, request, &ideas, budget, &mut outcome)?;
+        return Ok(merge(request, outcome, guesses, SearchOutcome::default()));
+    }
+    let share = Budget::start(request.deadline.mul_f64(DEADLINE_SHARE));
+    let guesses = guess(snapshot, root, request, &ideas, &share, &mut outcome)?;
+    let matched = {
         // Every page is cut from the same list, so a later page never
         // repeats or skips a hit of an earlier one.
         let mut whole = request.clone();
@@ -183,7 +192,7 @@ fn squash(text: &str) -> String {
 
 /// One file with the definitions to weigh in it.
 struct Work {
-    file: Choice,
+    path: String,
     definitions: Vec<Definition>,
 }
 
@@ -194,18 +203,14 @@ struct Task<'a> {
     terms: &'a [Term],
     meanings: Meanings,
     wanted: Wanted,
-    work: Vec<Work>,
-    next: AtomicUsize,
+    /// Words of the description, found in the index or not.
+    asked: usize,
 }
 
-/// One definition that fits.
+/// A definition that fits, and how well.
 struct Guess {
-    file: usize,
-    definition: usize,
     score: f64,
-    /// The words of the description it matched, each with the word that
-    /// stood for it when that was another one.
-    words: Vec<String>,
+    hit: Hit,
 }
 
 #[derive(Default)]
@@ -231,17 +236,6 @@ fn guess(
         return Ok(Vec::new());
     }
     outcome.candidate_files = files.len();
-    let mut work = Vec::new();
-    for file in files {
-        if budget.expired() {
-            outcome.deadline_reached = true;
-            break;
-        }
-        let definitions = definitions(snapshot, file.id)?;
-        if !definitions.is_empty() {
-            work.push(Work { file, definitions });
-        }
-    }
     let task = Task {
         root,
         budget,
@@ -250,11 +244,10 @@ fn guess(
         wanted: Wanted {
             tests: words::asks_for(ideas, &["test", "spec", "fixtur"]),
         },
-        work,
-        next: AtomicUsize::new(0),
+        asked: ideas.len(),
     };
     let mut guesses = Vec::new();
-    for found in task.run() {
+    for found in task.run(snapshot, files)? {
         guesses.extend(found.guesses);
         outcome.files_read += found.outcome.files_read;
         outcome.files_absent += found.outcome.files_absent;
@@ -262,11 +255,19 @@ fn guess(
         outcome.files_read_failed += found.outcome.files_read_failed;
         outcome.deadline_reached |= found.outcome.deadline_reached;
     }
-    task.keep_best(&mut guesses);
-    Ok(guesses
-        .into_iter()
-        .map(|guess| task.hit(guess, ideas.len()))
-        .collect())
+    keep_best(&mut guesses);
+    Ok(guesses.into_iter().map(|guess| guess.hit).collect())
+}
+
+/// Order by score, then path and line, and keep the best.
+fn keep_best(guesses: &mut Vec<Guess>) {
+    guesses.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.hit.path.cmp(&b.hit.path))
+            .then(a.hit.line.cmp(&b.hit.line))
+    });
+    guesses.truncate(MAX_IDEAS);
 }
 
 fn meanings(terms: &[Term]) -> Meanings {
@@ -382,84 +383,85 @@ fn answers(kind: SymbolKind) -> bool {
 }
 
 impl Task<'_> {
-    /// Weigh every file on a few threads. The result does not depend on
-    /// which thread took which file.
-    fn run(&self) -> Vec<Found> {
+    /// Weigh the files on a few threads while this one, which holds the
+    /// index, reads their definitions, best file first: at the deadline the
+    /// likeliest files are done. The result does not depend on which thread
+    /// took which file.
+    fn run(&self, snapshot: &ReadSnapshot<'_>, files: Vec<Choice>) -> Result<Vec<Found>> {
         let workers = thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
             .min(MAX_WORKERS)
-            .min(self.work.len().div_ceil(8));
-        if workers <= 1 {
-            return vec![self.weigh()];
-        }
+            .min(files.len().div_ceil(FILES_PER_WORKER));
+        let (send, receive) = mpsc::channel();
+        let receive = Mutex::new(receive);
         thread::scope(|scope| {
-            let threads: Vec<_> = (0..workers).map(|_| scope.spawn(|| self.weigh())).collect();
-            threads
-                .into_iter()
-                .map(|thread| {
-                    thread.join().unwrap_or_else(|_| Found {
-                        outcome: SearchOutcome {
-                            files_read_failed: 1,
-                            ..SearchOutcome::default()
-                        },
-                        ..Found::default()
-                    })
-                })
-                .collect()
+            let threads: Vec<_> = (0..workers)
+                .map(|_| scope.spawn(|| self.weigh(&receive)))
+                .collect();
+            let mut all = Found::default();
+            let sent = files.into_iter().try_for_each(|file| {
+                if self.budget.expired() {
+                    all.outcome.deadline_reached = true;
+                    return Ok(());
+                }
+                let definitions = definitions(snapshot, file.id)?;
+                let path = file.path;
+                // Sending fails only when every worker is gone, which joining
+                // them reports.
+                if !definitions.is_empty() && send.send(Work { path, definitions }).is_err() {
+                    all.outcome.files_read_failed += 1;
+                }
+                Ok(())
+            });
+            drop(send);
+            let mut out = vec![all];
+            for thread in threads {
+                out.push(thread.join().unwrap_or_else(|_| {
+                    let mut lost = Found::default();
+                    lost.outcome.files_read_failed = 1;
+                    lost
+                }));
+            }
+            sent.map(|()| out)
         })
     }
 
-    fn weigh(&self) -> Found {
+    fn weigh(&self, work: &Mutex<mpsc::Receiver<Work>>) -> Found {
         let mut found = Found::default();
         let mut dictionary = Dictionary::default();
         loop {
-            let at = self.next.fetch_add(1, Ordering::Relaxed);
-            let Some(work) = self.work.get(at) else {
-                break;
-            };
+            let next = work.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            let Ok(work) = next else { break };
             if self.budget.expired() {
                 found.outcome.deadline_reached = true;
                 break;
             }
-            let bytes = match self.root.read_guarded_file(&work.file.path) {
-                Ok(GuardedRead::Source(source)) => source.bytes,
-                Ok(GuardedRead::Absent) => {
-                    found.outcome.files_absent += 1;
-                    continue;
+            let outcome = &mut found.outcome;
+            match self.root.read_guarded_file(&work.path) {
+                Ok(GuardedRead::Source(source)) => {
+                    outcome.files_read += 1;
+                    let text = String::from_utf8_lossy(&source.bytes);
+                    self.weigh_file(&work, &text, &mut dictionary, &mut found.guesses);
+                    keep_best(&mut found.guesses);
                 }
-                Ok(GuardedRead::Denied | GuardedRead::Refused) => {
-                    found.outcome.files_refused += 1;
-                    continue;
-                }
-                Err(_) => {
-                    found.outcome.files_read_failed += 1;
-                    continue;
-                }
-            };
-            found.outcome.files_read += 1;
-            self.weigh_file(
-                at,
-                work,
-                &String::from_utf8_lossy(&bytes),
-                &mut dictionary,
-                &mut found,
-            );
-            self.keep_best(&mut found.guesses);
+                Ok(GuardedRead::Absent) => outcome.files_absent += 1,
+                Ok(GuardedRead::Denied | GuardedRead::Refused) => outcome.files_refused += 1,
+                Err(_) => outcome.files_read_failed += 1,
+            }
         }
         found
     }
 
     fn weigh_file(
         &self,
-        at: usize,
         work: &Work,
         text: &str,
         dictionary: &mut Dictionary,
-        found: &mut Found,
+        guesses: &mut Vec<Guess>,
     ) {
-        let page = Page::read(&work.file.path, text, &self.meanings, dictionary);
-        let standing = Standing::of(&work.file.path);
-        for (place, definition) in work.definitions.iter().enumerate() {
+        let page = Page::read(&work.path, text, &self.meanings, dictionary);
+        let standing = Standing::of(&work.path);
+        for definition in &work.definitions {
             if !page.holds(definition) {
                 continue;
             }
@@ -475,59 +477,41 @@ impl Task<'_> {
             if fit.covered < LEAST_COVERED {
                 continue;
             }
-            let words = self
-                .terms
-                .iter()
-                .zip(&fit.found)
-                .filter_map(|(term, found)| {
-                    let (kinship, place) = (*found)?;
-                    Some(if kinship == words::Kinship::Own {
-                        term.word.clone()
-                    } else {
-                        format!("{} ({})", term.word, dictionary.word(place))
-                    })
-                })
-                .collect();
-            found.guesses.push(Guess {
-                file: at,
-                definition: place,
+            let words = self.words(&fit, dictionary);
+            guesses.push(Guess {
                 score: fit.score,
-                words,
+                hit: Hit {
+                    path: work.path.clone(),
+                    line: definition.line,
+                    field: HitField::Symbol,
+                    symbol_kind: Some(definition.kind),
+                    text: definition.header.clone(),
+                    match_kind: MatchKind::Idea,
+                    terms_matched: words.len(),
+                    terms: self.asked,
+                    words,
+                    score: (fit.score * 100.0) as i64,
+                    source: HitSource::Index,
+                },
             });
         }
     }
 
-    /// Order by score, then path and line, and keep the best.
-    fn keep_best(&self, guesses: &mut Vec<Guess>) {
-        guesses.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| {
-                    self.work[a.file]
-                        .file
-                        .path
-                        .cmp(&self.work[b.file].file.path)
+    /// The words of the description a definition matched, each with the word
+    /// that stood for it when that was another one.
+    fn words(&self, fit: &score::Fit, dictionary: &Dictionary) -> Vec<String> {
+        self.terms
+            .iter()
+            .zip(&fit.found)
+            .filter_map(|(term, found)| {
+                let (kinship, place) = (*found)?;
+                Some(match kinship {
+                    Kinship::Own => term.word.clone(),
+                    Kinship::Same | Kinship::Close => {
+                        format!("{} ({})", term.word, dictionary.word(place))
+                    }
                 })
-                .then(a.definition.cmp(&b.definition))
-        });
-        guesses.truncate(MAX_IDEAS);
-    }
-
-    fn hit(&self, guess: Guess, terms: usize) -> Hit {
-        let work = &self.work[guess.file];
-        let definition = &work.definitions[guess.definition];
-        Hit {
-            path: work.file.path.clone(),
-            line: definition.line,
-            field: HitField::Symbol,
-            symbol_kind: Some(definition.kind),
-            text: definition.header.clone(),
-            match_kind: MatchKind::Idea,
-            terms_matched: guess.words.len(),
-            terms,
-            words: guess.words,
-            score: (guess.score * 100.0) as i64,
-            source: HitSource::Index,
-        }
+            })
+            .collect()
     }
 }

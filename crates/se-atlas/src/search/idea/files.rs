@@ -82,15 +82,13 @@ pub(super) fn choose(
     let mut counts = Counts {
         snapshot,
         places: &places,
+        budget,
+        cut: false,
         known: HashMap::new(),
     };
     let mut scores = vec![0.0f64; files.len()];
-    let (mut terms, mut cut) = (Vec::new(), false);
+    let mut terms = Vec::new();
     for idea in ideas {
-        if budget.expired() {
-            cut = true;
-            break;
-        }
         let Some(term) = counts.term(idea, files.len())? else {
             continue;
         };
@@ -132,7 +130,11 @@ pub(super) fn choose(
             }
         })
         .collect();
-    Ok(Chosen { terms, files, cut })
+    Ok(Chosen {
+        terms,
+        files,
+        cut: counts.cut,
+    })
 }
 
 fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<FileFacts>> {
@@ -168,6 +170,9 @@ struct Counts<'a, 'r> {
     snapshot: &'a ReadSnapshot<'r>,
     /// The place in the file list of each file in scope.
     places: &'a HashMap<i64, usize>,
+    budget: &'a Budget,
+    /// The deadline fell, so later words were not looked up.
+    cut: bool,
     known: HashMap<String, Vec<(usize, u32)>>,
 }
 
@@ -176,6 +181,10 @@ impl Counts<'_, '_> {
         if !self.known.contains_key(stem) {
             let mut held: HashMap<usize, u32> = HashMap::new();
             for word in spellings(stem) {
+                self.cut |= self.budget.expired();
+                if self.cut {
+                    break;
+                }
                 let Some(id) = self.snapshot.token_id(&word)? else {
                     continue;
                 };
@@ -199,6 +208,9 @@ impl Counts<'_, '_> {
     fn term(&mut self, idea: &Idea, files: usize) -> Result<Option<Term>> {
         let mut stems = idea.stems.clone();
         let mut own = self.of(&stems[0].0)?.len();
+        if self.cut {
+            return Ok(None);
+        }
         if own == 0 {
             for close in fuzzy::resolve(self.snapshot, &idea.word)?
                 .matches
