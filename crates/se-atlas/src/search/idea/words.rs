@@ -3,7 +3,9 @@
 //!
 //! `kin.txt` lists those other words. A line starting with `=` holds one word
 //! in several forms or abbreviations (`= message msg`); any other line is a
-//! word followed by words close to it (`delete remove drop`). Both are
+//! word followed by words close to it (`delete remove drop`). A line starting
+//! with `>` holds a fault and the words of the code that deals with it
+//! (`> broken repair`), which stand for it but not the other way round. All are
 //! compared as stems, and a close word always counts for less than the word
 //! that was asked for.
 use crate::index::extract::tokens;
@@ -21,6 +23,104 @@ const STOP: &[&str] = &[
     "with", "within", "without",
 ];
 
+/// Words around what is asked for, which code uses for anything: they hardly
+/// count.
+const FILLER: &[&str] = &[
+    "about",
+    "actually",
+    "again",
+    "against",
+    "all",
+    "already",
+    "also",
+    "always",
+    "any",
+    "anything",
+    "because",
+    "been",
+    "being",
+    "both",
+    "but",
+    "can",
+    "cannot",
+    "correctly",
+    "could",
+    "didn",
+    "doesn",
+    "don",
+    "even",
+    "get",
+    "had",
+    "has",
+    "have",
+    "instead",
+    "isn",
+    "just",
+    "me",
+    "my",
+    "need",
+    "never",
+    "non",
+    "nothing",
+    "one",
+    "properly",
+    "same",
+    "should",
+    "some",
+    "something",
+    "still",
+    "their",
+    "them",
+    "they",
+    "too",
+    "two",
+    "until",
+    "very",
+    "want",
+    "wasn",
+    "whether",
+    "why",
+    "won",
+    "would",
+    "you",
+    "your",
+];
+/// Words of complaint. They tell what is seen, and the code seldom says them.
+const COMPLAINT: &[&str] = &[
+    "appear",
+    "bug",
+    "display",
+    "fail",
+    "happen",
+    "incorrect",
+    "issue",
+    "long",
+    "many",
+    "miss",
+    "much",
+    "problem",
+    "show",
+    "stop",
+    "stuck",
+    "take",
+    "work",
+    "wrong",
+];
+/// How much such a word counts beside one that tells more. Chosen on
+/// descriptions of repositories the other weights were fitted without.
+const FILLER_WORTH: f64 = 0.2;
+const COMPLAINT_WORTH: f64 = 0.5;
+
+/// Stems of the small and the complaining words, with what they are worth.
+static WORTH: LazyLock<HashMap<String, f64>> = LazyLock::new(|| {
+    let worth = |words: &[&str], worth: f64| -> Vec<(String, f64)> {
+        words.iter().map(|word| (stem(word), worth)).collect()
+    };
+    let complaints = worth(COMPLAINT, COMPLAINT_WORTH);
+    let filler = worth(FILLER, FILLER_WORTH);
+    complaints.into_iter().chain(filler).collect()
+});
+
 /// How a word stands for the one that was asked for, closest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kinship {
@@ -28,8 +128,22 @@ pub(super) enum Kinship {
     Own,
     /// Another form or abbreviation of it.
     Same,
+    /// For a fault, what is done about it. Common in code of any kind, so it
+    /// counts little there, but fully in a name.
+    Remedy,
     /// A word used for the same thing.
     Close,
+}
+
+impl Kinship {
+    /// How far a name that uses such a word says the one asked for.
+    pub fn says(self) -> f64 {
+        match self {
+            Self::Own => 1.0,
+            Self::Same | Self::Remedy => 0.9,
+            Self::Close => 0.55,
+        }
+    }
 }
 
 /// One word of the description, with every stem that may stand for it.
@@ -38,6 +152,9 @@ pub(super) struct Idea {
     pub word: String,
     /// Its own stem first.
     pub stems: Vec<(String, Kinship)>,
+    /// How much it counts beside other words: 1, or less for one that says
+    /// little about what is asked for.
+    pub worth: f64,
 }
 
 struct Kin {
@@ -59,6 +176,10 @@ impl Kin {
                         kin.link(a, b, Kinship::Same);
                     }
                 }
+            } else if let Some(fault) = line.strip_prefix('>') {
+                let mut stems = fault.split_whitespace().map(stem);
+                let Some(head) = stems.next() else { continue };
+                stems.for_each(|remedy| kin.link(&head, &remedy, Kinship::Remedy));
             } else {
                 let mut stems = line.split_whitespace().map(stem);
                 let Some(head) = stems.next() else { continue };
@@ -77,8 +198,7 @@ impl Kin {
         }
         let known = self.close.entry(from.to_owned()).or_default();
         match known.iter_mut().find(|(stem, _)| stem == to) {
-            Some((_, held)) if kinship == Kinship::Same => *held = kinship,
-            Some(_) => {}
+            Some((_, held)) => *held = kinship.min(*held),
             None => known.push((to.to_owned(), kinship)),
         }
     }
@@ -107,7 +227,8 @@ pub(super) fn ideas(query: &str) -> Vec<Idea> {
         let stems = std::iter::once((own.clone(), Kinship::Own))
             .chain(kin)
             .collect();
-        out.push(Idea { word, stems });
+        let worth = WORTH.get(&own).copied().unwrap_or(1.0);
+        out.push(Idea { word, stems, worth });
     }
     out
 }

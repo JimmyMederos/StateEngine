@@ -31,7 +31,9 @@ pub struct AtlasOptions {
     #[serde(default)]
     pub cursor: Option<AtlasCursor>,
     /// Page size, when the default is too small.
-    /// Defaults: find 20, refs/impact/changes 50, outline 300. Inspect applies it as every section's cap (defaults 100, 20, 20, 10).
+    /// Defaults: find 20 (8 for guesses from a description), refs/impact/changes
+    /// 50, outline 300. Inspect applies it as every section's cap (defaults
+    /// 100, 20, 20, 10).
     #[serde(default)]
     pub limit: Option<u16>,
     #[serde(default = "bytes")]
@@ -100,6 +102,7 @@ impl AtlasFind {
             full: self.full,
             regex: self.regex,
             next: self.options.cursor.clone(),
+            guesses: self.options.limit.is_none().then_some(ATLAS_GUESS_PAGE),
             budget: {
                 let mut budget = self.options.budget(ATLAS_FIND_PAGE)?;
                 if self.options.format == AtlasFormat::Compact

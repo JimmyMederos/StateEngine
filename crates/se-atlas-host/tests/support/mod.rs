@@ -225,6 +225,7 @@ pub fn find_query(
         order: SearchOrder::Relevance,
         full: false,
         regex: false,
+        guesses: None,
     })
 }
 

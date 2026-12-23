@@ -1,22 +1,20 @@
 //! Which files to read for a description: every indexed file scored by how
 //! many of its words, and how telling ones, stand for the description.
-use super::{
-    answers,
-    words::{Idea, Kinship, spellings},
-};
+use super::words::{Idea, Kinship, spellings};
 use crate::index::{
     Result,
-    extract::{Grammar, SymbolKind, flags, generic::trait_of, is_prose_or_data},
+    extract::{Grammar, flags, generic::trait_of, holds_prose_or_data},
     store::ReadSnapshot,
 };
 use crate::search::{Budget, Scope, fuzzy};
 use std::collections::{HashMap, HashSet};
 
-/// Files read for one description. Of 720 descriptions of functions in two
-/// large repositories, reading twice as many found no more of them.
-const MAX_FILES: usize = 150;
+/// Files read for one description. Of 1,700 descriptions of functions in five
+/// repositories, 97 in 100 had theirs among these; half as many files again
+/// held one more.
+const MAX_FILES: usize = 200;
 /// Source bytes read for one description.
-const MAX_BYTES: u64 = 6 << 20;
+const MAX_BYTES: u64 = 8 << 20;
 /// A file larger than this, mostly generated, is read only with the bytes
 /// the others leave.
 const LARGE: u64 = 512 << 10;
@@ -31,47 +29,80 @@ pub(super) struct Term {
     pub word: String,
     /// How telling the word is: its inverse document frequency.
     pub idf: f64,
+    /// How much it counts beside the other words, see [`Idea::worth`].
+    pub worth: f64,
     /// Every stem that may stand for it, with how much it counts: its
     /// kinship, and at most 1 for a word commoner than the one asked for.
     pub stems: Vec<(String, Kinship, f64)>,
 }
 
-/// One file worth reading.
+/// One file that holds words of the description.
 #[derive(Clone, Debug)]
 pub(super) struct Choice {
     pub id: i64,
     pub path: String,
+    pub size: u64,
     /// Its headings can be the answer; those of a web page cannot, unless
     /// the description asks for documents.
     pub headings: bool,
+}
+
+/// What may still be read for one description.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Allowance {
+    files: usize,
+    bytes: u64,
+}
+
+impl Default for Allowance {
+    fn default() -> Self {
+        Self {
+            files: MAX_FILES,
+            bytes: MAX_BYTES,
+        }
+    }
+}
+
+impl Allowance {
+    pub fn spent(self) -> bool {
+        self.files == 0
+    }
+
+    /// Whether there is room for a file. One too large for what is left is
+    /// passed over, so it never costs the files ranked below it.
+    pub fn fits(self, file: &Choice) -> bool {
+        self.files > 0 && file.size <= self.bytes
+    }
+
+    pub fn spend(&mut self, file: &Choice) {
+        self.files = self.files.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(file.size);
+    }
 }
 
 /// What stage one found.
 #[derive(Debug, Default)]
 pub(super) struct Chosen {
     pub terms: Vec<Term>,
-    /// Best first.
+    /// Every one that may be read, best first and the large ones last.
     pub files: Vec<Choice>,
     /// The deadline fell before every word was looked up.
     pub cut: bool,
 }
 
-struct FileFacts {
-    id: i64,
-    path: String,
-    size: u64,
-    headings: bool,
-}
-
-/// Saturation and length damping of a word's count in one file.
-const K: f64 = 1.5;
-const LENGTH: f64 = 0.6;
+/// Saturation and length damping of a word's count in one file, and how much
+/// a rarer word counts for more. A file is damped as if at most this many
+/// times the usual size.
+const K: f64 = 2.0;
+const LENGTH: f64 = 0.95;
+const LONGEST: f64 = 20.0;
+const RARITY: f64 = 0.7;
 
 fn weight(kinship: Kinship) -> f64 {
     match kinship {
         Kinship::Own => 1.0,
-        Kinship::Same => 0.5,
-        Kinship::Close => 0.15,
+        Kinship::Same | Kinship::Remedy => 0.3,
+        Kinship::Close => 0.05,
     }
 }
 
@@ -84,12 +115,12 @@ pub(super) fn choose(
     prose: bool,
     budget: &Budget,
 ) -> Result<Chosen> {
-    let files = facts(snapshot, scope, prose)?;
+    let mut files = facts(snapshot, scope, prose)?;
     let places: HashMap<i64, usize> = files.iter().enumerate().map(|(at, f)| (f.id, at)).collect();
     let mean = files.iter().map(|f| f.size as f64).sum::<f64>() / files.len().max(1) as f64;
     let damp: Vec<f64> = files
         .iter()
-        .map(|f| 1.0 / ((1.0 - LENGTH) + LENGTH * (f.size as f64 / mean.max(1.0)).min(10.0)))
+        .map(|f| 1.0 / ((1.0 - LENGTH) + LENGTH * (f.size as f64 / mean.max(1.0)).min(LONGEST)))
         .collect();
     let mut counts = Counts {
         snapshot,
@@ -112,66 +143,33 @@ pub(super) fn choose(
             }
         }
         for (at, tf) in tf {
-            scores[at] += term.idf * tf / (K + tf);
+            scores[at] += term.worth * term.idf.powf(RARITY) * tf / (K + tf);
         }
         terms.push(term);
     }
     let mut ranked: Vec<usize> = (0..files.len()).filter(|at| scores[*at] > 0.0).collect();
+    let cut = counts.cut;
     ranked.sort_unstable_by(|a, b| {
-        scores[*b]
-            .total_cmp(&scores[*a])
+        let large = |at: usize| files[at].size > LARGE;
+        (large(*a).cmp(&large(*b)))
+            .then(scores[*b].total_cmp(&scores[*a]))
             .then_with(|| files[*a].path.cmp(&files[*b].path))
     });
-    let ranked = ranked.iter().filter_map(|at| files.get(*at));
+    let take = |at: usize| {
+        files.get_mut(at).map(|file| Choice {
+            path: std::mem::take(&mut file.path),
+            ..*file
+        })
+    };
     Ok(Chosen {
         terms,
-        files: affordable(ranked, |file| defines(snapshot, file))?,
-        cut: counts.cut,
+        files: ranked.into_iter().filter_map(take).collect(),
+        cut,
     })
 }
 
-/// The best files that fit the read budget and define something. One too
-/// large for what is left is passed over, so it never costs the files ranked
-/// below it.
-fn affordable<'f>(
-    ranked: impl Iterator<Item = &'f FileFacts>,
-    defines: impl Fn(&FileFacts) -> Result<bool>,
-) -> Result<Vec<Choice>> {
-    let (large, usual): (Vec<_>, Vec<_>) = ranked.partition(|file| file.size > LARGE);
-    let mut left = MAX_BYTES;
-    let mut out = Vec::new();
-    for file in usual.into_iter().chain(large) {
-        if out.len() == MAX_FILES {
-            break;
-        }
-        if file.size > left || !defines(file)? {
-            continue;
-        }
-        left -= file.size;
-        out.push(Choice {
-            id: file.id,
-            path: file.path.clone(),
-            headings: file.headings,
-        });
-    }
-    Ok(out)
-}
-
-/// Whether a file defines anything a description can be about.
-fn defines(snapshot: &ReadSnapshot<'_>, file: &FileFacts) -> Result<bool> {
-    let mut select = snapshot
-        .connection()
-        .prepare_cached("SELECT DISTINCT kind FROM sym WHERE file=?1")?;
-    let mut kinds = select.query([file.id])?;
-    while let Some(row) = kinds.next()? {
-        if SymbolKind::from_code(row.get(0)?).is_some_and(|kind| answers(kind, file.headings)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<FileFacts>> {
+/// The files in scope that can hold an answer, by id.
+fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<Choice>> {
     let mut select = snapshot.connection().prepare_cached(
         "SELECT id, path, lang, coalesce(size, 0), coalesce(flags, 0)
          FROM files ORDER BY id",
@@ -185,7 +183,7 @@ fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<
         };
         let bits: u32 = row.get(4)?;
         let grammar = Grammar::detect(path);
-        let wanted = !is_prose_or_data(path)
+        let wanted = !holds_prose_or_data(grammar, path)
             || (prose && matches!(grammar, Grammar::Markdown | Grammar::Text));
         if bits & (flags::BINARY | flags::MINIFIED | flags::LINK) != 0
             || !wanted
@@ -193,7 +191,7 @@ fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<
         {
             continue;
         }
-        out.push(FileFacts {
+        out.push(Choice {
             id: row.get(0)?,
             path: path.to_owned(),
             size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
@@ -294,13 +292,14 @@ impl Counts<'_, '_> {
             }
             let share = match kinship {
                 Kinship::Own => 1.0,
-                Kinship::Same | Kinship::Close => (self::idf(files, df) / idf).min(1.0),
+                _ => (self::idf(files, df) / idf).min(1.0),
             };
             kept.push((stem, kinship, share));
         }
         Ok(Some(Term {
             word: idea.word.clone(),
             idf,
+            worth: idea.worth,
             stems: kept,
         }))
     }

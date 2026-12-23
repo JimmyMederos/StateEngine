@@ -142,7 +142,12 @@ pub fn is_module_source(path: &str) -> bool {
 /// True when the path holds prose or structured data rather than executable
 /// source code. An ending nobody listed says neither: its text decides.
 pub(crate) fn is_prose_or_data(path: &str) -> bool {
-    match Grammar::detect(path) {
+    holds_prose_or_data(Grammar::detect(path), path)
+}
+
+/// The same for a file whose grammar is known.
+pub(crate) fn holds_prose_or_data(grammar: Grammar, path: &str) -> bool {
+    match grammar {
         Grammar::Markdown | Grammar::Json | Grammar::Toml | Grammar::Yaml => true,
         Grammar::Listed(spec) => spec.role == generic::Role::Data,
         Grammar::Text => generic::is_prose_name(path),
