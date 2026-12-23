@@ -15,6 +15,8 @@ use se_types::{ProjectId, Read};
 use se_types::{SeError, code::*};
 
 #[cfg(feature = "listener")]
+mod ahead;
+#[cfg(feature = "listener")]
 mod beside;
 #[cfg(feature = "listener")]
 mod blocks;

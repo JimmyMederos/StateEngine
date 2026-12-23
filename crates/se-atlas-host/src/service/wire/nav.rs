@@ -257,13 +257,16 @@ fn position(next: &AtlasCursor) -> Result<(usize, usize)> {
     }
 }
 
-pub(crate) fn impact(
-    shared: &Shared,
-    index: &IndexSummary,
-    dirty: &Dirty,
-    query: &ImpactQuery,
-    checker: &dyn RecordCheck,
-) -> Result<Answer<Read<Impact>>> {
+/// What the walk behind one impact answer found, with the index and the
+/// pending changes as they stood when it began.
+pub(crate) struct ImpactWalk {
+    index: IndexSummary,
+    dirty: Dirty,
+    found: Found<se_atlas::query::impact::Impact>,
+}
+
+pub(crate) fn walk_impact(shared: &Shared, query: &ImpactQuery) -> Result<ImpactWalk> {
+    let (index, dirty) = shared.snapshot()?;
     let request = ImpactRequest {
         target: target(&query.target)?,
         depth: u32::from(query.depth),
@@ -275,12 +278,30 @@ pub(crate) fn impact(
         se_atlas::query::impact::impact_with_source(reader, source.as_deref(), &request)
             .map_err(|e| index_error(&e))
     })?;
-    let found = match unresolved(index, found, &query.target)? {
+    Ok(ImpactWalk {
+        index,
+        dirty,
+        found,
+    })
+}
+
+pub(crate) fn impact(
+    shared: &Shared,
+    walk: ImpactWalk,
+    query: &ImpactQuery,
+    checker: &dyn RecordCheck,
+) -> Result<Answer<Read<Impact>>> {
+    let ImpactWalk {
+        mut index,
+        dirty,
+        found,
+    } = walk;
+    let found = match unresolved(&index, found, &query.target)? {
         Ok(found) => found,
         Err(answer) => return Ok(answer),
     };
     let (dependents, tests, dropped) =
-        collect_impact_nodes(&found, dirty, query.include_name_only)?;
+        collect_impact_nodes(&found, &dirty, query.include_name_only)?;
     // Every visibility is a candidate; only core's check makes a hit.
     let mut targets: Vec<(&str, Vec<u8>)> = found
         .files
@@ -306,7 +327,6 @@ pub(crate) fn impact(
         next: None,
         complete: false,
     };
-    let mut index = index.clone();
     note_impact_coverage(&mut index, &found, pending, dropped);
     fit_impact(&index, &mut value, query.budget.max_bytes as usize);
     value.complete =

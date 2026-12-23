@@ -26,9 +26,11 @@ pub mod leftovers;
 pub mod map;
 pub mod names;
 pub mod outline;
+pub mod outlines;
 mod reexports;
 pub mod refs;
 pub mod target;
+pub mod threads;
 pub mod touched;
 pub mod trace;
 

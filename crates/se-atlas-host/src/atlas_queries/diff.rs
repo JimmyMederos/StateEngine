@@ -4,6 +4,7 @@
 //! the symbols their changed lines touch, or of the whole file when they touch
 //! more than symbols.
 use super::{
+    ahead::{Ahead, Work},
     beside,
     touched::{self, ChangedFile},
 };
@@ -19,7 +20,10 @@ use std::{
 /// How long reading the diff may take.
 const DIFF_READ: Duration = Duration::from_secs(5);
 /// How long the per-path impact reads may take together.
-const IMPACT_WORK: Duration = Duration::from_secs(5);
+const IMPACT_WORK: Work = Work {
+    limit: Duration::from_secs(5),
+    threads: 4,
+};
 /// Changed paths listed by the diff read at most. Past the first
 /// [`IMPACT_DIFF_PATHS`] they are not read, but they stay out of the
 /// dependents: a changed file is in the diff, not downstream of it.
@@ -64,12 +68,22 @@ pub(super) fn impact(
     let initial_more =
         changed.more || listed.len() < changed.paths.len() || listed.len() > IMPACT_DIFF_PATHS;
     let all: Vec<String> = listed.iter().map(|path| path.as_str().to_owned()).collect();
-    let scope = touched::scope(engine, &changed, listed)?;
+    let ahead = Ahead::new(IMPACT_WORK);
+    let walk = |target: &AtlasTarget| engine.walk_impact(&diff.query(target.clone()));
+    let scope = touched::scope(engine, &changed, listed, |likely| ahead.walk(likely, walk))?;
     let index = engine.summary()?;
-    let (mut merged, paths, more) =
-        collect_impact(scope.files, initial_more, index, IMPACT_WORK, |target| {
-            engine.impact(&diff.query(target.clone()), records)
-        })?;
+    let (mut merged, paths, more) = collect_impact(
+        scope.files,
+        initial_more,
+        index,
+        Reads {
+            ahead: &ahead,
+            walk,
+            answer: |target: &AtlasTarget, walk| {
+                engine.impact_of(walk, &diff.query(target.clone()), records)
+            },
+        },
+    )?;
     if let Read::Present { value } = &mut merged.data {
         let changed = all.iter().map(String::as_str).collect();
         scope.names.reach(value, &changed)?;
@@ -297,12 +311,24 @@ impl Combined {
     }
 }
 
-fn collect_impact(
+/// One target's impact in two steps: `walk` runs on several threads, `answer`
+/// on this one, in the targets' order.
+struct Reads<'a, T, W, A> {
+    ahead: &'a Ahead<T>,
+    walk: W,
+    answer: A,
+}
+
+fn collect_impact<T: Send>(
     listed: Vec<ChangedFile>,
     mut more: bool,
     index: IndexSummary,
-    work_limit: Duration,
-    mut read: impl FnMut(&AtlasTarget) -> AtlasResult<Answer<Read<Impact>>>,
+    mut reads: Reads<
+        '_,
+        T,
+        impl Fn(&AtlasTarget) -> AtlasResult<T> + Sync,
+        impl FnMut(&AtlasTarget, T) -> AtlasResult<Answer<Read<Impact>>>,
+    >,
 ) -> AtlasResult<(Answer<Read<Impact>>, Vec<RelativePath>, bool)> {
     let mut merged = Combined::new(&listed);
     if more {
@@ -310,10 +336,18 @@ fn collect_impact(
     }
     let mut paths = Vec::with_capacity(listed.len().min(IMPACT_DIFF_PATHS));
     let mut coverage = Coverage::new(index);
-    let started = Instant::now();
+    let read = listed.iter().take(IMPACT_DIFF_PATHS);
+    let targets: Vec<AtlasTarget> = read.flat_map(|file| file.targets.clone()).collect();
+    let walked = reads.ahead.finish(&targets, &reads.walk);
+    let mut walked = walked.into_iter();
     'files: for file in listed.into_iter().take(IMPACT_DIFF_PATHS) {
         for (at, target) in file.targets.iter().enumerate() {
-            if started.elapsed() >= work_limit {
+            let Some(walk) = walked.next().flatten() else {
+                // Its thread died, so what it reaches is unknown.
+                merged.gap();
+                continue;
+            };
+            let Some(walk) = walk else {
                 more = true;
                 merged.gap();
                 coverage.index.note(CoverageReason::TimeLimit);
@@ -321,8 +355,8 @@ fn collect_impact(
                     paths.push(file.path);
                 }
                 break 'files;
-            }
-            let found = read(target)?;
+            };
+            let found = (reads.answer)(target, walk?)?;
             coverage.add(&found);
             match found.data {
                 Read::Present { value } => merged.add(value),
@@ -338,6 +372,7 @@ fn collect_impact(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn whole(path: &RelativePath) -> ChangedFile {
         ChangedFile {
@@ -346,9 +381,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deadline_lists_only_attempted_paths_and_sets_more() -> se_types::Result<()> {
-        let index = IndexSummary {
+    fn index() -> se_types::Result<IndexSummary> {
+        Ok(IndexSummary {
             project: "prj_01890000-0000-7000-8000-000000000001".parse()?,
             root: "aroot_01890000-0000-7000-8000-000000000002".parse()?,
             memory: None,
@@ -357,27 +391,40 @@ mod tests {
             generation: None,
             state: IndexState::Current,
             coverage: se_types::code::Coverage::default(),
-        };
+        })
+    }
+
+    fn absent() -> Read<Impact> {
+        Read::Absent {
+            checked: "missing".into(),
+        }
+    }
+
+    #[test]
+    fn deadline_lists_only_attempted_paths_and_sets_more() -> se_types::Result<()> {
+        let index = index()?;
         let a = RelativePath::new("src/a.rs")?;
         let b = RelativePath::new("src/b.rs")?;
-        let mut calls = 0usize;
+        let calls = AtomicUsize::new(0);
+        let ahead = Ahead::new(Work {
+            limit: Duration::from_millis(10),
+            threads: 1,
+        });
         let (ans, paths, more) = collect_impact(
             vec![whole(&a), whole(&b)],
             false,
             index.clone(),
-            Duration::from_millis(10),
-            |_| {
-                calls += 1;
-                std::thread::sleep(Duration::from_millis(20));
-                Ok(answer(
-                    &index,
-                    Read::Absent {
-                        checked: "missing".into(),
-                    },
-                ))
+            Reads {
+                ahead: &ahead,
+                walk: |_: &AtlasTarget| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(20));
+                    Ok(())
+                },
+                answer: |_: &AtlasTarget, ()| Ok(answer(&index, absent())),
             },
         )?;
-        assert_eq!(calls, 1);
+        assert_eq!(calls.into_inner(), 1);
         assert_eq!(paths, vec![a]);
         assert!(more);
         assert!(
@@ -390,6 +437,46 @@ mod tests {
             return Err(se_types::SeError::invalid("test impact", "Present"));
         };
         assert!(!value.complete);
+        Ok(())
+    }
+
+    #[test]
+    fn walks_on_several_threads_are_answered_in_the_listed_order() -> se_types::Result<()> {
+        let index = index()?;
+        let files =
+            ["a", "b", "c", "d", "e"].map(|name| RelativePath::new(format!("src/{name}.rs")));
+        let files = files.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let mut answered = Vec::new();
+        let (_, paths, more) = collect_impact(
+            files.iter().map(whole).collect(),
+            false,
+            index.clone(),
+            Reads {
+                ahead: &Ahead::new(IMPACT_WORK),
+                walk: |target: &AtlasTarget| {
+                    // The earlier ones end last.
+                    let after = files
+                        .iter()
+                        .rev()
+                        .position(|file| *target == AtlasTarget::File(file.clone()));
+                    std::thread::sleep(Duration::from_millis(5 * after.unwrap_or(0) as u64));
+                    Ok(target.clone())
+                },
+                answer: |target: &AtlasTarget, walked| {
+                    answered.push((target.clone(), walked));
+                    Ok(answer(&index, absent()))
+                },
+            },
+        )?;
+        let expected = files.iter().cloned().map(AtlasTarget::File);
+        assert_eq!(
+            answered,
+            expected
+                .map(|file| (file.clone(), file))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(paths, files);
+        assert!(!more);
         Ok(())
     }
 
