@@ -260,7 +260,8 @@ fn shape_rules() -> Vec<String> {
         r#"(?i)(\bcookie["']?\s*:\s*)[^\s;"',]+(?:;\s*[^\s;"'=]+=[^\s;"']*)*"#.into(),
         // A header quoted whole hides everything up to its closing quote.
         format!(r"(?i)('{header}\s*[:=]\s*)[^'\r\n]+"),
-        format!(r#"(?i)("{header}\s*[:=]\s*)(?:[^"\\\r\n]|\\+[^"\\\r\n])+"#),
+        format!(r#"(?i)(\\+"{header}\s*[:=]\s*)(?:[^"\\\r\n]|\\+[^"\\\r\n])+"#),
+        format!(r#"(?i)((?:\A|[^\\])"{header}\s*[:=]\s*)(?:\\.|[^"\\\r\n])+"#),
         // `headers["Authorization"] = "..."` and `.set("Authorization", "...")`.
         format!(r#"(?is)({header}\\*["']\]?\s*(?:,|=>|{sign})\s*){quoted}"#),
         // Unquoted, a sign without a space ends its value at the next space
