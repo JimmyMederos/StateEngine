@@ -200,8 +200,9 @@ fn hops(m: &ArgMatches) -> Result<Option<u8>> {
         .map_err(|_| SeError::invalid("depth", "1..8"))
 }
 /// One end of a trace: a path, `path:line` or a name.
-fn end(m: &ArgMatches, id: &str) -> Result<Option<AtlasTarget>> {
-    Ok(Some(AtlasTarget::Auto(QueryText::new(required(m, id)?)?)))
+fn end(m: &ArgMatches, id: &str) -> Result<Option<Box<AtlasTarget>>> {
+    let end = AtlasTarget::Auto(QueryText::new(required(m, id)?)?);
+    Ok(Some(Box::new(end)))
 }
 fn decode_trace(name: &str, m: &ArgMatches, options: AtlasOptions) -> Result<AnyOp> {
     Ok(match name {

@@ -325,8 +325,8 @@ impl Asked<'_> {
             (None, _) => ReadAs::Callers,
         };
         let trace = AtlasTrace {
-            from: from.as_deref().map(auto).transpose()?,
-            to: to.as_deref().map(auto).transpose()?,
+            from: from.as_deref().map(auto).transpose()?.map(Box::new),
+            to: to.as_deref().map(auto).transpose()?.map(Box::new),
             depth: None,
             options: self.options.clone(),
         };
