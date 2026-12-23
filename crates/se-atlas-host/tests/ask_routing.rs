@@ -108,6 +108,8 @@ fn each_question_is_answered_in_the_form_it_reads_as() -> TestResult {
             "read_header(\"a\")",
         ),
         ("who calls first?", ReadAs::Name, "pub fn first()"),
+        ("who calls Store?", ReadAs::Name, "pub struct Store;"),
+        ("from first to second", ReadAs::Description, "src/uses.rs"),
         ("from header to file", ReadAs::Description, "src/store.rs"),
         ("Store::open", ReadAs::Name, "read_header(path);"),
         ("src/uses.rs", ReadAs::File, "second"),

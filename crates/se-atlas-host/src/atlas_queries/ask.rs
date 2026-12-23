@@ -330,12 +330,18 @@ impl Asked<'_> {
             depth: None,
             options: self.options.clone(),
         };
-        let answer = self.engine.trace(&trace.query()?)?;
-        let found = AtlasTraceOutput { answer };
-        if let Some(name) = to.filter(|_| read_as == ReadAs::Callers && !found.found()) {
+        let traced = self.engine.trace(&trace.query()?);
+        let found = traced.map(|answer| AtlasTraceOutput { answer });
+        // Nothing calls a struct either.
+        let called = found.as_ref().is_ok_and(AtlasTraceOutput::found);
+        if let Some(name) = to.filter(|_| read_as == ReadAs::Callers && !called) {
             return self.found(name).map(Some);
         }
-        Ok(Some((read_as, AskReply::Trace(Box::new(found)))))
+        let reply = match found {
+            Ok(found) => AskReply::Trace(Box::new(found)),
+            Err(error) => AskReply::Refused(Box::new(error.body)),
+        };
+        Ok(Some((read_as, reply)))
     }
 
     fn resolved(&self, target: &str) -> Option<Resolved> {

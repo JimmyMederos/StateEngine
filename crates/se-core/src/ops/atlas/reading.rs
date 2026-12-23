@@ -97,6 +97,16 @@ pub fn calls(question: &str) -> Option<CallQuestion> {
         .split_whitespace()
         .skip_while(|word| exact(OPENING, &word.to_lowercase()))
         .collect();
+    // `from request to response` describes; `from main to load_config` or
+    // `trace from main to run` asks about calls.
+    let described = question.split_whitespace().next() == words.first().copied()
+        && words
+            .first()
+            .is_some_and(|word| word.eq_ignore_ascii_case("from"))
+        && !words.iter().any(|word| code_like(word));
+    if described {
+        return None;
+    }
     // `the function NAME`
     let last = words.len().saturating_sub(1);
     let mut at = 0;
@@ -448,6 +458,11 @@ mod tests {
             ("how does main reach open", Some("main"), Some("open")),
             ("trace from main to open", Some("main"), Some("open")),
             ("main -> open", Some("main"), Some("open")),
+            (
+                "from main to load_config",
+                Some("main"),
+                Some("load_config"),
+            ),
         ] {
             let ends = calls(question).map(|asked| (asked.from, asked.to));
             let wanted = (from.map(str::to_owned), to.map(str::to_owned));
@@ -458,6 +473,7 @@ mod tests {
             "how does the login work",
             "who calls",
             "move a file from one folder to another",
+            "from request to response",
         ] {
             assert_eq!(calls(question), None, "{question}");
         }
