@@ -15,10 +15,11 @@ use std::{
 /// Extensions of the languages with a reader of their own.
 const BUILT_IN: &str = "rs ts tsx js py go c cpp cs java kt zig sh md toml yaml json sql mk";
 /// Marks most languages give a meaning to.
-const COMMON: &str = "( [ { < \" ' ` / - = $ _ : =/[ <<A";
+const COMMON: &str = "( [ { < - = $ : =/[ <<A";
 /// Lines that hold two of them: a bracket that never closes before others
 /// that do, a path with no end, an element left open. Then two long words.
-const MIXED: [&str; 8] = [
+const MIXED: [&str; 9] = [
+    "=/[",
     "x=/[x )\n",
     "=./",
     "x \"\"\"x =/[\n",
@@ -29,13 +30,13 @@ const MIXED: [&str; 8] = [
     "_",
 ];
 const WORKERS: usize = 4;
-const LONG: usize = 32 << 10;
+const LONG: usize = 16 << 10;
 /// One long file takes as long as this many short ones that add up to it, and
 /// this many times longer when each mark costs a pass over the rest.
 const PARTS: usize = 8;
-const TOO_MUCH: u32 = 4;
+const TOO_MUCH: u32 = 3;
 /// Time for `LONG` bytes that is not looked at further.
-const QUICK: Duration = Duration::from_millis(40);
+const QUICK: Duration = Duration::from_millis(20);
 
 /// A file name the row claims, and what its text must start with.
 fn file_of(spec: &Spec) -> Option<(String, String)> {
@@ -50,13 +51,15 @@ fn file_of(spec: &Spec) -> Option<(String, String)> {
 }
 
 /// What opens and closes the language's comments, strings and spliced code.
-fn marks(spec: &lex::LexSpec) -> BTreeSet<&'static str> {
+fn marks(spec: &lex::LexSpec) -> BTreeSet<String> {
     let blocks = spec.blocks.iter().chain(spec.raw);
     let texts = blocks.flat_map(|(open, close)| [*open, *close]);
     let texts = texts.chain(spec.line.iter().chain(spec.start).copied());
-    let mut marks: BTreeSet<_> = texts
-        .map(|text| text.trim_start_matches(['^', '|', '7']))
+    let texts = texts.map(|text| text.trim_start_matches(['^', '|', '7']));
+    let mut marks: BTreeSet<String> = texts
         .chain([spec.interpolation])
+        .map(str::to_owned)
+        .chain(spec.quotes.iter().map(|byte| char::from(*byte).into()))
         .collect();
     marks.remove("");
     marks
@@ -80,7 +83,7 @@ type Case = (String, String, Vec<String>);
 /// The language's own marks on one line and one a line after a name.
 fn own(spec: &lex::LexSpec) -> Vec<String> {
     let marks = marks(spec).into_iter();
-    let each = marks.flat_map(|mark| [mark.to_owned(), format!("x {mark}\n")]);
+    let each = marks.flat_map(|mark| [format!("x {mark}\n"), mark]);
     each.collect()
 }
 
