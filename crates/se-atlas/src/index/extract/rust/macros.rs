@@ -10,8 +10,8 @@ use super::{item_kind, split_word, strip_attributes, visibility};
 use crate::index::extract::{
     char_prefix,
     kind::SymbolKind,
-    members::{angle_after, offset_in},
-    outline::{ident, skip_group},
+    members::{offset_in, split_after},
+    outline::{ident, skip_group, trailing_ident},
     symbols::collapse,
 };
 
@@ -85,7 +85,7 @@ pub(crate) fn called(header: &str) -> Option<&str> {
 /// scanner already reads the items spelled out in a `{...}` call.
 pub(crate) fn declared(by: &str, args: &str, braced: bool) -> Vec<Made> {
     let mut out = Vec::new();
-    for (index, (after, entry)) in entries(args).into_iter().take(MAX_ARGS).enumerate() {
+    for (index, (after, entry)) in entries(args).take(MAX_ARGS).enumerate() {
         let (_, rest) = visibility(strip_attributes(entry));
         let (word, tail) = split_word(rest);
         let spelled = item_kind(word);
@@ -119,30 +119,16 @@ pub(crate) fn declared(by: &str, args: &str, braced: bool) -> Vec<Made> {
 }
 
 /// `args` cut at each `,` and `;` outside brackets, with what came before.
-fn entries(args: &str) -> Vec<(Separator, &str)> {
-    let bytes = args.as_bytes();
-    let (mut depth, mut angle, mut from) = (0u32, 0u32, 0usize);
-    let mut after = Separator::None;
-    let mut out = Vec::new();
-    for (at, byte) in bytes.iter().enumerate() {
-        match byte {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b'<' | b'>' => angle = angle_after(bytes, at, angle),
-            b',' | b';' if depth == 0 && angle == 0 => {
-                out.push((after, &args[from..at]));
-                after = if *byte == b',' {
-                    Separator::Comma
-                } else {
-                    Separator::Semicolon
-                };
-                from = at + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push((after, &args[from..]));
-    out
+fn entries(args: &str) -> impl Iterator<Item = (Separator, &str)> {
+    let parts = split_after(args, b",;").into_iter();
+    parts.map(|(before, entry)| {
+        let after = match before {
+            None => Separator::None,
+            Some(b',') => Separator::Comma,
+            Some(_) => Separator::Semicolon,
+        };
+        (after, entry)
+    })
 }
 
 /// Whether a word can be the name of a declaration.
@@ -183,7 +169,6 @@ fn members(args: &str, rest: &str) -> Vec<(String, SymbolKind, (usize, usize))> 
     let body = open.len() - skip_group(open, b'{', b'}').len();
     let inner = open.get(1..body.saturating_sub(1)).unwrap_or("");
     entries(inner)
-        .into_iter()
         .take(MAX_ARGS)
         .filter_map(|(_, entry)| {
             let (_, text) = visibility(strip_attributes(entry));
@@ -525,7 +510,7 @@ type MadeVar<'t> = (SymbolKind, &'t str, Option<String>);
 fn handed_on<'t>(body: &'t str, known: &impl Fn(&str) -> Vec<Makes>) -> Vec<MadeVar<'t>> {
     let mut out = Vec::new();
     for (at, _) in body.match_indices('!') {
-        let callee = trailing_word(&body[..at]);
+        let callee = trailing_ident(&body[..at]);
         let rest = body[at + 1..].trim_start();
         if callee.is_empty() || !rest.starts_with(['(', '{', '[']) {
             continue;
@@ -537,7 +522,7 @@ fn handed_on<'t>(body: &'t str, known: &impl Fn(&str) -> Vec<Makes>) -> Vec<Made
         if makes.is_empty() {
             continue;
         }
-        for (index, (after, entry)) in entries(args).into_iter().take(MAX_ARGS).enumerate() {
+        for (index, (after, entry)) in entries(args).take(MAX_ARGS).enumerate() {
             let (Some(var), Ok(index)) = (value_var(entry), u16::try_from(index)) else {
                 continue;
             };
@@ -547,16 +532,6 @@ fn handed_on<'t>(body: &'t str, known: &impl Fn(&str) -> Vec<Makes>) -> Vec<Made
         }
     }
     out
-}
-
-/// The `[A-Za-z0-9_]*` `text` ends with.
-fn trailing_word(text: &str) -> &str {
-    let start = text
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
-        .map_or(0, |(at, c)| at + c.len_utf8());
-    &text[start..]
 }
 
 /// Every `$name` a rule's body declares: `struct $name`, or `$name` leading a
@@ -570,7 +545,7 @@ fn made_vars(body: &str) -> Vec<MadeVar<'_>> {
             .into_iter()
             .find_map(|word| before.strip_suffix(word))
             .map_or(before, str::trim_end);
-        if let Some(kind) = item_kind(trailing_word(before)).filter(|_| !var.is_empty()) {
+        if let Some(kind) = item_kind(trailing_ident(before)).filter(|_| !var.is_empty()) {
             out.push((kind, var, None));
         }
     }

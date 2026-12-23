@@ -50,22 +50,29 @@ pub(crate) fn offset_in(text: &str, part: &str) -> usize {
 
 /// `text` cut at every `separator` outside brackets and `<...>` lists.
 pub(crate) fn split_top(text: &str, separator: u8) -> Vec<&str> {
+    let parts = split_after(text, &[separator]).into_iter();
+    parts.map(|(_, part)| part).collect()
+}
+
+/// `text` cut at any of `separators` outside brackets and `<...>` lists, each
+/// part with the one before it.
+pub(crate) fn split_after<'x>(text: &'x str, separators: &[u8]) -> Vec<(Option<u8>, &'x str)> {
     let bytes = text.as_bytes();
     let (mut depth, mut angle, mut from) = (0u32, 0u32, 0usize);
-    let mut out = Vec::new();
+    let (mut before, mut out) = (None, Vec::new());
     for (at, byte) in bytes.iter().enumerate() {
         match byte {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             b'<' | b'>' => angle = angle_after(bytes, at, angle),
-            _ if *byte == separator && depth == 0 && angle == 0 => {
-                out.push(&text[from..at]);
-                from = at + 1;
+            _ if separators.contains(byte) && depth == 0 && angle == 0 => {
+                out.push((before, &text[from..at]));
+                (before, from) = (Some(*byte), at + 1);
             }
             _ => {}
         }
     }
-    out.push(&text[from..]);
+    out.push((before, &text[from..]));
     out
 }
 
