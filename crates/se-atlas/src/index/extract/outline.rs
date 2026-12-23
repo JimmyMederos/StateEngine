@@ -9,7 +9,7 @@
 //! long) and 4 KiB.
 use super::{
     Grammar, MAX_SYMBOLS, c_family, generic, go, js_ts, lex, markup, python, rust,
-    tokens::is_name_char,
+    stretches::Stretches, tokens::is_name_char,
 };
 use std::collections::HashMap;
 
@@ -260,6 +260,7 @@ pub(crate) struct Builder<'t> {
     raw: &'t str,
     masked: &'t str,
     pub lines: Lines,
+    stretches: Stretches<'t>,
     pub symbols: Vec<Symbol>,
     owners: Vec<(usize, String)>,
     pub truncated: bool,
@@ -271,6 +272,7 @@ impl<'t> Builder<'t> {
             raw,
             masked,
             lines: Lines::new(masked),
+            stretches: Stretches::new(raw),
             symbols: Vec::new(),
             owners: Vec::new(),
             truncated: false,
@@ -295,7 +297,6 @@ impl<'t> Builder<'t> {
         )
         .map_or(header.0, |at| header.0 + at);
         let line = self.lines.line_of(name_at);
-        let collapsed = collapse(self.raw.get(header.0..header.1).unwrap_or(""));
         let index = self.symbols.len();
         if let Some(owner) = decl.owner {
             self.owners.push((index, owner));
@@ -309,8 +310,8 @@ impl<'t> Builder<'t> {
             exported: decl.exported,
             default_export: decl.default_export,
             named_export: decl.named_export,
-            sig: super::char_prefix(display_signature(&collapsed), 120).to_owned(),
-            sig_hash: hash64(collapsed.as_bytes()),
+            sig: signature(self.raw.get(header.0..header.1).unwrap_or("")),
+            sig_hash: self.stretches.hash(header.0, header.1),
             body_hash: 0,
             key: [0; 32],
         });
@@ -322,7 +323,7 @@ impl<'t> Builder<'t> {
         let end = body.1.min(self.raw.len());
         let start = body.0.min(end);
         let end_line = self.lines.line_of(end.saturating_sub(1).max(start));
-        let body_hash = hash64(collapse(self.raw.get(start..end).unwrap_or("")).as_bytes());
+        let body_hash = self.stretches.hash(start, end);
         if let Some(symbol) = self.symbols.get_mut(index) {
             symbol.end_line = end_line.max(symbol.line);
             symbol.body_hash = body_hash;
@@ -408,12 +409,23 @@ pub(crate) fn parents_first(symbols: &[Symbol]) -> Vec<usize> {
     order
 }
 
-/// First 8 bytes of BLAKE3, as SQLite's signed integer.
-pub(crate) fn hash64(bytes: &[u8]) -> i64 {
-    let digest = blake3::hash(bytes);
-    let mut head = [0u8; 8];
-    head.copy_from_slice(&digest.as_bytes()[..8]);
-    i64::from_le_bytes(head)
+/// Bytes shown of a header.
+const MAX_SIGNATURE: usize = 120;
+
+/// What is shown of `header`. A long one is read whole only when what leads
+/// it hides the declaration.
+fn signature(header: &str) -> String {
+    let shown = |text: &str| {
+        let text = collapse(text);
+        super::char_prefix(display_signature(&text), MAX_SIGNATURE).to_owned()
+    };
+    let start = super::char_prefix(header, 32 * MAX_SIGNATURE);
+    let sig = shown(start);
+    let hidden = sig.len() < MAX_SIGNATURE - 3 || sig.starts_with(['#', '[', '@']);
+    if start.len() < header.len() && hidden {
+        return shown(header);
+    }
+    sig
 }
 
 /// The header without leading attributes, annotations or decorators, which
@@ -521,6 +533,7 @@ struct BraceScan<'a, 'b> {
     grammar: Grammar,
     text: &'a str,
     masked: &'a str,
+    lists: js_ts::type_args::Lists<'a>,
     classify: Classify,
     builder: &'b mut Builder<'a>,
     stack: Vec<Frame>,
@@ -541,6 +554,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             grammar,
             text,
             masked,
+            lists: js_ts::type_args::Lists::new(masked),
             classify,
             builder,
             stack: Vec::new(),
@@ -629,7 +643,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     /// Where `i` stands to the `<...>` type lists of the header in progress.
     fn type_list(&self, i: usize) -> js_ts::type_args::Position {
         if self.type_lists() {
-            js_ts::type_args::position(self.masked, self.header_start, i)
+            self.lists.position(self.header_start, i)
         } else {
             js_ts::type_args::Position::Outside
         }
@@ -643,8 +657,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     /// holds a type list may run longer than any other.
     fn too_long(&self, lines: u32, start: usize, at: usize) -> bool {
         lines > MAX_TYPED_HEADER_LINES
-            || lines > MAX_HEADER_LINES
-                && !(self.type_lists() && js_ts::type_args::holds_list(self.masked, start, at))
+            || lines > MAX_HEADER_LINES && !(self.type_lists() && self.lists.any(start, at))
     }
 
     fn open_block(&mut self, i: usize) {

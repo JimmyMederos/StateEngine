@@ -206,8 +206,7 @@ fn clauses(spec: &Spec, source: &Source<'_>, found: &mut Vec<Found>) {
             _ => open,
         };
         let stop = full_stop(source, after);
-        let text = source.slice(after, stop);
-        let body = text.contains("->") || text.contains(":-") || spec.tag == "prolog";
+        let body = spec.tag == "prolog" || arrow(source, after) < stop;
         if !body || super::listed("if case receive begin fun try", name) {
             last = None;
             continue;
@@ -236,13 +235,26 @@ fn clauses(spec: &Spec, source: &Source<'_>, found: &mut Vec<Found>) {
     }
 }
 
+/// Where the next `->` or `:-` stands.
+fn arrow(source: &Source<'_>, from: usize) -> usize {
+    let whole = source.masked.len();
+    let next = |(nth, mark): (usize, &str)| {
+        source.end_at((body::ARROW, nth), from, || {
+            let text = source.slice(from, whole);
+            from + text.find(mark).unwrap_or(text.len())
+        })
+    };
+    next((0, "->")).min(next((1, ":-")))
+}
+
 fn full_stop(source: &Source<'_>, from: usize) -> usize {
     let bytes = source.masked.as_bytes();
     let ends =
-        |at: usize| bytes[at] == b'.' && bytes.get(at + 1).is_none_or(u8::is_ascii_whitespace);
-    (from..bytes.len())
-        .find(|at| ends(*at))
-        .map_or(bytes.len(), |at| at + 1)
+        |at: &usize| bytes[*at] == b'.' && bytes.get(at + 1).is_none_or(u8::is_ascii_whitespace);
+    let stop = source.end_at((body::CLAUSE_STOP, 0), from, || {
+        (from..bytes.len()).find(ends).unwrap_or(bytes.len())
+    });
+    (stop + 1).min(bytes.len())
 }
 
 /// `.card`, `#main` and `%placeholder` rules. A name is declared by the first
@@ -253,13 +265,18 @@ fn selectors(source: &Source<'_>, found: &mut Vec<Found>) {
     let mut rules: Vec<Found> = Vec::new();
     // `--edge: 2px` sets a property others read with `var(--edge)`.
     for (at, _) in source.masked.match_indices("--") {
+        if at > 0 && bytes[at - 1] == b'-' {
+            continue;
+        }
+        let before = source.slice(0, at).trim_end();
+        if !(before.is_empty() || before.ends_with(['{', ';', '}'])) {
+            continue;
+        }
         let name = source.slice(at, source.masked.len());
         let len = name
             .find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
             .unwrap_or(name.len());
-        let before = source.slice(0, at).trim_end();
-        let sets = before.is_empty() || before.ends_with(['{', ';', '}']);
-        if sets && source.byte(source.skip_blank(at + len)) == b':' && rules.len() < MAX_SYMBOLS {
+        if source.byte(source.skip_blank(at + len)) == b':' && rules.len() < MAX_SYMBOLS {
             let end = statement_end(source, at + len);
             rules.push(Found::new(&name[..len], SymbolKind::Variable, at, end, end));
         }
@@ -273,7 +290,9 @@ fn selectors(source: &Source<'_>, found: &mut Vec<Found>) {
         if open > 0 && b"#@$".contains(&bytes[open - 1]) {
             continue;
         }
-        open_rules.retain(|(end, _)| *end > open);
+        while open_rules.last().is_some_and(|(end, _)| *end <= open) {
+            open_rules.pop();
+        }
         let outer = open_rules
             .last()
             .map_or("", |(_, name)| name.as_str())
@@ -341,6 +360,7 @@ fn selector_name(selector: &str, outer: &str) -> Option<(String, SymbolKind, boo
     };
     if let Some(rest) = plain.strip_prefix('&')
         && !outer.is_empty()
+        && outer.len() + rest.len() <= MAX_SELECTOR
         && named(rest)
     {
         return Some((
@@ -361,6 +381,8 @@ fn selector_name(selector: &str, outer: &str) -> Option<(String, SymbolKind, boo
 }
 
 const MAX_TAG: usize = 2048;
+/// Longest name put together from the rules around it.
+const MAX_SELECTOR: usize = 256;
 
 /// Headings and named elements of a markup file.
 fn elements(source: &Source<'_>, found: &mut Vec<Found>) {

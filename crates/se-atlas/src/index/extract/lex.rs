@@ -7,6 +7,7 @@ pub(super) use jsx::ends_element;
 mod scripting;
 
 use super::{Grammar, generic::embed};
+use std::cell::Cell;
 
 /// Lexical features a language enables.
 pub(crate) mod feature {
@@ -117,7 +118,7 @@ impl LexSpec {
 const C_LIKE: LexSpec = LexSpec::C_LIKE;
 const HASH_LIKE: LexSpec = LexSpec::HASH_LIKE;
 
-fn spec_for(grammar: Grammar) -> Option<LexSpec> {
+pub(super) fn spec_for(grammar: Grammar) -> Option<LexSpec> {
     Some(match grammar {
         Grammar::Rust => LexSpec {
             quotes: b"\"",
@@ -218,8 +219,9 @@ fn openers(spec: &LexSpec) -> [bool; 256] {
         .iter()
         .chain(spec.blocks.iter().map(|(open, _)| open));
     let texts = texts.chain(spec.raw.iter().map(|(open, _)| open));
-    for text in texts {
-        if let Some(byte) = text.trim_start_matches('^').as_bytes().first() {
+    // One that must start its line is looked for there.
+    for text in texts.filter(|text| !text.starts_with('^')) {
+        if let Some(byte) = text.as_bytes().first() {
             table[usize::from(*byte)] = true;
         }
     }
@@ -248,11 +250,24 @@ fn openers(spec: &LexSpec) -> [bool; 256] {
     table
 }
 
+/// How one text is read.
+struct Reading<'a> {
+    spec: &'a LexSpec,
+    mask_strings: bool,
+    /// The end of the last line in which a regular expression never closed.
+    unclosed: Cell<usize>,
+}
+
 pub(super) fn mask_with(text: &str, spec: &LexSpec, mask_strings: bool) -> String {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     let opens = openers(spec);
-    let mut heredocs = scripting::Heredocs::default();
+    let how = &Reading {
+        spec,
+        mask_strings,
+        unclosed: Cell::new(0),
+    };
+    let mut heredocs = scripting::Heredocs::new(bytes);
     let mut markup = spec.has(JSX).then(|| jsx::Markup::of(bytes)).flatten();
     let (mut i, mut previous, mut leading) = (0, b'\n', true);
     while i < bytes.len() {
@@ -279,7 +294,7 @@ pub(super) fn mask_with(text: &str, spec: &LexSpec, mask_strings: bool) -> Strin
         if bytes[i] == b'\n' {
             leading = true;
             i += 1;
-            if let Some(end) = heredocs.body_end(bytes, i) {
+            if let Some(end) = heredocs.body_end(i) {
                 if mask_strings {
                     blank(&mut out, i, end);
                 }
@@ -302,25 +317,25 @@ pub(super) fn mask_with(text: &str, spec: &LexSpec, mask_strings: bool) -> Strin
         }
         leading = false;
         if spec.has(HEREDOC)
-            && let Some(end) = heredocs.opened(bytes, i)
+            && let Some(end) = heredocs.opened(i)
         {
             previous = b'"';
             i = end;
             continue;
         }
         if spec.has(TEMPLATE) && bytes[i] == b'`' {
-            let end = mask_template(bytes, &mut out, i, spec, mask_strings);
+            let end = mask_template(bytes, &mut out, i, how);
             previous = b'"';
             i = end;
             continue;
         }
         if !spec.interpolation.is_empty() && bytes[i] == b'"' {
-            let end = scripting::interpolated(bytes, &mut out, i, spec, mask_strings);
+            let end = scripting::interpolated(bytes, &mut out, i, how);
             previous = b'"';
             i = end;
             continue;
         }
-        if let Some((inner, end)) = string_span(bytes, i, spec, previous) {
+        if let Some((inner, end)) = string_span(bytes, i, how, previous) {
             if mask_strings {
                 blank(&mut out, inner.0, inner.1);
             }
@@ -353,10 +368,9 @@ fn leading_comment_end(bytes: &[u8], i: usize, spec: &LexSpec) -> Option<usize> 
     if spec.start.is_empty() && !spec.blocks.iter().any(|(open, _)| open.starts_with('^')) {
         return None;
     }
-    let column = i - bytes[..i]
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |newline| newline + 1);
+    // No marker stands further in than the seventh column.
+    let before = bytes[..i].iter().rev().take(8);
+    let column = before.take_while(|b| **b != b'\n').count();
     let begins = |marker: &str| {
         let head = bytes.get(i..i + marker.len());
         let bounded = !marker.ends_with(|c: char| c.is_ascii_alphabetic())
@@ -447,7 +461,8 @@ fn block_end(bytes: &[u8], mut i: usize, open: &str, close: &str, nested: bool) 
 type Span = ((usize, usize), usize);
 
 /// The blanked interior and the resume offset of a string starting at `i`.
-fn string_span(bytes: &[u8], i: usize, spec: &LexSpec, previous: u8) -> Option<Span> {
+fn string_span(bytes: &[u8], i: usize, how: &Reading<'_>, previous: u8) -> Option<Span> {
+    let spec = how.spec;
     let b = bytes[i];
     if let Some(span) = scripting::quote_like(bytes, i, spec) {
         return Some(span);
@@ -480,9 +495,11 @@ fn string_span(bytes: &[u8], i: usize, spec: &LexSpec, previous: u8) -> Option<S
             quoted(bytes, i, b, spec.has(MULTILINE))
         });
     }
-    let after_word = spec.has(REGEX_AFTER_WORD) && scripting::regex_word_before(bytes, i);
-    if spec.has(REGEX) && b == b'/' && (after_word || regex_may_start(bytes, i, previous)) {
-        return regex(bytes, i);
+    if spec.has(REGEX) && b == b'/' {
+        let after_word = spec.has(REGEX_AFTER_WORD) && scripting::regex_word_before(bytes, i);
+        if after_word || regex_may_start(bytes, i, previous) {
+            return regex(bytes, i, &how.unclosed);
+        }
     }
     None
 }
@@ -501,20 +518,14 @@ fn quoted(bytes: &[u8], i: usize, quote: u8, multiline: bool) -> Span {
 }
 
 /// Scan a JS/TS template literal starting at the opening backtick `i`.
-/// When `mask_strings` is true, blanks static text chunks and the `${` / `}`
+/// When strings are masked, blanks static text chunks and the `${` / `}`
 /// delimiters while preserving code inside `${...}` interpolations (recursively
 /// masking comments, strings, regexes, and nested templates inside them).
-fn mask_template(
-    bytes: &[u8],
-    out: &mut [u8],
-    i: usize,
-    spec: &LexSpec,
-    mask_strings: bool,
-) -> usize {
-    match template_close(bytes, out, i + 1, 0, spec, mask_strings) {
+fn mask_template(bytes: &[u8], out: &mut [u8], i: usize, how: &Reading<'_>) -> usize {
+    match template_close(bytes, out, i + 1, 0, how) {
         Some(close) => (close + 1).min(bytes.len()),
         None => {
-            if mask_strings {
+            if how.mask_strings {
                 blank(out, i + 1, bytes.len());
             }
             bytes.len()
@@ -528,9 +539,9 @@ fn template_close(
     out: &mut [u8],
     mut j: usize,
     depth: usize,
-    spec: &LexSpec,
-    mask_strings: bool,
+    how: &Reading<'_>,
 ) -> Option<usize> {
+    let mask_strings = how.mask_strings;
     let mut chunk_start = j;
     while j < bytes.len() {
         match bytes[j] {
@@ -545,7 +556,7 @@ fn template_close(
                 if mask_strings {
                     blank(out, chunk_start, j + 2);
                 }
-                let end = interpolation_end(bytes, out, j + 2, depth, spec, mask_strings)?;
+                let end = interpolation_end(bytes, out, j + 2, depth, how)?;
                 if mask_strings {
                     blank(out, end - 1, end);
                 }
@@ -560,19 +571,19 @@ fn template_close(
 
 /// Offset just past the `}` that closes an interpolation starting at `j`.
 /// Masks comments (always) and strings/regexes/nested-template text (when
-/// `mask_strings` is true) so `}` or backticks inside them never desynchronize
+/// strings are masked) so `}` or backticks inside them never desynchronize
 /// the enclosing template while real code inside `${...}` remains visible.
 fn interpolation_end(
     bytes: &[u8],
     out: &mut [u8],
     mut j: usize,
     depth: usize,
-    spec: &LexSpec,
-    mask_strings: bool,
+    how: &Reading<'_>,
 ) -> Option<usize> {
     if depth >= MAX_TEMPLATE_DEPTH {
         return None;
     }
+    let (spec, mask_strings) = (how.spec, how.mask_strings);
     let mut braces = 0usize;
     let mut previous = b'{';
     while j < bytes.len() {
@@ -592,7 +603,7 @@ fn interpolation_end(
                 previous = b'}';
             }
             b'`' => {
-                j = template_close(bytes, out, j + 1, depth + 1, spec, mask_strings)? + 1;
+                j = template_close(bytes, out, j + 1, depth + 1, how)? + 1;
                 previous = b'"';
                 continue;
             }
@@ -606,7 +617,7 @@ fn interpolation_end(
                 continue;
             }
             b'/' if spec.has(REGEX) && regex_may_start(bytes, j, previous) => {
-                if let Some((inner, end)) = regex(bytes, j) {
+                if let Some((inner, end)) = regex(bytes, j, &how.unclosed) {
                     if mask_strings {
                         blank(out, inner.0, inner.1);
                     }
@@ -753,10 +764,13 @@ pub(crate) fn closes_regex(raw: &str, masked: &str, close: usize) -> bool {
         .map_or(0, |p| p + 1);
     let previous = prev_end.checked_sub(1).map_or(b'\n', |p| mbytes[p]);
     regex_may_start(mbytes, open, previous)
-        && regex(rbytes, open).is_some_and(|(_, end)| end == close + 1)
+        && regex(rbytes, open, &Cell::new(0)).is_some_and(|(_, end)| end == close + 1)
 }
 
-fn regex(bytes: &[u8], i: usize) -> Option<Span> {
+/// The regular expression at `i`. When one ran to the end of its line
+/// unclosed, up to `unclosed`, every `/` past the next bracket was seen to
+/// close nothing, so a later one on that line looks no further than that.
+fn regex(bytes: &[u8], i: usize, unclosed: &Cell<usize>) -> Option<Span> {
     let next = *bytes.get(i + 1)?;
     if next == b'/' || next == b'*' {
         return None;
@@ -766,7 +780,8 @@ fn regex(bytes: &[u8], i: usize) -> Option<Span> {
     while j < bytes.len() {
         match bytes[j] {
             b'\\' => j += 2,
-            b'\n' => return None,
+            b'\n' => break,
+            b'[' | b']' if i < unclosed.get() => return None,
             b'[' => {
                 class = true;
                 j += 1;
@@ -779,5 +794,6 @@ fn regex(bytes: &[u8], i: usize) -> Option<Span> {
             _ => j += 1,
         }
     }
+    unclosed.set(j.min(bytes.len()));
     None
 }

@@ -19,6 +19,7 @@ mod paths;
 mod python;
 pub(crate) mod reexport;
 mod rust;
+mod stretches;
 pub mod tokens;
 
 use crate::index::decode;
