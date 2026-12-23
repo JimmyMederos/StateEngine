@@ -1,13 +1,18 @@
 //! Proof of narrow project scope, watch-only refusal, coordination-home
-//! isolation, and grant revocation for read-only remote Atlas queries.
-use super::{Seeded, default_opts, machine_session, support};
+//! isolation, and grant revocation for read-only remote Atlas queries: a map,
+//! a call trace and a coverage count each.
+use super::{
+    Seeded,
+    calls_and_coverage::{coverage, trace},
+    default_opts, machine_session, support,
+};
 use se_host::remote::{
     auth::{Security, VerifiedLocalOwner},
     session::RevokeGrant,
     *,
 };
 use se_remote::client::ClientConnector;
-use se_types::{IdempotencyKey, ProjectId};
+use se_types::{Code, IdempotencyKey, ProjectId};
 use support::{Check, require};
 
 fn map_req(project: &ProjectId) -> RemoteAtlas {
@@ -17,6 +22,25 @@ fn map_req(project: &ProjectId) -> RemoteAtlas {
             options: default_opts(),
         },
     }
+}
+
+/// Each is refused for want of authority, never as a question the host is
+/// too old for.
+async fn refused(client: &dyn RemoteClient, project: &ProjectId, why: &str) -> Check {
+    let callers = trace(project, None, Some("greet_remote_atlas"), 16_384)?;
+    for request in [map_req(project), callers, coverage(project)] {
+        let kind = request.query.kind();
+        let error = client
+            .atlas(RemoteCallContext::human_device(), request)
+            .await
+            .err()
+            .ok_or(format!("{kind}: {why}"))?;
+        require(
+            error.code() != Code::RuntimeIncompatible,
+            format!("{kind}: {why}: {error}"),
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) async fn verify_narrow_scope(
@@ -40,25 +64,13 @@ pub(super) async fn verify_narrow_scope(
             == RemoteAtlasKind::Map,
         "narrow prj_a",
     )?;
-    require(
-        narrow
-            .atlas(RemoteCallContext::human_device(), map_req(&seeded.prj_b))
-            .await
-            .is_err(),
-        "narrow prj_b refused",
-    )?;
+    refused(&*narrow, &seeded.prj_b, "narrow prj_b refused").await?;
     let mut forged = machine_session(&seeded.grant_narrow)?;
     forged.scope.targets.clear();
     let forged_client = connector
         .connect(route.clone(), forged, seeded.narrow_secret.clone())
         .await?;
-    require(
-        forged_client
-            .atlas(RemoteCallContext::human_device(), map_req(&seeded.prj_b))
-            .await
-            .is_err(),
-        "dest narrow prj_b refused",
-    )?;
+    refused(&*forged_client, &seeded.prj_b, "dest narrow prj_b refused").await?;
     let _ = narrow.close().await;
     let _ = forged_client.close().await;
     Ok(())
@@ -79,35 +91,14 @@ pub(super) async fn verify_watch_chief_and_revoke(
             seeded.watch_secret.clone(),
         )
         .await?;
-    require(
-        watch
-            .atlas(RemoteCallContext::human_device(), map_req(&seeded.prj_a))
-            .await
-            .is_err(),
-        "watch-only refused",
-    )?;
+    refused(&*watch, &seeded.prj_a, "watch-only refused").await?;
     let mut forged = machine_session(&seeded.grant_watch)?;
     forged.scope.verbs.push(RemoteVerb::List);
     let forged_watch = connector
         .connect(route.clone(), forged, seeded.watch_secret.clone())
         .await?;
-    require(
-        forged_watch
-            .atlas(RemoteCallContext::human_device(), map_req(&seeded.prj_a))
-            .await
-            .is_err(),
-        "dest watch-only refused",
-    )?;
-    require(
-        wild_client
-            .atlas(
-                RemoteCallContext::human_device(),
-                map_req(&seeded.prj_chief),
-            )
-            .await
-            .is_err(),
-        "chief home refused",
-    )?;
+    refused(&*forged_watch, &seeded.prj_a, "dest watch-only refused").await?;
+    refused(wild_client, &seeded.prj_chief, "chief home refused").await?;
     security
         .revoke(
             owner,
@@ -118,13 +109,7 @@ pub(super) async fn verify_watch_chief_and_revoke(
             },
         )
         .await?;
-    require(
-        wild_client
-            .atlas(RemoteCallContext::human_device(), map_req(&seeded.prj_a))
-            .await
-            .is_err(),
-        "revoked grant refused",
-    )?;
+    refused(wild_client, &seeded.prj_a, "revoked grant refused").await?;
     let _ = watch.close().await;
     let _ = forged_watch.close().await;
     Ok(())

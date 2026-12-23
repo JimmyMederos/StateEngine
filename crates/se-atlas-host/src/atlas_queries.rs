@@ -375,7 +375,7 @@ fn answer(
             .into()
         }
         AtlasRead::Coverage(input) => AtlasCoverageOutput {
-            answer: coverage::coverage(engine, input.options.byte_budget)?,
+            answer: coverage::coverage(engine, input.options.byte_budget, viewer)?,
         }
         .into(),
     })

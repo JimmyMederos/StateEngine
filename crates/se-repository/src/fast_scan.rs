@@ -107,6 +107,23 @@ pub(super) fn check_v4_index(git_dir: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// An index file whose entries are exactly the files of one tree.
+pub(super) struct TreeIndex(Vec<u8>);
+
+impl TreeIndex {
+    /// `None` when Git did not record in the index that it equals `tree`.
+    pub(super) fn of(git_dir: &Path, tree: Oid) -> Option<Self> {
+        let IndexFile { bytes, .. } = read_index_bytes(git_dir, false).ok()??;
+        let recorded = parse_index(&bytes).ok()??.root_tree_oid?;
+        (recorded.as_slice() == tree.as_bytes()).then_some(Self(bytes))
+    }
+
+    /// Whether the index file is still this one.
+    pub(super) fn is_current(&self, git_dir: &Path) -> bool {
+        read_index_bytes(git_dir, false).is_ok_and(|now| now.is_some_and(|now| now.bytes == self.0))
+    }
+}
+
 fn read_index_bytes(git_dir: &Path, only_v4: bool) -> Result<Option<IndexFile>, &'static str> {
     const TOO_LARGE: &str = "Git index v4 exceeds the supported input size";
     let mut file = match File::open(git_dir.join("index")) {

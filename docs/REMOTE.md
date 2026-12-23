@@ -70,10 +70,11 @@ se remote atlas map --host build --project PROJECT_ID
 se remote atlas find "query" --host build --project PROJECT_ID
 se remote atlas inspect SymbolName --host build --project PROJECT_ID
 se remote atlas impact --diff HEAD --host build --project PROJECT_ID
+se remote atlas callers SymbolName --host build --project PROJECT_ID
 ```
 
-The seven read-only subcommands (`find`, `inspect`, `refs`, `impact`, `outline`, `map`,
-`changes`) share local `se atlas` flags, `--require-complete` (exit 2 when incomplete),
+The read-only subcommands (`find`, `inspect`, `refs`, `impact`, `outline`, `map`,
+`changes`, `trace`, `callers`, `calls`, `coverage`) share local `se atlas` flags, `--require-complete` (exit 2 when incomplete),
 and compact-by-default output (`--json` for structured JSON), capped at a 49152-byte
 budget to fit the paired SSH frame. Remote Atlas never writes, triggers hooks, reads
 destination project records (messages, working notes, captured edits, or turns), or
@@ -81,7 +82,14 @@ exposes destination edit authorship (witnessed and captured agent names, agent I
 event IDs are redacted across `changes`, `inspect`, and `impact --diff`). Remote `find`
 searches repository code, symbols, text, and paths only (`all`, `code`, `symbol`, `text`,
 `path`); record-only kinds (`message`, `working`, `edit`, `commit`, `turn`) are refused.
-Bound agents call MCP `stateengine_remote_atlas` with `{ host, request: { project, query: { kind, ... } } }`.
+Remote `coverage` counts private, ignored and build-output files without naming them, since
+no other remote answer does.
+Bound agents call MCP `stateengine_remote_atlas` with `{ host, request: { project, query: { kind, ... } } }`;
+kind `trace` with only `to` lists callers and with only `from` lists calls.
+
+A destination older than `trace` and `coverage` cannot read those requests and closes the
+connection. You are then told to update StateEngine on that machine. Another request under way
+on the same connection ends too: ask again, and retry a send with its original key.
 
 ## Disconnect and forget
 

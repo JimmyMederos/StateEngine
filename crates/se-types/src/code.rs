@@ -600,6 +600,10 @@ pub struct MemberNames {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Outline {
     pub file: CodePointer,
+    /// The path is a link: found by its name and never followed, so nothing
+    /// is listed below it and nothing is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link: bool,
     pub language: Option<Language>,
     pub coverage: FileCoverage,
     pub symbols: Vec<OutlineSymbol>,

@@ -30,6 +30,7 @@ fn symbol(line: u32, end: u32) -> OutlineSymbol {
 
 fn outline(symbols: Vec<OutlineSymbol>) -> Outcome<Outline> {
     Ok(Outline {
+        link: false,
         file: CodePointer {
             file: FileId([1; 16]),
             path: RelativePath::new("src/lib.rs")?,

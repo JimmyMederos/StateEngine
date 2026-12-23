@@ -132,8 +132,23 @@ impl Root {
         query: &ImpactQuery,
         records: &dyn RecordCheck,
     ) -> Result<Answer<Read<Impact>>> {
-        let (index, dirty) = self.shared.snapshot()?;
-        nav::impact(&self.shared, &index, &dirty, query, records)
+        self.impact_of(self.walk_impact(query)?, query, records)
+    }
+
+    /// The walk behind [`Self::impact`], which is most of its work and checks
+    /// no record, so several may run at once.
+    pub(crate) fn walk_impact(&self, query: &ImpactQuery) -> Result<nav::ImpactWalk> {
+        nav::walk_impact(&self.shared, query)
+    }
+
+    /// The answer to `query` from its walk.
+    pub(crate) fn impact_of(
+        &self,
+        walk: nav::ImpactWalk,
+        query: &ImpactQuery,
+        records: &dyn RecordCheck,
+    ) -> Result<Answer<Read<Impact>>> {
+        nav::impact(&self.shared, walk, query, records)
     }
 
     /// Who calls a function, what it calls, or how one reaches another.

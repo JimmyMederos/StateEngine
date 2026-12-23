@@ -28,11 +28,13 @@ pub(crate) mod made;
 pub mod map;
 pub mod names;
 pub mod outline;
+pub mod outlines;
 mod pick;
 mod profile;
 mod reexports;
 pub mod refs;
 pub mod target;
+pub mod threads;
 pub mod touched;
 pub mod trace;
 

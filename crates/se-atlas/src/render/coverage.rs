@@ -48,8 +48,10 @@ fn body(found: &RepoCoverage, output: &mut String) {
         for name in &group.names {
             output.push_str(&format!("{}{}\n", escape(&name.path), size(name)));
         }
-        if group.more > 0 {
-            output.push_str(&format!("[+{} more]\n", grouped(group.more)));
+        match (group.names.is_empty(), group.more) {
+            (_, 0) => {}
+            (true, more) => output.push_str(&format!("[{} not named]\n", grouped(more))),
+            (false, more) => output.push_str(&format!("[+{} more]\n", grouped(more))),
         }
     }
     if !rest.is_empty() {
@@ -63,10 +65,10 @@ fn body(found: &RepoCoverage, output: &mut String) {
             .map(|name| format!("{}{}", escape(&name.path), size(name)))
             .collect();
         let hidden = group.more + group.names.len().saturating_sub(NAMES_PER_LINE) as u64;
-        let more = if hidden > 0 {
-            format!(", +{} more", grouped(hidden))
-        } else {
-            String::new()
+        let more = match (names.is_empty(), hidden) {
+            (_, 0) => String::new(),
+            (true, _) => "not named".to_owned(),
+            (false, hidden) => format!(", +{} more", grouped(hidden)),
         };
         output.push_str(&format!(
             "{} · {}: {}{more}\n",
@@ -180,6 +182,35 @@ mod tests {
         assert_eq!(percent(&found(100_000, 99_999, false)), "99.9%");
         assert_eq!(percent(&found(10, 10, false)), "99.9%");
         assert_eq!(percent(&found(0, 0, false)), "0.0%");
+    }
+
+    #[test]
+    fn withheld_names_are_said_to_be_missing() {
+        let mut found = found(3, 2, false);
+        found.groups = [CoverageGap::Private, CoverageGap::GitIgnored]
+            .map(|why| CoverageGroup {
+                why,
+                files: u64::from(why.is_gap()),
+                names: vec![CoverageName {
+                    path: "client.txt".to_owned(),
+                    bytes: None,
+                    indexed_bytes: None,
+                }],
+                more: 1,
+            })
+            .into();
+        found.withhold_names(CoverageGap::is_kept_out);
+        let mut text = String::new();
+        body(&found, &mut text);
+        assert_eq!(
+            text.split_once('\n').map(|(_, rest)| rest),
+            Some(
+                "# private, never opened · 1 file\n\
+                 [2 not named]\n\
+                 # nothing more to index\n\
+                 ignored by Git · 2: not named\n"
+            )
+        );
     }
 
     #[test]

@@ -393,6 +393,23 @@ impl Prepared {
     }
 }
 
+/// The working tree and index against `tree`. An index that is that tree
+/// cannot differ from it, so then only the working tree is compared.
+fn against<'a>(
+    repository: &'a Repository,
+    tree: &git2::Tree<'_>,
+    options: &mut DiffOptions,
+) -> Result<git2::Diff<'a>, git2::Error> {
+    if let Some(index) = crate::fast_scan::TreeIndex::of(repository.path(), tree.id()) {
+        let diff = repository.diff_index_to_workdir(None, Some(options))?;
+        // Otherwise it was written meanwhile, and which one was read is unknown.
+        if index.is_current(repository.path()) {
+            return Ok(diff);
+        }
+    }
+    repository.diff_tree_to_workdir_with_index(Some(tree), Some(options))
+}
+
 /// The working tree and index against `base`'s tree, untracked files
 /// included, as paths relative to `root` (which may sit below the top).
 pub(super) fn changed_paths(
@@ -429,8 +446,7 @@ pub(super) fn changed_paths(
         .context_lines(0)
         .interhunk_lines(0)
         .max_size(crate::diff::hunks::MAX_BYTES as i64);
-    let diff = repository
-        .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))
+    let diff = against(repository, &tree, &mut options)
         .map_err(|error| super::DiffError::Fallback(describe(error)))?;
     let root = root.canonicalize().map_err(|error| {
         super::DiffError::Fatal(format!("cannot identify the registered root: {error}"))

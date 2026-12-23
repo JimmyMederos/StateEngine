@@ -160,6 +160,7 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
         })
         .collect();
     let outline = Outline {
+        link: false,
         file: CodePointer {
             file: FileId([4; 16]),
             path: path.clone(),

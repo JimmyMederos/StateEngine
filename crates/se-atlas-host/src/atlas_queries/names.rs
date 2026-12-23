@@ -12,6 +12,7 @@ use se_atlas::{
         Resolved,
         leftovers::{Leftovers, Place, Total},
         names::{Change, NameDelta, Texts, gone_files},
+        outlines::Outlines,
     },
 };
 use se_types::{Read, code::*};
@@ -111,10 +112,14 @@ fn is_lost(name: &ChangedName) -> bool {
 }
 
 /// Every name the changed files lost or declare differently, with its uses.
-pub(super) fn names(engine: &Root, texts: &[Texts<'_>]) -> AtlasResult<Names> {
+pub(super) fn names(
+    engine: &Root,
+    texts: &[Texts<'_>],
+    outlines: &Outlines<'_>,
+) -> AtlasResult<Names> {
     let deadline = Instant::now() + NAME_WORK;
     let files = gone_files(texts);
-    let (mut deltas, more) = engine.changed_names(texts)?;
+    let (mut deltas, more) = engine.changed_names(texts, outlines)?;
     // A file that moved whole took its names along.
     deltas.retain(|delta| {
         let Change::Moved { path, .. } = &delta.change else {
