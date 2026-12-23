@@ -12,11 +12,12 @@ use crate::index::{
 use crate::search::{Budget, Scope, fuzzy};
 use std::collections::{HashMap, HashSet};
 
-/// Files read for one description. Of 720 descriptions of functions in two
-/// large repositories, reading twice as many found no more of them.
-const MAX_FILES: usize = 150;
+/// Files read for one description. Of 1,700 descriptions of functions in five
+/// repositories, 97 in 100 had theirs among these; half as many files again
+/// held one more.
+const MAX_FILES: usize = 200;
 /// Source bytes read for one description.
-const MAX_BYTES: u64 = 6 << 20;
+const MAX_BYTES: u64 = 8 << 20;
 /// A file larger than this, mostly generated, is read only with the bytes
 /// the others leave.
 const LARGE: u64 = 512 << 10;
@@ -63,15 +64,19 @@ struct FileFacts {
     headings: bool,
 }
 
-/// Saturation and length damping of a word's count in one file.
-const K: f64 = 1.5;
-const LENGTH: f64 = 0.6;
+/// Saturation and length damping of a word's count in one file, and how much
+/// a rarer word counts for more. A file is damped as if at most this many
+/// times the usual size.
+const K: f64 = 2.0;
+const LENGTH: f64 = 0.95;
+const LONGEST: f64 = 20.0;
+const RARITY: f64 = 0.7;
 
 fn weight(kinship: Kinship) -> f64 {
     match kinship {
         Kinship::Own => 1.0,
-        Kinship::Same => 0.5,
-        Kinship::Close => 0.15,
+        Kinship::Same => 0.3,
+        Kinship::Close => 0.05,
     }
 }
 
@@ -89,7 +94,7 @@ pub(super) fn choose(
     let mean = files.iter().map(|f| f.size as f64).sum::<f64>() / files.len().max(1) as f64;
     let damp: Vec<f64> = files
         .iter()
-        .map(|f| 1.0 / ((1.0 - LENGTH) + LENGTH * (f.size as f64 / mean.max(1.0)).min(10.0)))
+        .map(|f| 1.0 / ((1.0 - LENGTH) + LENGTH * (f.size as f64 / mean.max(1.0)).min(LONGEST)))
         .collect();
     let mut counts = Counts {
         snapshot,
@@ -112,7 +117,7 @@ pub(super) fn choose(
             }
         }
         for (at, tf) in tf {
-            scores[at] += term.idf * tf / (K + tf);
+            scores[at] += term.idf.powf(RARITY) * tf / (K + tf);
         }
         terms.push(term);
     }

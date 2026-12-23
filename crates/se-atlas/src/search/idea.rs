@@ -13,6 +13,7 @@
 //! the words each one matched. Lines and names that hold the query exactly as
 //! written still come first, and the plain word matches follow the guesses.
 mod files;
+mod order;
 mod parts;
 mod score;
 mod words;
@@ -94,13 +95,25 @@ pub(crate) fn text(
     }
     let share = Budget::start(request.deadline.mul_f64(DEADLINE_SHARE));
     let guesses = guess(snapshot, root, request, &ideas, &share, &mut outcome)?;
-    let matched = {
-        // Every page is cut from the same list, so a later page never
-        // repeats or skips a hit of an earlier one.
-        let mut whole = request.clone();
-        (whole.limit, whole.max_bytes) = (MAX_LIMIT, MAX_MAX_BYTES);
-        index::text(snapshot, root, &whole, words, literals, budget)?
-    };
+    // Every page is cut from the same list, so a later page never repeats or
+    // skips a hit of an earlier one.
+    let mut whole = request.clone();
+    (whole.limit, whole.max_bytes) = (MAX_LIMIT, MAX_MAX_BYTES);
+    // While guesses are left to show, only what leads them is looked for: the
+    // query as written, in the files where it stands. The other matches come
+    // after the last guess and are looked for on that page.
+    let query = (request.query.as_str(), ideas.as_slice());
+    if guesses.len() > request.limit()
+        && let Some(paths) =
+            order::holding_whole(snapshot, root, query, &Scope::new(request), budget)?
+    {
+        outcome.omitted_at_least = true;
+        if paths.is_empty() {
+            return Ok(merge(request, outcome, guesses, SearchOutcome::default()));
+        }
+        whole.in_paths = paths;
+    }
+    let matched = index::text(snapshot, root, &whole, words, literals, budget)?;
     Ok(merge(request, outcome, guesses, matched))
 }
 
@@ -150,6 +163,7 @@ fn merge(
     outcome.files_refused += ideas.files_refused;
     outcome.files_read_failed += ideas.files_read_failed;
     outcome.deadline_reached |= ideas.deadline_reached;
+    outcome.omitted_at_least |= ideas.omitted_at_least;
     outcome.candidate_files = outcome.candidate_files.max(ideas.candidate_files);
     let total = ranked.len();
     let (hits, end) = page(ranked, request);
@@ -202,6 +216,8 @@ struct Task<'a> {
     root: &'a IndexSourceRoot,
     budget: &'a Budget,
     terms: &'a [Term],
+    /// How much of the description each term is.
+    shares: Vec<f64>,
     meanings: Meanings,
     wanted: Wanted,
     /// Words of the description, found in the index or not.
@@ -211,6 +227,8 @@ struct Task<'a> {
 /// A definition that fits, and how well.
 struct Guess {
     score: f64,
+    /// A test, which the description did not ask for.
+    test: bool,
     hit: Hit,
 }
 
@@ -241,9 +259,10 @@ fn guess(
         root,
         budget,
         meanings: meanings(&terms),
+        shares: score::shares(&terms),
         terms: &terms,
         wanted: Wanted {
-            tests: words::asks_for(ideas, &["test", "spec", "fixtur"]),
+            tests: words::asks_for(ideas, &["test", "spec", "fixtur", "mock", "fak", "stub"]),
         },
         asked: ideas.len(),
     };
@@ -256,19 +275,26 @@ fn guess(
         outcome.files_read_failed += found.outcome.files_read_failed;
         outcome.deadline_reached |= found.outcome.deadline_reached;
     }
-    keep_best(&mut guesses);
+    sort(&mut guesses);
+    order::code_before_tests(snapshot, &mut guesses)?;
+    guesses.truncate(MAX_IDEAS);
     Ok(guesses.into_iter().map(|guess| guess.hit).collect())
 }
 
-/// Order by score, then path and line, and keep the best.
+/// Keep the best of one worker's guesses.
 fn keep_best(guesses: &mut Vec<Guess>) {
+    sort(guesses);
+    guesses.truncate(MAX_IDEAS);
+}
+
+/// Order by score, then path and line.
+fn sort(guesses: &mut [Guess]) {
     guesses.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.hit.path.cmp(&b.hit.path))
             .then(a.hit.line.cmp(&b.hit.line))
     });
-    guesses.truncate(MAX_IDEAS);
 }
 
 fn meanings(terms: &[Term]) -> Meanings {
@@ -465,12 +491,15 @@ impl Task<'_> {
         let page = Page::read(&work.path, text, &self.meanings, dictionary);
         let standing = Standing::of(&work.path);
         for definition in &work.definitions {
-            if !page.holds(definition) {
+            let (shares, least) = (&self.shares, LEAST_COVERED);
+            if !page.may_cover(definition, shares, least, &self.meanings, dictionary)
+                || !page.holds(definition)
+            {
                 continue;
             }
             let parts = page.parts(definition, &self.meanings, dictionary);
             let fit = score::fit(
-                self.terms,
+                &self.shares,
                 &parts,
                 definition,
                 standing,
@@ -483,6 +512,7 @@ impl Task<'_> {
             let words = self.words(&fit, dictionary);
             guesses.push(Guess {
                 score: fit.score,
+                test: fit.test,
                 hit: Hit {
                     path: work.path.clone(),
                     line: definition.line,

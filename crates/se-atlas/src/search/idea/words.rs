@@ -3,7 +3,9 @@
 //!
 //! `kin.txt` lists those other words. A line starting with `=` holds one word
 //! in several forms or abbreviations (`= message msg`); any other line is a
-//! word followed by words close to it (`delete remove drop`). Both are
+//! word followed by words close to it (`delete remove drop`). A line starting
+//! with `>` holds a fault and the words of the code that deals with it
+//! (`> broken repair`), which stand for it but not the other way round. All are
 //! compared as stems, and a close word always counts for less than the word
 //! that was asked for.
 use crate::index::extract::tokens;
@@ -59,6 +61,10 @@ impl Kin {
                         kin.link(a, b, Kinship::Same);
                     }
                 }
+            } else if let Some(fault) = line.strip_prefix('>') {
+                let mut stems = fault.split_whitespace().map(stem);
+                let Some(head) = stems.next() else { continue };
+                stems.for_each(|remedy| kin.link(&head, &remedy, Kinship::Same));
             } else {
                 let mut stems = line.split_whitespace().map(stem);
                 let Some(head) = stems.next() else { continue };

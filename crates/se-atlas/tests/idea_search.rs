@@ -159,6 +159,81 @@ fn production_code_leads_unless_the_description_asks_for_tests() -> TestResult {
 }
 
 #[test]
+fn a_fault_finds_the_code_that_deals_with_it() -> TestResult {
+    let repair = "/// Close what the model left open and drop trailing commas.\n\
+                  pub fn mend(arguments: &str) -> Result<Value> {\n\
+                  \x20   parse(&balanced(arguments))\n\
+                  }\n";
+    let plain = "/// Parse the arguments of a tool call.\n\
+                 pub fn read_arguments(call: &Call) -> Result<Value> {\n\
+                 \x20   json::parse(&call.arguments)\n\
+                 }\n\n\
+                 pub fn show_arguments(call: &Call) -> String {\n\
+                 \x20   call.arguments.to_string()\n\
+                 }\n";
+    let repo = TestRepo::build(
+        "ideas-fault",
+        &[
+            ("src/call_repair/mend.rs", repair),
+            ("src/tool_call.rs", plain),
+            ("src/lib.rs", "pub mod call_repair;\npub mod tool_call;\n"),
+        ],
+    )?;
+    let hits = find(&repo, &request("tool call arguments that are broken json"))?;
+    let place = hits
+        .iter()
+        .position(|hit| hit.path == "src/call_repair/mend.rs" && hit.line == 2);
+    assert!(place.is_some_and(|at| at < 3), "{hits:#?}");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.words.contains(&"broken (repair)".to_owned())),
+        "the folder's name counts, and says for what: {hits:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_code_a_test_tests_stands_above_it() -> TestResult {
+    let tests = "/// Stop a command from touching files outside the workspace.\n\
+                 #[test]\n\
+                 fn stops_command_touching_files_outside_workspace() {\n\
+                 \x20   assert!(!allowed(\"rm\", \"/outside/workspace/files\"));\n\
+                 }\n";
+    let code = "/// Whether a command stays inside the workspace.\n\
+                pub fn allowed(command: &str, path: &str) -> bool {\n\
+                \x20   path.starts_with(WORKSPACE)\n\
+                }\n";
+    let other = "/// Stop a command.\n\
+                 pub fn stop(command: &Command) {\n\
+                 \x20   command.kill();\n\
+                 }\n";
+    let repo = TestRepo::build(
+        "ideas-tested",
+        &[
+            (
+                "src/safety/mod.rs",
+                "pub mod rules;\n#[cfg(test)]\nmod tests;\n",
+            ),
+            ("src/safety/rules.rs", code),
+            ("src/safety/tests.rs", tests),
+            ("src/run.rs", other),
+        ],
+    )?;
+    let query = "where do we stop a command from touching files outside the workspace";
+    let hits = find(&repo, &request(query))?;
+    let at = |path: &str| hits.iter().position(|hit| hit.path == path);
+    let (code, test) = (at("src/safety/rules.rs"), at("src/safety/tests.rs"));
+    assert!(code.is_some() && test.is_some(), "{hits:#?}");
+    assert!(code < test, "{hits:#?}");
+    let asked = find(
+        &repo,
+        &request("test that a command outside the workspace is stopped"),
+    )?;
+    assert_eq!(asked[0].path, "src/safety/tests.rs", "{asked:#?}");
+    Ok(())
+}
+
+#[test]
 fn pages_are_cut_from_one_list() -> TestResult {
     let repo = TestRepo::build("ideas-pages", FILES)?;
     let mut request = request("session file answer");
@@ -168,7 +243,14 @@ fn pages_are_cut_from_one_list() -> TestResult {
         request.limit = limit;
         let outcome = search(&repo.reader()?, &repo.root, &request)?;
         assert_eq!(outcome.hits, whole[..limit]);
-        assert_eq!(outcome.omitted, whole.len() - limit);
+        // While guesses are left, the word matches after them are not looked
+        // for, and the count says it is a floor.
+        let left = whole.len() - limit;
+        if outcome.omitted_at_least {
+            assert!((1..=left).contains(&outcome.omitted), "{}", outcome.omitted);
+        } else {
+            assert_eq!(outcome.omitted, left);
+        }
     }
     Ok(())
 }

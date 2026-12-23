@@ -88,9 +88,29 @@ const SIDE_DIRS: &[&str] = &[
     "samples",
 ];
 
+/// Where code stands in for other code so that tests can run.
+const STAND_IN_DIRS: &[&str] = &[
+    "mock",
+    "mocks",
+    "__mocks__",
+    "fixtures",
+    "testdata",
+    "testutil",
+    "testutils",
+];
+
+/// Whether a file is named for the code it stands in for: `mock_storage.go`,
+/// `client.mock.ts`.
+fn stands_in(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.split(['_', '-', '.'])
+        .any(|part| ["mock", "mocks", "fake"].contains(&part.to_ascii_lowercase().as_str()))
+}
+
 /// What a file's place says about everything in it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Standing {
+    /// A test, or code only tests use.
     pub test: bool,
     vendored: bool,
     side: bool,
@@ -104,7 +124,9 @@ impl Standing {
             parts.any(|dir| names.iter().any(|name| dir.eq_ignore_ascii_case(name)))
         };
         Self {
-            test: crate::index::extract::covers::is_test_path(path),
+            test: crate::index::extract::covers::is_test_path(path)
+                || under(STAND_IN_DIRS)
+                || stands_in(path),
             vendored: under(VENDOR_DIRS),
             side: under(SIDE_DIRS),
         }
@@ -126,10 +148,19 @@ pub(super) struct Fit {
     pub covered: f64,
     /// Per word of the description, the closest word found for it.
     pub found: Vec<Option<(Kinship, usize)>>,
+    /// A test, which the description did not ask for.
+    pub test: bool,
+}
+
+/// How much of a description each of its words is, by how telling it is.
+pub(super) fn shares(terms: &[Term]) -> Vec<f64> {
+    let telling = |term: &Term| term.idf.powf(RARITY);
+    let whole: f64 = terms.iter().map(telling).sum::<f64>().max(1e-9);
+    terms.iter().map(|term| telling(term) / whole).collect()
 }
 
 pub(super) fn fit(
-    terms: &[Term],
+    shares: &[f64],
     parts: &Parts,
     definition: &Definition,
     standing: Standing,
@@ -142,18 +173,15 @@ pub(super) fn fit(
         let ratio = (lengths[at] as f64 / usual).min(LONGEST);
         damp[at] = 1.0 / ((1.0 - length) + length * ratio);
     }
-    let mut tally = Tally::new(terms.len());
+    let mut tally = Tally::new(shares.len());
     for said in &parts.said {
         tally.word(*said, damp[said.part as usize], dictionary);
     }
-    let telling = |term: &Term| term.idf.powf(RARITY);
-    let whole: f64 = terms.iter().map(telling).sum::<f64>().max(1e-9);
     let (mut sum, mut present, mut covered) = (0.0, 0.0, 0.0);
-    for (term, x) in terms.iter().zip(&tally.weights) {
-        let share = telling(term) / whole;
+    for (share, x) in shares.iter().zip(&tally.weights) {
         sum += share * x / (K_SUM + x);
         present += share * x / (K_PRESENT + x);
-        covered += if *x > 0.0 { share } else { 0.0 };
+        covered += if *x > 0.0 { *share } else { 0.0 };
     }
     let mut score = SUM * (sum + FLOOR).ln() + PRESENT * (present + FLOOR).ln();
     // A name of several words that the description says in full.
@@ -184,6 +212,7 @@ pub(super) fn fit(
         score,
         covered,
         found: tally.found,
+        test,
     }
 }
 
