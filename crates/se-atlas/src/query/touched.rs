@@ -6,8 +6,8 @@ use super::target::file_by_path;
 use crate::index::{
     Result,
     extract::{
-        Grammar, Symbol, SymbolKind, covers::is_test_path, extract, flags, is_module_source, lex,
-        tokens::MAX_TOKEN_BYTES,
+        Grammar, Symbol, SymbolKind, covers::is_test_path, extract, flags, generic,
+        is_module_source, lex, tokens::MAX_TOKEN_BYTES,
     },
     store::Reader,
 };
@@ -174,7 +174,7 @@ impl Side {
             return None;
         }
         let text: Cow<'_, str> = String::from_utf8_lossy(bytes);
-        let lines = classify(Grammar::detect(path), &text);
+        let lines = classify(Grammar::detect_in(path, &text), &text);
         let owners = owners(&extracted.symbols, lines.len());
         Some(Self {
             symbols: extracted.symbols,
@@ -323,8 +323,11 @@ fn classify(grammar: Grammar, text: &str) -> Vec<Line> {
     text.split('\n')
         .zip(code.split('\n').zip(bare.split('\n')))
         .map(|(raw, (code, bare))| {
+            let listed = grammar.base().listed();
+            let import = open > 0
+                || imports(grammar.base(), code.trim())
+                || listed.is_some_and(|spec| generic::imports::is_import(spec, raw, bare));
             let code = code.trim();
-            let import = open > 0 || imports(grammar, code);
             if import {
                 open = bare.bytes().fold(open, |open, byte| match byte {
                     b'(' | b'[' | b'{' => open + 1,

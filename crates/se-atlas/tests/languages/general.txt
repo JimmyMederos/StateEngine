@@ -1,0 +1,541 @@
+@@ Sources/App/Lamp.swift
+import Foundation
+// func ghost() {}
+protocol Glows { func glow() }
+
+public final class Lamp: Glows {
+    let watts: Int
+    enum Mode { case low, high }
+    init(watts: Int) { self.watts = watts }
+    func glow() {
+        let text = "func fake() { \(dimBy(watts)) }"
+    }
+}
+
+extension Lamp {
+    static func from(_ n: Int) -> Lamp { Lamp(watts: dimBy(n)) }
+}
+
+private func dimBy(_ n: Int) -> Int {
+    n / 2
+}
+@@ has
+3 interface Glows
+3 method glow
+5 class Lamp
+6 const watts
+7 enum Mode
+7 variant low
+7 variant high
+8 method init
+9 method glow
+14 impl Lamp
+15 method from
+18 function dimBy
+@@ calls dimBy 10 15
+@@ src/main/scala/shop/Till.scala
+package shop
+import shop.money.Coin
+// def ghost = 1
+trait Opens { def open(): Unit }
+case class Till(id: Int) extends Opens {
+  val limit = 9
+  def open(): Unit = println(s"def fake ${countCoins(2)}")
+}
+object Till {
+  def countCoins(n: Int): Int = {
+    n * 2
+  }
+  type Row = List[Int]
+}
+@@ has
+1 namespace shop
+4 interface Opens
+4 method open
+5 class Till
+6 const limit
+7 method open
+9 class Till
+10 method countCoins
+13 type Row
+@@ calls countCoins 7
+@@ lib/clock.dart
+import 'package:app/zone.dart';
+// void ghost() {}
+abstract class Ticks { void tick(); }
+class Clock extends Ticks {
+  final int hour;
+  Clock(this.hour);
+  @override
+  void tick() => winding(hour);
+  String get label => 'void fake() {}';
+}
+enum Phase { day, night }
+int winding(int n) {
+  return n + 1;
+}
+@@ has
+3 class Ticks
+3 method tick
+4 class Clock
+5 field hour
+6 method Clock
+8 method tick
+9 method label
+11 enum Phase
+11 variant day
+11 variant night
+12 function winding
+@@ calls winding 8
+@@ ios/Kite.m
+#import "Kite.h"
+// - (void)ghost {}
+#define KITE_MAX 3
+@interface Kite ()
+@property (nonatomic) NSInteger tail;
+@end
+@implementation Kite
+- (void)flyWithSpeed:(NSInteger)speed height:(NSInteger)height {
+    NSLog(@"- (void)fake {}");
+    [self reelIn:speed];
+    knotCount(2);
+}
+- (void)reelIn:(NSInteger)n {
+}
+@end
+static int knotCount(int n) {
+    return n;
+}
+@@ has
+3 macro KITE_MAX
+4 class Kite
+5 field tail
+7 impl Kite
+8 method flyWithSpeed
+13 method reelIn
+16 function knotCount
+@@ calls reelIn 10
+@@ calls knotCount 11
+@@ source/tree.d
+module forest.tree;
+import forest.leaf;
+/+ void ghost() {} +/
+struct Tree
+{
+    int height;
+    void grow() { height = addRing(height); }
+}
+enum Season { spring, fall }
+int addRing(int n)
+{
+    auto text = "void fake() {}";
+    return n + 1;
+}
+unittest { assert(addRing(1) == 2); }
+@@ has
+1 module tree
+1 namespace forest
+4 struct Tree
+6 field height
+7 method grow
+9 enum Season
+9 variant spring
+9 variant fall
+10 function addRing
+15 test unittest
+@@ calls addRing 7 15
+@@ src/door.vala
+using Gtk;
+// void ghost () {}
+public class House.Door : Object {
+    public int width { get; set; }
+    public Door (int w) { width = w; }
+    public void open () { swing_out (width); }
+}
+void swing_out (int n) {
+    print ("void fake () {}");
+}
+@@ has
+3 class Door
+3 namespace House
+4 field width
+5 method Door
+6 method open
+8 function swing_out
+@@ calls swing_out 6
+@@ src/lens.v
+module lens
+import os
+// fn ghost() {}
+pub struct Lens {
+	focus int
+}
+pub fn (l Lens) zoom() int {
+	return bend_light(l.focus)
+}
+fn bend_light(n int) int {
+	println('fn fake() {}')
+	return n
+}
+enum Glass { clear tinted }
+const max_focus = 9
+@@ has
+1 module lens
+4 struct Lens
+7 method zoom
+10 function bend_light
+14 enum Glass
+14 variant clear
+14 variant tinted
+15 const max_focus
+@@ calls bend_light 8
+@@ src/pipe.odin
+package pipe
+import "core:fmt"
+// ghost :: proc() {}
+Pipe :: struct {
+	length: int,
+}
+Kind :: enum { Steel, Copper }
+MAX :: 40
+flow_rate :: proc(p: Pipe) -> int {
+	fmt.println("fake :: proc() {}")
+	return narrow_by(p.length)
+}
+narrow_by :: proc(n: int) -> int { return n }
+@@ has
+1 module pipe
+4 struct Pipe
+5 field length
+7 enum Kind
+7 variant Copper
+7 variant Steel
+8 const MAX
+9 function flow_rate
+13 function narrow_by
+@@ calls narrow_by 11
+@@ src/basket.nim
+import std/tables, stock
+# proc ghost() = discard
+const Limit* = 4
+type
+  Basket* = object
+    size*: int
+  Fruit = enum
+    apple, pear
+proc weighAll*(b: Basket): int =
+  echo "proc fake() = discard"
+  result = scaleUp(b.size)
+func scaleUp(n: int): int = n * 2
+template twice(x: untyped) = x
+@@ has
+3 const Limit
+5 class Basket
+6 field size
+7 enum Fruit
+8 variant apple
+8 variant pear
+9 function weighAll
+12 function scaleUp
+13 macro twice
+@@ calls scaleUp 11
+@@ src/gauge.adb
+with Ada.Text_IO; use Ada.Text_IO;
+-- procedure Ghost is
+package body Gauge is
+   type Level is range 0 .. 10;
+   procedure Show (N : Level) is
+   begin
+      Put_Line ("procedure Fake is");
+      Check_Range (N);
+   end Show;
+   function Half (N : Integer) return Integer is
+   begin
+      return N / 2;
+   end Half;
+   procedure Check_Range (N : Level) is null;
+end Gauge;
+@@ has
+3 module Gauge
+4 type Level
+5 function Show
+10 function Half
+14 function Check_Range
+@@ calls Check_Range 8
+@@ src/Bell.pas
+unit Bell;
+interface
+uses SysUtils, Tower;
+{ procedure Ghost; }
+type
+  TBell = class(TObject)
+    FTone: Integer;
+    procedure Ring;
+  end;
+const MaxTone = 8;
+implementation
+procedure TBell.Ring;
+begin
+  WriteLn('procedure Fake;');
+  StrikeOnce(FTone);
+end;
+procedure StrikeOnce(N: Integer);
+begin
+end;
+end.
+@@ has
+1 module Bell
+6 class TBell
+8 method Ring
+10 const MaxTone
+12 function Ring
+17 function StrikeOnce
+@@ calls StrikeOnce 15
+@@ src/heat.f90
+module heat
+  use grid
+  implicit none
+  ! subroutine ghost()
+  integer, parameter :: rows = 4
+  type :: plate
+    real :: temp
+  end type plate
+contains
+  subroutine warm(p)
+    type(plate) :: p
+    print *, "subroutine fake()"
+    call spread_heat(p)
+  end subroutine warm
+  subroutine spread_heat(p)
+    type(plate) :: p
+  end subroutine
+  real function mean(a)
+    mean = a
+  end function mean
+end module heat
+@@ has
+1 module heat
+5 const rows
+6 struct plate
+10 function warm
+15 function spread_heat
+18 function mean
+@@ calls spread_heat 13
+@@ src/PAYROLL.cbl
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PAYROLL.
+      * PERFORM GHOST-PARA.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-TOTAL PIC 9(5).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           PERFORM ADD-HOURS.
+           STOP RUN.
+       ADD-HOURS.
+           DISPLAY "FAKE-PARA.".
+           ADD 1 TO WS-TOTAL.
+@@ has
+2 module PAYROLL
+5 section WORKING-STORAGE
+6 variable WS-TOTAL
+8 function MAIN-PARA
+11 function ADD-HOURS
+@@ calls ADD-HOURS 9
+@@ src/Shelf.vb
+Imports System.IO
+' Sub Ghost()
+Public Class Shelf
+    Private _size As Integer
+    Public Property Depth As Integer
+    Public Sub Fill(n As Integer)
+        Console.WriteLine("Sub Fake()")
+        StackUp(n)
+    End Sub
+    Private Function StackUp(n As Integer) As Integer
+        Return n
+    End Function
+End Class
+@@ has
+3 class Shelf
+4 field _size
+5 field Depth
+6 method Fill
+10 method StackUp
+@@ calls StackUp 8
+@@ contracts/Vault.sol
+pragma solidity ^0.8.0;
+import "./Token.sol";
+// function ghost() {}
+interface IVault { function lock() external; }
+contract Vault is IVault {
+    uint256 public total;
+    event Locked(address who);
+    modifier onlyOwner() { _; }
+    struct Slot { uint256 amount; }
+    constructor() { total = 0; }
+    function lock() external onlyOwner { chargeFee(total); }
+    function chargeFee(uint256 n) internal returns (uint256) {
+        string memory text = "function fake() {}";
+        return n;
+    }
+}
+@@ has
+4 interface IVault
+4 method lock
+5 class Vault
+6 field total
+7 method Locked
+8 method onlyOwner
+9 struct Slot
+9 field amount
+10 method constructor
+11 method lock
+12 method chargeFee
+@@ calls chargeFee 11
+@@ sources/coin.move
+module shop::coin {
+    use std::signer;
+    // fun ghost() {}
+    const E_LOW: u64 = 1;
+    struct Coin has key {
+        value: u64,
+    }
+    public fun mint(n: u64): Coin {
+        Coin { value: round_down(n) }
+    }
+    fun round_down(n: u64): u64 { n }
+}
+@@ has
+1 module coin
+1 namespace shop
+4 const E_LOW
+5 struct Coin
+6 field value
+8 function mint
+11 function round_down
+@@ calls round_down 9
+@@ src/ledger.cairo
+use starknet::ContractAddress;
+// fn ghost() {}
+const CAP: u32 = 5;
+struct Ledger {
+    owner: felt252,
+}
+trait Pays { fn pay(self: @Ledger); }
+impl PaysImpl of Pays {
+    fn pay(self: @Ledger) { move_funds(1); }
+}
+fn move_funds(n: u32) -> u32 {
+    n
+}
+@@ has
+3 const CAP
+4 struct Ledger
+5 field owner
+7 interface Pays
+7 method pay
+8 impl PaysImpl
+9 method pay
+11 function move_funds
+@@ calls move_funds 9
+@@ src/Sail.hx
+package boat;
+import boat.Mast;
+// function ghost() {}
+class Sail {
+  public var area:Int;
+  public function new() { area = 1; }
+  public function hoist():Void { trimEdge(area); }
+  static function trimEdge(n:Int):Int { trace("function fake() {}"); return n; }
+}
+enum Wind { Calm; Strong; }
+typedef Knot = { var size:Int; }
+@@ has
+1 namespace boat
+4 class Sail
+5 field area
+6 method new
+7 method hoist
+8 method trimEdge
+10 enum Wind
+10 variant Calm
+10 variant Strong
+11 type Knot
+11 field size
+@@ calls trimEdge 7
+@@ classes/Lead.cls
+/* public void ghost() {} */
+public with sharing class Lead {
+    public Integer score { get; set; }
+    @AuraEnabled
+    public static Integer rate(Integer n) {
+        System.debug('void fake() {}');
+        return addPoints(n);
+    }
+    private static Integer addPoints(Integer n) { return n; }
+}
+@@ has
+2 class Lead
+3 field score
+5 method rate
+9 method addPoints
+@@ calls addPoints 7
+@@ src/zorder.abap
+* FORM ghost.
+REPORT zorder.
+CLASS lcl_order DEFINITION.
+  PUBLIC SECTION.
+    METHODS ship IMPORTING iv_n TYPE i.
+ENDCLASS.
+CLASS lcl_order IMPLEMENTATION.
+  METHOD ship.
+    WRITE 'FORM fake.'.
+    PERFORM pack_box.
+  ENDMETHOD.
+ENDCLASS.
+FORM pack_box.
+ENDFORM.
+@@ has
+2 module zorder
+3 class lcl_order
+5 method ship
+7 impl lcl_order
+8 method ship
+13 function pack_box
+@@ calls pack_box 10
+@@ src/tensor.mojo
+from memory import alloc
+# fn ghost(): pass
+struct Tensor:
+    var size: Int
+    fn __init__(out self, n: Int):
+        self.size = pad_up(n)
+fn pad_up(n: Int) -> Int:
+    print("fn fake():")
+    return n
+alias WIDTH = 8
+@@ has
+3 struct Tensor
+4 field size
+5 method __init__
+7 function pad_up
+10 const WIDTH
+@@ calls pad_up 6
+@@ src/Rocket.as
+package space {
+  import space.Fuel;
+  // function ghost():void {}
+  public class Rocket {
+    private var fuel:int;
+    public function launch():void { burnFuel(fuel); }
+    private function burnFuel(n:int):void { trace("function fake() {}"); }
+  }
+}
+@@ has
+1 namespace space
+4 class Rocket
+5 field fuel
+6 method launch
+7 method burnFuel
+@@ calls burnFuel 6

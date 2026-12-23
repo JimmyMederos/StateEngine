@@ -373,7 +373,23 @@ fn named_among(
     file: Option<i64>,
     text: &str,
 ) -> Result<(Vec<SymbolRef>, bool)> {
-    let (qualifiers, name) = parse_qualified(text);
+    // PHP parts a namespace with `\`.
+    let joined = text.trim_start_matches('\\').replace('\\', "::");
+    let (qualifiers, name) = parse_qualified(&joined);
+    let found = named_as(snapshot, file, &qualifiers, name)?;
+    if found.0.is_empty() && !qualifiers.is_empty() {
+        // `plot.growth` in R and `notes#open` in Vim are names in one piece.
+        return named_as(snapshot, file, &[], text);
+    }
+    Ok(found)
+}
+
+fn named_as(
+    snapshot: &ReadSnapshot<'_>,
+    file: Option<i64>,
+    qualifiers: &[&str],
+    name: &str,
+) -> Result<(Vec<SymbolRef>, bool)> {
     let Some(token) = (!name.is_empty())
         .then(|| snapshot.token_id(&name.to_lowercase()))
         .transpose()?
@@ -425,7 +441,7 @@ fn named_among(
             false
         } else {
             let ancestors = ancestor_names(snapshot, parent)?;
-            let Some(exact) = qualifiers_match(&qualifiers, &symbol.file.path, &ancestors) else {
+            let Some(exact) = qualifiers_match(qualifiers, &symbol.file.path, &ancestors) else {
                 continue;
             };
             exact

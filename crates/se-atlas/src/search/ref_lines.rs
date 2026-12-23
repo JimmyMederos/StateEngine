@@ -1,6 +1,7 @@
 //! Lexical-aware reference line scanning and classification for `query::refs`.
 use super::{
     confirm::{FileRead, hit_text, read_masked_lines_with},
+    ref_listed::line_use,
     ref_scope::{
         FileContext, ImplTracker, LineTail, ParamScope, build_file_context, dot_receiver_before,
         prev_ident, single_arrow_param,
@@ -8,7 +9,7 @@ use super::{
 };
 use crate::index::{
     custody::IndexSourceRoot,
-    extract::{Grammar, declared::norm_segment, find_words},
+    extract::{Grammar, declared::norm_segment, find_words, generic},
 };
 use se_types::code::ReferenceKind as K;
 use std::collections::HashSet;
@@ -77,8 +78,12 @@ pub(crate) fn scan_ref_file(
         root,
         path,
         is_file,
-        |grammar, raw, masked| build_file_context(grammar, raw, masked, is_file, need_dynamic),
+        |grammar, raw, masked| {
+            build_file_context(grammar.base(), raw, masked, is_file, need_dynamic)
+        },
         |ctx, line_start, grammar, line, raw, code, comments| {
+            // A component file is read by the rules of the code it carries.
+            let grammar = grammar.base();
             let indent = code.bytes().take_while(u8::is_ascii_whitespace).count() as i32;
             let in_py_header = grammar == Grammar::Python
                 && ctx
@@ -91,7 +96,12 @@ pub(crate) fn scan_ref_file(
                     stack.retain(|e| e.depth <= indent);
                 }
             }
-            let imp = import_state(code, &mut imp_block);
+            let imp = match grammar.listed() {
+                Some(listed) => {
+                    (is_file && generic::imports::is_import(listed, raw, code)).then_some(K::Import)
+                }
+                None => import_state(code, &mut imp_block),
+            };
             let kind = if spec.declarations.contains(&(file_id, line)) {
                 None
             } else if is_file {
@@ -110,26 +120,25 @@ pub(crate) fn scan_ref_file(
                 for (&(name, case_exact, member_filter), stack) in
                     spec.names.iter().zip(&mut locals)
                 {
-                    if let Some(k) = symbol_line(
-                        code,
-                        name,
-                        LineEnv {
-                            case_exact,
-                            member_filter,
-                            line_tail: &line_tail,
-                            impl_tracker: &impl_tracker,
-                            ctx,
-                            line_start,
-                            line,
-                            grammar,
-                            name_only,
-                            imp,
-                            depth,
-                            indent,
-                        },
-                        spec,
-                        stack,
-                    ) {
+                    let env = LineEnv {
+                        case_exact,
+                        member_filter,
+                        line_tail: &line_tail,
+                        impl_tracker: &impl_tracker,
+                        ctx,
+                        line_start,
+                        line,
+                        grammar,
+                        name_only,
+                        imp,
+                        depth,
+                        indent,
+                    };
+                    let used = match grammar.listed() {
+                        Some(listed) => line_use(listed, raw, code, name, &env, spec),
+                        None => symbol_line(code, name, env, spec, stack),
+                    };
+                    if let Some(k) = used {
                         best = pick(best, k);
                     }
                 }
@@ -158,16 +167,16 @@ pub(crate) fn scan_ref_file(
     )
 }
 
-struct LineEnv<'a> {
-    case_exact: bool,
-    member_filter: MemberFilter<'a>,
+pub(super) struct LineEnv<'a> {
+    pub case_exact: bool,
+    pub member_filter: MemberFilter<'a>,
     line_tail: &'a LineTail,
     impl_tracker: &'a ImplTracker,
     ctx: &'a FileContext,
     line_start: usize,
     line: u32,
     grammar: Grammar,
-    name_only: bool,
+    pub name_only: bool,
     imp: Option<K>,
     depth: i32,
     indent: i32,
@@ -184,7 +193,7 @@ struct UseSite<'a> {
     verified_member: bool,
 }
 
-fn matches_member_filter(env: &LineEnv<'_>, before: &str, start: usize) -> bool {
+pub(super) fn matches_member_filter(env: &LineEnv<'_>, before: &str, start: usize) -> bool {
     match env.member_filter {
         MemberFilter::Any => true,
         MemberFilter::Receiver(want) => dot_receiver_before(before, env.line_tail) == Some(want),
@@ -457,7 +466,7 @@ fn bad_qual(
     !expected.contains(&norm_segment(q))
 }
 
-fn pick(cur: Option<K>, next: K) -> Option<K> {
+pub(super) fn pick(cur: Option<K>, next: K) -> Option<K> {
     let ord = [K::ValueUse, K::TypeUse, K::Call, K::Import, K::Export];
     let r = |k| ord.iter().position(|x| *x == k);
     Some(cur.filter(|&p| r(p) >= r(next)).unwrap_or(next))
