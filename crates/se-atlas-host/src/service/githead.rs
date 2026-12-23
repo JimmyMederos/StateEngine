@@ -3,6 +3,7 @@
 //! answer from the generation that observed it. Missing or unusual Git
 //! metadata is no commit, never an error: history is optional enrichment.
 use se_atlas::index::git::{GitDir, read_text};
+#[cfg(target_os = "linux")]
 use se_proc::NativeSourceRoot;
 use std::path::Path;
 
