@@ -257,3 +257,38 @@ fn words_past_the_indexed_part_of_a_file_are_found() -> TestResult {
     }
     Ok(())
 }
+
+/// `src/blob.rs` holds `Kx14Zq` only inside a 200-byte token, which the
+/// vocabulary leaves out; `src/plain.rs` holds it as a word.
+fn long_token() -> se_atlas::index::Result<TestRepo> {
+    let (before, after) = ("q".repeat(120), "W".repeat(74));
+    let blob = format!("const DATA: &str = \"{before}Kx14Zq{after}\";\n");
+    let files = [
+        ("src/blob.rs", blob.as_str()),
+        ("src/plain.rs", "fn a() {\n    b(Kx14Zq);\n}\n"),
+        ("src/other.rs", "fn c() {}\n"),
+    ];
+    TestRepo::build("long-token", &files)
+}
+
+fn found_inside_the_long_token(repo: &TestRepo) -> TestResult {
+    let outcome = run(repo, &regex("Kx14Zq"))?;
+    let both = [("src/blob.rs".into(), 1), ("src/plain.rs".into(), 2)];
+    assert_eq!(BTreeSet::from_iter(places(&outcome)), both.into());
+    assert!(!outcome.matches_at_least(), "{outcome:?}");
+    Ok(())
+}
+
+#[test]
+fn a_file_flagged_for_a_long_token_is_always_read() -> TestResult {
+    let repo = long_token()?;
+    let flag = "UPDATE files SET flags = flags | 128 WHERE path = 'src/blob.rs'";
+    assert_eq!(repo.store.connection().execute(flag, [])?, 1);
+    found_inside_the_long_token(&repo)
+}
+
+#[test]
+#[ignore = "extraction does not flag files with a token over the length cap yet"]
+fn a_word_inside_a_long_token_is_found() -> TestResult {
+    found_inside_the_long_token(&long_token()?)
+}

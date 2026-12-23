@@ -101,10 +101,12 @@ pub(crate) fn find(
     })
 }
 
-/// Whether files may have changed that `dirty` does not name: too many did,
-/// the watcher lost some, or the tree is still being compared with the index.
+/// Whether there may be files the index misses that `dirty` does not name: too
+/// many changed, the watcher lost some, some could not be read when they were
+/// indexed, or the tree is still being compared with the index.
 fn unsettled(index: &IndexSummary, dirty: &Dirty) -> bool {
     dirty.overflowed
+        || index.coverage.failed_files > 0
         || match index.state {
             IndexState::Updating { .. } => dirty.paths.is_empty(),
             IndexState::VerificationNeeded { .. } => true,

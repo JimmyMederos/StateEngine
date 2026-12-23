@@ -19,10 +19,14 @@ use std::collections::{HashMap, HashSet};
 
 /// Flags of a file whose words the index holds only in part. Such a file may
 /// match any query, so every search reads it.
-const INCOMPLETE_WORDS: u32 = flags::TRUNCATED | flags::EXTRACT_FAILED;
+const INCOMPLETE_WORDS: u32 = flags::TRUNCATED | flags::EXTRACT_FAILED | LONG_TOKENS;
+/// The file holds a token over the length cap, which the vocabulary leaves
+/// out. Extraction does not record this yet.
+const LONG_TOKENS: u32 = 1 << 7;
 /// Whether a piece no token holds proves that no other file holds it. Not
-/// yet: a token over the length cap is left out of the vocabulary and its
-/// file carries no flag, so a regex literal found nowhere means reading all.
+/// before extraction records [`LONG_TOKENS`]: until then the piece may sit in
+/// a token left out of the vocabulary, so a regex literal found nowhere means
+/// reading all.
 const ABSENT_PROVES_NONE: bool = false;
 /// A piece in more tokens than this narrows nothing worth its lookups.
 const MAX_PIECE_TOKENS: usize = 8_192;

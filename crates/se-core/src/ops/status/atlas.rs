@@ -57,7 +57,7 @@ pub fn atlas_view(observed: se_types::Result<Read<IndexSummary>>) -> AtlasView {
             "preparing"
         }
         IndexState::ColdIndexing { discovered_files, .. } => {
-            view.reason = Some(format!("Indexing: {discovered_files} files discovered so far. Retained file counts describe the previous published snapshot; retry the query in 1 second."));
+            view.reason = Some(format!("Indexing: {} of {discovered_files} files so far. Searches read the other files from disk meanwhile; every other answer covers only the files indexed so far.", coverage.indexed_files));
             "preparing"
         }
         IndexState::Updating { .. } => "updating",

@@ -212,14 +212,18 @@ impl Examined {
     }
 }
 
-/// A page read from the index alone, which is never the whole answer while a
-/// first build is still filling the index.
-pub(crate) fn page<T>(items: Vec<T>, mut facts: PageFacts<'_>) -> Result<Page<T>> {
-    let building = matches!(
-        facts.index.state,
+/// Whether a build is still filling the index, so that no answer read from
+/// the index alone is the whole answer.
+pub(crate) fn building(index: &IndexSummary) -> bool {
+    matches!(
+        index.state,
         IndexState::Opening | IndexState::ColdIndexing { .. }
-    );
-    if building && facts.examined == Examined::All {
+    )
+}
+
+/// A page read from the index alone.
+pub(crate) fn page<T>(items: Vec<T>, mut facts: PageFacts<'_>) -> Result<Page<T>> {
+    if building(facts.index) && facts.examined == Examined::All {
         facts.examined = Examined::Partly;
     }
     page_of(items, facts, None)

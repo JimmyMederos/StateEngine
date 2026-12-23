@@ -459,7 +459,15 @@ fn footer(index: &IndexSummary) -> String {
         IndexState::Closed => "closed",
     };
     let c = &index.coverage;
-    let mut line = format!("index: {state} · {} files", c.indexed_files);
+    let mut line = match &index.state {
+        IndexState::ColdIndexing {
+            discovered_files, ..
+        } => format!(
+            "index: {state} · {} of {discovered_files} files so far",
+            c.indexed_files
+        ),
+        _ => format!("index: {state} · {} files", c.indexed_files),
+    };
     if let IndexState::Suspended { reason } = &index.state {
         line.push_str(&format!(" · {}", escape(&reason.message())));
     }

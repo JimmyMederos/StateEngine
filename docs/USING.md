@@ -323,7 +323,9 @@ schema atlas.inspect --json`; without `--json` it prints only the operation name
   `"src/auth.rs"` or `"authenticate"`. The tagged forms
   `{"Symbol":{"Name":{"name":"authenticate"}}}` and `{"File":"src/auth.rs"}` narrow a
   symbol or force a file. Its `root` selects a registered worktree, and `regex` searches live source with a
-  case-sensitive expression (`(?i)` ignores case). Remote watch's `measure` reports
+  case-sensitive expression (`(?i)` ignores case; an expression naming `\n` matches across
+  lines). A search says how many matches it found in how many files, and how many files it
+  did not read. Remote watch's `measure` reports
   producer age at release, not a guaranteed delivery-latency bound.
 
 ## Getting help

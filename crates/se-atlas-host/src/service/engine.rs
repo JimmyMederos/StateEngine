@@ -343,18 +343,15 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         self.jobs += 1;
-        set_phase(
-            self.shared,
-            Phase::Cold {
-                job: self.jobs,
-                discovered: 0,
-            },
-        );
+        let job = self.jobs;
+        let cold = |discovered| Phase::Cold { job, discovered };
+        set_phase(self.shared, cold(0));
         let options = BuildOptions {
             walk: walk_options(),
             ..BuildOptions::default()
         };
         let d = discovery.map_or_else(|| self.discover_watched(false), Ok)?;
+        set_phase(self.shared, cold(d.files.len() as u64));
         let report = self
             .store
             .cold_build_with_discovery(&self.source, &options, d)?;
