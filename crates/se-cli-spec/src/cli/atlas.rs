@@ -147,6 +147,11 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
         return root(c, remote)
             .about("Summarize the repository: its largest areas and most-imported files");
     }
+    if name == "atlas.coverage" {
+        return root(c, remote).about(
+            "Check that every file is indexed, and name each one that is not, with the reason",
+        );
+    }
     let c = common(c, remote);
     match name {
         "atlas.find" => find_command(c, remote),
@@ -226,7 +231,8 @@ fn parse<T: serde::de::DeserializeOwned>(name: &str, value: &str) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(value.into()))
         .map_err(|_| SeError::invalid(name, "a value listed in this command's help"))
 }
-/// The options every Atlas command shares; `map` has no paging or ranking.
+/// The options every Atlas command shares; `map` and `coverage` have no paging
+/// or ranking.
 fn base_options(m: &ArgMatches, json: bool, remote: bool) -> Result<AtlasOptions> {
     let range = if remote {
         "1024..49152"
@@ -366,10 +372,13 @@ pub(super) fn decode(name: &str, m: &ArgMatches, json: bool) -> Result<AnyOp> {
 }
 
 pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -> Result<AnyOp> {
-    if name == "atlas.map" {
-        let op = AnyOp::AtlasMap(AtlasMap {
-            options: base_options(m, json, remote)?,
-        });
+    if matches!(name, "atlas.map" | "atlas.coverage") {
+        let options = base_options(m, json, remote)?;
+        let op = if name == "atlas.map" {
+            AnyOp::AtlasMap(AtlasMap { options })
+        } else {
+            AnyOp::AtlasCoverage(AtlasCoverage { options })
+        };
         op.validate()?;
         return Ok(op);
     }

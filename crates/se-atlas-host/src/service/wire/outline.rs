@@ -107,7 +107,7 @@ fn indexed(conn: &Connection, outline: &se_atlas::query::outline::Outline) -> Re
     }
     let hash: Option<Vec<u8>> = conn
         .query_row(
-            "SELECT hash FROM files WHERE id=?1",
+            "SELECT hash FROM files WHERE id=?1 AND hash IS NOT NULL",
             [outline.file.id],
             |row| row.get(0),
         )

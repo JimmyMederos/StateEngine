@@ -2,13 +2,13 @@
 //! same extractor outlines both, so a symbol is the same one on either side
 //! exactly when its stable key is. When a changed line belongs to no symbol
 //! the answer is the whole file: narrowing must never hide what an edit reaches.
-use crate::index::extract::{
-    Grammar, Symbol, SymbolKind, covers::is_test_path, extract, flags, is_module_source, lex,
+use crate::index::{
+    decode,
+    extract::{
+        Grammar, Symbol, SymbolKind, covers::is_test_path, extract, flags, is_module_source, lex,
+    },
 };
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashSet},
-};
+use std::collections::{BTreeMap, HashSet};
 
 /// Symbols of one file an edit may touch and still be read one by one.
 pub const MAX_TOUCHED: usize = 12;
@@ -151,7 +151,7 @@ impl Side {
         if extracted.flags & unreliable != 0 {
             return None;
         }
-        let text: Cow<'_, str> = String::from_utf8_lossy(bytes);
+        let text = decode::text(bytes)?;
         let lines = classify(Grammar::detect(path), &text);
         // A field or enum value changes the type it belongs to.
         let owners = owners(&extracted.symbols, lines.len());

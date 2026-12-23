@@ -47,6 +47,7 @@ impl AnyOp {
             | AtlasChanges(_)
             | AtlasOutline(_)
             | AtlasMap(_)
+            | AtlasCoverage(_)
             | ClientWatch(_)
             | RemotePrepareSend(_)
             | RemoteList(_)

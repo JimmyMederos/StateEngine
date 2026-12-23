@@ -34,6 +34,7 @@ const WITHOUT_SESSION: &[&str] = &[
     "atlas.changes",
     "atlas.outline",
     "atlas.map",
+    "atlas.coverage",
     "project.status",
     "captain.show",
     "assignment.list",

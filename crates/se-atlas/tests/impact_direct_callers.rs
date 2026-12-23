@@ -2,6 +2,7 @@
 //! first, possible ones labelled, and never another definition's callers.
 mod support;
 
+use se_atlas::index::custody::FULL_READ_LIMIT;
 use se_atlas::query::{
     Answer, Target,
     impact::{CallerVia, Impact, ImpactRequest, MAX_CALLERS, impact_with_source},
@@ -384,7 +385,10 @@ fn a_test_file_is_never_matched_by_its_own_helper_names() -> TestResult {
 /// Source past the full-read limit: `head`, then blank lines.
 fn oversized(head: &str) -> String {
     let blank = format!("{}\n", " ".repeat(1023));
-    format!("{head}{}", blank.repeat(1025))
+    format!(
+        "{head}{}",
+        blank.repeat(FULL_READ_LIMIT as usize / 1024 + 1)
+    )
 }
 
 #[test]

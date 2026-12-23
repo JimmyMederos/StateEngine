@@ -123,7 +123,22 @@ impl Store {
             return Err(IndexError::Invalid("a policy-denied path is never indexed"));
         }
         let extracted = extract::extract(path, &source.bytes, source.prefix_only);
-        let mut record = FileRecord::new(path, source, extracted);
+        self.write_file(resolver, FileRecord::new(path, source, extracted))
+    }
+
+    /// List a link by its own path. The caller has seen that it is one.
+    pub fn index_link(&mut self, resolver: &mut Resolver, path: &str) -> Result<UpdateReport> {
+        if policy::file_denied(path) {
+            return Err(IndexError::Invalid("a policy-denied path is never indexed"));
+        }
+        // An import never resolves to a link: what it holds is not known.
+        resolver.remove(path);
+        self.write_file(resolver, FileRecord::link(path))
+    }
+
+    fn write_file(&mut self, resolver: &Resolver, mut record: FileRecord) -> Result<UpdateReport> {
+        let path = record.path.clone();
+        let path = path.as_str();
         let tx = self.connection_mut().transaction()?;
         record.targets = resolve_targets(&tx, resolver, &record)?;
         let previous = file_hash(&tx, path)?;
@@ -158,6 +173,14 @@ impl Store {
             symbols,
             generation,
         })
+    }
+
+    /// Whether the index lists `path`.
+    pub fn holds(&self, path: &str) -> Result<bool> {
+        let mut select = self
+            .connection()
+            .prepare_cached("SELECT 1 FROM files WHERE path=?1")?;
+        Ok(select.exists([path])?)
     }
 
     /// Drop one file, tombstoning every posting it held.

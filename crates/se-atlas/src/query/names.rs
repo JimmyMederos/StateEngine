@@ -6,7 +6,7 @@ use super::made::{Judge, settled_symbol};
 use crate::index::extract::{
     Grammar, Symbol, SymbolKind, extract, find_words, flags, is_module_source, tokens::split_parts,
 };
-use crate::index::{Result, store::Reader};
+use crate::index::{Result, decode, store::Reader};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
@@ -443,7 +443,7 @@ fn declared<'a>(
     if extracted.flags & unreliable != 0 {
         return None;
     }
-    let text: Cow<'_, str> = String::from_utf8_lossy(bytes);
+    let text = decode::text(bytes)?;
     let lines: Vec<&str> = text.lines().collect();
     let symbols = &extracted.symbols;
     let mut places: HashMap<Option<usize>, usize> = HashMap::new();

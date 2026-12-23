@@ -8,8 +8,11 @@
 #![forbid(unsafe_code)]
 
 pub mod custody;
+pub mod decode;
 pub mod extract;
+pub mod git;
 pub mod policy;
+pub mod rules;
 pub mod store;
 pub mod walk;
 

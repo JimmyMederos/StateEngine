@@ -6,6 +6,7 @@ use se_atlas::index::{
     IndexError,
     custody::{GuardedOpen, GuardedRead, IndexSourceRoot},
     extract::{EXTRACTOR_VERSION, Extracted, SymbolKind, extract, imports::Resolver},
+    rules::Why,
     store::{
         BuildOptions, CompactPolicy, PathOutcome, Reader, RebuildReason, Store, StoreIdentity,
     },
@@ -213,7 +214,7 @@ const ALLOWED_SOURCES: [(&str, &str, &str); 6] = [
 ];
 
 fn assert_custody_paths(root: &IndexSourceRoot, discovery: &Discovery) -> TestResult {
-    assert!(discovery.complete && discovery.denied >= DENIED_CREDS.len() as u32);
+    assert!(discovery.complete && discovery.count(Why::Private) >= DENIED_CREDS.len() as u32);
     let mut scan = root.begin_reads()?;
     for (path, _) in DENIED_CREDS {
         assert!(!discovery.files.iter().any(|f| f == path), "{path}");
@@ -358,7 +359,9 @@ fn windows_junction_escape_and_leaf_replacement_custody() -> TestResult {
 
     let root = IndexSourceRoot::open(repo.path())?;
     let discovery = walk::discover(&root, &WalkOptions::default())?;
-    assert!(discovery.complete && discovery.links >= 2 && discovery.unreadable_ignore_files >= 1);
+    assert!(
+        discovery.complete && discovery.links.len() >= 2 && discovery.unreadable_ignore_files >= 1
+    );
     assert!(!discovery.files.iter().any(|p| p.starts_with("escaped_dir")));
     for path in ["escaped_dir/leaked.rs", "escaped_dir", "sub/.gitignore"] {
         let r = root.read_guarded_file(path)?;
@@ -404,7 +407,9 @@ fn unix_symlink_escape_and_leaf_replacement_custody() -> TestResult {
 
     let root = IndexSourceRoot::open(repo.path())?;
     let discovery = walk::discover(&root, &WalkOptions::default())?;
-    assert!(discovery.complete && discovery.links >= 2 && discovery.unreadable_ignore_files >= 1);
+    assert!(
+        discovery.complete && discovery.links.len() >= 2 && discovery.unreadable_ignore_files >= 1
+    );
     assert!(discovery.files.iter().any(|p| p == "src/safe.rs"));
     assert!(!discovery.files.iter().any(|p| p.starts_with("escaped_")));
     for escaped in ["escaped_dir/leaked.rs", "escaped_file.rs"] {

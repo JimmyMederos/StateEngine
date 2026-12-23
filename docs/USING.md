@@ -187,6 +187,27 @@ and MCP `stateengine_remote_atlas` run the same seven read-only queries against 
 repository project (capped at 49152 bytes, excluding project records, edit authorship, and
 the coordination home).
 
+Atlas indexes everything Git tracks, whatever its folder is called and whatever an
+ignore file says, and every untracked file Git would not ignore, in any language. All of
+a text file is searched, also when it is generated, minified or in UTF-16 or an older
+8-bit encoding; only what lies past 32 MiB in one file is left out. Images and other data,
+and links, are found by their path; a link is never followed. An untracked folder is left
+out when a tool wrote it (`node_modules`, a Python environment, a folder with a
+`CACHEDIR.TAG`), and `.atlasignore` leaves out whatever you list in it, tracked or not.
+Private files such as `.env` and keys are never opened. `se atlas coverage` counts the
+project again, sets the index against that count and against Git's own list, and names
+each file that is not indexed in full with the reason:
+
+```
+Indexed 2,394 of 2,396 files in full (99.9%), counted against a fresh walk and Git's own list
+# indexed in part · 1 file
+data/dump.sql (first 32.0 MiB of 40.1 MiB indexed)
+# private, never opened · 1 file
+.env
+```
+
+It says 100% only when nothing is missing and nothing kept that from being checked.
+
 A change reads `edited by NAME 6m ago` only when StateEngine witnessed that agent's edit:
 
 - its edit hook named the file and the file then changed within 30 seconds, or

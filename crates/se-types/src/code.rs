@@ -560,6 +560,8 @@ pub struct Outline {
     pub next: Option<AtlasCursor>,
 }
 
+mod coverage;
+pub use coverage::*;
 mod query;
 pub use query::*;
 mod inspect;
