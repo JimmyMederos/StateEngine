@@ -2,6 +2,7 @@
 //! length in which comments and string contents are blanked to spaces, so the
 //! delimiter scanner and outline rules never mistake a quoted brace for code.
 //! Newlines survive, so offsets and line numbers stay aligned with the source.
+mod jsx;
 mod scripting;
 
 use super::{Grammar, generic::embed};
@@ -55,6 +56,8 @@ pub(crate) mod feature {
     pub const TRANSPOSE: u32 = 1 << 20;
     /// Single-quoted strings know no escape, double-quoted ones do.
     pub const RAW_SINGLE: u32 = 1 << 21;
+    /// Elements of markup may stand where a value may (JSX).
+    pub const JSX: u32 = 1 << 22;
 }
 
 /// Interpolations nested deeper than this blank the rest of the file.
@@ -121,7 +124,7 @@ fn spec_for(grammar: Grammar) -> Option<LexSpec> {
             ..C_LIKE
         },
         Grammar::TypeScript | Grammar::JavaScript => LexSpec {
-            features: TEMPLATE | REGEX,
+            features: TEMPLATE | REGEX | JSX,
             ..C_LIKE
         },
         Grammar::Go => LexSpec {
@@ -249,8 +252,21 @@ pub(super) fn mask_with(text: &str, spec: &LexSpec, mask_strings: bool) -> Strin
     let mut out = bytes.to_vec();
     let opens = openers(spec);
     let mut heredocs = scripting::Heredocs::default();
+    let mut markup = spec.has(JSX).then(|| jsx::Markup::of(bytes)).flatten();
     let (mut i, mut previous, mut leading) = (0, b'\n', true);
     while i < bytes.len() {
+        if let Some(end) = markup
+            .as_mut()
+            .and_then(|markup| markup.step(bytes, i, previous))
+        {
+            // A closed tag ends a value, as a closing quote does.
+            previous = match bytes[end - 1] {
+                b'>' => b'"',
+                byte => byte,
+            };
+            i = end;
+            continue;
+        }
         if leading
             && !bytes[i].is_ascii_whitespace()
             && let Some(end) = leading_comment_end(bytes, i, spec)
