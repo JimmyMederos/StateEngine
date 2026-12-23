@@ -4,11 +4,12 @@
 //! merging consecutive prompts across recorded errors, so rolled-back failed
 //! prompts, retained errored prompts, divergent prompt echoes, partial replies,
 //! and post-answer autonomous segments all match honestly while losing the
-//! latest successful exchange or forging conversation text is refused.
+//! latest successful exchange or forging conversation text from the latest
+//! successful exchange onward is refused.
 use super::CapturedMessage;
 use std::{borrow::Cow, collections::HashSet};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ExpectedHistory {
     /// Committed assistant text recorded before any user prompt.
     leading_assistant: Vec<String>,
@@ -19,7 +20,7 @@ pub(crate) struct ExpectedHistory {
     exchanges: Vec<ExpectedExchange>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ExpectedExchange {
     user: String,
     /// Exact untruncated echoed prompt recorded alongside an echo divergence
@@ -107,72 +108,43 @@ pub(crate) fn append(messages: &mut Vec<CapturedMessage>, role: &str, text: &str
 }
 
 pub(crate) fn normalize_expected(messages: Vec<CapturedMessage>) -> ExpectedHistory {
-    let mut history = ExpectedHistory {
-        leading_assistant: Vec::new(),
-        leading_autonomous: Vec::new(),
-        exchanges: Vec::new(),
-    };
+    let mut history = ExpectedHistory::default();
     for message in messages {
-        match message.role.as_str() {
-            "prompt_error" => {
-                if let Some(ex) = history.exchanges.last_mut() {
-                    ex.errored = true;
-                    if !ex.assistant_required.is_empty() {
-                        let mut moved = std::mem::take(&mut ex.assistant_required);
-                        moved.append(&mut ex.assistant_partial);
-                        ex.assistant_partial = moved;
-                    }
+        if message.role == "prompt_error" {
+            if let Some(ex) = history.exchanges.last_mut() {
+                ex.errored = true;
+                if !ex.assistant_required.is_empty() {
+                    let mut moved = std::mem::take(&mut ex.assistant_required);
+                    moved.append(&mut ex.assistant_partial);
+                    ex.assistant_partial = moved;
                 }
             }
+            continue;
+        }
+        let normalized = normalize_newlines(&message.text);
+        let trimmed = normalized.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match message.role.as_str() {
             "echo_alternate" => {
-                let normalized = normalize_newlines(&message.text);
-                let trimmed = normalized.trim();
-                if !trimmed.is_empty()
-                    && let Some(ex) = history.exchanges.last_mut()
-                {
+                if let Some(ex) = history.exchanges.last_mut() {
                     ex.alternate_user = Some(trimmed.to_owned());
                 }
             }
-            "autonomous" => {
-                let normalized = normalize_newlines(&message.text);
-                let trimmed = normalized.trim();
-                if !trimmed.is_empty() {
-                    if let Some(ex) = history.exchanges.last_mut() {
-                        ex.autonomous_after.push(trimmed.to_owned());
-                    } else {
-                        history.leading_autonomous.push(trimmed.to_owned());
-                    }
-                }
-            }
-            "user" => {
-                let normalized = normalize_newlines(&message.text);
-                let trimmed = normalized.trim();
-                if !trimmed.is_empty() {
-                    history.exchanges.push(ExpectedExchange {
-                        user: trimmed.to_owned(),
-                        alternate_user: None,
-                        errored: false,
-                        assistant_required: Vec::new(),
-                        assistant_partial: Vec::new(),
-                        autonomous_after: Vec::new(),
-                    });
-                }
-            }
-            "assistant" => {
-                let normalized = normalize_newlines(&message.text);
-                let trimmed = normalized.trim();
-                if !trimmed.is_empty() {
-                    if let Some(ex) = history.exchanges.last_mut() {
-                        if ex.errored {
-                            ex.assistant_partial.push(trimmed.to_owned());
-                        } else {
-                            ex.assistant_required.push(trimmed.to_owned());
-                        }
-                    } else {
-                        history.leading_assistant.push(trimmed.to_owned());
-                    }
-                }
-            }
+            "autonomous" => match history.exchanges.last_mut() {
+                Some(ex) => ex.autonomous_after.push(trimmed.to_owned()),
+                None => history.leading_autonomous.push(trimmed.to_owned()),
+            },
+            "user" => history.exchanges.push(ExpectedExchange {
+                user: trimmed.to_owned(),
+                ..Default::default()
+            }),
+            "assistant" => match history.exchanges.last_mut() {
+                Some(ex) if ex.errored => ex.assistant_partial.push(trimmed.to_owned()),
+                Some(ex) => ex.assistant_required.push(trimmed.to_owned()),
+                None => history.leading_assistant.push(trimmed.to_owned()),
+            },
             _ => {}
         }
     }
@@ -236,25 +208,8 @@ fn match_without_anchor(expected: &ExpectedHistory, replay: &[CapturedMessage]) 
         return false;
     }
     let mut steps = Vec::new();
-    for seg in &expected.leading_assistant {
-        steps.push(Step {
-            kind: StepKind::Assistant {
-                text: seg.as_str(),
-                sanitize: false,
-            },
-            skip_to: None,
-        });
-    }
-    for seg in &expected.leading_autonomous {
-        let next = steps.len() + 1;
-        steps.push(Step {
-            kind: StepKind::Assistant {
-                text: seg.as_str(),
-                sanitize: true,
-            },
-            skip_to: Some(next),
-        });
-    }
+    push_assistant_steps(&mut steps, &expected.leading_assistant, false, None);
+    push_assistant_steps(&mut steps, &expected.leading_autonomous, true, None);
     push_exchange_steps(&mut steps, &expected.exchanges);
     matches_from(&steps, replay, 0)
 }
@@ -276,63 +231,176 @@ fn compile_exchanges<'a>(exchanges: &'a [ExpectedExchange]) -> Vec<Step<'a>> {
 
 fn push_exchange_steps<'a>(steps: &mut Vec<Step<'a>>, exchanges: &'a [ExpectedExchange]) {
     for ex in exchanges {
-        if ex.errored {
-            let after_core = steps.len() + 1 + ex.assistant_partial.len();
-            steps.push(Step {
-                kind: StepKind::User {
-                    primary: ex.user.as_str(),
-                    alternate: ex.alternate_user.as_deref(),
-                },
-                skip_to: Some(after_core),
-            });
-            for seg in &ex.assistant_partial {
-                steps.push(Step {
-                    kind: StepKind::Assistant {
-                        text: seg.as_str(),
-                        sanitize: false,
-                    },
-                    skip_to: Some(after_core),
-                });
-            }
+        let (assistant, skip_to) = if ex.errored {
+            (
+                &ex.assistant_partial,
+                Some(steps.len() + 1 + ex.assistant_partial.len()),
+            )
         } else {
-            steps.push(Step {
-                kind: StepKind::User {
-                    primary: ex.user.as_str(),
-                    alternate: ex.alternate_user.as_deref(),
-                },
-                skip_to: None,
-            });
-            for seg in &ex.assistant_required {
-                steps.push(Step {
-                    kind: StepKind::Assistant {
-                        text: seg.as_str(),
-                        sanitize: false,
-                    },
-                    skip_to: None,
-                });
+            (&ex.assistant_required, None)
+        };
+        steps.push(Step {
+            kind: StepKind::User {
+                primary: ex.user.as_str(),
+                alternate: ex.alternate_user.as_deref(),
+            },
+            skip_to,
+        });
+        push_assistant_steps(steps, assistant, false, skip_to);
+        push_assistant_steps(steps, &ex.autonomous_after, true, None);
+    }
+}
+
+fn push_assistant_steps<'a>(
+    steps: &mut Vec<Step<'a>>,
+    segs: &'a [String],
+    autonomous: bool,
+    skip_to: Option<usize>,
+) {
+    for seg in segs {
+        let skip = if autonomous {
+            Some(steps.len() + 1)
+        } else {
+            skip_to
+        };
+        steps.push(Step {
+            kind: StepKind::Assistant {
+                text: seg.as_str(),
+                sanitize: autonomous,
+            },
+            skip_to: skip,
+        });
+    }
+}
+
+struct Matcher<'a> {
+    replay: &'a [CapturedMessage],
+    visited: HashSet<(usize, usize, usize)>,
+    stack: Vec<(usize, usize, usize)>,
+}
+
+impl<'a> Matcher<'a> {
+    fn push(&mut self, next: (usize, usize, usize)) {
+        if self.visited.insert(next) {
+            self.stack.push(next);
+        }
+    }
+
+    fn try_match(&mut self, pos: (usize, usize, usize), target: &str, mode: SanitizeMode) {
+        if let Some((next_msg, next_off)) = match_at(self.replay, pos.1, pos.2, target, mode) {
+            self.push((pos.0 + 1, next_msg, next_off));
+        }
+    }
+
+    fn push_candidate_matches(&mut self, step: &Step<'_>, state: (usize, usize, usize)) {
+        let Some(msg) = self.replay.get(state.1) else {
+            return;
+        };
+        if msg.role != step.role() {
+            return;
+        }
+        let pos = (state.0, state.1, skip_ws_offset(&msg.text, state.2));
+        let is_autonomous = matches!(step.kind, StepKind::Assistant { sanitize: true, .. });
+        for (target, mode) in step.candidates().into_iter().flatten() {
+            self.try_match(pos, target, mode);
+            if mode != SanitizeMode::None && target.starts_with('\\') {
+                self.try_leading_escaped_ws(pos, target, mode, is_autonomous);
             }
         }
-        for seg in &ex.autonomous_after {
-            let next = steps.len() + 1;
-            steps.push(Step {
-                kind: StepKind::Assistant {
-                    text: seg.as_str(),
-                    sanitize: true,
-                },
-                skip_to: Some(next),
-            });
+    }
+
+    fn try_leading_escaped_ws(
+        &mut self,
+        pos: (usize, usize, usize),
+        target: &str,
+        mode: SanitizeMode,
+        is_autonomous: bool,
+    ) {
+        let (byte_len, target_units, _) = scan_leading_escaped_ws(target, mode, usize::MAX);
+        if target_units == 0 {
+            return;
+        }
+        if let Some(stripped) = target.get(byte_len..) {
+            if !stripped.is_empty() {
+                self.try_match(pos, stripped, mode);
+            } else if is_autonomous {
+                self.push((pos.0 + 1, pos.1, pos.2));
+            }
+        }
+        let Some(rest) = self.replay.get(pos.1).and_then(|m| m.text.get(pos.2..)) else {
+            return;
+        };
+        if !rest.starts_with('\\') {
+            return;
+        }
+        let (_, rest_units, last_esc) = scan_leading_escaped_ws(rest, mode, target_units);
+        for keep in [rest_units, last_esc] {
+            if keep > 0 && keep < target_units {
+                let (drop_len, _, _) = scan_leading_escaped_ws(target, mode, target_units - keep);
+                if let Some(suffix) = target.get(drop_len..)
+                    && !suffix.is_empty()
+                {
+                    self.try_match(pos, suffix, mode);
+                }
+            }
+            if rest_units == last_esc {
+                break;
+            }
         }
     }
 }
 
-fn matches_from(steps: &[Step<'_>], replay: &[CapturedMessage], start_msg: usize) -> bool {
-    let mut stack = Vec::with_capacity(steps.len().saturating_add(1));
-    let mut visited = HashSet::new();
-    let initial = (0usize, start_msg, 0usize);
-    visited.insert(initial);
-    stack.push(initial);
+fn scan_leading_escaped_ws(s: &str, mode: SanitizeMode, max_units: usize) -> (usize, usize, usize) {
+    let (mut byte_len, mut units, mut last_esc) = (0, 0, 0);
+    while units < max_units
+        && let Some(tail) = s.get(byte_len..)
+        && let Some(step) = next_leading_escaped_ws(tail, mode)
+    {
+        byte_len += step;
+        units += 1;
+        if tail.starts_with('\\') {
+            last_esc = units;
+        }
+    }
+    (byte_len, units, last_esc)
+}
 
-    while let Some((step_idx, msg_idx, byte_off)) = stack.pop() {
+fn next_leading_escaped_ws(s: &str, mode: SanitizeMode) -> Option<usize> {
+    let first = s.chars().next()?;
+    if first.is_whitespace() {
+        return Some(first.len_utf8());
+    }
+    if first != '\\' || mode == SanitizeMode::None {
+        return None;
+    }
+    if s.starts_with("\\r")
+        || (mode == SanitizeMode::Line && (s.starts_with("\\n") || s.starts_with("\\t")))
+    {
+        return Some(2);
+    }
+    let after = s.strip_prefix("\\u{")?;
+    let close = after.as_bytes().iter().take(7).position(|&b| b == b'}')?;
+    let ch = char::from_u32(u32::from_str_radix(after.get(..close)?, 16).ok()?)?;
+    let len = 4 + close;
+    let mut buf = [0u8; 4];
+    let raw = ch.encode_utf8(&mut buf);
+    let esc = match mode {
+        SanitizeMode::Text => se_types::terminal::text(raw),
+        SanitizeMode::Line => se_types::terminal::line(raw),
+        SanitizeMode::None => return None,
+    };
+    (ch.is_whitespace() && s.get(..len) == Some(esc.as_ref())).then_some(len)
+}
+
+fn matches_from(steps: &[Step<'_>], replay: &[CapturedMessage], start_msg: usize) -> bool {
+    let mut matcher = Matcher {
+        replay,
+        visited: HashSet::new(),
+        stack: Vec::with_capacity(steps.len().saturating_add(1)),
+    };
+    matcher.push((0, start_msg, 0));
+
+    while let Some(state @ (step_idx, msg_idx, byte_off)) = matcher.stack.pop() {
         if step_idx == steps.len() {
             if msg_idx == replay.len() && byte_off == 0 {
                 return true;
@@ -343,61 +411,11 @@ fn matches_from(steps: &[Step<'_>], replay: &[CapturedMessage], start_msg: usize
             continue;
         };
         if let Some(skip_to) = step.skip_to {
-            let next = (skip_to, msg_idx, byte_off);
-            if visited.insert(next) {
-                stack.push(next);
-            }
+            matcher.push((skip_to, msg_idx, byte_off));
         }
-        push_candidate_matches(
-            replay,
-            step,
-            (step_idx, msg_idx, byte_off),
-            &mut visited,
-            &mut stack,
-        );
+        matcher.push_candidate_matches(step, state);
     }
     false
-}
-
-fn push_candidate_matches(
-    replay: &[CapturedMessage],
-    step: &Step<'_>,
-    state: (usize, usize, usize),
-    visited: &mut HashSet<(usize, usize, usize)>,
-    stack: &mut Vec<(usize, usize, usize)>,
-) {
-    let (step_idx, msg_idx, byte_off) = state;
-    let Some(msg) = replay.get(msg_idx) else {
-        return;
-    };
-    if msg.role != step.role() {
-        return;
-    }
-    let ws_off = skip_ws_offset(&msg.text, byte_off);
-    for (target, mode) in step.candidates().into_iter().flatten() {
-        if let Some((next_msg, next_off)) = match_at(replay, msg_idx, ws_off, target, mode) {
-            let next = (step_idx + 1, next_msg, next_off);
-            if visited.insert(next) {
-                stack.push(next);
-            }
-        }
-        if mode != SanitizeMode::None
-            && byte_off < ws_off
-            && target.starts_with('\\')
-            && let Some(ws_slice) = msg.text.get(byte_off..ws_off)
-        {
-            for (rel_off, _) in ws_slice.char_indices().rev().take(target.len()) {
-                if let Some((next_msg, next_off)) =
-                    match_at(replay, msg_idx, byte_off + rel_off, target, mode)
-                {
-                    let next = (step_idx + 1, next_msg, next_off);
-                    if visited.insert(next) {
-                        stack.push(next);
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn match_at(
@@ -424,10 +442,11 @@ fn advance_cursor(replay: &[CapturedMessage], msg_idx: usize, new_off: usize) ->
     let Some(msg) = replay.get(msg_idx) else {
         return (replay.len(), 0);
     };
-    if skip_ws_offset(&msg.text, new_off) >= msg.text.len() {
+    let next_off = skip_ws_offset(&msg.text, new_off);
+    if next_off >= msg.text.len() {
         (msg_idx + 1, 0)
     } else {
-        (msg_idx, new_off)
+        (msg_idx, next_off)
     }
 }
 
@@ -743,5 +762,87 @@ mod tests {
             &exp,
             &[u("\r\nl1\r\nl2\rl3"), a("ok"), a("forged")]
         ));
+    }
+
+    #[test]
+    fn split_frame_leading_newline_echo_matches_real_append_and_refuses_forged() {
+        let replay_frames = |frames: &[&str]| {
+            let mut msgs = Vec::new();
+            for frame in frames {
+                append(&mut msgs, "user", frame);
+            }
+            append(&mut msgs, "assistant", "ok");
+            msgs
+        };
+
+        let exp = normalize_expected(vec![u("x"), echo("\\nx [e]"), a("ok")]);
+        for seq in [
+            &["\nx [e]"][..],
+            &["\n", "x [e]"][..],
+            &["\r\n", "x [e]"][..],
+            &["\n", " x [e]"][..],
+        ] {
+            assert!(same_history(&exp, &replay_frames(seq)), "seq={seq:?}");
+        }
+        assert!(!same_history(&exp, &replay_frames(&["\n", "forged"])));
+
+        let spaced = normalize_expected(vec![u("x"), echo("\\n x [e]"), a("ok")]);
+        assert!(same_history(&spaced, &replay_frames(&["\n", " x [e]"])));
+        assert!(!same_history(&spaced, &replay_frames(&["\n", " forged"])));
+
+        let literal = normalize_expected(vec![u("x"), echo("\\n\\nx [e]"), a("ok")]);
+        assert!(same_history(&literal, &replay_frames(&["\n", "\\nx [e]"])));
+        assert!(same_history(&literal, &replay_frames(&["\n\\nx [e]"])));
+        assert!(!same_history(
+            &literal,
+            &replay_frames(&["\n", "\\nforged"])
+        ));
+        assert!(!same_history(&literal, &replay_frames(&["\n", "forged"])));
+    }
+
+    #[test]
+    fn long_escaped_whitespace_autonomous_and_errored_echoes_stay_linear_and_honest() {
+        let raw_vts = "\u{b}".repeat(20_000);
+        let esc_vts = "\\u{b}".repeat(20_000);
+        let half_esc = "\\u{b}".repeat(10_000);
+        let honest = [u("u1"), a("a1"), a(&format!("{raw_vts}end"))];
+        let fused = [u("u1"), a(&format!("a1{raw_vts}end"))];
+        let forged = [u("u1"), a("a1"), a(&format!("{raw_vts}forged"))];
+        let plain_forged = [u("u1"), a("a1"), a("forged")];
+
+        let single = normalize_expected(vec![u("u1"), a("a1"), auto(&format!("{esc_vts}end"))]);
+        assert!(same_history(&single, &honest));
+        assert!(!same_history(&single, &forged));
+        assert!(!same_history(&single, &plain_forged));
+
+        let split = normalize_expected(vec![
+            u("u1"),
+            a("a1"),
+            auto(&half_esc),
+            auto(&format!("{half_esc}end")),
+        ]);
+        assert!(same_history(&split, &honest));
+        assert!(same_history(&split, &fused));
+        assert!(!same_history(&split, &forged));
+        assert!(!same_history(&split, &plain_forged));
+
+        let mut errs = vec![u("anchor"), a("done")];
+        let nl400 = format!("{}echo", "\\n".repeat(400));
+        for _ in 0..5 {
+            errs.extend([u("retry"), echo(&nl400), err()]);
+        }
+        let err_exp = normalize_expected(errs);
+        let forged_nl = [
+            u("anchor"),
+            a("done"),
+            u(&format!("{}forged", "\n".repeat(20_000))),
+        ];
+        let honest_nl = [
+            u("anchor"),
+            a("done"),
+            u(&format!("{}echo", "\n".repeat(400))),
+        ];
+        assert!(!same_history(&err_exp, &forged_nl));
+        assert!(same_history(&err_exp, &honest_nl));
     }
 }
