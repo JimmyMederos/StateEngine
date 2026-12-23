@@ -372,17 +372,13 @@ pub(super) fn decode(name: &str, m: &ArgMatches, json: bool) -> Result<AnyOp> {
 }
 
 pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -> Result<AnyOp> {
-    if name == "atlas.map" {
-        let op = AnyOp::AtlasMap(AtlasMap {
-            options: base_options(m, json, remote)?,
-        });
-        op.validate()?;
-        return Ok(op);
-    }
-    if name == "atlas.coverage" {
-        let op = AnyOp::AtlasCoverage(AtlasCoverage {
-            options: base_options(m, json, remote)?,
-        });
+    if matches!(name, "atlas.map" | "atlas.coverage") {
+        let options = base_options(m, json, remote)?;
+        let op = if name == "atlas.map" {
+            AnyOp::AtlasMap(AtlasMap { options })
+        } else {
+            AnyOp::AtlasCoverage(AtlasCoverage { options })
+        };
         op.validate()?;
         return Ok(op);
     }
