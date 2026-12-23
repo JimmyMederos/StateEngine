@@ -14,10 +14,14 @@ pub struct QueryBudget {
 pub const ATLAS_MAX_RESULTS: u16 = 2000;
 pub const ATLAS_MAX_BYTES: u32 = 262_144;
 pub const ATLAS_SOFT_WORK: Duration = Duration::from_millis(250);
-/// `(default, max)` page sizes: find, the refs/impact/changes lists, outline.
+/// `(default, max)` page sizes: find, the refs/impact/changes lists, outline,
+/// the calls of one trace.
 pub const ATLAS_FIND_PAGE: (u16, u16) = (20, 200);
 pub const ATLAS_LIST_PAGE: (u16, u16) = (50, 500);
 pub const ATLAS_OUTLINE_PAGE: (u16, u16) = (300, ATLAS_MAX_RESULTS);
+pub const ATLAS_TRACE_PAGE: (u16, u16) = (200, 500);
+/// Calls a trace follows from one end at most.
+pub const ATLAS_TRACE_DEPTH: u8 = 8;
 /// The longest inline record excerpt line an Atlas hit carries.
 pub const RECORD_LINE_BYTES: usize = 280;
 

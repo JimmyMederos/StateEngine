@@ -52,6 +52,19 @@ impl CoverageGap {
     pub fn is_gap(self) -> bool {
         self < Self::AtlasIgnored
     }
+
+    /// Whether a rule keeps such files out of the index. No other answer
+    /// names them, so a paired machine learns only how many there are.
+    pub fn is_kept_out(self) -> bool {
+        matches!(
+            self,
+            Self::Private
+                | Self::PrivateIgnored
+                | Self::AtlasIgnored
+                | Self::GitIgnored
+                | Self::BuildOutput
+        )
+    }
 }
 
 /// A project's index against an independent count of its files.
@@ -96,6 +109,14 @@ pub struct CoverageName {
 }
 
 impl RepoCoverage {
+    /// Count the names of every group `hide` picks instead of listing them.
+    pub fn withhold_names(&mut self, hide: impl Fn(CoverageGap) -> bool) {
+        for group in self.groups.iter_mut().filter(|group| hide(group.why)) {
+            group.more = group.more.saturating_add(group.names.len() as u64);
+            group.names.clear();
+        }
+    }
+
     /// Keep at most `gaps` names of each gap and `others` of the rest,
     /// counting those dropped.
     pub fn keep_names(&mut self, gaps: usize, others: usize) {

@@ -237,13 +237,15 @@ by each machine. Watch or message it with the returned worker target and
 session.
 
 Read-only remote Atlas queries run through CLI `se remote atlas
-<find|inspect|refs|impact|outline|map|changes> --host NAME --project PROJECT-ID`
+<find|inspect|refs|impact|outline|map|changes|trace|callers|calls|coverage> --host NAME --project PROJECT-ID`
 or MCP `stateengine_remote_atlas` (`{ host, request: { project, query: { kind, ... } } }`).
 They are authorized by the existing paired machine grant (`list` verb plus
 project scope; no separate consent step), enforce narrow project scope and
 coordination-home exclusion on the destination, cap answers at 49152 bytes,
 refuse record-only `find` kinds, and never write, trigger hooks, read
-destination project records, or expose destination edit authorship.
+destination project records, or expose destination edit authorship. MCP kind trace with
+only to lists callers and with only from lists calls. A destination too old for trace or
+coverage is named as such; update it.
 "#,
     },
     Topic {

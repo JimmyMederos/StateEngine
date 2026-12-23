@@ -1,5 +1,5 @@
 //! End-to-end proof of read-only remote Atlas queries over paired loopback
-//! transport, verifying all 7 query families, record exclusion, narrow project
+//! transport, verifying every query family, record exclusion, narrow project
 //! scope, watch-only refusal, coordination-home isolation, revocation, budget
 //! caps, and ANSI/BiDi output sanitization.
 #![cfg(all(
@@ -24,7 +24,8 @@ use se_remote::{
     wire::{Phase, ServerFrame},
 };
 
-struct LoopbackPeer {
+#[derive(Clone)]
+pub(crate) struct LoopbackPeer {
     security: Arc<Security>,
 }
 
@@ -119,6 +120,10 @@ use std::{
 
 #[path = "remote_atlas_readonly/authorship.rs"]
 mod authorship;
+#[path = "remote_atlas_readonly/calls_and_coverage.rs"]
+mod calls_and_coverage;
+#[path = "remote_atlas_readonly/older_host.rs"]
+mod older_host;
 #[path = "remote_atlas_readonly/scope.rs"]
 mod scope;
 #[path = "support/wave2_host_fixture.rs"]
@@ -201,6 +206,7 @@ fn init_repo(dir: &Path, with_fanout: bool) -> Check {
             )?;
         }
         std::fs::write(dir.join("src/fanout/mod.rs"), fanout_mod)?;
+        calls_and_coverage::write_kept_out(dir)?;
     }
     std::fs::write(dir.join("src/lib.rs"), &lib)?;
     std::fs::write(
@@ -209,7 +215,7 @@ fn init_repo(dir: &Path, with_fanout: bool) -> Check {
     )?;
     std::fs::write(
         dir.join("src/ansi_note.rs"),
-        "// marker_ansi_payload \x1b[31mred\x1b[0m \u{202e}bidi\npub fn ansi_sentinel() -> u32 { 7 }\n",
+        "// marker_ansi_payload \x1b[31mred\x1b[0m \u{202e}bidi\npub fn ansi_sentinel() -> u32 { 7 }\npub fn ansi_caller() -> u32 { ansi_sentinel() } // \x1b[31mcall\x1b[0m \u{202e}bidi\n",
     )?;
     git(dir, &["add", "."])?;
     git(dir, &["commit", "-m", "initial commit"])?;
@@ -339,7 +345,7 @@ pub(crate) struct Seeded {
     pub(crate) prj_a: ProjectId,
     pub(crate) prj_b: ProjectId,
     pub(crate) prj_chief: ProjectId,
-    wild_secret: Arc<FixedSecret>,
+    pub(crate) wild_secret: Arc<FixedSecret>,
     pub(crate) narrow_secret: Arc<FixedSecret>,
     pub(crate) watch_secret: Arc<FixedSecret>,
     pub(crate) grant_wild: GrantRecord,
@@ -881,9 +887,10 @@ async fn run_e2e(initialized: HostProcessInitialization, handle: tokio::runtime:
 
     let consumer = async {
         let result: Check = async {
-            let connector = ClientConnector::new(Arc::new(LoopbackPeer {
+            let peer = LoopbackPeer {
                 security: lh.security.clone(),
-            }));
+            };
+            let connector = ClientConnector::new(Arc::new(peer.clone()));
             let route = RemoteRoute {
                 forward: None,
                 address: lh.addr,
@@ -899,6 +906,8 @@ async fn run_e2e(initialized: HostProcessInitialization, handle: tokio::runtime:
             let root_a = wait_for_index(&*wild_client, &seeded.prj_a).await?;
             exercise_find_and_privacy(&*wild_client, &seeded.prj_a).await?;
             exercise_other_five_queries(&*wild_client, &seeded.prj_a).await?;
+            calls_and_coverage::exercise(&*wild_client, &seeded.prj_a).await?;
+            older_host::verify_older_host_is_named(&peer, &route, &seeded).await?;
             authorship::verify_edit_authorship_redaction(
                 &dest_fx,
                 &dest_atlas,

@@ -6,11 +6,6 @@ use schemars::JsonSchema;
 use se_types::{Read, Result, SeError, code::*};
 use serde::{Deserialize, Serialize};
 
-/// Calls one trace lists by default and at most.
-const TRACE_PAGE: (u16, u16) = (200, 500);
-/// Calls followed from one end at most.
-const MOST_DEPTH: u8 = 8;
-
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AtlasTrace {
@@ -90,7 +85,7 @@ impl AtlasTrace {
         }
         if self
             .depth
-            .is_some_and(|depth| !(1..=MOST_DEPTH).contains(&depth))
+            .is_some_and(|depth| !(1..=ATLAS_TRACE_DEPTH).contains(&depth))
         {
             return Err(SeError::invalid("Atlas trace depth", "1..8"));
         }
@@ -98,7 +93,7 @@ impl AtlasTrace {
             from: self.from.clone(),
             to: self.to.clone(),
             depth: self.depth.unwrap_or(0),
-            budget: self.options.budget(TRACE_PAGE)?,
+            budget: self.options.budget(ATLAS_TRACE_PAGE)?,
         })
     }
 }
