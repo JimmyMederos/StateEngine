@@ -15,7 +15,7 @@ use crate::search::{
     confirm::{Covers, LineText, Lines, Pattern},
     fuzzy::{self, TokenMatch},
     query::{Literal, Need, Word},
-    rank::{Candidate, TermHit, idf},
+    rank::{Candidate, Length, TermHit, idf},
 };
 use rusqlite::Connection;
 
@@ -304,7 +304,9 @@ impl Plan {
     /// The hit a line the matcher found makes, without its path and text.
     pub fn judge(&self, file: i64, line: u32, field: HitField, text: &str) -> Option<Candidate> {
         let mut candidate = Candidate::new(file, "", line, field, self.terms);
-        candidate.long_line = text.len() > LONG_LINE;
+        if text.len() > LONG_LINE {
+            candidate.length = Length::Data;
+        }
         if self.regex {
             candidate.record(0, plain(MatchKind::Regex));
         } else {

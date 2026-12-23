@@ -13,7 +13,7 @@ use crate::index::custody::{GuardedOpen, GuardedRead, IndexSourceRoot, SourceFil
 use crate::search::{
     Budget, HitField, SearchOutcome,
     confirm::{Lines, hit_text},
-    rank::{Candidate, Candidates, Order, Signal},
+    rank::{Candidate, Candidates, Length, Order, Signal},
 };
 use grep_searcher::Searcher;
 use std::{
@@ -135,7 +135,7 @@ impl Best {
     /// Whether the page is full of hits matching more than `terms` terms, so
     /// that a file holding at most that many cannot change it.
     pub fn settled_above(&self, terms: usize) -> bool {
-        let above = |hit: &Candidate| hit.matched() > terms && !hit.long_line;
+        let above = |hit: &Candidate| hit.matched() > terms && hit.length == Length::Readable;
         self.ranked.len() >= self.keep && self.ranked.iter().all(|(_, hit)| above(hit))
     }
 

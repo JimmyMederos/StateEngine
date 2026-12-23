@@ -92,6 +92,14 @@ pub(crate) fn idf(files: u64, df: usize) -> u16 {
         .clamp(0.0, f64::from(u16::MAX)) as u16
 }
 
+/// Whether a line may have been written by hand, readable ones first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Length {
+    Readable,
+    /// Minified code or data.
+    Data,
+}
+
 /// One place a query may have matched, before paging.
 #[derive(Clone, Debug)]
 pub(crate) struct Candidate {
@@ -106,8 +114,7 @@ pub(crate) struct Candidate {
     pub full_compact: bool,
     pub exact_case: bool,
     pub comment_line: bool,
-    /// The line is too long to have been written by hand.
-    pub long_line: bool,
+    pub length: Length,
 }
 
 impl Candidate {
@@ -123,7 +130,7 @@ impl Candidate {
             full_compact: false,
             exact_case: false,
             comment_line: false,
-            long_line: false,
+            length: Length::Readable,
         }
     }
 
@@ -169,7 +176,7 @@ impl Candidate {
     /// break by path and line.
     pub fn order(&self, signal: Signal) -> Order {
         (
-            self.long_line,
+            self.length,
             Reverse(self.matched()),
             self.typos(),
             signal,
@@ -207,7 +214,7 @@ impl Candidate {
         self.full_compact |= other.full_compact;
         self.exact_case |= other.exact_case;
         self.comment_line &= self.field == HitField::Body;
-        self.long_line &= other.long_line;
+        self.length = self.length.min(other.length);
     }
 }
 
@@ -215,7 +222,7 @@ impl Candidate {
 /// then signal, then the word spelled just as asked, then score. A line of
 /// minified code or data holds every word there is.
 pub(crate) type Order = (
-    bool,
+    Length,
     Reverse<usize>,
     usize,
     Signal,
