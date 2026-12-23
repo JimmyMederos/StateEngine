@@ -4,10 +4,16 @@
 //! file that uses both is told apart line by line.
 use crate::index::{
     Result,
-    extract::{Grammar, ImportKind, SymbolKind, find_words, reexport::ReexportSpec},
+    custody::{GuardedRead, IndexSourceRoot},
+    decode,
+    extract::{Grammar, ImportKind, SymbolKind, find_words, lex::mask_for, reexport::ReexportSpec},
     store::ReadSnapshot,
 };
-use crate::query::{SymbolRef, blocks::package_of, leftovers::module_of};
+use crate::query::{
+    SymbolRef,
+    blocks::package_of,
+    leftovers::{declares, module_of},
+};
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
@@ -100,6 +106,7 @@ impl Supply {
 /// Where the lost name and the others like it can be had from.
 pub(super) struct Sources<'a> {
     snapshot: &'a ReadSnapshot<'a>,
+    root: &'a IndexSourceRoot,
     name: &'a str,
     lost: Supply,
     others: Supply,
@@ -161,7 +168,7 @@ impl<'a> Sources<'a> {
     /// `None` when the others are too many to read or were not all read, so
     /// that nothing can be told by them.
     pub(super) fn read(
-        snapshot: &'a ReadSnapshot<'a>,
+        (snapshot, root): (&'a ReadSnapshot<'a>, &'a IndexSourceRoot),
         name: &'a str,
         home: (i64, &str),
         others: &[&SymbolRef],
@@ -196,6 +203,7 @@ impl<'a> Sources<'a> {
         }
         Ok(Some(Self {
             snapshot,
+            root,
             name,
             lost,
             others: all,
@@ -298,8 +306,8 @@ impl<'a> Sources<'a> {
         })
     }
 
-    /// Whether `file` surely gives nothing of the name: it never says it, and
-    /// neither does any file it passes everything on from.
+    /// Whether `file` surely gives nothing of the name, and neither does any
+    /// file it passes everything on from.
     fn ends(&self, file: i64) -> Result<bool> {
         if let Some(known) = self.ends.borrow().get(&file) {
             return Ok(*known);
@@ -313,7 +321,7 @@ impl<'a> Sources<'a> {
             if !seen.insert(from) {
                 continue;
             }
-            ends = !self.holders.contains(&from) && seen.len() <= MAX_RIVALS;
+            ends = seen.len() <= MAX_RIVALS && !self.gives(from)?;
             let mut rows = select.query(rusqlite::params![from, ImportKind::Import as i64])?;
             while let Some(row) = rows.next()? {
                 let names: Option<String> = row.get(1)?;
@@ -328,6 +336,50 @@ impl<'a> Sources<'a> {
         }
         self.ends.borrow_mut().insert(file, ends);
         Ok(ends)
+    }
+
+    /// Whether the code of `file` declares the name, imports or exports it.
+    /// One that only calls it, or tells of it in a comment, gives it to no
+    /// one. True as well when that cannot be read.
+    fn gives(&self, file: i64) -> Result<bool> {
+        if !self.holders.contains(&file) {
+            return Ok(false);
+        }
+        let connection = self.snapshot.connection();
+        let mut select =
+            connection.prepare_cached("SELECT reexport, reexport_names FROM imp WHERE file=?1")?;
+        let mut rows = select.query([file])?;
+        while let Some(row) = rows.next()? {
+            let names: Option<String> = row.get(1)?;
+            let spec = ReexportSpec::decode(row.get(0)?, names.as_deref());
+            let mut named = spec.import_aliases.iter().chain(&spec.bindings);
+            if named.any(|(_, local)| local == self.name) {
+                return Ok(true);
+            }
+        }
+        let mut select = connection.prepare_cached("SELECT path FROM files WHERE id=?1")?;
+        let path: String = select.query_row([file], |row| row.get(0))?;
+        let bytes = match self.root.read_guarded_file(&path) {
+            Ok(GuardedRead::Source(source)) if !source.prefix_only => source.bytes,
+            Ok(GuardedRead::Absent) => return Ok(false),
+            Ok(_) | Err(_) => return Ok(true),
+        };
+        let Some(text) = decode::text(&bytes) else {
+            return Ok(true);
+        };
+        let grammar = Grammar::detect_in(&path, &text);
+        let bare = mask_for(grammar, &text);
+        Ok(bare.lines().any(|line| {
+            let spots = find_words(line, self.name, true);
+            spots.into_iter().any(|(start, end)| {
+                let before = line.get(..start).unwrap_or_default().trim_end();
+                let after = line.get(end..).unwrap_or_default().trim_start();
+                // `use` lists are known by their imports; `export { name }`
+                // may stand on lines of its own.
+                let listed = after.is_empty() || after.starts_with([',', '}']);
+                declares(before, after) || grammar != Grammar::Rust && listed
+            })
+        }))
     }
 }
 

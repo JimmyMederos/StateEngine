@@ -341,7 +341,7 @@ fn a_stale_use_is_told_from_a_rivals_line_by_line() -> TestResult {
             "delete_session"
         };
         let lib = format!(
-            "mod cleanup;\nmod context;\nmod life;\nmod port;\nmod screen;\npub use life::{export};\n"
+            "//! See [`delete_session`].\nmod cleanup;\nmod context;\nmod life;\nmod port;\nmod screen;\npub use life::{export};\npub fn close() {{\n    crate::delete_session();\n}}\n"
         );
         let repo = TestRepo::build(
             "leftovers-re-export",
@@ -375,10 +375,13 @@ fn a_stale_use_is_told_from_a_rivals_line_by_line() -> TestResult {
             ("src/cleanup.rs", 2, Place::Code),
             ("src/context.rs", 2, Place::Code),
         ];
+        // A file that only says the name, or calls it, gives it to no one.
         if !renamed {
-            expected.push(("src/lib.rs", 6, Place::Code));
+            expected.push(("src/lib.rs", 7, Place::Code));
         }
+        expected.push(("src/lib.rs", 9, Place::Code));
         expected.push(("src/screen.rs", 4, Place::Code));
+        expected.push(("src/lib.rs", 1, Place::Comment));
         assert_eq!(places(&found), expected, "{renamed}: {found:?}");
         assert_eq!(
             (found.others.lines, found.others.files),

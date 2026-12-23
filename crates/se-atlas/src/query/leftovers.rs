@@ -88,7 +88,7 @@ pub fn leftovers(
     deadline: Instant,
 ) -> Result<Leftovers> {
     let snapshot = reader.snapshot()?;
-    let judge = Judge::new(&snapshot, delta, deadline)?;
+    let judge = Judge::new(&snapshot, root, delta, deadline)?;
     let scan = Scan {
         snapshot: &snapshot,
         root,
@@ -122,7 +122,7 @@ pub fn mentions(
     deadline: Instant,
 ) -> Result<Mentions> {
     let snapshot = reader.snapshot()?;
-    let judge = Judge::new(&snapshot, delta, deadline)?;
+    let judge = Judge::new(&snapshot, root, delta, deadline)?;
     let scan = Scan {
         snapshot: &snapshot,
         root,
@@ -312,6 +312,7 @@ struct Judge<'a> {
 impl<'a> Judge<'a> {
     fn new(
         snapshot: &'a ReadSnapshot<'a>,
+        root: &'a IndexSourceRoot,
         delta: &'a NameDelta,
         deadline: Instant,
     ) -> Result<Self> {
@@ -355,7 +356,7 @@ impl<'a> Judge<'a> {
                         let holders = holders.into_iter().map(|(file, _)| file).collect();
                         let home = (file.id, delta.path.as_str());
                         spot::Sources::read(
-                            snapshot,
+                            (snapshot, root),
                             &delta.name,
                             home,
                             &others,
