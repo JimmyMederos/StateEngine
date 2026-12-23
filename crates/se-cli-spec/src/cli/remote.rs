@@ -9,6 +9,10 @@ const ATLAS_SUBCOMMANDS: &[(&str, &str)] = &[
     ("outline", "atlas.outline"),
     ("map", "atlas.map"),
     ("changes", "atlas.changes"),
+    ("trace", "atlas.trace"),
+    ("callers", "atlas.callers"),
+    ("calls", "atlas.calls"),
+    ("coverage", "atlas.coverage"),
 ];
 
 pub(super) fn is_atlas_subcommand(name: &str) -> bool {
@@ -325,7 +329,7 @@ fn decode_atlas(path: &[String], json: bool, m: &ArgMatches) -> Result<AnyOp> {
     let Some(&(_, atlas_name)) = ATLAS_SUBCOMMANDS.iter().find(|(name, _)| *name == sub) else {
         return Err(SeError::invalid(
             "remote atlas subcommand",
-            "find, inspect, refs, impact, outline, map or changes",
+            "find, inspect, refs, impact, outline, map, changes, trace, callers, calls or coverage",
         ));
     };
     let host = required(m, "host")?;
@@ -345,8 +349,7 @@ fn decode_atlas(path: &[String], json: bool, m: &ArgMatches) -> Result<AnyOp> {
             ),
         )
     })?;
-    let local = super::atlas::decode_for(atlas_name, m, json, true)?;
-    let query = match local {
+    let query = match super::atlas::decode_for(atlas_name, m, json, true)? {
         AnyOp::AtlasFind(v) => RemoteAtlasQuery::Find {
             query: v.query,
             search_kind: v.kind,
@@ -390,10 +393,16 @@ fn decode_atlas(path: &[String], json: bool, m: &ArgMatches) -> Result<AnyOp> {
             languages: v.languages,
             options: RemoteAtlasOptions::from(&v.options),
         },
+        AnyOp::AtlasTrace(v) => traced(v),
+        AnyOp::AtlasCallers(v) => traced(v.into()),
+        AnyOp::AtlasCalls(v) => traced(v.into()),
+        AnyOp::AtlasCoverage(v) => RemoteAtlasQuery::Coverage {
+            options: RemoteAtlasOptions::from(&v.options),
+        },
         _ => {
             return Err(SeError::invalid(
                 "remote atlas query",
-                "one of find, inspect, refs, impact, outline, map or changes",
+                "one of the listed remote atlas subcommands",
             ));
         }
     };
@@ -403,6 +412,16 @@ fn decode_atlas(path: &[String], json: bool, m: &ArgMatches) -> Result<AnyOp> {
     });
     op.validate()?;
     Ok(op)
+}
+
+/// Callers and calls are traces with one end.
+fn traced(input: AtlasTrace) -> RemoteAtlasQuery {
+    RemoteAtlasQuery::Trace {
+        options: RemoteAtlasOptions::from(&input.options),
+        from: input.from.map(|end| *end),
+        to: input.to.map(|end| *end),
+        depth: input.depth,
+    }
 }
 
 #[cfg(test)]
@@ -432,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_atlas_parses_all_seven_subcommands() -> Result<()> {
+    fn remote_atlas_parses_every_subcommand() -> Result<()> {
         assert_sub(&["map"], RemoteAtlasKind::Map)?;
         assert_sub(&["find", "Auth", "--regex"], RemoteAtlasKind::Find)?;
         assert_sub(&["inspect", "Auth", "--no-body"], RemoteAtlasKind::Inspect)?;
@@ -443,6 +462,43 @@ mod tests {
         )?;
         assert_sub(&["outline", "src/lib.rs"], RemoteAtlasKind::Outline)?;
         assert_sub(&["changes", "10m"], RemoteAtlasKind::Changes)?;
+        assert_sub(&["trace", "main", "Auth::check"], RemoteAtlasKind::Trace)?;
+        assert_sub(&["callers", "Auth", "--depth", "3"], RemoteAtlasKind::Trace)?;
+        assert_sub(&["calls", "Auth"], RemoteAtlasKind::Trace)?;
+        assert_sub(&["coverage"], RemoteAtlasKind::Coverage)?;
+        Ok(())
+    }
+
+    #[test]
+    fn remote_callers_and_calls_are_traces_with_one_end() -> Result<()> {
+        let prj = se_types::ProjectId::from_parts(1, [1; 10])?.to_string();
+        let ends = |sub: &str| {
+            let argv = [
+                "se",
+                "remote",
+                "atlas",
+                sub,
+                "Auth",
+                "--depth",
+                "3",
+                "--host",
+                "box",
+                "--project",
+                &prj,
+            ];
+            let AnyOp::RemoteAtlas(call) = parse(&argv)? else {
+                return Err(SeError::invalid("test", "expected AnyOp::RemoteAtlas"));
+            };
+            let RemoteAtlasQuery::Trace {
+                from, to, depth, ..
+            } = call.request.query
+            else {
+                return Err(SeError::invalid("test", "expected a trace"));
+            };
+            Ok((from.is_some(), to.is_some(), depth))
+        };
+        assert_eq!(ends("callers")?, (false, true, Some(3)));
+        assert_eq!(ends("calls")?, (true, false, Some(3)));
         Ok(())
     }
 

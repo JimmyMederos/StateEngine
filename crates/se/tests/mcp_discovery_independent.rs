@@ -292,7 +292,7 @@ async fn compare_catalogues(
         require(
             !http_names
                 .iter()
-                .any(|name| name.starts_with("stateengine_atlas_")),
+                .any(|name| name.starts_with("stateengine_atlas")),
             format!("disabled Atlas still advertised: {http_names:?}"),
         )?;
         return Ok(());

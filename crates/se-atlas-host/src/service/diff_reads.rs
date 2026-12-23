@@ -17,6 +17,7 @@ use se_atlas::{
         cochange::{Companions, companions},
         leftovers::{Leftovers, Mentions, file_leftovers, leftovers, mentions},
         names::{NameDelta, Texts, changed_names},
+        outlines::Outlines,
     },
 };
 use se_types::{AgentId, Result};
@@ -79,9 +80,14 @@ impl Root {
 
     /// What a diff did to the names its files declare, and whether some of
     /// them were not compared.
-    pub(crate) fn changed_names(&self, texts: &[Texts<'_>]) -> Result<(Vec<NameDelta>, bool)> {
-        self.shared
-            .with_reader(|reader| changed_names(reader, texts).map_err(|e| index_error(&e)))
+    pub(crate) fn changed_names(
+        &self,
+        texts: &[Texts<'_>],
+        outlines: &Outlines<'_>,
+    ) -> Result<(Vec<NameDelta>, bool)> {
+        self.shared.with_reader(|reader| {
+            changed_names(reader, texts, outlines).map_err(|e| index_error(&e))
+        })
     }
 
     /// What still says a name the diff took from its file, by `deadline`.

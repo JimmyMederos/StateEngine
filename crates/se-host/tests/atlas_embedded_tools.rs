@@ -414,7 +414,7 @@ async fn read_catalogue_reads(
         .call_tool(
             bound,
             api::ToolCall {
-                name: "stateengine_atlas_find".into(),
+                name: "stateengine_atlas".into(),
                 arguments: serde_json::json!({"query":"alpha"}),
                 identity: api::RequestIdentity::Mutation(api::IdempotencyKey(
                     "forbidden-query-write".into(),
@@ -555,7 +555,7 @@ fn assert_discovery_doors(discovery: Option<(serde_json::Value, serde_json::Valu
             if tools.iter().any(|tool| {
                 tool["name"]
                     .as_str()
-                    .is_some_and(|name| name.starts_with("stateengine_atlas_"))
+                    .is_some_and(|name| name.starts_with("stateengine_atlas"))
             }) {
                 unsupported.push(door);
             }

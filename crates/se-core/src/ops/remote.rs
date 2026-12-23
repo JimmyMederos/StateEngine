@@ -236,6 +236,22 @@ pub fn remote_atlas_read(query: &RemoteAtlasQuery) -> Result<super::AtlasRead> {
             languages: languages.clone(),
             options: super::AtlasOptions::from(options),
         }),
+        RemoteAtlasQuery::Trace {
+            from,
+            to,
+            depth,
+            options,
+        } => super::AtlasRead::Trace(super::AtlasTrace {
+            from: from.clone().map(Box::new),
+            to: to.clone().map(Box::new),
+            depth: *depth,
+            options: super::AtlasOptions::from(options),
+        }),
+        RemoteAtlasQuery::Coverage { options } => {
+            super::AtlasRead::Coverage(super::AtlasCoverage {
+                options: super::AtlasOptions::from(options),
+            })
+        }
     };
     validate_atlas_read(&read)?;
     Ok(read)
@@ -298,9 +314,17 @@ pub fn remote_atlas_body(output: super::AnyOutput) -> Result<RemoteAtlasBody> {
                 answer: v.value.answer,
             }))
         }
+        super::AnyOutput::AtlasTrace(v) => Ok(RemoteAtlasBody::Trace(RemoteAtlasTraceOutput {
+            answer: v.value.answer,
+        })),
+        super::AnyOutput::AtlasCoverage(v) => {
+            Ok(RemoteAtlasBody::Coverage(RemoteAtlasCoverageOutput {
+                answer: v.value.answer,
+            }))
+        }
         _ => Err(SeError::invalid(
             "remote Atlas output",
-            "one of the seven read-only Atlas answer families",
+            "one of the read-only Atlas answer families",
         )),
     }
 }
@@ -340,6 +364,14 @@ pub fn remote_atlas_local_output(body: &RemoteAtlasBody) -> super::AnyOutput {
         }
         .into(),
         RemoteAtlasBody::Changes(v) => super::AtlasChangesOutput {
+            answer: v.answer.clone(),
+        }
+        .into(),
+        RemoteAtlasBody::Trace(v) => super::AtlasTraceOutput {
+            answer: v.answer.clone(),
+        }
+        .into(),
+        RemoteAtlasBody::Coverage(v) => super::AtlasCoverageOutput {
             answer: v.answer.clone(),
         }
         .into(),

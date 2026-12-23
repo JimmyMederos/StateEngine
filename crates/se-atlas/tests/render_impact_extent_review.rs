@@ -576,7 +576,10 @@ fn a_worktree_page_names_its_folder_and_the_commit_it_started_at() -> Check {
         "{own}"
     );
     let tool = page(&found, "HEAD", render::Surface::Tool)?;
-    assert!(tool.contains("diff \"0123456789ab\" covers"), "{tool}");
+    assert!(
+        tool.contains("query \"impact --diff 0123456789ab\" covers"),
+        "{tool}"
+    );
     // The suggested spelling, and any other of that commit, is not repeated.
     for same in [base, &base[..12], &base[..7], "0123456789ABCDEF"] {
         let covered = page(&found, same, render::Surface::Cli)?;

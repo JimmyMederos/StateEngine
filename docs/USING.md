@@ -158,27 +158,28 @@ A question that cannot be answered says why in its place and never hides the oth
 While the index is still being built, answers come from a live scan of the files and
 say so. A shell removes the outer quotes, so exact text is written `'"exact text"'`.
 
-Five more tools serve one purpose each. `stateengine_atlas_inspect` takes one target before an
-edit and returns, in one call, the definition with its signature and first lines,
+This is the only local Atlas tool. An agent without a shell sends `impact --diff` or
+`impact --diff main` as its `query` for the report of that command. Everything below is a
+shell command with one purpose. `se atlas inspect TARGET` returns, in one call, the definition with its signature and first lines,
 callers and other references, dependents within two hops with possible covering
 tests and linked records, and the changes Atlas indexed in that file in the last
 seven days, with the agent and age of each edit StateEngine witnessed. A file target lists its declarations; a
 symbol shows its source, the lines that use it with the function each stands in, and the
-tests that name it. Everything further off is one count that names the `section` to ask
+tests that name it. Everything further off is one count that names the `--section` to ask
 for it. A name with several definitions lists them to choose from, likeliest first. A type
 is one definition however many Rust `impl` blocks or Swift extensions add to it: they are
 listed under it by path and line.
 Each section keeps its own coverage; refs and recent changes continue with a cursor.
-`stateengine_atlas_find` locates symbols, paths and live source text by query. Several
+`se atlas find QUERY` locates symbols, paths and live source text by query. Several
 plain words that name nothing (`auto approve file removal`) are read as a description:
 after any exact match it ranks the functions and types that fit, each marked `guess` with
-the words it matched. It shows eight of them and counts the rest; `limit` asks for more.
-`mode: "related"` returns only those guesses and `mode: "broad"` only word matches. Project
+the words it matched. It shows eight of them and counts the rest; `--limit` asks for more.
+`--mode related` returns only those guesses and `--mode broad` only word matches. Project
 messages, working notes, captured agent edits, commits and turns are searched by
-setting `kind`. `stateengine_atlas_impact` shows what a change reaches: callers, files that
+setting `--kind`. `se atlas impact` shows what a change reaches: callers, files that
 use the name with no import to prove it (marked `possible caller`), dependents,
 possible covering tests (or that none reach it) and linked records, for one target or,
-with `diff: true` or a base revision, for what the working tree changed. A diff follows
+with `--diff [BASE]` (default `HEAD`), for what the working tree changed. A diff follows
 only the functions and types your changed lines touch, so an edit inside one function
 does not list the callers of its neighbours; a change outside every symbol lists what the
 whole file reaches. A renamed function, type or constant is paired with its new name
@@ -194,28 +195,23 @@ Both forms end with files often changed together with these in Git history, such
 first-parent commits, without merges or commits of more than 40 files: a hint of what
 to look at next, never a caller or a test. A repository that lands work through merge
 commits, or renames a file, has less of it.
-`stateengine_atlas_map` returns a short digest of the repository: its largest areas and
-the files most others import. `stateengine_atlas_trace` follows calls: with `from` and `to`,
+`se atlas map` returns a short digest of the repository: its largest areas and
+the files most others import. `se atlas trace FROM TO` gives
 the shortest call paths from one function to the other, each step with its `path:line` and
-code; with only `to`, who calls it and who calls them, with entry points marked and tests in
-one line; with only `from`, what it calls and where each is defined. A step marked `?` is
+code; `se atlas callers NAME --depth N`, who calls it and who calls them, with entry points
+marked and tests in one line; `se atlas calls NAME`, what it calls and where each is defined. A step marked `?` is
 possible, not proven: several declarations share the name, or a trait or base class stands
-between. When there is no path it says how far it looked. From a shell these are
-`se atlas trace FROM TO`, `se atlas callers NAME --depth N` and `se atlas calls NAME`.
+between. When there is no path it says how far it looked.
 In a language or kind of file whose imports Atlas does not follow, the answer says it
 cannot tell instead of "none" and is never marked complete.
-From a shell, `se atlas inspect TARGET`,
-`se atlas find QUERY`, `se atlas impact` and `se atlas map` are the same calls. `se atlas find`, `refs` and `changes` page further with `--cursor`;
-`se atlas outline` and `se atlas impact` answer in one page, and
-`se atlas impact --diff [BASE]` combines what the working tree changed against BASE
-(default `HEAD`). They start the host if it is not
-running, and `se status` reports preparation and partial coverage. `se atlas changes` takes
+`se atlas find`, `refs` and `changes` page further with `--cursor`; `outline` and `impact`
+answer in one page. They all start the host if it is not running, and `se status` reports preparation and partial coverage. `se atlas changes` takes
 `--since` with a duration (`10m`), an ISO UTC time, a commit SHA, a cursor or Unix
 milliseconds, and `--in PATH` for one file's history. Over a paired remote connection,
-`se remote atlas <find|inspect|refs|impact|outline|map|changes> --host NAME --project PROJECT_ID`
-and MCP `stateengine_remote_atlas` run the same seven read-only queries against a remote
-repository project (capped at 49152 bytes, excluding project records, edit authorship, and
-the coordination home).
+`se remote atlas <find|inspect|refs|impact|outline|map|changes|trace|callers|calls|coverage>
+--host NAME --project PROJECT_ID` and MCP `stateengine_remote_atlas` run the same read-only
+queries against a remote repository project (capped at 49152 bytes, excluding project
+records, edit authorship, the names of private and ignored files, and the coordination home).
 
 Atlas indexes everything Git tracks, whatever its folder is called and whatever an
 ignore file says, and every untracked file Git would not ignore, in any language. All of

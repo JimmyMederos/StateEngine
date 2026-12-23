@@ -7,6 +7,7 @@ use se_atlas::{
     index::policy::file_denied,
     query::{
         names::Texts,
+        outlines::Outlines,
         touched::{Edit, TouchedSymbol, touched},
     },
 };
@@ -71,12 +72,13 @@ pub(super) fn scope(
             Some(texts(path, base, Some(current.as_deref()?)))
         })
         .collect();
-    scope.names = names::names(engine, &texts)?;
+    let outlines = Outlines::read(&texts);
+    scope.names = names::names(engine, &texts, &outlines)?;
     for (at, path) in listed.iter().enumerate() {
         let hunks = changed.hunks.get(path.as_str());
         let current = read.get(at).and_then(Option::as_deref);
         let targets = match (hunks, current) {
-            (Some(hunks), Some(current)) => narrowed(path, hunks, current, &mut scope)?,
+            (Some(hunks), Some(current)) => narrowed(path, hunks, current, &outlines, &mut scope)?,
             // Nothing is left to walk from, and what named it is listed.
             _ if scope.names.settles(path.as_str()) => Some(Vec::new()),
             _ => None,
@@ -109,15 +111,17 @@ fn narrowed(
     path: &RelativePath,
     hunks: &FileHunks,
     current: &[u8],
+    outlines: &Outlines<'_>,
     scope: &mut Scope,
 ) -> AtlasResult<Option<Vec<AtlasTarget>>> {
-    let Some(found) = touched(&Edit {
+    let edit = Edit {
         path: path.as_str(),
         base: &hunks.base,
         current,
         removed: &hunks.removed,
         added: &hunks.added,
-    }) else {
+    };
+    let Some(found) = touched(&edit, outlines) else {
         return Ok(None);
     };
     if found.symbols.iter().any(|symbol| symbol.test) {

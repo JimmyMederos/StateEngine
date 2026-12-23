@@ -500,7 +500,9 @@ pub fn outline(
 /// that is not simply whole.
 pub(super) fn declarations(value: &Outline, most: usize) -> String {
     let mut output = pointer(&value.file);
-    if !matches!(value.coverage, FileCoverage::Indexed) {
+    if value.link {
+        output.push_str(" · a link, found by its path and not followed");
+    } else if !matches!(value.coverage, FileCoverage::Indexed) {
         output.push_str(&format!(" · {}", coverage(&value.coverage)));
     }
     output.push('\n');

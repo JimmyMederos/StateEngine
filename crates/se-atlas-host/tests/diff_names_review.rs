@@ -80,7 +80,7 @@ fn live(label: &str) -> Outcome<LiveRoot> {
 /// The diff's scope as JSON carries it, and the text an agent reads.
 fn after_edit(live: &LiveRoot) -> Outcome<(DiffScope, String)> {
     let ask = |format: &str| -> Outcome<AnyOutput> {
-        let request = json!({"diff": true, "format": format});
+        let request = json!({"diff": "HEAD", "format": format});
         let input: AtlasImpact = serde_json::from_value(request)?;
         let read = AtlasRead::Impact(input);
         let viewer = AtlasPrincipal::Guest;
@@ -284,7 +284,7 @@ fn a_small_budget_drops_uses_but_keeps_their_count() -> TestResult {
     let guard = GUARD.replace("exact_host", "host_matches");
     live.repo.write("src/guard.rs", &guard)?;
     let ask = |format: &str| -> Outcome<AnyOutput> {
-        let request = json!({"diff": true, "format": format, "byte_budget": 4096});
+        let request = json!({"diff": "HEAD", "format": format, "byte_budget": 4096});
         let input: AtlasImpact = serde_json::from_value(request)?;
         let read = AtlasRead::Impact(input);
         let viewer = AtlasPrincipal::Guest;

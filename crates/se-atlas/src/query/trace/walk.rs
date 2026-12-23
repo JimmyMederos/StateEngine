@@ -16,7 +16,7 @@ const FOLLOWED_CHOICES: usize = 3;
 /// Steps taken past the first way for others a little longer, and the files
 /// one such step may read.
 const MAX_FURTHER: usize = 2;
-const MAX_FURTHER_FILES: usize = 60;
+const MAX_FURTHER_FILES: usize = 8;
 /// Meeting points, routes through one, and forks at one function kept while
 /// the found ways are written out.
 const MAX_MIDDLES: usize = 24;

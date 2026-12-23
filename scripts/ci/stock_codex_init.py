@@ -42,8 +42,7 @@ WEBSOCKETS_WHEEL = ("https://files.pythonhosted.org/packages/fa/a8/"
 WEBSOCKETS_SHA = "f7a866fbc1e97b5c617ee4116daaa09b722101d4a3c170c787450ba409f9736f"
 COLLISION_NAMES = ("stateengine-agent", "stateengine-agent-2")
 TOOLS = {"stateengine_whoami", "stateengine_help", "stateengine_resume"}
-GUEST_TOOLS = {"stateengine_help", "stateengine_status", "stateengine_atlas_find",
-               "stateengine_atlas_inspect", "stateengine_atlas_impact", "stateengine_atlas_map"}
+GUEST_TOOLS = {"stateengine_help", "stateengine_status", "stateengine_atlas"}
 SESSION_ONLY_TOOLS = {"stateengine_whoami", "stateengine_resume"}
 CONNECTOR = Path(__file__).resolve().parent / "fixtures/stock_codex_connector.py"
 LOOPBACK_NETWORK = {"HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",

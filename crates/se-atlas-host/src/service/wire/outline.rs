@@ -138,6 +138,7 @@ fn indexed(conn: &Connection, outline: &se_atlas::query::outline::Outline) -> Re
         Some(Incomplete::ExtractFailed) => partial(CoverageReason::ParseErrors),
     };
     Ok(Outline {
+        link: outline.link,
         file: pointer(
             &outline.file.path,
             None,
@@ -148,6 +149,20 @@ fn indexed(conn: &Connection, outline: &se_atlas::query::outline::Outline) -> Re
         complete: outline.omitted == 0 && outline.incomplete.is_none(),
         coverage,
         symbols,
+        records: Vec::new(),
+        next: None,
+    })
+}
+
+/// A link the index has yet to take in, as it will be listed once it has.
+fn link(path: &str) -> Result<Outline> {
+    Ok(Outline {
+        link: true,
+        file: pointer(path, None, None, SnapshotFreshness::Current)?,
+        language: None,
+        coverage: FileCoverage::Indexed,
+        complete: true,
+        symbols: Vec::new(),
         records: Vec::new(),
         next: None,
     })
@@ -192,6 +207,9 @@ fn live(shared: &Shared, path: &str, limit: usize) -> Result<Live> {
     {
         GuardedRead::Source(file) => file,
         GuardedRead::Absent => return Ok(Live::Absent),
+        GuardedRead::Refused if source.is_link(path).map_err(|e| index_error(&e.into()))? => {
+            return Ok(Live::Outline(Box::new(link(path)?)));
+        }
         GuardedRead::Denied | GuardedRead::Refused => return Ok(Live::Refused),
     };
     let extracted = extract::extract(path, &file.bytes, file.prefix_only);
@@ -242,6 +260,7 @@ fn live(shared: &Shared, path: &str, limit: usize) -> Result<Live> {
         FileCoverage::Partial { reasons }
     };
     Ok(Live::Outline(Box::new(Outline {
+        link: false,
         file: pointer(path, None, Some(extracted.hash), SnapshotFreshness::Current)?,
         language: language(extracted.lang.as_str(), path),
         complete: matches!(coverage, FileCoverage::Indexed) && total <= limit,

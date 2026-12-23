@@ -6,23 +6,14 @@ use schemars::JsonSchema;
 use se_types::{Read, Result, SeError, code::*};
 use serde::{Deserialize, Serialize};
 
-/// Calls one trace lists by default and at most.
-const TRACE_PAGE: (u16, u16) = (200, 500);
-/// Calls followed from one end at most.
-const MOST_DEPTH: u8 = 8;
-
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AtlasTrace {
     /// Where the calls start: a function, Type::method, type, path or path:line. Alone, lists what it calls.
-    // Every end has a plain spelling, so only that is advertised; the tagged
-    // forms the other commands take are read here too.
     #[serde(default)]
-    #[schemars(with = "Option<String>")]
     pub from: Option<Box<AtlasTarget>>,
     /// Where they end, in the same spellings. Alone, lists who calls it.
     #[serde(default)]
-    #[schemars(with = "Option<String>")]
     pub to: Option<Box<AtlasTarget>>,
     /// Calls followed from one end alone, 1 to 8; default 2.
     #[serde(default)]
@@ -96,7 +87,7 @@ impl AtlasTrace {
         }
         if self
             .depth
-            .is_some_and(|depth| !(1..=MOST_DEPTH).contains(&depth))
+            .is_some_and(|depth| !(1..=ATLAS_TRACE_DEPTH).contains(&depth))
         {
             return Err(SeError::invalid("Atlas trace depth", "1..8"));
         }
@@ -104,7 +95,7 @@ impl AtlasTrace {
             from: self.from.as_deref().cloned(),
             to: self.to.as_deref().cloned(),
             depth: self.depth.unwrap_or(0),
-            budget: self.options.budget(TRACE_PAGE)?,
+            budget: self.options.budget(ATLAS_TRACE_PAGE)?,
         })
     }
 }

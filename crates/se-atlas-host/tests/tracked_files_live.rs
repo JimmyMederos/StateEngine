@@ -31,6 +31,14 @@ fn found(root: &Root, term: &str) -> Result<Vec<String>, Box<dyn std::error::Err
     )?))
 }
 
+/// The outline of `path` as text.
+#[cfg(unix)]
+fn outlined(root: &Root, path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let answer = root.outline(&outline_query(path)?, &DenyAllRecords)?;
+    let surface = se_atlas::render::Surface::Cli;
+    Ok(se_atlas::render::outline(&answer, 65_536, surface)?)
+}
+
 /// The coverage once it is full, with `files` files.
 fn wait_full(root: &Root, files: u64) -> Result<RepoCoverage, Box<dyn std::error::Error>> {
     wait_until(SETTLE_TIMEOUT, &format!("{files} files in full"), || {
@@ -84,6 +92,12 @@ fn a_link_made_while_running_is_found_by_its_path() -> TestResult {
     wait_full(root, 2)?;
     assert_eq!(found(root, "shortcut")?, ["shortcut.rs"]);
     assert_eq!(found(root, "pointed_at")?, ["src/lib.rs"]);
+    let shown = outlined(root, "shortcut.rs")?;
+    assert!(
+        shown.starts_with("shortcut.rs · a link, found by its path and not followed\n")
+            && !shown.contains("partial"),
+        "{shown}"
+    );
 
     // A file in its place is read as one, and a link in a file's place is not.
     std::fs::remove_file(&link)?;
@@ -97,5 +111,10 @@ fn a_link_made_while_running_is_found_by_its_path() -> TestResult {
     })?;
     wait_full(root, 2)?;
     assert_eq!(found(root, "shortcut")?, ["shortcut.rs"]);
+    let shown = outlined(root, "shortcut.rs")?;
+    assert!(
+        shown.contains(" · a link, ") && !shown.contains("no_longer"),
+        "{shown}"
+    );
     live.stop(STOP_TIMEOUT)
 }
