@@ -166,6 +166,9 @@ pub enum ReadAs {
     Description,
     /// Part of a path that several files share.
     Files,
+    /// The file that declares a name asked in the same call, so the name was
+    /// looked up in it; the file itself is not described.
+    DefinesName,
     /// It looks like a name or path the index does not have, so it was
     /// searched for instead.
     UnknownName,

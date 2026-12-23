@@ -35,7 +35,12 @@ pub(super) fn text(
             .saturating_sub(heading.len())
             .max(INSPECT_MIN_BYTES as usize);
         headings.push(heading);
-        bodies.push(body(&answer.reply, room, explain, surface)?);
+        // Its heading says all there is.
+        bodies.push(if answer.read_as == ReadAs::DefinesName {
+            String::new()
+        } else {
+            body(&answer.reply, room, explain, surface)?
+        });
     }
     if several {
         share_footer(&mut bodies);
@@ -60,6 +65,9 @@ fn heading(answer: &AskAnswer, several: bool) -> String {
         ReadAs::Regex => "regex",
         ReadAs::Description => "description; best matches first",
         ReadAs::Files => "several files end in this path",
+        ReadAs::DefinesName => {
+            "file; the name asked with it was looked up here, ask the file alone for the rest of it"
+        }
         ReadAs::UnknownName if matches!(&answer.reply, AskReply::Find(v) if v.nothing()) => {
             "no such name, path or text"
         }

@@ -89,13 +89,17 @@ fn single(word: &str) -> Reading {
 }
 
 fn several(text: &str) -> Reading {
-    let mut named = text.split_whitespace().filter(|word| code_like(word));
-    if let (Some(name), None) = (named.next(), named.next())
-        && text
-            .split_whitespace()
-            .all(|word| word == name || listed(ASKING, word))
-    {
-        return single(name);
+    let (named, others): (Vec<&str>, Vec<&str>) =
+        text.split_whitespace().partition(|word| code_like(word));
+    if others.iter().all(|word| listed(ASKING, word)) {
+        match named.as_slice() {
+            [name] => return single(name),
+            // `who calls NAME in FILE`: the name as that file declares it.
+            [name, file] if !path_like(&tidy(name)) && path_like(&tidy(file)) => {
+                return Reading::Target(format!("{}::{}", tidy(file), tidy(name)));
+            }
+            _ => {}
+        }
     }
     // A code fragment is quoted as it stands; the caller's own quotes are
     // phrases the search already understands.
@@ -290,6 +294,10 @@ mod tests {
             ("where is Store::open defined", "Store::open"),
             ("what does src/lib.rs do", "src/lib.rs"),
             ("list every caller of exact_host()", "exact_host"),
+            (
+                "who calls exact_host in http/admission.rs?",
+                "http/admission.rs::exact_host",
+            ),
         ] {
             assert_eq!(read(question), target(wanted), "{question}");
         }

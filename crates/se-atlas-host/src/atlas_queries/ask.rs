@@ -114,13 +114,15 @@ pub(super) fn ask(
     records: &dyn RecordCheck,
     viewer: &AtlasPrincipal,
 ) -> AtlasAskOutput {
-    let asked = Asked {
+    let mut asked = Asked {
         engine,
         records,
         viewer,
         section: input.section,
         options: input.share(),
+        homes: Vec::new(),
     };
+    asked.homes = asked.names_in_files(input);
     let until = Instant::now() + ASK_WORK;
     let mut output = each(input, |reading| {
         let answered = if Instant::now() < until {
@@ -169,6 +171,8 @@ struct Asked<'a> {
     viewer: &'a AtlasPrincipal,
     section: Option<InspectSection>,
     options: AtlasOptions,
+    /// Names asked together with the file that declares them.
+    homes: Vec<(String, String)>,
 }
 
 impl Asked<'_> {
@@ -223,8 +227,58 @@ impl Asked<'_> {
         })
     }
 
+    /// `NAME FILE` is one question when the file declares the name: which of
+    /// its namesakes is meant.
+    fn names_in_files(&self, input: &AtlasAsk) -> Vec<(String, String)> {
+        let targets: Vec<String> = input
+            .readings()
+            .filter_map(|(_, reading)| match reading {
+                Reading::Target(target) => Some(self.relative(&target)),
+                Reading::Text(_) | Reading::Regex(_) | Reading::Words(_) => None,
+            })
+            .collect();
+        if targets.len() < 2 {
+            return Vec::new();
+        }
+        let (files, names): (Vec<&String>, Vec<&String>) = targets.iter().partition(|target| {
+            !placed(target) && matches!(self.resolved(target), Some(Resolved::File(_)))
+        });
+        let home = |name: &str| {
+            let mut files = files.iter();
+            files.find(|file| self.declared(&format!("{file}::{name}")))
+        };
+        names
+            .into_iter()
+            .filter_map(|name| Some((name.clone(), (*home(name)?).clone())))
+            .collect()
+    }
+
+    fn resolved(&self, target: &str) -> Option<Resolved> {
+        self.engine.resolve(&auto(target).ok()?).ok()
+    }
+
+    fn declared(&self, target: &str) -> bool {
+        matches!(self.resolved(target), Some(Resolved::Symbols { .. }))
+    }
+
     fn target(&self, target: &str) -> AtlasResult<(ReadAs, AskReply)> {
         let target = self.relative(target);
+        if self.homes.iter().any(|(_, file)| *file == target) {
+            let files = FileList {
+                index: self.engine.summary()?,
+                paths: vec![RelativePath::new(target)?],
+                complete: true,
+            };
+            return Ok((ReadAs::DefinesName, AskReply::Files(Box::new(files))));
+        }
+        let target = match self.homes.iter().find(|(name, _)| *name == target) {
+            Some((name, file)) => format!("{file}::{name}"),
+            None => target,
+        };
+        self.found(target)
+    }
+
+    fn found(&self, target: String) -> AtlasResult<(ReadAs, AskReply)> {
         let continued = self.section();
         if continued != Some(None) {
             let section = continued.flatten();
@@ -250,6 +304,12 @@ impl Asked<'_> {
             }
             if let Some(found) = self.files_ending(&target, section)? {
                 return Ok(found);
+            }
+            // Not in the file it was said to be in: wherever it is.
+            if let Some((file, name)) = target.split_once("::")
+                && file.contains(['/', '.'])
+            {
+                return self.found(name.to_owned());
             }
         }
         let read_as = if building(&self.engine.summary()?) {
@@ -287,6 +347,15 @@ impl Asked<'_> {
         }
         let limit = self.options.limit.unwrap_or(FILES).max(1);
         let (paths, more) = self.engine.paths_ending(path, limit.into())?;
+        // `path::name` is the name in the one such file that declares it.
+        if let Some(name) = line.filter(|line| line.starts_with(':')) {
+            let named = paths.iter().map(|path| format!("{path}:{name}"));
+            let named: Vec<String> = named.filter(|named| self.declared(named)).collect();
+            return match named.as_slice() {
+                [one] => Ok(Some((ReadAs::Name, self.inspect(one, section)?))),
+                _ => Ok(None),
+            };
+        }
         if let ([one], false) = (paths.as_slice(), more) {
             let (read_as, whole) = match line {
                 Some(line) => (ReadAs::Line, format!("{one}:{line}")),
@@ -468,6 +537,7 @@ mod tests {
             dir.join("store.rs"),
             "fn open_store() {}\n// retry after a timeout\nfn close_store() {}\n",
         )?;
+        std::fs::write(dir.join(".env"), "kept_private=1\n")?;
         let source = IndexSourceRoot::open(&dir)?;
         let index = opening()?;
         let lines = |reading: Reading| -> AtlasResult<Vec<u32>> {
@@ -480,6 +550,7 @@ mod tests {
         assert_eq!(lines(Reading::Regex("(open|close)_store".into()))?, [1, 3]);
         assert_eq!(lines(Reading::Words("retry timeout".into()))?, [2]);
         assert!(lines(Reading::Target("zz_nothing".into()))?.is_empty());
+        assert!(lines(Reading::Target("kept_private".into()))?.is_empty());
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

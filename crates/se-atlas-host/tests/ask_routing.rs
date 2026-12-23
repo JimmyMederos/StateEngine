@@ -76,9 +76,21 @@ fn text(live: &LiveRoot, questions: &[&str]) -> Outcome<String> {
 fn each_question_is_answered_in_the_form_it_reads_as() -> TestResult {
     let live = start("ask-forms")?;
     for (question, read_as, shows) in [
-        ("read_header", ReadAs::Name, "src/uses.rs:4"),
-        ("read_header()", ReadAs::Name, "src/uses.rs:8"),
-        ("who calls read_header?", ReadAs::Name, "src/uses.rs:4"),
+        (
+            "read_header",
+            ReadAs::Name,
+            "L4 in first: read_header(\"a\")",
+        ),
+        (
+            "read_header()",
+            ReadAs::Name,
+            "L8 in second: read_header(\"b\")",
+        ),
+        (
+            "who calls read_header?",
+            ReadAs::Name,
+            "L4 in first: read_header(\"a\")",
+        ),
         ("Store::open", ReadAs::Name, "read_header(path);"),
         ("src/uses.rs", ReadAs::File, "second"),
         ("deep/uses.rs", ReadAs::File, "bench"),
@@ -95,12 +107,35 @@ fn each_question_is_answered_in_the_form_it_reads_as() -> TestResult {
         };
         assert_eq!(answer.read_as, read_as, "{question}");
         let shown = text(&live, &[question])?;
-        // Text answers group lines under their file; both spellings place a line.
-        let place = shows.replace(':', "\n  L");
-        assert!(
-            shown.contains(shows) || shown.contains(&place),
-            "{question} lacks {shows}:\n{shown}"
-        );
+        assert!(shown.contains(shows), "{question} lacks {shows}:\n{shown}");
+    }
+    Ok(())
+}
+
+/// A name with the file it is in is one question, not a name and a tour of
+/// the file; a file that only uses the name is still described.
+#[test]
+fn a_name_and_the_file_that_declares_it_are_one_question() -> TestResult {
+    let live = start("ask-placed")?;
+    let read_as = |questions: &[&str]| -> Outcome<Vec<ReadAs>> {
+        let found = answers(&live, input(questions, AtlasFormat::Compact)?)?;
+        Ok(found.answers.iter().map(|answer| answer.read_as).collect())
+    };
+    let asked = ["read_header", "src/store.rs"];
+    assert_eq!(read_as(&asked)?, [ReadAs::Name, ReadAs::DefinesName]);
+    let shown = text(&live, &asked)?;
+    assert!(shown.contains("path.len()"), "{shown}");
+    assert!(!shown.contains("Struct Store"), "{shown}");
+    let elsewhere = ["read_header", "src/uses.rs"];
+    assert_eq!(read_as(&elsewhere)?, [ReadAs::Name, ReadAs::File]);
+    for question in [
+        "who calls read_header in src/store.rs?",
+        "who calls read_header in store.rs?",
+        "who calls read_header in src/uses.rs?",
+    ] {
+        assert_eq!(read_as(&[question])?, [ReadAs::Name], "{question}");
+        let shown = text(&live, &[question])?;
+        assert!(shown.contains("path.len()"), "{question}:\n{shown}");
     }
     Ok(())
 }
