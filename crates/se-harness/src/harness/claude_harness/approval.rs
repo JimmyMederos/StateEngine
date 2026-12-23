@@ -194,7 +194,7 @@ fn tool_name(req: &Map<String, Value>) -> Option<&str> {
 /// Pointer to the part of the request that says what a yes allows, when Claude
 /// left it out. An explicit `{}` is the whole input of a tool that takes none.
 fn missing_action(req: &Map<String, Value>) -> Option<&'static str> {
-    if req.get("input").is_none_or(Value::is_null) {
+    if req.get("input").is_none_or(|input| !input.is_object()) {
         Some("/raw_input")
     } else if tool_name(req).is_none() {
         Some("/name")
@@ -446,6 +446,23 @@ mod tests {
                 json!({"tool_name": "Bash", "input": null}),
                 Some("/raw_input"),
             ),
+            (
+                json!({"tool_name": "Bash", "input": ""}),
+                Some("/raw_input"),
+            ),
+            (
+                json!({"tool_name": "Bash", "input": "   "}),
+                Some("/raw_input"),
+            ),
+            (
+                json!({"tool_name": "Bash", "input": []}),
+                Some("/raw_input"),
+            ),
+            (json!({"tool_name": "Bash", "input": 0}), Some("/raw_input")),
+            (
+                json!({"tool_name": "Bash", "input": false}),
+                Some("/raw_input"),
+            ),
             (json!({"input": {}}), Some("/name")),
             (
                 json!({"tool_name": " ", "display_name": "", "input": {}}),
@@ -461,7 +478,8 @@ mod tests {
         .enumerate()
         {
             assert!(queue.observe_control_request(&ask(&format!("r{id}"), request.clone()))?);
-            let summary = queue.list().remove(id).summary;
+            let summary = queue.list().remove(0).summary;
+            queue.clear();
             assert_eq!(summary.request_complete(), gap.is_none(), "{request}");
             assert!(gap.is_none() || !summary.complete, "{request}");
             let named = summary

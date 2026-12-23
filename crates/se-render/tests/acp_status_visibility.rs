@@ -973,3 +973,28 @@ fn the_approval_list_says_when_a_yes_lasts_for_the_turn() -> Result<(), Box<dyn 
     }
     Ok(())
 }
+
+/// Protects: the Owner reads that a request held control characters, also when
+/// its one line shows all of it.
+#[test]
+fn the_approval_list_says_when_characters_were_escaped() -> Check {
+    let mut item: se_core::ops::PendingApprovalView = serde_json::from_value(json!({
+        "approval_id": "apr_0123456789abcdef",
+        "project_id": se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+        "agent_id": se_types::AgentId::from_parts(1_700_000_000_000, [3; 10])?,
+        "agent_name": "helper", "provider": "codex", "tool": "command",
+        "summary": "ls \\u{1b}", "summary_complete": true,
+        "requested_at": "2026-12-14T18:00:00Z", "requested_at_us": 1}))?;
+    for (escaped, complete) in [(false, true), (true, true), (true, false)] {
+        item.summary_complete = complete;
+        item.request = Some(se_core::ops::RedactedToolRequest {
+            terminal_escaped: escaped,
+            ..Default::default()
+        });
+        let mut out = Vec::new();
+        se_render::approval::pending(&item, std::path::Path::new("/tmp/h"), &mut out)?;
+        let out = String::from_utf8(out)?;
+        assert_eq!(out.contains("control or invisible"), escaped, "{out}");
+    }
+    Ok(())
+}

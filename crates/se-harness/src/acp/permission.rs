@@ -518,11 +518,11 @@ impl Permission {
     }
 }
 /// Pointer to the tool's input when nothing in the request says what the call
-/// would do: IDs, a kind and `_meta` alone do not.
+/// would do: IDs, a kind, `_meta` and the harness's own labels alone do not.
 fn missing_action(tool: &Value) -> Option<&'static str> {
-    ["rawInput", "locations", "content", "title", "name"]
+    ["rawInput", "locations", "content"]
         .iter()
-        .all(|key| tool.get(key).is_none_or(coverage::is_empty))
+        .all(|key| tool.get(key).is_none_or(coverage::says_nothing))
         .then_some("/raw_input")
 }
 fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {

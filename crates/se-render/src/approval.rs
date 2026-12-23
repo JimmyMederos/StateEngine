@@ -44,6 +44,12 @@ pub fn pending(
             )?;
         }
     }
+    if item.request.as_ref().is_some_and(|r| r.terminal_escaped) {
+        writeln!(
+            out,
+            "  This request held control or invisible characters. They are shown escaped, as text such as \\u{{1b}}."
+        )?;
+    }
     match item.grant.map(|grant| grant.scope) {
         Some(ApprovalGrantScope::Turn) => writeln!(
             out,

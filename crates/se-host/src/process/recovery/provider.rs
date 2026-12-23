@@ -160,6 +160,13 @@ impl LaunchCoordinator {
             }
             return Err(error);
         }
+        // A new binding counts its requests from the start again, so no approval
+        // of the old one may meet a key it hands out.
+        self.approvals.prune_session(
+            &work.meta.project.id,
+            &work.meta.agent.id,
+            &work.meta.session,
+        );
         work.binding = Some(binding);
         #[cfg(feature = "remote")]
         self.attach_remote_live(work);

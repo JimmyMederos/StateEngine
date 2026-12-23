@@ -308,26 +308,49 @@ async fn acp_keeps_titles_locations_folders_and_long_edit_text() -> Check {
     Ok(())
 }
 
-/// Protects: a guard message that could not carry the input never looks complete.
+/// Protects: a guard message without an input object or a tool name never looks
+/// complete, while an explicit empty input is one.
 #[tokio::test]
 async fn pi_input_the_guard_could_not_send_is_reported_missing() -> Check {
     let pi = Pi::open("unsent").await?;
-    for (id, message) in [
-        json!({"toolName": "bash", "input": null, "oversized": true}).to_string(),
-        json!({"toolName": "bash", "input": null, "unserializable": true}).to_string(),
-        "not json".to_owned(),
+    let (input, name) = (Some("/raw_input"), Some("/name"));
+    let named = |input: Value| json!({"toolName": "bash", "input": input}).to_string();
+    for (id, (message, missing)) in [
+        (
+            json!({"toolName": "bash", "input": null, "oversized": true}).to_string(),
+            input,
+        ),
+        (
+            json!({"toolName": "bash", "input": null, "unserializable": true}).to_string(),
+            input,
+        ),
+        ("not json".to_owned(), input),
+        (json!({"toolName": "bash"}).to_string(), input),
+        (named(json!(null)), input),
+        (named(json!("")), input),
+        (named(json!("ls")), input),
+        (named(json!([])), input),
+        (
+            json!({"toolName": "   ", "input": {"command": "ls"}}).to_string(),
+            name,
+        ),
+        (json!({"input": {"command": "ls"}}).to_string(), name),
+        (named(json!({})), None),
     ]
     .into_iter()
     .enumerate()
     {
         pi.io.emit(
             json!({"type": "extension_ui_request", "id": format!("ui-{id}"),
-            "method": "confirm", "title": TAG, "message": message}),
+            "method": "confirm", "title": TAG, "message": &message}),
         )?;
         let pending = pi.newest(id).await?;
-        assert!(!pending.summary.complete && !pending.summary.request_complete());
-        let gap = &pending.summary.request.omitted[0];
-        assert_eq!((gap.field.as_str(), gap.bytes), ("/raw_input", None));
+        let summary = &pending.summary;
+        assert_eq!(summary.request_complete(), missing.is_none(), "{message}");
+        assert!(missing.is_none() || !summary.complete, "{message}");
+        let gap = summary.request.omitted.first();
+        let gap = gap.map(|gap| (gap.field.as_str(), gap.bytes));
+        assert_eq!(gap, missing.map(|field| (field, None)), "{message}");
     }
     Ok(())
 }
@@ -574,8 +597,8 @@ async fn a_reused_acp_rpc_id_is_a_new_approval() -> Check {
     Ok(())
 }
 
-/// Protects: a request that names nothing but its own IDs and kind never looks
-/// complete, and a yes to either harness covers one call.
+/// Protects: a request that names nothing but its IDs, kind and labels, or whose
+/// action is empty at every depth, never looks complete, and a yes to either harness covers one call.
 #[tokio::test]
 async fn acp_requests_without_an_action_are_incomplete() -> Check {
     let acp = Acp::open().await?;
@@ -587,7 +610,22 @@ async fn acp_requests_without_an_action_are_incomplete() -> Check {
                 "content": [], "locations": [], "_meta": {"note": "x"}}),
             false,
         ),
-        (json!({"toolCallId": "d", "title": "Tidy up"}), true),
+        (json!({"toolCallId": "d", "title": "Tidy up"}), false),
+        (
+            json!({"toolCallId": "d", "kind": "execute", "title": "bash"}),
+            false,
+        ),
+        (json!({"toolCallId": "d", "name": "bash"}), false),
+        (
+            json!({"toolCallId": "d", "title": "bash", "rawInput": {"command": ""}}),
+            false,
+        ),
+        (
+            json!({"toolCallId": "d", "rawInput": {"args": [" ", null, {"a": []}]}}),
+            false,
+        ),
+        (json!({"toolCallId": "d", "locations": [{}]}), false),
+        (json!({"toolCallId": "d", "content": [{"text": ""}]}), false),
         (
             json!({"toolCallId": "e", "locations": [{"path": "/o/a"}]}),
             true,

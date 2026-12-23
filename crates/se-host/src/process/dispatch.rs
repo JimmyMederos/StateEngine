@@ -496,11 +496,9 @@ impl LaunchCoordinator {
             )
             .await;
         let still_pending = result.is_err()
-            && binding.pending_approvals().is_ok_and(|items| {
-                items
-                    .iter()
-                    .any(|p| p.harness_request_id == chosen.parked.harness_request_id)
-            });
+            && binding
+                .pending_approvals()
+                .is_ok_and(|items| chosen.still_held(&items));
         if !still_pending {
             guard.commit();
         }

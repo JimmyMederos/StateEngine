@@ -29,17 +29,22 @@ pub(super) struct CodexApprovals {
 }
 
 impl CodexApprovals {
-    /// Hold a request for the Owner. False when the queue is full or the RPC ID
-    /// is still open, and nothing was parked.
+    /// Hold a request for the Owner. False when the queue is full and nothing was
+    /// parked, so the caller refuses this RPC ID. An ID that is still open is an
+    /// error instead: a refusal would answer the open request.
     pub(super) fn park(
         &mut self,
         rpc_id: &wire::RequestId,
         method: String,
         params: Value,
     ) -> Result<bool> {
-        if self.entries.len() >= MAX_PENDING_APPROVALS
-            || self.entries.values().any(|e| &e.rpc_id == rpc_id)
-        {
+        if self.entries.values().any(|e| &e.rpc_id == rpc_id) {
+            return Err(SeError::invalid(
+                "Codex approval queue",
+                "a unique approval request ID; duplicate open request cannot be silently dropped",
+            ));
+        }
+        if self.entries.len() >= MAX_PENDING_APPROVALS {
             return Ok(false);
         }
         self.next_approval_seq = self.next_approval_seq.checked_add(1).ok_or_else(|| {
@@ -210,27 +215,53 @@ fn encode_response(entry: &PendingCodexApproval, decision: ApprovalDecision) -> 
 /// left it out. Codex names a file change by item ID alone when it sent the
 /// edit earlier, and may ask for a command with nothing but a reason.
 fn missing_action(tool: &str, params: &Value) -> Option<&'static str> {
-    let lacks = |key: &str, nothing: fn(&Value) -> bool| params.get(key).is_none_or(nothing);
     match tool {
-        "command" => lacks("command", says_nothing).then_some("/raw_input/command"),
+        "command" => command_line(params)
+            .is_none()
+            .then_some("/raw_input/command"),
         // A path without a change under it still names the file.
-        "file_change" => ["fileChanges", "changes"]
-            .iter()
-            .all(|key| lacks(key, coverage::is_empty))
+        "file_change" => changed_files(params)
+            .is_empty()
             .then_some("/raw_input/fileChanges"),
-        "permissions" => lacks("permissions", says_nothing).then_some("/raw_input/permissions"),
+        "permissions" => params
+            .get("permissions")
+            .is_none_or(|asked| !asked.is_object() || coverage::says_nothing(asked))
+            .then_some("/raw_input/permissions"),
         _ => None,
     }
 }
 
-/// Whether a value is empty, or holds nothing but empty values.
-fn says_nothing(value: &Value) -> bool {
-    coverage::is_empty(value)
-        || match value {
-            Value::Array(items) => items.iter().all(coverage::is_empty),
-            Value::Object(fields) => fields.values().all(coverage::is_empty),
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+/// The command's words on one line; none when no word holds any text.
+fn command_line(params: &Value) -> Option<String> {
+    let line = match params.get("command")? {
+        Value::String(text) => text.clone(),
+        Value::Array(words) => {
+            let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+            words.join(" ")
         }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => return None,
+    };
+    (!line.trim().is_empty()).then_some(line)
+}
+
+/// Every path a file change names, as a map key or as an entry's `path`.
+fn changed_files(params: &Value) -> Vec<&str> {
+    let mut paths: Vec<&str> = Vec::new();
+    for key in ["fileChanges", "changes"] {
+        match params.get(key) {
+            Some(Value::Object(files)) => paths.extend(files.keys().map(String::as_str)),
+            Some(Value::Array(changes)) => {
+                paths.extend(
+                    changes
+                        .iter()
+                        .filter_map(|change| change.get("path")?.as_str()),
+                );
+            }
+            _ => {}
+        }
+    }
+    paths.retain(|path| !path.trim().is_empty());
+    paths
 }
 
 fn describe(method: &str, params: &Value) -> (String, ApprovalSummary) {
@@ -241,16 +272,7 @@ fn describe(method: &str, params: &Value) -> (String, ApprovalSummary) {
         _ => "tool",
     };
     let mut parts = Vec::new();
-    if let Some(cmd) = params.get("command") {
-        if let Some(s) = cmd.as_str() {
-            parts.push(s.to_owned());
-        } else if let Some(arr) = cmd.as_array() {
-            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-            if !joined.is_empty() {
-                parts.push(joined.join(" "));
-            }
-        }
-    }
+    parts.extend(command_line(params));
     if let Some(perms) = params.get("permissions") {
         let perm_summary = summarize_permissions(perms);
         if !perm_summary.is_empty() {
@@ -349,18 +371,7 @@ fn join_capped(items: &[&str], limit: usize) -> String {
 }
 
 fn summarize_file_paths(params: &Value) -> String {
-    let mut paths = Vec::new();
-    for key in ["fileChanges", "changes"] {
-        if let Some(map) = params.get(key).and_then(Value::as_object) {
-            paths.extend(map.keys().map(String::as_str));
-        } else if let Some(arr) = params.get(key).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(p) = item.get("path").and_then(Value::as_str) {
-                    paths.push(p);
-                }
-            }
-        }
-    }
+    let mut paths = changed_files(params);
     if let Some(arr) = params.get("paths").and_then(Value::as_array) {
         for item in arr {
             if let Some(p) = item.as_str() {
@@ -512,12 +523,12 @@ mod tests {
         let method = "item/commandExecution/requestApproval";
         let ask = |command: &str| json!({"threadId": "t", "command": command});
         assert!(queue.park(&id, method.into(), ask("echo safe"))?);
-        assert!(!queue.park(&id, method.into(), ask("rm -rf /"))?);
-        assert_eq!(
-            queue.list().len(),
-            1,
-            "an open RPC ID takes no second request"
-        );
+        let duplicate = queue.park(&id, method.into(), ask("rm -rf /"));
+        assert!(duplicate.is_err(), "a refusal would answer the open one");
+        let open = queue.list();
+        assert_eq!(open.len(), 1, "an open RPC ID takes no second request");
+        assert_eq!(open[0].harness_request_id, "codex:1");
+        assert_eq!(open[0].summary.text, "echo safe");
 
         assert!(queue.settled(&id));
         assert!(queue.park(&id, method.into(), ask("rm -rf /"))?);
@@ -541,6 +552,85 @@ mod tests {
         assert!(queue.park(&id, method.into(), ask("ls"))?);
         assert_eq!(queue.list()[0].harness_request_id, "codex:4");
         Ok(())
+    }
+
+    /// Protects: only a new RPC ID is refused when the queue is full; an open one
+    /// is an error even then, and its request can still be answered.
+    #[test]
+    fn a_full_codex_queue_refuses_new_ids_and_never_an_open_one() -> Result<()> {
+        let mut queue = CodexApprovals::default();
+        let method = "item/commandExecution/requestApproval";
+        let ask = || json!({"threadId": "t", "command": "ls"});
+        for n in 0..32 {
+            assert!(queue.park(&wire::RequestId::Number(n), method.into(), ask())?);
+        }
+        assert_eq!(queue.list().len(), MAX_PENDING_APPROVALS);
+        assert!(!queue.park(&wire::RequestId::Number(32), method.into(), ask())?);
+        let open = wire::RequestId::Number(0);
+        assert!(queue.park(&open, method.into(), ask()).is_err());
+        assert_eq!(queue.list().len(), MAX_PENDING_APPROVALS);
+
+        let sent = queue.begin_response("codex:1", ApprovalDecision::Approve)?;
+        let sent: Value =
+            serde_json::from_slice(&sent).map_err(|_| SeError::invalid("json", "valid"))?;
+        assert_eq!(sent["id"], 0);
+        assert_eq!(sent["result"]["decision"], "accept");
+        Ok(())
+    }
+
+    /// Protects: a value of the wrong type, or one that is empty further down,
+    /// never passes for a command, a file change or a permission.
+    #[test]
+    fn codex_actions_that_name_nothing_are_missing() {
+        let nothing = [
+            (
+                "command",
+                "command",
+                json!([
+                    null, "", " \n", [], ["", " "], false, 0, {}, {"a": "b"}, [123], [[""]], [["ls"]]
+                ]),
+            ),
+            (
+                "file_change",
+                "fileChanges",
+                json!([
+                    null, {}, {"": {}}, {"   ": {}}, [], [{"path": ""}], [{"path": 1}], [{}],
+                    [null], ["a"], "a", false, 0
+                ]),
+            ),
+            (
+                "permissions",
+                "permissions",
+                json!([
+                    null, {}, {"network": null}, {"network": {"enabled": null}},
+                    {"fileSystem": {"write": []}}, {"fileSystem": {"read": [], "write": ["  "]}},
+                    {"a": [[{"b": [{}]}]]}, [], ["network"], "network", false, 0
+                ]),
+            ),
+        ];
+        for (tool, key, values) in nothing {
+            let gap = format!("/raw_input/{key}");
+            for value in values.as_array().into_iter().flatten() {
+                let params = json!({key: value});
+                assert_eq!(missing_action(tool, &params), Some(&*gap), "{params}");
+            }
+        }
+        for (tool, params) in [
+            ("command", json!({"command": ["", "ls"]})),
+            ("file_change", json!({"fileChanges": {"a": null}})),
+            ("file_change", json!({"changes": {"a": {}}})),
+            ("file_change", json!({"changes": [{}, {"path": "a"}]})),
+            (
+                "permissions",
+                json!({"permissions": {"network": {"enabled": false}}}),
+            ),
+            (
+                "permissions",
+                json!({"permissions": {"fileSystem": {"read": ["", "/o"]}}}),
+            ),
+        ] {
+            assert_eq!(missing_action(tool, &params), None, "{params}");
+        }
     }
 
     /// Protects: a request without the command, changes or permissions it asks
