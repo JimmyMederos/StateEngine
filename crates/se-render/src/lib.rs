@@ -1,5 +1,6 @@
 mod acp;
 mod administration;
+pub mod approval;
 mod chief;
 mod continuity;
 mod control;

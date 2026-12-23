@@ -8,6 +8,8 @@ pub mod binding {
     use std::{any::Any, sync::Arc, time::Instant};
     use tokio::sync::Notify;
 
+    pub use crate::tool_capture::approval_request::{ApprovalSummary, MAX_REQUEST_BYTES};
+
     #[derive(Default)]
     pub struct Observation {
         pub observed_at: Option<Instant>,
@@ -29,7 +31,7 @@ pub mod binding {
     pub struct PendingApproval {
         pub harness_request_id: String,
         pub tool: String,
-        pub summary: String,
+        pub summary: ApprovalSummary,
         pub requested_at_us: i64,
     }
 

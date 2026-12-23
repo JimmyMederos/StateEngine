@@ -88,11 +88,15 @@ pub const CAPABILITY_IPC_CAPABILITIES: &str = "ipc.capabilities";
 pub const CAPABILITY_SESSION_PUBLISH_TURN: &str = "session.publish_turn";
 /// The host accepts the external `session_activity` request and gates `mail_wait` on it.
 pub const CAPABILITY_SESSION_ACTIVITY: &str = "session.activity";
+/// The host accepts `tool_approval_list` and `tool_approval_decide`, and its approvals
+/// carry `summary_complete` and the redacted `request`.
+pub const CAPABILITY_TOOL_APPROVALS: &str = "tool_approvals";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
     CAPABILITY_SESSION_PUBLISH_TURN,
     CAPABILITY_SESSION_ACTIVITY,
+    CAPABILITY_TOOL_APPROVALS,
 ];
 
 pub struct ClientHello {

@@ -1,6 +1,9 @@
-//! Current protocol observation; none of these values is an execution sandbox.
+//! Current protocol observation, and the tool calls it paused for the Owner;
+//! none of these values is an execution sandbox.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AcpRuntimeView {
     pub activity: String,
@@ -29,6 +32,52 @@ pub struct AcpReplyPreview {
     pub omitted_bytes: u64,
 }
 
+/// A tool request as its harness sent it, with credentials replaced by
+/// `[REDACTED]` and terminal controls escaped.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RedactedToolRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The working folder the request names; absent when it names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Why the saved permission profile paused this call for the Owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_reason: Option<String>,
+    /// Paths the workspace check flagged as outside the workspace or not verifiable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prioritized_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locations: Option<Value>,
+    /// The tool's complete input object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Value>,
+    /// Every other field of the request, under its original name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Value>,
+    /// Whether any credential-shaped value was replaced.
+    #[serde(default)]
+    pub redacted: bool,
+    /// Everything shortened or left out; empty when the request is complete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<RequestOmission>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RequestOmission {
+    /// JSON pointer into the request, or `*` for the omissions past the list's own limit.
+    pub field: String,
+    /// Bytes left out; absent when the harness itself did not send the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PendingApprovalView {
     pub approval_id: String,
@@ -38,6 +87,35 @@ pub struct PendingApprovalView {
     pub provider: se_types::Provider,
     pub tool: String,
     pub summary: String,
+    /// True only when `summary` shows every non-empty field of the request whole.
+    #[serde(default)]
+    pub summary_complete: bool,
+    /// The full redacted request. Only the approval list carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RedactedToolRequest>,
+    /// True only when `request` is present and nothing in it was shortened.
+    #[serde(default)]
+    pub request_complete: bool,
     pub requested_at: String,
     pub requested_at_us: i64,
+}
+
+impl PendingApprovalView {
+    /// This approval without its request, for replies that carry many rows.
+    pub fn compact(&self) -> Self {
+        Self {
+            approval_id: self.approval_id.clone(),
+            project_id: self.project_id.clone(),
+            agent_id: self.agent_id.clone(),
+            agent_name: self.agent_name.clone(),
+            provider: self.provider,
+            tool: self.tool.clone(),
+            summary: self.summary.clone(),
+            summary_complete: self.summary_complete,
+            request: None,
+            request_complete: false,
+            requested_at: self.requested_at.clone(),
+            requested_at_us: self.requested_at_us,
+        }
+    }
 }

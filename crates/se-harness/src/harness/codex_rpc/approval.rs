@@ -1,6 +1,9 @@
 //! Headless Codex app-server approval request parsing and response encoding.
 use super::wire;
-use crate::harness::binding::{ApprovalDecision, PendingApproval};
+use crate::{
+    harness::binding::{ApprovalDecision, ApprovalSummary, PendingApproval},
+    tool_capture::{approval_request::Asked, coverage, redact::sanitize_whole},
+};
 use se_types::{ProviderSessionId, Result, SeError};
 use serde_json::{Value, json};
 
@@ -119,7 +122,7 @@ pub(super) fn encode_response(
     wire::response(&entry.rpc_id, result)
 }
 
-fn describe(method: &str, params: &Value) -> (String, String) {
+fn describe(method: &str, params: &Value) -> (String, ApprovalSummary) {
     let tool = match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => "command",
         "item/fileChange/requestApproval" | "applyPatchApproval" => "file_change",
@@ -155,13 +158,45 @@ fn describe(method: &str, params: &Value) -> (String, String) {
     {
         parts.push(reason.trim().to_owned());
     }
-    let raw = if parts.is_empty() {
-        method.to_owned()
-    } else {
+    let named = !parts.is_empty();
+    let raw = if named {
         parts.join(" — ")
+    } else {
+        method.to_owned()
     };
-    let summary = crate::acp::sanitize_summary(&raw);
+    let (text, whole) = sanitize_whole(&raw);
+    // Codex names a file change by item ID alone when it sent the edit earlier.
+    let changes_unsent = tool == "file_change"
+        && ["fileChanges", "changes"]
+            .iter()
+            .all(|key| params.get(key).is_none_or(coverage::is_empty));
+    let summary = Asked {
+        tool: &json!({"name": method, "kind": tool, "rawInput": params}),
+        policy_reason: None,
+        prioritized: &[],
+        flagged: &[],
+        unsent: changes_unsent.then_some("/raw_input/fileChanges"),
+    }
+    .present(text, whole && named && shows_every_param(params));
     (tool.to_owned(), summary)
+}
+
+/// Whether the summary quotes each parameter in full. Permissions, file
+/// changes and the working folder are never quoted whole.
+fn shows_every_param(params: &Value) -> bool {
+    params.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| {
+            coverage::is_empty(value)
+                || match key.as_str() {
+                    // Protocol bookkeeping, not part of what the tool would do.
+                    "threadId" | "conversationId" | "turnId" | "itemId" | "callId"
+                    | "approvalId" | "startedAtMs" => true,
+                    "command" => coverage::joins_clearly(value),
+                    "reason" | "grantRoot" => value.is_string(),
+                    _ => false,
+                }
+        })
+    })
 }
 
 fn summarize_permissions(perms: &Value) -> String {
@@ -259,7 +294,8 @@ mod tests {
             own_params,
         )?;
         assert_eq!(cmd.view.tool, "command");
-        assert!(cmd.view.summary.contains("git commit -m hi"));
+        assert!(cmd.view.summary.text.contains("git commit -m hi"));
+        assert!(cmd.view.summary.complete);
         let allow: Value =
             serde_json::from_slice(&encode_response(&cmd, ApprovalDecision::Approve)?)
                 .map_err(|_| SeError::invalid("json", "valid"))?;
@@ -313,14 +349,17 @@ mod tests {
             }),
         )?;
         assert!(
-            perm.view.summary.contains("network=enabled"),
+            perm.view.summary.text.contains("network=enabled"),
             "{}",
-            perm.view.summary
+            perm.view.summary.text
         );
         assert!(
-            perm.view.summary.contains("fs.write=[/workspace/out.txt]"),
+            perm.view
+                .summary
+                .text
+                .contains("fs.write=[/workspace/out.txt]"),
             "{}",
-            perm.view.summary
+            perm.view.summary.text
         );
 
         let fc = parse(
@@ -332,15 +371,23 @@ mod tests {
                 "grantRoot": "/workspace"
             }),
         )?;
+        assert!(!fc.view.summary.complete && fc.view.summary.request_complete());
+        let bare = parse(
+            wire::RequestId::Number(9),
+            "item/fileChange/requestApproval".into(),
+            json!({"threadId": "thread-1", "itemId": "item-1", "reason": "edit"}),
+        )?;
+        assert!(!bare.view.summary.complete, "Codex never sent the changes");
+        assert!(!bare.view.summary.request_complete());
         assert!(
-            fc.view.summary.contains("src/main.rs"),
+            fc.view.summary.text.contains("src/main.rs"),
             "{}",
-            fc.view.summary
+            fc.view.summary.text
         );
         assert!(
-            fc.view.summary.contains("root: /workspace"),
+            fc.view.summary.text.contains("root: /workspace"),
             "{}",
-            fc.view.summary
+            fc.view.summary.text
         );
         Ok(())
     }

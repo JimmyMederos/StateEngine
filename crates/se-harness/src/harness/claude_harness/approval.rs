@@ -1,7 +1,15 @@
 //! Claude Code stream-json `control_request` / `control_response` approval bridge.
-use crate::harness::binding::{ApprovalDecision, PendingApproval};
+use crate::{
+    harness::binding::{ApprovalDecision, ApprovalSummary, PendingApproval},
+    tool_capture::{
+        approval_request::Asked,
+        coverage,
+        redact::sanitize_whole,
+        summary::{Described, Shown},
+    },
+};
 use se_types::{Result, SeError};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 pub(super) const MAX_PENDING_APPROVALS: usize = 32;
@@ -62,11 +70,7 @@ impl ClaudeApprovals {
             .take(64)
             .collect();
         let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
-        let summary = describe_claude_tool(
-            raw_tool,
-            req.get("description").and_then(Value::as_str),
-            &input,
-        );
+        let summary = describe_request(req, raw_tool, &tool);
         let requested_at_us = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
@@ -171,15 +175,49 @@ impl ClaudeApprovals {
     }
 }
 
-fn describe_claude_tool(tool: &str, description: Option<&str>, input: &Value) -> String {
-    let raw = input
-        .get("command")
-        .and_then(Value::as_str)
-        .or_else(|| input.get("file_path").and_then(Value::as_str))
-        .or_else(|| input.get("path").and_then(Value::as_str))
-        .or(description)
-        .unwrap_or(tool);
-    crate::acp::sanitize_summary(raw)
+fn describe_request(req: &Map<String, Value>, tool: &str, label: &str) -> ApprovalSummary {
+    let input = |key: &str| req.get("input")?.get(key)?.as_str();
+    let (raw, shown) = if let Some(command) = input("command") {
+        let shown = Shown {
+            command: true,
+            ..Shown::default()
+        };
+        (command, shown)
+    } else if let Some(path) = input("file_path").or_else(|| input("path")) {
+        let shown = Shown {
+            paths: vec![path.trim().to_owned()],
+            ..Shown::default()
+        };
+        (path, shown)
+    } else {
+        let description = req.get("description").and_then(Value::as_str);
+        (description.unwrap_or(tool), Shown::default())
+    };
+    let (text, whole) = sanitize_whole(raw);
+    let asked: Map<String, Value> = req
+        .iter()
+        .filter(|(key, _)| key.as_str() != "subtype")
+        .map(|(key, value)| {
+            let field = match key.as_str() {
+                "tool_name" => "name",
+                "input" => "rawInput",
+                "tool_use_id" => "toolCallId",
+                other => other,
+            };
+            (field.to_owned(), value.clone())
+        })
+        .collect();
+    let asked = Value::Object(asked);
+    let described = Described { text, whole, shown };
+    let complete = coverage::shows_everything(&asked, &described, label);
+    Asked {
+        tool: &asked,
+        policy_reason: None,
+        prioritized: &[],
+        flagged: &[],
+        unsent: None,
+    }
+    .present(described.text, complete)
 }
 
 #[cfg(test)]
@@ -204,7 +242,15 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].harness_request_id, "claude:req-abc");
         assert_eq!(list[0].tool, "Write");
-        assert!(list[0].summary.contains("hello.txt"));
+        assert!(list[0].summary.text.contains("hello.txt"));
+        assert!(
+            !list[0].summary.complete,
+            "the content is not in the summary"
+        );
+        assert_eq!(
+            list[0].summary.request.raw_input,
+            Some(json!({"file_path": "/tmp/hello.txt", "content": "hi"}))
+        );
 
         let allow_bytes =
             queue.begin_response("claude:req-abc", ApprovalDecision::Approve, None)?;
@@ -237,6 +283,7 @@ mod tests {
             }
         });
         assert!(queue.observe_control_request(&serde_json::to_vec(&req2).unwrap_or_default())?);
+        assert!(queue.list().iter().any(|item| item.summary.complete));
         let deny_bytes =
             queue.begin_response("claude:req-def", ApprovalDecision::Deny, Some("Nope"))?;
         let deny: Value =

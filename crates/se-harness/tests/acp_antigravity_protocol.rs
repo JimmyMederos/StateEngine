@@ -837,16 +837,16 @@ async fn mixed_pascal_case_and_arguments_keys_enforce_workspace_boundary() -> Ch
     assert_eq!(pending.len(), total);
     for (approval, (req_id, needles)) in pending.iter().zip(&expected_needles) {
         assert!(
-            approval.summary.len() <= 1024,
+            approval.summary.text.len() <= 1024,
             "approval {req_id} exceeded 1024-byte cap: {}",
-            approval.summary.len()
+            approval.summary.text.len()
         );
         for needle in needles {
             assert!(
-                approval.summary.contains(needle),
+                approval.summary.text.contains(needle),
                 "approval {req_id} ({}) summary hid expected {needle:?}: {}",
                 approval.harness_request_id,
-                approval.summary
+                approval.summary.text
             );
         }
     }

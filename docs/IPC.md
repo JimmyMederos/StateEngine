@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals"]
 }
 ```
 
@@ -174,6 +174,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"events.subscribe"`: Cursor-resumable push event stream (`IpcRequest::Subscribe`) is supported.
     - `"session.publish_turn"`: The `session.publish_turn` operation is available (see [Publishing turns](#publishing-turns)).
     - `"session.activity"`: The `external` request `session_activity` is supported (see below). Hosts without it refuse that request as unknown.
+    - `"tool_approvals"`: The `external` requests `tool_approval_list` and `tool_approval_decide` are supported, and every approval reports `summary_complete`, `request` and `request_complete` (see [Tool approvals](#tool-approvals)).
 
 ---
 
@@ -207,7 +208,7 @@ After `ServerHello`, the connection enters a sequential request/response loop (o
 - `cli_selections` *(optional)*: Omitted when `null`. CLI routing metadata (never widens authority). `act_as` (`se --as SEAT`) narrows an `owner_proof` caller to one registered external seat: the host repeats the Owner check, resolves an external-eligible agent in the selected project and admits any operation an agent may run, as that agent. Operations on the seat's own mail, working state, history and Atlas act with no session; every other operation uses the seat's live lease session and is refused when the seat has none. Owner operations, `remote.*` (which need the seat's own connection credential) and provider hook frames refuse `act_as`.
 - `request`: Tagged union (`kind` + `input`):
   - `"operation"`: `{ "name": "<op>", "arguments": { ... }, "key": "<idempotency-key>" | null }`
-  - `"external"`: External seat lifecycle, blocking mail wait and turn state (`claim_open`, `claim_wait`, `list`, `approve`, `approve_target` (`{ "project": ProjectId | null, "target": String }`: an exact pending claim ID, else the one pending claim for that agent name or ID; zero or several refuse and list them), `revoke`, `mail_wait`, `session_activity`).
+  - `"external"`: External seat lifecycle, blocking mail wait and turn state (`claim_open`, `claim_wait`, `list`, `approve`, `approve_target` (`{ "project": ProjectId | null, "target": String }`: an exact pending claim ID, else the one pending claim for that agent name or ID; zero or several refuse and list them), `revoke`, `mail_wait`, `session_activity`), and the Owner's tool approvals (`tool_approval_list`, `tool_approval_decide`, see [Tool approvals](#tool-approvals)).
     - **Native external-harness binding flow (Linux and Windows):** A non-`se` external harness binary binds a registered `--external` seat with zero Owner privilege as follows:
       1. Connect with `authority` set to a valid `external_claim` object, for example `{ "kind": "external_claim", "proof": { "project": "prj_01000000-0000-7000-8000-000000000001", "cwd": { "encoding": "unix_bytes", "units": [47, 116, 109, 112] }, "agent": "worker", "connection_nonce": [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] } }` (or `"project": null` to resolve from `cwd`). The host checks same native OS principal, current host generation, registered project, and external-eligible agent, and records the peer's observed executable path and `peer_image_sha256` (on macOS, non-`se` claims are refused until mapped-image proof is available).
       2. Send `claim_open` to read back `{ "claim_id", "project_id", "agent_id", "agent_name", "scope", "peer_executable", "peer_image_sha256", "expires_at_us" }`, then park on `claim_wait` with that `claim_id` on the same connection.
@@ -352,5 +353,99 @@ A harness that runs its own conversations records each completed turn with `sess
 - When no prose is stored, the reported `content_sha256` is neither kept nor part of the key's request, so a replay may differ in that field alone.
 - The receipt (`se.publish-turn-receipt/v1`) reports `cursor`, `body_stored`, `content_sha256_stored` and `content_verified`. `cursor` is the event's store sequence number, which orders events; it is not a history `--position` cursor. Read the event with `se history --event ID` for that.
 - `se forget` erases the body, decision, paths and digest. Token usage and diff counts remain. The forget also drops the request digest kept for the key, so replaying that key afterwards is refused with `source-unreadable` (the fingerprint was erased); the turn stays published.
+
+### Tool approvals
+
+When a harness asks permission for a tool call that the saved profile does not allow on its own, the call pauses and waits for the Owner. Check for the `tool_approvals` host capability first. Older hosts may accept these requests, but they report neither completeness nor the full request, so treat their summaries as incomplete.
+
+**Authorization:** both requests need a verified Owner: an `owner_proof` connection from a process outside every StateEngine-managed agent tree. The envelope must also carry `presence` with the client's own observation: `{ "stdin_console": false, "stdout_console": false, "os_owner": "<uid or SID>", "session_present": false, "provider_marker_present": false, "outside_agent_tree": true }`. The host checks `os_owner` against the connected peer, and a desktop client needs no console. Managed sessions, external seats and `act_as` are refused. Agents that list agents never receive approval IDs, summaries or requests.
+
+#### `tool_approval_list`
+
+```json
+{ "kind": "external", "input": { "op": "tool_approval_list", "project": null } }
+```
+
+- `project`: `ProjectId | null`. `null` lists every project.
+
+The output schema is `se.approval-list/v1`:
+
+```json
+{
+  "approvals": [
+    {
+      "approval_id": "apr_0123456789abcdef",
+      "project_id": "prj_01...",
+      "agent_id": "ag_01...",
+      "agent_name": "helper",
+      "provider": "acp",
+      "tool": "edit",
+      "summary": "patch: /work/a.rs",
+      "summary_complete": false,
+      "request": {
+        "title": "Apply the patch",
+        "kind": "edit",
+        "cwd": "/work",
+        "policy_reason": "The locked preset allows reading and searching only; this tool call was refused.",
+        "raw_input": {
+          "cwd": "/work",
+          "patchText": "*** Begin Patch\n*** Update File: a.rs\n-old\n+new\n*** End Patch",
+          "api_token": "[REDACTED]"
+        },
+        "metadata": { "toolCallId": "call-1" },
+        "redacted": true
+      },
+      "request_complete": true,
+      "requested_at": "2026-01-01T00:00:00Z",
+      "requested_at_us": 1767225600000000
+    }
+  ],
+  "omitted_requests": 0,
+  "omitted_approvals": 0
+}
+```
+
+- `approvals` runs oldest first.
+- `summary` is one line of at most 1,024 bytes. `summary_complete` is `true` only when that line shows every non-empty field of the request whole. It is `false` when a value was shortened, a list was capped, line breaks were folded, or a field such as the working folder, a title or an edit's text is not in the line. When it is `false`, show the user `request` before asking for a decision.
+- `request` holds what the harness sent. Empty fields are omitted.
+  - `title`, `kind`, `name`: the harness's own labels.
+  - `cwd`: the working folder the request names. Absent when it names none.
+  - `policy_reason`: why the saved profile paused the call.
+  - `prioritized_targets`: paths the workspace check flagged as outside the workspace or not verifiable. Absent when the policy ran no such check.
+  - `raw_input`, `locations`, `content`: the tool's input, file locations and content blocks, with every field, path and line break.
+  - `metadata`: every other field, under its original name. Fields of the permission request beside the tool call are prefixed `request.`.
+  - `redacted`: `true` when a credential-shaped value was replaced by `[REDACTED]`. Field names, flags, headers, URL credentials, query parameters, private keys and known token shapes are checked. No filter can prove arbitrary text free of secrets.
+  - `omitted`: what was left out, as `{ "field": "<JSON pointer>", "bytes": n }`. `bytes` is absent when the harness itself did not send the value. A `field` of `*` totals the omissions past the first 32. Absent when nothing was left out.
+- `request_complete` is `true` only when `request` is present and `omitted` is empty. A redacted value does not make a request incomplete.
+- Terminal control and bidirectional characters arrive escaped as visible text such as `\\u{1b}`. Line breaks and tabs in `request` stay as they are.
+- **Bounds:** one `request` is at most 65,536 bytes of JSON and 32 levels deep. The longest values are cut first. The whole list is at most 229,376 bytes, so it fits the default `maximum_reply_bytes` of 262,144; do not negotiate less.
+  - `omitted_requests` counts listed approvals whose `request` did not fit. Each has `request_complete: false` and no `request`. The oldest approval always carries its own.
+  - `omitted_approvals` counts newer approvals left out of the reply. Decide older ones or name a `project`, then list again.
+
+`agent.list`, `agent.show` and `project.status` rows carry the same entries in `pending_approvals` for the Owner, always without `request` and with `request_complete: false`. A row with many approvals shortens its summaries and sets `summary_complete: false`. Fetch `tool_approval_list` for the full request.
+
+#### `tool_approval_decide`
+
+```json
+{
+  "kind": "external",
+  "input": {
+    "op": "tool_approval_decide",
+    "project": null,
+    "target": "apr_0123456789abcdef",
+    "approve": false,
+    "reason": "Use the staging folder"
+  }
+}
+```
+
+- `target`: an exact approval ID, or an agent name or ID that has exactly one pending approval. Several matches refuse and list the IDs. Send the exact ID the user saw.
+- `project`: `ProjectId | null`. When present, an approval in another project is refused.
+- `approve`: `true` allows this one call. It never changes the harness's own future policy.
+- `reason`: `String | null`, at most 512 bytes without control characters, recorded with the decision.
+
+The output schema is `se.approval-decide/v1`: `{ "approval": { ... }, "decision": "approved" | "denied" }`. `approval` has the list entry's shape without `request`.
+
+**One decision per approval:** these requests take no idempotency key. The first decision claims the approval. A second one, while the first is being delivered or after it is settled, is refused with `usage-invalid-value` and never reaches the harness. After an uncertain reply, list again: an approval that is gone was settled, or its session ended; one still listed can be decided again.
 
 See [docs/OPS.md](OPS.md) for the complete operation inventory and [docs/USING.md](USING.md) for external seat workflows (`se agent add <name> --external`, `se external approve`, `se msg wait`).

@@ -301,6 +301,10 @@ fn assert_capability_advertised(host: &LiveHost) -> Result<(), Box<dyn std::erro
             .any(|cap| cap == se_host::events::EVENTS_SUBSCRIBE_CAPABILITY),
         "expected events.subscribe in ServerHello capabilities: {advertised:?}"
     );
+    assert!(
+        advertised.iter().any(|cap| cap == "tool_approvals"),
+        "expected tool_approvals in ServerHello capabilities: {advertised:?}"
+    );
     Ok(())
 }
 

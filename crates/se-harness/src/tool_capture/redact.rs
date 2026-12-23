@@ -1,5 +1,9 @@
 //! Secret redaction, terminal sanitization, and UTF-8-safe truncation for
 //! approval prompts, tool summaries, and refusal / approval history records.
+use regex::Regex;
+use std::{borrow::Cow, sync::OnceLock};
+
+const MARK: &str = "[REDACTED]";
 
 pub(crate) fn sanitize_summary(raw: &str) -> String {
     sanitize_detail(raw)
@@ -12,6 +16,14 @@ pub(crate) fn sanitize_detail(raw: &str) -> String {
     let redacted = redact_inline_secrets(raw.trim());
     let escaped = se_types::terminal::line(&redacted);
     cap_utf8(&escaped, MAX_DETAIL_BYTES)
+}
+
+/// One displayed value, and whether the display holds all of it: nothing cut,
+/// and no line break or run of spaces folded away.
+pub(crate) fn sanitize_whole(raw: &str) -> (String, bool) {
+    let clean = sanitize_detail(raw);
+    let whole = clean == se_types::terminal::line(&scrub_text(raw.trim()));
+    (clean, whole)
 }
 
 pub(crate) fn cap_utf8(text: &str, max_bytes: usize) -> String {
@@ -41,6 +53,32 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
         || upper.contains("COOKIE")
         || upper.contains("CREDENTIAL")
         || upper == "--USER"
+        || names_secret_material(clean)
+}
+
+/// Secret names in any spelling: `privateKey`, `client-secret`, `Access_Key`.
+fn names_secret_material(name: &str) -> bool {
+    let norm: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "credential",
+        "cookie",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "signingkey",
+        "encryptionkey",
+    ]
+    .iter()
+    .any(|label| norm.contains(label))
 }
 
 fn strip_token_punctuation(word: &str) -> &str {
@@ -65,8 +103,12 @@ fn redact_url_userinfo(word: &str) -> Option<String> {
     ))
 }
 
-fn is_secret_flag(word: &str) -> bool {
+/// Whether `word` announces a secret that the next word or argument holds.
+pub(crate) fn is_secret_flag(word: &str) -> bool {
     let clean = strip_token_punctuation(word);
+    if clean.starts_with("--") && !clean.contains('=') && names_secret_material(clean) {
+        return true;
+    }
     matches!(
         clean.to_ascii_lowercase().as_str(),
         "bearer" | "basic" | "--password" | "--token" | "--api-key" | "--secret" | "--user" | "-u"
@@ -95,68 +137,176 @@ fn redact_colon_assignment(word: &str) -> Option<(String, bool)> {
         if rhs.is_empty() {
             return Some((word.to_owned(), true));
         }
-        return Some((format!("{lhs}:[REDACTED]"), is_secret_flag(rhs)));
+        if let Some(rest) = after_mark(rhs) {
+            let (rest, next) = scrub_word(rest);
+            return Some((format!("{lhs}:{MARK}{rest}"), next));
+        }
+        return Some((format!("{lhs}:{MARK}"), is_secret_flag(rhs)));
     }
     None
 }
 
-fn redact_inline_secrets(text: &str) -> String {
+/// Replace every credential-shaped value and leave all other text, spacing and
+/// line breaks as they are.
+pub(crate) fn scrub_text(text: &str) -> String {
+    let text = scrub_shapes(text);
     let words: Vec<&str> = text.split_whitespace().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    for (word, scrubbed) in words.iter().zip(scrub_words(&words)) {
+        let start = rest.trim_start();
+        out.push_str(rest.strip_suffix(start).unwrap_or_default());
+        out.push_str(&scrubbed);
+        rest = start.strip_prefix(word).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_inline_secrets(text: &str) -> String {
+    let text = scrub_shapes(text);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    scrub_words(&words).join(" ")
+}
+
+/// Secrets that span words, sit inside one, or are known by their shape. These
+/// run first so the word pass never sees half of a quoted value.
+fn shape_rules() -> Vec<String> {
+    let label = format!(
+        r"[\w-]*(?:{}|private[ _-]?key|signing[ _-]?key)[\w-]*",
+        se_types::redact::SENSITIVE_LABEL
+    );
+    let quoted = r#"(?:\\+"(?:[^"\\]|\\+[^"\\])*\\+"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#;
+    let begin = se_types::redact::PRIVATE_KEY_BEGIN;
+    let end = se_types::redact::PRIVATE_KEY_END;
+    let pair = r#"[\w-]+=(?:"[^"]*"|[^\s,]+)"#;
+    vec![
+        format!(r"(?s)(){begin}.*?(?:{end}|\z)"),
+        r"()\b(?:sk-[\w-]+|gh[pousr]_\w+|github_pat_\w+|glpat-[\w-]+|npm_\w{20,}|xox[a-z]-[\w-]+|A[KS]IA[A-Z0-9]{16}|AIza[\w-]{30,}|eyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?)".into(),
+        r#"(://)[^\s/?#"']*(?P<keep>@)"#.into(),
+        format!(r#"(?i)([?&;#](?:[^=&\s"'?#]*(?:{label}|auth)[^=&\s"']*|key|sig|signature)=)[^&\s"'#;]+"#),
+        format!(r#"(?is)({label}(?:\\*["'])?\s*[:=]\s*){quoted}"#),
+        format!(r#"(?is)((?:--{label}|\s-u)\s+){quoted}"#),
+        r#"(?i)(\bcookie["']?\s*:\s*)[^\s;"',]+(?:;\s*[^\s;"'=]+=[^\s;"']*)*"#.into(),
+        format!(r#"(?i)(\bauthorization["']?\s*:\s*)[\w-]+\s+{pair}(?:,\s*{pair})*"#),
+    ]
+}
+
+fn scrub_shapes(text: &str) -> String {
+    static RULES: OnceLock<Option<Vec<Regex>>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        shape_rules()
+            .iter()
+            .map(|rule| Regex::new(rule).ok())
+            .collect()
+    });
+    let Some(rules) = rules else {
+        // Without its rules this text cannot be shown safely.
+        return MARK.to_owned();
+    };
+    let mut text = text.to_owned();
+    for rule in rules {
+        if let Cow::Owned(changed) = rule.replace_all(&text, "${1}[REDACTED]${keep}") {
+            text = changed;
+        }
+    }
+    text
+}
+
+/// What follows a value the shape rules already replaced. Text that touches
+/// the mark without a separator still belongs to the secret.
+fn after_mark(value: &str) -> Option<&str> {
+    value.strip_prefix(MARK).filter(|rest| {
+        rest.is_empty() || rest.starts_with([',', '}', ']', '&', ';', ')', '"', '\''])
+    })
+}
+
+/// One word scrubbed on its own, and whether it hides the word after it.
+fn scrub_word(word: &str) -> (String, bool) {
+    if let Some(scrubbed) = redact_url_userinfo(word) {
+        return (scrubbed, false);
+    }
+    if let Some((key, rhs)) = word.split_once('=')
+        && is_sensitive_key(key)
+    {
+        if let Some(rest) = after_mark(rhs) {
+            let (rest, next) = scrub_word(rest);
+            return (format!("{key}={MARK}{rest}"), next);
+        }
+        return (
+            format!("{key}={MARK}"),
+            rhs.is_empty() || is_secret_flag(rhs),
+        );
+    }
+    redact_colon_assignment(word).unwrap_or_else(|| (word.to_owned(), false))
+}
+
+/// Each word with its credentials replaced, one output per input word.
+fn scrub_words(words: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(words.len());
     let mut redact_next = false;
     let mut i = 0;
-    while i < words.len() {
-        let word = words[i];
-        if redact_next {
-            if is_secret_flag(word) {
-                out.push(word.to_owned());
-                i += 1;
-                continue;
-            }
-            out.push("[REDACTED]".to_owned());
-            redact_next = false;
-            i += 1;
-            continue;
-        }
+    while let Some(&word) = words.get(i) {
+        i += 1;
         if is_secret_flag(word) {
             out.push(word.to_owned());
             redact_next = true;
-            i += 1;
             continue;
         }
-        if let Some(scrubbed) = redact_url_userinfo(word) {
-            out.push(scrubbed);
-            i += 1;
+        if redact_next {
+            out.push(MARK.to_owned());
+            redact_next = false;
             continue;
         }
         // Spaced assignment: `api_key = "sk-..."` or `token := "secret"`.
-        if i + 2 < words.len() && matches!(words[i + 1], "=" | ":=" | ":") && is_sensitive_key(word)
+        if let (Some(&sign @ ("=" | ":=" | ":")), Some(value)) = (words.get(i), words.get(i + 1))
+            && is_sensitive_key(word)
         {
-            out.push(word.to_owned());
-            out.push(words[i + 1].to_owned());
-            out.push("[REDACTED]".to_owned());
-            redact_next = is_secret_flag(words[i + 2]);
-            i += 3;
+            out.extend([word, sign, MARK].map(str::to_owned));
+            redact_next = is_secret_flag(value);
+            i += 2;
             continue;
         }
-        if let Some((key, rhs)) = word.split_once('=')
-            && is_sensitive_key(key)
-        {
-            out.push(format!("{key}=[REDACTED]"));
-            if rhs.is_empty() || is_secret_flag(rhs) {
-                redact_next = true;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some((replaced, next)) = redact_colon_assignment(word) {
-            out.push(replaced);
-            redact_next = next;
-            i += 1;
-            continue;
-        }
-        out.push(word.to_owned());
-        i += 1;
+        let (scrubbed, next) = scrub_word(word);
+        out.push(scrubbed);
+        redact_next = next;
     }
-    out.join(" ")
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_text;
+
+    #[test]
+    fn text_without_credentials_keeps_every_byte() {
+        for text in [
+            "",
+            "  \n",
+            "a  b\n\tc \n",
+            "*** Begin Patch\n+  let x = 1;\n",
+        ] {
+            assert_eq!(scrub_text(text), text);
+        }
+    }
+
+    #[test]
+    fn a_replaced_value_hides_nothing_after_its_separator() {
+        assert_eq!(
+            scrub_text(r#"{"password":"a b","command":"rm"}"#),
+            r#"{"password":[REDACTED],"command":"rm"}"#
+        );
+        assert_eq!(
+            scrub_text("curl https://h/?q=1&access_token=abc&b=c x"),
+            "curl https://h/?q=1&access_token=[REDACTED]&b=c x"
+        );
+        assert_eq!(
+            scrub_text("curl -H Cookie:a=b; rm x"),
+            "curl -H Cookie:[REDACTED]; rm x"
+        );
+        assert_eq!(
+            scrub_text(r#"PASSWORD="abc"def next"#),
+            "PASSWORD=[REDACTED] next"
+        );
+    }
 }

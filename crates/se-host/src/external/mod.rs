@@ -355,7 +355,14 @@ pub struct ExternalSessionActivityOutput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolApprovalListOutput {
+    /// Oldest first.
     pub approvals: Vec<se_core::ops::PendingApprovalView>,
+    /// Listed approvals whose `request` did not fit in this reply.
+    #[serde(default)]
+    pub omitted_requests: u64,
+    /// Newer approvals left out of this reply altogether.
+    #[serde(default)]
+    pub omitted_approvals: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
