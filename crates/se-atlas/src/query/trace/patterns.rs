@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 /// Bytes a pattern, or the head of a `match`, is looked for in.
 pub(super) const MAX_PATTERN: usize = 600;
-const MAX_ARMS: usize = 12_000;
+pub(super) const MAX_ARMS: usize = 12_000;
 
 /// Where the path of the pattern holding the name at `at` ends:
 /// `Kind::Of(name)`, `Kind::Of { name, .. }` or `Type { field: name }`.

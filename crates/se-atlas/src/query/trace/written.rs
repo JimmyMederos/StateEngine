@@ -85,7 +85,9 @@ pub(super) fn content(value: Value) -> Value {
             text,
             file: written.file,
         }),
-        // A `Result` alias, or something that already is its content.
+        // An alias that names what it holds elsewhere.
+        _ if matches!(name, "Result" | "Option") => Value::Unknown,
+        // Something that already is its content.
         _ => Value::Written(written),
     }
 }

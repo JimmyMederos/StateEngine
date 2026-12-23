@@ -498,6 +498,7 @@ pub(super) fn declares_field(grammar: Grammar, text: &str, at: usize) -> bool {
 pub(super) fn expression_end(grammar: Grammar, text: &str, from: usize) -> usize {
     let bytes = text.as_bytes();
     let by_line = grammar != Grammar::Rust;
+    let mut chosen = false;
     let mut at = from;
     while at < bytes.len() {
         match bytes[at] {
@@ -513,11 +514,15 @@ pub(super) fn expression_end(grammar: Grammar, text: &str, from: usize) -> usize
                     return at;
                 }
             }
-            b'e' if grammar == Grammar::Rust
+            b'i' if !by_line && word_before(text, at + 2).0 == "if" => chosen = true,
+            b'e' if !by_line
                 && word_before(text, at + 4).0 == "else"
                 && byte_at(text, skip_ws(text, at + 4)) == b'{' =>
             {
-                return at;
+                // Of `let x = if a { .. } else { .. }`, or of `let .. else`.
+                if !std::mem::take(&mut chosen) {
+                    return at;
+                }
             }
             _ => {}
         }

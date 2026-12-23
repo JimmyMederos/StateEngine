@@ -128,6 +128,7 @@ pub fn valued() -> u8 { let a = if let Some((b, save)) = pick() { save(1) } else
 pub fn named() -> u8 { let Kept { save } = save(1); 0 } // hit
 pub fn typed() -> u8 { let (a, save): (u8, u8) = save(1); a } // hit
 pub fn paired() -> u8 { let (a, b) = save(1); a } // hit
+pub fn either(on: bool) -> u8 { let (save, b) = if on { (1, 1) } else { (save(3), 1) }; b } // hit
 pub fn walked() -> u8 { for (a, save) in save(1) { drop(a); } 0 } // hit
 pub fn looped(v: Vec<F>) -> u8 { for save in v { save(1); } 0 }
 pub fn past(v: Vec<F>) -> u8 { for save in v { drop(1); } save(1) } // hit
@@ -427,6 +428,9 @@ pub fn by_path() -> RowStore { RowStore::make() }
 pub fn beside(store: &RowStore) { let (a, b) = store.load(); store.load(); }
 pub fn chosen(part: &Mutex<Part>) { let got = match part.lock() { Ok(got) => got, Err(e) => e.into_inner() }; got.grow(); }
 pub fn again(store: &Arc<RowStore>) { let store = Arc::clone(store); store.load(); }
+pub enum Pick { One, Two }
+pub fn part() -> Option<Part> { None }
+pub fn deep(pick: Pick) { let got = match pick { Pick::One => { let got = match part() { Some(got) => got, None => return }; got } Pick::Two => return }; got.grow(); }
 pub fn given(part: &Part) -> Result<(), Mutex<u8>> { part.grow(); let part = 1; Ok(()) }
 ",
         )],
@@ -443,9 +447,10 @@ pub fn given(part: &Part) -> Result<(), Mutex<u8>> { part.grow(); let part = 1; 
     assert_eq!(
         callers("grow")?,
         [
+            "?src/lib.rs:17 deep>Part::grow",
             "src/lib.rs:10 locked>Part::grow",
             "src/lib.rs:13 chosen>Part::grow",
-            "src/lib.rs:15 given>Part::grow",
+            "src/lib.rs:18 given>Part::grow",
         ]
     );
     assert_eq!(callers("make")?, ["src/lib.rs:11 by_path>RowStore::make"]);

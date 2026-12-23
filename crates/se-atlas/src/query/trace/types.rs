@@ -6,7 +6,7 @@ use super::{
     bindings::Binding,
     defs::{Def, cut_short, returned, script},
     imports::Bound,
-    patterns::matched,
+    patterns::{MAX_ARMS, matched, opener},
     resolve::{Code, last_name, nested},
     site::{Form, How, Site},
     source::Source,
@@ -802,17 +802,17 @@ fn chosen(source: &Source, close: usize) -> Option<usize> {
     let open = open_of(text, close).filter(|_| source.grammar == Grammar::Rust)?;
     let end = matched(text, open + 1)?;
     let body = text.get(open..close)?;
-    let holds = ["Ok(", "Some("].into_iter().any(|variant| {
-        body.split_once(variant).is_some_and(|(_, rest)| {
-            let name = rest.get(..word_end(rest, 0)).unwrap_or("");
-            let given = rest.get(name.len()..).unwrap_or("").strip_prefix(')');
-            let given = given.and_then(|rest| rest.trim_start().strip_prefix("=>"));
-            let given = given.map_or("", str::trim_start);
-            !name.is_empty()
-                && given.strip_prefix(name).is_some_and(|rest| {
-                    rest.trim_start().starts_with([',', '}']) || rest.is_empty()
-                })
-        })
+    let mut arms = body.match_indices("Ok(").chain(body.match_indices("Some("));
+    let holds = arms.any(|(at, variant)| {
+        let rest = body.get(at + variant.len()..).unwrap_or("");
+        let name = rest.get(..word_end(rest, 0)).unwrap_or("");
+        let given = rest.get(name.len()..).unwrap_or("").strip_prefix(')');
+        let given = given.and_then(|rest| rest.trim_start().strip_prefix("=>"));
+        let given = given.and_then(|rest| rest.trim_start().strip_prefix(name));
+        let whole = given
+            .is_some_and(|rest| matches!(rest.trim_start().chars().next(), None | Some(',' | '}')));
+        // An arm of this `match`, not of one inside it.
+        !name.is_empty() && whole && opener(text, open + at, MAX_ARMS) == Some(open)
     });
     holds.then_some(end)
 }
