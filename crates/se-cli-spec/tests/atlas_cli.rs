@@ -200,6 +200,10 @@ fn a_question_needs_no_subcommand() -> Result<(), Box<dyn std::error::Error>> {
             &["se", "atlas", "where", "is", "the", "map", "built"],
             &["where is the map built"],
         ),
+        (
+            &["se", "atlas", "--section", "refs", "parse_config"],
+            &["parse_config"],
+        ),
         (&["se", "atlas", "search", "retry loop"], &["retry loop"]),
         (&["se", "atlas", "search"], &["search"]),
         (&["se", "atlas", "ask", "map"], &["map"]),

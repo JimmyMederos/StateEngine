@@ -118,6 +118,7 @@ pub(super) fn ask(
         engine,
         records,
         viewer,
+        section: input.section,
         options: input.share(),
     };
     let until = Instant::now() + ASK_WORK;
@@ -166,6 +167,7 @@ struct Asked<'a> {
     engine: &'a Root,
     records: &'a dyn RecordCheck,
     viewer: &'a AtlasPrincipal,
+    section: Option<InspectSection>,
     options: AtlasOptions,
 }
 
@@ -173,6 +175,10 @@ impl Asked<'_> {
     fn answer(&self, reading: &Reading) -> AtlasResult<(ReadAs, AskReply)> {
         match reading {
             Reading::Target(target) => self.target(target),
+            _ if self.section.is_some() => Err(SeError::invalid(
+                "Atlas section",
+                "a question that is one name, path or path:line",
+            )),
             Reading::Text(text) => self.text(text),
             Reading::Regex(pattern) => match self.find(pattern, None, true) {
                 Ok(found) => Ok((ReadAs::Regex, found.into_reply())),
@@ -203,9 +209,12 @@ impl Asked<'_> {
             })
     }
 
-    /// The section a cursor continues, by the kind its first letter names;
-    /// a search cursor continues no section.
+    /// The section asked for, else the one a cursor continues, by the kind
+    /// its first letter names; a search cursor continues no section.
     fn section(&self) -> Option<Option<InspectSection>> {
+        if self.section.is_some() {
+            return Some(self.section);
+        }
         let cursor = self.options.cursor.as_ref()?;
         Some(match cursor.as_str().chars().next() {
             Some('f') => None,

@@ -10,7 +10,7 @@ use se_core::ops::{
     AnyOutput, AskReply, AtlasAsk, AtlasAskOutput, AtlasOptions, AtlasRead, Questions, ReadAs,
     Validate as _,
 };
-use se_types::code::{AtlasCursor, AtlasFormat, AtlasPrincipal};
+use se_types::code::{AtlasCursor, AtlasFormat, AtlasPrincipal, InspectSection};
 use support::*;
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
@@ -36,6 +36,7 @@ fn start(label: &str) -> Outcome<LiveRoot> {
 fn input(questions: &[&str], format: AtlasFormat) -> Outcome<AtlasAsk> {
     let input = AtlasAsk {
         query: Questions::new(questions.iter().map(|q| (*q).to_owned()).collect())?,
+        section: None,
         options: AtlasOptions {
             root: None,
             cursor: None,
@@ -177,6 +178,15 @@ fn a_cursor_continues_the_question_it_was_printed_for() -> TestResult {
         return Err("a refs cursor left the name".into());
     };
     assert!(second.refs.is_some() && second.focus.is_none() && second.impact.is_none());
+
+    // An answer's own hint, `--section NAME`, works on the same question.
+    let mut asked = input(&["read_header"], AtlasFormat::Compact)?;
+    asked.section = Some(InspectSection::Outline);
+    let found = answers(&live, asked)?;
+    let AskReply::Inspect(outline) = &found.answers[0].reply else {
+        return Err("a section left the name".into());
+    };
+    assert!(outline.outline.is_some() && outline.refs.is_none() && outline.focus.is_none());
 
     let mut asked = input(&["fn"], AtlasFormat::Compact)?;
     asked.options.cursor = Some(AtlasCursor::new("fv6_1-")?);

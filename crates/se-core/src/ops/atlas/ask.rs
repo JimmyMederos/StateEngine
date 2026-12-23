@@ -18,6 +18,9 @@ pub const ASK_QUESTIONS: usize = 8;
 pub struct AtlasAsk {
     /// A name, path, path:line, "exact text", regex or a few words describing the code; an array asks several at once.
     pub query: Questions,
+    /// One part of a name's or path's answer alone, as its hints spell it; with cursor, continue it.
+    #[serde(default)]
+    pub section: Option<InspectSection>,
     #[serde(flatten)]
     pub options: AtlasOptions,
 }

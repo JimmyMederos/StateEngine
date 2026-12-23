@@ -284,16 +284,17 @@ stateengine_atlas with query. The question can be
 Quote whatever has spaces. Several questions share one answer: se atlas parse_config
 Store::open "retry after a timeout"; as a tool, query takes an array (at most 8).
 
-The first line says how the question was read. A name returns its source, its callers
-as path:line with the code, dependents and covering tests; a name the index does not
-have is searched for in the same call. Everything else returns the matching lines or
-definitions. A more: line prints a cursor: repeat the same question with --cursor (tool:
-cursor). Each part of an answer is complete unless that part says partial, cut or more,
-so grep adds nothing. While the index is still being built, answers come from a live scan and say so.
+The first line says how the question was read. A name returns its source, every
+line that uses it and the tests covering it; a name the index does not have is searched
+for in the same call. Everything else returns the matching lines or definitions. Each
+part of an answer is complete unless that part says more, partial, cut or not read, so
+grep adds nothing. For the rest of a part, repeat the question with what it prints, such
+as --section refs or --cursor (tool: section, cursor). While the index is still being
+built, answers come from a live scan and say so.
 
-After editing, se atlas impact --diff (tool: stateengine_atlas_impact with diff: true)
-lists the symbols you touched, the callers to check, the tests to run and other agents'
-recent edits there. Files often changed together in Git history come last: a habit worth
+After an edit or rename, se atlas impact --diff (tool: stateengine_atlas_impact with
+diff: true) lists leftover uses of old names, the callers to check, the tests to run and
+other agents' recent edits there. Files often changed together in Git history come last: a habit worth
 a look, not callers or tests.
 
 Clients that call MCP tools from code use tools.<server>.stateengine_atlas({query: "..."}).

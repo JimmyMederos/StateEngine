@@ -7,16 +7,16 @@ use std::ffi::OsString;
 const ASKING: &str = "\
 Ask about this project's code: a name, a path, path:line, \"exact text\", a regex, or a few words describing it.
 
-  se atlas parse_config                its source, callers, dependents and tests
+  se atlas parse_config                its source, the lines that use it, its tests
   se atlas src/config.rs:120           the code at a line
   se atlas \"retry after a timeout\"     code that does this, best match first
   se atlas parse_config Store::open    several questions in one answer
-  se atlas impact --diff               after editing: callers to check, tests to run
+  se atlas impact --diff               after an edit: leftovers, callers, tests
 
-Each part of an answer is complete unless that part says partial, cut or more, so it needs no grep check.";
+Each part of an answer is complete unless that part says more, partial, cut or not read, so it needs no grep check.";
 
 /// Flags of `se` and `se atlas` whose value is the next argument.
-const VALUED: [&str; 9] = [
+const VALUED: [&str; 10] = [
     "--as",
     "--home",
     "--project",
@@ -26,6 +26,7 @@ const VALUED: [&str; 9] = [
     "--budget",
     "--cursor",
     "--limit",
+    "--section",
 ];
 
 /// The `se atlas` group: a question needs no subcommand.
@@ -61,6 +62,16 @@ pub fn spell_out_question(mut args: Vec<OsString>) -> Vec<OsString> {
         args.insert(atlas + 1, "ask".into());
     }
     args
+}
+
+fn section_arg() -> Arg {
+    value("section")
+        .value_parser(["outline", "refs", "impact", "changes"])
+        .help("Answer one section alone; with --cursor, continue refs or changes")
+}
+
+fn section(m: &ArgMatches) -> Result<Option<InspectSection>> {
+    text(m, "section").map(|s| parse("section", &s)).transpose()
 }
 
 /// The first argument from `start` that is neither a flag nor a flag's value.
@@ -232,7 +243,8 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
                     .num_args(1..)
                     .required(true)
                     .help("A name, path, path:line, \"exact text\", regex or description; up to 8, each quoted if it has spaces"),
-            ),
+            )
+            .arg(section_arg()),
         "atlas.find" => find_command(c, remote),
         "atlas.inspect" => c
             .about(if remote {
@@ -244,11 +256,7 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
                 positional("target", 1, true)
                     .help("A path, path:line, path::name or symbol name, tried in that order"),
             )
-            .arg(
-                value("section")
-                    .value_parser(["outline", "refs", "impact", "changes"])
-                    .help("Answer one section alone; with --cursor, continue refs or changes"),
-            )
+            .arg(section_arg())
             .arg(
                 toggle("no_body")
                     .long("no-body")
@@ -461,6 +469,7 @@ pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -
     let op = match name {
         "atlas.ask" => AnyOp::AtlasAsk(AtlasAsk {
             query: Questions::new(questions(many(m, "question")))?,
+            section: section(m)?,
             options,
         }),
         "atlas.find" => {
@@ -479,9 +488,7 @@ pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -
         }
         "atlas.inspect" => AnyOp::AtlasInspect(AtlasInspect {
             target: AtlasTarget::Auto(QueryText::new(required(m, "target")?)?),
-            section: text(m, "section")
-                .map(|s| parse("section", &s))
-                .transpose()?,
+            section: section(m)?,
             include_body: !flag(m, "no_body"),
             options,
         }),
