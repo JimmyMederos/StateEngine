@@ -4,7 +4,7 @@
 use super::{Spec, table};
 use crate::index::extract::{Grammar, extract, lex};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     sync::{
         OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -29,12 +29,12 @@ const MIXED: [&str; 8] = [
     "_",
 ];
 const WORKERS: usize = 4;
-const SHORT: usize = 8 << 10;
-/// Four times as long takes four times as long, and sixteen times when each
-/// mark costs a pass over the rest of the file.
-const TIMES: usize = 4;
-const TOO_MUCH: u32 = 9;
-/// Time for `SHORT * TIMES` bytes that is not looked at further.
+const LONG: usize = 32 << 10;
+/// One long file takes as long as this many short ones that add up to it, and
+/// this many times longer when each mark costs a pass over the rest.
+const PARTS: usize = 8;
+const TOO_MUCH: u32 = 4;
+/// Time for `LONG` bytes that is not looked at further.
 const QUICK: Duration = Duration::from_millis(40);
 
 /// A file name the row claims, and what its text must start with.
@@ -77,28 +77,41 @@ fn words(spec: &Spec) -> BTreeSet<&'static str> {
 /// A file name, what its text starts with and what is repeated in it.
 type Case = (String, String, Vec<String>);
 
-/// Each of its own marks on one line, and every mark one a line after a name;
-/// each word one a line before a name.
+/// The language's own marks on one line and one a line after a name.
+fn own(spec: &lex::LexSpec) -> Vec<String> {
+    let marks = marks(spec).into_iter();
+    let each = marks.flat_map(|mark| [mark.to_owned(), format!("x {mark}\n")]);
+    each.collect()
+}
+
+fn shared() -> impl Iterator<Item = String> {
+    let common = COMMON.split(' ').map(|mark| format!("x {mark}\n"));
+    MIXED.map(str::to_owned).into_iter().chain(common)
+}
+
+/// Every language with its own marks and each of its words one a line before
+/// a name. What all have in common goes to one of those that read alike.
 fn cases() -> Vec<Case> {
-    let marked = |marks: BTreeSet<&str>| -> Vec<String> {
-        let mut units = MIXED.map(str::to_owned).to_vec();
-        units.extend(marks.iter().map(|mark| (*mark).to_owned()));
-        let all: BTreeSet<&str> = marks.into_iter().chain(COMMON.split(' ')).collect();
-        units.extend(all.into_iter().map(|mark| format!("x {mark}\n")));
-        units
-    };
     let built_in = BUILT_IN.split(' ').filter_map(|ext| {
         let path = format!("a.{ext}");
         let lexed = lex::spec_for(Grammar::detect(&path))?;
-        Some((path, String::new(), marked(marks(&lexed))))
+        let units = own(&lexed).into_iter().chain(shared()).collect();
+        Some((path, String::new(), units))
     });
+    let mut seen = HashSet::new();
     let described = table::all().filter_map(|spec| {
         let (path, head) = file_of(spec)?;
-        let mut units = marked(marks(&spec.lex));
+        let mut units = own(&spec.lex);
         units.extend(words(spec).into_iter().map(|word| format!("{word} x\n")));
+        let reads = (spec.lex.features, spec.traits, format!("{:?}", spec.shape));
+        if seen.insert(reads) {
+            units.extend(shared());
+        }
         Some((path, head, units))
     });
-    built_in.chain(described).collect()
+    let mut cases: Vec<Case> = built_in.collect();
+    cases.extend(described);
+    cases
 }
 
 /// How long this thread has run. Where the system tells, the time it waited
@@ -112,23 +125,26 @@ fn clock() -> Duration {
         .map_or_else(|| start.elapsed(), Duration::from_nanos)
 }
 
-fn time(path: &str, head: &str, unit: &str, size: usize) -> Duration {
+/// The time to read `LONG` bytes of `unit`, cut into `parts` files.
+fn time(path: &str, head: &str, unit: &str, parts: usize) -> Duration {
     let lines = "x\n".repeat(60);
-    let text = format!("{head}{lines}{}", unit.repeat(size / unit.len()));
+    let text = format!("{head}{lines}{}", unit.repeat(LONG / parts / unit.len()));
     let start = clock();
-    let _ = extract(path, text.as_bytes(), false);
+    for _ in 0..parts {
+        let _ = extract(path, text.as_bytes(), false);
+    }
     clock().saturating_sub(start)
 }
 
 fn grows_too_fast(path: &str, head: &str, unit: &str) -> Option<String> {
-    if time(path, head, unit, SHORT * TIMES) < QUICK {
+    if time(path, head, unit, 1) < QUICK {
         return None;
     }
     // A shared processor can slow one run, so the best of three counts.
-    let best = |size| (0..3).map(|_| time(path, head, unit, size)).min();
-    let (short, long) = (best(SHORT)?, best(SHORT * TIMES)?);
+    let best = |parts| (0..3).map(|_| time(path, head, unit, parts)).min();
+    let (short, long) = (best(PARTS)?, best(1)?);
     (long > QUICK && long > short * TOO_MUCH)
-        .then(|| format!("{path} {unit:?}: {short:?} then {long:?}"))
+        .then(|| format!("{path} {unit:?}: {PARTS} parts {short:?}, whole {long:?}"))
 }
 
 #[test]
