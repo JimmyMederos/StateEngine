@@ -138,7 +138,12 @@ pub struct HitReason {
     /// Viewer-filtered count, never the unrestricted cached count.
     pub cited_messages: u32,
     pub text_only: bool,
+    /// The hit fits the query's meaning: a ranked guess, not a match of it.
     pub related: bool,
+    /// For a related hit, the query words it matched, each followed by the
+    /// word that stood for it when that was another one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched: Vec<String>,
 }
 #[derive(
     Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,

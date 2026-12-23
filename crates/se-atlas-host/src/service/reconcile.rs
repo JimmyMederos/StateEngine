@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 /// The size and time read back for a link, which the store keeps without
 /// either: only its name counts.
-const LINK_FACTS: (i64, i64) = (-1, -1);
+pub(crate) const LINK_FACTS: (i64, i64) = (-1, -1);
 
 /// What a stat walk found against the store.
 #[derive(Debug, Default)]

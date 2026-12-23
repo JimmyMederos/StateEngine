@@ -156,7 +156,11 @@ for it. A name with several definitions lists them to choose from, likeliest fir
 is one definition however many Rust `impl` blocks or Swift extensions add to it: they are
 listed under it by path and line.
 Each section keeps its own coverage; refs and recent changes continue with a cursor.
-`stateengine_atlas_find` locates symbols, paths and live source text by query; project
+`stateengine_atlas_find` locates symbols, paths and live source text by query. Several
+plain words that name nothing (`auto approve file removal`) are read as a description:
+after any exact match it ranks the functions and types that fit, each marked `guess` with
+the words it matched. `mode: "related"` returns only those guesses and `mode: "broad"`
+only word matches. Project
 messages, working notes, captured agent edits, commits and turns are searched by
 setting `kind`. `stateengine_atlas_impact` shows what a change reaches: callers, files that
 use the name with no import to prove it (marked `possible caller`), dependents,

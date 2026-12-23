@@ -122,7 +122,7 @@ fn find_command(c: Command, remote: bool) -> Command {
         })
         .arg(positional("query", 1, true).help("Words, identifiers or a \"quoted phrase\"; a pattern with --regex"))
         .arg(kind_arg)
-        .arg(value("mode").help("phrase quotes the whole query; literal is the only mode --regex takes; others match automatically").value_parser(["exact", "literal", "phrase", "broad", "related"]))
+        .arg(value("mode").help("related ranks definitions that fit a description, as several plain words already do after their exact matches; exact, literal and broad match words only; phrase quotes the whole query; literal is the only mode --regex takes").value_parser(["exact", "literal", "phrase", "broad", "related"]))
         .arg(
             value("order")
                 .default_value("relevance")
