@@ -8,7 +8,6 @@ use crate::service::{
     root::Root,
     wire::{find, history, nav, outline},
 };
-use se_atlas::index::custody::GuardedOpen;
 use se_atlas::query::{
     Answer as Found, Resolved, SymbolRef, Target,
     hooks::hooks,
@@ -311,12 +310,10 @@ impl Root {
         let Some(source) = self.shared.source() else {
             return Ok(None);
         };
-        // A link put in the file's place may not be indexed yet; what the index
-        // still says of the file is not about it.
-        let opened = source
-            .open_guarded_file(path)
-            .map_err(|e| index_error(&e.into()))?;
-        if !matches!(opened, GuardedOpen::File(_)) {
+        let facts = reconcile::stat(&source, path).map_err(|e| index_error(&e))?;
+        // Until the index catches up, a link here still has the rows of the
+        // file it replaced.
+        if facts.is_none_or(|facts| facts == reconcile::LINK_FACTS) {
             return Ok(None);
         }
         let target = Target::File(path.to_owned());

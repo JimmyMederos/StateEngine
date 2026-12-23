@@ -22,7 +22,7 @@ use se_atlas::index::{
     store::Reader,
 };
 use se_atlas::search::{
-    Hit, HitField, KindFilter, MatchKind, QueryMode, SearchOutcome, SearchRequest, Signal,
+    Hit, HitField, Ideas, KindFilter, MatchKind, QueryMode, SearchOutcome, SearchRequest, Signal,
 };
 use se_types::code::AtlasText as _;
 use se_types::{
@@ -128,6 +128,13 @@ fn request(query: &FindQuery, offset: usize) -> SearchRequest {
         QueryMode::Text
     };
     request.kind = filter(query.kind);
+    request.ideas = match query.mode {
+        None => Ideas::Auto,
+        Some(SearchMode::Related) => Ideas::Only,
+        Some(SearchMode::Exact | SearchMode::Literal | SearchMode::Phrase | SearchMode::Broad) => {
+            Ideas::Off
+        }
+    };
     request.in_paths = query
         .scope
         .paths
@@ -258,7 +265,11 @@ fn unreproduced(outcome: &SearchOutcome, fresh: &Overlay, kinds: KindFilter) -> 
     let close = |hit: &Hit| {
         matches!(
             hit.match_kind,
-            MatchKind::Fuzzy { .. } | MatchKind::Partial | MatchKind::Compact | MatchKind::Guess
+            MatchKind::Fuzzy { .. }
+                | MatchKind::Partial
+                | MatchKind::Compact
+                | MatchKind::Idea
+                | MatchKind::Guess
         )
     };
     let fuzzy = outcome.hits.iter().any(close) || !outcome.guesses.is_empty();
@@ -460,7 +471,7 @@ fn results(
 }
 
 fn search_hit(context: &Context<'_>, row: &Row<'_>) -> Result<SearchHit> {
-    let (path, line, text, field, kind_of, matched) = match row {
+    let (path, line, text, field, kind_of, matched, words) = match row {
         Row::Fresh(hit) => (
             hit.path.as_str(),
             hit.line,
@@ -472,6 +483,7 @@ fn search_hit(context: &Context<'_>, row: &Row<'_>) -> Result<SearchHit> {
             },
             None,
             MatchKind::Exact,
+            &[][..],
         ),
         Row::Indexed(hit) => (
             hit.path.as_str(),
@@ -480,6 +492,7 @@ fn search_hit(context: &Context<'_>, row: &Row<'_>) -> Result<SearchHit> {
             hit.field,
             hit.symbol_kind,
             hit.match_kind,
+            hit.words.as_slice(),
         ),
     };
     let live = matches!(row, Row::Fresh(_))
@@ -526,7 +539,8 @@ fn search_hit(context: &Context<'_>, row: &Row<'_>) -> Result<SearchHit> {
             edited_by: None,
             cited_messages: 0,
             text_only: matches!(field, HitField::Body | HitField::Signature),
-            related: false,
+            related: matched == MatchKind::Idea,
+            matched: words.to_vec(),
         },
         rank_version: RANK_VERSION,
         body,
@@ -538,6 +552,7 @@ fn mode_of(matched: MatchKind) -> SearchMode {
         MatchKind::Exact | MatchKind::Compact => SearchMode::Exact,
         MatchKind::Literal | MatchKind::Regex => SearchMode::Literal,
         MatchKind::Fuzzy { .. } | MatchKind::Partial | MatchKind::Guess => SearchMode::Broad,
+        MatchKind::Idea => SearchMode::Related,
     }
 }
 

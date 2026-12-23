@@ -651,7 +651,13 @@ fn a_description_lists_declarations_and_a_name_lists_its_field() -> TestResult {
     for member in [SymbolKind::Field, SymbolKind::Variant] {
         assert!(named.contains(&member), "{named:?}");
     }
-    assert_eq!(kinds("compute the deadline")?, [SymbolKind::Function]);
+    // The type may answer for its field, after the function; the field never.
+    let described = kinds("compute the deadline")?;
+    assert_eq!(described.first(), Some(&SymbolKind::Function));
+    assert!(
+        !described.iter().any(|kind| kind.is_member()),
+        "{described:?}"
+    );
     Ok(())
 }
 

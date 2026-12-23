@@ -12,12 +12,19 @@ use rusqlite::{Connection, OptionalExtension};
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
+    time::{Duration, Instant},
 };
+
+/// A file larger than this is read after the others, and only when the time
+/// left covers it: a few data files would otherwise take all of it.
+const LARGE: u64 = 512 << 10;
+const BYTES_PER_MICROSECOND: u64 = 40;
 
 /// An indexed file's path and language, cached for one search.
 pub(crate) struct FileRow {
     pub path: String,
     lang: String,
+    size: u64,
     /// A link: its path is all there is to search.
     link: bool,
 }
@@ -41,12 +48,16 @@ impl<'c> FileRows<'c> {
         }
         let row = self
             .conn
-            .prepare_cached("SELECT path, lang, coalesce(flags, 0) & ?2 FROM files WHERE id=?1")?
+            .prepare_cached(
+                "SELECT path, lang, coalesce(flags, 0) & ?2, coalesce(size, 0)
+                 FROM files WHERE id=?1",
+            )?
             .query_row([id, i64::from(flags::LINK)], |row| {
                 Ok(FileRow {
                     path: row.get(0)?,
                     lang: row.get(1)?,
                     link: row.get(2)?,
+                    size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
                 })
             })
             .optional()?
@@ -67,7 +78,8 @@ impl<'c> FileRows<'c> {
 /// spends the deadline the confirming reads need.
 const MAX_SCOPE_TALLY: usize = 4 * MAX_CONFIRM_FILES;
 
-/// The files to read, in rank order, and the candidate counts.
+/// The files to read, in rank order with large ones last, and the candidate
+/// counts.
 pub(crate) fn choose(
     ranked: &[i64],
     scope: &Scope,
@@ -100,6 +112,7 @@ pub(crate) fn choose(
     }
     outcome.candidate_files = chosen.len() + unread;
     outcome.files_unread = unread;
+    chosen.sort_by_key(|(_, row)| row.size > LARGE);
     Ok(chosen)
 }
 
@@ -112,6 +125,14 @@ pub(crate) struct Reads<'a> {
 }
 
 impl Reads<'_> {
+    /// Whether a file of `size` bytes can be read before the deadline.
+    fn covers(&self, size: u64) -> bool {
+        let needed = Duration::from_micros(size / BYTES_PER_MICROSECOND);
+        self.budget
+            .until()
+            .is_none_or(|until| until.saturating_duration_since(Instant::now()) >= needed)
+    }
+
     /// Read each chosen file in order until the deadline, turning the lines
     /// the matcher finds into candidates through `judge`.
     pub fn confirm(
@@ -126,10 +147,11 @@ impl Reads<'_> {
             if row.link {
                 continue;
             }
-            if self.budget.expired() {
+            let long = index > 0 && row.size > LARGE && !self.covers(row.size);
+            if long || self.budget.expired() {
                 outcome.deadline_reached = true;
-                outcome.files_unread += chosen.len() - index;
-                break;
+                outcome.files_unread += 1;
+                continue;
             }
             let declared = symbol_lines(self.conn, *file)?;
             let mut found = Vec::new();
@@ -204,7 +226,6 @@ pub(crate) fn tf_points(tf: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn expired_scoped_selection_does_not_walk_unread_candidates() -> Result<()> {

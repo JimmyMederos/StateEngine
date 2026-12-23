@@ -53,6 +53,7 @@ fn results(
 ) -> AtlasResult<()> {
     let items = value.page.items();
     let loose = matches!(value.mode, SearchMode::Broad | SearchMode::Related);
+    let guesses = items.iter().any(|hit| hit.reason.related);
     match value.fallback_from {
         _ if items.is_empty() => output.push_str(none(value.page.window().complete())),
         // Loose words are suggestions; they never count as matches.
@@ -63,6 +64,8 @@ fn results(
             "[no {previous:?} matches; showing {:?}]\n",
             value.mode
         )),
+        None if guesses => output
+            .push_str("guesses fit the description, best first; each lists the words it matched\n"),
         None if loose => {
             output.push_str("closest matches (not every word, or another spelling):\n")
         }
@@ -160,6 +163,8 @@ fn explain_summary(value: &SearchResults) -> String {
         && matches!(value.mode, SearchMode::Broad | SearchMode::Related)
     {
         "near-match spelling suggestions (did you mean)"
+    } else if items.iter().any(|hit| hit.reason.related) {
+        "live edits, exact names and lines, then guesses (words said by the name, comment, signature, text and code of each definition, rarer words a little more), then other word matches"
     } else {
         match (has_code, has_records) {
             (true, false) => {
@@ -319,7 +324,10 @@ fn target(hit: &SearchHit, with_path: bool) -> String {
 fn notes(hit: &SearchHit, page: SearchMode) -> String {
     let mut notes = String::new();
     let mode = hit.reason.mode;
-    if mode != page && matches!(mode, SearchMode::Broad | SearchMode::Related) {
+    if hit.reason.related {
+        let words = escape(&hit.reason.matched.join(", "));
+        notes.push_str(&format!(" · guess: {words}"));
+    } else if mode != page && matches!(mode, SearchMode::Broad | SearchMode::Related) {
         notes.push_str(" · near match");
     }
     if let Some(agent) = &hit.reason.edited_by {
@@ -333,9 +341,6 @@ fn notes(hit: &SearchHit, page: SearchMode) -> String {
             " · cited in {} recent msgs",
             hit.reason.cited_messages
         ));
-    }
-    if hit.reason.related {
-        notes.push_str(" · related");
     }
     if let HitTarget::Code(code) = &hit.target {
         match code.pointer.freshness {

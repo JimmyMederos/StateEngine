@@ -21,6 +21,7 @@
 
 pub(crate) mod confirm;
 mod fuzzy;
+mod idea;
 mod index;
 mod live;
 mod query;
@@ -43,6 +44,7 @@ use crate::index::{
 pub use confirm::{FileRead, LiteralLines, hit_text};
 pub use fuzzy::spellings;
 pub(crate) use fuzzy::{max_distance, osa_distance};
+pub use idea::Ideas;
 use query::Parsed;
 pub use rank::Signal;
 use rusqlite::OptionalExtension;
@@ -84,6 +86,8 @@ pub struct SearchRequest {
     pub query: String,
     pub mode: QueryMode,
     pub kind: KindFilter,
+    /// Whether definitions that fit a description may answer.
+    pub ideas: Ideas,
     /// Root-relative path prefixes, matched on whole components; empty
     /// searches everywhere.
     pub in_paths: Vec<String>,
@@ -105,6 +109,7 @@ impl SearchRequest {
             query: query.into(),
             mode: QueryMode::Text,
             kind: KindFilter::All,
+            ideas: Ideas::Auto,
             in_paths: Vec::new(),
             languages: Vec::new(),
             limit: DEFAULT_LIMIT,
@@ -174,6 +179,8 @@ pub enum MatchKind {
     /// A punctuated literal or phrase, confirmed in the line.
     Literal,
     Regex,
+    /// A definition that fits the description: a ranked guess.
+    Idea,
     /// A close spelling offered when nothing matched; never a real hit.
     Guess,
 }
@@ -185,6 +192,7 @@ impl MatchKind {
             Self::Compact => 95,
             Self::Fuzzy { distance } => 70u8.saturating_sub(distance.saturating_mul(5)),
             Self::Partial => 60,
+            Self::Idea => 50,
             Self::Guess => 0,
         }
     }
@@ -210,6 +218,9 @@ pub struct Hit {
     pub match_kind: MatchKind,
     pub terms_matched: usize,
     pub terms: usize,
+    /// For an idea, the query words it matched, each with the word that stood
+    /// for it when that was another one; empty for every other match.
+    pub words: Vec<String>,
     pub score: i64,
     pub source: HitSource,
 }
@@ -309,7 +320,7 @@ pub fn search(
         match &parsed {
             Parsed::Text { .. } if !parsed.indexable() => ScanReason::NoIndexableTerms,
             Parsed::Text { words, literals } => {
-                return index::text(&snapshot, root, request, words, literals, &budget);
+                return idea::text(&snapshot, root, request, words, literals, &budget);
             }
             Parsed::Regex { pattern, pieces } => {
                 match regex::search(&snapshot, root, request, pattern, pieces, &budget)? {
