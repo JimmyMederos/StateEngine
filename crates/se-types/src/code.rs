@@ -104,7 +104,9 @@ pub struct AtlasCursor(pub(crate) String);
 #[serde(try_from = "String", into = "String")]
 pub struct QueryText(pub(crate) String);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// A language to keep, by name. The first seven keep the spelling older
+/// peers send; every other language goes by the name Atlas gives it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum Language {
     JavaScript,
     Jsx,
@@ -113,6 +115,52 @@ pub enum Language {
     Rust,
     Python,
     Go,
+    #[serde(untagged)]
+    Named(LanguageName),
+}
+impl Language {
+    /// `ruby`, `c++` or `objective-c`, in any case.
+    pub fn parse(name: &str) -> crate::Result<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        Ok(match name.as_str() {
+            "javascript" => Self::JavaScript,
+            "jsx" => Self::Jsx,
+            "typescript" => Self::TypeScript,
+            "tsx" => Self::Tsx,
+            "rust" => Self::Rust,
+            "python" => Self::Python,
+            "go" => Self::Go,
+            _ => Self::Named(LanguageName::try_from(name)?),
+        })
+    }
+}
+/// A language's name: 1 to 32 letters, digits, `+`, `#`, `-` or `_`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct LanguageName(String);
+impl LanguageName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl TryFrom<String> for LanguageName {
+    type Error = crate::SeError;
+    fn try_from(name: String) -> crate::Result<Self> {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"+#-_".contains(&b);
+        if (1..=32).contains(&name.len()) && name.bytes().all(plain) {
+            Ok(Self(name))
+        } else {
+            Err(crate::SeError::invalid(
+                "language",
+                "a language name such as ruby, c++ or objective-c",
+            ))
+        }
+    }
+}
+impl From<LanguageName> for String {
+    fn from(name: LanguageName) -> Self {
+        name.0
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum SymbolKind {

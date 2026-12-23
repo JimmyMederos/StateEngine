@@ -154,6 +154,37 @@ fn inspect_pages_one_section_and_map_takes_no_paging() -> Result<(), Box<dyn std
 }
 
 #[test]
+fn any_language_name_is_accepted_and_keeps_its_wire_spelling()
+-> Result<(), Box<dyn std::error::Error>> {
+    use se_types::code::Language;
+    let matches = se_cli_spec::cli_command().try_get_matches_from([
+        "se",
+        "atlas",
+        "find",
+        "Serve",
+        "--language",
+        "Ruby",
+        "--language",
+        "c++",
+        "--language",
+        "rust",
+    ])?;
+    let se_core::ops::AnyOp::AtlasFind(input) = se_cli_spec::from_matches(&matches)? else {
+        return Err("expected AtlasFind".into());
+    };
+    let wire = serde_json::to_string(&input.languages)?;
+    assert_eq!(wire, r#"["ruby","c++","Rust"]"#);
+    assert_eq!(
+        serde_json::from_str::<Vec<Language>>(&wire)?,
+        input.languages
+    );
+    for wrong in ["", "two words", "../etc"] {
+        assert!(Language::parse(wrong).is_err(), "{wrong:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn language_go_is_accepted_by_atlas_find() -> Result<(), Box<dyn std::error::Error>> {
     let matches = se_cli_spec::cli_command().try_get_matches_from([
         "se",

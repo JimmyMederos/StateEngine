@@ -28,7 +28,9 @@ use super::{
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{SymbolKind, is_module_source, is_prose_or_data},
+    extract::{
+        Grammar, SymbolKind, generic::spelling, is_module_source, is_prose_or_data, same_family,
+    },
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{
@@ -140,6 +142,9 @@ pub struct Refs {
     pub deadline_reached: bool,
     /// A re-export traversal hit the hop or barrel cap before exhausting every importer.
     pub traversal_truncated: bool,
+    /// The defining file whose users cannot be followed, when nothing proven
+    /// was found: unknown, not none.
+    pub unfollowed: Option<String>,
 }
 
 impl Refs {
@@ -284,6 +289,10 @@ fn refs_with_hook(
         }
     }
     attach_enclosing(&snapshot, &group_files, &mut out.groups)?;
+    let proven = |group: &RefGroup| group.accuracy == RefAccuracy::ImportedFile;
+    if request.cursor.is_none() && !out.groups.iter().any(proven) {
+        out.unfollowed = super::unfollowed(target.files());
+    }
     out.name = name;
     Ok(Answer::Found(out))
 }
@@ -415,6 +424,10 @@ pub(crate) fn scan_profile(
         let (parent, scopes) = symbol_scope(snapshot, sym)?;
         has_parent |= parent;
         quals.extend(scopes);
+        if let Some(header) = &sym.sig {
+            let grammar = Grammar::detect(&sym.file.path);
+            quals.extend(spelling::scopes(grammar, header, &sym.name));
+        }
     }
     if !has_parent && symbols.iter().any(|s| s.file.path == "src/lib.rs") {
         // With no manifest indexed, any qualifier may be the crate's name.
@@ -603,9 +616,11 @@ fn symbol_candidates(
             candidate
         })
         .collect();
-    let (siblings, others): (Vec<_>, Vec<_>) = rest
-        .into_iter()
-        .partition(|(path, _)| dirs.contains(dir_of(path)) && is_module_source(path));
+    let (siblings, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(path, _)| {
+        dirs.contains(dir_of(path))
+            && is_module_source(path)
+            && defining.iter().any(|file| same_family(&file.path, path))
+    });
     out.extend(siblings.into_iter().map(|(path, file)| {
         Candidate::new(
             file,

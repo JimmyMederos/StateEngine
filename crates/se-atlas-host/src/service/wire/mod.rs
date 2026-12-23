@@ -15,7 +15,7 @@ use se_types::{
     Window, WindowFields,
     code::{
         Answer, AtlasCursor, CodePointer, ContentHash, FileId, IndexSummary, Language, Position,
-        QueryBudget, RelativePath, SnapshotFreshness, Span, SymbolKind,
+        QueryBudget, RelativePath, SearchScope, SnapshotFreshness, Span, SymbolKind,
     },
 };
 use std::num::NonZeroU32;
@@ -104,8 +104,23 @@ pub(crate) fn language(tag: &str, path: &str) -> Option<Language> {
         "javascript" => Some(Language::JavaScript),
         "typescript" if tsx => Some(Language::Tsx),
         "typescript" => Some(Language::TypeScript),
-        _ => None,
+        "text" => None,
+        other => Language::parse(other).ok(),
     }
+}
+
+/// Refuse a language no file could be in: a misspelt name would otherwise
+/// answer "no matches".
+pub(crate) fn check_scope(scope: &SearchScope) -> Result<()> {
+    scope.validate()?;
+    let unread = |one: &Language| language_tags(std::slice::from_ref(one)).is_empty();
+    if scope.languages.iter().any(unread) {
+        return Err(SeError::invalid(
+            "language",
+            "a language Atlas reads, such as rust, ruby or cpp",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn language_tags(languages: &[Language]) -> Vec<LanguageTag> {
@@ -117,8 +132,9 @@ pub(crate) fn language_tags(languages: &[Language]) -> Vec<LanguageTag> {
             Language::Rust => "rust",
             Language::Python => "python",
             Language::Go => "go",
+            Language::Named(name) => name.as_str(),
         };
-        if let Some(tag) = LanguageTag::new(name)
+        if let Some(tag) = LanguageTag::named(name)
             && !tags.contains(&tag)
         {
             tags.push(tag);

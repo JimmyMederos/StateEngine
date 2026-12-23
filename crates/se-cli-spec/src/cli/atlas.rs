@@ -32,18 +32,9 @@ fn scoped(c: Command) -> Command {
             .help("Registered relative path; repeat up to 32 times"),
     )
     .arg(
-        value("language")
-            .action(ArgAction::Append)
-            .help("Keep only files in this language; repeat for several")
-            .value_parser([
-                "javascript",
-                "jsx",
-                "typescript",
-                "tsx",
-                "rust",
-                "python",
-                "go",
-            ]),
+        value("language").action(ArgAction::Append).help(
+            "Keep only files in this language, such as rust, ruby or c++; repeat for several",
+        ),
     )
 }
 const TARGET: &str =
@@ -321,16 +312,7 @@ fn scope(m: &ArgMatches) -> Result<(Vec<RelativePath>, Vec<Language>)> {
         .get_many::<String>("language")
         .into_iter()
         .flatten()
-        .map(|s| match s.as_str() {
-            "javascript" => Ok(Language::JavaScript),
-            "jsx" => Ok(Language::Jsx),
-            "typescript" => Ok(Language::TypeScript),
-            "tsx" => Ok(Language::Tsx),
-            "rust" => Ok(Language::Rust),
-            "python" => Ok(Language::Python),
-            "go" => Ok(Language::Go),
-            _ => Err(SeError::invalid("language", "a supported source language")),
-        })
+        .map(|name| Language::parse(name))
         .collect::<Result<Vec<_>>>()?;
     Ok((paths, languages))
 }

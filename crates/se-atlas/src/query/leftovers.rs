@@ -13,7 +13,7 @@ use crate::index::{
     custody::{GuardedRead, IndexSourceRoot},
     decode,
     extract::{
-        Grammar, SymbolKind, find_words, flags, is_module_source, lex,
+        Grammar, SymbolKind, find_words, flags, generic, is_module_source, lex,
         tokens::{MAX_TOKEN_BYTES, split_parts},
     },
     store::{ReadSnapshot, Reader},
@@ -414,7 +414,7 @@ fn each_line(
     else {
         return (Vec::new(), 0);
     };
-    let grammar = Grammar::detect(path);
+    let grammar = Grammar::detect_in(path, &raw);
     let bare = lex::mask_for(grammar, &raw);
     let quoted = lex::mask_comments_for(grammar, &raw);
     let (mut uses, mut others) = (Vec::new(), 0u32);
@@ -425,6 +425,7 @@ fn each_line(
             Grammar::Markdown => Place::Docs,
             Grammar::Text if prose(path) => Place::Docs,
             Grammar::Json | Grammar::Toml | Grammar::Yaml => Place::Config,
+            Grammar::Listed(spec) if spec.role == generic::Role::Data => Place::Config,
             _ if !find_words(bare, name, true).is_empty() => Place::Code,
             _ if !find_words(quoted, name, true).is_empty() => Place::String,
             _ => Place::Comment,
@@ -508,7 +509,7 @@ impl<'a> NamedFile<'a> {
             let coded = place == Place::Code
                 && (after.starts_with("::")
                     || before.trim_end().ends_with("mod")
-                    || super::touched::imports(grammar, line.bare.trim()));
+                    || super::touched::imports(grammar, line.raw, line.bare));
             (quoted || coded)
                 && (!self.shared || near || !find_words(text, folder, true).is_empty())
         });
