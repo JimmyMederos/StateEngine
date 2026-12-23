@@ -307,10 +307,10 @@ impl Root {
         let Some(source) = self.shared.source() else {
             return Ok(None);
         };
-        if reconcile::stat(&source, path)
-            .map_err(|e| index_error(&e))?
-            .is_none()
-        {
+        let facts = reconcile::stat(&source, path).map_err(|e| index_error(&e))?;
+        // Until the index catches up, a link here still has the rows of the
+        // file it replaced.
+        if facts.is_none_or(|facts| facts == reconcile::LINK_FACTS) {
             return Ok(None);
         }
         let target = Target::File(path.to_owned());

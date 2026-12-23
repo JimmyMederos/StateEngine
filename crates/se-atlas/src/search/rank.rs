@@ -63,7 +63,7 @@ const COVERAGE_BONUS: i64 = 100;
 const EXACT_CASE_BONUS: i64 = 40;
 const COMMENT_LINE_PENALTY: i64 = 50;
 /// Bytes charged per hit beyond its path and text.
-const HIT_OVERHEAD: usize = 32;
+pub(crate) const HIT_OVERHEAD: usize = 32;
 
 /// The evidence one term has at one place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,7 +225,9 @@ impl Candidates {
             .into_values()
             .filter(|candidate| keep(candidate))
             .map(|candidate| {
-                let signal = Signal::of(&candidate.path, candidate.field == HitField::Symbol);
+                let definition = candidate.field == HitField::Symbol
+                    && !candidate.symbol_kind.is_some_and(SymbolKind::is_member);
+                let signal = Signal::of(&candidate.path, definition);
                 let key = (
                     Reverse(candidate.matched()),
                     candidate.typos(),
@@ -278,6 +280,7 @@ pub(crate) fn to_hit(candidate: Candidate, source: HitSource) -> Hit {
         match_kind: candidate.match_kind(),
         terms_matched: candidate.matched(),
         terms: candidate.terms.len(),
+        words: Vec::new(),
         path: candidate.path,
         line: candidate.line,
         field: candidate.field,
