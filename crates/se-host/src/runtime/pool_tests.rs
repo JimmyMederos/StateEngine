@@ -121,6 +121,31 @@ fn background_capture_handle_cannot_consume_the_reserved_foreground_slot() -> Ch
     })
 }
 #[test]
+fn long_reads_leave_half_the_jobs_to_everything_else() -> Check {
+    for (capacity, most) in [(1, 1), (2, 1), (3, 1), (8, 4)] {
+        let rt = runtime(capacity)?;
+        rt.block_on(async {
+            let pool = configured(&rt, capacity)?;
+            let bound = deadline(Duration::from_secs(5))?;
+            let soon = Duration::from_millis(20);
+            let mut turns = Vec::new();
+            while let Some(turn) = pool.long_read(&bound, soon).await? {
+                turns.push(turn);
+            }
+            assert_eq!(turns.len(), most, "capacity {capacity}");
+            // Waiting for a turn holds no job.
+            let mut other = launch(pool.clone(), BlockingClass::Foreground, bound.remaining()?)?;
+            entered(&mut other).await?;
+            other.release.send(())?;
+            other.task.await??;
+            turns.pop();
+            assert!(pool.long_read(&bound, soon).await?.is_some());
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+    }
+    Ok(())
+}
+#[test]
 fn shared_jobs_and_one_maintenance_respect_configured_capacity() -> Check {
     for capacity in [1, 2, 4, 8] {
         let rt = runtime(capacity)?;

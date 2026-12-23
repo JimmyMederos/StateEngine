@@ -93,6 +93,12 @@ impl JsonSchema for Questions {
 }
 
 impl AtlasAsk {
+    /// Whether any of the questions is about calls.
+    pub fn follows_calls(&self) -> bool {
+        let mut questions = self.query.as_slice().iter();
+        questions.any(|question| reading::calls(question.as_str()).is_some())
+    }
+
     /// Each question as it reads, in order.
     pub fn readings(&self) -> impl Iterator<Item = (&QueryText, Reading)> {
         self.query
