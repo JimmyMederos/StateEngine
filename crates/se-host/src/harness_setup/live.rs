@@ -28,11 +28,9 @@ use std::{
 #[cfg(feature = "listener")]
 pub(crate) fn needs_reload(input: &HostedInput, admission: &Admission) -> bool {
     let owner = matches!(admission.actor, Actor::Human(_)) && admission.session.is_none();
-    match input {
-        HostedInput::Operation(se_core::ops::AnyOp::AgentCreate(op)) => {
-            owner && op.harness.is_some()
-        }
-        HostedInput::Operation(se_core::ops::AnyOp::DelegateStart(op)) => {
+    match input.as_op() {
+        Some(se_core::ops::AnyOp::AgentCreate(op)) => owner && op.harness.is_some(),
+        Some(se_core::ops::AnyOp::DelegateStart(op)) => {
             op.harness.is_some() && (owner || matches!(admission.actor, Actor::Agent(_)))
         }
         _ => false,

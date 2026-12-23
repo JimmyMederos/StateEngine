@@ -22,6 +22,7 @@ pub(super) struct Planned {
     observations: Vec<crate::AgentObservationPlan>,
     kernel: Kernel,
     admission: Admission,
+    terminal: HumanTerminal,
     operation: &'static str,
     natural_key: Option<String>,
 }
@@ -52,68 +53,86 @@ pub fn execute(
 ) -> impl Future<Output = Result<ExecutedCall>> + Send {
     async move {
         let ExecutionCall { admitted, deadline } = call;
-        if let HostedInput::Operation(operation) = &admitted.input
-            && operation.is_remote()
+        if admitted
+            .input
+            .as_op()
+            .is_some_and(se_core::ops::AnyOp::is_remote)
         {
             return super::remote::execute(&context, admitted, &deadline).await;
         }
-        if matches!(
-            &admitted.input,
-            HostedInput::Operation(operation) if operation.is_chief_routed()
-        ) {
+        if admitted
+            .input
+            .as_op()
+            .is_some_and(se_core::ops::AnyOp::is_chief_routed)
+        {
             return crate::chief::execute(&context, admitted, &deadline).await;
         }
-        if let HostedInput::Operation(se_core::ops::AnyOp::HarnessAdd(input)) = admitted.input {
-            return crate::harness_setup::live::execute_harness_add(
-                &context,
-                input,
-                &admitted.admission,
-                &deadline,
-            )
-            .await;
-        }
-        if let HostedInput::Operation(se_core::ops::AnyOp::DelegationSet(input)) = admitted.input {
-            return crate::delegation_config::execute(
-                &context,
-                input,
-                &admitted.admission,
-                &deadline,
-            )
-            .await;
-        }
-        if matches!(
-            &admitted.input,
-            HostedInput::Operation(se_core::ops::AnyOp::ConfigGet(input))
-                if input.key.starts_with("delegation.")
-        ) && let HostedInput::Operation(se_core::ops::AnyOp::ConfigGet(input)) = admitted.input
-        {
-            return crate::delegation_config::execute_read(
-                &context,
-                crate::delegation_config::HomeConfigRead::DelegationGet(input),
-                &admitted.admission,
-                &deadline,
-            )
-            .await;
-        }
-        if let HostedInput::Operation(se_core::ops::AnyOp::ConfigList(input)) = admitted.input {
-            return crate::delegation_config::execute_read(
-                &context,
-                crate::delegation_config::HomeConfigRead::List(input),
-                &admitted.admission,
-                &deadline,
-            )
-            .await;
-        }
-        if let HostedInput::Operation(se_core::ops::AnyOp::MessageWait(input)) = admitted.input {
-            return crate::http::mail::wait::execute(
-                &context,
-                input,
-                &admitted.admission,
-                &deadline,
-            )
-            .await;
-        }
         let mut admitted = admitted;
+        let is_outside_home = matches!(
+            admitted.input.as_op(),
+            Some(
+                se_core::ops::AnyOp::HarnessAdd(_)
+                    | se_core::ops::AnyOp::DelegationSet(_)
+                    | se_core::ops::AnyOp::ConfigList(_)
+                    | se_core::ops::AnyOp::MessageWait(_)
+            )
+        ) || matches!(
+            admitted.input.as_op(),
+            Some(se_core::ops::AnyOp::ConfigGet(input)) if input.key.starts_with("delegation.")
+        );
+        if is_outside_home && let HostedInput::Operation(op) = admitted.input {
+            return match *op {
+                se_core::ops::AnyOp::HarnessAdd(input) => {
+                    crate::harness_setup::live::execute_harness_add(
+                        &context,
+                        input,
+                        &admitted.admission,
+                        &deadline,
+                    )
+                    .await
+                }
+                se_core::ops::AnyOp::DelegationSet(input) => {
+                    crate::delegation_config::execute(
+                        &context,
+                        input,
+                        &admitted.admission,
+                        &deadline,
+                    )
+                    .await
+                }
+                se_core::ops::AnyOp::ConfigGet(input) => {
+                    crate::delegation_config::execute_read(
+                        &context,
+                        crate::delegation_config::HomeConfigRead::DelegationGet(input),
+                        &admitted.admission,
+                        &deadline,
+                    )
+                    .await
+                }
+                se_core::ops::AnyOp::ConfigList(input) => {
+                    crate::delegation_config::execute_read(
+                        &context,
+                        crate::delegation_config::HomeConfigRead::List(input),
+                        &admitted.admission,
+                        &deadline,
+                    )
+                    .await
+                }
+                se_core::ops::AnyOp::MessageWait(input) => {
+                    crate::http::mail::wait::execute(
+                        &context,
+                        input,
+                        &admitted.admission,
+                        &deadline,
+                    )
+                    .await
+                }
+                _ => Err(se_core::scope::unreadable(
+                    "hosted operation",
+                    "unexpected dispatch arm",
+                )),
+            };
+        }
         if let Some(updated) =
             crate::harness_setup::delegate_prep::prepare_for_call(&context, &admitted, &deadline)
                 .await?
@@ -136,7 +155,7 @@ pub(crate) async fn run(
     let mut admitted = admitted;
     #[cfg(feature = "remote")]
     if let Err(error) = super::remote::resume_mail(&context, &admitted, &deadline).await
-        && let HostedInput::Operation(operation) = &mut admitted.input
+        && let Some(operation) = admitted.input.as_op_mut()
     {
         match operation {
             se_core::ops::AnyOp::Resume(input) => input.source_failure = Some(error.into_body()),
@@ -147,10 +166,8 @@ pub(crate) async fn run(
         }
     }
     if matches!(
-        &admitted.input,
-        HostedInput::Operation(
-            se_core::ops::AnyOp::ProjectStatus(_) | se_core::ops::AnyOp::AgentShow(_)
-        )
+        admitted.input.as_op(),
+        Some(se_core::ops::AnyOp::ProjectStatus(_) | se_core::ops::AnyOp::AgentShow(_))
     ) && let se_store::Scope::Project(project) = &admitted.admission.scope
     {
         crate::external::lifecycle::reconcile_expired_on_execution(
@@ -195,6 +212,7 @@ pub(super) async fn finish(
         observations,
         kernel,
         admission,
+        terminal,
         operation,
         natural_key,
     } = planned;
@@ -231,7 +249,16 @@ pub(super) async fn finish(
             finish_import(context, input, admission, kernel, deadline, host_phases).await
         }
         OpStep::Custody(CustodyPlan::Initialize(input)) => {
-            finish_init(context, input, admission, kernel, deadline, host_phases).await
+            finish_init(
+                context,
+                input,
+                admission,
+                kernel,
+                terminal,
+                deadline,
+                host_phases,
+            )
+            .await
         }
         OpStep::Custody(CustodyPlan::Forget(input)) => {
             finish_forget(context, input, admission, deadline, host_phases).await
@@ -485,11 +512,13 @@ async fn finish_init(
     input: se_core::ops::ProjectInit,
     admission: Admission,
     kernel: Kernel,
+    terminal: HumanTerminal,
     deadline: Deadline,
     host_phases: se_core::ops::HostPhaseTimings,
 ) -> Result<ExecutedCall> {
     let (output, committed) =
-        super::project_init::execute(context, input, admission, kernel, &deadline).await?;
+        super::project_init::execute(context, input, admission, kernel, terminal, &deadline)
+            .await?;
     Ok(ExecutedCall {
         host_phases,
         output,
@@ -587,12 +616,12 @@ pub(super) fn plan(
         };
         match input {
             HostedInput::Operation(operation) => plan_operation(
-                operation,
+                *operation,
                 selections,
                 &mut cx,
                 PlanResources { atlas, status_home },
                 &kernel,
-                terminal,
+                terminal.clone(),
                 &admission,
             ),
             HostedInput::Capture(capture) => plan_capture(capture, selections, &mut cx),
@@ -614,6 +643,7 @@ pub(super) fn plan(
         observations,
         kernel,
         admission,
+        terminal,
         operation,
         natural_key,
     })

@@ -88,11 +88,61 @@ pub struct ProjectInit {
     /// What the first agent may do unattended; absent keeps its provider's profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<se_config::config_policy::Preset>,
+    /// Named permission profile for the initial agent only, without changing home defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Make the initial agent eligible for owner-approved external seat leases.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
+    /// Skip configuring provider MCP settings (`claude mcp add` / `codex mcp add`).
+    #[serde(default, skip_serializing_if = "ProviderMcpSetup::is_configure")]
+    pub no_provider_mcp: ProviderMcpSetup,
     #[serde(default)]
     pub launch: bool,
     #[serde(default)]
     pub adopt: bool,
     pub idempotency_key: IdempotencyKey,
+}
+/// Whether `se init` configures or skips provider MCP settings (`claude mcp add` / `codex mcp add`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProviderMcpSetup {
+    #[default]
+    Configure,
+    Skip,
+}
+impl ProviderMcpSetup {
+    pub fn from_skip(skip: bool) -> Self {
+        if skip { Self::Skip } else { Self::Configure }
+    }
+    pub fn is_configure(&self) -> bool {
+        matches!(self, Self::Configure)
+    }
+}
+impl Serialize for ProviderMcpSetup {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_bool(matches!(self, Self::Skip))
+    }
+}
+impl<'de> Deserialize<'de> for ProviderMcpSetup {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        bool::deserialize(d).map(Self::from_skip)
+    }
+}
+impl JsonSchema for ProviderMcpSetup {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ProviderMcpSetup".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": "boolean"})
+    }
+}
+impl ProjectInit {
+    /// Requested initial-agent permission profile from `--profile` or `--preset`.
+    pub fn requested_profile(&self) -> Option<&str> {
+        self.profile
+            .as_deref()
+            .or_else(|| self.preset.map(se_config::config_policy::Preset::name))
+    }
 }
 fn main_agent() -> String {
     "main".into()
@@ -254,6 +304,15 @@ impl Validate for ProjectInit {
         name("agent", &self.agent)?;
         if let Some(model) = &self.model {
             bounded("model", model, 128, false)?;
+        }
+        if let Some(profile) = &self.profile {
+            bounded("profile", profile, 64, false)?;
+            if self.preset.is_some_and(|preset| preset.name() != profile) {
+                return Err(SeError::invalid(
+                    "init profile",
+                    "either --preset (home default) or --profile (this agent only), not both",
+                ));
+            }
         }
         Ok(())
     }

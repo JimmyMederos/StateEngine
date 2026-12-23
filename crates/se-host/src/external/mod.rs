@@ -104,6 +104,8 @@ pub enum ExternalRequest {
     MailWait {
         project: Option<ProjectId>,
         agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
         after: Option<String>,
         timeout_ms: Option<u64>,
     },
@@ -112,6 +114,8 @@ pub enum ExternalRequest {
     SessionActivity {
         project: Option<ProjectId>,
         agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
         state: ActivityState,
     },
     /// Owner lists live pending tool-approval requests across running agents.

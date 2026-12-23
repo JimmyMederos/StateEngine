@@ -52,6 +52,7 @@ pub(crate) enum ExternalCall {
     SessionActivity {
         lease: crate::external::ActiveLease,
         state: crate::external::ActivityState,
+        session_pinned: bool,
     },
     ToolApprovalList {
         project: Option<ProjectId>,
@@ -368,53 +369,37 @@ impl AdmissionContext {
                 ExternalRequest::MailWait {
                     project,
                     agent,
+                    session_id,
                     after,
                     timeout_ms,
-                } => self.admit_mail_wait(&mut pin, caller, project, agent, after, timeout_ms),
+                } => self.admit_mail_wait(
+                    &mut pin,
+                    caller,
+                    owner::MailWaitInput {
+                        project,
+                        agent,
+                        expected_session_id: session_id,
+                        after,
+                        timeout_ms,
+                    },
+                ),
                 ExternalRequest::SessionActivity {
                     project,
                     agent,
+                    session_id,
                     state,
-                } => self
-                    .admit_session_activity(&mut pin, caller, project, agent)
-                    .map(|lease| ExternalCall::SessionActivity { lease, state }),
-                ExternalRequest::ToolApprovalList { project } => {
-                    require_owner("approval.list")?;
-                    let chief_home = match project {
-                        Some(_) => self.coordination_home(&mut pin)?,
-                        None => None,
-                    };
-                    Ok(ExternalCall::ToolApprovalList {
-                        project,
-                        chief_home,
-                    })
-                }
-                ExternalRequest::ToolApprovalDecide {
-                    project,
-                    target,
-                    approve,
-                    reason,
-                    exact_id,
                 } => {
-                    require_owner(if approve {
-                        "approval.approve"
-                    } else {
-                        "approval.deny"
-                    })?;
-                    let chief_home = match project {
-                        Some(_) if !target.starts_with("apr_") => {
-                            self.coordination_home(&mut pin)?
-                        }
-                        _ => None,
-                    };
-                    Ok(ExternalCall::ToolApprovalDecide {
-                        project,
-                        chief_home,
-                        target,
-                        exact_id,
-                        approve,
-                        reason,
-                    })
+                    let session_pinned = session_id.is_some();
+                    self.admit_session_activity(&mut pin, caller, project, agent, session_id)
+                        .map(|lease| ExternalCall::SessionActivity {
+                            lease,
+                            state,
+                            session_pinned,
+                        })
+                }
+                req @ (ExternalRequest::ToolApprovalList { .. }
+                | ExternalRequest::ToolApprovalDecide { .. }) => {
+                    self.admit_tool_approval(&mut pin, caller, req)
                 }
             }
         })();
@@ -496,11 +481,15 @@ impl AdmissionContext {
         &self,
         pin: &mut owner::AdmissionPin,
         (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
-        project: Option<ProjectId>,
-        agent: Option<String>,
-        after: Option<String>,
-        timeout_ms: Option<u64>,
+        input: owner::MailWaitInput,
     ) -> Result<ExternalCall> {
+        let owner::MailWaitInput {
+            project,
+            agent,
+            expected_session_id,
+            after,
+            timeout_ms,
+        } = input;
         if matches!(
             connection,
             PresentedAuthority::ExternalSession(_) | PresentedAuthority::ExternalClaim(_)
@@ -529,11 +518,17 @@ impl AdmissionContext {
                 let secret = Arc::new(se_types::Secret::new(secret.expose().to_vec())?);
                 let admission = self.external_session(owner::pinned(pin)?, peer, &secret)?;
                 check_bound_project(&admission, project.as_ref())?;
+                owner::check_bound_session(
+                    "mail_wait",
+                    expected_session_id.as_ref(),
+                    admission.session.as_ref(),
+                )?;
                 Ok(ExternalCall::MailWait {
                     principal: WaitPrincipal::Credential {
                         secret,
                         purpose: EXTERNAL_SESSION_CAPABILITY,
                         external_peer: Some(ExternalPeerIdentity::from_peer(peer)),
+                        expected_session: expected_session_id,
                     },
                     after,
                     timeout_ms,
@@ -543,49 +538,33 @@ impl AdmissionContext {
                 let secret = Arc::new(se_types::Secret::new(secret.expose().to_vec())?);
                 let admission = self.managed_session(owner::pinned(pin)?, peer, &secret)?;
                 check_bound_project(&admission, project.as_ref())?;
+                owner::check_bound_session(
+                    "mail_wait",
+                    expected_session_id.as_ref(),
+                    admission.session.as_ref(),
+                )?;
                 Ok(ExternalCall::MailWait {
                     principal: WaitPrincipal::Credential {
                         secret,
                         purpose: SESSION_CAPABILITY,
                         external_peer: None,
+                        expected_session: expected_session_id,
                     },
                     after,
                     timeout_ms,
                 })
             }
-            PresentedAuthority::OwnerProof { .. } => {
-                let (project, agent) = self.owner_seat(
-                    pin,
-                    (peer, connection, override_authority, grant, presence),
-                    "msg.wait",
+            PresentedAuthority::OwnerProof { .. } => self.owner_mail_wait(
+                pin,
+                (peer, connection, override_authority, grant, presence),
+                owner::OwnerMailWait {
                     project,
                     agent,
-                )?;
-                let now_us = super::super::start::now_unix_micros()?;
-                // A connected seat keeps its reported turn gating; without a
-                // lease the Owner waits on the seat's inbox directly.
-                Ok(
-                    match self.external.active_lease(&project, &agent, now_us)? {
-                        Some(lease) => ExternalCall::MailWait {
-                            principal: WaitPrincipal::OwnerForExternal {
-                                project: lease.project_id,
-                                agent: lease.agent_id,
-                                session_id: lease.session_id,
-                                credential_id: lease.credential_id,
-                                lease_generation: lease.lease_generation,
-                            },
-                            after,
-                            timeout_ms,
-                        },
-                        None => ExternalCall::SeatMailWait {
-                            project,
-                            agent,
-                            after,
-                            timeout_ms,
-                        },
-                    },
-                )
-            }
+                    expected_session_id,
+                    after,
+                    timeout_ms,
+                },
+            ),
             _ => Err(SeError::invalid(
                 "mail wait authority",
                 "an active external seat capability, managed session capability, or owner terminal with `--as <agent>`",
@@ -631,6 +610,7 @@ impl AdmissionContext {
         (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
         project: Option<ProjectId>,
         agent: Option<String>,
+        expected_session_id: Option<SessionId>,
     ) -> Result<crate::external::ActiveLease> {
         match (override_authority, connection) {
             (
@@ -659,10 +639,17 @@ impl AdmissionContext {
                     ));
                 };
                 let now_us = super::super::start::now_unix_micros()?;
-                self.external
+                let lease = self
+                    .external
                     .active_lease(project, agent, now_us)?
                     .filter(|lease| lease.session_id == *session)
-                    .ok_or_else(crate::external::inactive_seat)
+                    .ok_or_else(crate::external::inactive_seat)?;
+                owner::check_bound_session(
+                    "session_activity",
+                    expected_session_id.as_ref(),
+                    Some(&lease.session_id),
+                )?;
+                Ok(lease)
             }
             (_, PresentedAuthority::Session(_)) | (Some(PresentedAuthority::Session(_)), _) => {
                 Err(SeError::invalid(
@@ -676,6 +663,7 @@ impl AdmissionContext {
                 "session.activity",
                 project,
                 agent,
+                expected_session_id.as_ref(),
             ),
         }
     }

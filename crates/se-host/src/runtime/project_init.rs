@@ -63,53 +63,66 @@ where
         .await
 }
 
+struct InitEnv<'a> {
+    context: &'a ExecutionContext,
+    admission: &'a Admission,
+    terminal: &'a HumanTerminal,
+    deadline: &'a Deadline,
+}
+
 async fn run_kernel_op(
-    context: &ExecutionContext,
-    admission: &Admission,
+    env: &InitEnv<'_>,
     op_name: &'static str,
     op: AnyOp,
     config: ConfigFile,
-    deadline: &Deadline,
     progress: &mut InitProgress,
 ) -> Result<AnyOutput> {
-    let planned = with_snapshot(context, admission, deadline, move |snap, admission| {
-        let plan_kernel = Kernel::new(allocate_facts()?)?.with_configuration(config)?;
-        let terminal = HumanTerminal::Refused {
-            reason: "setup updates safe saved state without claiming human presence".into(),
-        };
-        match plan_kernel.plan(
-            op,
-            &mut Cx {
-                read: snap,
-                admission,
-            },
-            &terminal,
-        )? {
-            OpStep::Complete(output) => Ok(Ok(output)),
-            OpStep::Commit { batch, then } => Ok(Err((batch, then, plan_kernel))),
-            _ => Err(scope::unreadable(
-                op_name,
-                "setup operation did not return a commit plan",
-            )),
-        }
-    })
+    let terminal = env.terminal.clone();
+    let planned = with_snapshot(
+        env.context,
+        env.admission,
+        env.deadline,
+        move |snap, admission| {
+            let plan_kernel = Kernel::new(allocate_facts()?)?.with_configuration(config)?;
+            match plan_kernel.plan(
+                op,
+                &mut Cx {
+                    read: snap,
+                    admission,
+                },
+                &terminal,
+            )? {
+                OpStep::Complete(output) => Ok(Ok(output)),
+                OpStep::Commit { batch, then } => Ok(Err((batch, then, plan_kernel))),
+                _ => Err(scope::unreadable(
+                    op_name,
+                    "setup operation did not return a commit plan",
+                )),
+            }
+        },
+    )
     .await?;
     match planned {
         Ok(output) => Ok(output),
         Err((batch, then, plan_kernel)) => {
             let identity = write_identity(&batch, op_name);
-            let receipt = submit::submit(context, batch, &identity, deadline).await?;
+            let receipt = submit::submit(env.context, batch, &identity, env.deadline).await?;
             progress.events.extend(receipt.events.iter().cloned());
-            with_snapshot(context, admission, deadline, move |snap, admission| {
-                plan_kernel.committed(
-                    then,
-                    receipt,
-                    &mut Cx {
-                        read: snap,
-                        admission,
-                    },
-                )
-            })
+            with_snapshot(
+                env.context,
+                env.admission,
+                env.deadline,
+                move |snap, admission| {
+                    plan_kernel.committed(
+                        then,
+                        receipt,
+                        &mut Cx {
+                            read: snap,
+                            admission,
+                        },
+                    )
+                },
+            )
             .await
         }
     }
@@ -311,28 +324,25 @@ async fn ensure_project_owner(
 }
 
 async fn ensure_initial_agent(
-    context: &ExecutionContext,
-    project_admission: &Admission,
+    env: &InitEnv<'_>,
     input: &ProjectInit,
     configuration: &ConfigFile,
-    deadline: &Deadline,
     progress: &mut InitProgress,
 ) -> Result<(AgentId, bool)> {
     let name = input.agent.clone();
-    if let Some(existing) = with_snapshot(context, project_admission, deadline, move |snap, _| {
-        project::find_saved_agent(snap, &name)
-    })
-    .await?
+    if let Some(existing) =
+        with_snapshot(env.context, env.admission, env.deadline, move |snap, _| {
+            project::find_saved_agent(snap, &name)
+        })
+        .await?
     {
         return Ok((existing, false));
     }
     let output = run_kernel_op(
-        context,
-        project_admission,
+        env,
         "agent.create",
         project::initial_agent_op(input)?,
         configuration.clone(),
-        deadline,
         progress,
     )
     .await?;
@@ -554,23 +564,24 @@ fn live_profile_clause(
 }
 
 async fn sync_initial_agent_profile(
-    context: &ExecutionContext,
-    project_admission: &Admission,
+    env: &InitEnv<'_>,
     input: &ProjectInit,
     row: se_core::ops::AgentRow,
     configuration: &ConfigFile,
-    deadline: &Deadline,
     progress: &mut InitProgress,
 ) -> Result<(se_core::ops::AgentRow, bool)> {
-    let Some(preset) = input.preset else {
+    let Some(target_profile) = input.requested_profile() else {
         return Ok((row, false));
     };
-    let row_check = row.clone();
-    let config_check = configuration.clone();
+    let (row_check, config_check, check_profile) = (
+        row.clone(),
+        configuration.clone(),
+        target_profile.to_owned(),
+    );
     let needs_sync = with_snapshot(
-        context,
-        project_admission,
-        deadline,
+        env.context,
+        env.admission,
+        env.deadline,
         move |snap, admission| {
             project::agent_profile_needs_sync(
                 &mut Cx {
@@ -579,7 +590,7 @@ async fn sync_initial_agent_profile(
                 },
                 &config_check,
                 &row_check,
-                preset,
+                &check_profile,
             )
         },
     )
@@ -587,25 +598,14 @@ async fn sync_initial_agent_profile(
     if !needs_sync {
         return Ok((row, false));
     }
-    let op = project::initial_agent_profile_op(&row.id, input, preset)?;
-    match run_kernel_op(
-        context,
-        project_admission,
-        "config.set",
-        op,
-        configuration.clone(),
-        deadline,
-        progress,
-    )
-    .await?
-    {
+    let op = project::initial_agent_profile_op(&row.id, input, target_profile)?;
+    match run_kernel_op(env, "config.set", op, configuration.clone(), progress).await? {
         AnyOutput::ConfigSet(_) => {
-            let active = active_session_profile(context, project_admission, &row.id);
-            let note = live_profile_clause(&active, preset.name(), true).unwrap_or_default();
+            let active = active_session_profile(env.context, env.admission, &row.id);
+            let note = live_profile_clause(&active, target_profile, true).unwrap_or_default();
             progress.changed.push(format!(
                 "updated {} permission profile to {}{note}",
-                row.name,
-                preset.name()
+                row.name, target_profile
             ));
         }
         _ => {
@@ -617,9 +617,9 @@ async fn sync_initial_agent_profile(
     }
     let agent_id = row.id.clone();
     let updated = with_snapshot(
-        context,
-        project_admission,
-        deadline,
+        env.context,
+        env.admission,
+        env.deadline,
         move |snap, admission| {
             project::read_saved_agent(
                 &mut Cx {
@@ -635,30 +635,19 @@ async fn sync_initial_agent_profile(
 }
 
 async fn sync_and_warn_preset(
-    context: &ExecutionContext,
-    project_admission: &Admission,
+    env: &InitEnv<'_>,
     input: &ProjectInit,
     (row, agent_created): (se_core::ops::AgentRow, bool),
     configuration: &ConfigFile,
-    deadline: &Deadline,
     progress: &mut InitProgress,
 ) -> Result<se_core::ops::AgentRow> {
     let (row, synced) = if agent_created {
         (row, false)
     } else {
-        sync_initial_agent_profile(
-            context,
-            project_admission,
-            input,
-            row,
-            configuration,
-            deadline,
-            progress,
-        )
-        .await?
+        sync_initial_agent_profile(env, input, row, configuration, progress).await?
     };
     if !agent_created && !synced {
-        let active = active_session_profile(context, project_admission, &row.id);
+        let active = active_session_profile(env.context, env.admission, &row.id);
         if let Some(note) = live_profile_clause(&active, &row.profile, false) {
             progress.changed.push(format!(
                 "note: {} permission profile is {}{note}",
@@ -667,12 +656,11 @@ async fn sync_and_warn_preset(
         }
     }
     if let Some(preset) = input.preset {
-        let updated = row.id.clone();
-        let config_for_warn = configuration.clone();
+        let (updated, config_for_warn) = (row.id.clone(), configuration.clone());
         if let Some(warning) = with_snapshot(
-            context,
-            project_admission,
-            deadline,
+            env.context,
+            env.admission,
+            env.deadline,
             move |snap, admission| {
                 project::other_agent_profile_warning(
                     &mut Cx {
@@ -718,13 +706,16 @@ fn require_registry_owner(admission: &Admission) -> Result<HumanId> {
 
 pub(super) async fn execute(
     context: ExecutionContext,
-    input: ProjectInit,
+    mut input: ProjectInit,
     admission: Admission,
     kernel: Kernel,
+    terminal: HumanTerminal,
     deadline: &Deadline,
 ) -> Result<(AnyOutput, Option<CommittedWrite>)> {
     let human = require_registry_owner(&admission)?;
     input.validate()?;
+    let base_config = kernel.configuration().cloned().unwrap_or_default();
+    crate::harness_setup::preset::normalize_init_harness(&base_config, &mut input)?;
     let (root, repo_path, project_name) = resolve_root_and_name(&input)?;
     let mut progress = InitProgress::default();
     let target = InitTarget {
@@ -764,16 +755,16 @@ pub(super) async fn execute(
     )
     .await
     .map_err(|err| progress.wrap_error(err, Some(&id), &input.idempotency_key))?;
-    let (agent_id, agent_created) = ensure_initial_agent(
-        &context,
-        &project_admission,
-        &input,
-        &configuration,
+    let env = InitEnv {
+        context: &context,
+        admission: &project_admission,
+        terminal: &terminal,
         deadline,
-        &mut progress,
-    )
-    .await
-    .map_err(|err| progress.wrap_error(err, Some(&id), &input.idempotency_key))?;
+    };
+    let (agent_id, agent_created) =
+        ensure_initial_agent(&env, &input, &configuration, &mut progress)
+            .await
+            .map_err(|err| progress.wrap_error(err, Some(&id), &input.idempotency_key))?;
     let (metadata, project_name, row) =
         read_final_state(&context, &project_admission, &id, &agent_id, deadline)
             .await
@@ -781,12 +772,10 @@ pub(super) async fn execute(
     project::verify_saved_agent(&row, &input)
         .map_err(|err| progress.wrap_error(err, Some(&id), &input.idempotency_key))?;
     let row = sync_and_warn_preset(
-        &context,
-        &project_admission,
+        &env,
         &input,
         (row, agent_created),
         &configuration,
-        deadline,
         &mut progress,
     )
     .await

@@ -81,12 +81,35 @@ fn ensure_preset_blocking(
     Ok((observed, changed))
 }
 
+/// Normalize `input.harness` and `input.provider` through `harness_selection::resolve`
+/// (with catalog preview for unconfigured ACP descriptors) before checking existing
+/// agents or creating the initial agent, matching `se init` CLI behavior.
+pub(crate) fn normalize_init_harness(
+    configuration: &ConfigFile,
+    input: &mut se_core::ops::ProjectInit,
+) -> Result<()> {
+    let Some(name) = input.harness.as_deref() else {
+        return Ok(());
+    };
+    let is_builtin = Provider::from_id(name).is_some_and(|p| p.registration().selectable);
+    let mut preview = configuration.clone();
+    if !is_builtin
+        && let Some(with_harness) = se_core::ops::agent::preview_catalog_harness(&preview, name)?
+    {
+        preview = with_harness;
+    }
+    let binding = se_core::harness_selection::resolve(&preview, input.provider, Some(name))?;
+    input.provider = Some(binding.provider);
+    input.harness = binding.harness;
+    Ok(())
+}
+
 pub(crate) fn preview_preset_and_harness(
     configuration: &ConfigFile,
     input: &se_core::ops::ProjectInit,
 ) -> Result<()> {
-    let profile = match input.preset {
-        Some(preset) => preset.name(),
+    let profile = match input.requested_profile() {
+        Some(profile) => profile,
         None if input.harness.is_some() => configuration.providers.acp.profile.as_str(),
         None => return Ok(()),
     };
@@ -96,7 +119,7 @@ pub(crate) fn preview_preset_and_harness(
     } else {
         project::ensure_builtin_profiles(&mut preview);
     }
-    if let Some(name) = input.harness.as_deref() {
+    let resolved_provider = if let Some(name) = input.harness.as_deref() {
         let is_builtin = Provider::from_id(name).is_some_and(|p| p.registration().selectable);
         if !is_builtin
             && let Some(with_harness) =
@@ -112,8 +135,16 @@ pub(crate) fn preview_preset_and_harness(
                 .or(preview.acp.harness.as_deref());
             preview.acp_settings(harness, profile)?;
         }
-    } else if input.provider == Some(Provider::Acp) {
-        preview.acp_settings(preview.acp.harness.as_deref(), profile)?;
+        binding.provider
+    } else {
+        let provider = input.provider.unwrap_or(preview.launch.provider);
+        if input.provider == Some(Provider::Acp) {
+            preview.acp_settings(preview.acp.harness.as_deref(), profile)?;
+        }
+        provider
+    };
+    if let Some(requested) = input.profile.as_deref() {
+        preview.resolve_profile(requested, resolved_provider, true)?;
     }
     Ok(())
 }

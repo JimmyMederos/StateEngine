@@ -11,8 +11,22 @@ use se_store::{Admission, SqliteClient, SqliteReader};
 use std::sync::Arc;
 
 pub enum HostedInput {
-    Operation(AnyOp),
+    Operation(Box<AnyOp>),
     Capture(Box<TrustedCapture>),
+}
+impl HostedInput {
+    pub fn as_op(&self) -> Option<&AnyOp> {
+        match self {
+            Self::Operation(op) => Some(op),
+            Self::Capture(_) => None,
+        }
+    }
+    pub fn as_op_mut(&mut self) -> Option<&mut AnyOp> {
+        match self {
+            Self::Operation(op) => Some(op),
+            Self::Capture(_) => None,
+        }
+    }
 }
 /// Only the host's pinned-source consumer constructs this input; there is no
 /// wire Deserialize or public tool argument that can supply its trusted facts.

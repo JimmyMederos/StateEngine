@@ -179,34 +179,10 @@ pub(super) fn decode(
         }),
         "chief.show" => AnyOp::ChiefShow(ChiefShow {}),
         "chief.status" => AnyOp::ChiefStatus(ChiefStatus {}),
-        "chief.launch" | "chief.resume" => {
-            let launch = AgentLaunch {
-                target_agent_id: None,
-                resume: (name == "chief.resume")
-                    .then(|| {
-                        se_types::ResumeSelection::from_cli(Some(
-                            text(m, "session").unwrap_or_else(|| "latest".into()),
-                        ))
-                    })
-                    .transpose()?
-                    .flatten(),
-                model: None,
-                task: (name == "chief.launch").then(|| text(m, "task")).flatten(),
-                detach: flag(m, "detach"),
-                override_live: flag(m, "override_live"),
-                force_selection: None,
-                idempotency_key: key()?,
-                owner_agent: None,
-                owner_provider: None,
-            };
-            if name == "chief.launch" {
-                AnyOp::ChiefLaunch(ChiefLaunch(launch))
-            } else {
-                AnyOp::ChiefResume(ChiefResume(launch))
-            }
-        }
+        "chief.launch" | "chief.resume" => decode_launch(name, m, key)?,
         "chief.stop" => AnyOp::ChiefStop(ChiefStop(AgentStop {
             target_agent_id: None,
+            expected_session_id: None,
             idempotency_key: key()?,
             owner_agent: None,
             all: false,
@@ -264,5 +240,39 @@ pub(super) fn decode(
             chief: None,
         }),
         _ => return Err(unknown(name)),
+    })
+}
+
+fn decode_launch(
+    name: &str,
+    m: &ArgMatches,
+    key: &impl Fn() -> Result<IdempotencyKey>,
+) -> Result<AnyOp> {
+    let launch = AgentLaunch {
+        target_agent_id: None,
+        resume: (name == "chief.resume")
+            .then(|| {
+                se_types::ResumeSelection::from_cli(Some(
+                    text(m, "session").unwrap_or_else(|| "latest".into()),
+                ))
+            })
+            .transpose()?
+            .flatten(),
+        model: None,
+        task: (name == "chief.launch").then(|| text(m, "task")).flatten(),
+        detach: flag(m, "detach"),
+        override_live: flag(m, "override_live"),
+        force_selection: None,
+        expected_harness: None,
+        expected_model: None,
+        expected_profile: None,
+        idempotency_key: key()?,
+        owner_agent: None,
+        owner_provider: None,
+    };
+    Ok(if name == "chief.launch" {
+        AnyOp::ChiefLaunch(ChiefLaunch(launch))
+    } else {
+        AnyOp::ChiefResume(ChiefResume(launch))
     })
 }

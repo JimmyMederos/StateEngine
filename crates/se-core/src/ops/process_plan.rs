@@ -193,6 +193,9 @@ pub fn launch<R: Snapshot>(
     let cwd = working_folder(ephemeral.as_ref(), root);
     let owner_seat = launches_owner_seat(configuration, &control, &saved, &owner, cx)?;
     let (mut profile, provider) = saved_profile(&mut input, &control, saved)?;
+    if !replayed {
+        input.check_expected_settings(&profile, provider, configuration)?;
+    }
     let parent_profile = if !owner_seat {
         recheck_delegated_launch(
             &cx.admission.actor,

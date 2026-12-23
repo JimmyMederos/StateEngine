@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct AgentStop {
     pub target_agent_id: Option<AgentId>,
+    /// Refuse the stop with `state-conflict` unless this exact session is the target's session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_id: Option<SessionId>,
     pub idempotency_key: IdempotencyKey,
     #[serde(skip)]
     #[schemars(skip)]
@@ -32,11 +35,14 @@ impl Validate for AgentStop {
             bounded("agent selector", value, 512, false)?;
         }
         if self.all
-            && (self.release || self.owner_agent.is_some() || self.target_agent_id.is_some())
+            && (self.release
+                || self.owner_agent.is_some()
+                || self.target_agent_id.is_some()
+                || self.expected_session_id.is_some())
         {
             return Err(SeError::invalid(
                 "stop selection",
-                "one target, or --all without --release",
+                "one target, or --all without --release or --expected-session",
             ));
         }
         Ok(())

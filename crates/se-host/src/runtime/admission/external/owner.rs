@@ -12,8 +12,50 @@ pub(super) fn pinned(pin: &mut AdmissionPin) -> Result<&mut se_store::ReadPhase>
     pin.as_mut().ok_or_else(consumed)
 }
 
+pub(super) struct MailWaitInput {
+    pub project: Option<ProjectId>,
+    pub agent: Option<String>,
+    pub expected_session_id: Option<SessionId>,
+    pub after: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
+
+pub(super) struct OwnerMailWait {
+    pub project: Option<ProjectId>,
+    pub agent: Option<String>,
+    pub expected_session_id: Option<SessionId>,
+    pub after: Option<se_types::Cursor>,
+    pub timeout_ms: u64,
+}
+
 fn consumed() -> SeError {
     se_core::scope::unreadable("external admission pin", "already consumed")
+}
+
+pub(super) fn session_precondition_conflict(op: &str, reason: &str) -> SeError {
+    SeError::new(se_types::Detail::StateConflict(
+        se_types::details::StateConflict {
+            subject: op.into(),
+            reason: reason.into(),
+            next_step: "Inspect the agent's active external seat (`external.list` or `agent.show`) to obtain its current session_id before retrying.".into(),
+        },
+    ))
+}
+
+pub(super) fn check_bound_session(
+    op: &str,
+    expected: Option<&SessionId>,
+    actual: Option<&SessionId>,
+) -> Result<()> {
+    if let Some(expected) = expected
+        && actual != Some(expected)
+    {
+        return Err(session_precondition_conflict(
+            op,
+            "the active session differs from the requested session_id",
+        ));
+    }
+    Ok(())
 }
 
 impl AdmissionContext {
@@ -25,12 +67,73 @@ impl AdmissionContext {
         op: &str,
         project: Option<ProjectId>,
         agent: Option<String>,
+        expected_session_id: Option<&SessionId>,
     ) -> Result<crate::external::ActiveLease> {
         let (project, agent) = self.owner_seat(pin, caller, op, project, agent)?;
         let now_us = super::super::start::now_unix_micros()?;
-        self.external
-            .active_lease(&project, &agent, now_us)?
-            .ok_or_else(crate::external::inactive_seat)
+        match self.external.active_lease(&project, &agent, now_us)? {
+            Some(lease) => {
+                check_bound_session(
+                    "session_activity",
+                    expected_session_id,
+                    Some(&lease.session_id),
+                )?;
+                Ok(lease)
+            }
+            None if expected_session_id.is_some() => Err(session_precondition_conflict(
+                "session_activity",
+                "no active external session matches the requested session_id",
+            )),
+            None => Err(crate::external::inactive_seat()),
+        }
+    }
+
+    /// Owner-authenticated `mail_wait` targeting an external seat.
+    pub(super) fn owner_mail_wait(
+        &self,
+        pin: &mut AdmissionPin,
+        caller: OwnerCaller<'_>,
+        input: OwnerMailWait,
+    ) -> Result<ExternalCall> {
+        let OwnerMailWait {
+            project,
+            agent,
+            expected_session_id,
+            after,
+            timeout_ms,
+        } = input;
+        let (project, agent) = self.owner_seat(pin, caller, "msg.wait", project, agent)?;
+        let now_us = super::super::start::now_unix_micros()?;
+        match self.external.active_lease(&project, &agent, now_us)? {
+            Some(lease) => {
+                check_bound_session(
+                    "mail_wait",
+                    expected_session_id.as_ref(),
+                    Some(&lease.session_id),
+                )?;
+                Ok(ExternalCall::MailWait {
+                    principal: WaitPrincipal::OwnerForExternal {
+                        project: lease.project_id,
+                        agent: lease.agent_id,
+                        session_id: lease.session_id,
+                        credential_id: lease.credential_id,
+                        lease_generation: lease.lease_generation,
+                    },
+                    after,
+                    timeout_ms,
+                })
+            }
+            None if expected_session_id.is_some() => Err(session_precondition_conflict(
+                "mail_wait",
+                "no active external session matches the requested session_id",
+            )),
+            None => Ok(ExternalCall::SeatMailWait {
+                project,
+                agent,
+                after,
+                timeout_ms,
+            }),
+        }
     }
 
     /// The external seat an Owner names with `--as <agent>`: the same Owner
@@ -64,6 +167,57 @@ impl AdmissionContext {
             true,
         )?;
         Ok((project, agent_id))
+    }
+
+    pub(super) fn admit_tool_approval(
+        &self,
+        pin: &mut AdmissionPin,
+        caller: OwnerCaller<'_>,
+        request: ExternalRequest,
+    ) -> Result<ExternalCall> {
+        match request {
+            ExternalRequest::ToolApprovalList { project } => {
+                self.require_external_owner(pinned(pin)?, caller, "approval.list")?;
+                let chief_home = match project {
+                    Some(_) => self.coordination_home(pin)?,
+                    None => None,
+                };
+                Ok(ExternalCall::ToolApprovalList {
+                    project,
+                    chief_home,
+                })
+            }
+            ExternalRequest::ToolApprovalDecide {
+                project,
+                target,
+                approve,
+                reason,
+                exact_id,
+            } => {
+                let op = if approve {
+                    "approval.approve"
+                } else {
+                    "approval.deny"
+                };
+                self.require_external_owner(pinned(pin)?, caller, op)?;
+                let chief_home = match project {
+                    Some(_) if !target.starts_with("apr_") => self.coordination_home(pin)?,
+                    _ => None,
+                };
+                Ok(ExternalCall::ToolApprovalDecide {
+                    project,
+                    chief_home,
+                    target,
+                    exact_id,
+                    approve,
+                    reason,
+                })
+            }
+            _ => Err(SeError::invalid(
+                "approval request",
+                "a tool approval request",
+            )),
+        }
     }
 
     /// The coordination home: its Chief of Staff seat is never addressed with

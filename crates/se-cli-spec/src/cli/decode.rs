@@ -200,12 +200,22 @@ fn decode_agent(
             detach: flag(m, "detach"),
             override_live: flag(m, "override_live"),
             force_selection: None,
+            expected_harness: None,
+            expected_model: None,
+            expected_profile: None,
             idempotency_key: key()?,
             owner_agent: text(m, "agent"),
             owner_provider: common.selections.launch_provider,
         }),
         "agent.stop" => AnyOp::AgentStop(AgentStop {
             target_agent_id: None,
+            expected_session_id: text(m, "expected_session")
+                .map(|value| {
+                    value
+                        .parse()
+                        .map_err(|_| SeError::invalid("expected-session", "a canonical session ID"))
+                })
+                .transpose()?,
             idempotency_key: key()?,
             owner_agent: if flag(m, "all") {
                 None
@@ -348,6 +358,9 @@ fn decode_project(
                         .map_err(|_| SeError::invalid("preset", "locked, default or full"))
                 })
                 .transpose()?,
+            profile: text(m, "profile"),
+            external: flag(m, "external"),
+            no_provider_mcp: ProviderMcpSetup::from_skip(flag(m, "no_provider_mcp")),
             launch: flag(m, "launch"),
             adopt: flag(m, "adopt"),
             idempotency_key: key()?,

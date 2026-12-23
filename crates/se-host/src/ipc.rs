@@ -95,6 +95,15 @@ pub const CAPABILITY_TOOL_APPROVALS: &str = "tool_approvals";
 /// without its own action is incomplete, approvals carry `grant`, and
 /// `tool_approval_decide` accepts `exact_id`.
 pub const CAPABILITY_TOOL_APPROVALS_BOUND: &str = "tool_approvals.bound";
+/// The host resolves built-in harness names on `project.init` and accepts per-agent
+/// `profile`, `external`, and `no_provider_mcp`.
+pub const CAPABILITY_PROJECT_INIT_OPTIONS: &str = "project.init_options";
+/// The host accepts `config.set` and `config.get` for `agent.<AGENT>.external`.
+pub const CAPABILITY_AGENT_EXTERNAL_CONFIG: &str = "agent.external_config";
+/// The host enforces optimistic-concurrency preconditions (`expected_session_id` on
+/// `agent.stop`, `expected_harness`/`expected_model`/`expected_profile` on `agent.launch`,
+/// and `session_id` on external `session_activity` and `mail_wait`).
+pub const CAPABILITY_SESSION_PRECONDITIONS: &str = "session.preconditions";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
@@ -102,6 +111,9 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_SESSION_ACTIVITY,
     CAPABILITY_TOOL_APPROVALS,
     CAPABILITY_TOOL_APPROVALS_BOUND,
+    CAPABILITY_PROJECT_INIT_OPTIONS,
+    CAPABILITY_AGENT_EXTERNAL_CONFIG,
+    CAPABILITY_SESSION_PRECONDITIONS,
 ];
 
 pub struct ClientHello {

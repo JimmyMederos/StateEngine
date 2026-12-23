@@ -127,9 +127,11 @@ pub(crate) async fn execute(
             };
             execute_tool_approval_decide(router, decision, deadline).await
         }
-        ExternalCall::SessionActivity { lease, state } => {
-            execute_session_activity(router, lease, state)
-        }
+        ExternalCall::SessionActivity {
+            lease,
+            state,
+            session_pinned,
+        } => execute_session_activity(router, lease, state, session_pinned),
     }
 }
 
@@ -157,13 +159,26 @@ fn execute_session_activity(
     router: &HostedRouter,
     lease: ActiveLease,
     state: ActivityState,
+    session_pinned: bool,
 ) -> Result<DispatchOutput> {
     let now_us = crate::runtime::start::now_unix_micros()?;
     let previous = router
         .execution
         .external
         .report_activity(&lease, state, now_us)?
-        .ok_or_else(inactive_seat)?;
+        .ok_or_else(|| {
+            if session_pinned {
+                SeError::new(se_types::Detail::StateConflict(
+                    se_types::details::StateConflict {
+                        subject: "session_activity".into(),
+                        reason: "the active external session changed or ended before activity was recorded".into(),
+                        next_step: "Inspect the agent's active external seat (`external.list` or `agent.show`) to obtain its current session_id before retrying.".into(),
+                    },
+                ))
+            } else {
+                inactive_seat()
+            }
+        })?;
     Ok(DispatchOutput::plain(encode(
         "se.session-activity/v1",
         &ExternalSessionActivityOutput {

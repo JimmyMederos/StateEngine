@@ -121,6 +121,7 @@ pub fn plan_stop<R: Snapshot>(
     Ok(StopPlan {
         input: AgentStop {
             target_agent_id: Some(input.target.agent),
+            expected_session_id: None,
             idempotency_key,
             owner_agent: None,
             all: false,

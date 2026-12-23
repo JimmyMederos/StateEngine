@@ -89,7 +89,7 @@ impl LaunchCoordinator {
                     &fence,
                     deadline,
                 )
-                .await,
+                .await?,
             );
         }
         let complete = selection_failures.is_empty()
@@ -181,8 +181,9 @@ impl LaunchCoordinator {
         admission: Admission,
         fence: &crate::runtime::store::StopFence,
         deadline: &Deadline,
-    ) -> AgentStopResult {
+    ) -> Result<AgentStopResult> {
         let expected = target.expected.clone();
+        let expected_session_id = target.expected_session_id.clone();
         let retained = self.stop_job(&target);
         let mut row = empty_row(target, &self.options.home);
         let mut external = Vec::new();
@@ -191,6 +192,9 @@ impl LaunchCoordinator {
             // independent targets selected by --all.
             let agent=row.target.agent.id.clone();
             let current=self.store.read(admission.clone(),deadline,move |cx| se_core::scope::require_present(cx.read.control_target(agent).map_err(|e|se_core::store_error::store_error(&e))?,"current stop control","Restore the current create grant or use the owner's terminal.")).await?;
+            if let Some(expected_session) = &expected_session_id {
+                se_core::ops::stop_plan::check_expected_session(expected_session, &current)?;
+            }
             // A job for the recorded lifecycle whose own stop is not complete still
             // owns cleanup or capture: keep its witness and report it, never supersession.
             let unsettled = expected.is_some() && matches!(&retained, Ok(Some(job)) if own_stop_unfinished(job));
@@ -219,12 +223,18 @@ impl LaunchCoordinator {
             if expected.as_ref().is_some_and(|expected| expected.lifecycle != job.lifecycle) {
                 return Err(error("scoped stop lifecycle", "the retained job is not the recorded lifecycle"));
             }
+            if expected_session_id.as_ref().is_some_and(|expected_session| &job.session != expected_session) {
+                return Err(se_core::ops::stop_plan::expected_session_conflict("the agent is running a different session than expected_session_id"));
+            }
             let admitted_here = if release { None } else { self.interrupt_startup(&job,key,admission.clone(),fence,deadline).await? };
             let mut work=if release {
                 job.control_state(deadline).await?
             } else {
                 tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.at()),job.state.lock()).await.map_err(|_|lifecycle_busy(admitted_here.is_some()))?
             };
+            if expected_session_id.as_ref().is_some_and(|expected_session| &work.meta.session != expected_session) {
+                return Err(se_core::ops::stop_plan::expected_session_conflict("the agent is running a different session than expected_session_id"));
+            }
             row.target.session_id=Some(work.meta.session.clone());row.target.launch_id=Some(se_proc::session_launch_id(&work.meta.session).map_err(|e|error("stop launch identity",e))?);
             row.target.process = work.process_view.clone();
             if work.custody.ownership_release.is_some(){self.fill_release(&mut row,&work,deadline).await?;return Ok(());}
@@ -249,42 +259,36 @@ impl LaunchCoordinator {
             self.settle(&job);
             fill_stopped(&mut row,&work,false,&self.options.home)?;Ok(())
         }.await;
-        if let Err(error) = result {
-            let cx = se_types::RenderCx {
-                project: Some(&row.target.project.id),
-                agent: Some(&row.target.agent.id),
-                commands: None,
-            };
-            row.witness.detail = Some(refusal_detail(&error, &cx));
-            row.population_reason=Some("Native closure or retained cleanup is incomplete; an empty diagnostic list proves nothing.".into());
-        }
-        if !external.is_empty() {
-            let detail = external
-                .iter()
-                .map(|binding| {
-                    format!(
-                        "Engine binding {} retired; jobs in {} were not stopped",
-                        binding.session, binding.service
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            row.witness.detail = Some(match row.witness.detail.take() {
-                Some(previous) => format!("{previous}; {detail}"),
-                None => detail.clone(),
-            });
-            row.population = "unknown".into();
-            row.population_reason = Some(detail);
-        }
-        row
+        finalize_stop_row(row, result, &external, expected_session_id.is_some())
     }
-    /// A remote stop selects its recorded lifecycle, never the agent's newest job.
+    /// A remote stop selects its recorded lifecycle; an expected-session stop selects that exact session.
     fn stop_job(&self, target: &ControlAgent) -> Result<Option<Arc<Job>>> {
         let (project, agent) = (&target.target.project.id, &target.target.agent.id);
-        match &target.expected {
-            Some(expected) => self.find_lifecycle_job(project, agent, &expected.lifecycle),
-            None => self.find_job(project, agent),
+        if let Some(expected) = &target.expected {
+            return self.find_lifecycle_job(project, agent, &expected.lifecycle);
         }
+        if let Some(expected_session) = &target.expected_session_id {
+            return self.find_session_job(project, agent, expected_session);
+        }
+        self.find_job(project, agent)
+    }
+    fn find_session_job(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+        session: &se_types::SessionId,
+    ) -> Result<Option<Arc<Job>>> {
+        let jobs = self
+            .jobs
+            .0
+            .lock()
+            .map_err(|_| error("process supervisors", "poisoned retained registry"))?;
+        Ok(jobs
+            .values()
+            .find(|job| {
+                &job.target.0 == project && &job.target.1 == agent && &job.session == session
+            })
+            .cloned())
     }
     pub(super) fn find_lifecycle_job(
         &self,
@@ -369,7 +373,9 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         for target in targets {
-            if let Some(expected) = target.expected.clone() {
+            if target.expected.is_some() || target.expected_session_id.is_some() {
+                let expected = target.expected.clone();
+                let expected_session = target.expected_session_id.clone();
                 let mut admitted = admission.clone();
                 admitted.scope = se_store::Scope::Project(target.target.project.id.clone());
                 let agent = target.target.agent.id.clone();
@@ -383,7 +389,16 @@ impl LaunchCoordinator {
                             .map_err(|e| se_core::store_error::store_error(&e))?;
                         let current =
                             se_core::scope::require_present(current, "scoped stop control", next)?;
-                        expected.check(&current)
+                        if let Some(expected) = expected {
+                            expected.check(&current)?;
+                        }
+                        if let Some(expected_session) = expected_session {
+                            se_core::ops::stop_plan::check_expected_session(
+                                &expected_session,
+                                &current,
+                            )?;
+                        }
+                        Ok(())
                     })
                     .await?;
             }
@@ -425,6 +440,48 @@ impl LaunchCoordinator {
         )?;
         Ok(true)
     }
+}
+fn finalize_stop_row(
+    mut row: AgentStopResult,
+    result: Result<()>,
+    external: &[super::embedded_stop::EmbeddedRetirement],
+    has_expected_session: bool,
+) -> Result<AgentStopResult> {
+    if let Err(error) = result {
+        if has_expected_session && matches!(error.body.detail(), se_types::Detail::StateConflict(_))
+        {
+            return Err(error);
+        }
+        let cx = se_types::RenderCx {
+            project: Some(&row.target.project.id),
+            agent: Some(&row.target.agent.id),
+            commands: None,
+        };
+        row.witness.detail = Some(refusal_detail(&error, &cx));
+        row.population_reason = Some(
+            "Native closure or retained cleanup is incomplete; an empty diagnostic list proves nothing."
+                .into(),
+        );
+    }
+    if !external.is_empty() {
+        let detail = external
+            .iter()
+            .map(|binding| {
+                format!(
+                    "Engine binding {} retired; jobs in {} were not stopped",
+                    binding.session, binding.service
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        row.witness.detail = Some(match row.witness.detail.take() {
+            Some(previous) => format!("{previous}; {detail}"),
+            None => detail.clone(),
+        });
+        row.population = "unknown".into();
+        row.population_reason = Some(detail);
+    }
+    Ok(row)
 }
 fn already_stopped(row: &mut AgentStopResult, detail: &str) -> Result<()> {
     row.result = "already-stopped".into();

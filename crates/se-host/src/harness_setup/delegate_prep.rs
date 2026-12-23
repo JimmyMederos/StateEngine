@@ -3,7 +3,7 @@
 use super::live::{AgentHarnessTarget, ensure_harness_for_agent, ensure_harness_for_owner};
 use crate::{
     client::lease::Deadline,
-    runtime::{BlockingClass, ExecutionContext, HostedCall, HostedInput},
+    runtime::{BlockingClass, ExecutionContext, HostedCall},
 };
 use se_config::config_policy::ConfigFile;
 use se_core::{harness_selection::catalog, store_error::store_error};
@@ -15,14 +15,14 @@ pub(crate) async fn prepare_for_call(
     admitted: &HostedCall,
     deadline: &Deadline,
 ) -> Result<Option<ConfigFile>> {
-    let (provider, harness, requested_profile, allow_agent) = match &admitted.input {
-        HostedInput::Operation(se_core::ops::AnyOp::AgentCreate(input)) => (
+    let (provider, harness, requested_profile, allow_agent) = match admitted.input.as_op() {
+        Some(se_core::ops::AnyOp::AgentCreate(input)) => (
             input.provider,
             input.harness.as_deref().map(str::to_owned),
             None,
             false,
         ),
-        HostedInput::Operation(se_core::ops::AnyOp::DelegateStart(input)) => (
+        Some(se_core::ops::AnyOp::DelegateStart(input)) => (
             input.provider,
             input.harness.as_deref().map(str::to_owned),
             input.profile.clone(),
