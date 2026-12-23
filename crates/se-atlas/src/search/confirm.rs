@@ -1,28 +1,27 @@
-//! Reading candidate files and confirming matches line by line.
+//! Finding the lines of a file that answer a query.
 //!
-//! Files open only through [`IndexSourceRoot::open_guarded_file`], so the
-//! private-file policy and the no-follow custody apply to every byte read.
-//! A grep prefilter finds lines holding any pattern; each such line is then
+//! A grep matcher finds lines holding any pattern; each such line is then
 //! checked pattern by pattern with [`LineText::contains`], which requires the
 //! match to start and end where the tokenizer would split an identifier, so
-//! `id` matches `user_id` and `userId` but not `valid`.
+//! `id` matches `user_id` and `userId` but not `valid`. A regex is its own
+//! whole test. The masked readers below serve reference and caller queries.
 use crate::index::{
     IndexError, Result,
     custody::{FULL_READ_LIMIT, GuardedOpen, IndexSourceRoot},
     extract::{Grammar, char_prefix, lex, tokens::boundary},
 };
-use crate::search::{SearchOutcome, rank::TermHit};
+use crate::search::rank::TermHit;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, sinks::Lossy};
-use std::io::Read;
+use grep_searcher::{Searcher, SearcherBuilder, sinks::Lossy};
+use std::io::{self, Read};
 
-/// Confirmed lines kept per file.
+/// Lines kept per file by [`read_masked_lines`].
 const LINES_PER_FILE: usize = 200;
-/// Prefilter lines examined per file, confirmed or not.
-const SCANNED_LINES_PER_FILE: usize = 20_000;
 /// Bytes of a line kept as hit text.
 pub(crate) const TEXT_BYTES: usize = 240;
-const REGEX_SIZE_LIMIT: usize = 1 << 20;
+/// Compiled size of one query's patterns, and of each thread's match cache.
+const REGEX_SIZE_LIMIT: usize = 8 << 20;
+const REGEX_CACHE_LIMIT: usize = 2 << 20;
 
 /// What a pattern stands for in the query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +37,7 @@ pub(crate) enum Covers {
 pub(crate) struct Pattern {
     /// Lowercase; a space stands for any run of whitespace.
     pub text: String,
+    /// Empty for ASCII text, which is compared byte by byte.
     chars: Vec<char>,
     pub covers: Covers,
     pub hit: TermHit,
@@ -49,7 +49,11 @@ impl Pattern {
     pub fn new(text: &str, covers: Covers, hit: TermHit, full: bool) -> Self {
         let text = text.to_lowercase();
         Self {
-            chars: lower_chars(&text),
+            chars: if text.is_ascii() {
+                Vec::new()
+            } else {
+                lower_chars(&text)
+            },
             text,
             covers,
             hit,
@@ -67,61 +71,97 @@ impl Pattern {
     }
 }
 
-/// A line's chars as written and lowercased, position for position.
-pub(crate) struct LineText {
-    original: Vec<char>,
-    lower: Vec<char>,
+/// A line to look for patterns in: bytes while everything is ASCII, else its
+/// chars as written and lowercased, position for position.
+pub(crate) struct LineText<'t> {
+    line: &'t str,
+    wide: std::cell::OnceCell<(Vec<char>, Vec<char>)>,
 }
 
-impl LineText {
-    pub fn new(line: &str) -> Self {
-        let original: Vec<char> = line.chars().collect();
-        let lower = lower_chars(line);
-        Self { original, lower }
+impl<'t> LineText<'t> {
+    pub fn new(line: &'t str) -> Self {
+        Self {
+            line,
+            wide: std::cell::OnceCell::new(),
+        }
     }
 
     /// Whether `pattern` occurs case-insensitively with token-split edges.
     pub fn contains(&self, pattern: &Pattern) -> bool {
-        let needle = &pattern.chars;
-        if needle.is_empty() {
+        if pattern.text.is_empty() {
             return false;
         }
-        (0..self.lower.len()).any(|start| {
-            self.match_at(start, needle)
-                .is_some_and(|end| self.edges_split(start, end))
+        if pattern.chars.is_empty() && self.line.is_ascii() {
+            return self.contains_ascii(pattern.text.as_bytes());
+        }
+        let (original, lower) = self
+            .wide
+            .get_or_init(|| (self.line.chars().collect(), lower_chars(self.line)));
+        let ascii: Vec<char>;
+        let needle = if pattern.chars.is_empty() {
+            ascii = pattern.text.chars().collect();
+            &ascii
+        } else {
+            &pattern.chars
+        };
+        (0..lower.len()).any(|start| {
+            match_at(lower, start, needle, |have, want| have == want)
+                .is_some_and(|end| edges_split(original.len(), |at| original[at], start, end))
         })
     }
 
-    fn match_at(&self, start: usize, needle: &[char]) -> Option<usize> {
-        let mut at = start;
-        for &want in needle {
-            if want == ' ' {
-                let run = self.lower[at.min(self.lower.len())..]
-                    .iter()
-                    .take_while(|c| c.is_whitespace())
-                    .count();
-                if run == 0 {
-                    return None;
-                }
-                at += run;
-            } else if self.lower.get(at) == Some(&want) {
-                at += 1;
-            } else {
+    fn contains_ascii(&self, needle: &[u8]) -> bool {
+        let line = self.line.as_bytes();
+        (0..line.len()).any(|start| {
+            match_at(line, start, needle, |have, want| {
+                have.to_ascii_lowercase() == want
+            })
+            .is_some_and(|end| edges_split(line.len(), |at| char::from(line[at]), start, end))
+        })
+    }
+}
+
+/// Where a match of `needle` starting at `start` ends; a space in it stands
+/// for any run of whitespace.
+fn match_at<T: Copy + Into<char>>(
+    text: &[T],
+    start: usize,
+    needle: &[T],
+    same: impl Fn(T, T) -> bool,
+) -> Option<usize> {
+    let mut at = start;
+    for &want in needle {
+        if want.into() == ' ' {
+            let rest = text.get(at..)?;
+            let run = rest
+                .iter()
+                .take_while(|&&c| c.into().is_whitespace())
+                .count();
+            if run == 0 {
                 return None;
             }
+            at += run;
+        } else if same(*text.get(at)?, want) {
+            at += 1;
+        } else {
+            return None;
         }
-        Some(at)
     }
+    Some(at)
+}
 
-    fn edges_split(&self, start: usize, end: usize) -> bool {
-        let text = &self.original;
-        let splits = |left: usize| {
-            let (previous, current) = (text[left], text[left + 1]);
-            !(previous.is_alphanumeric() && current.is_alphanumeric())
-                || boundary(previous, current, text.get(left + 2).copied())
-        };
-        (start == 0 || splits(start - 1)) && (end >= text.len() || splits(end - 1))
-    }
+/// Whether `start..end` begins and ends where the tokenizer would split.
+fn edges_split(len: usize, char_at: impl Fn(usize) -> char, start: usize, end: usize) -> bool {
+    let splits = |left: usize| {
+        let (previous, current) = (char_at(left), char_at(left + 1));
+        !(previous.is_alphanumeric() && current.is_alphanumeric())
+            || boundary(
+                previous,
+                current,
+                (left + 2 < len).then(|| char_at(left + 2)),
+            )
+    };
+    (start == 0 || splits(start - 1)) && (end == 0 || end >= len || splits(end - 1))
 }
 
 fn lower_chars(text: &str) -> Vec<char> {
@@ -130,33 +170,152 @@ fn lower_chars(text: &str) -> Vec<char> {
         .collect()
 }
 
+/// Finds the lines of a file that may answer the query.
+pub(crate) struct Lines {
+    matcher: RegexMatcher,
+    /// The expression names a line break, so it runs over whole files.
+    across: bool,
+    /// CRLF line ends are read as LF, so that `$` matches before them. Off
+    /// for an expression that names a carriage return itself.
+    plain_ends: bool,
+}
+
 /// A case-insensitive matcher for lines holding any of `patterns`.
-pub(crate) fn prefilter(patterns: &[Pattern]) -> Result<RegexMatcher> {
+pub(crate) fn prefilter(patterns: &[Pattern]) -> Result<Lines> {
     let mut alternatives: Vec<String> = patterns.iter().map(Pattern::prefilter).collect();
     alternatives.sort_unstable();
     alternatives.dedup();
-    RegexMatcherBuilder::new()
+    let matcher = limited()
         .case_insensitive(true)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .line_terminator(Some(b'\n'))
         .build(&alternatives.join("|"))
-        .map_err(|_| IndexError::Invalid("search patterns do not compile"))
+        .map_err(|_| IndexError::Invalid("search patterns do not compile"))?;
+    Ok(Lines {
+        matcher,
+        across: false,
+        plain_ends: false,
+    })
 }
 
-/// A matcher for a regex query as written.
-pub(crate) fn regex(pattern: &str) -> Result<RegexMatcher> {
-    RegexMatcherBuilder::new()
+/// A matcher for a regex query as written. `^` and `$` match at every line,
+/// whether it ends in LF or CRLF. An expression that names a line break
+/// matches across lines; every other one stays within a line.
+pub(crate) fn regex(pattern: &str) -> Result<Lines> {
+    let mut within = limited();
+    within.multi_line(true).line_terminator(Some(b'\n'));
+    let (matcher, across) = match within.build(pattern) {
+        Ok(matcher) => (matcher, false),
+        // Only a named line break, or its size, stops a pattern that parses.
+        Err(_) => match limited().multi_line(true).build(pattern) {
+            Ok(matcher) => (matcher, true),
+            Err(_) => {
+                return Err(IndexError::Invalid(
+                    "regex query is too large once expanded; shorten its repetitions",
+                ));
+            }
+        },
+    };
+    Ok(Lines {
+        matcher,
+        across,
+        plain_ends: !pattern.contains("\\r") && !pattern.contains('\r'),
+    })
+}
+
+fn limited() -> RegexMatcherBuilder {
+    let mut builder = RegexMatcherBuilder::new();
+    builder
         .size_limit(REGEX_SIZE_LIMIT)
-        .dfa_size_limit(REGEX_SIZE_LIMIT)
-        .build(pattern)
-        .map_err(|_| IndexError::Invalid("regex query does not compile"))
+        .dfa_size_limit(REGEX_CACHE_LIMIT);
+    builder
 }
 
-pub(crate) fn searcher() -> Searcher {
-    SearcherBuilder::new()
-        .line_number(true)
-        .binary_detection(BinaryDetection::quit(0))
-        .build()
+impl Lines {
+    pub fn searcher(&self) -> Searcher {
+        SearcherBuilder::new()
+            .line_number(true)
+            .multi_line(self.across)
+            .build()
+    }
+
+    /// Offer every matching line of `text` to `on_line` as `(line number,
+    /// text)`. A match across lines is offered at its first line.
+    pub fn each(
+        &self,
+        searcher: &mut Searcher,
+        text: &[u8],
+        on_line: impl FnMut(u32, &str),
+    ) -> io::Result<()> {
+        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+        let folded = (self.plain_ends && text.contains(&b'\r')).then(|| plain_ends(text));
+        let text = folded.as_deref().unwrap_or(text);
+        if self.across {
+            self.each_across(searcher, text, on_line)
+        } else {
+            self.each_within(searcher, text, on_line)
+        }
+    }
+
+    fn each_within(
+        &self,
+        searcher: &mut Searcher,
+        text: &[u8],
+        mut on_line: impl FnMut(u32, &str),
+    ) -> io::Result<()> {
+        let sink = Lossy(|number, line: &str| {
+            on_line(line_number(number), line.trim_end_matches(['\r', '\n']));
+            Ok(true)
+        });
+        searcher.search_slice(&self.matcher, text, sink)
+    }
+
+    fn each_across(
+        &self,
+        searcher: &mut Searcher,
+        text: &[u8],
+        mut on_line: impl FnMut(u32, &str),
+    ) -> io::Result<()> {
+        let (mut rest, mut before) = (text, 0u64);
+        while !rest.is_empty() {
+            let mut found = None;
+            let sink = Lossy(|number, lines: &str| {
+                let first = lines.split('\n').next().unwrap_or_default();
+                let first = first.trim_end_matches('\r');
+                on_line(line_number(before + number), first);
+                found = Some(number);
+                Ok(false)
+            });
+            searcher.search_slice(&self.matcher, rest, sink)?;
+            let Some(number) = found else {
+                break;
+            };
+            // Go on after the line just offered.
+            let lines = usize::try_from(number).unwrap_or(usize::MAX);
+            let mut ends = rest.iter().enumerate().filter(|(_, byte)| **byte == b'\n');
+            let Some((end, _)) = ends.nth(lines.saturating_sub(1)) else {
+                break;
+            };
+            rest = rest.get(end + 1..).unwrap_or_default();
+            before += number;
+        }
+        Ok(())
+    }
+}
+
+/// `text` with every CRLF as LF; a lone carriage return stays.
+fn plain_ends(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\r' || bytes.peek() != Some(&b'\n') {
+            out.push(byte);
+        }
+    }
+    out
+}
+
+fn line_number(number: u64) -> u32 {
+    u32::try_from(number).unwrap_or(u32::MAX)
 }
 
 /// How one file read ended.
@@ -170,93 +329,6 @@ pub enum FileRead {
     Absent,
     Refused,
     Failed,
-}
-
-impl FileRead {
-    /// Count this read in the outcome's per-reason file counts.
-    pub fn tally(&self, outcome: &mut SearchOutcome) {
-        match self {
-            Self::Done { partial, .. } => {
-                outcome.files_read += 1;
-                outcome.files_partly_read += usize::from(*partial);
-            }
-            Self::Absent => outcome.files_absent += 1,
-            Self::Refused => outcome.files_refused += 1,
-            Self::Failed => outcome.files_read_failed += 1,
-        }
-    }
-}
-
-/// The lines of indexed files that hold one literal, read through custody
-/// for callers that judge each line themselves.
-pub struct LiteralLines {
-    matcher: RegexMatcher,
-    searcher: Searcher,
-}
-
-impl LiteralLines {
-    /// Lines holding `literal`, ignoring case unless `case_exact`.
-    pub fn new(literal: &str, case_exact: bool) -> Result<Self> {
-        let matcher = RegexMatcherBuilder::new()
-            .case_insensitive(!case_exact)
-            .build(&regex_syntax::escape(literal))
-            .map_err(|_| IndexError::Invalid("the literal does not compile"))?;
-        Ok(Self {
-            matcher,
-            searcher: searcher(),
-        })
-    }
-
-    /// Offer each line of `path` holding the literal to `on_line`, which
-    /// answers whether it kept the line, under the per-file line caps.
-    pub fn read(
-        &mut self,
-        root: &IndexSourceRoot,
-        path: &str,
-        on_line: impl FnMut(u32, &str) -> bool,
-    ) -> FileRead {
-        read_lines(root, path, &self.matcher, &mut self.searcher, on_line)
-    }
-}
-
-/// Feed every line of `path` the matcher finds to `on_line` as
-/// `(line number, text)`; it answers whether it kept the line. Reading stops
-/// after [`LINES_PER_FILE`] kept or [`SCANNED_LINES_PER_FILE`] offered lines.
-pub(crate) fn read_lines(
-    root: &IndexSourceRoot,
-    path: &str,
-    matcher: &RegexMatcher,
-    searcher: &mut Searcher,
-    mut on_line: impl FnMut(u32, &str) -> bool,
-) -> FileRead {
-    let mut file = match root.open_guarded_file(path) {
-        Ok(GuardedOpen::File(file)) => file,
-        Ok(GuardedOpen::Absent) => return FileRead::Absent,
-        Ok(GuardedOpen::Denied | GuardedOpen::Refused) => return FileRead::Refused,
-        Err(_) => return FileRead::Failed,
-    };
-    let size = file.opened_revision().size;
-    let (mut kept, mut offered) = (0usize, 0usize);
-    let sink = Lossy(|number, line: &str| {
-        let line = line.trim_end_matches(['\r', '\n']);
-        let line = if number == 1 {
-            line.trim_start_matches('\u{feff}')
-        } else {
-            line
-        };
-        offered += 1;
-        kept += usize::from(on_line(u32::try_from(number).unwrap_or(u32::MAX), line));
-        Ok(kept < LINES_PER_FILE && offered < SCANNED_LINES_PER_FILE)
-    });
-    match searcher.search_reader(matcher, (&mut file).take(FULL_READ_LIMIT), sink) {
-        Ok(()) => FileRead::Done {
-            bytes: size.min(FULL_READ_LIMIT),
-            partial: size > FULL_READ_LIMIT
-                || kept >= LINES_PER_FILE
-                || offered >= SCANNED_LINES_PER_FILE,
-        },
-        Err(_) => FileRead::Failed,
-    }
 }
 
 /// Read `path` through custody and feed `(grammar, line, raw, code, comments_only)`

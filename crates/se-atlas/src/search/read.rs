@@ -1,17 +1,13 @@
-//! The reading and paging layer the index-backed searches share: cached file
-//! rows, choosing which candidate files to read, confirming their lines
-//! through custody, and paging the ranked hits.
-use crate::index::{Result, custody::IndexSourceRoot};
-use crate::search::{
-    Budget, HitField, HitSource, MAX_CONFIRM_FILES, Scope, SearchOutcome, SearchRequest, confirm,
-    keeps,
-    rank::{self, Candidate, Candidates},
-};
+//! Rows of the index a search reads: files by id, all files in scope, and
+//! the lines declaring symbols.
+use crate::index::Result;
+use crate::search::{Scope, scan::ScanFile};
 use rusqlite::{Connection, OptionalExtension};
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::{collections::HashMap, rc::Rc};
+
+/// Past this many files, their declarations are read in one pass over the
+/// index instead of file by file.
+const DECLARED_BY_FILE: usize = 256;
 
 /// An indexed file's path and language, cached for one search.
 pub(crate) struct FileRow {
@@ -58,126 +54,63 @@ impl<'c> FileRows<'c> {
     }
 }
 
-/// Ranked files past the read cap whose scope is checked to count them
-/// unread; the rest are counted whatever their scope, so a tally never
-/// spends the deadline the confirming reads need.
-const MAX_SCOPE_TALLY: usize = 4 * MAX_CONFIRM_FILES;
-
-/// The files to read, in rank order, and the candidate counts.
-pub(crate) fn choose(
-    ranked: &[i64],
-    scope: &Scope,
-    rows: &mut FileRows<'_>,
-    budget: &Budget,
-    outcome: &mut SearchOutcome,
-) -> Result<Vec<(i64, Rc<FileRow>)>> {
-    let mut chosen = Vec::new();
-    let (mut unread, mut tallied) = (0usize, 0usize);
-    for (index, &file) in ranked.iter().enumerate() {
-        // Past the cap only a scope filter needs each row, and only up to
-        // the tally cap; at the deadline the rest are counted unread
-        // whatever their scope.
-        let full = chosen.len() == MAX_CONFIRM_FILES;
-        let expired = budget.expired();
-        if expired || (full && (!scope.filters() || tallied == MAX_SCOPE_TALLY)) {
-            outcome.deadline_reached |= expired && (!full || scope.filters());
-            unread += ranked.len() - index;
-            break;
+/// Every indexed file in `scope`, in path order.
+pub(crate) fn all_files(conn: &Connection, scope: &Scope) -> Result<Vec<ScanFile>> {
+    let mut select = conn.prepare_cached("SELECT id, path, lang FROM files ORDER BY path")?;
+    let mut rows = select.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let path = row.get_ref(1)?.as_str().unwrap_or_default();
+        if scope.admits(path, row.get_ref(2)?.as_str().unwrap_or_default()) {
+            out.push(ScanFile {
+                id: row.get(0)?,
+                path: path.to_owned(),
+                live: false,
+            });
         }
-        tallied += usize::from(full);
-        let Some(row) = rows.admitted(file, scope)? else {
-            continue;
-        };
-        if chosen.len() < MAX_CONFIRM_FILES {
-            chosen.push((file, row));
-        } else {
-            unread += 1;
-        }
-    }
-    outcome.candidate_files = chosen.len() + unread;
-    outcome.files_unread = unread;
-    Ok(chosen)
-}
-
-/// What one confirmation pass reads with.
-pub(crate) struct Reads<'a> {
-    pub conn: &'a Connection,
-    pub root: &'a IndexSourceRoot,
-    pub matcher: &'a grep_regex::RegexMatcher,
-    pub budget: &'a Budget,
-}
-
-impl Reads<'_> {
-    /// Read each chosen file in order until the deadline, turning the lines
-    /// the matcher finds into candidates through `judge`.
-    pub fn confirm(
-        &self,
-        chosen: &[(i64, Rc<FileRow>)],
-        outcome: &mut SearchOutcome,
-        candidates: &mut Candidates,
-        judge: impl Fn(i64, &str, u32, HitField, &str) -> Option<Candidate>,
-    ) -> Result<()> {
-        let mut searcher = confirm::searcher();
-        for (index, (file, row)) in chosen.iter().enumerate() {
-            if self.budget.expired() {
-                outcome.deadline_reached = true;
-                outcome.files_unread += chosen.len() - index;
-                break;
-            }
-            let declared = symbol_lines(self.conn, *file)?;
-            let mut found = Vec::new();
-            let read = confirm::read_lines(
-                self.root,
-                &row.path,
-                self.matcher,
-                &mut searcher,
-                |line, text| {
-                    let field = if declared.contains(&line) {
-                        HitField::Signature
-                    } else {
-                        HitField::Body
-                    };
-                    let before = found.len();
-                    found.extend(judge(*file, &row.path, line, field, text));
-                    found.len() > before
-                },
-            );
-            read.tally(outcome);
-            found
-                .into_iter()
-                .for_each(|candidate| candidates.add(candidate));
-        }
-        Ok(())
-    }
-}
-
-fn symbol_lines(conn: &Connection, file: i64) -> Result<HashSet<u32>> {
-    let mut select = conn.prepare_cached("SELECT line FROM sym WHERE file=?1")?;
-    let lines = select.query_map([file], |row| row.get::<_, i64>(0))?;
-    let mut out = HashSet::new();
-    for line in lines {
-        out.insert(u32::try_from(line?).unwrap_or(0));
     }
     Ok(out)
 }
 
-/// Rank the candidates the request's kind keeps and page them into `outcome`.
-pub(crate) fn page_into(
-    request: &SearchRequest,
-    outcome: &mut SearchOutcome,
-    candidates: Candidates,
-) {
-    let ranked = candidates.into_ranked(|candidate| keeps(request.kind, candidate.field));
-    let (hits, end, omitted) = rank::page(
-        ranked,
-        request.limit(),
-        request.max_bytes(),
-        HitSource::Index,
-    );
-    outcome.hits = hits;
-    outcome.page_end = end;
-    outcome.omitted = omitted;
-    outcome.omitted_at_least |= outcome.stopped_early();
+/// The id of each indexed path.
+pub(crate) fn ids_by_path(conn: &Connection) -> Result<HashMap<String, i64>> {
+    let mut select = conn.prepare_cached("SELECT path, id FROM files")?;
+    let rows = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The id `path` is indexed under.
+pub(crate) fn id_of(conn: &Connection, path: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached("SELECT id FROM files WHERE path=?1")?
+        .query_row([path], |row| row.get(0))
+        .optional()?)
+}
+
+/// The lines declaring a symbol in each of `files`, in order.
+pub(crate) fn declared_lines(
+    conn: &Connection,
+    files: &[ScanFile],
+) -> Result<HashMap<i64, Vec<u32>>> {
+    let line = |row: &rusqlite::Row<'_>, at: usize| {
+        row.get::<_, i64>(at)
+            .map(|line| u32::try_from(line).unwrap_or(0))
+    };
+    let mut out: HashMap<i64, Vec<u32>> = HashMap::new();
+    if files.len() > DECLARED_BY_FILE {
+        let mut select = conn.prepare_cached("SELECT file, line FROM sym ORDER BY file, line")?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            out.entry(row.get(0)?).or_default().push(line(row, 1)?);
+        }
+        return Ok(out);
+    }
+    let mut select = conn.prepare_cached("SELECT line FROM sym WHERE file=?1 ORDER BY line")?;
+    for file in files {
+        let lines = select.query_map([file.id], |row| line(row, 0))?;
+        out.insert(file.id, lines.collect::<rusqlite::Result<_>>()?);
+    }
+    Ok(out)
 }
 
 /// Tf points for ranking candidate files: a file that uses a matched token
@@ -187,33 +120,4 @@ pub(crate) fn tf_points(tf: u32) -> u32 {
     ((1.0 + f64::from(tf)).ln() * 20.0)
         .round()
         .clamp(0.0, MAX_TF_POINTS) as u32
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn expired_scoped_selection_does_not_walk_unread_candidates() -> Result<()> {
-        // Deliberately omit the files table. The expired selection must not
-        // look up even its first ranked candidate.
-        let conn = Connection::open_in_memory()?;
-        let mut request = SearchRequest::new("needle");
-        request.in_paths = vec!["src".into()];
-        let scope = Scope::new(&request);
-        let mut rows = FileRows::new(&conn);
-        let mut outcome = SearchOutcome::default();
-        let chosen = choose(
-            &[1, 2],
-            &scope,
-            &mut rows,
-            &Budget::start(Duration::ZERO),
-            &mut outcome,
-        )?;
-        assert!(chosen.is_empty());
-        assert_eq!(outcome.files_unread, 2);
-        assert!(outcome.deadline_reached);
-        Ok(())
-    }
 }

@@ -15,7 +15,7 @@ pub use pages::{
     changes, drop_impact_rows, fewest_dropped, fit_impact, impact, impact_rows, outline, refs,
 };
 use pointer::{extent, location, pointer};
-use se_types::{Read, code::*, terminal};
+use se_types::{OmissionReason, Read, code::*, terminal};
 /// Hits shown under one file; the rest of that file's hits on the page are
 /// counted, so one noisy file cannot fill the screen.
 pub const HITS_PER_FILE: usize = 3;
@@ -57,7 +57,13 @@ pub fn search(
             if let Some(next) = value.page.next() {
                 output.push_str(&more(next.as_str(), surface));
             }
-            if !value.page.window().complete() && !value.page.items().is_empty() {
+            // More pages are not a gap: the cursor above reaches them.
+            let window = value.page.window();
+            let gap = window
+                .omitted()
+                .reason
+                .is_some_and(|r| r != OmissionReason::Limit);
+            if gap && !value.page.items().is_empty() {
                 output.push_str("[partial; inspect coverage or narrow the query]\n");
             }
             if value.bodies_omitted > 0 {
@@ -127,11 +133,11 @@ fn explain_summary(value: &SearchResults) -> String {
     } else {
         match (has_code, has_records) {
             (true, false) => {
-                "live edits (by signal), then indexed (terms matched, typo-free, signal: definition > source > test > docs, score, path, line)"
+                "terms matched, typo-free, signal: definition > source > test > docs, score, path, line"
             }
             (false, true) => "newest first (occurred_unix_ms desc)",
             _ => {
-                "live edits, indexed code (terms matched, typo-free, signal: definition > source > test > docs, score, path, line), records (newest first)"
+                "code (terms matched, typo-free, signal: definition > source > test > docs, score, path, line), records (newest first)"
             }
         }
     };
@@ -141,28 +147,61 @@ fn explain_summary(value: &SearchResults) -> String {
     )
 }
 
-/// The text scan's tally: files scanned, then only the skips and omissions
-/// that happened, so a clean scan is one short fact.
+/// The search's tally: every match counted and the files read, then only what
+/// was left out, each reason with its own count and what to do about it.
 fn text_stats(stats: &TextSearchStats) -> String {
+    let plural = |count: u64, one: &str, many: &str| {
+        let noun = if count == 1 { one } else { many };
+        format!("{count} {noun}")
+    };
+    let mut line = format!(
+        "[{}{} in {}; {} read",
+        if stats.matches_at_least {
+            "at least "
+        } else {
+            ""
+        },
+        plural(stats.matches, "match", "matches"),
+        plural(u64::from(stats.matching_files), "file", "files"),
+        plural(u64::from(stats.scanned_files), "file", "files"),
+    );
+    if stats.omitted_matches > 0 {
+        line.push_str(&format!(
+            "; {} after this page",
+            plural(stats.omitted_matches, "match", "matches")
+        ));
+    }
     let skipped: Vec<String> = [
         (stats.binary_files, "binary"),
         (stats.non_utf8_files, "non-UTF-8"),
-        (stats.oversized_files, "oversized"),
-        (stats.changed_files, "changed"),
         (stats.unavailable_files, "unavailable"),
-        (stats.time_limited_files, "cut by the time limit"),
-        (stats.line_limited_files, "cut by the line limit"),
     ]
     .into_iter()
     .filter(|(count, _)| *count > 0)
     .map(|(count, what)| format!("{count} {what}"))
     .collect();
-    let mut line = format!("[text: {} files scanned", stats.scanned_files);
     if !skipped.is_empty() {
         line.push_str(&format!("; skipped {}", skipped.join(", ")));
     }
-    if stats.omitted_matches > 0 {
-        line.push_str(&format!("; {} matches omitted", stats.omitted_matches));
+    for (count, what) in [
+        (stats.changed_files, "read as changed since indexing"),
+        (stats.oversized_files, "too large to read to the end"),
+        (
+            stats.lower_ranked_files,
+            "not read: they could only add lower-ranked matches",
+        ),
+        (
+            stats.time_limited_files,
+            "not read before the time limit: narrow with a path or language, or ask again",
+        ),
+        (stats.line_limited_files, "cut by the line limit"),
+    ] {
+        if count > 0 {
+            line.push_str(&format!(
+                "; {} {what}",
+                plural(u64::from(count), "file", "files")
+            ));
+        }
     }
     line.push_str("]\n");
     line

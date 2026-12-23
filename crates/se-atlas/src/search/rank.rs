@@ -132,7 +132,7 @@ impl Candidate {
         }
     }
 
-    fn matched(&self) -> usize {
+    pub fn matched(&self) -> usize {
         self.terms.iter().flatten().count()
     }
 
@@ -160,6 +160,17 @@ impl Candidate {
         score += i64::from(self.exact_case) * EXACT_CASE_BONUS
             - i64::from(self.comment_line && self.field == HitField::Body) * COMMENT_LINE_PENALTY;
         score
+    }
+
+    /// Where this ranks, best first, given the [`Signal`] of its place; ties
+    /// break by path and line.
+    pub fn order(&self, signal: Signal) -> Order {
+        (
+            Reverse(self.matched()),
+            self.typos(),
+            signal,
+            Reverse(self.score()),
+        )
     }
 
     /// The weakest evidence among matched terms names the match.
@@ -194,6 +205,9 @@ impl Candidate {
     }
 }
 
+/// More terms matched, then fewer typos, then signal, then score.
+pub(crate) type Order = (Reverse<usize>, usize, Signal, Reverse<i64>);
+
 /// Candidates keyed by `(file, line)`; adding one twice merges them.
 #[derive(Default)]
 pub(crate) struct Candidates {
@@ -219,20 +233,31 @@ impl Candidates {
         self.by_place.len()
     }
 
-    pub fn into_ranked(self, keep: impl Fn(&Candidate) -> bool) -> Vec<Candidate> {
+    /// Whether a candidate at this place is known, so that another found
+    /// there is the same hit.
+    pub fn holds(&self, file: i64, line: u32) -> bool {
+        self.by_place.contains_key(&(file, line))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Candidate> {
+        self.by_place.values()
+    }
+
+    pub fn into_values(self) -> impl Iterator<Item = Candidate> {
+        self.by_place.into_values()
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(&Candidate) -> bool) {
+        self.by_place.retain(|_, candidate| keep(candidate));
+    }
+
+    pub fn into_ranked(self) -> Vec<Candidate> {
         let mut ranked: Vec<_> = self
             .by_place
             .into_values()
-            .filter(|candidate| keep(candidate))
             .map(|candidate| {
                 let signal = Signal::of(&candidate.path, candidate.field == HitField::Symbol);
-                let key = (
-                    Reverse(candidate.matched()),
-                    candidate.typos(),
-                    signal,
-                    Reverse(candidate.score()),
-                );
-                (key, candidate)
+                (candidate.order(signal), candidate)
             })
             .collect();
         ranked.sort_by(|a, b| {
@@ -244,18 +269,19 @@ impl Candidates {
     }
 }
 
-/// The page that fits `limit` hits and `max_bytes`, and how it ended.
+/// The page after the first `offset` hits that fits `limit` hits and
+/// `max_bytes`, and how it ended.
 pub(crate) fn page(
     ranked: Vec<Candidate>,
+    offset: usize,
     limit: usize,
     max_bytes: usize,
     source: HitSource,
-) -> (Vec<Hit>, PageEnd, usize) {
-    let total = ranked.len();
+) -> (Vec<Hit>, PageEnd) {
     let mut hits = Vec::new();
     let mut bytes = 0usize;
     let mut end = PageEnd::Complete;
-    for candidate in ranked {
+    for candidate in ranked.into_iter().skip(offset) {
         if hits.len() == limit {
             end = PageEnd::Limit;
             break;
@@ -268,8 +294,7 @@ pub(crate) fn page(
         bytes += cost;
         hits.push(to_hit(candidate, source));
     }
-    let omitted = total - hits.len();
-    (hits, end, omitted)
+    (hits, end)
 }
 
 pub(crate) fn to_hit(candidate: Candidate, source: HitSource) -> Hit {
@@ -314,7 +339,7 @@ mod tests {
         for item in list {
             all.add(item);
         }
-        all.into_ranked(|_| true)
+        all.into_ranked()
             .into_iter()
             .map(|c| (c.path, c.line))
             .collect()
@@ -360,12 +385,12 @@ mod tests {
         let mut all = Candidates::default();
         all.add(line);
         all.add(symbol);
-        let ranked = all.into_ranked(|_| true);
+        let ranked = all.into_ranked();
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].field, HitField::Symbol);
         assert_eq!(ranked[0].matched(), 2);
-        let (hits, end, omitted) = page(ranked, 20, 16_384, HitSource::Index);
-        assert_eq!((hits.len(), end, omitted), (1, PageEnd::Complete, 0));
+        let (hits, end) = page(ranked, 0, 20, 16_384, HitSource::Index);
+        assert_eq!((hits.len(), end), (1, PageEnd::Complete));
         assert_eq!(hits[0].symbol_kind, Some(SymbolKind::Function));
     }
 

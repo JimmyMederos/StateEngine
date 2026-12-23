@@ -1,0 +1,409 @@
+//! One search from start to finish: name the files that may match, look up
+//! the symbols, read the files, and cut one page from everything found.
+//!
+//! Every file that may match is read, so an answer is complete unless it says
+//! otherwise. Two things leave files unread, and they are counted apart: the
+//! deadline, and, for a query of several plain words, a page already full of
+//! lines matching more words than the files left could.
+use crate::index::{
+    Result,
+    custody::{GuardedOpen, IndexSourceRoot},
+    extract::LanguageTag,
+    store::ReadSnapshot,
+};
+use crate::search::{
+    Budget, HitField, HitSource, KindFilter, PageEnd, ScanReason, Scope, SearchOutcome,
+    SearchRequest,
+    index::Plan,
+    live::{self, Progress},
+    narrow::{self, Absent, Files, Tokens},
+    query::{Literal, Parsed},
+    rank::{self, Candidates},
+    read::{self, FileRows, tf_points},
+    scan::{Best, Scan, ScanFile},
+    symbols,
+};
+use std::collections::{HashMap, HashSet};
+
+/// Files put in path order together, so that siblings share directory
+/// handles while the most promising files are still read first.
+const BLOCK: usize = 256;
+
+pub(crate) fn run(
+    snapshot: &ReadSnapshot<'_>,
+    root: &IndexSourceRoot,
+    request: &SearchRequest,
+    parsed: Parsed,
+    budget: &Budget,
+) -> Result<SearchOutcome> {
+    let progress = live::progress(snapshot.connection())?;
+    let (plan, literals) = match parsed {
+        Parsed::Regex(need) => (Plan::regex(need), Vec::new()),
+        Parsed::Text { words, literals } => {
+            let plan = if progress == Progress::Cold {
+                Plan::unindexed(&request.query, &words, &literals)
+            } else {
+                Plan::text(snapshot, &request.query, &words, &literals)?
+            };
+            (plan, literals)
+        }
+    };
+    let search = |plan: &Plan| {
+        let search = Search {
+            snapshot,
+            root,
+            request,
+            budget,
+            plan,
+            literals: &literals,
+            scope: Scope::new(request),
+            rows: FileRows::new(snapshot.connection()),
+            outcome: SearchOutcome::default(),
+            found: Candidates::default(),
+        };
+        search.run(progress)
+    };
+    if let Some(spelled) = plan.as_spelled() {
+        let outcome = search(&spelled)?;
+        if outcome.matches > 0 || outcome.deadline_reached {
+            return Ok(outcome);
+        }
+    }
+    search(&plan)
+}
+
+/// The state one search builds up.
+struct Search<'a, 's> {
+    snapshot: &'a ReadSnapshot<'s>,
+    root: &'a IndexSourceRoot,
+    request: &'a SearchRequest,
+    budget: &'a Budget,
+    plan: &'a Plan,
+    literals: &'a [Literal],
+    scope: Scope,
+    rows: FileRows<'a>,
+    outcome: SearchOutcome,
+    /// Hits that need no reading: symbols and paths.
+    found: Candidates,
+}
+
+/// Files that may hold at most `terms` of the query's terms, in the order to
+/// read them.
+struct Tier {
+    terms: usize,
+    files: Vec<ScanFile>,
+}
+
+impl Search<'_, '_> {
+    fn run(mut self, progress: Progress) -> Result<SearchOutcome> {
+        let changed = self.changed()?;
+        self.symbols(progress, &changed)?;
+        let tiers = self.files(progress, &changed)?;
+        let best = self.read(tiers)?;
+        self.page(best)
+    }
+
+    /// Files in scope that changed since they were indexed. What the index
+    /// says of them is not used.
+    fn changed(&self) -> Result<Vec<ScanFile>> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (path, fresh) in self.request.changed.iter().zip(1i64..) {
+            if self.scope.admits(path, LanguageTag::detect(path).as_str()) && seen.insert(path) {
+                let known = read::id_of(self.snapshot.connection(), path)?;
+                out.push(ScanFile {
+                    // Below any id a tree walk gives.
+                    id: known.unwrap_or(i64::MIN + fresh),
+                    path: path.clone(),
+                    live: true,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn symbols(&mut self, progress: Progress, changed: &[ScanFile]) -> Result<()> {
+        if !matches!(self.request.kind, KindFilter::All | KindFilter::Symbol) || self.plan.regex {
+            return Ok(());
+        }
+        if progress == Progress::Cold {
+            return Ok(());
+        }
+        let conn = self.snapshot.connection();
+        let (rows, found) = (&mut self.rows, &mut self.found);
+        let (files, capped) = if self.plan.literal_terms.is_empty() {
+            symbols::token_hits(conn, self.plan, &self.scope, rows, found)?
+        } else {
+            let (plan, literals) = (self.plan, self.literals);
+            symbols::literal_hits(self.snapshot, plan, literals, &self.scope, rows, found)?
+        };
+        let stale: HashSet<i64> = changed.iter().map(|file| file.id).collect();
+        found.retain(|hit| !stale.contains(&hit.file));
+        if self.request.kind == KindFilter::Symbol {
+            self.outcome.candidate_files = files.difference(&stale).count();
+            // Any other search still finds a declaration past the cap as a
+            // line of text.
+            self.outcome.omitted_at_least |= capped;
+        }
+        Ok(())
+    }
+
+    /// The files to read, and the hits their paths make.
+    fn files(&mut self, progress: Progress, changed: &[ScanFile]) -> Result<Vec<Tier>> {
+        // Part of the tree could not be listed, now or when it was indexed.
+        self.outcome.scan_incomplete |= progress == Progress::Partly;
+        let symbols = self.request.kind == KindFilter::Symbol;
+        let building = matches!(progress, Progress::Cold | Progress::Publishing);
+        let mut tiers = if building || (self.request.unsettled && !symbols) {
+            self.tree_files(progress)?
+        } else if symbols {
+            // The index has every declaration but those of changed files,
+            // and it cannot say which files those are while it is unsettled.
+            self.outcome.scan_incomplete |= self.request.unsettled;
+            Vec::new()
+        } else {
+            self.indexed_files()?
+        };
+        for tier in &mut tiers {
+            tier.files.retain(|file| file.live || !symbols);
+        }
+        if !changed.is_empty() {
+            let stale: HashSet<&str> = changed.iter().map(|file| file.path.as_str()).collect();
+            for tier in &mut tiers {
+                tier.files
+                    .retain(|file| !stale.contains(file.path.as_str()));
+            }
+            tiers.splice(0..0, self.one_tier(changed.to_vec()));
+        }
+        self.outcome.candidate_files += tiers.iter().map(|tier| tier.files.len()).sum::<usize>();
+        if matches!(self.request.kind, KindFilter::All | KindFilter::Path) && !self.plan.regex {
+            for file in tiers.iter().flat_map(|tier| &tier.files) {
+                if let Some(hit) = self.plan.path_hit(file.id, &file.path)
+                    && (!file.live || self.exists(&file.path)?)
+                {
+                    self.found.add(hit);
+                }
+            }
+        }
+        if self.request.kind == KindFilter::Path {
+            tiers.clear();
+        }
+        Ok(tiers)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        Ok(matches!(
+            self.root.open_guarded_file(path)?,
+            GuardedOpen::File(_)
+        ))
+    }
+
+    fn tree_files(&mut self, progress: Progress) -> Result<Vec<Tier>> {
+        let indexed = if progress == Progress::Cold {
+            HashMap::new()
+        } else {
+            read::ids_by_path(self.snapshot.connection())?
+        };
+        let walk = &self.request.walk;
+        let (files, whole) = live::tree(self.root, walk, &self.scope, &indexed, self.budget)?;
+        self.outcome.scan_incomplete |= !whole;
+        self.outcome.deadline_reached |= !whole && self.budget.expired();
+        self.scanned(match progress {
+            Progress::Cold => ScanReason::ColdIndex,
+            Progress::Publishing => ScanReason::BuildUnfinished,
+            Progress::Built | Progress::Partly => ScanReason::ChangesUnknown,
+        });
+        Ok(self.one_tier(files))
+    }
+
+    fn scanned(&mut self, reason: ScanReason) {
+        self.outcome.source = HitSource::LiveScan;
+        self.outcome.scan_reason = Some(reason);
+    }
+
+    fn one_tier(&self, files: Vec<ScanFile>) -> Vec<Tier> {
+        vec![Tier {
+            terms: self.plan.terms,
+            files,
+        }]
+    }
+
+    /// The indexed files that may match, grouped by how many terms each may
+    /// hold and ordered by how much they hold.
+    fn indexed_files(&mut self) -> Result<Vec<Tier>> {
+        let conn = self.snapshot.connection();
+        let needs = &self.plan.needs;
+        let Some(tokens) = Tokens::find(self.snapshot, needs.iter(), self.budget)? else {
+            self.outcome.deadline_reached = true;
+            self.outcome.files_unread = read::all_files(conn, &self.scope)?.len();
+            return Ok(Vec::new());
+        };
+        let absent = if self.plan.regex {
+            Absent::Unproven
+        } else {
+            Absent::Nothing
+        };
+        let files = Files::new(self.snapshot, tokens, absent);
+        let Some(mut held) = self.held(&files)? else {
+            self.scanned(if self.plan.regex {
+                ScanReason::NoLiteralAnchor
+            } else {
+                ScanReason::NoIndexableTerms
+            });
+            return Ok(self.one_tier(read::all_files(conn, &self.scope)?));
+        };
+        for file in narrow::incomplete(conn)? {
+            held.entry(file).or_default().terms = self.plan.terms;
+        }
+        let mut ranked: Vec<(Held, i64)> = held.into_iter().map(|(file, h)| (h, file)).collect();
+        ranked.sort_unstable_by(|(a, x), (b, y)| b.cmp(a).then(x.cmp(y)));
+        let mut tiers: Vec<Tier> = Vec::new();
+        for (held, id) in ranked {
+            let Some(row) = self.rows.admitted(id, &self.scope)? else {
+                continue;
+            };
+            let file = ScanFile {
+                id,
+                path: row.path.clone(),
+                live: false,
+            };
+            match tiers.last_mut() {
+                Some(tier) if tier.terms == held.terms => tier.files.push(file),
+                _ => tiers.push(Tier {
+                    terms: held.terms,
+                    files: vec![file],
+                }),
+            }
+        }
+        for tier in &mut tiers {
+            for block in tier.files.chunks_mut(BLOCK) {
+                block.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            }
+        }
+        Ok(tiers)
+    }
+
+    /// The files that may hold a hit: every literal, or any plain word when
+    /// there is no literal. `None` when nothing narrows them.
+    fn held(&self, files: &Files<'_, '_>) -> Result<Option<HashMap<i64, Held>>> {
+        let mut held: HashMap<i64, Held> = HashMap::new();
+        // Terms any file may hold, and whether a plain word is one of them.
+        let (mut open, mut open_word) = (0usize, false);
+        let mut literals = 0usize;
+        for (term, need) in self.plan.needs.iter().enumerate() {
+            let literal = self.plan.literal_terms.contains(&term);
+            let Some(holders) = files.of(need)? else {
+                open += 1;
+                open_word |= !literal;
+                continue;
+            };
+            literals += usize::from(literal);
+            for (file, tf) in holders {
+                let known = held.entry(file).or_default();
+                known.terms += 1;
+                known.literals += usize::from(literal);
+                known.weight += tf_points(tf);
+            }
+        }
+        if open == self.plan.needs.len() {
+            return Ok(None);
+        }
+        if open_word && literals == 0 {
+            let conn = self.snapshot.connection();
+            for file in read::all_files(conn, &self.scope)? {
+                held.entry(file.id).or_default();
+            }
+        }
+        held.retain(|_, held| held.literals == literals);
+        held.values_mut().for_each(|held| held.terms += open);
+        Ok(Some(held))
+    }
+
+    /// Read the tiers in order until the page cannot change any more.
+    fn read(&mut self, tiers: Vec<Tier>) -> Result<Best> {
+        let keep = self.request.reach().saturating_add(1);
+        let mut best = Best::new(keep);
+        if tiers.iter().all(|tier| tier.files.is_empty()) {
+            return Ok(best);
+        }
+        let (plan, literals) = (self.plan, self.literals);
+        let lines = plan.lines(&self.request.query)?;
+        let judge = |file: &ScanFile, line: u32, field: HitField, text: &str| {
+            plan.judge(file.id, line, field, text)
+        };
+        let declarations =
+            |file: &ScanFile, bytes: &[u8]| plan.declarations(literals, file.id, &file.path, bytes);
+        let wanted = self.request.kind != KindFilter::Text && !plan.regex;
+        for (at, tier) in tiers.iter().enumerate() {
+            let left = || {
+                tiers
+                    .iter()
+                    .skip(at)
+                    .map(|tier| tier.files.len())
+                    .sum::<usize>()
+            };
+            if self.outcome.deadline_reached {
+                self.outcome.files_unread += left();
+                break;
+            }
+            if at > 0 && best.settled_above(tier.terms) {
+                self.outcome.files_passed_over = left();
+                break;
+            }
+            let declared = read::declared_lines(self.snapshot.connection(), &tier.files)?;
+            let scan = Scan {
+                root: self.root,
+                lines: &lines,
+                budget: self.budget,
+                judge: &judge,
+                declarations: wanted.then_some(&declarations),
+                text: self.request.kind != KindFilter::Symbol,
+                declared: &declared,
+                known: &self.found,
+                keep,
+            };
+            best.merge(scan.run(&tier.files, &mut self.outcome));
+        }
+        Ok(best)
+    }
+
+    /// Cut the page, and offer close spellings when there is nothing to show.
+    fn page(mut self, best: Best) -> Result<SearchOutcome> {
+        let request = self.request;
+        let mut files: HashSet<i64> = self.found.values().map(|hit| hit.file).collect();
+        files.extend(&best.files);
+        self.outcome.matches = self.found.len() + best.hits;
+        self.outcome.matching_files = files.len();
+        for hit in best.into_hits() {
+            self.found.add(hit);
+        }
+        let (hits, end) = rank::page(
+            self.found.into_ranked(),
+            request.offset,
+            request.limit(),
+            request.max_bytes(),
+            self.outcome.source,
+        );
+        let shown = request.offset.saturating_add(hits.len());
+        self.outcome.omitted = self.outcome.matches.saturating_sub(shown);
+        self.outcome.page_end = match end {
+            PageEnd::Complete if self.outcome.omitted > 0 => PageEnd::Limit,
+            end => end,
+        };
+        self.outcome.omitted_at_least |= self.outcome.stopped_early();
+        self.outcome.hits = hits;
+        if self.outcome.matches == 0 && !self.plan.regex {
+            self.outcome.guesses =
+                symbols::guesses(self.snapshot, self.plan, &self.scope, &mut self.rows)?;
+        }
+        Ok(self.outcome)
+    }
+}
+
+/// What one file may hold of the query, compared best first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Held {
+    terms: usize,
+    literals: usize,
+    weight: u32,
+}

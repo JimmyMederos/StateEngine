@@ -259,7 +259,7 @@ fn typo_queries_find_the_intended_identifier_first() -> TestResult {
 }
 
 #[test]
-fn an_exact_line_outranks_a_typo_match_in_a_better_field() -> TestResult {
+fn a_word_found_as_spelled_is_not_mixed_with_typo_matches() -> TestResult {
     let repo = TempDir::new("exact-first")?;
     // `app-QueryReader` indexes the joined token and its parts, never
     // `queryreader` alone, so the only token near the query is the typo.
@@ -275,16 +275,17 @@ fn an_exact_line_outranks_a_typo_match_in_a_better_field() -> TestResult {
         "{}",
         describe(&outcome.hits)
     );
-    let typo = outcome
-        .hits
-        .iter()
-        .position(|hit| hit.path == "src/decl.rs" && hit.field == HitField::Symbol)
-        .ok_or_else(|| format!("typo symbol missing:\n{}", describe(&outcome.hits)))?;
-    assert!(typo > 0);
-    assert!(matches!(
-        outcome.hits[typo].match_kind,
-        MatchKind::Fuzzy { .. }
-    ));
+    // Its count is of the word asked for, not of near misses.
+    assert_eq!(outcome.matches, 1, "{}", describe(&outcome.hits));
+
+    // A word found nowhere as spelled still finds the close name.
+    let outcome = index.text("QueryReedr")?;
+    let top = outcome.hits.first().ok_or("QueryReedr found nothing")?;
+    assert_eq!(
+        (top.path.as_str(), top.field),
+        ("src/decl.rs", HitField::Symbol)
+    );
+    assert!(matches!(top.match_kind, MatchKind::Fuzzy { .. }));
     Ok(())
 }
 
@@ -418,9 +419,13 @@ fn symbol_queries_past_the_row_cap_stay_honest() -> TestResult {
     assert_eq!(outcome.files_unread, 0);
     assert!(!outcome.stopped_early(), "{outcome:?}");
 
-    // The same mentions do exceed the confirmation cap for a text search.
+    // A text search reads every file mentioning it and counts every mention.
     let outcome = index.find(&kind("rarelydefined", KindFilter::Text))?;
-    assert!(outcome.files_unread > 0 && outcome.stopped_early());
+    assert!(!outcome.stopped_early(), "{outcome:?}");
+    assert!(outcome.candidate_files > 50, "{outcome:?}");
+    assert_eq!(outcome.files_read, outcome.candidate_files);
+    assert!(outcome.matches >= outcome.matching_files && outcome.matching_files > 50);
+    assert_eq!(outcome.omitted, outcome.matches - outcome.hits.len());
     Ok(())
 }
 
@@ -663,7 +668,7 @@ fn unnarrowable_queries_scan_the_tree_and_say_why() -> TestResult {
 }
 
 #[test]
-fn a_cold_index_scans_and_symbol_searches_admit_they_cannot_answer() -> TestResult {
+fn a_cold_index_answers_text_and_symbols_from_the_files() -> TestResult {
     let repo = TempDir::new("cold")?;
     repo.write("src/lib.rs", "pub fn coldscanmarker() {}\n")?;
     let root = IndexSourceRoot::open(repo.path())?;
@@ -689,11 +694,15 @@ fn a_cold_index_scans_and_symbol_searches_admit_they_cannot_answer() -> TestResu
     );
 
     let outcome = search(&reader, &root, &kind("coldscanmarker", KindFilter::Symbol))?;
-    assert!(outcome.hits.is_empty());
-    assert!(
-        outcome.stopped_early(),
-        "a cold symbol search claimed it saw everything"
+    assert_eq!(
+        outcome
+            .hits
+            .iter()
+            .map(|hit| (hit.path.as_str(), hit.line, hit.field))
+            .collect::<Vec<_>>(),
+        [("src/lib.rs", 1, HitField::Symbol)]
     );
+    assert!(!outcome.stopped_early(), "{outcome:?}");
     Ok(())
 }
 

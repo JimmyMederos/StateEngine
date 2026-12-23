@@ -1,0 +1,259 @@
+//! A search reads every file that may match and counts every match, or says
+//! exactly what it left out and why.
+mod support;
+
+use se_atlas::search::{
+    HitField, KindFilter, QueryMode, ScanReason, SearchOutcome, SearchRequest, search,
+};
+use std::{collections::BTreeSet, time::Duration};
+use support::{TestRepo, TestResult};
+
+type Files = Vec<(String, String)>;
+
+fn build(label: &str, files: &Files) -> se_atlas::index::Result<TestRepo> {
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    TestRepo::build(label, &files)
+}
+
+fn request(query: &str) -> SearchRequest {
+    let mut request = SearchRequest::new(query);
+    request.deadline = Duration::from_secs(60);
+    request
+}
+
+fn regex(pattern: &str) -> SearchRequest {
+    let mut request = request(pattern);
+    request.mode = QueryMode::Regex;
+    request
+}
+
+fn run(repo: &TestRepo, request: &SearchRequest) -> se_atlas::index::Result<SearchOutcome> {
+    search(&repo.reader()?, &repo.root, request)
+}
+
+fn places(outcome: &SearchOutcome) -> Vec<(String, u32)> {
+    let hits = outcome.hits.iter();
+    hits.map(|hit| (hit.path.clone(), hit.line)).collect()
+}
+
+/// 120 callers, one definition, and 150 files holding only the name's parts.
+fn many_callers() -> Files {
+    let mut files = vec![(
+        "src/zz_net.rs".to_owned(),
+        "pub fn exact_host(port: u16) -> bool {\n    port > 0\n}\n".to_owned(),
+    )];
+    for n in 0..120 {
+        let text = format!("pub fn call_{n}() {{\n    net::exact_host({n});\n}}\n");
+        files.push((format!("src/call_{n:03}.rs"), text));
+    }
+    for n in 0..150 {
+        let text = format!("pub fn exact_{n}() {{}}\npub fn host_{n}() {{}}\n");
+        files.push((format!("src/part_{n:03}.rs"), text));
+    }
+    files
+}
+
+#[test]
+fn a_word_is_counted_in_every_file_and_its_parts_in_none() -> TestResult {
+    let repo = build("every-file", &many_callers())?;
+    let outcome = run(&repo, &request("exact_host"))?;
+    assert!(!outcome.matches_at_least(), "{outcome:?}");
+    assert_eq!((outcome.matches, outcome.matching_files), (121, 121));
+    // Files holding only `exact` and `host` apart are not even read.
+    assert_eq!((outcome.candidate_files, outcome.files_read), (121, 121));
+    assert_eq!(outcome.hits.len() + outcome.omitted, 121);
+    let first = &outcome.hits[0];
+    assert_eq!(
+        (first.path.as_str(), first.field),
+        ("src/zz_net.rs", HitField::Symbol)
+    );
+    Ok(())
+}
+
+#[test]
+fn pages_reach_every_match_once_in_one_order() -> TestResult {
+    let repo = build("pages", &many_callers())?;
+    let mut whole = request("exact_host");
+    whole.limit = 200;
+    whole.max_bytes = 262_144;
+    let whole = places(&run(&repo, &whole)?);
+    assert_eq!(whole.len(), 121);
+    let mut paged = Vec::new();
+    let mut page = request("exact_host");
+    page.limit = 7;
+    loop {
+        page.offset = paged.len();
+        let outcome = run(&repo, &page)?;
+        paged.extend(places(&outcome));
+        assert_eq!(outcome.omitted, 121 - paged.len());
+        if outcome.omitted == 0 {
+            break;
+        }
+    }
+    assert_eq!(paged, whole);
+    Ok(())
+}
+
+#[test]
+fn a_regex_reads_what_its_branches_need_or_every_file_in_scope() -> TestResult {
+    let mut files = many_callers();
+    files.push(("lib/a.rs".into(), "// TODO: one\n".into()));
+    files.push((
+        "lib/b.rs".into(),
+        "// FIXME: two\nlet x = 0xDEADBEEF;\n".into(),
+    ));
+    let repo = build("branches", &files)?;
+
+    let outcome = run(&repo, &regex("TODO|FIXME"))?;
+    assert_eq!(outcome.files_read, 2, "{outcome:?}");
+    assert_eq!(outcome.matches, 2);
+    assert!(!outcome.matches_at_least());
+
+    // No literal narrows this one: every file is read, but only in scope.
+    let mut hex = regex("0x[0-9A-F]{8}");
+    hex.in_paths = vec!["lib".into()];
+    let outcome = run(&repo, &hex)?;
+    assert_eq!(outcome.scan_reason, Some(ScanReason::NoLiteralAnchor));
+    assert_eq!((outcome.files_read, outcome.candidate_files), (2, 2));
+    assert_eq!(places(&outcome), [("lib/b.rs".to_owned(), 2)]);
+    assert!(!outcome.matches_at_least());
+    Ok(())
+}
+
+#[test]
+fn line_ends_and_line_breaks_in_a_regex() -> TestResult {
+    let files = [
+        ("src/lf.rs", "fn one() {\n    done();\n}\n"),
+        ("src/crlf.rs", "\u{feff}fn two() {\r\n    done();\r\n}\r\n"),
+    ];
+    let repo = TestRepo::build("line-ends", &files)?;
+    let lines = |pattern: &str| -> se_atlas::index::Result<BTreeSet<(String, u32)>> {
+        Ok(places(&run(&repo, &regex(pattern))?).into_iter().collect())
+    };
+    let both = |line: u32| BTreeSet::from(["src/crlf.rs", "src/lf.rs"].map(|p| (p.into(), line)));
+    assert_eq!(lines(r"done\(\);$")?, both(2));
+    assert_eq!(lines(r"^fn \w+")?, both(1));
+    assert_eq!(lines(r"(?i)^FN \w+\(\) \{$")?, both(1));
+    // Named line breaks match across lines, reported where the match starts.
+    assert_eq!(lines(r"\{\n\s+done")?, both(1));
+    assert_eq!(lines(r"\{\s+done")?, BTreeSet::new());
+    Ok(())
+}
+
+#[test]
+fn the_deadline_says_exactly_how_many_files_it_left() -> TestResult {
+    let repo = build("deadline", &many_callers())?;
+    for mut late in [request("exact_host"), regex("[0-9]{3}")] {
+        late.deadline = Duration::ZERO;
+        let outcome = run(&repo, &late)?;
+        assert!(outcome.deadline_reached && outcome.stopped_early());
+        assert_eq!(outcome.files_unread, 271, "{outcome:?}");
+        assert_eq!(outcome.files_passed_over, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn files_that_cannot_change_a_full_page_are_passed_over_not_timed_out() -> TestResult {
+    let mut files = many_callers();
+    for n in 0..30 {
+        let text = "pub fn quick() {\n    // alpha beta\n}\n".to_owned();
+        files.push((format!("src/both_{n:02}.rs"), text));
+        files.push((format!("src/one_{n:02}.rs"), "// alpha\n".to_owned()));
+    }
+    let repo = build("passed-over", &files)?;
+    let mut words = request("alpha beta");
+    words.kind = KindFilter::Text;
+    words.limit = 10;
+    let outcome = run(&repo, &words)?;
+    assert_eq!(outcome.files_passed_over, 30, "{outcome:?}");
+    assert_eq!(outcome.files_unread, 0);
+    assert!(!outcome.stopped_early() && outcome.matches_at_least());
+    // A page that reaches them reads them, and then the count is exact.
+    words.offset = 25;
+    let outcome = run(&repo, &words)?;
+    assert_eq!((outcome.matches, outcome.files_passed_over), (60, 0));
+    assert!(!outcome.matches_at_least());
+    Ok(())
+}
+
+/// The store as it stands in the middle of a first build: some files
+/// committed, their postings not merged yet, the rest known to nobody.
+fn half_built(label: &str) -> Result<TestRepo, Box<dyn std::error::Error>> {
+    let mut files = many_callers();
+    let late = files.split_off(60);
+    let repo = build(label, &files)?;
+    repo.store.connection().execute_batch(
+        "UPDATE meta SET discovery_complete=0, state_json='{\"cold_posted_through\":0}';",
+    )?;
+    for (path, text) in late {
+        repo.repo.write(&path, &text)?;
+    }
+    Ok(repo)
+}
+
+#[test]
+fn a_search_during_the_first_build_reads_files_not_indexed_yet() -> TestResult {
+    let repo = half_built("half-built")?;
+    for mut query in [request("exact_host"), regex(r"exact_host\(")] {
+        query.kind = KindFilter::Text;
+        let outcome = run(&repo, &query)?;
+        assert_eq!(outcome.scan_reason, Some(ScanReason::BuildUnfinished));
+        assert_eq!(outcome.matches, 121, "{outcome:?}");
+        assert!(!outcome.matches_at_least());
+
+        query.deadline = Duration::ZERO;
+        let outcome = run(&repo, &query)?;
+        assert!(outcome.stopped_early(), "{outcome:?}");
+    }
+    // `call_119` is only on disk so far.
+    let mut symbol = request("call_119");
+    symbol.kind = KindFilter::Symbol;
+    let outcome = run(&repo, &symbol)?;
+    assert_eq!(places(&outcome), [("src/call_119.rs".to_owned(), 1)]);
+    assert!(!outcome.matches_at_least());
+    Ok(())
+}
+
+#[test]
+fn a_changed_file_answers_as_it_is_now() -> TestResult {
+    let repo = build("changed", &many_callers())?;
+    repo.repo
+        .write("src/zz_net.rs", "\n\npub fn fresh_host() {}\n")?;
+    repo.repo
+        .write("src/new.rs", "pub fn exact_host_v2() {}\n")?;
+    let mut fresh = request("fresh_host");
+    fresh.changed = vec!["src/zz_net.rs".into(), "src/new.rs".into()];
+    let outcome = run(&repo, &fresh)?;
+    assert_eq!(places(&outcome), [("src/zz_net.rs".to_owned(), 3)]);
+    assert_eq!(outcome.hits[0].field, HitField::Symbol);
+
+    // The definition is gone from the file, and a new file is searched too.
+    fresh.query = "exact_host".into();
+    let outcome = run(&repo, &fresh)?;
+    assert_eq!(outcome.matches, 121, "{outcome:?}");
+    assert!(outcome.hits.iter().all(|hit| hit.path != "src/zz_net.rs"));
+    fresh.in_paths = vec!["src/new.rs".into()];
+    assert_eq!(places(&run(&repo, &fresh)?), [("src/new.rs".to_owned(), 1)]);
+    Ok(())
+}
+
+#[test]
+fn words_past_the_indexed_part_of_a_file_are_found() -> TestResult {
+    let mut long = "// filler line of plain words\n".repeat(60_000);
+    long.push_str("fn needle_at_the_end() {}\n");
+    assert!(long.len() > 1 << 20);
+    let repo = TestRepo::build(
+        "long",
+        &[("src/long.rs", &long), ("src/a.rs", "fn a() {}\n")],
+    )?;
+    for query in [request("needle_at_the_end"), regex(r"needle_\w+_end")] {
+        let outcome = run(&repo, &query)?;
+        assert_eq!(places(&outcome), [("src/long.rs".to_owned(), 60_001)]);
+        assert!(!outcome.matches_at_least(), "{outcome:?}");
+    }
+    Ok(())
+}

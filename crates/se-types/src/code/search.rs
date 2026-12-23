@@ -172,7 +172,8 @@ pub struct FileImpactHop {
     pub accuracy: Accuracy,
 }
 
-/// Counts describe this bounded live-source scan, not an entire unseen tree.
+/// What a code search found and read. Files left out are counted by reason,
+/// each once.
 #[derive(
     Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
@@ -185,10 +186,27 @@ pub struct TextSearchStats {
     pub oversized_files: u32,
     pub changed_files: u32,
     pub unavailable_files: u32,
+    /// Left unread when the time limit passed.
     pub time_limited_files: u32,
     pub line_limited_files: u32,
+    /// Matches found that come after this page.
     pub omitted_matches: u64,
+    /// Every match found, on this page or not.
+    #[serde(default)]
+    pub matches: u64,
+    /// There may be matches beyond those counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub matches_at_least: bool,
+    /// Left unread because they could only add matches ranked after this page.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lower_ranked_files: u32,
 }
+
+// Serde hands the field by reference.
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "SearchResultsWire")]
 pub struct SearchResults {

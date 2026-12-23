@@ -1,11 +1,11 @@
-//! A scoped search past the confirmation cap still reads and returns its
-//! candidates, and an empty quoted phrase is refused instead of scanning.
+//! A scoped search reads every candidate in its scope and none outside it, and
+//! an empty quoted phrase is refused instead of scanning.
 use se_atlas::index::{
     IndexError,
     custody::IndexSourceRoot,
     store::{BuildOptions, Reader, Store, StoreIdentity},
 };
-use se_atlas::search::{MAX_CONFIRM_FILES, SearchRequest, search};
+use se_atlas::search::{SearchRequest, search};
 use std::{
     fs,
     path::PathBuf,
@@ -60,7 +60,7 @@ fn indexed(
 }
 
 #[test]
-fn a_scoped_search_past_the_cap_reads_its_candidates() -> TestResult {
+fn a_scoped_search_reads_every_candidate_in_scope() -> TestResult {
     let files: Vec<String> = (0..400)
         .flat_map(|n| [format!("in/f{n:03}.rs"), format!("out/f{n:03}.rs")])
         .collect();
@@ -71,19 +71,10 @@ fn a_scoped_search_past_the_cap_reads_its_candidates() -> TestResult {
     let outcome = search(&reader, &root, &request)?;
     assert!(!outcome.hits.is_empty());
     assert!(outcome.hits.iter().all(|hit| hit.path.starts_with("in/")));
-    assert_eq!(outcome.files_read, MAX_CONFIRM_FILES);
-    // Past the cap the tally stops early and counts the rest unread.
-    assert!(
-        outcome.files_unread >= 400 - MAX_CONFIRM_FILES,
-        "{}",
-        outcome.files_unread
-    );
-    assert_eq!(
-        outcome.candidate_files,
-        MAX_CONFIRM_FILES + outcome.files_unread
-    );
-    assert!(!outcome.deadline_reached);
-    assert!(outcome.stopped_early());
+    assert_eq!((outcome.files_read, outcome.candidate_files), (400, 400));
+    assert_eq!((outcome.matches, outcome.matching_files), (400, 400));
+    assert_eq!(outcome.omitted, 400 - outcome.hits.len());
+    assert!(!outcome.stopped_early());
     Ok(())
 }
 

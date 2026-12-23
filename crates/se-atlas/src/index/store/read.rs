@@ -108,6 +108,11 @@ impl ReadSnapshot<'_> {
         read_postings(&self.tx, tok)
     }
 
+    /// Every file holding any of `toks`, sorted, each with their summed tf.
+    pub(crate) fn files_of_any(&self, toks: &[i64]) -> Result<Vec<(i64, u32)>> {
+        files_of_any(&self.tx, toks)
+    }
+
     pub fn effective_df(&self, tok: i64) -> Result<u64> {
         effective_df(&self.tx, tok)
     }
@@ -167,6 +172,35 @@ pub fn read_postings(conn: &Connection, tok: i64) -> Result<Vec<(i64, u32)>> {
         merged.sort_unstable_by_key(|(file, _)| *file);
     }
     Ok(merged)
+}
+
+/// As [`read_postings`] for many tokens at once: what is the same for all of
+/// them is read once.
+fn files_of_any(conn: &Connection, toks: &[i64]) -> Result<Vec<(i64, u32)>> {
+    let changed: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM post_delta)")?
+        .query_row([], |row| row.get(0))?;
+    let whole = changed || cold_watermark(conn)?.is_some();
+    // File ids are small and dense, so tf is summed in a slot per file.
+    let mut tf_of: Vec<u32> = Vec::new();
+    for &tok in toks {
+        let postings = if whole {
+            read_postings(conn, tok)?
+        } else {
+            base_postings(conn, tok)?
+        };
+        for (file, tf) in postings {
+            let Ok(file) = usize::try_from(file) else {
+                continue;
+            };
+            if tf_of.len() <= file {
+                tf_of.resize(file + 1, 0);
+            }
+            tf_of[file] = tf_of[file].saturating_add(tf);
+        }
+    }
+    let held = tf_of.into_iter().zip(0i64..).filter(|(tf, _)| *tf > 0);
+    Ok(held.map(|(tf, file)| (file, tf)).collect())
 }
 
 /// Live document frequency: `vocab.df` adjusted by pending deltas.
