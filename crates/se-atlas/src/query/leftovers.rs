@@ -20,7 +20,7 @@ use crate::index::{
 };
 use crate::search::{Budget, confirm::hit_text};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     time::Instant,
 };
 
@@ -28,6 +28,8 @@ use std::{
 const MAX_KEPT: usize = 200;
 /// Files whose outline is read to name the function around a line.
 const MAX_OUTLINED: usize = 64;
+/// Lines of one data file worth listing: one shows how the rest say it.
+pub(crate) const DATA_ROWS: usize = 2;
 
 /// Where on its line a name stands, in the order an editor needs them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,6 +48,8 @@ pub struct Use {
     pub text: String,
     pub enclosing: Option<String>,
     pub place: Place,
+    /// Further lines of this file that say the name, counted but not kept.
+    pub more_in_file: u32,
 }
 
 /// Lines, and the files they are in.
@@ -91,6 +95,57 @@ pub fn leftovers(
     };
     scan.run(&delta.name, |file, path, bytes| {
         judge.read(file, path, bytes)
+    })
+}
+
+/// The lines that say a name declared differently now, past its `known` ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mentions {
+    /// In comments, strings, docs and data.
+    pub text: Total,
+    /// In code that is not known to mean this declaration, and as a plain
+    /// word anywhere.
+    pub others: Total,
+    pub complete: bool,
+}
+
+/// Count what else says the name of `delta`, declared at `line`: every line
+/// outside `known`, the lines by file that use or import it.
+pub fn mentions(
+    reader: &Reader,
+    root: &IndexSourceRoot,
+    delta: &NameDelta,
+    line: u32,
+    known: &BTreeMap<String, BTreeSet<u32>>,
+    deadline: Instant,
+) -> Result<Mentions> {
+    let snapshot = reader.snapshot()?;
+    let judge = Judge::new(&snapshot, delta, deadline)?;
+    let scan = Scan {
+        snapshot: &snapshot,
+        root,
+        own: &delta.path,
+        deadline,
+    };
+    let found = scan.run(&delta.name, |_, path, bytes| {
+        let known = |at: u32| known.get(path).is_some_and(|lines| lines.contains(&at));
+        let (mut uses, mut others) = each_line(path, bytes, &delta.name, |place, spot, line| {
+            place == Place::Code || known(line.number) || judge.means(place, line.of(place), spot)
+        });
+        let mut declared = path != delta.path;
+        uses.retain(|one| {
+            let own = !declared && one.place == Place::Code && one.line >= line;
+            declared |= own;
+            let other = one.place == Place::Code && !own && !known(one.line);
+            others = others.saturating_add(u32::from(other));
+            one.place != Place::Code && !known(one.line)
+        });
+        (uses, others)
+    })?;
+    Ok(Mentions {
+        text: found.text,
+        others: found.others,
+        complete: found.complete,
     })
 }
 
@@ -167,6 +222,13 @@ impl Scan<'_> {
             out.code.add(u32::try_from(code).unwrap_or(u32::MAX));
             out.text
                 .add(u32::try_from(uses.len() - code).unwrap_or(u32::MAX));
+            if data(path) && uses.len() > DATA_ROWS {
+                let more = uses.len() - DATA_ROWS;
+                uses.truncate(DATA_ROWS);
+                if let Some(last) = uses.last_mut() {
+                    last.more_in_file = u32::try_from(more).unwrap_or(u32::MAX);
+                }
+            }
             if code > 0 && outlined < MAX_OUTLINED {
                 outlined += 1;
                 self.enclose(*file, &mut uses)?;
@@ -387,6 +449,7 @@ pub(crate) fn declares(before: &str, after: &str) -> bool {
 /// One line as written, without comments, and without comments and strings.
 #[derive(Clone, Copy)]
 struct Masks<'l> {
+    number: u32,
     raw: &'l str,
     quoted: &'l str,
     bare: &'l str,
@@ -420,25 +483,31 @@ fn each_line(
     let (mut uses, mut others) = (Vec::new(), 0u32);
     let masked = quoted.split('\n').zip(bare.split('\n'));
     for (number, (raw, (quoted, bare))) in raw.split('\n').zip(masked).enumerate() {
-        let line = Masks { raw, quoted, bare };
+        let line = Masks {
+            number: u32::try_from(number + 1).unwrap_or(u32::MAX),
+            raw,
+            quoted,
+            bare,
+        };
         let place = match grammar {
             Grammar::Markdown => Place::Docs,
             Grammar::Text if prose(path) => Place::Docs,
-            Grammar::Json | Grammar::Toml | Grammar::Yaml => Place::Config,
+            _ if data(path) => Place::Config,
             _ if !find_words(bare, name, true).is_empty() => Place::Code,
             _ if !find_words(quoted, name, true).is_empty() => Place::String,
             _ => Place::Comment,
         };
         let said = find_words(line.of(place), name, true);
         others = others.saturating_add(u32::from(!said.is_empty()));
-        if said.into_iter().any(|spot| keep(place, spot, line)) {
+        if let Some((at, _)) = said.into_iter().find(|spot| keep(place, *spot, line)) {
             others -= 1;
             uses.push(Use {
                 path: path.to_owned(),
-                line: u32::try_from(number + 1).unwrap_or(u32::MAX),
-                text: hit_text(raw),
+                line: line.number,
+                text: hit_text(raw, at),
                 enclosing: None,
                 place,
+                more_in_file: 0,
             });
         }
     }
@@ -529,13 +598,28 @@ impl<'a> NamedFile<'a> {
 }
 
 /// A file's module name as an import spells it.
-fn module_of(path: &str) -> Option<&str> {
+pub(super) fn module_of(path: &str) -> Option<&str> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let stem = name.split('.').next().filter(|stem| !stem.is_empty())?;
     if matches!(stem, "mod" | "lib" | "index" | "__init__" | "main") {
         return dir.rsplit('/').next().filter(|name| !name.is_empty());
     }
     Some(stem)
+}
+
+/// A file of data or settings, which may say one name on every line.
+pub(crate) fn data(path: &str) -> bool {
+    const ENDINGS: &str = "csv tsv xml plist ini cfg conf properties env lock jsonl ndjson \
+                           geojson ipynb snap svg po";
+    let grammar = Grammar::detect(path);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ending = name.rsplit_once('.').map(|(_, kind)| kind);
+    matches!(grammar, Grammar::Json | Grammar::Toml | Grammar::Yaml)
+        || grammar == Grammar::Text
+            && ending.is_some_and(|kind| {
+                let mut known = ENDINGS.split_whitespace();
+                known.any(|known| known.eq_ignore_ascii_case(kind))
+            })
 }
 
 /// A plain-text file people read, rather than code in a language that has no

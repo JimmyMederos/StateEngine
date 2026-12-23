@@ -88,7 +88,47 @@ fn one(definition: &InspectDefinition) -> String {
     } else {
         candidate(item)
     };
-    line + "\n"
+    line + "\n" + &blocks(item)
+}
+
+/// `  impl L25-37, L39-91 · src/record.rs L54-134`: where the type of `item`
+/// is added to, the lines in its own file without the path.
+fn blocks(item: &InspectCandidate) -> String {
+    let Some(first) = item.blocks.first() else {
+        return String::new();
+    };
+    let mut files = Vec::new();
+    for file in item.blocks.chunk_by(|a, b| a.path == b.path) {
+        let lines = file.iter().map(|block| match block.lines {
+            (first, last) if last > first => format!("L{first}-{last}"),
+            (first, _) => format!("L{first}"),
+        });
+        let lines = lines.collect::<Vec<_>>().join(", ");
+        files.push(match file.first() {
+            Some(block) if block.path != item.path => {
+                format!("{} {lines}", escape(block.path.as_str()))
+            }
+            Some(_) | None => lines,
+        });
+    }
+    if item.more_blocks > 0 {
+        files.push(format!("+{} more", item.more_blocks));
+    }
+    format!(
+        "  {} {}\n",
+        block_word(first.sig.as_deref()),
+        files.join(" · ")
+    )
+}
+
+/// What its language calls a block that adds to a type.
+fn block_word(sig: Option<&str>) -> &'static str {
+    let first = sig.and_then(|sig| sig.split_whitespace().next());
+    if first == Some("extension") {
+        "extension"
+    } else {
+        "impl"
+    }
 }
 
 /// `Kind path:first-last · signature`, on one sanitized line.
@@ -118,9 +158,20 @@ fn lines_of(item: &InspectCandidate) -> String {
 fn choices(items: &[InspectCandidate], capped: bool, room: usize) -> String {
     let name = items.first().map_or("", |item| item.name.as_str());
     let more = if capped { "+" } else { "" };
+    let apart = items.iter().filter(|item| item.apart.is_some()).count();
+    let types = items.len() - apart;
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let what = match (types, apart) {
+        (_, 0) => format!("{types}{more} definition{}", s(types)),
+        (0, _) => format!("{apart}{more} impl block{} and no declaration", s(apart)),
+        _ => format!(
+            "{types}{more} definition{} and {apart} separate impl block{}",
+            s(types),
+            s(apart)
+        ),
+    };
     let mut output = format!(
-        "{}{more} definitions of {}; inspect one by its path:line\n",
-        items.len(),
+        "{what} of {}; inspect one by its path:line\n",
         terminal::preview_line(name, SIG_BYTES, "…")
     );
     let mut shown = 0;
@@ -145,7 +196,15 @@ fn choices(items: &[InspectCandidate], capped: bool, room: usize) -> String {
             };
             line.push_str(&format!(" · {}{floor} use{s}", uses.lines));
         }
+        match item.apart {
+            Some(BlockApart::DeclaredElsewhere) if types > 0 => {
+                line.push_str(" · of a type declared elsewhere");
+            }
+            Some(BlockApart::Unclear) => line.push_str(" · which type it adds to is unclear"),
+            Some(BlockApart::DeclaredElsewhere) | None => {}
+        }
         line.push('\n');
+        line.push_str(&blocks(item));
         if output.len() + line.len() + NOTE > room {
             break;
         }

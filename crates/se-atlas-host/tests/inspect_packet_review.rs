@@ -12,8 +12,8 @@ use se_core::ops::{
 use se_types::{
     Read,
     code::{
-        AtlasCursor, AtlasFormat, AtlasPrincipal, AtlasTarget, AtlasText as _, BulkReason,
-        CodeChange, DiffScope, Impact, InspectFocus, InspectSection, QueryText,
+        AtlasCursor, AtlasFormat, AtlasPrincipal, AtlasTarget, AtlasText as _, BlockApart,
+        BulkReason, CodeChange, DiffScope, Impact, InspectFocus, InspectSection, QueryText,
     },
 };
 use std::{fmt::Write as _, process::Command};
@@ -748,6 +748,117 @@ fn choices_put_the_used_definition_first_and_say_what_holds_each() -> TestResult
         assert!(row.starts_with(start), "{row:?}: {rendered}");
     }
     assert!(!rendered.contains("# "), "{rendered}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn a_type_is_one_choice_with_its_impl_blocks_under_it() -> TestResult {
+    let mut live = LiveRoot::start(
+        "inspect-blocks",
+        &[
+            ("alpha/Cargo.toml", "[package]\nname = \"alpha\"\n"),
+            ("alpha/src/lib.rs", "pub mod record;\npub mod store;\n"),
+            (
+                "alpha/src/store.rs",
+                "mod fork;\npub struct Session {\n    id: u8,\n}\nimpl Session {\n    fn id(&self) -> u8 { self.id }\n}\n",
+            ),
+            (
+                "alpha/src/store/fork.rs",
+                "use super::*;\nimpl Session {\n    fn fork(&self) {}\n}\n",
+            ),
+            (
+                "alpha/src/record.rs",
+                "use crate::store::Session;\nimpl Session {\n    pub fn record(&self) {}\n}\n",
+            ),
+            ("beta/Cargo.toml", "[package]\nname = \"beta\"\n"),
+            (
+                "beta/src/lib.rs",
+                "mod show;\npub struct Session;\nimpl Default for Session {\n    fn default() -> Self { Self }\n}\n",
+            ),
+            // Another crate's type: neither of the two above.
+            (
+                "beta/src/show.rs",
+                "use outside::Session;\nimpl crate::Show for Session {\n    fn show(&self) {}\n}\n",
+            ),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let input = inspect_input("Session", AtlasFormat::Compact)?;
+    let rendered = text(run(&live, AtlasRead::Inspect(input))?, Surface::Cli)?;
+    assert!(
+        rendered.starts_with(
+            "2 definitions and 1 separate impl block of Session; inspect one by its path:line\n"
+        ),
+        "{rendered}"
+    );
+    for said in [
+        "alpha/src/store.rs:2-4: pub struct Session",
+        "\n  impl L5-7 · alpha/src/record.rs L2-4 · alpha/src/store/fork.rs L2-4\n",
+        "beta/src/lib.rs:2: pub struct Session",
+        "\n  impl L3-5\n",
+        "beta/src/show.rs:2-4: impl crate::Show for Session · of a type declared elsewhere\n",
+    ] {
+        assert!(rendered.contains(said), "{said:?}: {rendered}");
+    }
+    let json = inspect_input("Session", AtlasFormat::Json)?;
+    let AnyOutput::AtlasInspect(found) = run(&live, AtlasRead::Inspect(json))? else {
+        return Err("not an inspect answer".into());
+    };
+    let Some(InspectFocus::Candidates { items, .. }) = &found.value.focus else {
+        return Err("not a list to choose from".into());
+    };
+    let blocks: Vec<usize> = items.iter().map(|item| item.blocks.len()).collect();
+    assert_eq!(blocks.iter().sum::<usize>(), 4, "{items:?}");
+    let apart: Vec<_> = items.iter().filter_map(|item| item.apart).collect();
+    assert_eq!(apart, [BlockApart::DeclaredElsewhere]);
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn a_type_with_blocks_in_other_files_is_still_one_definition() -> TestResult {
+    let mut live = LiveRoot::start(
+        "inspect-one-type",
+        &[
+            ("Cargo.toml", "[package]\nname = \"example\"\n"),
+            (
+                "src/lib.rs",
+                "pub mod ledger;\npub mod left;\npub mod post;\npub mod right;\npub mod both;\n",
+            ),
+            (
+                "src/ledger.rs",
+                "pub struct Ledger {\n    pub total: u8,\n}\n",
+            ),
+            (
+                "src/post.rs",
+                "use crate::ledger::Ledger;\nimpl Ledger {\n    pub fn post(&self) {}\n}\npub fn open() -> Ledger {\n    Ledger { total: 0 }\n}\n",
+            ),
+            ("src/left.rs", "pub struct Hand;\n"),
+            ("src/right.rs", "pub struct Hand;\n"),
+            // Either one: the block says neither.
+            (
+                "src/both.rs",
+                "use crate::{left::*, right::*};\nimpl Hand {\n    fn wave(&self) {}\n}\n",
+            ),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let ask = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let input = inspect_input(name, AtlasFormat::Compact)?;
+        text(run(&live, AtlasRead::Inspect(input))?, Surface::Cli)
+    };
+    let one = ask("Ledger")?;
+    assert!(
+        one.starts_with("Struct src/ledger.rs:1-3\n  impl src/post.rs L2-4\n```\n"),
+        "{one}"
+    );
+    assert!(one.contains("in open: Ledger { total: 0 }"), "{one}");
+    let hands = ask("Hand")?;
+    assert!(
+        hands.starts_with("2 definitions and 1 separate impl block of Hand; "),
+        "{hands}"
+    );
+    let said = "src/both.rs:2-4: impl Hand · which type it adds to is unclear\n";
+    assert!(hands.contains(said), "{hands}");
     live.stop(STOP_TIMEOUT)
 }
 

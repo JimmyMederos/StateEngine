@@ -23,6 +23,7 @@ use crate::index::decode;
 pub use declared::display_name;
 pub use outline::{Accuracy, Symbol, SymbolKind, find_word};
 pub(crate) use outline::{find_words, parents_first};
+pub(crate) use rust::impl_path;
 use std::{borrow::Cow, collections::HashMap, fmt, panic::AssertUnwindSafe};
 
 /// File flag bits stored in `files.flags`. Every word of a file with none of
