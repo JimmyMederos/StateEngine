@@ -75,7 +75,8 @@ impl QueryText {
             return Err(SeError::invalid(
                 "Atlas query",
                 "1..1024 UTF-8 bytes, nonblank and without NUL",
-            ));
+            )
+            .advise("Ask for a name, a path, exact text, a pattern or a short description."));
         }
         Ok(Self(value))
     }

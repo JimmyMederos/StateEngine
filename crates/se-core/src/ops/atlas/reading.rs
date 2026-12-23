@@ -322,7 +322,8 @@ fn joined_by(word: &str, marks: &str) -> bool {
     let mut parts = name.split(|c| marks.contains(c));
     name.contains(|c| marks.contains(c)) && parts.all(|part| part.starts_with(char::is_alphabetic))
 }
-fn path_like(name: &str) -> bool {
+/// Whether `name` is spelled like a file: `lib.rs`, `src/bin/main`.
+pub fn path_like(name: &str) -> bool {
     let path = name.split_once(':').map_or(name, |(path, _)| path);
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let extension = file.rsplit_once('.').is_some_and(|(stem, extension)| {

@@ -1,5 +1,6 @@
 // Canonical typed error declarations; like-class failures share a code while preserving cause and legal remedy in detail.
 codes! {
+    AtlasPathAmbiguous => ("atlas-path-ambiguous", Usage) { path: String, what: String, files: Vec<String>, next_step: String } => "`{path}` is {what}", "{next_step}";
     AtlasSymbolAmbiguous => ("atlas-symbol-ambiguous", Usage) { symbol: String, candidates: Vec<String> } => "`{symbol}` names {candidates.len} symbols", "narrow with `--path FILE`, `--kind KIND`, or `--path FILE --line N`; the candidates list the kind";
     CommandRetired => ("command-retired", Usage) { old: String, reason: String, workflow: String } => "`{old}` was retired: {reason}", "{workflow}";
     CursorInvalid => ("cursor-invalid", Usage) { reason: String, next_step: String } => "this cursor isn't valid here ({reason})", "{next_step}";
@@ -61,8 +62,8 @@ codes! {
     WakeNotRunning => ("wake-not-running", Refused) { agent: AgentId } => "{agent} isn't running, so there is nothing to wake", "Use `se launch {agent}`";
     WindowUnavailable => ("window-unavailable", Refused) { tried: Vec<String> } => "no terminal window could be opened ({tried})", "Use `se launch AGENT --detach`, or set `launch.terminal`";
     AgentUnknown => ("agent-unknown", Unknown) { selector: String, suggestion: Option<String> } => "no agent `{selector}` in {project}", "Use `se agent list`";
-    AtlasPathUnknown => ("atlas-path-unknown", Unknown) { path: String } => "{path} isn't indexed", "Check the repository path and its spelling; use local file search if the code index has no entry.";
-    AtlasSymbolUnknown => ("atlas-symbol-unknown", Unknown) { symbol: String } => "no symbol `{symbol}`", "Check the symbol spelling or search the repository text directly.";
+    AtlasPathUnknown => ("atlas-path-unknown", Unknown) { path: String, place: String, close: Vec<String>, next_step: String } => "no file `{path}` {place}", "{next_step}";
+    AtlasSymbolUnknown => ("atlas-symbol-unknown", Unknown) { symbol: String, place: String, close: Vec<String>, next_step: String } => "no definition of `{symbol}` {place}", "{next_step}";
     CommittedResponseUnavailable => ("committed-response-unavailable", Incomplete) { operation: Box<str>, key: Option<String>, natural_events: Box<[EventId]>, committed_events: Box<[EventId]>, reason: Box<str> } => "Commit confirmed for {operation}; continuation failed: {reason}; original key {key}, natural events {natural_events}", "Rerun the same command with --key K (CLI), substituting the original detail.key, or repeat the call with the same idempotency_key (MCP) to read the confirmed receipt; natural capture/markers replay the original natural_events unchanged";
     CaptureIncomplete => ("capture-incomplete", Incomplete) { committed_events: Vec<EventId>, natural_keys: Vec<String>, reason: String } => "Capture stopped after committed events {committed_events}, natural keys {natural_keys}: {reason}", "Repeat the same hook with its original session/provider/turn identities; already committed turns replay";
     CommitOutcomeUnknown => ("commit-outcome-unknown", Unknown) { operation: String, key: Option<String>, natural_events: Vec<EventId> } => "Commit outcome unknown for {operation}; original key {key}, natural events {natural_events}", "Rerun the same command with --key K (CLI), substituting the original detail.key, or repeat the call with the same idempotency_key (MCP); natural capture/markers replay the original natural_events unchanged";

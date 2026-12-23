@@ -94,7 +94,9 @@ pub(crate) fn unresolved<T, U>(
             }
             Ok(Err(unknown(
                 index,
-                &format!("target not indexed; search by name or path and inspect coverage{hint}"),
+                &format!(
+                    "not in the index, which may still be missing files; `se atlas NAME` searches them as well{hint}"
+                ),
             )))
         }
     }
@@ -102,9 +104,7 @@ pub(crate) fn unresolved<T, U>(
 
 /// The refusal for a path Atlas never reads.
 pub(crate) fn refused(path: &str) -> String {
-    format!(
-        "{path} is a private file Atlas never reads or indexes; open it directly if you need it"
-    )
+    format!("{path} is private; Atlas never opens it")
 }
 
 /// How a listed file stands against the dirty paths: `None` when it was

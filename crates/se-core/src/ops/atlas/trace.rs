@@ -15,10 +15,14 @@ const MOST_DEPTH: u8 = 8;
 #[serde(deny_unknown_fields)]
 pub struct AtlasTrace {
     /// Where the calls start: a function, Type::method, type, path or path:line. Alone, lists what it calls.
+    // Every end has a plain spelling, so only that is advertised; the tagged
+    // forms the other commands take are read here too.
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     pub from: Option<Box<AtlasTarget>>,
     /// Where they end, in the same spellings. Alone, lists who calls it.
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     pub to: Option<Box<AtlasTarget>>,
     /// Calls followed from one end alone, 1 to 8; default 2.
     #[serde(default)]
@@ -77,13 +81,15 @@ impl AtlasTrace {
             return Err(SeError::invalid(
                 "Atlas trace paging",
                 "no cursor; a trace is one answer, widened by its byte budget",
-            ));
+            )
+            .advise(super::NO_CURSOR));
         }
         if self.from.is_none() && self.to.is_none() {
             return Err(SeError::invalid(
                 "Atlas trace ends",
                 "from, to or both: a function, Type::method, path or path:line",
-            ));
+            )
+            .advise("Give `from` for what it calls, `to` for who calls it, or both."));
         }
         for end in self.from.iter().chain(&self.to) {
             target(end)?;

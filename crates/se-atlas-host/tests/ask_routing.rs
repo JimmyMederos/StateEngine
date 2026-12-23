@@ -220,10 +220,15 @@ fn a_name_with_its_scope_or_marks_is_a_name() -> TestResult {
     }
     // The wrong scope is said to be wrong, and what is there is shown.
     let shown = text(&live, &["g:AlignText"])?;
-    assert!(shown.contains("no such name in that scope"), "{shown}");
+    let missed = "no definition of `g:AlignText` here";
+    assert!(shown.contains(missed), "{shown}");
+    assert!(
+        shown.contains("searched the files for its last part"),
+        "{shown}"
+    );
     assert!(shown.contains("s:AlignText"), "{shown}");
     let shown = text(&live, &["qqz::wwkkxx"])?;
-    assert!(shown.contains("no such name, path or text"), "{shown}");
+    assert!(shown.contains("no file or text has it either"), "{shown}");
     Ok(())
 }
 
@@ -246,13 +251,20 @@ fn an_unknown_name_is_searched_for_in_the_same_call() -> TestResult {
     assert_eq!(found.answers[0].read_as, ReadAs::UnknownName);
     let shown = text(&live, &["read_haeder"])?;
     assert!(
-        shown.starts_with("[read as: no such name or path; searched"),
+        shown.starts_with("[no definition of `read_haeder` here; close names: read_header; searched the files for it]\n"),
         "{shown}"
     );
     assert!(shown.contains("read_header"), "{shown}");
     let shown = text(&live, &["zz_nothing_like_it"])?;
     assert!(
-        shown.starts_with("[read as: no such name, path or text]"),
+        shown.starts_with(
+            "[no definition of `zz_nothing_like_it` here; no file or text has it either]\n"
+        ),
+        "{shown}"
+    );
+    let shown = text(&live, &["src/nowhere.rs"])?;
+    assert!(
+        shown.starts_with("[no file `src/nowhere.rs` here"),
         "{shown}"
     );
     // Text that is nowhere as written is looked for by its words.
@@ -274,8 +286,9 @@ fn several_questions_share_one_answer_and_one_failure_hides_none() -> TestResult
     ] {
         assert!(shown.contains(heading), "{heading} is missing:\n{shown}");
     }
-    let private = shown.split("## .env [name]").nth(1).unwrap_or_default();
-    assert!(private.starts_with("\nno answer: "), "{shown}");
+    let private = shown.split("## .env [file]").nth(1).unwrap_or_default();
+    let said = "\nunknown: .env is private; Atlas never opens it\n## ";
+    assert!(private.starts_with(said), "{shown}");
     assert_eq!(shown.matches("\nindex: ").count(), 1, "{shown}");
     let output = run(&live, input(&asked, AtlasFormat::Compact)?)?;
     assert_eq!(output.atlas_exit(false), Some(0));
@@ -338,5 +351,36 @@ fn several_json_answers_stay_inside_the_byte_budget() -> TestResult {
     let kept = |a: &&se_core::ops::AskAnswer| !matches!(a.reply, AskReply::Refused(_));
     assert_eq!(found.value.answers.len(), 5);
     assert!(found.value.answers.iter().filter(kept).count() >= 1);
+    Ok(())
+}
+
+/// Protects: an answer that shows every use does not send the reader back for
+/// files that only reach the name through those uses; one that was cut does.
+#[test]
+fn only_a_cut_answer_names_the_impact_section() -> TestResult {
+    let live = LiveRoot::start(
+        "ask-hint",
+        &[
+            ("src/lib.rs", "pub mod base;\npub mod mid;\npub mod top;\n"),
+            ("src/base.rs", "pub fn level() -> u8 {\n    1\n}\n"),
+            (
+                "src/mid.rs",
+                "use crate::base::level;\n\npub fn middle() -> u8 {\n    level()\n}\n\npub fn again() -> u8 {\n    level()\n}\n",
+            ),
+            (
+                "src/top.rs",
+                "use crate::mid::middle;\n\npub fn upper() -> u8 {\n    middle()\n}\n",
+            ),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let whole = text(&live, &["level"])?;
+    assert!(whole.contains("src/mid.rs"), "{whole}");
+    assert!(!whole.contains("--section impact"), "{whole}");
+    let mut one_row = input(&["level"], AtlasFormat::Compact)?;
+    one_row.options.limit = Some(1);
+    let cut = compact(&run(&live, one_row)?, 16384 - 256, false, Surface::Cli)?;
+    let cut = cut.ok_or("no compact text")?;
+    assert!(cut.contains("--section impact"), "{cut}");
     Ok(())
 }
