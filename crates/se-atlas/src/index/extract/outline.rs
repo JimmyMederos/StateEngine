@@ -33,6 +33,10 @@ pub enum SymbolKind {
     Target = 18,
     Stage = 19,
     Test = 20,
+    /// One value of an enum or sum type, held by that type.
+    Variant = 21,
+    /// A named field or property, held by its type.
+    Field = 22,
 }
 
 impl SymbolKind {
@@ -42,7 +46,7 @@ impl SymbolKind {
 
     /// The kind stored as `code`, if this version knows it.
     pub fn from_code(code: i64) -> Option<Self> {
-        const ALL: [SymbolKind; 20] = [
+        const ALL: [SymbolKind; 22] = [
             SymbolKind::Module,
             SymbolKind::Function,
             SymbolKind::Method,
@@ -63,6 +67,8 @@ impl SymbolKind {
             SymbolKind::Target,
             SymbolKind::Stage,
             SymbolKind::Test,
+            SymbolKind::Variant,
+            SymbolKind::Field,
         ];
         ALL.into_iter().find(|kind| kind.code() == code)
     }
@@ -90,7 +96,15 @@ impl SymbolKind {
             Self::Target => "target",
             Self::Stage => "stage",
             Self::Test => "test",
+            Self::Variant => "variant",
+            Self::Field => "field",
         }
+    }
+
+    /// A part of a type's own declaration rather than a declaration of its
+    /// own: outlines, hubs and rankings put these after everything else.
+    pub fn is_member(self) -> bool {
+        matches!(self, Self::Variant | Self::Field)
     }
 
     fn holds_methods(self) -> bool {

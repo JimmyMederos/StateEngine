@@ -86,7 +86,8 @@ pub(crate) fn kind(kind: V5Kind) -> SymbolKind {
         V5Kind::Const => SymbolKind::Constant,
         V5Kind::Variable => SymbolKind::Variable,
         V5Kind::Macro => SymbolKind::Macro,
-        V5Kind::Key | V5Kind::Item => SymbolKind::Field,
+        V5Kind::Variant => SymbolKind::EnumVariant,
+        V5Kind::Key | V5Kind::Item | V5Kind::Field => SymbolKind::Field,
     }
 }
 

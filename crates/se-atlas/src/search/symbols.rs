@@ -324,6 +324,8 @@ mod tests {
             SymbolKind::Target,
             SymbolKind::Stage,
             SymbolKind::Test,
+            SymbolKind::Variant,
+            SymbolKind::Field,
         ];
         for kind in all {
             let expected = match kind {
@@ -347,11 +349,13 @@ mod tests {
                 SymbolKind::Target => 18,
                 SymbolKind::Stage => 19,
                 SymbolKind::Test => 20,
+                SymbolKind::Variant => 21,
+                SymbolKind::Field => 22,
             };
             assert_eq!(kind.code(), expected);
             assert_eq!(SymbolKind::from_code(expected), Some(kind));
         }
         assert_eq!(SymbolKind::from_code(0), None);
-        assert_eq!(SymbolKind::from_code(21), None);
+        assert_eq!(SymbolKind::from_code(23), None);
     }
 }

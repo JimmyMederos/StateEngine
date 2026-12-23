@@ -278,6 +278,8 @@ fn names_code(kind: SymbolKind) -> bool {
         | SymbolKind::Const
         | SymbolKind::Variable
         | SymbolKind::Macro
+        | SymbolKind::Variant
+        | SymbolKind::Field
         | SymbolKind::Test => true,
         SymbolKind::Module
         | SymbolKind::Namespace
