@@ -6,6 +6,7 @@ pub(crate) mod history;
 pub(crate) mod nav;
 pub(crate) mod outline;
 pub(crate) mod records;
+pub(crate) mod trace;
 
 use se_atlas::index::extract::{LanguageTag, SymbolKind as V5Kind, file_key};
 use se_types::code::AtlasText as _;

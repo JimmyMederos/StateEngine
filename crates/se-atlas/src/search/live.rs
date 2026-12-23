@@ -10,6 +10,7 @@ use crate::index::{
 };
 use crate::search::{
     Budget, Scope,
+    rank::Origin,
     scan::{Content, ScanFile},
 };
 use rusqlite::{Connection, OptionalExtension};
@@ -82,6 +83,7 @@ pub(crate) fn tree(
             let known = indexed.get(&path).copied();
             ScanFile {
                 id: known.unwrap_or(-at),
+                origin: Origin::of(&path, 0),
                 path,
                 live: known.is_none(),
                 content,

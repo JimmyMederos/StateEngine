@@ -206,11 +206,11 @@ fn explain_summary(value: &SearchResults) -> String {
     } else {
         match (has_code, has_records) {
             (true, false) => {
-                "terms matched, typo-free, signal: definition > source > test > docs, spelled as asked, score, path, line"
+                "terms matched, typo-free, own files before data, generated and vendored ones, capitals as asked, signal: definition > source > test > docs, spelled as asked, score, path, line"
             }
             (false, true) => "newest first (occurred_unix_ms desc)",
             _ => {
-                "code (terms matched, typo-free, signal: definition > source > test > docs, spelled as asked, score, path, line), records (newest first)"
+                "code (terms matched, typo-free, own files before data, generated and vendored ones, capitals as asked, signal: definition > source > test > docs, spelled as asked, score, path, line), records (newest first)"
             }
         }
     };

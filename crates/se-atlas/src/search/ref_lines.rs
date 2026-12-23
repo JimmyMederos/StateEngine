@@ -50,18 +50,6 @@ pub(crate) struct RefScanSpec<'a> {
     pub kinds: &'a [K],
 }
 
-impl RefScanSpec<'_> {
-    /// The byte where the first of the names stands in `code`.
-    fn first_name(&self, code: &str) -> usize {
-        let names = self.names.iter();
-        let at = names.filter_map(|&(name, case_exact, _)| {
-            let found = find_words(code, name, case_exact);
-            found.first().map(|(at, _)| *at)
-        });
-        at.min().unwrap_or(0)
-    }
-}
-
 #[derive(Clone, Copy)]
 struct LocalEntry {
     depth: i32,
@@ -173,11 +161,22 @@ pub(crate) fn scan_ref_file(
             let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
                 return false;
             };
-            // Masked code keeps every byte where it was.
-            emit(line, hit_text(raw, spec.first_name(code)), k);
+            emit(line, hit_text(raw, first_spot(spec, code)), k);
             true
         },
     )
+}
+
+/// Where the first of the names stands in a line. Masked code keeps every
+/// byte where it was, so the place holds for the raw line too.
+fn first_spot(spec: &RefScanSpec<'_>, code: &str) -> usize {
+    let names = spec.names.iter();
+    let spots = names.filter_map(|&(name, case_exact, _)| {
+        find_words(code, name, case_exact)
+            .first()
+            .map(|(at, _)| *at)
+    });
+    spots.min().unwrap_or(0)
 }
 
 pub(super) struct LineEnv<'a> {

@@ -11,6 +11,7 @@
 //! [`IndexSourceRoot`]: crate::index::custody::IndexSourceRoot
 #![forbid(unsafe_code)]
 
+pub mod blocks;
 pub mod changes;
 pub mod cochange;
 pub mod coverage;
@@ -29,6 +30,7 @@ mod reexports;
 pub mod refs;
 pub mod target;
 pub mod touched;
+pub mod trace;
 
 pub use intra::{SAME_FILE_CALLERS, SameFileCallers, same_file_callers};
 pub(crate) use reexports::{

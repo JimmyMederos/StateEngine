@@ -75,8 +75,9 @@ fn is_lost(name: &ChangedName) -> bool {
 }
 
 /// Whether anything is left to do, or could be: an unread file may use it.
+/// Prose about a name declared differently is only counted.
 fn unfinished(name: &ChangedName) -> bool {
-    name.code.lines + name.text.lines > 0 || !name.complete
+    name.code.lines > 0 || (is_lost(name) && name.text.lines > 0) || !name.complete
 }
 
 /// Names with nothing left over, by what happened to them and in which file.
@@ -115,8 +116,8 @@ fn outcome(name: &ChangedName) -> String {
         }
         NameChange::Removed | NameChange::Redeclared { .. } => {}
     }
-    if let Some(others) = others(name) {
-        let _ = write!(out, " [{others}]");
+    if let Some(unlisted) = unlisted(name) {
+        let _ = write!(out, " [{unlisted}]");
     }
     out
 }
@@ -137,7 +138,7 @@ fn title(name: &ChangedName) -> String {
 /// even its heading fits.
 fn block(name: &ChangedName, room: usize) -> Option<String> {
     let mut out = heading(name);
-    let note = others(name).map_or_else(String::new, |text| format!("  [{text}]\n"));
+    let note = unlisted(name).map_or_else(String::new, |text| format!("  [{text}]\n"));
     let unread = if name.complete {
         ""
     } else {
@@ -159,7 +160,8 @@ fn block(name: &ChangedName, room: usize) -> Option<String> {
             .collect()
     };
     for (code, total) in [(true, name.code), (false, name.text)] {
-        if total.lines == 0 {
+        // Prose about a name declared differently is in the note.
+        if total.lines == 0 || (!code && !is_lost(name)) {
             continue;
         }
         let what = match (&name.change, code) {
@@ -183,7 +185,7 @@ fn block(name: &ChangedName, room: usize) -> Option<String> {
             room: left.saturating_sub(line.len()) * 3 / 4,
             places: left.saturating_sub(line.len()) / 4,
         };
-        let listed = list(&mut out, &of(code), limits).total();
+        let listed = list(&mut out, &of(code), limits).lines();
         let rest = (total.lines as usize).saturating_sub(listed);
         if rest > 0 {
             let _ = writeln!(out, "  +{rest} more lines not shown");
@@ -217,13 +219,29 @@ fn heading(name: &ChangedName) -> String {
     }
 }
 
-/// Lines with the same word that mean something else.
-fn others(name: &ChangedName) -> Option<String> {
-    let UseTotal { lines, files } = name.others;
-    (lines > 0).then(|| {
-        let total = count(lines.into(), files.into(), false);
-        format!("{total} use another {}", short(&name.name))
-    })
+/// The lines that say the name and are not listed, by what they are.
+fn unlisted(name: &ChangedName) -> Option<String> {
+    let said = |UseTotal { lines, files }: UseTotal| count(lines.into(), files.into(), false);
+    let word = short(&name.name);
+    if is_lost(name) {
+        let others = name.others;
+        return (others.lines > 0).then(|| format!("{} use another {word}", said(others)));
+    }
+    let parts: Vec<String> = [
+        (name.imports, "importing it"),
+        (name.text, "naming it in comments, strings, docs or data"),
+        (name.others, "with the same name, not tied to this one"),
+    ]
+    .into_iter()
+    .filter(|(total, _)| total.lines > 0)
+    .map(|(total, what)| format!("{} {what}", said(total)))
+    .collect();
+    let floor = if name.counts_cut {
+        "; there may be more"
+    } else {
+        ""
+    };
+    (!parts.is_empty()).then(|| format!("not listed: {}{floor}", parts.join(" · ")))
 }
 
 fn use_row(one: &NameUse) -> Row<'_> {
@@ -238,5 +256,6 @@ fn use_row(one: &NameUse) -> Row<'_> {
         },
         text: &one.text,
         note: Note::default(),
+        more: one.more_in_file,
     }
 }

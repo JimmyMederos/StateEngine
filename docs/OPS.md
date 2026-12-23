@@ -217,6 +217,9 @@ Library lifecycle methods (`open`, capability verification, tool catalogue/call,
 | `atlas.changes` | `atlas changes [--since WHEN]` | none — agents call `stateengine_atlas_inspect`; inspect returns one target's recent edits; this reads changes across the project, and the CLI pages it | either | read | duration, ISO time, commit SHA or prefix, cursor or Unix ms baseline, or bound agent's saved index cursor, page | `Page<CodeChange>`: added/removed/signature/body changes, dependent counts, author hints (`Witnessed` by an edit hook the change followed, `Captured` from a Claude Code or Codex transcript edit that completed when the change was seen, else `Unknown`: manual, shell, Git, ACP, Pi and disputed edits stay unattributed; a captured edit's own record is private and found with find kind `edit`) with the time each was observed and completeness | optional J3, J4 |
 | `atlas.outline` | `atlas outline PATH` | none — agents call `stateengine_atlas_inspect`; inspect returns the defining file's outline | either | read | registered-root-relative file path, page size cap, budget; one page, no cursor | `Read<Outline>`: symbol tree, locations, supported/skipped/partial/index facts | optional J2–J4 |
 | `atlas.map` | `atlas map` | `stateengine_atlas_map` | either | read | budget only; no cursor or limit | `RepoMap`: largest areas by file count and most-imported files with their first declarations, trimmed to the budget, with completeness and currency | optional J2–J4 |
+| `atlas.trace` | `atlas trace FROM TO` | `stateengine_atlas_trace`; `from` and `to` ask for call paths, `to` alone for callers, `from` alone for calls | either | read | function, `Type::method`, type, path or path:line for each end; depth at most 8; budget; one page, no cursor | `Trace`: at most three shortest ways, each call with its line, code and whether it is certain or possible; with none, how far each end was followed, the nearest pair and a way back if there is one. Where a language's imports are not followed, `complete` is false and its coverage lists `UnresolvedImport`: an empty answer is unknown, not none | optional J2–J4 |
+| `atlas.callers` | `atlas callers TARGET` | none — agents call `stateengine_atlas_trace` with only `to` | either | read | the selectors of `atlas.refs`; depth at most 8, default 2; budget; one page, no cursor | `Trace`: a tree of callers with entry points marked, tests in one line, a cycle shown once, and counts of what was cut, not followed or unclear | optional J2–J4 |
+| `atlas.calls` | `atlas calls TARGET` | none — agents call `stateengine_atlas_trace` with only `from` | either | read | the selectors of `atlas.refs`; depth at most 8, default 2; budget; one page, no cursor | `Trace`: what the function calls, where each is defined, and counts of what was cut, not followed or unclear | optional J2–J4 |
 | `atlas.coverage` | `atlas coverage` | none — an owner's check that nothing was missed; every agent answer already says when the index is incomplete | either | read | budget only; no cursor or limit | `RepoCoverage`: files indexed in full out of all that belong, counted again from the folder and from Git's own list; then every file or folder that is not, by reason, with its size when it is known, and how many more names there are. `full` is set only when nothing is missing and nothing kept that from being checked | optional J2–J4 |
 | `atlas.augment` | none — private native provider augmentation only | none — the provider hook uses authenticated native IPC, never a model tool | session | read | symbol or absolute native file target, optional root; bounded by an ingress deadline | `AtlasHookOutput`: at most 600 bytes of provider JSON; empty means no confident augmentation. An edit target also notes in host memory, for 30 seconds, which agent is about to edit the file; it names an author only if the file then changes | J3 |
 
@@ -329,7 +332,7 @@ With captain nudges on, an attached project's captain that sits idle on open ass
 This block is generated from the `ops!` registry in `crates/se-core/src/ops/mod.rs` and the design tables above; `cargo test` fails when it drifts from either source. Regenerate with `SE_OPS_INVENTORY_UPDATE=1 cargo test -p se-core --test ops_inventory_drift`.
 
 <!-- BEGIN GENERATED: ops-inventory (do not edit between the markers) -->
-Registered: 89 operations (80 core, 9 Atlas), 44 MCP tools (40 core, 4 Atlas). Planned: 5 operations, 1 MCP tool.
+Registered: 92 operations (80 core, 12 Atlas), 45 MCP tools (40 core, 5 Atlas). Planned: 5 operations, 1 MCP tool.
 
 | Operation | CLI | MCP tool | Auth | Effect |
 | --- | --- | --- | --- | --- |
@@ -342,6 +345,9 @@ Registered: 89 operations (80 core, 9 Atlas), 44 MCP tools (40 core, 4 Atlas). P
 | `atlas.map` | atlas map | `stateengine_atlas_map` | either | read |
 | `atlas.coverage` | atlas coverage | none | either | read |
 | `atlas.outline` | atlas outline | none | either | read |
+| `atlas.trace` | atlas trace | `stateengine_atlas_trace` | either | read |
+| `atlas.callers` | atlas callers | none | either | read |
+| `atlas.calls` | atlas calls | none | either | read |
 | `client.watch` | watch | none | owner | read |
 | `remote.prepare_send` | none — Internal protected source IPC prepares CLI pending output; no remote capability or public tool. | none | either | read |
 | `remote.list` | remote list | `stateengine_remote_list` | either | read |

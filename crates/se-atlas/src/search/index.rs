@@ -16,7 +16,7 @@ use crate::search::{
     confirm::{Covers, LineText, Lines, Pattern},
     fuzzy::{self, TokenMatch},
     query::{Literal, Need, Word},
-    rank::{Candidate, Length, TermHit, idf},
+    rank::{Candidate, Length, Spelling, TermHit, idf},
 };
 use rusqlite::Connection;
 
@@ -56,7 +56,7 @@ pub(crate) struct Plan {
     /// The one word of the query, as typed.
     query_word: Option<String>,
     /// That word when it has a capital, which then tells declarations apart.
-    pub query_exact_word: Option<String>,
+    query_exact_word: Option<String>,
 }
 
 impl Plan {
@@ -332,12 +332,29 @@ impl Plan {
         } else {
             self.match_text(text, &mut candidate);
             candidate.comment_line = field == HitField::Body && comment(text);
-            candidate.exact_case = self
-                .query_word
-                .as_deref()
-                .is_some_and(|word| holds_word(text, word));
+            candidate.spelling = self.spelling(text);
         }
         self.satisfied(&candidate).then_some(candidate)
+    }
+
+    /// How `text` spells the query, when that is one word.
+    fn spelling(&self, text: &str) -> Spelling {
+        match self.query_word.as_deref() {
+            Some(word) if !holds_word(text, word) => Spelling::Other,
+            Some(_) if self.query_exact_word.is_some() => Spelling::Capitals,
+            Some(_) => Spelling::Same,
+            None => Spelling::Other,
+        }
+    }
+
+    /// How the declaration `header` spells the query. One that differs in
+    /// capitals alone from a query without any is as good as any other.
+    pub fn declared(&self, header: &str) -> Spelling {
+        let spelled = |word: &str| display_name(Some(header), &word.to_ascii_lowercase()) == word;
+        match self.query_exact_word.as_deref() {
+            Some(word) if spelled(word) => Spelling::Capitals,
+            _ => Spelling::Other,
+        }
     }
 
     /// The hit a file's own path makes.
@@ -345,6 +362,7 @@ impl Plan {
         let mut candidate = Candidate::new(file, path, 0, HitField::Path, self.terms);
         self.match_text(path, &mut candidate);
         candidate.text = path.to_owned();
+        candidate.spelling = self.spelling(path);
         candidate.at = None;
         self.satisfied(&candidate).then_some(candidate)
     }
@@ -390,10 +408,7 @@ impl Plan {
             hit.at = None;
             if self.satisfied(&hit) {
                 hit.symbol_kind = Some(symbol.kind);
-                hit.exact_case = self
-                    .query_exact_word
-                    .as_deref()
-                    .is_some_and(|word| display_name(Some(&symbol.sig), &name) == word);
+                hit.spelling = self.declared(&symbol.sig);
                 hit.text.clone_from(&symbol.sig);
                 out.push(hit);
             }

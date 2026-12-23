@@ -23,7 +23,7 @@ use crate::search::{
     live::{self, Progress},
     narrow::{self, Files, Tokens},
     query::{Literal, Parsed, Word},
-    rank::{self, Candidates, to_hit},
+    rank::{self, Candidates, Origin, to_hit},
     read::{self, FileRows, tf_points},
     scan::{Best, Content, Scan, ScanFile},
     symbols,
@@ -157,6 +157,7 @@ impl<'a, 's> Search<'a, 's> {
                     path: path.clone(),
                     live: true,
                     size: 0,
+                    origin: Origin::of(path, 0),
                     content: if self.root.is_link(path)? {
                         Content::Link
                     } else {
@@ -223,9 +224,10 @@ impl<'a, 's> Search<'a, 's> {
         }
         if matches!(self.request.kind, KindFilter::All | KindFilter::Path) && !self.plan.regex {
             for file in tiers.iter().flat_map(|tier| &tier.files) {
-                if let Some(hit) = self.plan.path_hit(file.id, &file.path)
+                if let Some(mut hit) = self.plan.path_hit(file.id, &file.path)
                     && self.stands(file)?
                 {
+                    hit.origin = file.origin;
                     self.found.add(hit);
                 }
             }
@@ -340,6 +342,7 @@ impl<'a, 's> Search<'a, 's> {
                 live: false,
                 content: row.content,
                 size: row.size,
+                origin: row.origin,
             };
             match tiers.last_mut() {
                 Some(tier) if tier.terms == held.terms => tier.files.push(file),

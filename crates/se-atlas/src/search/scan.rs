@@ -16,7 +16,7 @@ use crate::index::{
 use crate::search::{
     Budget, HitField, Scope, SearchOutcome,
     confirm::{Lines, hit_text},
-    rank::{Candidate, Candidates, Length, Order, Signal},
+    rank::{Candidate, Candidates, Length, Order, Origin, Signal},
 };
 use grep_searcher::Searcher;
 use std::{
@@ -57,6 +57,7 @@ pub(crate) struct ScanFile {
     pub content: Content,
     /// Bytes it had when it was indexed; zero when that is not known.
     pub size: u64,
+    pub origin: Origin,
 }
 
 /// What of a file can match besides its path.
@@ -435,6 +436,7 @@ impl<'a, 's> Found<'a, 's> {
             return;
         };
         self.any = true;
+        hit.origin = self.file.origin;
         let path = &self.file.path;
         let lines = self.scan.lines;
         let complete = |mut hit: Candidate| {
@@ -460,7 +462,8 @@ impl<'a, 's> Found<'a, 's> {
             return;
         }
         if let (Some(mut held), Some(declarations)) = (self.held, self.scan.declarations) {
-            for declaration in declarations(self.file, source) {
+            for mut declaration in declarations(self.file, source) {
+                declaration.origin = self.file.origin;
                 held.add(declaration);
             }
             held.retain(|hit| self.scan.text || hit.field == HitField::Symbol);
@@ -517,6 +520,7 @@ mod tests {
             live: false,
             content: Content::Text,
             size,
+            origin: Origin::Own,
         };
         let mut files = vec![file(0, LARGE + 1), file(1, HUGE + 1)];
         files.extend((2..20).map(|id| file(id, LARGE)));

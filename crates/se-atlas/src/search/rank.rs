@@ -3,10 +3,12 @@
 //! Each candidate records the best evidence it holds for every query term.
 //! Order is: more terms matched first, then fewer typo-matched terms (so an
 //! exact match always outranks a typo match covering the same terms), then
-//! [`Signal`], then score, then path and line. The score adds per-term
+//! the project's own files before data, generated and vendored ones, then the
+//! capitals asked for, then [`Signal`], then score, then path and line. The score adds per-term
 //! evidence and live idf, subtracts a field penalty, and adds bonuses for a
 //! full separator-stripped match and for matching every term.
-use crate::index::extract::SymbolKind;
+use crate::index::extract::{SymbolKind, flags};
+use crate::query::leftovers::data;
 use crate::search::{Hit, HitField, HitSource, MatchKind, PageEnd, Slice};
 use std::{cmp::Reverse, collections::HashMap};
 
@@ -100,6 +102,50 @@ pub(crate) enum Length {
     Data,
 }
 
+/// Whose text a hit is in: the project's own code and prose come first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Origin {
+    #[default]
+    Own,
+    /// Data and settings, generated files, and other people's code.
+    Aside,
+}
+
+impl Origin {
+    /// `flags` are what the index says of the file, or zero.
+    pub fn of(path: &str, flags: u32) -> Self {
+        const OTHERS: [&str; 8] = [
+            "vendor",
+            "vendored",
+            "third-party",
+            "third_party",
+            "thirdparty",
+            "node_modules",
+            "site-packages",
+            "licenses",
+        ];
+        let mut folders = path.rsplit('/').skip(1);
+        let others = folders.any(|name| OTHERS.iter().any(|one| name.eq_ignore_ascii_case(one)));
+        if others || flags & (flags::GENERATED | flags::MINIFIED) != 0 || data(path) {
+            Self::Aside
+        } else {
+            Self::Own
+        }
+    }
+}
+
+/// How the query's one word is spelled at a hit, best first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Spelling {
+    /// Just as asked, capitals included: whoever asks for `TODO` does not
+    /// mean `todo`.
+    Capitals,
+    /// Just as asked, without capitals: `session` may well mean `Session`.
+    Same,
+    #[default]
+    Other,
+}
+
 /// One place a query may have matched, before paging.
 #[derive(Clone, Debug)]
 pub(crate) struct Candidate {
@@ -112,7 +158,8 @@ pub(crate) struct Candidate {
     pub text: String,
     pub terms: Vec<Option<TermHit>>,
     pub full_compact: bool,
-    pub exact_case: bool,
+    pub spelling: Spelling,
+    pub origin: Origin,
     pub comment_line: bool,
     pub length: Length,
     /// The byte of its line where the first match starts, once known.
@@ -130,7 +177,8 @@ impl Candidate {
             text: String::new(),
             terms: vec![None; terms],
             full_compact: false,
-            exact_case: false,
+            spelling: Spelling::Other,
+            origin: Origin::Own,
             comment_line: false,
             length: Length::Readable,
             at: None,
@@ -170,7 +218,7 @@ impl Candidate {
         if self.full_compact {
             score += FULL_COMPACT_BONUS;
         }
-        score += i64::from(self.exact_case) * EXACT_CASE_BONUS
+        score += i64::from(self.spelling != Spelling::Other) * EXACT_CASE_BONUS
             - i64::from(self.comment_line && self.field == HitField::Body) * COMMENT_LINE_PENALTY;
         score
     }
@@ -190,8 +238,10 @@ impl Candidate {
             self.length,
             Reverse(self.matched()),
             self.typos(),
+            self.origin,
+            self.spelling != Spelling::Capitals,
             signal,
-            Reverse(self.exact_case),
+            self.spelling,
             Reverse(self.score()),
         )
     }
@@ -223,7 +273,7 @@ impl Candidate {
             }
         }
         self.full_compact |= other.full_compact;
-        self.exact_case |= other.exact_case;
+        self.spelling = self.spelling.min(other.spelling);
         self.comment_line &= self.field == HitField::Body;
         self.length = self.length.min(other.length);
         self.at = self.at.or(other.at);
@@ -231,14 +281,17 @@ impl Candidate {
 }
 
 /// Lines of a readable length, then more terms matched, then fewer typos,
-/// then signal, then the word spelled just as asked, then score. A line of
-/// minified code or data holds every word there is.
+/// then the project's own files, then the capitals asked for, then signal,
+/// then the word spelled just as asked, then score. A line of minified code
+/// or data holds every word there is.
 pub(crate) type Order = (
     Length,
     Reverse<usize>,
     usize,
+    Origin,
+    bool,
     Signal,
-    Reverse<bool>,
+    Spelling,
     Reverse<i64>,
 );
 

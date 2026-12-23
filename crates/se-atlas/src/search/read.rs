@@ -3,6 +3,7 @@
 use crate::index::{Result, extract::flags};
 use crate::search::{
     Scope,
+    rank::Origin,
     scan::{Content, ScanFile},
 };
 use rusqlite::{Connection, OptionalExtension};
@@ -18,6 +19,7 @@ pub(crate) struct FileRow {
     lang: String,
     pub content: Content,
     pub size: u64,
+    pub origin: Origin,
 }
 
 /// What a row's flags say of the file's content.
@@ -53,10 +55,13 @@ impl<'c> FileRows<'c> {
             .conn
             .prepare_cached("SELECT path, lang, flags, coalesce(size, 0) FROM files WHERE id=?1")?
             .query_row([id], |row| {
+                let path: String = row.get(0)?;
+                let flags: Option<u32> = row.get(2)?;
                 Ok(FileRow {
-                    path: row.get(0)?,
+                    origin: Origin::of(&path, flags.unwrap_or(0)),
+                    path,
                     lang: row.get(1)?,
-                    content: content(row.get(2)?),
+                    content: content(flags),
                     size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
                 })
             })
@@ -83,11 +88,13 @@ pub(crate) fn all_files(conn: &Connection, scope: &Scope) -> Result<Vec<ScanFile
     while let Some(row) = rows.next()? {
         let path = row.get_ref(1)?.as_str().unwrap_or_default();
         if scope.admits(path, row.get_ref(2)?.as_str().unwrap_or_default()) {
+            let flags: Option<u32> = row.get(3)?;
             out.push(ScanFile {
                 id: row.get(0)?,
+                origin: Origin::of(path, flags.unwrap_or(0)),
                 path: path.to_owned(),
                 live: false,
-                content: content(row.get(3)?),
+                content: content(flags),
                 size: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
             });
         }
