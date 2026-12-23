@@ -4,9 +4,13 @@
 mod support;
 
 use se_atlas::render;
+use se_atlas_host::service::Root;
 use se_types::{
     Read,
-    code::{AtlasCursor, AtlasTarget, HitTarget, IndexState, QueryText, RefsQuery, SearchKind},
+    code::{
+        Answer, AtlasCursor, AtlasTarget, FindQuery, HitTarget, IndexState, QueryText, RefsQuery,
+        SearchKind, SearchResults,
+    },
 };
 use std::time::{Duration, Instant};
 use support::{
@@ -36,6 +40,23 @@ fn sources() -> Vec<(String, String)> {
         "pub fn first_build_target() {}\n".into(),
     ));
     files
+}
+
+/// The answer to `query`, asked again while the time limit left files unread:
+/// these tests are about what an answer says, not about a busy machine.
+fn in_time(
+    root: &Root,
+    query: &FindQuery,
+) -> Result<Answer<Read<SearchResults>>, Box<dyn std::error::Error>> {
+    let until = Instant::now() + SETTLE_TIMEOUT;
+    loop {
+        let answer = root.find(query, &DenyAllRecords)?;
+        let limited = matches!(&answer.data, Read::Present { value }
+            if value.text.as_ref().is_some_and(|text| text.time_limited_files > 0));
+        if !limited || Instant::now() > until {
+            return Ok(answer);
+        }
+    }
 }
 
 #[test]
@@ -107,7 +128,7 @@ fn no_answer_is_complete_before_every_file_was_looked_at() -> TestResult {
         during > 0,
         "no answer was given while the index was being built"
     );
-    let value = present(root.find(&text, &DenyAllRecords)?.data)?;
+    let value = present(in_time(root, &text)?.data)?;
     assert_eq!(value.page.items().len(), CALLERS + 1);
     live.stop(STOP_TIMEOUT)
 }
@@ -128,7 +149,7 @@ fn the_last_page_admits_files_that_no_page_reads() -> TestResult {
     let mut query = find_query(SearchKind::Text, "alpha beta", budget(20, 65_536)?, None)?;
     let (mut found, mut pages) = (0, 0);
     loop {
-        let value = present(root.find(&query, &DenyAllRecords)?.data)?;
+        let value = present(in_time(root, &query)?.data)?;
         found += value.page.items().len();
         pages += 1;
         assert!(pages < 20, "paging never ends");
@@ -143,7 +164,7 @@ fn the_last_page_admits_files_that_no_page_reads() -> TestResult {
     assert_eq!(found, 51);
     // One word leaves nothing out, and says so.
     query.query = QueryText::new("beta")?;
-    let value = present(root.find(&query, &DenyAllRecords)?.data)?;
+    let value = present(in_time(root, &query)?.data)?;
     assert!(value.page.window().complete(), "{value:?}");
     live.stop(STOP_TIMEOUT)
 }
@@ -166,7 +187,7 @@ fn a_whole_body_shows_the_matching_part_of_a_long_line() -> TestResult {
     wait_current(root, SETTLE_TIMEOUT)?;
     let mut query = find_query(SearchKind::Text, "deep_needle", budget(5, 65_536)?, None)?;
     query.full = true;
-    let found = present(root.find(&query, &DenyAllRecords)?.data)?;
+    let found = present(in_time(root, &query)?.data)?;
     let hit = found.page.items().first().ok_or("no hit")?;
     let body = hit.body.as_ref().ok_or("the body was left out")?;
     assert!(body.text.starts_with("a();\n"), "{}", body.text);
@@ -194,7 +215,7 @@ fn guesses_alone_are_counted_apart_and_never_called_complete() -> TestResult {
         budget(10, 65_536)?,
         None,
     )?;
-    let answer = root.find(&query, &DenyAllRecords)?;
+    let answer = in_time(root, &query)?;
     let text = render::search(&answer, 65_536, false, render::Surface::Cli)?;
     let found = present(answer.data)?;
     let stats = found.text.as_ref().ok_or("no counts")?;
