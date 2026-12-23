@@ -359,10 +359,7 @@ pub fn plan<R: Snapshot>(input: AgentStop, cx: &mut Cx<'_, R>) -> Result<StopPla
             cx,
         )?;
         let mut target = control(project, agent, cx)?;
-        if let Some(expected_session) = &input.expected_session_id {
-            check_expected_session(expected_session, &target.control)?;
-            target.expected_session_id = Some(expected_session.clone());
-        }
+        target.expected_session_id = input.expected_session_id.clone();
         vec![target]
     } else if matches!(cx.admission.scope, Scope::Project(_)) {
         agents(projects[0].clone(), cx)?

@@ -397,10 +397,28 @@ impl AdmissionContext {
                             session_pinned,
                         })
                 }
-                req @ (ExternalRequest::ToolApprovalList { .. }
-                | ExternalRequest::ToolApprovalDecide { .. }) => {
-                    self.admit_tool_approval(&mut pin, caller, req)
-                }
+                ExternalRequest::ToolApprovalList { project } => self.admit_tool_approval(
+                    &mut pin,
+                    caller,
+                    owner::ToolApprovalRequest::List { project },
+                ),
+                ExternalRequest::ToolApprovalDecide {
+                    project,
+                    target,
+                    approve,
+                    reason,
+                    exact_id,
+                } => self.admit_tool_approval(
+                    &mut pin,
+                    caller,
+                    owner::ToolApprovalRequest::Decide {
+                        project,
+                        target,
+                        approve,
+                        reason,
+                        exact_id,
+                    },
+                ),
             }
         })();
         crate::runtime::executor::close_read(res, pin.map_or(Ok(()), se_store::ReadPhase::close))

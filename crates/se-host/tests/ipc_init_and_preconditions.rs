@@ -59,7 +59,9 @@ fn machine_cred() -> Result<ClientCredential, Box<dyn std::error::Error>> {
     Ok(ClientCredential::Machine(Secret::new(vec![23; 32])?))
 }
 
-fn owner_presence() -> Result<OwnerPresence, Box<dyn std::error::Error>> {
+fn owner_presence_with_tty(
+    stdin_console: bool,
+) -> Result<OwnerPresence, Box<dyn std::error::Error>> {
     let peer = se_proc::native_ipc::observe_ipc_self()?;
     let owner = match peer.principal() {
         se_proc::native_ipc::IpcPrincipal::Unix { uid } => uid.to_string(),
@@ -67,12 +69,16 @@ fn owner_presence() -> Result<OwnerPresence, Box<dyn std::error::Error>> {
     };
     Ok(serde_json::from_value(serde_json::json!({
         "os_owner": owner,
-        "stdin_console": true,
-        "stdout_console": true,
+        "stdin_console": stdin_console,
+        "stdout_console": stdin_console,
         "session_present": false,
         "provider_marker_present": false,
         "outside_agent_tree": true,
     }))?)
+}
+
+fn owner_presence() -> Result<OwnerPresence, Box<dyn std::error::Error>> {
+    owner_presence_with_tty(true)
 }
 
 fn spawn_live_host() -> Result<LiveHost, Box<dyn std::error::Error>> {
@@ -146,12 +152,13 @@ fn spawn_live_host() -> Result<LiveHost, Box<dyn std::error::Error>> {
     })
 }
 
-fn owner_op(
+fn owner_op_with_presence(
     endpoint: &EndpointRecord,
     name: &str,
     arguments: serde_json::Value,
     key: Option<&str>,
     project: Option<&ProjectId>,
+    presence: Option<OwnerPresence>,
 ) -> se_types::Result<OperationOutput> {
     let opts = client_opts(endpoint.generation);
     let mut conn = BlockingIpcClient::connect_authenticated(
@@ -167,7 +174,7 @@ fn owner_op(
             request_id: 1,
             generation: endpoint.generation,
             authority: None,
-            presence: owner_presence().ok(),
+            presence,
             cli_selections,
             request: IpcRequest::Operation(RawOperation {
                 name: name.into(),
@@ -176,6 +183,23 @@ fn owner_op(
             }),
         },
         &opts,
+    )
+}
+
+fn owner_op(
+    endpoint: &EndpointRecord,
+    name: &str,
+    arguments: serde_json::Value,
+    key: Option<&str>,
+    project: Option<&ProjectId>,
+) -> se_types::Result<OperationOutput> {
+    owner_op_with_presence(
+        endpoint,
+        name,
+        arguments,
+        key,
+        project,
+        owner_presence().ok(),
     )
 }
 
@@ -707,5 +731,183 @@ fn ipc_external_session_activity_and_mail_wait_preconditions() -> Check {
         .value,
     )?;
     assert!(seat_only_wait.session_id.is_none());
+    host.shutdown()
+}
+
+fn start_live_host_from_fixture(
+    f: Fixture,
+    config: Option<(se_config::config_policy::ConfigFile, std::path::PathBuf)>,
+) -> Result<LiveHost, Box<dyn std::error::Error>> {
+    let initialized = initialize_host_process()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let mut cfg = start(&f)?;
+    cfg.limits.active_connections = positive(16)?;
+    cfg.limits.preauth_connections = positive(8)?;
+    cfg.limits.parked_mail_waits = positive(8)?;
+    cfg.limits.blocking_jobs = positive(8)?;
+    let (endpoint, stop, task) = rt.block_on(async {
+        let mut runtime =
+            HostedRuntime::prepare(initialized, cfg, rt.handle().clone(), &bound()?).await?;
+        if let Some((parsed, path)) = config {
+            runtime.configure_file(parsed, path)?;
+        }
+        let stop = runtime.local_stop();
+        let listener = runtime.listen(rt.handle().clone(), &bound()?).await?;
+        let endpoint = listener.endpoint().clone();
+        let task = tokio::spawn(runtime.serve(listener));
+        Ok::<_, Box<dyn std::error::Error>>((endpoint, stop, task))
+    })?;
+    Ok(LiveHost {
+        rt,
+        endpoint,
+        stop,
+        task,
+        external_agent: f.a.clone(),
+        home: f,
+    })
+}
+
+#[test]
+fn ipc_project_init_custom_bypass_profile_requires_human_terminal() -> Check {
+    let f = Fixture::new()?;
+    seed(&f)?;
+    let cfg_path = f.options.state_directory.join("config.toml");
+    let raw_cfg = "version = 1\n[profiles.custom-bypass]\nsandbox = \"workspace-write\"\nnetwork = true\nbypass = true\n";
+    std::fs::write(&cfg_path, raw_cfg)?;
+    let parsed_cfg: se_config::config_policy::ConfigFile = toml::from_str(raw_cfg)?;
+    let host = start_live_host_from_fixture(f, Some((parsed_cfg, cfg_path)))?;
+    let repo = host.home.home.join("repo-custom-bypass");
+    std::fs::create_dir_all(&repo)?;
+
+    let refused = owner_op_with_presence(
+        &host.endpoint,
+        "project.init",
+        serde_json::json!({
+            "harness": "claude",
+            "repo": repo.display().to_string(),
+            "agent": "main",
+            "profile": "custom-bypass",
+            "idempotency_key": "ipc-init-bypass-no-tty"
+        }),
+        Some("ipc-init-bypass-no-tty"),
+        None,
+        Some(owner_presence_with_tty(false)?),
+    )
+    .err()
+    .ok_or("custom non-preset bypass profile without human terminal must refuse")?;
+    assert_eq!(refused.code(), Code::HumanTerminalRequired);
+
+    let allowed = owner_op_with_presence(
+        &host.endpoint,
+        "project.init",
+        serde_json::json!({
+            "harness": "claude",
+            "repo": repo.display().to_string(),
+            "agent": "main",
+            "profile": "custom-bypass",
+            "idempotency_key": "ipc-init-bypass-with-tty"
+        }),
+        Some("ipc-init-bypass-with-tty"),
+        None,
+        Some(owner_presence_with_tty(true)?),
+    )?;
+    assert_eq!(
+        allowed.value["agent"]["permission_profile"]["name"],
+        "custom-bypass"
+    );
+    host.shutdown()
+}
+
+#[test]
+fn ipc_managed_session_mail_wait_preconditions() -> Check {
+    let f = Fixture::new()?;
+    seed(&f)?;
+    let managed_session = session::session()?;
+    let token = "managed-mail-wait:synthetic-session-credential";
+    let issued = credential(
+        &managed_session,
+        "session",
+        token,
+        now()? + 300_000_000,
+        now()? + 60_000_000,
+    )?;
+    let EventBody::CredentialIssued {
+        credential: cred_id,
+        ..
+    } = &issued
+    else {
+        return Err("expected CredentialIssued".into());
+    };
+    let cred_id = *cred_id;
+    {
+        let (mut d, lease) = direct(&f)?;
+        d.append(
+            f.batch(
+                f.owner_project(),
+                Some(request("seed-managed-mail-wait")?),
+                vec![
+                    session::prepared(&f, &managed_session, &f.a),
+                    issued,
+                    session::activated(&managed_session)?,
+                    EventBody::CredentialActivated {
+                        credential: cred_id,
+                        session: managed_session.clone(),
+                        expected: revision(1)?,
+                        first_request: Some(session::record()?),
+                    },
+                ],
+            )?,
+            &*lease,
+        )?;
+        d.close()?;
+    }
+    let host = start_live_host_from_fixture(f, None)?;
+
+    let opts = client_opts(host.endpoint.generation);
+    let mut conn = BlockingIpcClient::connect_authenticated(
+        &host.endpoint,
+        ClientCredential::Session(Secret::new(token.as_bytes().to_vec())?),
+        reply_limit()?,
+        &opts,
+    )?;
+    let matched: ExternalMailWaitOutput = serde_json::from_value(
+        seat_external(
+            &mut conn,
+            host.endpoint.generation,
+            1,
+            ExternalRequest::MailWait {
+                project: Some(host.home.project.clone()),
+                agent: None,
+                session_id: Some(managed_session.clone()),
+                after: None,
+                timeout_ms: Some(25),
+            },
+        )?
+        .value,
+    )?;
+    assert_eq!(matched.status, "empty");
+    assert_eq!(matched.session_id.as_ref(), Some(&managed_session));
+
+    let wrong_session = SessionId::from_parts(1_700_000_000_000, [0x77; 10])?;
+    assert_ne!(wrong_session, managed_session);
+    let mismatched = seat_external(
+        &mut conn,
+        host.endpoint.generation,
+        2,
+        ExternalRequest::MailWait {
+            project: Some(host.home.project.clone()),
+            agent: None,
+            session_id: Some(wrong_session),
+            after: None,
+            timeout_ms: Some(25),
+        },
+    )
+    .err()
+    .ok_or("managed session mail_wait with mismatched session_id must refuse")?;
+    assert_eq!(mismatched.code(), Code::StateConflict);
+    drop(conn);
     host.shutdown()
 }

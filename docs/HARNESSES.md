@@ -89,7 +89,7 @@ Changes apply on the next launch; they do not reconfigure a running session.
 every key: a managed agent may tune its own `model`, `model_provider`,
 `reasoning_effort`, and `context_window`; the Owner or the Owner's standalone lead
 agent (outside any StateEngine-managed agent tree) may also set `can-create`,
-`network`, and non-bypass `profile`; selecting a sandbox-bypass profile and
+`external`, `network`, and non-bypass `profile`; selecting a sandbox-bypass profile and
 destructive `--yes` operations still require an interactive human terminal.
 
 Endpoints must contain no credentials, query or fragment; authentication stays with

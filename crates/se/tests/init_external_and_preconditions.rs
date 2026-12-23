@@ -11,11 +11,14 @@ mod provider_home;
 use se_host::{
     IpcEnvelope, IpcRequest, RawOperation,
     client::{
-        BlockingIpcClient, ClientOptions, endpoint::decode_endpoint, lease::ClientCredential,
-        presence::OwnerPresence, wire::DEFAULT_REPLY_BYTES,
+        BlockingConnection, BlockingIpcClient, ClientOptions, endpoint::decode_endpoint,
+        lease::ClientCredential, presence::OwnerPresence, wire::DEFAULT_REPLY_BYTES,
+    },
+    external::{
+        ExternalApproveOutput, ExternalClaimBootstrap, ExternalClaimOpenOutput, ExternalRequest,
     },
 };
-use se_types::{Code, IdempotencyKey, Secret, SessionId};
+use se_types::{Code, IdempotencyKey, NativePath, ProjectId, Secret, SessionId};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -170,12 +173,11 @@ for raw in sys.stdin:
     Ok(script)
 }
 
-fn ipc_owner_op(
+fn ipc_owner_exchange(
     home: &Path,
-    project_id: Option<&str>,
-    name: &str,
-    arguments: Value,
-    key: Option<&str>,
+    stdin_console: bool,
+    cli_selections: Option<Value>,
+    request: IpcRequest,
 ) -> se_types::Result<se_host::OperationOutput> {
     let endpoint = decode_endpoint(
         &fs::read(home.join("endpoint.json"))
@@ -206,14 +208,13 @@ fn ipc_owner_op(
     };
     let presence: OwnerPresence = serde_json::from_value(json!({
         "os_owner": owner,
-        "stdin_console": false,
-        "stdout_console": false,
+        "stdin_console": stdin_console,
+        "stdout_console": stdin_console,
         "session_present": false,
         "provider_marker_present": false,
         "outside_agent_tree": true,
     }))
     .map_err(|e| se_core::scope::unreadable("presence", &e.to_string()))?;
-    let cli_selections = project_id.map(|id| json!({ "project": id }));
     conn.exchange(
         IpcEnvelope {
             version: se_types::API_VERSION,
@@ -222,14 +223,104 @@ fn ipc_owner_op(
             authority: None,
             presence: Some(presence),
             cli_selections,
-            request: IpcRequest::Operation(RawOperation {
-                name: name.into(),
-                arguments,
-                key: key.map(IdempotencyKey::new).transpose()?,
-            }),
+            request,
         },
         &opts,
     )
+}
+
+fn ipc_owner_op(
+    home: &Path,
+    project_id: Option<&str>,
+    name: &str,
+    arguments: Value,
+    key: Option<&str>,
+) -> se_types::Result<se_host::OperationOutput> {
+    ipc_owner_exchange(
+        home,
+        false,
+        project_id.map(|id| json!({ "project": id })),
+        IpcRequest::Operation(RawOperation {
+            name: name.into(),
+            arguments,
+            key: key.map(IdempotencyKey::new).transpose()?,
+        }),
+    )
+}
+
+fn ipc_owner_external(
+    home: &Path,
+    request: ExternalRequest,
+) -> se_types::Result<se_host::OperationOutput> {
+    ipc_owner_exchange(home, true, None, IpcRequest::External(Box::new(request)))
+}
+
+fn open_external_seat_on_home(
+    home: &Path,
+    project: &ProjectId,
+    agent_name: &str,
+) -> Result<(BlockingConnection, SessionId), Box<dyn std::error::Error>> {
+    let endpoint = decode_endpoint(&fs::read(home.join("endpoint.json"))?)?;
+    let opts = ClientOptions {
+        expected_generation: Some(endpoint.generation),
+        timeout: Duration::from_secs(20),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let reply_limit = NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or("reply limit")?;
+    let mut witness = BlockingIpcClient::connect_authenticated(
+        &endpoint,
+        ClientCredential::ExternalClaim(Box::new(ExternalClaimBootstrap {
+            project: Some(project.clone()),
+            cwd: NativePath::from_local(home.to_path_buf())?,
+            agent: agent_name.into(),
+            connection_nonce: [0x5a; 32],
+        })),
+        reply_limit,
+        &opts,
+    )?;
+    let opened: ExternalClaimOpenOutput = serde_json::from_value(
+        witness
+            .exchange(
+                IpcEnvelope {
+                    version: se_types::API_VERSION,
+                    request_id: 1,
+                    generation: endpoint.generation,
+                    authority: None,
+                    presence: None,
+                    cli_selections: None,
+                    request: IpcRequest::External(Box::new(ExternalRequest::ClaimOpen)),
+                },
+                &opts,
+            )?
+            .value,
+    )?;
+    let claim_id = opened.claim_id.clone();
+    let home_bg = home.to_path_buf();
+    let approve_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        ipc_owner_external(&home_bg, ExternalRequest::Approve { claim_id })
+    });
+    let _wait_out = witness.exchange(
+        IpcEnvelope {
+            version: se_types::API_VERSION,
+            request_id: 2,
+            generation: endpoint.generation,
+            authority: None,
+            presence: None,
+            cli_selections: None,
+            request: IpcRequest::External(Box::new(ExternalRequest::ClaimWait {
+                claim_id: opened.claim_id,
+            })),
+        },
+        &opts,
+    )?;
+    let approved: ExternalApproveOutput = serde_json::from_value(
+        approve_thread
+            .join()
+            .map_err(|_| "approve thread panicked")??
+            .value,
+    )?;
+    Ok((witness, approved.session_id))
 }
 
 #[test]
@@ -672,15 +763,50 @@ fn agent_launch_and_stop_optimistic_preconditions_real_host() -> Check {
     )?;
     let session_id = launched.value["session_id"]
         .as_str()
-        .ok_or("missing session_id")?;
+        .ok_or("missing session_id")?
+        .to_owned();
+
+    // Changing the saved profile must not break same-key launch idempotency replay.
+    let _ = run_se_json(
+        root.path(),
+        &home,
+        &repo,
+        None,
+        &["config", "set", "agent.worker.profile", "locked"],
+    )?;
+    let replayed_launch = ipc_owner_op(
+        &home,
+        Some(&project_id),
+        "agent.launch",
+        json!({
+            "target_agent_id": worker_id,
+            "detach": true,
+            "expected_harness": "worker-acp",
+            "expected_model": "m-alpha",
+            "expected_profile": "default",
+            "idempotency_key": "l-ok-1"
+        }),
+        Some("l-ok-1"),
+    )?;
+    assert_eq!(replayed_launch.value["session_id"], session_id);
+    let _ = run_se_json(
+        root.path(),
+        &home,
+        &repo,
+        None,
+        &["config", "set", "agent.worker.profile", "default"],
+    )?;
+
     verify_stop_session_preconditions(
         root.path(),
         &home,
         &repo,
         &project_id,
         &worker_id,
-        session_id,
+        &session_id,
     )?;
+    let s2 = verify_stop_same_key_replay(root.path(), &home, &repo, &project_id, &worker_id)?;
+    verify_external_stop_after_managed(root.path(), &home, &repo, &project_id, &worker_id, &s2)?;
 
     let launched_nomodel = ipc_owner_op(
         &home,
@@ -706,5 +832,192 @@ fn agent_launch_and_stop_optimistic_preconditions_real_host() -> Check {
         None,
         &["stop", "nomodel", "--expected-session", nomodel_session],
     )?;
+    Ok(())
+}
+
+fn verify_stop_same_key_replay(
+    root: &Path,
+    home: &Path,
+    repo: &Path,
+    project_id: &str,
+    worker_id: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    // Launch S1, stop S1 with explicit key K, then launch S2.
+    let l1 = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.launch",
+        json!({
+            "target_agent_id": worker_id,
+            "detach": true,
+            "idempotency_key": "l-replay-s1"
+        }),
+        Some("l-replay-s1"),
+    )?;
+    let s1 = l1.value["session_id"]
+        .as_str()
+        .ok_or("missing s1 session_id")?
+        .to_owned();
+    let stop1 = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": worker_id,
+            "expected_session_id": s1,
+            "idempotency_key": "s-stop-s1-key"
+        }),
+        Some("s-stop-s1-key"),
+    )?;
+    assert_eq!(stop1.value["result"], "stopped");
+
+    let l2 = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.launch",
+        json!({
+            "target_agent_id": worker_id,
+            "detach": true,
+            "idempotency_key": "l-replay-s2"
+        }),
+        Some("l-replay-s2"),
+    )?;
+    let s2 = l2.value["session_id"]
+        .as_str()
+        .ok_or("missing s2 session_id")?
+        .to_owned();
+    assert_ne!(s1, s2);
+
+    // Same-key retry with expected_session_id: S1 must replay the original receipt (not state-conflict)
+    // and leave S2 running.
+    let replayed_stop = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": worker_id,
+            "expected_session_id": s1,
+            "idempotency_key": "s-stop-s1-key"
+        }),
+        Some("s-stop-s1-key"),
+    )?;
+    assert_eq!(replayed_stop.value["result"], "stopped");
+    assert_eq!(replayed_stop.value["target"]["session_id"], s1);
+
+    let show_s2 = run_se_json(root, home, repo, None, &["agent", "show", "worker"])?;
+    assert_eq!(show_s2["agent"]["value"]["session"]["session_id"], s2);
+    assert_ne!(show_s2["agent"]["value"]["session"]["state"], "ended");
+
+    // A NEW key with expected_session_id: S1 must refuse with state-conflict and leave S2 alive.
+    let new_key_err = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": worker_id,
+            "expected_session_id": s1,
+            "idempotency_key": "s-stop-s1-new-key"
+        }),
+        Some("s-stop-s1-new-key"),
+    )
+    .err()
+    .ok_or("new key stop for old session S1 while S2 is live must refuse")?;
+    assert_eq!(new_key_err.code(), Code::StateConflict);
+
+    let still_s2 = run_se_json(root, home, repo, None, &["agent", "show", "worker"])?;
+    assert_eq!(still_s2["agent"]["value"]["session"]["session_id"], s2);
+    assert_ne!(still_s2["agent"]["value"]["session"]["state"], "ended");
+
+    let stop2 = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": worker_id,
+            "expected_session_id": s2,
+            "idempotency_key": "s-stop-s2-key"
+        }),
+        Some("s-stop-s2-key"),
+    )?;
+    assert_eq!(stop2.value["result"], "stopped");
+
+    Ok(s2)
+}
+
+fn verify_external_stop_after_managed(
+    root: &Path,
+    home: &Path,
+    repo: &Path,
+    project_id: &str,
+    worker_id: &str,
+    s2: &str,
+) -> Check {
+    // External session after prior managed sessions (latest_process belongs to S2).
+    let _ = run_se_json(
+        root,
+        home,
+        repo,
+        None,
+        &["config", "set", "agent.worker.external", "true"],
+    )?;
+    let parsed_project: ProjectId = project_id.parse()?;
+    let (witness, ext_session) = open_external_seat_on_home(home, &parsed_project, "worker")?;
+    let ext_session_str = ext_session.to_string();
+    assert_ne!(ext_session_str, s2);
+
+    // While live external seat matches expected_session_id, stop must NOT falsely refuse with
+    // state-conflict from S2's stale latest_process.
+    let live_ext_stop = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": worker_id,
+            "expected_session_id": ext_session_str,
+            "idempotency_key": "s-stop-live-ext"
+        }),
+        Some("s-stop-live-ext"),
+    )?;
+    assert_eq!(live_ext_stop.value["result"], "unwitnessed");
+
+    // Revoke and disconnect the external seat, then stop with expected_session_id: ext_session ->
+    // must return already-stopped cleanly (not a false state-conflict from S2's latest_process).
+    let _ = ipc_owner_external(
+        home,
+        ExternalRequest::Revoke {
+            project: Some(parsed_project),
+            agent: "worker".into(),
+        },
+    )?;
+    drop(witness);
+
+    let ended_ext_stop = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": worker_id,
+            "expected_session_id": ext_session_str,
+            "idempotency_key": "s-stop-ended-ext"
+        }),
+        Some("s-stop-ended-ext"),
+    )?;
+    assert_eq!(ended_ext_stop.value["result"], "already-stopped");
+
+    // Older managed session S2 is no longer the latest session and must refuse with state-conflict.
+    let stale_s2 = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": worker_id,
+            "expected_session_id": s2,
+            "idempotency_key": "s-stop-stale-s2-after-ext"
+        }),
+        Some("s-stop-stale-s2-after-ext"),
+    )
+    .err()
+    .ok_or("stop with stale managed session S2 after external session ended must refuse")?;
+    assert_eq!(stale_s2.code(), Code::StateConflict);
     Ok(())
 }

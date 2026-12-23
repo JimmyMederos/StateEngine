@@ -33,7 +33,7 @@ pub(crate) async fn prepare_for_call(
     let Some(harness) = harness else {
         return Ok(None);
     };
-    if Provider::from_id(&harness).is_some_and(|p| p.registration().selectable) {
+    if super::preset::is_selectable_builtin(&harness) {
         return Ok(None);
     }
     let Some(cfg) = admitted.kernel.configuration() else {

@@ -67,72 +67,10 @@ pub fn execute(
         {
             return crate::chief::execute(&context, admitted, &deadline).await;
         }
-        let mut admitted = admitted;
-        let is_outside_home = matches!(
-            admitted.input.as_op(),
-            Some(
-                se_core::ops::AnyOp::HarnessAdd(_)
-                    | se_core::ops::AnyOp::DelegationSet(_)
-                    | se_core::ops::AnyOp::ConfigList(_)
-                    | se_core::ops::AnyOp::MessageWait(_)
-            )
-        ) || matches!(
-            admitted.input.as_op(),
-            Some(se_core::ops::AnyOp::ConfigGet(input)) if input.key.starts_with("delegation.")
-        );
-        if is_outside_home && let HostedInput::Operation(op) = admitted.input {
-            return match *op {
-                se_core::ops::AnyOp::HarnessAdd(input) => {
-                    crate::harness_setup::live::execute_harness_add(
-                        &context,
-                        input,
-                        &admitted.admission,
-                        &deadline,
-                    )
-                    .await
-                }
-                se_core::ops::AnyOp::DelegationSet(input) => {
-                    crate::delegation_config::execute(
-                        &context,
-                        input,
-                        &admitted.admission,
-                        &deadline,
-                    )
-                    .await
-                }
-                se_core::ops::AnyOp::ConfigGet(input) => {
-                    crate::delegation_config::execute_read(
-                        &context,
-                        crate::delegation_config::HomeConfigRead::DelegationGet(input),
-                        &admitted.admission,
-                        &deadline,
-                    )
-                    .await
-                }
-                se_core::ops::AnyOp::ConfigList(input) => {
-                    crate::delegation_config::execute_read(
-                        &context,
-                        crate::delegation_config::HomeConfigRead::List(input),
-                        &admitted.admission,
-                        &deadline,
-                    )
-                    .await
-                }
-                se_core::ops::AnyOp::MessageWait(input) => {
-                    crate::http::mail::wait::execute(
-                        &context,
-                        input,
-                        &admitted.admission,
-                        &deadline,
-                    )
-                    .await
-                }
-                _ => Err(se_core::scope::unreadable(
-                    "hosted operation",
-                    "unexpected dispatch arm",
-                )),
-            };
-        }
+        let mut admitted = match try_execute_outside_home(&context, admitted, &deadline).await {
+            Ok(result) => return result,
+            Err(admitted) => admitted,
+        };
         if let Some(updated) =
             crate::harness_setup::delegate_prep::prepare_for_call(&context, &admitted, &deadline)
                 .await?
@@ -141,6 +79,51 @@ pub fn execute(
         }
         run(context, admitted, deadline).await
     }
+}
+
+async fn try_execute_outside_home(
+    context: &ExecutionContext,
+    mut admitted: HostedCall,
+    deadline: &Deadline,
+) -> std::result::Result<Result<ExecutedCall>, HostedCall> {
+    let HostedInput::Operation(op) = admitted.input else {
+        return Err(admitted);
+    };
+    let admission = &admitted.admission;
+    Ok(match *op {
+        se_core::ops::AnyOp::HarnessAdd(input) => {
+            crate::harness_setup::live::execute_harness_add(context, input, admission, deadline)
+                .await
+        }
+        se_core::ops::AnyOp::DelegationSet(input) => {
+            crate::delegation_config::execute(context, input, admission, deadline).await
+        }
+        se_core::ops::AnyOp::ConfigGet(input) if input.key.starts_with("delegation.") => {
+            crate::delegation_config::execute_read(
+                context,
+                crate::delegation_config::HomeConfigRead::DelegationGet(input),
+                admission,
+                deadline,
+            )
+            .await
+        }
+        se_core::ops::AnyOp::ConfigList(input) => {
+            crate::delegation_config::execute_read(
+                context,
+                crate::delegation_config::HomeConfigRead::List(input),
+                admission,
+                deadline,
+            )
+            .await
+        }
+        se_core::ops::AnyOp::MessageWait(input) => {
+            crate::http::mail::wait::execute(context, input, admission, deadline).await
+        }
+        other => {
+            admitted.input = HostedInput::Operation(Box::new(other));
+            return Err(admitted);
+        }
+    })
 }
 
 /// Plan, commit and complete one admitted call through the ordinary path.

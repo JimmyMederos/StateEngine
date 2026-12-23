@@ -20,6 +20,19 @@ pub(super) struct MailWaitInput {
     pub timeout_ms: Option<u64>,
 }
 
+pub(super) enum ToolApprovalRequest {
+    List {
+        project: Option<ProjectId>,
+    },
+    Decide {
+        project: Option<ProjectId>,
+        target: String,
+        approve: bool,
+        reason: Option<String>,
+        exact_id: bool,
+    },
+}
+
 pub(super) struct OwnerMailWait {
     pub project: Option<ProjectId>,
     pub agent: Option<String>,
@@ -173,10 +186,10 @@ impl AdmissionContext {
         &self,
         pin: &mut AdmissionPin,
         caller: OwnerCaller<'_>,
-        request: ExternalRequest,
+        request: ToolApprovalRequest,
     ) -> Result<ExternalCall> {
         match request {
-            ExternalRequest::ToolApprovalList { project } => {
+            ToolApprovalRequest::List { project } => {
                 self.require_external_owner(pinned(pin)?, caller, "approval.list")?;
                 let chief_home = match project {
                     Some(_) => self.coordination_home(pin)?,
@@ -187,7 +200,7 @@ impl AdmissionContext {
                     chief_home,
                 })
             }
-            ExternalRequest::ToolApprovalDecide {
+            ToolApprovalRequest::Decide {
                 project,
                 target,
                 approve,
@@ -213,10 +226,6 @@ impl AdmissionContext {
                     reason,
                 })
             }
-            _ => Err(SeError::invalid(
-                "approval request",
-                "a tool approval request",
-            )),
         }
     }
 

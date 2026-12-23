@@ -310,7 +310,7 @@ impl Validate for ProjectInit {
             if self.preset.is_some_and(|preset| preset.name() != profile) {
                 return Err(SeError::invalid(
                     "init profile",
-                    "either --preset (home default) or --profile (this agent only), not both",
+                    "either --preset or --profile, or matching values, not conflicting ones",
                 ));
             }
         }

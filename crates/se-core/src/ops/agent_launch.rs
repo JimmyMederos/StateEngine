@@ -100,8 +100,6 @@ impl AgentLaunch {
         Ok(())
     }
 
-    /// Route syntax is not request identity: CLI selectors and MCP IDs bind to
-    /// the same admitted agent. Keep every other caller argument unchanged.
     /// Enforce optimistic-concurrency settings preconditions against the saved agent profile.
     pub(crate) fn check_expected_settings(
         &self,
@@ -157,6 +155,8 @@ impl AgentLaunch {
         Ok(())
     }
 
+    /// Route syntax is not request identity: CLI selectors and MCP IDs bind to
+    /// the same admitted agent. Keep every other caller argument unchanged.
     pub fn intent(&self, selected: &AgentId) -> Result<serde_json::Value> {
         let mut value = serde_json::to_value(self)
             .map_err(|e| crate::scope::unreadable("launch intent", &e.to_string()))?;
