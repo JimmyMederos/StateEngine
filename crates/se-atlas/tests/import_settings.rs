@@ -256,6 +256,10 @@ fn a_published_version_is_not_taken_for_the_package_here() -> TestResult {
             "export const deep = 1;\n",
         ),
         (
+            "packages/kit/test/built.ts",
+            "import { log } from '../dist/log.js';\n",
+        ),
+        (
             "packages/kit/src/use.ts",
             "import { start } from 'plain';\nimport { deep } from 'plain/more/deep';\n",
         ),
@@ -269,6 +273,11 @@ fn a_published_version_is_not_taken_for_the_package_here() -> TestResult {
     assert_eq!(
         links(&repo, "examples/local/main.ts")?,
         ["@acme/kit/log -> packages/kit/src/log.ts"]
+    );
+    // A test of the built package leads to what it is built from.
+    assert_eq!(
+        links(&repo, "packages/kit/test/built.ts")?,
+        ["../dist/log.js -> packages/kit/src/log.ts"]
     );
     // Without `exports`, any file of a package can be named.
     assert_eq!(

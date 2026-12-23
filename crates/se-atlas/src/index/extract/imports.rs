@@ -752,7 +752,7 @@ impl Resolver {
             return self.projects.find(&self.files, from, spelling);
         }
         let base = normalize(&format!("{}{spelling}", dir_of(from)))?;
-        projects::script(&self.files, &base)
+        projects::script(&self.files, &base).or_else(|| self.projects.source(&self.files, &base))
     }
 
     fn python(&self, from: &str, spelling: &str) -> Option<String> {

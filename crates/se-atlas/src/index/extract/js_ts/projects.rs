@@ -248,12 +248,16 @@ impl Projects {
     ) -> Option<String> {
         targets.iter().find_map(|target| {
             let place = joined(folder, target)?;
-            script(files, &place).or_else(|| {
-                let below = place.strip_prefix(folder)?;
-                let mut sources = sources(below).into_iter();
-                sources.find_map(|source| script(files, &format!("{folder}{source}")))
-            })
+            script(files, &place).or_else(|| built_from(files, folder, &place))
         })
+    }
+
+    /// The source of `place`, a built file the repository does not hold.
+    pub fn source(&self, files: &HashSet<String>, place: &str) -> Option<String> {
+        let mut above = folders_above(place);
+        let folder =
+            above.find(|folder| self.packages.contains_key(&format!("{folder}package.json")))?;
+        built_from(files, folder, place)
     }
 
     /// The workspace folder of every package folder that belongs to one, the
@@ -451,6 +455,12 @@ fn closest<'a>(
 
 fn before(pattern: &str) -> usize {
     pattern.find('*').unwrap_or(pattern.len())
+}
+
+/// The source `place` is built from in the package of `folder`.
+fn built_from(files: &HashSet<String>, folder: &str, place: &str) -> Option<String> {
+    let mut sources = sources(place.strip_prefix(folder)?).into_iter();
+    sources.find_map(|source| script(files, &format!("{folder}{source}")))
 }
 
 /// Where the source of a built file may be, the closest first.
