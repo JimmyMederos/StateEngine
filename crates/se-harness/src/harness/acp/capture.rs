@@ -293,12 +293,7 @@ fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
                     .get(index)
                     .ok_or_else(|| error("sealed message index differs"))?;
                 if autonomous {
-                    push_autonomous_message_items(
-                        &mut items,
-                        input_key,
-                        index,
-                        &se_types::terminal::text(&message.text),
-                    )?;
+                    push_autonomous_message_items(&mut items, input_key, index, &message.text)?;
                 } else {
                     items.push(text_item(
                         input_key,
@@ -431,7 +426,7 @@ fn push_autonomous_message_items(
     items: &mut Vec<Item>,
     input_key: &str,
     index: usize,
-    sanitized: &str,
+    raw: &str,
 ) -> Result<()> {
     let mut probe = Record::new("acp-autonomous-update", None);
     probe.position = Position {
@@ -445,46 +440,60 @@ fn push_autonomous_message_items(
     // SessionTurn + CaptureProgress metadata alongside the body).
     let max_record = se_types::Body::MAX_BYTES.min(64 * 1024);
     let max_json_inner = max_record.saturating_sub(overhead);
-    let mut rest = sanitized;
-    let mut part = 0usize;
-    loop {
-        let prefix = if part == 0 {
-            AUTONOMOUS_PREFIX
-        } else {
-            AUTONOMOUS_CONT_PREFIX
-        };
+    let chunk_limit = |prefix: &str| {
         let prefix_json_len: usize = prefix.chars().map(json_char_escaped_len).sum();
-        let limit = max_json_inner.saturating_sub(prefix_json_len);
-        let mut used = 0usize;
-        let mut end = 0usize;
-        for (idx, ch) in rest.char_indices() {
-            let next = used + json_char_escaped_len(ch);
-            if next > limit {
-                break;
+        max_json_inner.saturating_sub(prefix_json_len)
+    };
+    let mut part = 0usize;
+    let mut limit = chunk_limit(AUTONOMOUS_PREFIX);
+    let mut body = String::from(AUTONOMOUS_PREFIX);
+    let mut used = 0usize;
+    let mut chars = raw.chars().peekable();
+    let mut utf8 = [0u8; 4];
+
+    while let Some(raw_ch) = chars.next() {
+        let ch = if raw_ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
             }
-            used = next;
-            end = idx + ch.len_utf8();
-        }
-        let (chunk, tail) = rest.split_at(end);
-        let body = format!("{prefix}{chunk}");
-        let label = if part == 0 {
-            format!("autonomous/{index}")
+            '\n'
         } else {
-            format!("autonomous/{index}/{part}")
+            raw_ch
         };
-        items.push(system_item(
-            input_key,
-            &label,
-            body.as_bytes().to_vec(),
-            Content::AutonomousMessage(body),
-        ));
-        rest = tail;
-        part += 1;
-        if rest.is_empty() {
-            break;
+        let sanitized = se_types::terminal::text(ch.encode_utf8(&mut utf8));
+        let ch_json_len: usize = sanitized.chars().map(json_char_escaped_len).sum();
+        if used > 0 && used + ch_json_len > limit {
+            push_autonomous_chunk(items, input_key, index, part, body);
+            part += 1;
+            limit = chunk_limit(AUTONOMOUS_CONT_PREFIX);
+            body = String::from(AUTONOMOUS_CONT_PREFIX);
+            used = 0;
         }
+        body.push_str(&sanitized);
+        used += ch_json_len;
     }
+    push_autonomous_chunk(items, input_key, index, part, body);
     Ok(())
+}
+
+fn push_autonomous_chunk(
+    items: &mut Vec<Item>,
+    input_key: &str,
+    index: usize,
+    part: usize,
+    body: String,
+) {
+    let label = if part == 0 {
+        format!("autonomous/{index}")
+    } else {
+        format!("autonomous/{index}/{part}")
+    };
+    items.push(system_item(
+        input_key,
+        &label,
+        body.as_bytes().to_vec(),
+        Content::AutonomousMessage(body),
+    ));
 }
 
 fn json_char_escaped_len(ch: char) -> usize {
@@ -512,4 +521,103 @@ fn note_item(input_key: &str, index: usize, note: &TurnNote) -> Item {
             message: note.text.clone(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::{
+        CapturedMessage,
+        session::replay::{normalize_expected, same_history},
+    };
+
+    fn msg(role: &str, text: &str) -> CapturedMessage {
+        CapturedMessage {
+            role: role.into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn autonomous_ansi_chunk_splits_never_break_escapes_across_offsets() -> Result<()> {
+        let repeated = "\x1b[32mok \x1b[0m line\n".repeat(6_000);
+        for pad in 0..12 {
+            let mut raw = "p".repeat(pad);
+            raw.push_str(&repeated);
+            let mut items = Vec::new();
+            push_autonomous_message_items(&mut items, "k-ansi", 0, &raw)?;
+            assert!(items.len() >= 2, "pad={pad} should span multiple chunks");
+            let mut expected_msgs = vec![msg("user", "init"), msg("assistant", "done")];
+            for item in &items {
+                let record_body = item.body(Position {
+                    offset: 0,
+                    length: 0,
+                })?;
+                assert!(
+                    record_body.len() <= 64 * 1024,
+                    "pad={pad} chunk exceeded 64 KiB ceiling"
+                );
+                let Content::AutonomousMessage(body) = &item.content else {
+                    return Err(error("expected autonomous message item"));
+                };
+                let stripped = strip_autonomous_prefix(body)
+                    .ok_or_else(|| error("missing autonomous prefix"))?;
+                expected_msgs.push(msg("autonomous", stripped));
+            }
+            let expected = normalize_expected(expected_msgs);
+            assert!(
+                same_history(
+                    &expected,
+                    &[
+                        msg("user", "init"),
+                        msg("assistant", "done"),
+                        msg("assistant", &raw),
+                    ],
+                ),
+                "pad={pad} failed replay check"
+            );
+            assert!(
+                !same_history(
+                    &expected,
+                    &[
+                        msg("user", "init"),
+                        msg("assistant", "done"),
+                        msg("assistant", "forged"),
+                    ],
+                ),
+                "pad={pad} accepted forged replay"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_carriage_returns_normalize_before_sanitizing() -> Result<()> {
+        let raw = "first\r\nsecond\rthird\x1b[31m!\x1b[0m\r\n";
+        let mut items = Vec::new();
+        push_autonomous_message_items(&mut items, "k-cr", 0, raw)?;
+        let mut expected_msgs = vec![msg("user", "go"), msg("assistant", "ok")];
+        for item in &items {
+            let Content::AutonomousMessage(body) = &item.content else {
+                return Err(error("expected autonomous message item"));
+            };
+            let stripped =
+                strip_autonomous_prefix(body).ok_or_else(|| error("missing autonomous prefix"))?;
+            assert!(
+                !stripped.contains("\\r"),
+                "captured chunk must not contain escaped CR: {stripped}"
+            );
+            expected_msgs.push(msg("autonomous", stripped));
+        }
+        let expected = normalize_expected(expected_msgs);
+        assert!(same_history(
+            &expected,
+            &[
+                msg("user", "go"),
+                msg("assistant", "ok"),
+                msg("assistant", raw),
+            ],
+        ));
+        Ok(())
+    }
 }

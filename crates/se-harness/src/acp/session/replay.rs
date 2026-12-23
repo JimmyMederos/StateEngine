@@ -3,8 +3,8 @@
 //! Models expected conversation history as distinct user exchanges rather than
 //! merging consecutive prompts across recorded errors, so rolled-back failed
 //! prompts, retained errored prompts, divergent prompt echoes, partial replies,
-//! and post-answer autonomous segments all match honestly while any lost
-//! successful exchange or forged conversation text is refused.
+//! and post-answer autonomous segments all match honestly while losing the
+//! latest successful exchange or forging conversation text is refused.
 use super::CapturedMessage;
 use std::{borrow::Cow, collections::HashSet};
 
@@ -348,32 +348,69 @@ fn matches_from(steps: &[Step<'_>], replay: &[CapturedMessage], start_msg: usize
                 stack.push(next);
             }
         }
-        let Some(msg) = replay.get(msg_idx) else {
-            continue;
-        };
-        if msg.role != step.role() {
-            continue;
+        push_candidate_matches(
+            replay,
+            step,
+            (step_idx, msg_idx, byte_off),
+            &mut visited,
+            &mut stack,
+        );
+    }
+    false
+}
+
+fn push_candidate_matches(
+    replay: &[CapturedMessage],
+    step: &Step<'_>,
+    state: (usize, usize, usize),
+    visited: &mut HashSet<(usize, usize, usize)>,
+    stack: &mut Vec<(usize, usize, usize)>,
+) {
+    let (step_idx, msg_idx, byte_off) = state;
+    let Some(msg) = replay.get(msg_idx) else {
+        return;
+    };
+    if msg.role != step.role() {
+        return;
+    }
+    let ws_off = skip_ws_offset(&msg.text, byte_off);
+    for (target, mode) in step.candidates().into_iter().flatten() {
+        if let Some((next_msg, next_off)) = match_at(replay, msg_idx, ws_off, target, mode) {
+            let next = (step_idx + 1, next_msg, next_off);
+            if visited.insert(next) {
+                stack.push(next);
+            }
         }
-        let start_off = if byte_off == 0 {
-            skip_ws_offset(&msg.text, 0)
-        } else {
-            byte_off
-        };
-        let Some(rest) = msg.text.get(start_off..) else {
-            continue;
-        };
-        for (target, mode) in step.candidates().into_iter().flatten() {
-            if let Some(after) = strip_sanitized_prefix(rest, target, mode) {
-                let consumed = rest.len() - after.len();
-                let (next_msg, next_off) = advance_cursor(replay, msg_idx, start_off + consumed);
-                let next = (step_idx + 1, next_msg, next_off);
-                if visited.insert(next) {
-                    stack.push(next);
+        if mode != SanitizeMode::None
+            && byte_off < ws_off
+            && target.starts_with('\\')
+            && let Some(ws_slice) = msg.text.get(byte_off..ws_off)
+        {
+            for (rel_off, _) in ws_slice.char_indices().rev().take(target.len()) {
+                if let Some((next_msg, next_off)) =
+                    match_at(replay, msg_idx, byte_off + rel_off, target, mode)
+                {
+                    let next = (step_idx + 1, next_msg, next_off);
+                    if visited.insert(next) {
+                        stack.push(next);
+                    }
                 }
             }
         }
     }
-    false
+}
+
+fn match_at(
+    replay: &[CapturedMessage],
+    msg_idx: usize,
+    off: usize,
+    target: &str,
+    mode: SanitizeMode,
+) -> Option<(usize, usize)> {
+    let rest = replay.get(msg_idx)?.text.get(off..)?;
+    let after = strip_sanitized_prefix(rest, target, mode)?;
+    let consumed = rest.len() - after.len();
+    Some(advance_cursor(replay, msg_idx, off + consumed))
 }
 
 fn skip_ws_offset(text: &str, byte_off: usize) -> usize {
@@ -387,11 +424,10 @@ fn advance_cursor(replay: &[CapturedMessage], msg_idx: usize, new_off: usize) ->
     let Some(msg) = replay.get(msg_idx) else {
         return (replay.len(), 0);
     };
-    let next_off = skip_ws_offset(&msg.text, new_off);
-    if next_off >= msg.text.len() {
+    if skip_ws_offset(&msg.text, new_off) >= msg.text.len() {
         (msg_idx + 1, 0)
     } else {
-        (msg_idx, next_off)
+        (msg_idx, new_off)
     }
 }
 
@@ -439,7 +475,7 @@ fn collapse_replay(replay: &[CapturedMessage]) -> Vec<CapturedMessage> {
     collapsed
 }
 
-fn normalize_newlines(text: &str) -> String {
+pub(crate) fn normalize_newlines(text: &str) -> String {
     if !text.contains('\r') {
         return text.to_owned();
     }
@@ -654,6 +690,58 @@ mod tests {
         assert!(same_history(
             &exp,
             &[u("anchor"), a("done"), u(&"dup ".repeat(15))]
+        ));
+    }
+
+    #[test]
+    fn leading_newline_divergent_echo_matches_standalone_and_fused_while_refusing_forged() {
+        let standalone = normalize_expected(vec![u("x"), echo("\\nx [exp]"), a("ok")]);
+        assert!(same_history(&standalone, &[u("\nx [exp]"), a("ok")]));
+        assert!(same_history(&standalone, &[u("x"), a("ok")]));
+        assert!(!same_history(&standalone, &[u("\nforged"), a("ok")]));
+
+        let fused = normalize_expected(vec![
+            u("u1"),
+            a("a1"),
+            u("u2"),
+            err(),
+            u("x"),
+            echo("\\nx [exp]"),
+            a("ok"),
+        ]);
+        assert!(same_history(
+            &fused,
+            &[u("u1"), a("a1"), u("\nx [exp]"), a("ok")]
+        ));
+        assert!(same_history(
+            &fused,
+            &[u("u1"), a("a1"), u("u2\nx [exp]"), a("ok")]
+        ));
+        assert!(same_history(
+            &fused,
+            &[u("u1"), a("a1"), u("u2\n\nx [exp]"), a("ok")]
+        ));
+        assert!(!same_history(
+            &fused,
+            &[u("u1"), a("a1"), u("u2\nforged"), a("ok")]
+        ));
+    }
+
+    #[test]
+    fn carriage_returns_in_divergent_echo_and_autonomous_match_normalized_newlines() {
+        let exp = normalize_expected(vec![
+            u("x"),
+            echo("\\nl1\\nl2\\nl3"),
+            a("ok"),
+            auto("bg1\nbg2\nbg3"),
+        ]);
+        assert!(same_history(
+            &exp,
+            &[u("\r\nl1\r\nl2\rl3"), a("ok"), a("bg1\r\nbg2\rbg3"),]
+        ));
+        assert!(!same_history(
+            &exp,
+            &[u("\r\nl1\r\nl2\rl3"), a("ok"), a("forged")]
         ));
     }
 }

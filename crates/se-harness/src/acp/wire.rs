@@ -512,41 +512,66 @@ pub(super) enum EchoState {
     Diverged {
         preview: String,
         total: usize,
+        last_was_cr: bool,
     },
 }
 impl EchoState {
     pub(super) fn observe(&mut self, input: &str, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
         let prefix = match self {
             Self::None if input.starts_with(chunk) => return *self = Self::Matching(chunk.len()),
             Self::Matching(m) if input.get(*m..).is_some_and(|r| r.starts_with(chunk)) => {
                 return *m += chunk.len();
             }
-            Self::Diverged { preview, total } => {
+            Self::Diverged {
+                preview,
+                total,
+                last_was_cr,
+            } => {
                 *total = total.saturating_add(chunk.len());
-                if preview.len() < 1024 {
-                    *preview =
-                        se_types::terminal::preview_line(&format!("{preview}{chunk}"), 1024, "...");
+                let effective = if *last_was_cr {
+                    chunk.strip_prefix('\n').unwrap_or(chunk)
+                } else {
+                    chunk
+                };
+                *last_was_cr = chunk.ends_with('\r');
+                if !effective.is_empty() && preview.len() < 1024 {
+                    let normalized = super::session::replay::normalize_newlines(effective);
+                    *preview = se_types::terminal::preview_line(
+                        &format!("{preview}{normalized}"),
+                        1024,
+                        "...",
+                    );
                 }
                 return;
             }
             Self::Matching(m) => input.get(..*m).unwrap_or_default(),
             Self::None => "",
         };
+        let combined = format!("{prefix}{chunk}");
+        let normalized = super::session::replay::normalize_newlines(&combined);
         *self = Self::Diverged {
-            preview: se_types::terminal::preview_line(&format!("{prefix}{chunk}"), 1024, "..."),
-            total: prefix.len().saturating_add(chunk.len()),
+            preview: se_types::terminal::preview_line(&normalized, 1024, "..."),
+            total: combined.len(),
+            last_was_cr: chunk.ends_with('\r'),
         };
     }
     pub(super) fn divergence_note(&self, input: &str) -> Option<super::turn::TurnNote> {
         let text = match self {
             Self::None => return None,
             Self::Matching(n) if *n == input.len() => return None,
-            Self::Matching(n) => format!(
-                "Agent echoed a partial prompt ({n} of {} bytes); original input preserved: {}",
-                input.len(),
-                se_types::terminal::preview_line(input.get(..*n).unwrap_or_default(), 1024, "...")
-            ),
-            Self::Diverged { preview, total } => format!(
+            Self::Matching(n) => {
+                let normalized =
+                    super::session::replay::normalize_newlines(input.get(..*n).unwrap_or_default());
+                format!(
+                    "Agent echoed a partial prompt ({n} of {} bytes); original input preserved: {}",
+                    input.len(),
+                    se_types::terminal::preview_line(&normalized, 1024, "...")
+                )
+            }
+            Self::Diverged { preview, total, .. } => format!(
                 "Agent echoed a modified prompt ({total} bytes); original input preserved: {preview}"
             ),
         };
@@ -590,5 +615,64 @@ mod tests {
         assert!(frames.0.capacity() <= MAX_RETAINED_BUFFER);
         let refused = feed_line(&mut frames, MAX_INBOUND_FRAME + 1);
         assert!(matches!(refused.as_slice(), [Err(_), ..]));
+    }
+
+    #[test]
+    fn echo_state_normalizes_crlf_and_lone_cr_across_chunks_for_replay() -> Result<()> {
+        use super::super::{
+            session::replay::{normalize_expected, same_history},
+            turn::CapturedMessage,
+        };
+
+        let mut echo = EchoState::default();
+        echo.observe("x", "\r");
+        echo.observe("x", "\nx [exp]\r");
+        echo.observe("x", "\nline2\rline3");
+        let note = echo
+            .divergence_note("x")
+            .ok_or_else(|| failure("echo test", "missing divergence note"))?;
+        let (_, echoed) = note
+            .text
+            .split_once("; original input preserved: ")
+            .ok_or_else(|| failure("echo test", "missing echoed preview"))?;
+        assert_eq!(echoed, "\\nx [exp]\\nline2\\nline3");
+
+        let msg = |role: &str, text: &str| CapturedMessage {
+            role: role.into(),
+            text: text.into(),
+        };
+        let exp = normalize_expected(vec![
+            msg("user", "x"),
+            msg("echo_alternate", echoed),
+            msg("assistant", "ok"),
+        ]);
+        assert!(same_history(
+            &exp,
+            &[
+                msg("user", "\r\nx [exp]\r\nline2\rline3"),
+                msg("assistant", "ok"),
+            ],
+        ));
+
+        let mut partial = EchoState::default();
+        partial.observe("a\r\nb", "a\r");
+        let partial_note = partial
+            .divergence_note("a\r\nb")
+            .ok_or_else(|| failure("echo test", "missing partial note"))?;
+        let (_, partial_echo) = partial_note
+            .text
+            .split_once("; original input preserved: ")
+            .ok_or_else(|| failure("echo test", "missing partial preview"))?;
+        assert_eq!(partial_echo, "a\\n");
+        let partial_exp = normalize_expected(vec![
+            msg("user", "a\r\nb"),
+            msg("echo_alternate", partial_echo),
+            msg("assistant", "ok"),
+        ]);
+        assert!(same_history(
+            &partial_exp,
+            &[msg("user", "a\r"), msg("assistant", "ok")],
+        ));
+        Ok(())
     }
 }
