@@ -234,3 +234,43 @@ fn a_search_cut_by_its_deadline_or_an_unreadable_file_is_incomplete() -> TestRes
     assert!(late.uses.is_empty() && !late.complete, "{late:?}");
     Ok(())
 }
+
+#[test]
+fn a_leftover_is_found_whatever_the_encoding_or_when_the_word_list_was_cut() -> TestResult {
+    let wide = |text: &str| -> Vec<u8> {
+        let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+        b"\xff\xfe".iter().copied().chain(units).collect()
+    };
+    let script = wide("one\nrun exact_host now\n");
+    let repo = TestRepo::build_bytes(
+        "leftovers-encoding",
+        &[
+            ("src/guard.rs", b"pub fn host_matches() {}\n"),
+            ("setup.ps1", &script),
+            ("notes.txt", b"nothing yet\n"),
+        ],
+    )?;
+    let lost = removed("src/guard.rs", "exact_host", SymbolKind::Function, None);
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let paths = |found: &Leftovers| -> Vec<(String, u32)> {
+        let uses = found.uses.iter();
+        uses.map(|one| (one.path.clone(), one.line)).collect()
+    };
+    assert_eq!(paths(&found), [("setup.ps1".to_owned(), 2)]);
+    assert!(found.complete);
+
+    // The index no longer vouches for this file's words, so it is read.
+    repo.repo.write("notes.txt", "ask exact_host\n")?;
+    repo.store.connection().execute(
+        "UPDATE files SET flags = flags | ?1 WHERE path = 'notes.txt'",
+        [i64::from(se_atlas::index::extract::flags::TRUNCATED)],
+    )?;
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let mut paths = paths(&found);
+    paths.sort();
+    assert_eq!(
+        paths,
+        [("notes.txt".to_owned(), 1), ("setup.ps1".to_owned(), 2)]
+    );
+    Ok(())
+}

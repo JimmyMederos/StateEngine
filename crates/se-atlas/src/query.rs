@@ -13,6 +13,7 @@
 
 pub mod changes;
 pub mod cochange;
+pub mod coverage;
 mod covering;
 mod ending;
 mod go_pkg;

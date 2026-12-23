@@ -7,6 +7,7 @@ use super::{
 use crate::index::{
     Result,
     custody::{GuardedRead, IndexSourceRoot},
+    decode,
     extract::{Grammar, find_word, find_words, flags, go, lex, reexport::ReexportSpec},
     store::ReadSnapshot,
 };
@@ -35,7 +36,7 @@ pub(crate) fn read_source(
             if file.prefix_only {
                 incomplete.partial_source = true;
             }
-            let raw = String::from_utf8_lossy(&file.bytes).into_owned();
+            let raw = decode::text(&file.bytes).unwrap_or_default().into_owned();
             let masked = lex::mask_for(Grammar::Go, &raw);
             Some((raw, masked))
         }

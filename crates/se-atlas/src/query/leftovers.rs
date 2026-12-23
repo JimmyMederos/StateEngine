@@ -11,14 +11,18 @@ use super::{
 use crate::index::{
     Result,
     custody::{GuardedRead, IndexSourceRoot},
+    decode,
     extract::{
-        Grammar, SymbolKind, find_words, is_module_source, lex,
+        Grammar, SymbolKind, find_words, flags, is_module_source, lex,
         tokens::{MAX_TOKEN_BYTES, split_parts},
     },
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{Budget, confirm::hit_text};
-use std::{collections::HashSet, time::Instant};
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::Instant,
+};
 
 /// Lines kept for one name; every line found is still counted.
 const MAX_KEPT: usize = 200;
@@ -192,22 +196,32 @@ fn split_words(name: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
-/// `(id, path)` of every indexed file that holds `name`, or `None` when the
-/// index cannot say.
+/// `(id, path)` of every indexed file that holds `name`, or may because its
+/// word list was cut short, or `None` when the index cannot say.
 fn holders(snapshot: &ReadSnapshot<'_>, name: &str) -> Result<Option<Vec<(i64, String)>>> {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     if name.is_empty() || name.len() > MAX_TOKEN_BYTES || !name.chars().all(word) {
         return Ok(None);
     }
-    let Some(token) = snapshot.token_id(&name.to_lowercase())? else {
-        return Ok(Some(Vec::new()));
-    };
+    let mut holders = match snapshot.token_id(&name.to_lowercase())? {
+        Some(token) => snapshot.read_postings(token)?,
+        None => Vec::new(),
+    }
+    .into_iter()
+    .map(|(file, _)| file)
+    .collect::<BTreeSet<i64>>();
+    let mut cut = snapshot
+        .connection()
+        .prepare_cached("SELECT id FROM files WHERE flags & ?1 <> 0")?;
+    for file in cut.query_map([flags::TRUNCATED | flags::EXTRACT_FAILED], |row| row.get(0))? {
+        holders.insert(file?);
+    }
     let mut path_of = snapshot
         .connection()
         .prepare_cached("SELECT path FROM files WHERE id=?1")?;
-    let files = snapshot.read_postings(token)?.into_iter();
+    let files = holders.into_iter();
     files
-        .map(|(file, _)| Ok((file, path_of.query_row([file], |row| row.get(0))?)))
+        .map(|file| Ok((file, path_of.query_row([file], |row| row.get(0))?)))
         .collect::<Result<_>>()
         .map(Some)
 }
@@ -396,11 +410,10 @@ fn each_line(
     name: &str,
     keep: impl Fn(Place, (usize, usize), Masks<'_>) -> bool,
 ) -> (Vec<Use>, u32) {
-    let raw = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
-    if bytes.iter().take(8 * 1024).any(|byte| *byte == 0) || find_words(&raw, name, true).is_empty()
-    {
+    let Some(raw) = decode::text(bytes).filter(|raw| !find_words(raw, name, true).is_empty())
+    else {
         return (Vec::new(), 0);
-    }
+    };
     let grammar = Grammar::detect(path);
     let bare = lex::mask_for(grammar, &raw);
     let quoted = lex::mask_comments_for(grammar, &raw);

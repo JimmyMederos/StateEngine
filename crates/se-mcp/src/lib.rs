@@ -662,6 +662,7 @@ pub fn compact(
         AnyOutput::AtlasChanges(value) => render::changes(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasOutline(value) => render::outline(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasMap(value) => render::map(&value.value.answer, max_bytes)?,
+        AnyOutput::AtlasCoverage(value) => render::coverage(&value.value.answer, max_bytes)?,
         AnyOutput::RemoteAtlas(value) => {
             let local = se_core::ops::remote::remote_atlas_local_output(&value.value);
             let Some(rendered) = compact(&local, max_bytes, explain, surface)? else {

@@ -306,6 +306,8 @@ and map; as tools, stateengine_atlas_inspect, stateengine_atlas_find,
 stateengine_atlas_impact and stateengine_atlas_map.
 A query requires an installed, enabled controller; status reports unavailable,
 disabled, absent or updating rather than pretending results are empty.
+Everything Git tracks is indexed, and every file it would not ignore; se atlas coverage
+counts the project again and names each file that is not held in full, with the reason.
 The native controller runs on Linux, Windows and macOS. Other compositions can report it
 unavailable. Optional code indexing is separate from saved conversations and mail.
 

@@ -8,7 +8,10 @@
 //! - Import cap (>512), >4 KiB Rust statement, and >1 MiB non-minified source truncation flags
 mod support;
 
-use se_atlas::index::extract::{extract, flags};
+use se_atlas::index::extract::{
+    extract, flags,
+    imports::{MAX_IMPORTS, MAX_STATEMENT},
+};
 use se_atlas::query::{
     Answer, Target,
     hooks::hooks,
@@ -418,12 +421,12 @@ fn nine_hop_reexport_chain_surfaces_truncation_in_refs_and_hooks() -> TestResult
 
 #[test]
 fn import_caps_long_rust_use_and_prefix_only_source_mark_truncated_not_minified() {
-    // 1. >512 distinct imports marks TRUNCATED without MINIFIED.
-    let many_distinct: String = (0..520)
+    // 1. More distinct imports than are kept marks TRUNCATED without MINIFIED.
+    let many_distinct: String = (0..MAX_IMPORTS + 8)
         .map(|i| format!("import {{ x{i} }} from './m{i}';\n"))
         .collect();
     let ex_many = extract("src/many.ts", many_distinct.as_bytes(), false);
-    assert_eq!(ex_many.imports.len(), 512);
+    assert_eq!(ex_many.imports.len(), MAX_IMPORTS);
     assert_ne!(ex_many.flags & flags::TRUNCATED, 0);
     assert_eq!(ex_many.flags & flags::MINIFIED, 0);
 
@@ -436,18 +439,35 @@ fn import_caps_long_rust_use_and_prefix_only_source_mark_truncated_not_minified(
     assert_eq!(ex_dupes.flags & flags::TRUNCATED, 0);
     assert_eq!(ex_dupes.imports[0].reexport_spec.bindings.len(), 600);
 
-    // 2. >4 KiB Rust use statement marks TRUNCATED without MINIFIED.
-    let mut long_rust = String::from("use crate::big::{\n");
-    for i in 0..300 {
-        long_rust.push_str(&format!("    item_number_{i:04},\n"));
-    }
-    long_rust.push_str("};\n");
-    assert!(long_rust.len() > 4096);
-    let ex_rust = extract("src/long_use.rs", long_rust.as_bytes(), false);
+    // 2. A Rust use statement of several KiB is read whole; one past the limit
+    //    marks TRUNCATED without MINIFIED.
+    let long_use = |items: usize| {
+        let items: String = (0..items)
+            .map(|i| format!("    item_number_{i:04},\n"))
+            .collect();
+        format!("use crate::big::{{\n{items}}};\n")
+    };
+    let whole = long_use(300);
+    assert!(whole.len() > 4096);
+    let ex_whole = extract("src/long_use.rs", whole.as_bytes(), false);
+    assert_eq!(ex_whole.flags & flags::TRUNCATED, 0);
+    assert_eq!(ex_whole.imports.len(), 300);
+    let past = long_use(MAX_STATEMENT / 20);
+    assert!(past.len() > MAX_STATEMENT);
+    let ex_rust = extract("src/long_use.rs", past.as_bytes(), false);
     assert_ne!(ex_rust.flags & flags::TRUNCATED, 0);
     assert_eq!(ex_rust.flags & flags::MINIFIED, 0);
 
-    // 3. Ordinary multi-line prefix_only (>1 MiB) source marks TRUNCATED, NOT MINIFIED.
+    // A JavaScript import of a generated client runs over many lines too.
+    let names: String = (0..600)
+        .map(|i| format!("  GeneratedName{i:04},\n"))
+        .collect();
+    let client = format!("import type {{\n{names}}} from './types';\n");
+    let ex_client = extract("src/client.ts", client.as_bytes(), false);
+    assert_eq!(ex_client.flags & flags::TRUNCATED, 0);
+    assert_eq!(ex_client.imports[0].spelling, "./types");
+
+    // 3. Ordinary multi-line prefix_only source marks TRUNCATED, NOT MINIFIED.
     let ordinary_prefix: String = (0..1000)
         .map(|i| format!("export const line_{i:04} = {i};\n"))
         .collect();
@@ -456,7 +476,7 @@ fn import_caps_long_rust_use_and_prefix_only_source_mark_truncated_not_minified(
     assert_eq!(
         ex_prefix.flags & flags::MINIFIED,
         0,
-        "ordinary multi-line >1 MiB file must not be misclassified as MINIFIED"
+        "ordinary multi-line file read in part must not be misclassified as MINIFIED"
     );
 }
 

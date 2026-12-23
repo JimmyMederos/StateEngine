@@ -233,6 +233,11 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
         return root(c, remote)
             .about("Summarize the repository: its largest areas and most-imported files");
     }
+    if name == "atlas.coverage" {
+        return root(c, remote).about(
+            "Check that every file is indexed, and name each one that is not, with the reason",
+        );
+    }
     let c = common(c, remote);
     match name {
         "atlas.ask" => c
@@ -318,7 +323,8 @@ fn parse<T: serde::de::DeserializeOwned>(name: &str, value: &str) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(value.into()))
         .map_err(|_| SeError::invalid(name, "a value listed in this command's help"))
 }
-/// The options every Atlas command shares; `map` has no paging or ranking.
+/// The options every Atlas command shares; `map` and `coverage` have no paging
+/// or ranking.
 fn base_options(m: &ArgMatches, json: bool, remote: bool) -> Result<AtlasOptions> {
     let range = if remote {
         "1024..49152"
@@ -453,15 +459,32 @@ fn target(m: &ArgMatches) -> Result<AtlasTarget> {
         line: None,
     }))
 }
+fn reference_kinds(m: &ArgMatches) -> Result<Vec<ReferenceKind>> {
+    m.get_many::<String>("ref_kind")
+        .into_iter()
+        .flatten()
+        .map(|kind| match kind.as_str() {
+            "call" => Ok(ReferenceKind::Call),
+            "type-use" => Ok(ReferenceKind::TypeUse),
+            "import" => Ok(ReferenceKind::Import),
+            "export" => Ok(ReferenceKind::Export),
+            "value-use" => Ok(ReferenceKind::ValueUse),
+            _ => Err(SeError::invalid("reference kind", "a listed kind")),
+        })
+        .collect()
+}
 pub(super) fn decode(name: &str, m: &ArgMatches, json: bool) -> Result<AnyOp> {
     decode_for(name, m, json, false)
 }
 
 pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -> Result<AnyOp> {
-    if name == "atlas.map" {
-        let op = AnyOp::AtlasMap(AtlasMap {
-            options: base_options(m, json, remote)?,
-        });
+    if matches!(name, "atlas.map" | "atlas.coverage") {
+        let options = base_options(m, json, remote)?;
+        let op = if name == "atlas.map" {
+            AnyOp::AtlasMap(AtlasMap { options })
+        } else {
+            AnyOp::AtlasCoverage(AtlasCoverage { options })
+        };
         op.validate()?;
         return Ok(op);
     }
@@ -494,19 +517,7 @@ pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -
         }),
         "atlas.refs" => AnyOp::AtlasRefs(AtlasRefs {
             target: target(m)?,
-            kinds: m
-                .get_many::<String>("ref_kind")
-                .into_iter()
-                .flatten()
-                .map(|s| match s.as_str() {
-                    "call" => Ok(ReferenceKind::Call),
-                    "type-use" => Ok(ReferenceKind::TypeUse),
-                    "import" => Ok(ReferenceKind::Import),
-                    "export" => Ok(ReferenceKind::Export),
-                    "value-use" => Ok(ReferenceKind::ValueUse),
-                    _ => Err(SeError::invalid("reference kind", "a listed kind")),
-                })
-                .collect::<Result<Vec<_>>>()?,
+            kinds: reference_kinds(m)?,
             include_name_only: !flag(m, "resolved_only"),
             options,
         }),

@@ -19,6 +19,8 @@ mod ask;
 #[cfg(feature = "listener")]
 mod beside;
 #[cfg(feature = "listener")]
+mod coverage;
+#[cfg(feature = "listener")]
 mod diff;
 #[cfg(feature = "listener")]
 mod inspect;
@@ -259,8 +261,8 @@ pub fn execute(
     viewer: &AtlasPrincipal,
 ) -> AtlasResult<se_core::ops::AnyOutput> {
     use se_core::ops::{
-        AtlasChangesOutput, AtlasFindOutput, AtlasImpactOutput, AtlasMapOutput, AtlasOutlineOutput,
-        AtlasRead, AtlasRefsOutput, ImpactPlan,
+        AtlasChangesOutput, AtlasCoverageOutput, AtlasFindOutput, AtlasImpactOutput,
+        AtlasMapOutput, AtlasOutlineOutput, AtlasRead, AtlasRefsOutput, ImpactPlan,
     };
     Ok(match request {
         AtlasRead::Ask(input) => ask::ask(engine, input, records, viewer).into(),
@@ -307,6 +309,10 @@ pub fn execute(
         .into(),
         AtlasRead::Map(input) => AtlasMapOutput {
             answer: repo_map(engine, input.options.byte_budget)?,
+        }
+        .into(),
+        AtlasRead::Coverage(input) => AtlasCoverageOutput {
+            answer: coverage::coverage(engine, input.options.byte_budget)?,
         }
         .into(),
     })
@@ -358,6 +364,7 @@ fn note(output: &mut se_core::ops::AnyOutput, reason: CoverageReason) {
         AnyOutput::AtlasChanges(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasOutline(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasMap(v) => v.value.answer.index.note(reason),
+        AnyOutput::AtlasCoverage(v) => v.value.answer.index.note(reason),
         _ => (),
     }
 }
@@ -465,6 +472,10 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
         }
         .into(),
         AtlasRead::Map(_) => AtlasMapOutput {
+            answer: answer(index),
+        }
+        .into(),
+        AtlasRead::Coverage(_) => AtlasCoverageOutput {
             answer: answer(index),
         }
         .into(),

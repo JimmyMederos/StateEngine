@@ -1,5 +1,5 @@
 //! Bounded query inputs shared by the CLI, MCP and native host read port.
-use super::inputs::Validate;
+use super::{AtlasCoverage, inputs::Validate};
 use schemars::JsonSchema;
 use se_types::{Page, Read, Result, SeError, code::*};
 use serde::{Deserialize, Serialize};
@@ -632,6 +632,7 @@ pub enum AtlasRead {
     Changes(AtlasChanges),
     Outline(AtlasOutline),
     Map(AtlasMap),
+    Coverage(AtlasCoverage),
 }
 impl AtlasRead {
     pub fn options(&self) -> &AtlasOptions {
@@ -644,6 +645,7 @@ impl AtlasRead {
             Self::Changes(v) => &v.options,
             Self::Outline(v) => &v.options,
             Self::Map(v) => &v.options,
+            Self::Coverage(v) => &v.options,
         }
     }
 }
@@ -691,6 +693,7 @@ impl super::AnyOp {
             Self::AtlasChanges(v) => Some(v.options.clone()),
             Self::AtlasOutline(v) => Some(v.options.clone()),
             Self::AtlasMap(v) => Some(v.options.clone()),
+            Self::AtlasCoverage(v) => Some(v.options.clone()),
             Self::RemoteAtlas(v) => Some(AtlasOptions::from(v.request.query.options())),
             _ => None,
         }
@@ -710,6 +713,12 @@ impl super::AnyOutput {
             Self::AtlasImpact(v) => impact_exit(&v.value, require_complete),
             Self::AtlasOutline(v) => exit(&v.value.answer, require_complete, outline_facts),
             Self::AtlasMap(v) => exit(&v.value.answer, require_complete, map_facts),
+            Self::AtlasCoverage(v) => exit(&v.value.answer, require_complete, |found| {
+                (
+                    usize::try_from(found.indexed).unwrap_or(usize::MAX),
+                    !found.full,
+                )
+            }),
             Self::AtlasInspect(v) => inspect_exit(&v.value, require_complete),
             Self::RemoteAtlas(v) => super::remote::remote_atlas_exit(&v.value, require_complete),
             _ => return None,

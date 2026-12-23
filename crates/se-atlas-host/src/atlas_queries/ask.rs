@@ -424,7 +424,6 @@ fn scan_one(
     }
     request.limit = usize::from(limit.unwrap_or(SCAN_LINES));
     request.deadline = SCAN_WORK;
-    request.walk = crate::service::walk_options();
     let outcome = Reader::empty()
         .and_then(|empty| se_atlas::search::search(&empty, source, &request))
         .map_err(|error| crate::service::index_error(&error))?;
