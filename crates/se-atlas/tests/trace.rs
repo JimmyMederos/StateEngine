@@ -595,3 +595,33 @@ fn a_name_that_is_no_code_is_refused_by_kind() -> TestResult {
     assert!(matches!(found, Traced::NotCode { .. }), "{found:?}");
     Ok(())
 }
+
+#[test]
+fn a_member_or_a_macro_argument_of_the_name_hides_no_call() -> TestResult {
+    let repo = TestRepo::build(
+        "trace-members",
+        &[
+            (
+                "web/load.ts",
+                "export function load(): number {\n  return 1;\n}\n\
+                 export const page = { load: load() };\n\
+                 export interface Loader { load: () => number }\n",
+            ),
+            (
+                "src/lib.rs",
+                "macro_rules! show {\n    ($name:ident) => { impl Display for $name {} };\n}\n\
+                 pub struct Gate { pub open: Door }\n\
+                 pub struct Door;\n\
+                 impl Door {\n    pub fn swing(&self) {}\n}\n\
+                 show!(Door);\n\
+                 fn push(gate: &Gate) {\n    gate.open.swing();\n}\n",
+            ),
+        ],
+    )?;
+    assert_eq!(callers(&repo, "load", 1)?, ["web/load.ts:4 page>load"]);
+    assert_eq!(
+        callers(&repo, "Door::swing", 1)?,
+        ["src/lib.rs:11 push>Door::swing"]
+    );
+    Ok(())
+}

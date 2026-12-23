@@ -278,11 +278,12 @@ impl Source {
         innermost(runs).or_else(|| innermost(holds))
     }
 
-    /// Whether `name` is what a declaration on `line` declares.
+    /// Whether `name` is what a declaration on `line` declares. The key in
+    /// `{ load: load() }` shares its line with the call it is given.
     pub fn declares(&self, name: &str, line: u32) -> bool {
         self.symbols
             .iter()
-            .any(|symbol| symbol.line == line && symbol.name == name)
+            .any(|symbol| symbol.line == line && symbol.name == name && !symbol.kind.is_member())
     }
 }
 
@@ -494,6 +495,7 @@ impl<'a> Sources<'a> {
             "SELECT s.id, s.parent, v.tok, s.sig, s.kind, s.line, s.end_line
              FROM sym s JOIN vocab v ON v.id = s.name
              WHERE s.file=?1 AND s.line IS NOT NULL AND s.end_line IS NOT NULL
+               AND COALESCE(s.accuracy, 0) < 16
              ORDER BY s.line, s.id",
         )?;
         let rows = select.query_map([file], |row| {
