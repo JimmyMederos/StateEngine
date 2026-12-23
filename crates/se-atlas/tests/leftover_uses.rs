@@ -274,3 +274,59 @@ fn a_leftover_is_found_whatever_the_encoding_or_when_the_word_list_was_cut() -> 
     );
     Ok(())
 }
+
+#[test]
+fn a_data_file_keeps_two_lines_around_the_name_and_counts_the_rest() -> TestResult {
+    let row = |n: usize| {
+        let before = "x".repeat(300);
+        format!(
+            "  {{\"note\": \"{before}\", \"function\": \"guard::exact_host\", \"line\": {n}}},\n"
+        )
+    };
+    let inventory = format!("[\n{}  {{}}\n]\n", (0..5).map(row).collect::<String>());
+    let calls = "    guard::exact_host();\n".repeat(5);
+    let user = format!("use crate::guard;\npub fn go() {{\n{calls}}}\n");
+    let repo = TestRepo::build(
+        "leftovers-data",
+        &[
+            ("src/lib.rs", "pub mod guard;\npub mod user;\n"),
+            ("src/guard.rs", "pub fn host_matches() {}\n"),
+            ("src/user.rs", &user),
+            ("inventory.json", &inventory),
+            ("table.csv", "exact_host,1\nexact_host,2\nexact_host,3\n"),
+            (
+                "guard.ini",
+                "[guard]\na = exact_host\nb = exact_host\nc = exact_host\n",
+            ),
+            // Styles call nothing either, but every line was written by hand.
+            (
+                "look.scss",
+                ".a { @include exact_host; }\n.b { @include exact_host; }\n.c { @include exact_host; }\n",
+            ),
+        ],
+    )?;
+    let lost = removed("src/guard.rs", "exact_host", SymbolKind::Function, None);
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let of = |path: &str| -> Vec<(u32, u32)> {
+        let uses = found.uses.iter().filter(|one| one.path == path);
+        uses.map(|one| (one.line, one.more_in_file)).collect()
+    };
+    // Every line of code is work; one line of data shows what the rest say.
+    assert_eq!(
+        of("src/user.rs"),
+        (3..8).map(|n| (n, 0)).collect::<Vec<_>>()
+    );
+    assert_eq!(of("inventory.json"), [(2, 0), (3, 3)]);
+    assert_eq!(of("table.csv"), [(1, 0), (2, 1)]);
+    assert_eq!(of("guard.ini"), [(2, 0), (3, 1)]);
+    assert_eq!(of("look.scss"), [(1, 0), (2, 0), (3, 0)]);
+    assert_eq!((found.code.lines, found.code.files), (5, 1));
+    assert_eq!((found.text.lines, found.text.files), (14, 4));
+    let long = found.uses.iter().find(|one| one.path == "inventory.json");
+    let text = &long.ok_or("no data line")?.text;
+    assert!(
+        text.len() <= 240 && text.contains("\"guard::exact_host\", \"line\": 0"),
+        "{text}"
+    );
+    Ok(())
+}

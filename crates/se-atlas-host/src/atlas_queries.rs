@@ -17,6 +17,8 @@ use se_types::{SeError, code::*};
 #[cfg(feature = "listener")]
 mod beside;
 #[cfg(feature = "listener")]
+mod blocks;
+#[cfg(feature = "listener")]
 mod coverage;
 #[cfg(feature = "listener")]
 mod diff;

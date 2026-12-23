@@ -129,7 +129,7 @@ impl Overlay {
                 kept.push(FreshHit {
                     path: path.to_owned(),
                     line,
-                    text: hit_text(text),
+                    text: hit_text(text, 0),
                 });
                 return true;
             }

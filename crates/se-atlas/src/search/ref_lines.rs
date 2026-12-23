@@ -161,10 +161,22 @@ pub(crate) fn scan_ref_file(
             let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
                 return false;
             };
-            emit(line, hit_text(raw), k);
+            emit(line, hit_text(raw, first_spot(spec, code)), k);
             true
         },
     )
+}
+
+/// Where the first of the names stands in a line. Masked code keeps every
+/// byte where it was, so the place holds for the raw line too.
+fn first_spot(spec: &RefScanSpec<'_>, code: &str) -> usize {
+    let names = spec.names.iter();
+    let spots = names.filter_map(|&(name, case_exact, _)| {
+        find_words(code, name, case_exact)
+            .first()
+            .map(|(at, _)| *at)
+    });
+    spots.min().unwrap_or(0)
 }
 
 pub(super) struct LineEnv<'a> {

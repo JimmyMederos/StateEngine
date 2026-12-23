@@ -152,7 +152,9 @@ tests and linked records, and the changes Atlas indexed in that file in the last
 seven days, with the agent and age of each edit StateEngine witnessed. A file target lists its declarations; a
 symbol shows its source, the lines that use it with the function each stands in, and the
 tests that name it. Everything further off is one count that names the `section` to ask
-for it. A name with several definitions lists them to choose from, likeliest first.
+for it. A name with several definitions lists them to choose from, likeliest first. A type
+is one definition however many Rust `impl` blocks or Swift extensions add to it: they are
+listed under it by path and line.
 Each section keeps its own coverage; refs and recent changes continue with a cursor.
 `stateengine_atlas_find` locates symbols, paths and live source text by query. Several
 plain words that name nothing (`auto approve file removal`) are read as a description:
@@ -169,7 +171,9 @@ does not list the callers of its neighbours; a change outside every symbol lists
 whole file reaches. A renamed function, type or constant is paired with its new name
 (`renamed: old → new`) and every line that still says the old one is listed, code first,
 then comments, strings, docs and configuration; the same goes for one that was removed or
-moved and for a deleted file. A changed signature or value lists the lines that use it.
+moved and for a deleted file. A data file such as generated JSON shows two such lines and
+counts the rest. A changed signature or value lists the lines that use it and counts those
+that only import it, name it in comments or data, or mean something else by the same name.
 When nothing is left over, the answer says so. It also names changed tests to run and
 other agents' witnessed edits of the same files in the last day.
 Both forms end with files often changed together with these in Git history, such as

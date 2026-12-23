@@ -11,6 +11,7 @@
 //! [`IndexSourceRoot`]: crate::index::custody::IndexSourceRoot
 #![forbid(unsafe_code)]
 
+pub mod blocks;
 pub mod changes;
 pub mod cochange;
 pub mod coverage;
