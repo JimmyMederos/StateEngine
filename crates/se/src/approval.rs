@@ -95,6 +95,7 @@ fn dispatch(opts: ApprovalOptions, stdout: &mut impl Write) -> Result<()> {
             target,
             approve: true,
             reason: None,
+            exact_id: false,
         },
         ApprovalAction::Deny {
             target: Some(target),
@@ -104,6 +105,7 @@ fn dispatch(opts: ApprovalOptions, stdout: &mut impl Write) -> Result<()> {
             target,
             approve: false,
             reason,
+            exact_id: false,
         },
         ApprovalAction::Deny { target: None, .. } => {
             return Err(SeError::invalid(

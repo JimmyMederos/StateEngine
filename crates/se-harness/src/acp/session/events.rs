@@ -595,6 +595,7 @@ impl Session {
                 harness_request_id: format!("acp:{}", p.view.request),
                 tool: p.tool_label(),
                 summary: p.summary(),
+                grant: se_core::ops::ApprovalGrant::ONE_CALL,
                 requested_at_us: p.requested_at_us,
             })
             .collect())

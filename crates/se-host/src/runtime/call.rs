@@ -72,6 +72,18 @@ pub enum ActiveSessionProfile {
     RunningUnknown,
 }
 
+/// The Owner's answer to one pending tool approval.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnerDecision<'a> {
+    pub project: Option<&'a se_types::ProjectId>,
+    pub chief_home: Option<&'a se_types::ProjectId>,
+    /// An approval ID or, unless `exact_id`, an agent with one pending approval.
+    pub target: &'a str,
+    pub exact_id: bool,
+    pub approve: bool,
+    pub reason: Option<&'a str>,
+}
+
 /// The launch/stop/remove coordinator's entry: it resolves a core custody plan
 /// (native effects plus their FULL commits) for one admitted caller. Installed
 /// through `HostedRuntime::install_custody`; absent, custody plans refuse.
@@ -158,11 +170,7 @@ pub trait CustodyExecutor: Send + Sync {
     }
     fn decide_approval<'a>(
         &'a self,
-        _project: Option<&'a se_types::ProjectId>,
-        _chief_home: Option<&'a se_types::ProjectId>,
-        _target: &'a str,
-        _approve: bool,
-        _reason: Option<&'a str>,
+        _decision: OwnerDecision<'a>,
         _deadline: &'a Deadline,
     ) -> crate::HostFuture<'a, se_core::ops::PendingApprovalView> {
         Box::pin(async {

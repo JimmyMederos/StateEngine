@@ -309,6 +309,7 @@ impl PiPermission {
             harness_request_id: self.view.request.to_string(),
             tool: summary::tool_label(&self.tool),
             summary: self.owner_view.clone().unwrap_or_else(|| self.present()),
+            grant: se_core::ops::ApprovalGrant::ONE_CALL,
             requested_at_us: self.requested_at_us,
         }
     }

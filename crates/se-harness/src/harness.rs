@@ -29,9 +29,11 @@ pub mod binding {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct PendingApproval {
+        /// Names this one parked request; a binding never uses it again.
         pub harness_request_id: String,
         pub tool: String,
         pub summary: ApprovalSummary,
+        pub grant: se_core::ops::ApprovalGrant,
         pub requested_at_us: i64,
     }
 

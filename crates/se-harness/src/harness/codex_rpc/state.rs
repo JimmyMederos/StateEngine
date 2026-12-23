@@ -35,7 +35,7 @@ pub(super) struct State {
     pub(super) capture_overflow: Option<se_types::ErrorBody>,
     pub failure: Option<se_types::ErrorBody>,
     pub(super) host_close: settle::HostClose,
-    pub(super) pending_approvals: BTreeMap<String, super::approval::PendingCodexApproval>,
+    pub(super) pending_approvals: approval::CodexApprovals,
 }
 #[derive(Default)]
 pub struct Completion {
@@ -275,19 +275,10 @@ impl State {
             {
                 return Ok(false);
             }
-            if let Some(id_val) = params.get("requestId") {
-                let key = if let Some(n) = id_val.as_i64() {
-                    Some(format!("codex:n:{n}"))
-                } else {
-                    id_val.as_str().map(|s| format!("codex:s:{s}"))
-                };
-                if let Some(key) = key
-                    && self.pending_approvals.remove(&key).is_some()
-                {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
+            let settled = params
+                .get("requestId")
+                .and_then(|id| serde_json::from_value::<wire::RequestId>(id.clone()).ok());
+            return Ok(settled.is_some_and(|id| self.pending_approvals.settled(&id)));
         }
         self.observe_progress(&method, &params);
         self.observe_context(&method, &params);

@@ -78,6 +78,42 @@ pub struct RequestOmission {
     pub bytes: Option<u64>,
 }
 
+/// How long a yes lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalGrantScope {
+    /// This one request.
+    Once,
+    /// Every call until the agent's current turn ends.
+    Turn,
+}
+
+/// What a yes hands over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalGrantKind {
+    ToolCall,
+    Permissions,
+}
+
+/// What approving a request grants, and for how long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalGrant {
+    pub kind: ApprovalGrantKind,
+    pub scope: ApprovalGrantScope,
+}
+
+impl ApprovalGrant {
+    pub const ONE_CALL: Self = Self {
+        kind: ApprovalGrantKind::ToolCall,
+        scope: ApprovalGrantScope::Once,
+    };
+    pub const PERMISSIONS_FOR_TURN: Self = Self {
+        kind: ApprovalGrantKind::Permissions,
+        scope: ApprovalGrantScope::Turn,
+    };
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PendingApprovalView {
     pub approval_id: String,
@@ -96,6 +132,9 @@ pub struct PendingApprovalView {
     /// True only when `request` is present and nothing in it was shortened.
     #[serde(default)]
     pub request_complete: bool,
+    /// What a yes grants and for how long; absent only from hosts that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<ApprovalGrant>,
     pub requested_at: String,
     pub requested_at_us: i64,
 }
@@ -114,6 +153,7 @@ impl PendingApprovalView {
             summary_complete: self.summary_complete,
             request: None,
             request_complete: false,
+            grant: self.grant,
             requested_at: self.requested_at.clone(),
             requested_at_us: self.requested_at_us,
         }

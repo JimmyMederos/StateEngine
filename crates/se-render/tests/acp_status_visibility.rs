@@ -502,6 +502,7 @@ fn status_compacts_long_pending_approval_summary_with_hint() -> Check {
         summary_complete: true,
         request: None,
         request_complete: false,
+        grant: Some(se_core::ops::ApprovalGrant::ONE_CALL),
         requested_at: "2026-12-14T18:00:00Z".into(),
         requested_at_us: 1_797_271_200_000_000,
     }];
@@ -806,6 +807,7 @@ fn pending_approvals_include_home_when_rendered_via_output_at() -> Check {
         summary_complete: false,
         request: None,
         request_complete: false,
+        grant: Some(se_core::ops::ApprovalGrant::ONE_CALL),
         requested_at: "2026-12-14T18:00:00Z".into(),
         requested_at_us: 1_797_271_200_000_000,
     }];
@@ -943,5 +945,31 @@ fn idle_agent_status_distinguishes_question_from_finished_and_sanitizes_reply() 
         !worker_section.contains("Last reply"),
         "working agent must not display stale idle Last reply:\n{worker_section}"
     );
+    Ok(())
+}
+
+/// Protects: the Owner reads that a yes outlasts one call before giving it.
+#[test]
+fn the_approval_list_says_when_a_yes_lasts_for_the_turn() -> Result<(), Box<dyn std::error::Error>>
+{
+    use se_core::ops::ApprovalGrant;
+    let mut item: se_core::ops::PendingApprovalView = serde_json::from_value(json!({
+        "approval_id": "apr_0123456789abcdef",
+        "project_id": se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+        "agent_id": se_types::AgentId::from_parts(1_700_000_000_000, [3; 10])?,
+        "agent_name": "helper", "provider": "codex", "tool": "permissions",
+        "summary": "network=enabled", "summary_complete": true,
+        "requested_at": "2026-12-14T18:00:00Z", "requested_at_us": 1}))?;
+    for (grant, lasts) in [
+        (None, false),
+        (Some(ApprovalGrant::ONE_CALL), false),
+        (Some(ApprovalGrant::PERMISSIONS_FOR_TURN), true),
+    ] {
+        item.grant = grant;
+        let mut out = Vec::new();
+        se_render::approval::pending(&item, std::path::Path::new("/tmp/h"), &mut out)?;
+        let out = String::from_utf8(out)?;
+        assert_eq!(out.contains("rest of the agent's turn"), lasts, "{out}");
+    }
     Ok(())
 }

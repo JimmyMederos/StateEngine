@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound"]
 }
 ```
 
@@ -175,6 +175,11 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"session.publish_turn"`: The `session.publish_turn` operation is available (see [Publishing turns](#publishing-turns)).
     - `"session.activity"`: The `external` request `session_activity` is supported (see below). Hosts without it refuse that request as unknown.
     - `"tool_approvals"`: The `external` requests `tool_approval_list` and `tool_approval_decide` are supported, and every approval reports `summary_complete`, `request` and `request_complete` (see [Tool approvals](#tool-approvals)).
+    - `"tool_approvals.bound"`: Decisions are safe to send from a program (see [Tool approvals](#tool-approvals)):
+      - Each `approval_id` (`apr_` and 16 lowercase hex digits) stands for one parked request that never changes. If the harness withdraws or replaces the request, even under the same request ID, the old approval is refused and the new request gets a new ID. No ID is used twice while a host runs.
+      - A request that arrives without the part that says what a yes allows (the command, the file changes, the permissions or the tool's input) has `request_complete: false` and `summary_complete: false`.
+      - Every approval carries `grant`.
+      - `tool_approval_decide` accepts `exact_id`.
 
 ---
 
@@ -382,6 +387,7 @@ The output schema is `se.approval-list/v1`:
       "tool": "edit",
       "summary": "patch: /work/a.rs",
       "summary_complete": false,
+      "grant": { "kind": "tool_call", "scope": "once" },
       "request": {
         "title": "Apply the patch",
         "kind": "edit",
@@ -416,7 +422,10 @@ The output schema is `se.approval-list/v1`:
   - `metadata`: every other field, under its original name. Fields of the permission request beside the tool call are prefixed `request.`.
   - `redacted`: `true` when a credential-shaped value was replaced by `[REDACTED]`. Field names, flags, headers, URL credentials, query parameters, private keys and known token shapes are checked. No filter can prove arbitrary text free of secrets.
   - `omitted`: what was left out, as `{ "field": "<JSON pointer>", "bytes": n }`. `bytes` is absent when the harness itself did not send the value. A `field` of `*` totals the omissions past the first 32. Absent when nothing was left out.
-- `request_complete` is `true` only when `request` is present and `omitted` is empty. A redacted value does not make a request incomplete.
+- `request_complete` is `true` only when `request` is present and `omitted` is empty. A redacted value does not make a request incomplete. With `tool_approvals.bound`, `omitted` also names an action the harness left out: `/raw_input/command`, `/raw_input/fileChanges` or `/raw_input/permissions` for Codex, and `/raw_input` (or `/name`, for a tool without a name) for the others. Offer only a denial for these.
+- `grant` says what a yes gives and for how long. Hosts without `tool_approvals.bound` omit it.
+  - `kind`: `"tool_call"` for the call in `request`, or `"permissions"` for the permissions in `request.raw_input.permissions`.
+  - `scope`: `"once"` for this one request, or `"turn"` for every call until the agent's current turn ends. Codex permission requests are `permissions` for the `turn`; every other request is a `tool_call` allowed `once`.
 - Terminal control and bidirectional characters arrive escaped as visible text such as `\\u{1b}`. Line breaks and tabs in `request` stay as they are.
 - **Bounds:** one `request` is at most 65,536 bytes of JSON and 32 levels deep. The longest values are cut first. The whole list is at most 229,376 bytes, so it fits the default `maximum_reply_bytes` of 262,144; do not negotiate less.
   - `omitted_requests` counts listed approvals whose `request` did not fit. Each has `request_complete: false` and no `request`. The oldest approval always carries its own.
@@ -434,18 +443,20 @@ The output schema is `se.approval-list/v1`:
     "project": null,
     "target": "apr_0123456789abcdef",
     "approve": false,
-    "reason": "Use the staging folder"
+    "reason": "Use the staging folder",
+    "exact_id": true
   }
 }
 ```
 
 - `target`: an exact approval ID, or an agent name or ID that has exactly one pending approval. Several matches refuse and list the IDs. Send the exact ID the user saw.
+- `exact_id` *(optional, default `false`)*: `true` accepts only an exact approval ID in `target`. Anything else, an agent name included, is refused with `usage-invalid-value`. Programs should always set it. Send it only to a host that advertises `tool_approvals.bound`; older hosts refuse the unknown field.
 - `project`: `ProjectId | null`. When present, an approval in another project is refused.
-- `approve`: `true` allows this one call. It never changes the harness's own future policy.
+- `approve`: `true` gives exactly what the approval's `grant` states: one `tool_call` `once`, or the requested `permissions` for the `turn`. It never changes the harness's own policy beyond that.
 - `reason`: `String | null`, at most 512 bytes without control characters, recorded with the decision.
 
-The output schema is `se.approval-decide/v1`: `{ "approval": { ... }, "decision": "approved" | "denied" }`. `approval` has the list entry's shape without `request`.
+The output schema is `se.approval-decide/v1`: `{ "approval": { ... }, "decision": "approved" | "denied" }`. `approval` has the list entry's shape, `grant` included, without `request`.
 
-**One decision per approval:** these requests take no idempotency key. The first decision claims the approval. A second one, while the first is being delivered or after it is settled, is refused with `usage-invalid-value` and never reaches the harness. After an uncertain reply, list again: an approval that is gone was settled, or its session ended; one still listed can be decided again.
+**One decision per approval:** these requests take no idempotency key. The first decision claims the approval. A second one, while the first is being delivered or after it is settled, is refused with `usage-invalid-value` and never reaches the harness. So is a decision for a request the harness no longer holds exactly as it was shown. After an uncertain reply, list again: an approval that is gone was settled, or its session ended; one still listed can be decided again.
 
 See [docs/OPS.md](OPS.md) for the complete operation inventory and [docs/USING.md](USING.md) for external seat workflows (`se agent add <name> --external`, `se external approve`, `se msg wait`).

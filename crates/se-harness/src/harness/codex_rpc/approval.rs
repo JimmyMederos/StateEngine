@@ -4,17 +4,105 @@ use crate::{
     harness::binding::{ApprovalDecision, ApprovalSummary, PendingApproval},
     tool_capture::{approval_request::Asked, coverage, redact::sanitize_whole},
 };
+use se_core::ops::ApprovalGrant;
 use se_types::{ProviderSessionId, Result, SeError};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
-pub(super) const MAX_PENDING_APPROVALS: usize = 32;
+const MAX_PENDING_APPROVALS: usize = 32;
 
-pub(super) struct PendingCodexApproval {
-    pub rpc_id: wire::RequestId,
-    pub method: String,
-    pub params: Value,
-    pub view: PendingApproval,
-    pub responded: bool,
+struct PendingCodexApproval {
+    rpc_id: wire::RequestId,
+    method: String,
+    params: Value,
+    view: PendingApproval,
+    responded: bool,
+}
+
+/// Parked requests by StateEngine's own sequence. Codex may use an RPC ID again
+/// once a request settled, so that ID never names a request here.
+#[derive(Default)]
+pub(super) struct CodexApprovals {
+    entries: BTreeMap<String, PendingCodexApproval>,
+    /// Survives `clear`: no key is ever handed out twice.
+    next_approval_seq: u64,
+}
+
+impl CodexApprovals {
+    /// Hold a request for the Owner. False when the queue is full or the RPC ID
+    /// is still open, and nothing was parked.
+    pub(super) fn park(
+        &mut self,
+        rpc_id: &wire::RequestId,
+        method: String,
+        params: Value,
+    ) -> Result<bool> {
+        if self.entries.len() >= MAX_PENDING_APPROVALS
+            || self.entries.values().any(|e| &e.rpc_id == rpc_id)
+        {
+            return Ok(false);
+        }
+        self.next_approval_seq = self.next_approval_seq.checked_add(1).ok_or_else(|| {
+            SeError::invalid("Codex approval queue", "an unused approval sequence number")
+        })?;
+        let key = format!("codex:{}", self.next_approval_seq);
+        let entry = parse(key.clone(), rpc_id.clone(), method, params);
+        self.entries.insert(key, entry);
+        Ok(true)
+    }
+
+    /// Codex settled the open request with this RPC ID itself.
+    pub(super) fn settled(&mut self, rpc_id: &wire::RequestId) -> bool {
+        let open = self.entries.len();
+        self.entries.retain(|_, e| &e.rpc_id != rpc_id);
+        self.entries.len() < open
+    }
+
+    pub(super) fn list(&self) -> Vec<PendingApproval> {
+        self.entries
+            .values()
+            .filter(|e| !e.responded)
+            .map(|e| e.view.clone())
+            .collect()
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.entries.values().any(|e| !e.responded)
+    }
+
+    pub(super) fn begin_response(
+        &mut self,
+        harness_request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<Vec<u8>> {
+        let entry = self
+            .entries
+            .get_mut(harness_request_id)
+            .filter(|e| !e.responded)
+            .ok_or_else(|| {
+                SeError::invalid(
+                    "Codex approval",
+                    "an active pending approval request on this session",
+                )
+            })?;
+        let frame = encode_response(entry, decision)?;
+        entry.responded = true;
+        Ok(frame)
+    }
+
+    pub(super) fn rollback(&mut self, harness_request_id: &str) {
+        if let Some(entry) = self.entries.get_mut(harness_request_id) {
+            entry.responded = false;
+        }
+    }
+
+    pub(super) fn finish(&mut self, harness_request_id: &str) {
+        self.entries.remove(harness_request_id);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 pub(super) fn is_approval_method(method: &str) -> bool {
@@ -26,13 +114,6 @@ pub(super) fn is_approval_method(method: &str) -> bool {
             | "execCommandApproval"
             | "applyPatchApproval"
     )
-}
-
-pub(super) fn request_key(id: &wire::RequestId) -> String {
-    match id {
-        wire::RequestId::Number(n) => format!("codex:n:{n}"),
-        wire::RequestId::Text(s) => format!("codex:s:{s}"),
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,19 +138,24 @@ pub(super) fn classify_conversation(
     }
 }
 
-pub(super) fn parse(
+fn parse(
+    key: String,
     rpc_id: wire::RequestId,
     method: String,
     params: Value,
-) -> Result<PendingCodexApproval> {
-    let key = request_key(&rpc_id);
+) -> PendingCodexApproval {
+    let grant = match method.as_str() {
+        // Codex holds these until the turn ends; see `encode_response`.
+        "item/permissions/requestApproval" => ApprovalGrant::PERMISSIONS_FOR_TURN,
+        _ => ApprovalGrant::ONE_CALL,
+    };
     let (tool, summary) = describe(&method, &params);
     let requested_at_us = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_micros()).ok())
         .unwrap_or(0);
-    Ok(PendingCodexApproval {
+    PendingCodexApproval {
         rpc_id,
         method,
         params,
@@ -77,16 +163,14 @@ pub(super) fn parse(
             harness_request_id: key,
             tool,
             summary,
+            grant,
             requested_at_us,
         },
         responded: false,
-    })
+    }
 }
 
-pub(super) fn encode_response(
-    entry: &PendingCodexApproval,
-    decision: ApprovalDecision,
-) -> Result<Vec<u8>> {
+fn encode_response(entry: &PendingCodexApproval, decision: ApprovalDecision) -> Result<Vec<u8>> {
     let result = match entry.method.as_str() {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
             let word = match decision {
@@ -120,6 +204,33 @@ pub(super) fn encode_response(
         }
     };
     wire::response(&entry.rpc_id, result)
+}
+
+/// Pointer to the part of the request that says what a yes allows, when Codex
+/// left it out. Codex names a file change by item ID alone when it sent the
+/// edit earlier, and may ask for a command with nothing but a reason.
+fn missing_action(tool: &str, params: &Value) -> Option<&'static str> {
+    let lacks = |key: &str, nothing: fn(&Value) -> bool| params.get(key).is_none_or(nothing);
+    match tool {
+        "command" => lacks("command", says_nothing).then_some("/raw_input/command"),
+        // A path without a change under it still names the file.
+        "file_change" => ["fileChanges", "changes"]
+            .iter()
+            .all(|key| lacks(key, coverage::is_empty))
+            .then_some("/raw_input/fileChanges"),
+        "permissions" => lacks("permissions", says_nothing).then_some("/raw_input/permissions"),
+        _ => None,
+    }
+}
+
+/// Whether a value is empty, or holds nothing but empty values.
+fn says_nothing(value: &Value) -> bool {
+    coverage::is_empty(value)
+        || match value {
+            Value::Array(items) => items.iter().all(coverage::is_empty),
+            Value::Object(fields) => fields.values().all(coverage::is_empty),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+        }
 }
 
 fn describe(method: &str, params: &Value) -> (String, ApprovalSummary) {
@@ -165,17 +276,12 @@ fn describe(method: &str, params: &Value) -> (String, ApprovalSummary) {
         method.to_owned()
     };
     let (text, whole) = sanitize_whole(&raw);
-    // Codex names a file change by item ID alone when it sent the edit earlier.
-    let changes_unsent = tool == "file_change"
-        && ["fileChanges", "changes"]
-            .iter()
-            .all(|key| params.get(key).is_none_or(coverage::is_empty));
     let summary = Asked {
         tool: &json!({"name": method, "kind": tool, "rawInput": params}),
         policy_reason: None,
         prioritized: &[],
         flagged: &[],
-        unsent: changes_unsent.then_some("/raw_input/fileChanges"),
+        unsent: missing_action(tool, params),
     }
     .present(text, whole && named && shows_every_param(params));
     (tool.to_owned(), summary)
@@ -289,10 +395,11 @@ mod tests {
         assert!(is_approval_method("item/commandExecution/requestApproval"));
 
         let cmd = parse(
+            "codex:1".into(),
             wire::RequestId::Number(7),
             "item/commandExecution/requestApproval".into(),
             own_params,
-        )?;
+        );
         assert_eq!(cmd.view.tool, "command");
         assert!(cmd.view.summary.text.contains("git commit -m hi"));
         assert!(cmd.view.summary.complete);
@@ -306,10 +413,11 @@ mod tests {
         assert_eq!(deny["result"]["decision"], "decline");
 
         let perm = parse(
+            "codex:2".into(),
             wire::RequestId::Text("p-1".into()),
             "item/permissions/requestApproval".into(),
             json!({"threadId": "thread-1", "permissions": {"network": {"enabled": true}}}),
-        )?;
+        );
         let p_allow: Value =
             serde_json::from_slice(&encode_response(&perm, ApprovalDecision::Approve)?)
                 .map_err(|_| SeError::invalid("json", "valid"))?;
@@ -337,6 +445,7 @@ mod tests {
             ConversationMatch::Foreign
         );
         let perm = parse(
+            "codex:1".into(),
             wire::RequestId::Number(7),
             "item/permissions/requestApproval".into(),
             json!({
@@ -347,7 +456,7 @@ mod tests {
                 },
                 "reason": "Need network and write"
             }),
-        )?;
+        );
         assert!(
             perm.view.summary.text.contains("network=enabled"),
             "{}",
@@ -363,6 +472,7 @@ mod tests {
         );
 
         let fc = parse(
+            "codex:2".into(),
             wire::RequestId::Number(8),
             "item/fileChange/requestApproval".into(),
             json!({
@@ -370,13 +480,14 @@ mod tests {
                 "fileChanges": {"src/main.rs": {"kind": "update"}},
                 "grantRoot": "/workspace"
             }),
-        )?;
+        );
         assert!(!fc.view.summary.complete && fc.view.summary.request_complete());
         let bare = parse(
+            "codex:3".into(),
             wire::RequestId::Number(9),
             "item/fileChange/requestApproval".into(),
             json!({"threadId": "thread-1", "itemId": "item-1", "reason": "edit"}),
-        )?;
+        );
         assert!(!bare.view.summary.complete, "Codex never sent the changes");
         assert!(!bare.view.summary.request_complete());
         assert!(
@@ -390,5 +501,124 @@ mod tests {
             fc.view.summary.text
         );
         Ok(())
+    }
+
+    /// Protects: an answer to a settled request never reaches the one that took
+    /// its RPC ID, one RPC ID holds one open request, and no key comes back.
+    #[test]
+    fn a_reused_codex_rpc_id_is_a_new_approval() -> Result<()> {
+        let mut queue = CodexApprovals::default();
+        let id = wire::RequestId::Number(7);
+        let method = "item/commandExecution/requestApproval";
+        let ask = |command: &str| json!({"threadId": "t", "command": command});
+        assert!(queue.park(&id, method.into(), ask("echo safe"))?);
+        assert!(!queue.park(&id, method.into(), ask("rm -rf /"))?);
+        assert_eq!(
+            queue.list().len(),
+            1,
+            "an open RPC ID takes no second request"
+        );
+
+        assert!(queue.settled(&id));
+        assert!(queue.park(&id, method.into(), ask("rm -rf /"))?);
+        assert!(
+            queue
+                .begin_response("codex:1", ApprovalDecision::Approve)
+                .is_err()
+        );
+        queue.rollback("codex:1");
+        queue.finish("codex:1");
+        let open = queue.list();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].harness_request_id, "codex:2");
+        assert_eq!(open[0].summary.text, "rm -rf /");
+
+        let _ = queue.begin_response("codex:2", ApprovalDecision::Deny)?;
+        assert!(!queue.has_pending());
+        queue.finish("codex:2");
+        assert!(queue.park(&id, method.into(), ask("ls"))?);
+        queue.clear();
+        assert!(queue.park(&id, method.into(), ask("ls"))?);
+        assert_eq!(queue.list()[0].harness_request_id, "codex:4");
+        Ok(())
+    }
+
+    /// Protects: a request without the command, changes or permissions it asks
+    /// for never looks complete, and each kind says what a yes grants.
+    #[test]
+    fn codex_requests_name_a_missing_action_and_say_what_a_yes_grants() {
+        const COMMAND: &str = "item/commandExecution/requestApproval";
+        const PERMISSIONS: &str = "item/permissions/requestApproval";
+        let network = json!({"network": {"enabled": true}});
+        let cases = [
+            (COMMAND, json!({}), Some("/raw_input/command")),
+            (COMMAND, json!({"command": ""}), Some("/raw_input/command")),
+            (
+                COMMAND,
+                json!({"command": " \n"}),
+                Some("/raw_input/command"),
+            ),
+            (COMMAND, json!({"command": []}), Some("/raw_input/command")),
+            (
+                COMMAND,
+                json!({"command": ["", " "]}),
+                Some("/raw_input/command"),
+            ),
+            (
+                COMMAND,
+                json!({"command": null}),
+                Some("/raw_input/command"),
+            ),
+            ("execCommandApproval", json!({}), Some("/raw_input/command")),
+            (COMMAND, json!({"command": "ls"}), None),
+            ("execCommandApproval", json!({"command": ["ls"]}), None),
+            (
+                "applyPatchApproval",
+                json!({"fileChanges": {}}),
+                Some("/raw_input/fileChanges"),
+            ),
+            (
+                "applyPatchApproval",
+                json!({"fileChanges": {"a": {}}}),
+                None,
+            ),
+            (PERMISSIONS, json!({}), Some("/raw_input/permissions")),
+            (
+                PERMISSIONS,
+                json!({"permissions": {}}),
+                Some("/raw_input/permissions"),
+            ),
+            (
+                PERMISSIONS,
+                json!({"permissions": {"network": null}}),
+                Some("/raw_input/permissions"),
+            ),
+            (PERMISSIONS, json!({"permissions": network}), None),
+        ];
+        for (method, mut params, gap) in cases {
+            params["itemId"] = json!("item-1");
+            params["reason"] = json!("needed for the build");
+            let id = wire::RequestId::Number(1);
+            let view = parse("codex:1".into(), id, method.into(), params.clone()).view;
+            let summary = &view.summary;
+            assert_eq!(
+                summary.request_complete(),
+                gap.is_none(),
+                "{method} {params}"
+            );
+            assert!(gap.is_none() || !summary.complete, "{method} {params}");
+            let named = summary
+                .request
+                .omitted
+                .first()
+                .map(|gap| gap.field.as_str());
+            assert_eq!(named, gap, "{method} {params}");
+            let grant = if method == PERMISSIONS {
+                ApprovalGrant::PERMISSIONS_FOR_TURN
+            } else {
+                ApprovalGrant::ONE_CALL
+            };
+            assert_eq!(view.grant, grant, "{method}");
+        }
     }
 }

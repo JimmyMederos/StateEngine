@@ -582,7 +582,7 @@ def record(obj):
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(obj) + "\n")
 
-import re, subprocess, urllib.request
+import re, subprocess, time, urllib.request
 cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude"))
 slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(os.getcwd()))
 tdir = os.path.join(cfg_dir, "projects", slug)
@@ -626,6 +626,21 @@ for raw in sys.stdin:
     if msg.get("type") == "user":
         turn += 1
         req_id = f"req-claude-{turn}"
+        if "swap" in json.dumps(msg):
+            # Ask, withdraw, and ask for something else under the same ID.
+            def ask(command):
+                return json.dumps({"type": "control_request", "request_id": "req-swap",
+                    "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                        "input": {"command": command}}}) + "\n"
+            sys.stdout.write(ask("echo first"))
+            sys.stdout.flush()
+            swap = os.path.join(os.getcwd(), ".swap")
+            while not os.path.exists(swap):
+                time.sleep(0.02)
+            sys.stdout.write(json.dumps({"type": "control_cancel_request",
+                "request_id": "req-swap"}) + "\n" + ask("echo second"))
+            sys.stdout.flush()
+            continue
         sys.stdout.write(json.dumps({
             "type": "control_request",
             "request_id": req_id,
@@ -669,21 +684,17 @@ fn wait_log_contains(path: &Path, needles: &[&str]) -> Check {
     Err(format!("log {} never contained {needles:?}", path.display()).into())
 }
 
-#[test]
-fn claude_headless_control_request_routes_to_owner_approve_and_deny() -> Check {
+/// A running host whose `main` agent is the Claude double, working on `task`.
+fn launch_fake_claude(root: &Path, home: &Path, repo: &Path, task: &str) -> Check {
     use std::os::unix::fs::PermissionsExt;
-    let root = TempRoot::new("claude-approval-queue")?;
-    let home = root.path().join("home");
-    let repo = root.path().join("repo");
-    fs::create_dir_all(&repo)?;
-    let fake_claude = root.path().join("fake-claude");
+    fs::create_dir_all(repo)?;
+    let fake_claude = root.join("fake-claude");
     fs::write(&fake_claude, FAKE_CLAUDE_APPROVAL)?;
     fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755))?;
-    let log_file = repo.join(".claude_responses.jsonl");
 
     let _ = run_se_json(
-        &home,
-        &repo,
+        home,
+        repo,
         &[
             "init",
             "--repo",
@@ -717,16 +728,63 @@ fn claude_headless_control_request_routes_to_owner_approve_and_deny() -> Check {
     let updated = updated.replacen("command = \"claude\"\n", "", 1);
     fs::write(&cfg_path, updated)?;
 
-    let (ok_up, _, err_up) = run_se_env(&home, &repo, &["up"], &[])?;
+    let (ok_up, _, err_up) = run_se_env(home, repo, &["up"], &[])?;
     assert!(ok_up, "se up failed: {err_up}");
 
     let (ok_l, _, err_l) = run_se_env(
-        &home,
-        &repo,
-        &["launch", "main", "--detach", "--task", "write step 1"],
+        home,
+        repo,
+        &["launch", "main", "--detach", "--task", task],
         &[],
     )?;
     assert!(ok_l, "launch main failed: {err_l}");
+    Ok(())
+}
+
+/// Protects: a yes to the request the Owner saw never answers one that replaced
+/// it under the same provider ID.
+#[test]
+fn a_yes_never_reaches_a_claude_request_that_took_the_same_id() -> Check {
+    let root = TempRoot::new("claude-swap")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    launch_fake_claude(root.path(), &home, &repo, "swap")?;
+    let first = wait_approval(&home, &repo, "main")?;
+    fs::write(repo.join(".swap"), "go")?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let second = loop {
+        let listed = run_se_json(&home, &repo, &["approve"])?;
+        let item = &listed["approvals"][0];
+        if item["request"]["raw_input"]["command"] == "echo second" {
+            break item["approval_id"].as_str().ok_or("no ID")?.to_owned();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Owner still sees the withdrawn request: {listed}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_ne!(first, second);
+    let (ok, out, err) = run_se_env(&home, &repo, &["approve", &first], &[])?;
+    assert!(!ok, "the withdrawn approval was accepted: {out}{err}");
+    let log_file = repo.join(".claude_responses.jsonl");
+    assert!(!fs::read_to_string(&log_file)?.contains("control_response"));
+
+    let _ = run_se_json(&home, &repo, &["approve", &second])?;
+    wait_log_contains(&log_file, &["\"behavior\": \"allow\"", "echo second"])?;
+    let (ok_down, _, err_down) = run_se_env(&home, &repo, &["down"], &[])?;
+    assert!(ok_down, "se down failed: {err_down}");
+    Ok(())
+}
+
+#[test]
+fn claude_headless_control_request_routes_to_owner_approve_and_deny() -> Check {
+    let root = TempRoot::new("claude-approval-queue")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    launch_fake_claude(root.path(), &home, &repo, "write step 1")?;
+    let log_file = repo.join(".claude_responses.jsonl");
 
     // 1. Wait for control_request to surface in Owner approval queue and status.
     let apr1 = wait_approval(&home, &repo, "main")?;
@@ -758,6 +816,124 @@ fn claude_headless_control_request_routes_to_owner_approve_and_deny() -> Check {
         &["\"behavior\": \"deny\"", "Blocked by Owner policy"],
     )?;
 
+    let (ok_down, _, err_down) = run_se_env(&home, &repo, &["down"], &[])?;
+    assert!(ok_down, "se down failed: {err_down}");
+    Ok(())
+}
+
+/// One Owner connection speaking the native protocol, as a desktop client does.
+struct OwnerIpc {
+    connection: se_host::client::BlockingConnection,
+    generation: se_types::Generation,
+    options: se_host::client::ClientOptions,
+    presence: Value,
+}
+
+impl OwnerIpc {
+    fn connect(home: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+        let bytes = fs::read(home.join("endpoint.json"))?;
+        let endpoint = se_host::client::endpoint::decode_endpoint(&bytes)?;
+        let options = se_host::client::ClientOptions {
+            expected_generation: Some(endpoint.generation),
+            timeout: Duration::from_secs(20),
+            cancelled: Default::default(),
+        };
+        let key = se_types::Secret::new(fs::read(home.join("credential"))?)?;
+        let connection =
+            se_host::client::BlockingIpcClient::connect_authenticated_with_capabilities(
+                &endpoint,
+                se_host::client::lease::ClientCredential::Machine(key),
+                std::num::NonZeroU32::new(262_144).ok_or("reply limit")?,
+                &options,
+                Vec::new(),
+            )?;
+        let presence = serde_json::json!({
+            "stdin_console": false, "stdout_console": false,
+            "os_owner": fs::metadata(home)?.uid().to_string(),
+            "session_present": false, "provider_marker_present": false,
+            "outside_agent_tree": true});
+        Ok(Self {
+            connection,
+            generation: endpoint.generation,
+            options,
+            presence,
+        })
+    }
+
+    fn send(&mut self, request: Value) -> Result<Value, Box<dyn std::error::Error>> {
+        let request = Box::new(serde_json::from_value(request)?);
+        let reply = self.connection.exchange(
+            se_host::IpcEnvelope {
+                version: se_types::API_VERSION,
+                request_id: 1,
+                generation: self.generation,
+                authority: None,
+                presence: Some(serde_json::from_value(self.presence.clone())?),
+                cli_selections: None,
+                request: se_host::IpcRequest::External(request),
+            },
+            &self.options,
+        )?;
+        Ok(reply.value)
+    }
+}
+
+/// Protects: a program can rely on what `tool_approvals.bound` promises over the
+/// native protocol: each approval says what a yes grants, and with `exact_id` only
+/// the ID the user saw decides.
+#[test]
+fn a_native_client_reads_the_grant_and_decides_by_exact_id_only() -> Check {
+    let root = TempRoot::new("approval-exact")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    let _ = setup_approval_env(root.path(), &home, &repo)?;
+    let id = wait_approval(&home, &repo, "helper")?;
+    assert!(se_host::external::is_exact_approval_id(&id), "{id}");
+
+    let mut owner = OwnerIpc::connect(&home)?;
+    let capabilities = owner.connection.negotiated().capabilities.clone();
+    let capabilities = capabilities.ok_or("no capabilities")?;
+    for expected in ["tool_approvals", "tool_approvals.bound"] {
+        assert!(capabilities.iter().any(|cap| cap == expected), "{expected}");
+    }
+    let once = serde_json::json!({"kind": "tool_call", "scope": "once"});
+    let list = serde_json::json!({"op": "tool_approval_list", "project": null});
+    let listed = owner.send(list.clone())?;
+    assert_eq!(listed["approvals"][0]["approval_id"], id.as_str());
+    assert_eq!(listed["approvals"][0]["grant"], once);
+
+    let decide = |target: &str| {
+        serde_json::json!({"op": "tool_approval_decide", "project": null, "target": target,
+            "approve": true, "reason": null, "exact_id": true})
+    };
+    for wrong in [
+        "helper",
+        "apr_foo",
+        "apr_0123456789ABCDEF",
+        "apr_ffffffff00000000",
+    ] {
+        // A fresh connection each time, as a refusal may close the one it came on.
+        let refused = OwnerIpc::connect(&home)?.send(decide(wrong));
+        let error = refused
+            .err()
+            .ok_or_else(|| format!("{wrong} was accepted"))?;
+        assert!(
+            error.to_string().contains("approval ID"),
+            "{wrong}: {error}"
+        );
+    }
+    let mut owner = OwnerIpc::connect(&home)?;
+    assert_eq!(
+        owner.send(list)?["approvals"][0]["approval_id"],
+        id.as_str()
+    );
+    let decided = owner.send(decide(&id))?;
+    assert_eq!(decided["decision"], "approved");
+    assert_eq!(decided["approval"]["approval_id"], id.as_str());
+    assert_eq!(decided["approval"]["grant"], once);
+    let _ = wait_history(&home, &repo, "helper", "Approved command executed.")?;
     let (ok_down, _, err_down) = run_se_env(&home, &repo, &["down"], &[])?;
     assert!(ok_down, "se down failed: {err_down}");
     Ok(())

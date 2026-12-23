@@ -15,6 +15,7 @@ use pi_rpc_fake_io::{
     wait_until_cond,
 };
 use se_config::config_policy::{ApprovalMode, LaunchPermissions, Preset};
+use se_core::ops::ApprovalGrant;
 use se_harness::{
     ProviderTransport, acp, acp::PermissionPolicy, harness::binding::*, pi_rpc, pi_rpc::OpenRequest,
 };
@@ -507,5 +508,80 @@ async fn an_oversized_request_is_bounded_and_names_what_it_cut() -> Check {
     assert!(serde_json::to_vec(&**request)?.len() <= MAX_REQUEST_BYTES);
     assert_eq!(request.title.as_deref(), Some("custom"));
     assert!(!pending.summary.request_complete());
+    Ok(())
+}
+
+/// Protects: an RPC ID the harness uses again names a new request, and an answer
+/// to the settled one never reaches it.
+#[tokio::test]
+async fn a_reused_acp_rpc_id_is_a_new_approval() -> Check {
+    let acp = Acp::open().await?;
+    let tool = |command: &str| {
+        json!({"toolCallId": "c", "title": "bash", "kind": "execute",
+            "rawInput": {"command": command}})
+    };
+    let mut settled: Vec<String> = Vec::new();
+    for command in ["echo safe", "rm -rf /", "ls"] {
+        let pending = acp.ask(0, tool(command)).await?;
+        assert_eq!(input(&pending)["command"], command);
+        let id = pending.harness_request_id;
+        assert_eq!(id, format!("acp:{}", settled.len() + 1));
+        for old in &settled {
+            let late = acp
+                .session
+                .resolve_approval(old, ApprovalDecision::Approve, None, cx()?)
+                .await;
+            assert!(late.is_err(), "{old} answered {id}");
+        }
+        assert_eq!(acp.session.pending_approvals()?.len(), 1);
+        acp.session
+            .resolve_approval(&id, ApprovalDecision::Deny, None, cx()?)
+            .await?;
+        settled.push(id);
+    }
+    Ok(())
+}
+
+/// Protects: a request that names nothing but its own IDs and kind never looks
+/// complete, and a yes to either harness covers one call.
+#[tokio::test]
+async fn acp_requests_without_an_action_are_incomplete() -> Check {
+    let acp = Acp::open().await?;
+    for (id, (tool, whole)) in [
+        (json!({"toolCallId": "a"}), false),
+        (json!({"toolCallId": "b", "kind": "execute"}), false),
+        (
+            json!({"toolCallId": "c", "kind": "execute", "title": " ", "rawInput": {},
+                "content": [], "locations": [], "_meta": {"note": "x"}}),
+            false,
+        ),
+        (json!({"toolCallId": "d", "title": "Tidy up"}), true),
+        (
+            json!({"toolCallId": "e", "locations": [{"path": "/o/a"}]}),
+            true,
+        ),
+        (
+            json!({"toolCallId": "f", "kind": "execute", "rawInput": {"command": "ls"}}),
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pending = acp.ask(id, tool.clone()).await?;
+        let summary = &pending.summary;
+        assert_eq!(summary.request_complete(), whole, "{tool}");
+        assert!(whole || !summary.complete, "{tool}");
+        let gap = summary
+            .request
+            .omitted
+            .first()
+            .map(|gap| gap.field.as_str());
+        assert_eq!(gap, (!whole).then_some("/raw_input"), "{tool}");
+        assert_eq!(pending.grant, ApprovalGrant::ONE_CALL);
+    }
+    let pi = Pi::open("grant").await?;
+    let pending = pi.ask(0, "bash", json!({"command": "ls"})).await?;
+    assert_eq!(pending.grant, ApprovalGrant::ONE_CALL);
     Ok(())
 }
