@@ -63,7 +63,10 @@ async fn read_inbox(
     call: HostedCall,
     deadline: &Deadline,
 ) -> Result<ExecutedCall> {
-    let HostedInput::Operation(AnyOp::ChiefInbox(input)) = call.input else {
+    let HostedInput::Operation(op) = call.input else {
+        return Err(se_types::SeError::invalid("chief.inbox", "an inbox read"));
+    };
+    let AnyOp::ChiefInbox(input) = *op else {
         return Err(se_types::SeError::invalid("chief.inbox", "an inbox read"));
     };
     input.validate()?;

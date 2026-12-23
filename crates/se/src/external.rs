@@ -228,6 +228,7 @@ fn run_msg_activity(sub: &clap::ArgMatches) -> io::Result<u8> {
         let request = ExternalRequest::SessionActivity {
             project,
             agent,
+            session_id: None,
             state,
         };
         let out = send_seat_request(&cx, request, Duration::from_secs(30))?;
@@ -334,6 +335,7 @@ fn run_msg_wait(wait: &clap::ArgMatches) -> io::Result<u8> {
         let request = ExternalRequest::MailWait {
             project,
             agent,
+            session_id: None,
             after,
             timeout_ms: Some(timeout_ms),
         };

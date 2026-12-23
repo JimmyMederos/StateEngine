@@ -408,7 +408,11 @@ impl AnyOp {
     ) -> Result<bool> {
         Ok(self.requires_human_terminal()?
             || matches!(self, Self::ConfigSet(input)
-                if agent_config::selects_bypass(input, configuration)))
+                if agent_config::selects_bypass(input, configuration))
+            || matches!(self, Self::ProjectInit(input)
+            if input.profile.as_deref().is_some_and(|profile| {
+                agent_config::profile_is_custom_bypass(profile, configuration)
+            })))
     }
     /// Whether only the verified owner outside every StateEngine agent tree
     /// may make this call: a person or the owner's own standalone agent.

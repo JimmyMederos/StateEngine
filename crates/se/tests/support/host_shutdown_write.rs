@@ -131,8 +131,8 @@ async fn wait_for_admission_fence(
             se_host::RoutedCall::Deferred {
                 admitted: Box::new(se_host::HostedCall {
                     remote_credential: None,
-                    input: se_host::HostedInput::Operation(se_core::ops::AnyOp::MetaVersion(
-                        se_core::ops::MetaVersion {}
+                    input: se_host::HostedInput::Operation(Box::new(
+                        se_core::ops::AnyOp::MetaVersion(se_core::ops::MetaVersion {})
                     )),
                     kernel: se_core::dispatch::Kernel::new(se_core::dispatch::CallFacts {
                         event: fixture::event()?,

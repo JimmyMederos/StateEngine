@@ -18,6 +18,7 @@ pub(crate) enum WaitPrincipal {
         secret: Arc<Secret>,
         purpose: &'static str,
         external_peer: Option<crate::runtime::admission::external::ExternalPeerIdentity>,
+        expected_session: Option<SessionId>,
     },
     /// Authenticated by OwnerProof pinned to one exact external seat lease.
     OwnerForExternal {
@@ -43,6 +44,20 @@ pub(crate) async fn wait_mail(
     let until = tokio::time::Instant::now() + Duration::from_millis(bounded_ms);
 
     let first = read_page(router, &principal, &deadline, after.as_ref()).await?;
+    if let WaitPrincipal::Credential {
+        expected_session: Some(expected),
+        ..
+    } = &principal
+        && first.session != *expected
+    {
+        return Err(SeError::new(se_types::Detail::StateConflict(
+            se_types::details::StateConflict {
+                subject: "mail_wait".into(),
+                reason: "the authenticated session differs from the requested session_id".into(),
+                next_step: "Inspect the active session before retrying mail_wait.".into(),
+            },
+        )));
+    }
     let pins = Pins {
         session: first.session.clone(),
         recipient: first.recipient.clone(),
@@ -317,6 +332,7 @@ async fn read_page(
             secret,
             purpose,
             external_peer,
+            ..
         } => {
             let secret = Arc::clone(secret);
             let purpose = *purpose;

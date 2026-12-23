@@ -84,9 +84,9 @@ fn hook_call(f: &Fixture, hook: &HookSource, case: &'static str) -> RoutedCall {
     RoutedCall::Deferred {
         admitted: Box::new(HostedCall {
             remote_credential: None,
-            input: HostedInput::Operation(AnyOp::HookClaude(HookClaude {
+            input: HostedInput::Operation(Box::new(AnyOp::HookClaude(HookClaude {
                 event: HookEvent::Stop,
-            })),
+            }))),
             kernel: Kernel::read_only(),
             admission: admission.clone(),
             terminal: HumanTerminal::Refused {

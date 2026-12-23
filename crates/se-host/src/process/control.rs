@@ -1,11 +1,13 @@
 //! Stop requests keep their exact admitted selection and continue after caller
 //! disconnect. One target's failure cannot suppress independent target results.
+use super::cold_stop::{already_stopped, empty_row, fill_embedded_retired, lifecycle_busy};
+pub(super) use super::cold_stop::{fill_stopped, refusal_detail};
 use super::supervisor::Job;
 use super::*;
 use crate::client::lease::Deadline;
 use se_core::ops::{
-    AgentCommand, StopResult,
-    agent_stop::{AgentStopResult, StopCapture, StopResume, StopWitness},
+    StopResult,
+    agent_stop::AgentStopResult,
     stop_plan::{ControlAgent, StopPlan},
 };
 use se_store::{Admission, EventBody, Snapshot};
@@ -89,7 +91,7 @@ impl LaunchCoordinator {
                     &fence,
                     deadline,
                 )
-                .await,
+                .await?,
             );
         }
         let complete = selection_failures.is_empty()
@@ -181,110 +183,262 @@ impl LaunchCoordinator {
         admission: Admission,
         fence: &crate::runtime::store::StopFence,
         deadline: &Deadline,
-    ) -> AgentStopResult {
-        let expected = target.expected.clone();
+    ) -> Result<AgentStopResult> {
+        let ctx = StopTargetCtx {
+            expected: target.expected.clone(),
+            expected_session_id: target.expected_session_id.clone(),
+            key,
+            release,
+            admission,
+            fence,
+            deadline,
+        };
         let retained = self.stop_job(&target);
         let mut row = empty_row(target, &self.options.home);
         let mut external = Vec::new();
-        let result=async{
-            // A refused target becomes one result row; it cannot suppress the
-            // independent targets selected by --all.
-            let agent=row.target.agent.id.clone();
-            let current=self.store.read(admission.clone(),deadline,move |cx| se_core::scope::require_present(cx.read.control_target(agent).map_err(|e|se_core::store_error::store_error(&e))?,"current stop control","Restore the current create grant or use the owner's terminal.")).await?;
-            // A job for the recorded lifecycle whose own stop is not complete still
-            // owns cleanup or capture: keep its witness and report it, never supersession.
-            let unsettled = expected.is_some() && matches!(&retained, Ok(Some(job)) if own_stop_unfinished(job));
-            if self.scoped_ended(expected.as_ref(), &current, unsettled, &admission, &mut row, deadline).await? { return Ok(()); }
-            // Embedded retirement selects the latest session, which may be newer work.
-            if !unsettled { external = self.retire_embedded_bindings(&current, &row.target.agent.id, key, &admission, fence, deadline).await?; }
-            if !external.is_empty() && current.processes.is_empty() {
-                let changed = external.iter().any(|binding| binding.changed);
-                row.result = if changed { "stopped" } else { "already-stopped" }.into();
-                row.target.session_id = external.last().map(|binding| binding.session.clone());
-                row.event_id = external.iter().rev().find(|binding| binding.changed).map(|binding| binding.event.clone());
-                row.method = Some("engine-binding-retirement".into());
-                row.witness.state = "binding-retired".into();
-                row.witness.method = row.method.clone();
-                row.enumeration = "external-service-not-inventoried".into();
+        let result: std::result::Result<(), StopOutcomeError> = async {
+            let Some(job) = self
+                .resolve_stop_job(&ctx, retained, &mut row, &mut external)
+                .await?
+            else {
                 return Ok(());
-            }
-            if current.processes.len()>1 {return Err(error("stop lifecycle inventory","more than one unreleased lifecycle belongs to this agent; retain the full inventory for owner reconciliation"));}
-            let job=match retained? {Some(job)=>Some(job),None=>self.cold_stop_job(&current,&row.target.project.id,deadline).await?};
-            let Some(job)=job else {
-                if current.processes.is_empty() && current.sessions.is_empty() && matches!(current.latest_process,se_types::Read::Absent {..}) {
-                    return already_stopped(&mut row, "The complete admitted control snapshot contains no recorded managed lifecycle or live session.");
-                }
-                return Err(se_core::scope::unreadable("cold stop custody","this host has no retained native reference; protected-record recovery is required before claiming an exit"));
             };
-            if expected.as_ref().is_some_and(|expected| expected.lifecycle != job.lifecycle) {
-                return Err(error("scoped stop lifecycle", "the retained job is not the recorded lifecycle"));
-            }
-            let admitted_here = if release { None } else { self.interrupt_startup(&job,key,admission.clone(),fence,deadline).await? };
-            let mut work=if release {
-                job.control_state(deadline).await?
-            } else {
-                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.at()),job.state.lock()).await.map_err(|_|lifecycle_busy(admitted_here.is_some()))?
-            };
-            row.target.session_id=Some(work.meta.session.clone());row.target.launch_id=Some(se_proc::session_launch_id(&work.meta.session).map_err(|e|error("stop launch identity",e))?);
-            row.target.process = work.process_view.clone();
-            if work.custody.ownership_release.is_some(){self.fill_release(&mut row,&work,deadline).await?;return Ok(());}
-            if release {
-                work.custody.key=Some(key.clone());
-                work.admission=admission;
-                self.release_target(&mut work,&mut row,deadline).await?;
-                self.settle(&job);
-                return Ok(());
-            }
-            if work.custody.released {
-                if let Err(error) = self.flush_capture(&mut work, deadline).await
-                    && work.capture.failure().is_none()
-                {
-                    return Err(error);
-                }
-                self.retire_capture(&mut work, deadline).await?;
-                fill_stopped(&mut row,&work,true,&self.options.home)?;
-                return Ok(());
-            }
-            self.stop_and_finish(&mut work, key, admission, fence, admitted_here, deadline).await?;
-            self.settle(&job);
-            fill_stopped(&mut row,&work,false,&self.options.home)?;Ok(())
-        }.await;
-        if let Err(error) = result {
-            let cx = se_types::RenderCx {
-                project: Some(&row.target.project.id),
-                agent: Some(&row.target.agent.id),
-                commands: None,
-            };
-            row.witness.detail = Some(refusal_detail(&error, &cx));
-            row.population_reason=Some("Native closure or retained cleanup is incomplete; an empty diagnostic list proves nothing.".into());
+            self.stop_resolved_job(&ctx, job, &mut row).await
         }
-        if !external.is_empty() {
-            let detail = external
-                .iter()
-                .map(|binding| {
-                    format!(
-                        "Engine binding {} retired; jobs in {} were not stopped",
-                        binding.session, binding.service
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            row.witness.detail = Some(match row.witness.detail.take() {
-                Some(previous) => format!("{previous}; {detail}"),
-                None => detail.clone(),
-            });
-            row.population = "unknown".into();
-            row.population_reason = Some(detail);
-        }
-        row
+        .await;
+        finalize_stop_row(row, result, &external)
     }
-    /// A remote stop selects its recorded lifecycle, never the agent's newest job.
+    async fn resolve_stop_job(
+        self: &Arc<Self>,
+        ctx: &StopTargetCtx<'_>,
+        retained: Result<Option<Arc<Job>>>,
+        row: &mut AgentStopResult,
+        external: &mut Vec<super::embedded_stop::EmbeddedRetirement>,
+    ) -> std::result::Result<Option<Arc<Job>>, StopOutcomeError> {
+        let agent = row.target.agent.id.clone();
+        let current = self
+            .store
+            .read(ctx.admission.clone(), ctx.deadline, move |cx| {
+                se_core::scope::require_present(
+                    cx.read
+                        .control_target(agent)
+                        .map_err(|e| se_core::store_error::store_error(&e))?,
+                    "current stop control",
+                    "Restore the current create grant or use the owner's terminal.",
+                )
+            })
+            .await?;
+        if let Some(expected_session) = &ctx.expected_session_id {
+            se_core::ops::stop_plan::check_expected_session(expected_session, &current)
+                .map_err(StopOutcomeError::Precondition)?;
+        }
+        let unsettled = ctx.expected.is_some()
+            && matches!(&retained, Ok(Some(job)) if own_stop_unfinished(job));
+        if self
+            .scoped_ended(
+                ctx.expected.as_ref(),
+                &current,
+                unsettled,
+                &ctx.admission,
+                row,
+                ctx.deadline,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        if !unsettled {
+            *external = self
+                .retire_embedded_bindings(
+                    &current,
+                    &row.target.agent.id,
+                    ctx.key,
+                    &ctx.admission,
+                    ctx.fence,
+                    ctx.deadline,
+                )
+                .await?;
+        }
+        if !external.is_empty() && current.processes.is_empty() {
+            fill_embedded_retired(row, external);
+            return Ok(None);
+        }
+        if current.processes.len() > 1 {
+            return Err(StopOutcomeError::from(error(
+                "stop lifecycle inventory",
+                "more than one unreleased lifecycle belongs to this agent; retain the full inventory for owner reconciliation",
+            )));
+        }
+        let job = match retained? {
+            Some(job) => Some(job),
+            None => match &ctx.expected_session_id {
+                Some(expected_session)
+                    if latest_process_is_other_or_absent(&current, expected_session) =>
+                {
+                    if current.processes.is_empty() && current.sessions.is_empty() {
+                        already_stopped(
+                            row,
+                            "The expected session has already ended and no managed lifecycle or live session is active.",
+                        )?;
+                        return Ok(None);
+                    }
+                    None
+                }
+                _ => {
+                    self.cold_stop_job(&current, &row.target.project.id, ctx.deadline)
+                        .await?
+                }
+            },
+        };
+        let Some(job) = job else {
+            if current.processes.is_empty()
+                && current.sessions.is_empty()
+                && matches!(current.latest_process, se_types::Read::Absent { .. })
+            {
+                already_stopped(
+                    row,
+                    "The complete admitted control snapshot contains no recorded managed lifecycle or live session.",
+                )?;
+                return Ok(None);
+            }
+            return Err(StopOutcomeError::from(se_core::scope::unreadable(
+                "cold stop custody",
+                "this host has no retained native reference; protected-record recovery is required before claiming an exit",
+            )));
+        };
+        Ok(Some(job))
+    }
+    async fn stop_resolved_job(
+        self: &Arc<Self>,
+        ctx: &StopTargetCtx<'_>,
+        job: Arc<Job>,
+        row: &mut AgentStopResult,
+    ) -> std::result::Result<(), StopOutcomeError> {
+        if ctx
+            .expected
+            .as_ref()
+            .is_some_and(|expected| expected.lifecycle != job.lifecycle)
+        {
+            return Err(StopOutcomeError::from(error(
+                "scoped stop lifecycle",
+                "the retained job is not the recorded lifecycle",
+            )));
+        }
+        if ctx
+            .expected_session_id
+            .as_ref()
+            .is_some_and(|expected_session| &job.session != expected_session)
+        {
+            return Err(StopOutcomeError::Precondition(
+                se_core::ops::stop_plan::expected_session_conflict(
+                    "the agent is running a different session than expected_session_id",
+                ),
+            ));
+        }
+        let admitted_here = if ctx.release {
+            None
+        } else {
+            self.interrupt_startup(
+                &job,
+                ctx.key,
+                ctx.admission.clone(),
+                ctx.fence,
+                ctx.deadline,
+            )
+            .await?
+        };
+        let mut work = if ctx.release {
+            job.control_state(ctx.deadline).await?
+        } else {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(ctx.deadline.at()),
+                job.state.lock(),
+            )
+            .await
+            .map_err(|_| StopOutcomeError::from(lifecycle_busy(admitted_here.is_some())))?
+        };
+        if ctx
+            .expected_session_id
+            .as_ref()
+            .is_some_and(|expected_session| &work.meta.session != expected_session)
+        {
+            let conflict = se_core::ops::stop_plan::expected_session_conflict(
+                "the agent is running a different session than expected_session_id",
+            );
+            return Err(if admitted_here.is_some() {
+                StopOutcomeError::Execution(conflict)
+            } else {
+                StopOutcomeError::Precondition(conflict)
+            });
+        }
+        row.target.session_id = Some(work.meta.session.clone());
+        row.target.launch_id = Some(
+            se_proc::session_launch_id(&work.meta.session)
+                .map_err(|e| StopOutcomeError::from(error("stop launch identity", e)))?,
+        );
+        row.target.process = work.process_view.clone();
+        if work.custody.ownership_release.is_some() {
+            self.fill_release(row, &work, ctx.deadline).await?;
+            return Ok(());
+        }
+        if ctx.release {
+            work.custody.key = Some(ctx.key.clone());
+            work.admission = ctx.admission.clone();
+            self.release_target(&mut work, row, ctx.deadline).await?;
+            self.settle(&job);
+            return Ok(());
+        }
+        if work.custody.released {
+            if let Err(error) = self.flush_capture(&mut work, ctx.deadline).await
+                && work.capture.failure().is_none()
+            {
+                return Err(StopOutcomeError::from(error));
+            }
+            self.retire_capture(&mut work, ctx.deadline).await?;
+            fill_stopped(row, &work, true, &self.options.home)?;
+            return Ok(());
+        }
+        self.stop_and_finish(
+            &mut work,
+            ctx.key,
+            ctx.admission.clone(),
+            ctx.fence,
+            admitted_here,
+            ctx.deadline,
+        )
+        .await?;
+        self.settle(&job);
+        fill_stopped(row, &work, false, &self.options.home)?;
+        Ok(())
+    }
+    /// A remote stop selects its recorded lifecycle; an expected-session stop selects that exact session.
     fn stop_job(&self, target: &ControlAgent) -> Result<Option<Arc<Job>>> {
         let (project, agent) = (&target.target.project.id, &target.target.agent.id);
-        match &target.expected {
-            Some(expected) => self.find_lifecycle_job(project, agent, &expected.lifecycle),
-            None => self.find_job(project, agent),
+        if let Some(expected) = &target.expected {
+            return self.find_lifecycle_job(project, agent, &expected.lifecycle);
         }
+        if let Some(expected_session) = &target.expected_session_id {
+            return self.find_session_job(project, agent, expected_session);
+        }
+        self.find_job(project, agent)
+    }
+    fn find_session_job(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+        session: &se_types::SessionId,
+    ) -> Result<Option<Arc<Job>>> {
+        let jobs = self
+            .jobs
+            .0
+            .lock()
+            .map_err(|_| error("process supervisors", "poisoned retained registry"))?;
+        Ok(jobs
+            .values()
+            .find(|job| {
+                &job.target.0 == project && &job.target.1 == agent && &job.session == session
+            })
+            .cloned())
     }
     pub(super) fn find_lifecycle_job(
         &self,
@@ -369,7 +523,9 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         for target in targets {
-            if let Some(expected) = target.expected.clone() {
+            if target.expected.is_some() || target.expected_session_id.is_some() {
+                let expected = target.expected.clone();
+                let expected_session = target.expected_session_id.clone();
                 let mut admitted = admission.clone();
                 admitted.scope = se_store::Scope::Project(target.target.project.id.clone());
                 let agent = target.target.agent.id.clone();
@@ -383,7 +539,16 @@ impl LaunchCoordinator {
                             .map_err(|e| se_core::store_error::store_error(&e))?;
                         let current =
                             se_core::scope::require_present(current, "scoped stop control", next)?;
-                        expected.check(&current)
+                        if let Some(expected) = expected {
+                            expected.check(&current)?;
+                        }
+                        if let Some(expected_session) = expected_session {
+                            se_core::ops::stop_plan::check_expected_session(
+                                &expected_session,
+                                &current,
+                            )?;
+                        }
+                        Ok(())
                     })
                     .await?;
             }
@@ -426,97 +591,23 @@ impl LaunchCoordinator {
         Ok(true)
     }
 }
-fn already_stopped(row: &mut AgentStopResult, detail: &str) -> Result<()> {
-    row.result = "already-stopped".into();
-    row.population = "empty".into();
-    row.enumeration = "not-applicable".into();
-    row.witness = StopWitness {
-        state: "witnessed".into(),
-        method: Some("not-applicable".into()),
-        observed_at: Some(se_core::ops::receipt::timestamp(
-            crate::runtime::start::now_unix_micros()?,
-        )?),
-        detail: Some(detail.into()),
-    };
-    Ok(())
-}
-/// Receipt fields carry public failure text rather than an error envelope.
-/// Keep its recovery advice too, without exposing a private error cause chain.
-pub(super) fn refusal_detail(error: &SeError, cx: &se_types::RenderCx<'_>) -> String {
-    match error.body.remedy(cx) {
-        Ok(remedy) => format!("{error}\nNext: {}", remedy.text),
-        Err(render) => format!("{error}\nRecovery instructions could not be rendered: {render}"),
+
+fn latest_process_is_other_or_absent(
+    control: &se_store::ControlTarget,
+    expected: &se_types::SessionId,
+) -> bool {
+    match &control.latest_process {
+        se_types::Read::Absent { .. } => true,
+        se_types::Read::Present { value } => matches!(
+            &value.current.body,
+            EventBody::ProcessRegistered { identity, .. }
+                | EventBody::ProcessTransition { identity, .. }
+                if identity.session.as_ref() != Some(expected)
+        ),
+        se_types::Read::Unknown { .. } | se_types::Read::Unreadable { .. } => false,
     }
 }
-fn empty_row(target: ControlAgent, home: &std::path::Path) -> AgentStopResult {
-    let latest = match &target.control.latest_session {
-        se_types::Read::Present { value } => Some(value),
-        _ => None,
-    };
-    let window = target.control.sessions.iter().chain(latest).any(|session| {
-        matches!(
-            &session.original.as_deref().unwrap_or(&session.current).body,
-            EventBody::SessionPrepared {
-                surface: Some(se_store::SessionSurface::Window),
-                ..
-            }
-        )
-    });
-    let profile = match target.control.profile {
-        se_types::Read::Present { value } => match value.current.body {
-            EventBody::ProfileSaved { profile, .. } => Some(profile),
-            _ => None,
-        },
-        _ => None,
-    };
-    let resume = AgentCommand::launch_in_home(
-        &target.target.agent.id,
-        home,
-        &target.target.project.id,
-        false,
-    )
-    .filter(|_| target.target.provider != se_types::Provider::Grapt)
-    .map(|command| command.with_detach(!window));
-    AgentStopResult {
-        resume: StopResume {
-            state: "unavailable".into(),
-            reason: Some(if target.target.provider == se_types::Provider::Grapt {
-                AgentCommand::GRAPT_RESUME_UNAVAILABLE.into()
-            } else if resume.is_none() {
-                AgentCommand::HOME_UNAVAILABLE.into()
-            } else {
-                "No original conversation has been proven by this stop.".into()
-            }),
-            conversation_id: None,
-            provider: target.target.provider,
-            model: profile.and_then(|p| p.model),
-            command: resume
-                .as_ref()
-                .map(|value| value.command.clone())
-                .unwrap_or_default(),
-            argv: resume.map(|value| value.argv).unwrap_or_default(),
-        },
-        target: target.target,
-        result: "unwitnessed".into(),
-        event_id: None,
-        method: None,
-        witness: StopWitness {
-            state: "unwitnessed".into(),
-            method: None,
-            observed_at: None,
-            detail: None,
-        },
-        population: "unknown".into(),
-        population_reason: None,
-        ownership_release: None,
-        remaining: Vec::new(),
-        enumeration: "unavailable".into(),
-        capture: StopCapture {
-            flushed: false,
-            last_event_id: None,
-        },
-    }
-}
+
 /// The recorded lifecycle's own stop is complete only once its job settled
 /// and its capture actually flushed or was never owed; the latest capture
 /// diagnostic is not that proof. A job busy in another attempt is unfinished.
@@ -526,187 +617,160 @@ fn own_stop_unfinished(job: &Job) -> bool {
             !(work.capture.flushed() || !work.meta.capture || !work.session.activated())
         })
 }
-pub(super) fn fill_stopped(
-    row: &mut AgentStopResult,
-    work: &super::launch::Work,
-    already: bool,
-    home: &std::path::Path,
-) -> Result<()> {
-    let witness = work.custody.witness().ok_or_else(|| {
-        se_core::scope::unreadable("stop receipt", "no retained outside exit witness")
-    })?;
-    row.result = if already {
-        "already-stopped"
-    } else {
-        "stopped"
-    }
-    .into();
-    row.event_id = if already {
-        None
-    } else {
-        work.custody.published.clone()
-    };
-    row.method = if already {
-        None
-    } else {
-        work.custody.method.clone()
-    };
-    row.witness = witnessed(witness)?;
-    row.population = "empty".into();
-    row.population_reason = None;
-    row.remaining.clear();
-    row.enumeration = match witness.scope_exit.remaining.extent {
-        se_proc::EnumerationExtent::Complete => "complete",
-        _ => "best-effort",
-    }
-    .into();
-    if let Some(error) = &work.custody.failure {
-        let error = SeError {
-            body: error.clone(),
-            cause: None,
-        };
-        note(
-            &mut row.witness.detail,
-            &format!("graceful stop failed before the native fallback: {error}"),
-        );
-    }
-    if let Some(cleanup) = &work.custody.unconfirmed_cleanup {
-        note(
-            &mut row.witness.detail,
-            &format!("native exit is witnessed, but {cleanup}"),
-        );
-    }
-    row.capture = StopCapture {
-        flushed: work.capture.flushed(),
-        last_event_id: work.capture.last_event.clone(),
-    };
-    if let Some(failure) = work.capture.failure() {
-        capture_incomplete(row, work, failure, home);
-        return Ok(());
-    }
-    resume_after_stop(row, work);
-    Ok(())
+
+/// Distinguishes pre-mutation `expected_session_id` refusals (promoted to a
+/// top-level error) from execution/settling failures (retained on the row).
+struct StopTargetCtx<'a> {
+    expected: Option<se_core::ops::stop_plan::ExpectedLifecycle>,
+    expected_session_id: Option<se_types::SessionId>,
+    key: &'a IdempotencyKey,
+    release: bool,
+    admission: Admission,
+    fence: &'a crate::runtime::store::StopFence,
+    deadline: &'a Deadline,
 }
-/// Append `text` to a stop detail, separating it from any earlier note.
-fn note(detail: &mut Option<String>, text: &str) {
-    match detail {
-        Some(earlier) if !earlier.is_empty() => {
-            earlier.push_str("; ");
-            earlier.push_str(text);
-        }
-        _ => *detail = Some(text.to_owned()),
-    }
+
+enum StopOutcomeError {
+    Precondition(SeError),
+    Execution(SeError),
 }
-fn witnessed(witness: &se_proc::StopWitness) -> Result<StopWitness> {
-    Ok(StopWitness {
-        state: "witnessed".into(),
-        method: Some(
-            match witness.scope_exit.exit_basis {
-                Some(se_proc::ScopeExitBasis::RemovedPinnedLinuxCgroup) => {
-                    "pidfd-exit+cgroup-removed"
-                }
-                _ => {
-                    if cfg!(windows) {
-                        "job-empty"
-                    } else {
-                        "start-identity-exit+pgid-empty"
-                    }
-                }
-            }
-            .into(),
-        ),
-        observed_at: Some(se_core::ops::receipt::timestamp(
-            i64::try_from(witness.observed_at_unix_ns / 1000).map_err(|_| {
-                SeError::invalid("exit witness time", "representable Unix microseconds")
-            })?,
-        )?),
-        detail: Some(format!(
-            "scope={:?}; guarantee={:?}; root={:?}",
-            witness.scope, witness.guarantee, witness.root
-        )),
-    })
-}
-/// Native exit is witnessed but capture failed: resume is withheld and the
-/// remedy names what the provider needs.
-fn capture_incomplete(
-    row: &mut AgentStopResult,
-    work: &super::launch::Work,
-    failure: &se_types::ErrorBody,
-    home: &std::path::Path,
-) {
-    row.result = "capture-incomplete".into();
-    row.resume.state = "capture-incomplete".into();
-    let remedy = if work.meta.provider == se_store::Provider::Grapt {
-        "Restore the original authenticated service and retry stop to capture its pending records."
-    } else if work.meta.provider == se_store::Provider::Acp && work.capture.acp_crash_resumable() {
-        "The live protocol connection ended before final capture. Preserve captured history and run se launch <agent> --resume to reload and verify the saved conversation (when the harness supports session/load), or omit --resume for a separate conversation."
-    } else if work.meta.provider == se_store::Provider::Acp {
-        "The closed protocol source cannot supply another terminal reply. Preserve captured history and use se launch <agent> for a separate conversation without replaying the interrupted input."
-    } else {
-        "Restore the original transcript and retry stop to capture its pending records."
-    };
-    row.resume.reason = Some(format!(
-        "Native exit is witnessed; capture failed: {}. {remedy} Conversation retention does not establish resume readiness.",
-        failure.message()
-    ));
-    row.resume.conversation_id = None;
-    row.resume.argv.clear();
-    row.resume.command.clear();
-    if work.capture.service_lost {
-        row.resume.state = "service-lost".into();
-        let next =
-            AgentCommand::launch_in_home(&work.meta.agent.id, home, &work.meta.project.id, true);
-        row.resume.reason = Some("The original service and client scopes exited. Final capture and uncertain input remain unproved; preserve the original profile and captured history. Use se launch <agent> to start a different conversation without replaying the old input; ordinary down can close the lost service.".into());
-        if let Some(next) = next {
-            row.resume.command = next.command;
-            row.resume.argv = next.argv;
-        }
-    }
-}
-fn resume_after_stop(row: &mut AgentStopResult, work: &super::launch::Work) {
-    row.resume.model = work.meta.model.clone();
-    if work.meta.provider == se_store::Provider::Grapt {
-        row.resume.state = "compatible-service-required".into();
-        row.resume.reason = Some(AgentCommand::GRAPT_RESUME_UNAVAILABLE.into());
-        row.resume.conversation_id = match &work.meta.conversation {
-            se_types::Read::Present { value } => Some(value.to_string()),
-            _ => None,
-        };
-        row.resume.argv.clear();
-        row.resume.command.clear();
-        return;
-    }
-    match (&work.meta.conversation, work.session.activated()) {
-        (se_types::Read::Present { value }, true) if !row.resume.argv.is_empty() => {
-            row.resume.state = "ready".into();
-            row.resume.reason = None;
-            row.resume.conversation_id = Some(value.to_string());
-        }
-        _ if row.resume.argv.is_empty() => {
-            row.resume.state = "unavailable".into();
-            row.resume.reason = Some(AgentCommand::HOME_UNAVAILABLE.into());
-            row.resume.conversation_id = None;
-        }
-        _ => {
-            row.resume.state = "unavailable".into();
-            row.resume.reason=Some("The launch never activated a proven original conversation; omit --resume for a fresh attempt.".into());
-            row.resume.conversation_id = None;
-        }
+
+impl From<SeError> for StopOutcomeError {
+    fn from(error: SeError) -> Self {
+        Self::Execution(error)
     }
 }
 
-/// The stop's deadline ended while another holder kept the agent's lifecycle.
-/// A startup stop admitted here was recorded and signalled. Without one, an
-/// earlier attempt may still have recorded a stop, so only the missing exit
-/// proof is stated. Neither case is unreadable.
-fn lifecycle_busy(startup_stop_admitted: bool) -> SeError {
-    super::settling(
-        "stop preparation",
-        if startup_stop_admitted {
-            "the startup stop was recorded and the launch was told to cancel, but the agent's lifecycle is still held, so its exit is not proved yet"
-        } else {
-            "this stop could not take the agent's lifecycle before its deadline, because its launch is still settling or another control request holds it; the exit is not proved yet"
-        },
-        "Retry the same stop with its original request key to confirm the exit; `se agent show AGENT` shows the lifecycle's state.",
-    )
+fn finalize_stop_row(
+    mut row: AgentStopResult,
+    result: std::result::Result<(), StopOutcomeError>,
+    external: &[super::embedded_stop::EmbeddedRetirement],
+) -> Result<AgentStopResult> {
+    if let Err(error) = result {
+        let error = match error {
+            StopOutcomeError::Precondition(error) => return Err(error),
+            StopOutcomeError::Execution(error) => error,
+        };
+        let cx = se_types::RenderCx {
+            project: Some(&row.target.project.id),
+            agent: Some(&row.target.agent.id),
+            commands: None,
+        };
+        row.witness.detail = Some(refusal_detail(&error, &cx));
+        row.population_reason = Some(
+            "Native closure or retained cleanup is incomplete; an empty diagnostic list proves nothing."
+                .into(),
+        );
+    }
+    if !external.is_empty() {
+        let detail = external
+            .iter()
+            .map(|binding| {
+                format!(
+                    "Engine binding {} retired; jobs in {} were not stopped",
+                    binding.session, binding.service
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        row.witness.detail = Some(match row.witness.detail.take() {
+            Some(previous) => format!("{previous}; {detail}"),
+            None => detail.clone(),
+        });
+        row.population = "unknown".into();
+        row.population_reason = Some(detail);
+    }
+    Ok(row)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use se_core::ops::agent_stop::{StopCapture, StopResume, StopTarget, StopWitness};
+    use se_types::{AgentId, Code, Named, ProjectId, Provider};
+
+    fn sample_stop_row() -> Result<AgentStopResult> {
+        Ok(AgentStopResult {
+            target: StopTarget {
+                project: Named {
+                    id: ProjectId::from_parts(1_700_000_000_000, [0x11; 10])?,
+                    name: "demo".into(),
+                },
+                agent: Named {
+                    id: AgentId::from_parts(1_700_000_000_000, [0x22; 10])?,
+                    name: "worker".into(),
+                },
+                session_id: None,
+                launch_id: None,
+                provider: Provider::Claude,
+                process: None,
+            },
+            result: "unwitnessed".into(),
+            event_id: None,
+            method: None,
+            witness: StopWitness {
+                state: "unwitnessed".into(),
+                method: None,
+                observed_at: None,
+                detail: None,
+            },
+            population: "unknown".into(),
+            population_reason: None,
+            ownership_release: None,
+            remaining: Vec::new(),
+            enumeration: "unavailable".into(),
+            capture: StopCapture {
+                flushed: false,
+                last_event_id: None,
+            },
+            resume: StopResume {
+                state: "unavailable".into(),
+                reason: None,
+                conversation_id: None,
+                provider: Provider::Claude,
+                model: None,
+                command: String::new(),
+                argv: Vec::new(),
+            },
+        })
+    }
+
+    #[test]
+    fn finalize_stop_row_promotes_only_precondition_errors() -> Result<()> {
+        let precond = se_core::ops::stop_plan::expected_session_conflict(
+            "the agent is running a different session than expected_session_id",
+        );
+        let err = finalize_stop_row(
+            sample_stop_row()?,
+            Err(StopOutcomeError::Precondition(precond)),
+            &[],
+        )
+        .err()
+        .ok_or_else(|| SeError::invalid("test", "precondition error must promote to Err"))?;
+        assert_eq!(err.code(), Code::StateConflict);
+
+        let busy_after_interrupt = finalize_stop_row(
+            sample_stop_row()?,
+            Err(StopOutcomeError::from(lifecycle_busy(true))),
+            &[],
+        )?;
+        assert_eq!(busy_after_interrupt.result, "unwitnessed");
+        let detail = busy_after_interrupt
+            .witness
+            .detail
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            detail.contains("the startup stop was recorded"),
+            "unexpected detail: {detail}"
+        );
+
+        let busy_without_interrupt = finalize_stop_row(
+            sample_stop_row()?,
+            Err(StopOutcomeError::from(lifecycle_busy(false))),
+            &[],
+        )?;
+        assert_eq!(busy_without_interrupt.result, "unwitnessed");
+        assert!(busy_without_interrupt.witness.detail.is_some());
+        Ok(())
+    }
 }

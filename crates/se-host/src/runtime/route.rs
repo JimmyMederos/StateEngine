@@ -670,16 +670,13 @@ fn prepare_route(
     deadline: Deadline,
 ) -> Result<RoutedCall> {
     if let Some(admitted_at) = admitted_at
-        && let HostedInput::Operation(se_core::ops::AnyOp::AtlasAugment(input)) =
-            &mut admitted.input
+        && let Some(se_core::ops::AnyOp::AtlasAugment(input)) = admitted.input.as_op_mut()
     {
         input.deadline = Some(admitted_at + se_core::ops::atlas_hook::HOOK_HOST_BUDGET);
     }
     let needs_external_reconcile = matches!(
-        &admitted.input,
-        HostedInput::Operation(
-            se_core::ops::AnyOp::ProjectStatus(_) | se_core::ops::AnyOp::AgentShow(_)
-        )
+        admitted.input.as_op(),
+        Some(se_core::ops::AnyOp::ProjectStatus(_) | se_core::ops::AnyOp::AgentShow(_))
     ) && super::start::now_unix_micros()
         .ok()
         .is_some_and(|now_us| planner.has_reconcilable_external(now_us));
@@ -689,7 +686,7 @@ fn prepare_route(
         || hook.is_some()
         || crate::harness_setup::live::needs_reload(&admitted.input, &admitted.admission)
         || admitted.selections.as_ref().is_some_and(|s| s.mail_follow)
-        || matches!(&admitted.input, HostedInput::Operation(op) if op.runs_outside_planner());
+        || matches!(admitted.input.as_op(), Some(op) if op.runs_outside_planner());
     if deferred {
         super::executor::close_read(
             Ok(RoutedCall::Deferred {

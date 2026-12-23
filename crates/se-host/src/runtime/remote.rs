@@ -23,7 +23,7 @@ pub(super) async fn execute(
             "a closed remote operation",
         ));
     };
-    let mut operation = operation;
+    let mut operation = *operation;
     #[cfg(feature = "remote")]
     let _work = context.mail_waits.client_work()?;
     #[cfg(feature = "remote")]

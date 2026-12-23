@@ -12,6 +12,79 @@ pub struct ControlAgent {
     pub control: ControlTarget,
     /// A stop scoped to one recorded lifecycle; other live work refuses.
     pub expected: Option<ExpectedLifecycle>,
+    /// Optimistic-concurrency precondition from `AgentStop::expected_session_id`.
+    pub expected_session_id: Option<SessionId>,
+}
+
+/// Refusal returned when `agent.stop`'s `expected_session_id` does not match.
+pub fn expected_session_conflict(reason: &str) -> SeError {
+    SeError::new(se_types::Detail::StateConflict(
+        se_types::details::StateConflict {
+            subject: "agent.stop".into(),
+            reason: reason.into(),
+            next_step:
+                "Inspect the agent with `agent.list` or `agent.show` to read its current session ID before stopping."
+                    .into(),
+        },
+    ))
+}
+
+/// Verify `expected` matches the target agent's live work, or its latest ended
+/// session when nothing is live. Refuses with `StateConflict` on any mismatch.
+pub fn check_expected_session(expected: &SessionId, control: &ControlTarget) -> Result<()> {
+    if !control.sessions.is_empty() || !control.processes.is_empty() {
+        let foreign_session = control
+            .sessions
+            .iter()
+            .any(|head| match &head.current.body {
+                EventBody::SessionPrepared { session, .. }
+                | EventBody::SessionActivated { session, .. } => session != expected,
+                _ => true,
+            });
+        let foreign_process = control
+            .processes
+            .iter()
+            .any(|head| match &head.current.body {
+                EventBody::ProcessRegistered { identity, .. }
+                | EventBody::ProcessTransition { identity, .. } => {
+                    identity.session.as_ref() != Some(expected)
+                }
+                _ => true,
+            });
+        if foreign_session || foreign_process {
+            return Err(expected_session_conflict(
+                "the agent is running a different session than expected_session_id",
+            ));
+        }
+        return Ok(());
+    }
+    match &control.latest_session {
+        se_types::Read::Present { value } => {
+            let matches = matches!(
+                &value.current.body,
+                EventBody::SessionPrepared { session, .. }
+                    | EventBody::SessionActivated { session, .. }
+                    | EventBody::SessionEnded { session, .. }
+                    | EventBody::SessionRevoked { session, .. }
+                    if session == expected
+            );
+            if !matches {
+                return Err(expected_session_conflict(
+                    "the agent's latest session differs from expected_session_id",
+                ));
+            }
+            Ok(())
+        }
+        se_types::Read::Absent { .. } => Err(expected_session_conflict(
+            "the agent has no recorded session matching expected_session_id",
+        )),
+        se_types::Read::Unknown { what } => {
+            Err(scope::unreadable("stop session precondition", what))
+        }
+        se_types::Read::Unreadable { reason, .. } => {
+            Err(scope::unreadable("stop session precondition", reason))
+        }
+    }
 }
 /// One recorded lifecycle. A stop scoped to it never touches later or other work.
 #[derive(Clone, Debug)]
@@ -246,6 +319,7 @@ pub fn control<R: Snapshot>(
         },
         control,
         expected: None,
+        expected_session_id: None,
     })
 }
 pub fn plan<R: Snapshot>(input: AgentStop, cx: &mut Cx<'_, R>) -> Result<StopPlan> {
@@ -284,7 +358,9 @@ pub fn plan<R: Snapshot>(input: AgentStop, cx: &mut Cx<'_, R>) -> Result<StopPla
             input.owner_agent.as_deref(),
             cx,
         )?;
-        vec![control(project, agent, cx)?]
+        let mut target = control(project, agent, cx)?;
+        target.expected_session_id = input.expected_session_id.clone();
+        vec![target]
     } else if matches!(cx.admission.scope, Scope::Project(_)) {
         agents(projects[0].clone(), cx)?
     } else {

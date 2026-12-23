@@ -92,12 +92,16 @@ fn prepare_input(
         input.harness = binding.harness;
     }
     preset_profile(&mut configuration, input, fresh_home)?;
+    if let Some(profile_name) = input.profile.as_deref() {
+        let provider = input.provider.unwrap_or(configuration.launch.provider);
+        configuration.resolve_profile(profile_name, provider, true)?;
+    }
     if input.provider == Some(se_types::Provider::Acp)
-        && (input.preset.is_some() || input.harness.is_some())
+        && (input.preset.is_some() || input.profile.is_some() || input.harness.is_some())
     {
         let profile = input
-            .preset
-            .map_or(configuration.providers.acp.profile.as_str(), |p| p.name());
+            .requested_profile()
+            .unwrap_or(configuration.providers.acp.profile.as_str());
         let harness = input
             .harness
             .as_deref()
@@ -158,7 +162,7 @@ enum SetupLease {
         observed: owner::FileOwner,
     },
 }
-fn acquire_setup_lease(cx: &Bootstrap) -> Result<SetupLease> {
+fn acquire_setup_lease(cx: &Bootstrap, human_only: bool) -> Result<SetupLease> {
     // Ordinary setup changes only this state home. Its no-replace publication
     // and direct writer lease coordinate setup without blocking other homes
     // behind an unrelated account-wide install or PATH edit.
@@ -170,7 +174,7 @@ fn acquire_setup_lease(cx: &Bootstrap) -> Result<SetupLease> {
             owner::from_inventory(&owner::inventory(reader, &files)?)?
         }
     };
-    observed.authorize("project.init", observed.os_owner(), false, false)?;
+    observed.authorize("project.init", observed.os_owner(), false, human_only)?;
     let files = Files::create_or_adopt_empty(&cx.home).map_err(|e| store_error(&e))?;
     drop(before);
     if let Some(lease) = DirectLease::acquire_setup(
@@ -207,6 +211,7 @@ fn reobserve_after_exclusion(
     cx: &Bootstrap,
     lease: &mut DirectLease,
     quarantined: bool,
+    human_only: bool,
 ) -> Result<(owner::FileOwner, setup::Setup)> {
     let before = setup::inspect_for_init(
         &cx.home,
@@ -219,7 +224,7 @@ fn reobserve_after_exclusion(
         setup::Setup::Absent(_) => owner::without_store(&cx.home)?,
         setup::Setup::Present(reader) => owner::from_inventory(&owner::inventory(reader, files)?)?,
     };
-    observed.authorize("project.init", observed.os_owner(), false, false)?;
+    observed.authorize("project.init", observed.os_owner(), false, human_only)?;
     lease.identity.store = match &before {
         setup::Setup::Present(reader) => Some(reader.info().map_err(|e| store_error(&e))?.id),
         setup::Setup::Absent(_) => None,
@@ -336,6 +341,7 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
     // config entries not yet in the running host's snapshot, the live host
     // persists and reloads them in-place inside `project.init` without
     // interrupting running agents.
+    let no_provider_mcp = input.no_provider_mcp;
     input.native_root = Some(NativePath::from_local(repository.path.clone())?);
     input.resolved_name = Some(repository.name.clone());
     let credential = execute::credential(cx, &files)?;
@@ -378,7 +384,9 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
     if let Some(plan) = adoption {
         super::adoption::install(cx, &repository.path, plan, &mut value)?;
     }
-    configure_provider_mcp(cx, repository, configuration, &mut value)?;
+    if no_provider_mcp.is_configure() {
+        configure_provider_mcp(cx, repository, configuration, &mut value)?;
+    }
     Ok(value)
 }
 pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
@@ -390,11 +398,14 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
             setup::inspect_for_init(&cx.home, receipt::timestamp(execute::now_us()?)?, false),
             Ok(setup::Setup::Absent(_))
         );
-    if input.preset.is_none() && fresh_home {
+    if input.preset.is_none() && input.profile.is_none() && fresh_home {
         input.preset = Some(se_config::config_policy::Preset::Full);
     }
     let (configuration, repository, adoption) = prepare_input(cx, &mut input, fresh_home)?;
-    let mut lease = match acquire_setup_lease(cx)? {
+    let human_only = input.profile.as_deref().is_some_and(|profile| {
+        se_core::ops::agent_config::profile_is_custom_bypass(profile, Some(&configuration))
+    });
+    let mut lease = match acquire_setup_lease(cx, human_only)? {
         SetupLease::Direct(lease) => lease,
         SetupLease::LiveHost {
             files,
@@ -420,7 +431,7 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
     // Re-read after exclusion: another setup or removal may have completed
     // between the preliminary owner check and acquisition of this home.
     let (observed, before) =
-        reobserve_after_exclusion(cx, &mut lease, !recovered_changes.is_empty())?;
+        reobserve_after_exclusion(cx, &mut lease, !recovered_changes.is_empty(), human_only)?;
     establish_identity_and_credentials(&lease.files, &before)?;
     let (mut store, info) = open_setup_store(cx, &mut lease)?;
     let files = &lease.files;
@@ -431,6 +442,7 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
                 input: &input,
                 repository: &repository,
                 configuration: &configuration,
+                human_only,
             },
             &observed,
             &mut store,
@@ -447,7 +459,9 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
             }
             // Harness health checks may start the host; release setup custody first.
             drop(lease);
-            configure_provider_mcp(cx, &repository, &configuration, &mut value)?;
+            if input.no_provider_mcp.is_configure() {
+                configure_provider_mcp(cx, &repository, &configuration, &mut value)?;
+            }
             trigger_background_atlas_index(cx, &repository, &configuration, &value);
             Ok(value)
         }

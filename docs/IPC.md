@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "project.init_options", "agent.external_config", "session.preconditions"]
 }
 ```
 
@@ -181,6 +181,9 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
       - Every approval carries `grant`.
       - `request.terminal_escaped` tells escaped control characters from the same text sent literally.
       - `tool_approval_decide` accepts `exact_id`.
+    - `"project.init_options"`: `project.init` resolves built-in harness names (`"claude"`, `"codex"`, `"acp"`) identically to `se init`, and accepts additive optional fields `profile` (per-agent permission profile without mutating home `[providers.*].profile` defaults), `external` (marks the initial agent eligible for owner-approved external seats), and `no_provider_mcp` (skips provider MCP setup in `se init`).
+    - `"agent.external_config"`: `config.set` and `config.get` accept `agent.<AGENT>.external` (`"true"` / `"false"`, Owner-only).
+    - `"session.preconditions"`: Optimistic-concurrency preconditions are enforced on `agent.stop` (`expected_session_id`), `agent.launch` (`expected_harness`, `expected_model`, `expected_profile`), and external `session_activity` and `mail_wait` (`session_id`), refusing mismatches with `code = "state-conflict"`.
 
 ---
 
@@ -220,9 +223,10 @@ After `ServerHello`, the connection enters a sequential request/response loop (o
       2. Send `claim_open` to read back `{ "claim_id", "project_id", "agent_id", "agent_name", "scope", "peer_executable", "peer_image_sha256", "expires_at_us" }`, then park on `claim_wait` with that `claim_id` on the same connection.
       3. Out of band, the Owner inspects pending claims with `se external list` (which shows `peer_executable` and `peer_image_sha256` hex) and runs `se external approve <claim_id>` (or the agent name). The installed `se mcp --as <name>` bridge sends this same Owner `approve` for its own claim on a separate `owner_proof` connection unless started with `--require-approval`, so it binds only when the host's Owner checks pass. Any approval first waits up to 5 seconds for the agent's current external seat to retire, so a restarted bridge supersedes its disconnecting predecessor; a seat that stays connected is refused, never replaced. Approval pins `peer_image_sha256` (and observed executable metadata) onto the active lease, returns them in `se.external-approve/v1`, and delivers the `sext1.<hex>` capability exclusively over the parked `claim_wait` connection. Keeping that witness connection open keeps the lease alive; closing it revokes the lease.
       4. The harness opens `external_session` connections presenting that capability for every operation a launched agent may run (Owner operations are refused, and each operation's own grant and control checks apply), `external.mail_wait`, `external.session_activity`, and `events.subscribe`. Every admission verifies same OS principal and exact `peer_image_sha256 == active_lease.peer_image_sha256` against the connection's handshake `PeerProof` (re-verified against the live mapped image on Linux/Windows—or the legacy pathname-based matching-digest check on macOS—on every new connection).
-    - `session_activity`: `{ "op": "session_activity", "project": ProjectId | null, "agent": String | null, "state": "busy" | "idle" }`. An `external_session` connection reports for its own seat and must leave `agent` null; an `owner_proof` connection names an active external seat in `agent`. Managed `session` credentials are refused. Output schema `se.session-activity/v1`: `{ "project_id", "agent_id", "session_id", "state", "turn_ended" }`. The state lives on the seat's active lease and is cleared when that lease is revoked, replaced, disconnected or expires, or the host restarts.
-    - `mail_wait` with a reported turn state: while the seat is `busy`, the wait holds new mail; a timeout returns `status: "busy"` with the held IDs and the request's exact `after` cursor (the live cursor when `after` was omitted). After `idle` ends a busy turn, the next wait re-reads unread mail: if none remains it keeps waiting, otherwise it returns `status: "messages"` with up to 32 unread IDs (`complete: false` when more remain) even if the cursor equals `after`. The host checks `after` against this seat's mail scope and refuses, rather than replaces, a token that is malformed, bound to another store, incarnation, recipient, scope or purpose, or beyond the store head. The check binds the cursor's scope, not its position: an edited position inside the same scope still decodes, and only changes which of this seat's own messages count as fresh.
-    - `mail_wait` from an `owner_proof` connection naming a seat in `agent` that has no live lease waits on that seat's inbox directly: no turn state applies, it returns fresh unread mail like an untracked seat, and its output omits `session_id`.
+    - `session_activity`: `{ "op": "session_activity", "project": ProjectId | null, "agent": String | null, "session_id": SessionId | null, "state": "busy" | "idle" }`. An `external_session` connection reports for its own seat and must leave `agent` null; an `owner_proof` connection names an active external seat in `agent`. Managed `session` credentials are refused. When `session_id` is supplied (requires `session.preconditions`; omit on older hosts), the host verifies the active external lease's `session_id` matches. `owner_proof` callers pinning a mismatched or missing/ended lease receive `code = "state-conflict"`; `external_session` callers pinning a mismatched live lease receive `code = "state-conflict"`, while `external_session` callers whose lease already ended receive `code = "capability-invalid"` because credential admission runs first. Output schema `se.session-activity/v1`: `{ "project_id", "agent_id", "session_id", "state", "turn_ended" }`. The state lives on the seat's active lease and is cleared when that lease is revoked, replaced, disconnected or expires, or the host restarts.
+    - `mail_wait` with a reported turn state: `{ "op": "mail_wait", "project": ProjectId | null, "agent": String | null, "session_id": SessionId | null, "after": String | null, "timeout_ms": u64 | null }`. While the seat is `busy`, the wait holds new mail; a timeout returns `status: "busy"` with the held IDs and the request's exact `after` cursor (the live cursor when `after` was omitted). After `idle` ends a busy turn, the next wait re-reads unread mail: if none remains it keeps waiting, otherwise it returns `status: "messages"` with up to 32 unread IDs (`complete: false` when more remain) even if the cursor equals `after`. The host checks `after` against this seat's mail scope and refuses, rather than replaces, a token that is malformed, bound to another store, incarnation, recipient, scope or purpose, or beyond the store head. The check binds the cursor's scope, not its position: an edited position inside the same scope still decodes, and only changes which of this seat's own messages count as fresh.
+    - `mail_wait` with `session_id` (requires `session.preconditions`; omit on older hosts): verifies the bound `external_session` / `session` credential or the Owner-targeted active external lease matches `session_id`. When `session_id` is supplied by an `owner_proof` caller and no matching live external lease exists, the host refuses with `code = "state-conflict"` and never falls through to seat-only inbox waiting. For `external_session` callers whose lease has already ended, credential admission runs first and returns `code = "capability-invalid"`.
+    - `mail_wait` from an `owner_proof` connection naming a seat in `agent` without `session_id` when no live lease exists waits on that seat's inbox directly: no turn state applies, it returns fresh unread mail like an untracked seat, and its output omits `session_id`.
   - `"subscribe"`: Cursor-resumable push event stream (`SubscribeRequest`, see Section 5).
   - `"adopt"` / `"hook"` / `"remote_owner"`: Specialized CLI/hook/remote control requests.
 
@@ -460,5 +464,36 @@ The output schema is `se.approval-list/v1`:
 The output schema is `se.approval-decide/v1`: `{ "approval": { ... }, "decision": "approved" | "denied" }`. `approval` has the list entry's shape, `grant` included, without `request`.
 
 **One decision per approval:** these requests take no idempotency key. The first decision claims the approval. A second one, while the first is being delivered or after it is settled, is refused with `usage-invalid-value` and never reaches the harness. So is a decision for a request the harness no longer holds exactly as it was shown. After an uncertain reply, list again: an approval that is gone was settled, or its session ended; one still listed can be decided again.
+
+### Project initialization options & external agent config
+
+Check for `"project.init_options"` before sending the additive `project.init` fields below, and `"agent.external_config"` before sending `agent.<AGENT>.external` to `config.set` / `config.get` (older hosts enforce `deny_unknown_fields` and reject unknown config keys).
+
+- **`project.init` (`project.init_options`):**
+  - `harness`: built-in names (`"claude"`, `"codex"`, `"acp"`) are normalized through harness selection before checking existing agents or creating the initial agent, matching `se init`. Conflicting `provider` and `harness` pairs refuse cleanly.
+  - `profile` *(optional `String`)*: sets the initial agent's permission profile alone without changing `[providers.*].profile` defaults in `config.toml` or emitting warnings for other agents. Passing both `preset` and `profile` with different values refuses with `usage-invalid-value`. Custom non-preset bypass profiles still require verified human-terminal presence.
+  - `external` *(optional `bool`, default `false`)*: marks a newly created initial agent eligible for owner-approved external seat leases. Re-running `project.init` with `external: true` against an existing non-external agent refuses with guidance to run `se config set agent.<name>.external true`.
+  - `no_provider_mcp` *(optional `bool`, default `false`)*: instructs the `se init` CLI to skip `claude mcp add` / `codex mcp add`.
+- **`config.set` / `config.get agent.<AGENT>.external` (`agent.external_config`):**
+  - Owner-only (`OwnerRequired` for any managed agent, even on its own record).
+  - `config.set` accepts `"true"` or `"false"`, updates `profile.external` atomically inside `ProfileSaved` while preserving all other profile fields, revision checks, and idempotent replay.
+  - Setting `agent.<AGENT>.external` to `"false"` disables future external claims without revoking an already-active external seat (revoke active seats explicitly with `external.revoke`; Owner `session_activity` and `mail_wait` also require the agent to remain external-eligible).
+  - `config.get` returns a JSON boolean (`true` or `false`).
+
+### Optimistic-concurrency preconditions (`session.preconditions`)
+
+Check for `"session.preconditions"` before sending any of the optional precondition fields below; omit them when talking to older hosts. Every precondition mismatch refuses with `code = "state-conflict"` without mutating state or stopping/launching processes.
+
+- **`agent.stop` (`expected_session_id: SessionId | null`):**
+  - Valid only for single-agent stops (refused when `all: true`).
+  - Enforced inside supervised host stop execution (after same-key idempotent receipt replay) and re-checked before signaling or retiring any job.
+  - Refuses with `state-conflict` if any live session or process differs from `expected_session_id`, or if nothing is live and the agent's latest recorded session is absent or differs. If `expected_session_id` matches the agent's latest already-ended session with nothing newer live, returns the normal `already-stopped` receipt.
+- **`agent.launch` (`expected_harness`, `expected_model`, `expected_profile` — all optional `String | null`):**
+  - Checked against the saved agent profile inside the authoritative planning snapshot (covering both initial launch and takeover replan). With `force: true`, preconditions are checked before stopping the live session and re-checked on replan, so settings changed mid-takeover after the old session stops can refuse the replacement.
+  - `expected_harness`: matches the saved `(provider, harness)` (for example `"claude"`, `"codex"`, `"acp"`, or a named ACP harness such as `"opencode"`).
+  - `expected_model`: `""` (empty string) matches an unset saved model (`null`); any non-empty string matches the exact saved `profile.model`.
+  - `expected_profile`: matches the exact saved `profile.named_profile`.
+- **External `session_activity` and `mail_wait` (`session_id: SessionId | null`):**
+  - Enforced as described under Section 4 above: `owner_proof` callers pinning a missing or ended lease receive `state-conflict`, while `external_session` credential callers whose lease ended receive `capability-invalid` (credential admission runs first).
 
 See [docs/OPS.md](OPS.md) for the complete operation inventory and [docs/USING.md](USING.md) for external seat workflows (`se agent add <name> --external`, `se external approve`, `se msg wait`).

@@ -246,8 +246,8 @@ impl HostedRouter {
                 RoutedCall::Deferred { admitted, hook } => (*admitted, hook.map(|hook| *hook)),
             };
             if matches!(
-                &admitted.input,
-                HostedInput::Operation(se_core::ops::AnyOp::ClientWatch(_))
+                admitted.input.as_op(),
+                Some(se_core::ops::AnyOp::ClientWatch(_))
             ) {
                 return super::local_client::watch(self, admitted, deadline).await;
             }

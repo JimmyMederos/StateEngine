@@ -36,6 +36,15 @@ pub struct AgentLaunch {
     /// target must be inspected again instead of stopping a newer session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_selection: Option<ForceSelection>,
+    /// Refuse the launch with `state-conflict` unless the saved agent's harness matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_harness: Option<String>,
+    /// Refuse the launch with `state-conflict` unless the saved agent's model matches (`""` matches no saved model override).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_model: Option<String>,
+    /// Refuse the launch with `state-conflict` unless the saved agent's permission profile matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_profile: Option<String>,
     pub idempotency_key: IdempotencyKey,
     /// Only the core's decoded CLI selection layer supplies these values.
     #[serde(skip)]
@@ -58,6 +67,15 @@ fn headless() -> bool {
 fn no_override(value: &bool) -> bool {
     !value
 }
+fn expected_launch_conflict(field: &str, reason: &str) -> se_types::SeError {
+    se_types::SeError::new(se_types::Detail::StateConflict(
+        se_types::details::StateConflict {
+            subject: format!("agent.launch ({field})"),
+            reason: reason.into(),
+            next_step: "Inspect the agent with `agent.show` or `agent.list` to review its current harness, model, and profile before launching.".into(),
+        },
+    ))
+}
 pub use se_store::{
     ATTENDED_RECONNECT_FAILED, ATTENDED_SETUP_EXPIRED, expired_attended_setup,
     retryable_attended_setup,
@@ -77,6 +95,61 @@ impl AgentLaunch {
             return Err(se_types::SeError::invalid(
                 "protocol launch mode",
                 "headless launch with --detach, or --force for a forced headless relaunch",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enforce optimistic-concurrency settings preconditions against the saved agent profile.
+    pub(crate) fn check_expected_settings(
+        &self,
+        profile: &se_store::Profile,
+        provider: Provider,
+        configuration: &se_config::config_policy::ConfigFile,
+    ) -> Result<()> {
+        if let Some(expected) = self.expected_harness.as_deref() {
+            let matches =
+                match crate::harness_selection::resolve(configuration, None, Some(expected)) {
+                    Ok(binding) => {
+                        binding.provider == provider && binding.harness == profile.harness
+                    }
+                    Err(_) => {
+                        if let Some(expected_provider) =
+                            Provider::from_id(expected).filter(|p| p.registration().selectable)
+                        {
+                            expected_provider == provider && profile.harness.is_none()
+                        } else {
+                            provider == Provider::Acp
+                                && profile.harness.as_deref() == Some(expected)
+                        }
+                    }
+                };
+            if !matches {
+                return Err(expected_launch_conflict(
+                    "expected_harness",
+                    "the saved agent's harness differs from expected_harness",
+                ));
+            }
+        }
+        if let Some(expected) = self.expected_model.as_deref() {
+            let matches = if expected.is_empty() {
+                profile.model.is_none()
+            } else {
+                profile.model.as_deref() == Some(expected)
+            };
+            if !matches {
+                return Err(expected_launch_conflict(
+                    "expected_model",
+                    "the saved agent's model differs from expected_model",
+                ));
+            }
+        }
+        if let Some(expected) = self.expected_profile.as_deref()
+            && profile.named_profile != expected
+        {
+            return Err(expected_launch_conflict(
+                "expected_profile",
+                "the saved agent's permission profile differs from expected_profile",
             ));
         }
         Ok(())
@@ -196,6 +269,27 @@ impl Validate for AgentLaunch {
         }
         if let Some(value) = &self.task {
             bounded("task", value, 16 * 1024, true)?;
+        }
+        if let Some(value) = &self.expected_harness {
+            se_config::config_policy::harness::validate_name(value)?;
+        }
+        if let Some(value) = &self.expected_model {
+            bounded("expected_model", value, 256, true)?;
+            if value.chars().any(char::is_control) {
+                return Err(se_types::SeError::invalid(
+                    "expected_model",
+                    "model name without control characters",
+                ));
+            }
+        }
+        if let Some(value) = &self.expected_profile {
+            bounded("expected_profile", value, 64, false)?;
+            if value.chars().any(char::is_control) {
+                return Err(se_types::SeError::invalid(
+                    "expected_profile",
+                    "profile name without control characters",
+                ));
+            }
         }
         if let Some(value) = &self.owner_agent {
             bounded("agent selector", value, 512, false)?;

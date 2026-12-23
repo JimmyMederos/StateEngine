@@ -23,6 +23,7 @@ fn delegation_and_network_need_the_owner_and_bypass_keeps_the_terminal() -> Chec
         ("agent.main.model", ConfigKeyAuthority::AnyCaller),
         ("agent.main.reasoning_effort", ConfigKeyAuthority::AnyCaller),
         ("agent.main.can-create", ConfigKeyAuthority::Owner),
+        ("agent.main.external", ConfigKeyAuthority::Owner),
         ("delegation.allow", ConfigKeyAuthority::Owner),
         ("delegation.remote_allow", ConfigKeyAuthority::Owner),
         ("delegation.max_preset", ConfigKeyAuthority::Owner),

@@ -6,6 +6,7 @@ pub(super) fn initial_agent(
     lease: &DirectLease,
     admission: &Admission,
     configuration: &se_config::config_policy::ConfigFile,
+    human_only: bool,
 ) -> Result<(AgentRow, bool, bool)> {
     let mut snap = super::super::select::open_snapshot(store, admission)?;
     let found = project::find_saved_agent(&mut snap, &input.agent);
@@ -15,6 +16,7 @@ pub(super) fn initial_agent(
         None => match run_direct(
             project::initial_agent_op(input)?,
             "setup creates a safe saved identity without claiming human presence",
+            human_only,
             store,
             lease,
             admission,
@@ -35,7 +37,8 @@ pub(super) fn initial_agent(
     let mut row = read_saved_agent(store, admission, &agent)?;
     project::verify_saved_agent(&row, input)?;
     let mut profile_updated = false;
-    let needs_sync = if !created && let Some(preset) = input.preset {
+    let target_profile = input.requested_profile();
+    let needs_sync = if !created && let Some(target_profile) = target_profile {
         let mut snap = super::super::select::open_snapshot(store, admission)?;
         let res = project::agent_profile_needs_sync(
             &mut Cx {
@@ -44,18 +47,19 @@ pub(super) fn initial_agent(
             },
             configuration,
             &row,
-            preset,
+            target_profile,
         );
         execute::finish_read(res, snap.close().map_err(|e| store_error(&e)))?
     } else {
         false
     };
-    if let Some(preset) = input.preset
+    if let Some(target_profile) = target_profile
         && needs_sync
     {
         match run_direct(
-            project::initial_agent_profile_op(&agent, input, preset)?,
+            project::initial_agent_profile_op(&agent, input, target_profile)?,
             "setup updates a safe preset profile without claiming human presence",
+            human_only,
             store,
             lease,
             admission,
@@ -92,19 +96,25 @@ fn read_saved_agent(
 fn run_direct(
     op: AnyOp,
     reason: &str,
+    human_only: bool,
     store: &mut SqliteDirect,
     lease: &DirectLease,
     admission: &Admission,
     configuration: &se_config::config_policy::ConfigFile,
 ) -> Result<AnyOutput> {
     let kernel = Kernel::new(execute::facts()?)?.with_configuration(configuration.clone())?;
+    let terminal = if human_only {
+        se_core::admission::HumanTerminal::OutsideAgentTree
+    } else {
+        se_core::admission::HumanTerminal::Refused {
+            reason: reason.into(),
+        }
+    };
     match crate::route::direct::execute(
         store,
         lease,
         admission,
-        &se_core::admission::HumanTerminal::Refused {
-            reason: reason.into(),
-        },
+        &terminal,
         &kernel,
         op,
         &CliSelections::default(),

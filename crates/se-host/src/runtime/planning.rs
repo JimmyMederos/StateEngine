@@ -49,28 +49,27 @@ impl Planner {
                     "this exact context's committed generation",
                 ));
             }
-            let deadline = if let HostedInput::Operation(se_core::ops::AnyOp::AtlasAugment(input)) =
-                &call.input
-            {
-                match input
-                    .deadline
-                    .and_then(|end| end.checked_duration_since(std::time::Instant::now()))
-                    .filter(|remaining| !remaining.is_zero())
-                {
-                    Some(remaining) => deadline.stage(remaining)?,
-                    None => return Ok(None),
-                }
-            } else {
-                deadline
-            };
+            let deadline =
+                if let Some(se_core::ops::AnyOp::AtlasAugment(input)) = call.input.as_op() {
+                    match input
+                        .deadline
+                        .and_then(|end| end.checked_duration_since(std::time::Instant::now()))
+                        .filter(|remaining| !remaining.is_zero())
+                    {
+                        Some(remaining) => deadline.stage(remaining)?,
+                        None => return Ok(None),
+                    }
+                } else {
+                    deadline
+                };
             deadline.remaining()?;
-            let needs_atlas = matches!(&call.input, HostedInput::Operation(operation)
+            let needs_atlas = matches!(call.input.as_op(), Some(operation)
                 if operation.atlas_options().is_some() || matches!(operation,
                     se_core::ops::AnyOp::AtlasAugment(_) | se_core::ops::AnyOp::Resume(_) | se_core::ops::AnyOp::SessionContext(_)));
             let ticket = if needs_atlas {
                 match self.ticket {
                     Ok(ticket) => ticket,
-                    Err(error) if matches!(&call.input, HostedInput::Operation(op) if op.atlas_options().is_some()) =>
+                    Err(error) if matches!(call.input.as_op(), Some(op) if op.atlas_options().is_some()) =>
                     {
                         return Err(error);
                     }

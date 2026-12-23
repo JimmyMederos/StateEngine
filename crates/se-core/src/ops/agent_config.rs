@@ -20,13 +20,14 @@ pub(crate) enum Field {
     Model,
     Profile,
     CanCreate,
+    External,
     ProviderSetting(&'static str),
 }
 impl Field {
     pub(crate) fn default_value(self) -> Option<Value> {
         match self {
             Self::CanCreate => Some(Value::Bool(false)),
-            Self::Model | Self::Profile | Self::ProviderSetting(_) => None,
+            Self::Model | Self::Profile | Self::External | Self::ProviderSetting(_) => None,
         }
     }
     pub(crate) fn parse(key: &str) -> Result<(&str, Self)> {
@@ -56,13 +57,14 @@ impl Field {
             .strip_prefix("agent.")
             .and_then(|key| key.rsplit_once('.'))
             .filter(|(selector, _)| !selector.is_empty())
-            .ok_or_else(|| invalid_key("agent.<AGENT>.model, .profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window"))?;
+            .ok_or_else(|| invalid_key("agent.<AGENT>.model, .profile, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window"))?;
         Ok((
             selector,
             match field {
                 "model" => Self::Model,
                 "profile" => Self::Profile,
                 "can-create" => Self::CanCreate,
+                "external" => Self::External,
                 "model_provider" => Self::ProviderSetting("model_provider"),
                 "base_url" => Self::ProviderSetting("base_url"),
                 "wire_api" => Self::ProviderSetting("wire_api"),
@@ -70,7 +72,7 @@ impl Field {
                 "context_window" => Self::ProviderSetting("context_window"),
                 _ => {
                     return Err(invalid_key(
-                        "agent.<AGENT>.model, .profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window",
+                        "agent.<AGENT>.model, .profile, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window",
                     ));
                 }
             },
@@ -95,6 +97,9 @@ impl Field {
             (Self::Profile, EventBody::ProfileSaved { profile, .. }) => {
                 Ok(Value::String(profile.named_profile.clone()))
             }
+            (Self::External, EventBody::ProfileSaved { profile, .. }) => {
+                Ok(Value::Bool(profile.external))
+            }
             (Self::CanCreate, EventBody::GrantRecorded { active, .. }) => Ok(Value::Bool(*active)),
             _ => Err(scope::unreadable(
                 "saved agent setting",
@@ -108,7 +113,7 @@ impl Field {
         cx: &mut Cx<'_, R>,
     ) -> Result<Read<ProjectionRecord>> {
         match self {
-            Self::Model | Self::Profile | Self::ProviderSetting(_) => {
+            Self::Model | Self::Profile | Self::External | Self::ProviderSetting(_) => {
                 cx.read.profile(agent.clone())
             }
             Self::CanCreate => cx.read.grant(
@@ -249,7 +254,7 @@ pub fn set<R: Snapshot>(
             },
             expected,
         },
-        Field::Model | Field::Profile | Field::ProviderSetting(_) => {
+        Field::Model | Field::Profile | Field::External | Field::ProviderSetting(_) => {
             profile_body(field, record, agent, &input.value, expected, configuration)?
         }
     };
@@ -275,17 +280,21 @@ pub fn set<R: Snapshot>(
     ))
 }
 
+/// Whether `name` refers to a custom non-preset sandbox-bypassing profile,
+/// which needs the owner at a human terminal.
+pub fn profile_is_custom_bypass(name: &str, configuration: Option<&ConfigFile>) -> bool {
+    configuration.is_none_or(|c| {
+        c.profiles.get(name).is_some_and(|p| {
+            p.bypass
+                && !(name == "full" && p.preset == Some(se_config::config_policy::Preset::Full))
+        })
+    })
+}
+
 /// Whether this call saves a custom non-preset sandbox-bypassing profile,
 /// which needs the owner at a human terminal whichever caller the key itself admits.
 pub(crate) fn selects_bypass(input: &ConfigSet, configuration: Option<&ConfigFile>) -> bool {
-    input.key.ends_with(".profile")
-        && configuration.is_none_or(|c| {
-            c.profiles.get(&input.value).is_some_and(|p| {
-                p.bypass
-                    && !(input.value == "full"
-                        && p.preset == Some(se_config::config_policy::Preset::Full))
-            })
-        })
+    input.key.ends_with(".profile") && profile_is_custom_bypass(&input.value, configuration)
 }
 
 fn profile_body(
@@ -314,6 +323,12 @@ fn profile_body(
             super::inputs::bounded("model", value, 256, false)?;
             Some(value.to_owned())
         }
+    } else if matches!(field, Field::External) {
+        profile.external = match value {
+            "true" => true,
+            "false" => false,
+            _ => return Err(SeError::invalid("external", "true or false")),
+        };
     } else if let Field::ProviderSetting(field) = field {
         // An explicit update supersedes the legacy saved effort, including null.
         if field == "reasoning_effort" {

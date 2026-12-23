@@ -2,11 +2,11 @@
 #[cfg(feature = "listener")]
 pub(crate) use super::config_reload::LiveConfig;
 #[cfg(feature = "listener")]
-use super::publish::{load_observed_config, publish_bytes};
+use super::publish::{open_observed_config, publish_bytes, reload_live, run_live_config};
 #[cfg(feature = "listener")]
 use crate::client::lease::Deadline;
 #[cfg(feature = "listener")]
-use crate::runtime::{BlockingClass, ExecutedCall, ExecutionContext, HostedInput};
+use crate::runtime::{ExecutedCall, ExecutionContext, HostedInput};
 #[cfg(feature = "listener")]
 use se_config::config_policy::harness::{Driver, PermissionChoice};
 use se_config::config_policy::{ConfigFile, harness::HarnessDescriptor};
@@ -28,11 +28,9 @@ use std::{
 #[cfg(feature = "listener")]
 pub(crate) fn needs_reload(input: &HostedInput, admission: &Admission) -> bool {
     let owner = matches!(admission.actor, Actor::Human(_)) && admission.session.is_none();
-    match input {
-        HostedInput::Operation(se_core::ops::AnyOp::AgentCreate(op)) => {
-            owner && op.harness.is_some()
-        }
-        HostedInput::Operation(se_core::ops::AnyOp::DelegateStart(op)) => {
+    match input.as_op() {
+        Some(se_core::ops::AnyOp::AgentCreate(op)) => owner && op.harness.is_some(),
+        Some(se_core::ops::AnyOp::DelegateStart(op)) => {
             op.harness.is_some() && (owner || matches!(admission.actor, Actor::Agent(_)))
         }
         _ => false,
@@ -40,13 +38,18 @@ pub(crate) fn needs_reload(input: &HostedInput, admission: &Admission) -> bool {
 }
 
 #[cfg(feature = "listener")]
+fn owner_required(op: &'static str) -> SeError {
+    SeError::new(Detail::OwnerRequired(se_types::details::OwnerRequired {
+        op: op.into(),
+    }))
+}
+
+#[cfg(feature = "listener")]
 pub(crate) fn require_owner(admission: &Admission, op: &'static str) -> Result<()> {
     if matches!(&admission.actor, Actor::Human(_)) && admission.session.is_none() {
         return Ok(());
     }
-    Err(SeError::new(Detail::OwnerRequired(
-        se_types::details::OwnerRequired { op: op.into() },
-    )))
+    Err(owner_required(op))
 }
 
 /// Prepare a catalog preset into an in-memory `ConfigFile`.
@@ -240,23 +243,12 @@ pub(crate) async fn execute_harness_add(
 ) -> Result<ExecutedCall> {
     require_owner(admission, "harness.add")?;
     if admission.scope != Scope::Registry {
-        return Err(SeError::new(Detail::OwnerRequired(
-            se_types::details::OwnerRequired {
-                op: "harness.add".into(),
-            },
-        )));
+        return Err(owner_required("harness.add"));
     }
-    let (state_dir, live, custody) = (
-        context.state_directory.clone(),
-        context.live_config.clone(),
-        context.custody.get().cloned(),
-    );
-    let output = context
-        .blocking
-        .run(BlockingClass::Foreground, deadline, move || {
-            add_harness_blocking(&state_dir, &live, custody.as_deref(), input)
-        })
-        .await?;
+    let output = run_live_config(context, deadline, move |state_dir, live, custody| {
+        add_harness_blocking(state_dir, live, custody, input)
+    })
+    .await?;
     Ok(ExecutedCall {
         host_phases: Default::default(),
         output: output.into(),
@@ -276,25 +268,18 @@ pub(crate) async fn ensure_harness_for_owner(
     deadline: &Deadline,
 ) -> Result<ConfigFile> {
     require_owner(admission, "harness.reload")?;
-    let (state_dir, live, custody, name) = (
-        context.state_directory.clone(),
-        context.live_config.clone(),
-        context.custody.get().cloned(),
-        harness.to_owned(),
-    );
-    context
-        .blocking
-        .run(BlockingClass::Foreground, deadline, move || {
-            ensure_harness_blocking(
-                &state_dir,
-                &live,
-                custody.as_deref(),
-                provider,
-                &name,
-                HarnessCaller::Owner,
-            )
-        })
-        .await
+    let name = harness.to_owned();
+    run_live_config(context, deadline, move |state_dir, live, custody| {
+        ensure_harness_blocking(
+            state_dir,
+            live,
+            custody,
+            provider,
+            &name,
+            HarnessCaller::Owner,
+        )
+    })
+    .await
 }
 
 /// Prepare a catalog harness for an agent whose create grant and `[delegation].allow`
@@ -315,36 +300,27 @@ pub(crate) async fn ensure_harness_for_agent(
     deadline: &Deadline,
 ) -> Result<ConfigFile> {
     if !matches!(admission.actor, Actor::Agent(_)) {
-        return Err(SeError::new(Detail::OwnerRequired(
-            se_types::details::OwnerRequired {
-                op: "delegate.start".into(),
-            },
-        )));
+        return Err(owner_required("delegate.start"));
     }
-    let (state_dir, live, custody, name, parent, requested) = (
-        context.state_directory.clone(),
-        context.live_config.clone(),
-        context.custody.get().cloned(),
+    let (name, parent, requested) = (
         harness.to_owned(),
         target.parent_profile.clone(),
         target.requested_profile.map(str::to_owned),
     );
-    context
-        .blocking
-        .run(BlockingClass::Foreground, deadline, move || {
-            ensure_harness_blocking(
-                &state_dir,
-                &live,
-                custody.as_deref(),
-                provider,
-                &name,
-                HarnessCaller::Agent {
-                    parent: &parent,
-                    requested: requested.as_deref(),
-                },
-            )
-        })
-        .await
+    run_live_config(context, deadline, move |state_dir, live, custody| {
+        ensure_harness_blocking(
+            state_dir,
+            live,
+            custody,
+            provider,
+            &name,
+            HarnessCaller::Agent {
+                parent: &parent,
+                requested: requested.as_deref(),
+            },
+        )
+    })
+    .await
 }
 
 #[cfg(feature = "listener")]
@@ -356,12 +332,8 @@ fn add_harness_blocking(
 ) -> Result<HarnessAddOutput> {
     input.validate()?;
     let _guard = live.lock_write()?;
-    let path = live
-        .file()?
-        .unwrap_or_else(|| state_dir.join("config.toml"));
-    let mut pin = se_proc::OwnedFile::open(&path)
-        .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
-    let (observed, prior) = load_observed_config(&mut pin)?;
+    let (path, pin, observed, prior) =
+        open_observed_config(state_dir, live, "harness configuration")?;
     if observed.harnesses.contains_key(&input.name) {
         return Err(SeError::invalid(
             "harness name",
@@ -422,10 +394,7 @@ fn add_harness_blocking(
         ));
     }
     publish_bytes(state_dir, &path, pin, prior.as_deref(), bytes.as_bytes())?;
-    if let Some(custody) = custody {
-        custody.reload_configuration(updated.clone())?;
-    }
-    live.replace(updated)?;
+    reload_live(live, custody, updated, None)?;
     Ok(HarnessAddOutput {
         name: input.name,
         command: input.command,
@@ -460,17 +429,10 @@ fn ensure_harness_blocking(
     {
         return Ok(current);
     }
-    let path = live
-        .file()?
-        .unwrap_or_else(|| state_dir.join("config.toml"));
-    let mut pin = se_proc::OwnedFile::open(&path)
-        .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
-    let (observed, prior) = load_observed_config(&mut pin)?;
+    let (path, pin, observed, prior) =
+        open_observed_config(state_dir, live, "harness configuration")?;
     if observed.harnesses.contains_key(harness) {
-        if let Some(custody) = custody {
-            custody.reload_configuration(observed.clone())?;
-        }
-        live.replace(observed.clone())?;
+        reload_live(live, custody, observed.clone(), None)?;
         return Ok(observed);
     }
     if let HarnessCaller::Agent { parent, requested } = caller
@@ -493,10 +455,12 @@ fn ensure_harness_blocking(
         .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
     parsed.validate()?;
     publish_bytes(state_dir, &path, pin, prior.as_deref(), bytes.as_bytes())?;
-    if let Some(custody) = custody {
-        custody.reload_configuration(parsed.clone())?;
-    }
-    live.replace_published(parsed.clone(), path.clone(), bytes.as_bytes())?;
+    reload_live(
+        live,
+        custody,
+        parsed.clone(),
+        Some((path, bytes.as_bytes())),
+    )?;
     Ok(parsed)
 }
 
@@ -659,17 +623,8 @@ fn resolve_command(_: &ConfigFile, _: &str, _: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(
-    feature = "listener",
-    any(target_os = "linux", target_os = "macos", windows)
-))]
-fn probe_provider(
-    configuration: &ConfigFile,
-    provider: Provider,
-    config_file: Option<&Path>,
-    harness: Option<&str>,
-) -> (HarnessAvailability, Option<String>, Option<String>) {
-    match crate::resolve_provider_executable(configuration, provider, config_file, harness) {
+fn probe_outcome(result: Result<PathBuf>) -> (HarnessAvailability, Option<String>, Option<String>) {
+    match result {
         Ok(path) => (
             HarnessAvailability::Available,
             Some(path.display().to_string()),
@@ -684,6 +639,24 @@ fn probe_provider(
             Some(e.body.message()),
         ),
     }
+}
+
+#[cfg(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+fn probe_provider(
+    configuration: &ConfigFile,
+    provider: Provider,
+    config_file: Option<&Path>,
+    harness: Option<&str>,
+) -> (HarnessAvailability, Option<String>, Option<String>) {
+    probe_outcome(crate::resolve_provider_executable(
+        configuration,
+        provider,
+        config_file,
+        harness,
+    ))
 }
 
 #[cfg(not(all(
@@ -711,21 +684,7 @@ fn probe_preset(
     let mut temp = base.clone();
     temp.harnesses
         .insert(name.into(), preset.descriptor.clone());
-    match resolve_preset(&temp, name, preset, None) {
-        Ok((exe, _)) => (
-            HarnessAvailability::Available,
-            Some(exe.display().to_string()),
-            None,
-        ),
-        Err(e) if matches!(e.body.detail(), Detail::ProviderCliNotFound(_)) => {
-            (HarnessAvailability::NotFound, None, Some(e.body.message()))
-        }
-        Err(e) => (
-            HarnessAvailability::Unavailable,
-            None,
-            Some(e.body.message()),
-        ),
-    }
+    probe_outcome(resolve_preset(&temp, name, preset, None).map(|(exe, _)| exe))
 }
 
 fn descriptor_identity(descriptor: &HarnessDescriptor) -> Result<serde_json::Value> {

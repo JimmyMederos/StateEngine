@@ -311,6 +311,9 @@ fn input_command_project(name: &str, c: Command) -> Command {
             )
             .arg(value("model").help("Model for the first agent"))
             .arg(value("preset").value_parser(["locked", "default", "full"]).help("What headless agents may do unattended (defaults to full on a new home): full (full access), default (workspace/auto mode; outside edits ask approval), or locked (read and search only)"))
+            .arg(value("profile").help("Named permission profile for the first agent only (does not change home defaults)"))
+            .arg(toggle("external").help("Mark the first agent eligible for owner-approved external seat leases"))
+            .arg(toggle("no_provider_mcp").long("no-provider-mcp").help("Skip configuring provider MCP settings (claude mcp add / codex mcp add)"))
             .arg(toggle("launch").hide(true))
             .arg(toggle("adopt").help("Capture sessions started directly in Claude Code or Codex")),
         "project.move" => c.arg(
@@ -349,7 +352,8 @@ fn input_command_agent(name: &str, c: Command) -> Command {
         "agent.stop" => c
             .arg(positional("agent", 1, false).conflicts_with("all").help("Saved agent name or ID to stop"))
             .arg(toggle("all").conflicts_with("release").help("Stop every running agent in this project"))
-            .arg(toggle("release").help("Also release the stopped agent's reserved resources; one target only")),
+            .arg(toggle("release").help("Also release the stopped agent's reserved resources; one target only"))
+            .arg(value("expected_session").long("expected-session").conflicts_with("all").help("Refuse with state-conflict unless this exact session is the target's session")),
         "agent.wake" => c.arg(
             positional("agent", 1, true).help("Running saved agent whose pending mail to offer"),
         ),
@@ -506,15 +510,15 @@ fn input_command_store(name: &str, c: Command) -> Command {
 fn input_command_config(name: &str, c: Command) -> Command {
     match name {
         "config.get" => c
-            .arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, .profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or delegation.allow, .remote_allow, .max_preset, .max_active_per_parent, .ttl_seconds, .max_depth or .allow_captain_owner_profiles"))
+            .arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, .profile, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or delegation.allow, .remote_allow, .max_preset, .max_active_per_parent, .ttl_seconds, .max_depth or .allow_captain_owner_profiles"))
             .arg(toggle("origin").help("Report where the value comes from")),
         "config.list" => c
             .arg(toggle("origin").help("Report where the settings come from"))
             .arg(value("limit").default_value("100").help("Maximum settings rows in this page"))
             .arg(value("cursor").help("Cursor from a previous page of this same read")),
         "config.set" => {
-            c.arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, agent.<AGENT>.profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or, Owner only, delegation.allow, delegation.remote_allow or delegation.max_preset in config.toml. Edit permission profiles directly in your state home's config.toml."))
-                .arg(positional("setting_value", 2, true).help("Model/provider/endpoint/effort string, positive context token count, null to inherit, an existing permission profile, or true/false for can-create. delegation.allow/remote_allow: comma-separated PROVIDER or PROVIDER:PROFILE entries (such as claude,codex:worker) replacing the list, or none to clear; delegation.max_preset: locked, default, full or none"))
+            c.arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, agent.<AGENT>.profile, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or, Owner only, delegation.allow, delegation.remote_allow or delegation.max_preset in config.toml. Edit permission profiles directly in your state home's config.toml."))
+                .arg(positional("setting_value", 2, true).help("Model/provider/endpoint/effort string, positive context token count, null to inherit, an existing permission profile, or true/false for can-create or external. delegation.allow/remote_allow: comma-separated PROVIDER or PROVIDER:PROFILE entries (such as claude,codex:worker) replacing the list, or none to clear; delegation.max_preset: locked, default, full or none"))
         }
         "harness.add" => c
             .arg(positional("harness_name", 1, true).help("New harness name: 1..64 letters, digits, underscore or hyphen"))
