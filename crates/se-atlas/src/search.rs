@@ -31,6 +31,7 @@ pub(crate) mod ref_lines;
 mod ref_listed;
 mod ref_scope;
 mod regex;
+pub mod stop;
 mod symbols;
 
 use crate::index::{
@@ -46,7 +47,13 @@ pub use idea::Ideas;
 use query::Parsed;
 pub use rank::Signal;
 use rusqlite::OptionalExtension;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 pub const DEFAULT_LIMIT: usize = 20;
 pub const MAX_LIMIT: usize = 200;
@@ -360,17 +367,22 @@ fn index_is_cold(conn: &rusqlite::Connection) -> Result<bool> {
 pub struct Budget {
     /// `None` when the deadline is too far away to represent.
     until: Option<Instant>,
+    /// Set when nobody waits for the answer any more.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Budget {
     pub fn start(deadline: Duration) -> Self {
         Self {
             until: Instant::now().checked_add(deadline),
+            stop: stop::current(),
         }
     }
 
     pub fn expired(&self) -> bool {
-        self.until.is_some_and(|until| Instant::now() >= until)
+        let left = |stop: &Arc<AtomicBool>| stop.load(Ordering::Acquire);
+        self.stop.as_ref().is_some_and(left)
+            || self.until.is_some_and(|until| Instant::now() >= until)
     }
 
     /// The instant the deadline falls, for work that checks it itself.

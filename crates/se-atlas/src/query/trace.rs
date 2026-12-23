@@ -7,15 +7,18 @@
 //! can be out of date, and one deadline bounds it all.
 //!
 //! Every step is marked by what settled it. A call is certain when scope,
-//! import or the receiver's written type names one declaration, or when only
-//! one type here has a method of an uncommon name. When several could be
-//! meant, or a trait or base class stands between, it is possible.
+//! import or the receiver's written type names one declaration. When several
+//! could be meant, a trait or base class stands between, or nothing says what
+//! the receiver is, it is possible.
 mod bindings;
 mod calls;
 mod common;
 mod defs;
 mod fields;
 mod imports;
+mod layout;
+mod locals;
+mod methods;
 mod modules;
 mod names;
 mod patterns;
@@ -24,6 +27,7 @@ mod resolve;
 mod role;
 mod site;
 mod source;
+mod spans;
 mod text;
 mod types;
 mod walk;
@@ -157,6 +161,9 @@ pub struct Trace {
     pub depth: u32,
     pub unclear: Unclear,
     pub reads: Reads,
+    /// Files holding a name followed whose calls the index cannot tell: they
+    /// are minified, or could not be outlined.
+    pub unparsed: Vec<String>,
     /// The first file followed whose language's imports are not understood:
     /// what was not found there is unknown, not none.
     pub unfollowed: Option<String>,
@@ -228,6 +235,12 @@ pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) ->
     };
     out.unclear = graph.unclear;
     out.reads = graph.code.sources.reads;
+    out.unparsed = graph
+        .code
+        .unparsed
+        .iter()
+        .map(|path| path.to_string())
+        .collect();
     out.unfollowed = graph.code.unfollowed.take();
     out.deadline_reached = budget.expired();
     Ok(Traced::Found(Box::new(out)))
@@ -464,6 +477,8 @@ struct Table {
     places: Vec<Place>,
     calls: Vec<Call>,
     known: HashMap<Node, usize>,
+    /// Each call by its two places.
+    paired: HashMap<(usize, usize), usize>,
 }
 
 impl Table {
@@ -522,11 +537,7 @@ impl Table {
 
     fn call(&mut self, code: &mut Code<'_>, edge: &Edge) -> Result<usize> {
         let (from, to) = (self.place(code, edge.from)?, self.place(code, edge.to)?);
-        let known = self
-            .calls
-            .iter()
-            .position(|call| call.from == from && call.to == to);
-        if let Some(known) = known {
+        if let Some(&known) = self.paired.get(&(from, to)) {
             return Ok(known);
         }
         let source = code.sources.get(edge.file)?;
@@ -535,6 +546,7 @@ impl Table {
             let callee = self.places.get(to).and_then(|to| line.find(&to.name));
             hit_text(line, callee.unwrap_or(0))
         });
+        self.paired.insert((from, to), self.calls.len());
         self.calls.push(Call {
             from,
             to,

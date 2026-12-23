@@ -5,7 +5,10 @@
 //! elsewhere, and names a parent brings into scope for its children.
 use super::{imports::Bound, resolve::Code, source::Source};
 use crate::index::{Result, store::ReadSnapshot};
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 /// Modules and re-exports followed for one path.
 const MAX_STEPS: usize = 12;
@@ -17,6 +20,7 @@ pub(super) struct Modules {
     below: HashMap<(i64, String), Rc<[i64]>>,
     globs: HashMap<i64, Rc<[i64]>>,
     parents: HashMap<i64, Rc<[i64]>>,
+    namespaces: HashMap<(i64, String), Option<i64>>,
     /// Every library's root file by its crate name.
     libraries: Option<HashMap<String, i64>>,
 }
@@ -227,31 +231,44 @@ impl Code<'_> {
     }
 
     /// The file holding `namespace name { .. }` that `file` declares or
-    /// passes on.
-    pub(super) fn namespace(&mut self, file: i64, name: &str, left: usize) -> Result<Option<i64>> {
-        if self
-            .sources
-            .get(file)?
-            .is_some_and(|source| source.has_inline(name))
-        {
-            return Ok(Some(file));
+    /// passes on. Files that pass each other's names on are looked in once.
+    pub(super) fn namespace(&mut self, file: i64, name: &str) -> Result<Option<i64>> {
+        let key = (file, name.to_owned());
+        if let Some(known) = self.modules.namespaces.get(&key) {
+            return Ok(*known);
         }
-        let Some(imports) = self.imports_of(file)?.filter(|_| left > 0) else {
-            return Ok(None);
-        };
-        for bound in imports.exported(name) {
-            if let Bound::Name { file, name } = bound
-                && let Some(home) = self.namespace(*file, name, left - 1)?
-            {
-                return Ok(Some(home));
+        let mut seen: HashSet<(i64, String)> = HashSet::new();
+        let mut open = vec![key.clone()];
+        let mut found = None;
+        while let Some((file, name)) = open.pop() {
+            if self.sources.expired() || !seen.insert((file, name.clone())) {
+                continue;
             }
-        }
-        for &from in &imports.export_globs {
-            if let Some(home) = self.namespace(from, name, left - 1)? {
-                return Ok(Some(home));
+            let source = self.sources.get(file)?;
+            if source.is_some_and(|source| source.has_inline(&name)) {
+                found = Some(file);
+                break;
             }
+            let Some(imports) = self.imports_of(file)? else {
+                continue;
+            };
+            open.extend(
+                imports
+                    .export_globs
+                    .iter()
+                    .rev()
+                    .map(|from| (*from, name.clone())),
+            );
+            let named = imports.exported(&name).iter().rev();
+            open.extend(named.filter_map(|bound| match bound {
+                Bound::Name { file, name } => Some((*file, name.clone())),
+                Bound::Default { .. } | Bound::Module { .. } | Bound::Outside => None,
+            }));
         }
-        Ok(None)
+        if !self.sources.expired() {
+            self.modules.namespaces.insert(key, found);
+        }
+        Ok(found)
     }
 
     fn crate_root(&mut self, file: i64) -> Result<i64> {

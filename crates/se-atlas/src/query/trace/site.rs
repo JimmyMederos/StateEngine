@@ -7,7 +7,10 @@ use super::{
         skip_ws, trim_back, word_before, word_end,
     },
 };
-use crate::index::extract::Grammar;
+use crate::{index::extract::Grammar, search::Budget};
+
+/// Names joined by dots or `::` before one that are looked at.
+pub(super) const MAX_LINKS: usize = 32;
 
 /// What stands before the name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,80 +93,86 @@ fn listed(list: &str, word: &str) -> bool {
     !word.is_empty() && list.split_ascii_whitespace().any(|known| known == word)
 }
 
-/// Every use of `name` in the file.
-pub(super) fn uses_of(source: &Source, name: &str) -> Vec<Site> {
+/// Every use of `name` in the file, until `budget` ends.
+pub(super) fn uses_of<'s>(
+    source: &'s Source,
+    name: &'s str,
+    budget: &'s Budget,
+) -> impl Iterator<Item = Site> + 's {
     let text = source.masked();
-    let mut out = Vec::new();
-    let mut last_line = 0;
-    for (at, found) in text.match_indices(name) {
+    let places = text.match_indices(name).take_while(|_| !budget.expired());
+    places.filter_map(move |(at, found)| {
         let end = at + found.len();
-        if ident_byte(byte_before(text, at)) || ident_byte(byte_at(text, end)) {
-            continue;
-        }
-        // The first time a declaration's line spells its name declares it.
-        let line = source.line_of(at);
-        let first = line != last_line;
-        last_line = line;
-        if (first && source.declares(name, line)) || source.in_import(at) {
-            continue;
-        }
-        out.extend(judge(source.grammar, text, at, end));
-    }
-    out
+        let whole = !ident_byte(byte_before(text, at)) && !ident_byte(byte_at(text, end));
+        let used = whole && !source.declared_at(name, at) && !source.in_import(at);
+        used.then(|| judge(source.grammar, text, at, end)).flatten()
+    })
 }
 
 /// Whether the code uses `name` in a way `wanted` accepts, declarations and
-/// imports not told apart.
+/// imports not told apart. It may when `budget` ends first.
 pub(super) fn may_use(
     grammar: Grammar,
     text: &str,
     name: &str,
+    budget: &Budget,
     wanted: impl Fn(&Site) -> bool,
 ) -> bool {
     text.match_indices(name).any(|(at, found)| {
         let end = at + found.len();
         !ident_byte(byte_before(text, at))
             && !ident_byte(byte_at(text, end))
-            && judge(grammar, text, at, end).is_some_and(|site| wanted(&site))
+            && (budget.expired() || judge(grammar, text, at, end).is_some_and(|site| wanted(&site)))
     })
 }
 
-/// Every use of any name between `start` and `end`, in order.
-pub(super) fn uses_in(source: &Source, (start, end): (usize, usize)) -> Vec<Site> {
+/// Every use of any name between `start` and `end`, in order, until `budget`
+/// ends.
+pub(super) fn uses_in<'s>(
+    source: &'s Source,
+    (start, end): (usize, usize),
+    budget: &'s Budget,
+) -> impl Iterator<Item = Site> + 's {
     let text = source.masked();
     let bytes = text.as_bytes();
     let words = keywords(source.grammar);
-    let mut out = Vec::new();
+    let end = end.min(bytes.len());
     let mut at = start;
-    while at < end.min(bytes.len()) {
-        if !ident_byte(bytes[at]) {
-            at += 1;
-            continue;
-        }
-        let stop = word_end(text, at);
-        let name = text.get(at..stop).unwrap_or("");
-        let word = !bytes[at].is_ascii_digit() && (after_dot(text, at) || !listed(words, name));
-        if word && !source.in_import(at) {
-            let declared = source.declares(name, source.line_of(at));
-            if !declared || !first_on_line(source, name, at) {
-                out.extend(judge(source.grammar, text, at, stop));
+    std::iter::from_fn(move || {
+        while at < end {
+            let from = at;
+            let first = byte_at(text, from);
+            if !ident_byte(first) {
+                at += 1;
+                continue;
+            }
+            if budget.expired() {
+                return None;
+            }
+            at = word_end(text, from);
+            let name = text.get(from..at).unwrap_or("");
+            let word = !first.is_ascii_digit() && (after_dot(text, from) || !listed(words, name));
+            let used = word && !source.in_import(from) && !source.declared_at(name, from);
+            if let Some(site) = used
+                .then(|| judge(source.grammar, text, from, at))
+                .flatten()
+            {
+                return Some(site);
             }
         }
-        at = stop;
-    }
-    out
+        None
+    })
+}
+
+/// Whether the name at `at..end` is used there, not declared.
+pub(super) fn is_use(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
+    judge(grammar, text, at, end).is_some()
 }
 
 /// After `.` or `::` even a keyword is a plain name.
 fn after_dot(text: &str, at: usize) -> bool {
     let head = text.get(..trim_back(text, at)).unwrap_or("");
     head.ends_with("::") || (head.ends_with('.') && !head.ends_with(".."))
-}
-
-fn first_on_line(source: &Source, name: &str, at: usize) -> bool {
-    let start = source.start_of(source.line_of(at));
-    let before = source.masked().get(start..at).unwrap_or("");
-    crate::index::extract::find_word(before, name).is_none()
 }
 
 /// What the name at `at..end` is used for, or `None` when it is declared,
@@ -304,7 +313,14 @@ fn declares_here(grammar: Grammar, text: &str, at: usize, open: usize) -> bool {
                 return false;
             };
             let after = skip_ws(text, close + 1);
-            let led = matches!(byte_before(text, before), 0 | b'{' | b'}' | b';' | b',')
+            // `save(): void` in a type, which may end its line with no mark.
+            let typed = byte_at(text, after) == b':';
+            let last = byte_before(text, before);
+            let own_line = typed
+                && (ident_byte(last) || matches!(last, b'>' | b']' | b')'))
+                && text.get(before..at).is_some_and(|gap| gap.contains('\n'));
+            let led = own_line
+                || matches!(last, 0 | b'{' | b'}' | b';' | b',')
                 || matches!(
                     word,
                     "async"
@@ -319,7 +335,7 @@ fn declares_here(grammar: Grammar, text: &str, at: usize, open: usize) -> bool {
                         | "abstract"
                         | "function"
                 );
-            led && (byte_at(text, after) == b'{' || typed_body(text, after))
+            led && (byte_at(text, after) == b'{' || typed)
         }
         Grammar::Go => {
             byte_before(text, before) == b')'
@@ -335,20 +351,11 @@ fn declares_here(grammar: Grammar, text: &str, at: usize, open: usize) -> bool {
     }
 }
 
-/// `): Type {` after a method's parameters.
-fn typed_body(text: &str, after: usize) -> bool {
-    byte_at(text, after) == b':'
-        && text
-            .get(after..)
-            .and_then(|rest| rest.split('\n').next())
-            .is_some_and(|line| line.trim_end().ends_with('{'))
-}
-
 /// Whether the name stands alone as an argument, element or assigned value.
 fn handed_on(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
     let mut start = at;
     // Judge `self.name` and `module::name` by what stands before all of it.
-    loop {
+    for _ in 0..MAX_LINKS {
         let before = trim_back(text, start);
         let head = text.get(..before).unwrap_or("");
         let cut = if head.ends_with("::") {
@@ -425,7 +432,9 @@ fn shorthand(text: &str, at: usize) -> bool {
 pub(super) fn qualifiers(text: &str, at: usize) -> Vec<&str> {
     let mut out = Vec::new();
     let mut end = trim_back(text, at);
-    while let Some(cut) = text.get(..end).and_then(|head| head.strip_suffix("::")) {
+    while out.len() < MAX_LINKS
+        && let Some(cut) = text.get(..end).and_then(|head| head.strip_suffix("::"))
+    {
         let mut stop = trim_back(cut, cut.len());
         if byte_before(text, stop) == b'>' {
             let Some(open) = generic_start(text, stop - 1) else {

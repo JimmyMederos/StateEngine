@@ -118,6 +118,12 @@ impl Imports {
         self.mods.get(name).map_or(&[], Vec::as_slice)
     }
 
+    /// Where a module path written here leads: `None` when it is not written
+    /// here, and no file when the index holds none for it.
+    pub fn reached(&self, spelling: &str) -> Option<Option<i64>> {
+        self.spelled.get(spelling).copied()
+    }
+
     /// The file a module path written here reaches.
     pub fn module(&self, spelling: &str) -> Option<i64> {
         self.spelled.get(spelling).copied().flatten()

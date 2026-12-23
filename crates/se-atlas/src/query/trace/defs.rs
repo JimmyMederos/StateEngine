@@ -116,6 +116,12 @@ impl Def {
         parameters(&self.sig, &self.name)
     }
 
+    /// Whether only the lower-case form of its name is known: the stored
+    /// signature ends before the name does.
+    pub fn folded(&self) -> bool {
+        cut_short(&self.sig) && find_word(&self.sig, &self.name).is_none()
+    }
+
     /// Whether a Rust method takes no `self`, so only a path can call it.
     pub fn associated(&self) -> bool {
         self.grammar == Grammar::Rust
@@ -150,6 +156,9 @@ impl Def {
         if rust {
             return params.len() == count;
         }
+        if overloaded(self.grammar) {
+            return self.fits_overload(&params, count);
+        }
         if self.grammar != Grammar::Python && !script(self.grammar) {
             return true;
         }
@@ -158,6 +167,50 @@ impl Def {
             .any(|param| param.trim().starts_with('*') || param.trim().starts_with("..."));
         open_ended || count <= params.len()
     }
+
+    /// The same where functions are told apart by what they take.
+    fn fits_overload(&self, params: &[&str], count: usize) -> bool {
+        let most = params.len();
+        let open_ended = params.iter().any(|param| {
+            let param = param.trim();
+            param.contains("...") || param.starts_with("params ") || param.starts_with("vararg ")
+        });
+        if open_ended {
+            return count + 1 >= most;
+        }
+        // C++ writes default values in the header alone, a C# extension's
+        // first parameter is its receiver, and Kotlin takes a last lambda
+        // outside the brackets.
+        let spared = match self.grammar {
+            Grammar::Cpp => most,
+            Grammar::CSharp => usize::from(
+                params
+                    .first()
+                    .is_some_and(|p| p.trim().starts_with("this ")),
+            ),
+            Grammar::Kotlin => 1,
+            _ => 0,
+        };
+        let given = params.iter().filter(|param| param.contains('=')).count();
+        count <= most && count + given + spared >= most
+    }
+
+    /// Whether its declared parameters are exactly `count`.
+    pub fn takes_exactly(&self, count: usize) -> bool {
+        self.parameters().is_some_and(|list| {
+            let params = pieces(list);
+            let none = matches!(params.as_slice(), [only] if only.trim() == "void");
+            count == if none { 0 } else { params.len() }
+        })
+    }
+}
+
+/// Languages that tell functions of one name apart by what they take.
+pub(super) fn overloaded(grammar: Grammar) -> bool {
+    matches!(
+        grammar,
+        Grammar::Java | Grammar::CSharp | Grammar::Cpp | Grammar::Kotlin
+    )
 }
 
 pub(super) fn script(grammar: Grammar) -> bool {
@@ -236,7 +289,7 @@ pub(super) struct Defs<'a> {
     snapshot: &'a ReadSnapshot<'a>,
     by_id: HashMap<i64, Rc<Def>>,
     by_name: HashMap<String, Rc<[Rc<Def>]>>,
-    paths: HashMap<i64, Rc<str>>,
+    paths: HashMap<i64, (Rc<str>, u32)>,
 }
 
 const COLUMNS: &str = "SELECT s.id, s.file, s.key, v.tok, s.sig, s.kind, s.line, s.end_line,
@@ -284,7 +337,8 @@ impl<'a> Defs<'a> {
                         def.kind,
                         SymbolKind::Impl | SymbolKind::Module | SymbolKind::Namespace
                     );
-                if def.name == name && !other {
+                let same = def.name == name || def.folded() && def.name == name.to_lowercase();
+                if same && !other {
                     found.push(def);
                 }
             }
@@ -335,17 +389,26 @@ impl<'a> Defs<'a> {
     }
 
     pub fn path(&mut self, file: i64) -> Result<Rc<str>> {
-        if let Some(path) = self.paths.get(&file) {
-            return Ok(Rc::clone(path));
+        Ok(self.file(file)?.0)
+    }
+
+    /// What the index says of how it read the file.
+    pub fn flags(&mut self, file: i64) -> Result<u32> {
+        Ok(self.file(file)?.1)
+    }
+
+    fn file(&mut self, file: i64) -> Result<(Rc<str>, u32)> {
+        if let Some((path, flags)) = self.paths.get(&file) {
+            return Ok((Rc::clone(path), *flags));
         }
-        let path: String = self
+        let (path, flags): (String, Option<u32>) = self
             .snapshot
             .connection()
-            .prepare_cached("SELECT path FROM files WHERE id=?1")?
-            .query_row([file], |row| row.get(0))?;
-        let path: Rc<str> = Rc::from(path);
-        self.paths.insert(file, Rc::clone(&path));
-        Ok(path)
+            .prepare_cached("SELECT path, flags FROM files WHERE id=?1")?
+            .query_row([file], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let found: (Rc<str>, u32) = (Rc::from(path), flags.unwrap_or(0));
+        self.paths.insert(file, (Rc::clone(&found.0), found.1));
+        Ok(found)
     }
 
     fn keep(&mut self, def: Def) -> Rc<Def> {
@@ -376,8 +439,9 @@ fn def_row(row: &Row<'_>) -> rusqlite::Result<Def> {
             kind,
             sig: parent_sig.unwrap_or_default(),
         }),
-        (Some(_), _) => None,
-        (None, _) => outside_owner(grammar, &sig, &name),
+        // A C++ namespace holds methods whose class is named before them.
+        (Some(_), _) if grammar != Grammar::Cpp => None,
+        _ => outside_owner(grammar, &sig, &name),
     };
     Ok(Def {
         id: row.get(0)?,
