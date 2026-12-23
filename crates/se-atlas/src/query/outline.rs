@@ -46,7 +46,7 @@ pub struct OutlineEntry {
 /// Why an outline may be missing symbols the file declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Incomplete {
-    /// Not text, or a link: known by its path, with nothing to outline.
+    /// Not text: known by its path, with nothing to outline.
     Binary,
     /// Too dense to outline; every word is still searched.
     Minified,
@@ -59,6 +59,8 @@ pub enum Incomplete {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outline {
     pub file: FileRef,
+    /// The path is a link, which is never followed: it lists nothing.
+    pub link: bool,
     /// Depth-first, siblings in line order.
     pub entries: Vec<OutlineEntry>,
     /// Entries past the limit.
@@ -88,6 +90,7 @@ pub fn outline(reader: &Reader, request: &OutlineRequest) -> Result<Answer<Outli
     let mut entries = ordered;
     entries.truncate(limit);
     Ok(Answer::Found(Outline {
+        link: file.flags & flags::LINK != 0,
         incomplete: incomplete(file.flags),
         file,
         entries,
@@ -96,7 +99,9 @@ pub fn outline(reader: &Reader, request: &OutlineRequest) -> Result<Answer<Outli
 }
 
 fn incomplete(file_flags: u32) -> Option<Incomplete> {
-    if file_flags & (flags::BINARY | flags::LINK) != 0 {
+    if file_flags & flags::LINK != 0 {
+        None
+    } else if file_flags & flags::BINARY != 0 {
         Some(Incomplete::Binary)
     } else if file_flags & flags::EXTRACT_FAILED != 0 {
         Some(Incomplete::ExtractFailed)
