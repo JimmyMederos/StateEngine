@@ -6,7 +6,7 @@ use std::{
 
 /// Longest header a declaration may have.
 pub(super) const MAX_HEADER: usize = 4096;
-const MAX_HEADER_LINES: usize = 64;
+pub(super) const MAX_HEADER_LINES: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Line {

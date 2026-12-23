@@ -2,7 +2,7 @@
 //! language closes one.
 use super::{
     Form, Shape, Spec, listed,
-    source::{self, Line, MAX_HEADER, Source},
+    source::{self, Line, MAX_HEADER, MAX_HEADER_LINES, Source},
     trait_of,
 };
 
@@ -89,6 +89,8 @@ fn braces(source: &Source<'_>, index: usize, from: usize) -> Extent {
     let own = indent(source, index);
     let whole = source.masked.len();
     let mut at = from;
+    // Lines it ran on into that stand no further in than its own.
+    let mut level = 0;
     while at < whole {
         match source.byte(at) {
             // One that never closes holds nothing.
@@ -120,14 +122,14 @@ fn braces(source: &Source<'_>, index: usize, from: usize) -> Extent {
                 let line = source.line_at(at);
                 let current = &source.lines[line];
                 let next = source.next_line(line).map(|next| &source.lines[next]);
+                let within = |next: &Line| source.byte(next.body) == b'{' || next.indent > own;
                 let Some(next) = next.filter(|next| {
-                    at - from < MAX_HEADER
-                        && (source.byte(next.body) == b'{'
-                            || next.indent > own
-                            || continues(source, current, next))
+                    let runs_on = level < MAX_HEADER_LINES && continues(source, current, next);
+                    at - from < MAX_HEADER && (within(next) || runs_on)
                 }) else {
                     return Extent::statement(current.end.max(from));
                 };
+                level += usize::from(!within(next));
                 at = next.body;
                 continue;
             }
