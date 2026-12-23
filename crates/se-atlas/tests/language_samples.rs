@@ -7,6 +7,7 @@ use se_atlas::{
     index::extract::{extract, imports::Resolver},
     query::{
         Answer, Target,
+        impact::{ImpactRequest, impact_with_source},
         refs::{RefsRequest, refs},
     },
 };
@@ -176,4 +177,46 @@ fn imports_lead_to_the_one_file_they_name() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What a component's script declares stays inside it: a test with a `url`
+/// of its own is no test of the component, one importing it is.
+#[test]
+fn a_component_is_tested_by_what_imports_it_not_by_a_shared_local_name() -> TestResult {
+    let card = "---\nconst url = Astro.props.url;\n---\n<a href={url}>go</a>\n";
+    let page = "---\nimport Card from '../ui/Card.astro';\n---\n<Card url=\"/\" />\n";
+    let loose = "test('links', () => { const url = '/'; open(url); });\n";
+    let own = "import Panel from '../src/ui/Panel.vue';\ntest('panel', () => mount(Panel));\n";
+    let repo = TestRepo::build(
+        "component-impact",
+        &[
+            ("src/ui/Card.astro", card),
+            (
+                "src/ui/Panel.vue",
+                "<script setup>\nconst url = 1;\n</script>\n",
+            ),
+            ("src/pages/index.astro", page),
+            ("test/links.test.ts", loose),
+            ("test/panel.test.ts", own),
+        ],
+    )?;
+    let reader = repo.reader()?;
+    for (file, users, tests) in [
+        ("src/ui/Card.astro", vec!["src/pages/index.astro"], vec![]),
+        ("src/ui/Panel.vue", vec![], vec!["test/panel.test.ts"]),
+    ] {
+        let request = ImpactRequest::new(Target::File(file.to_owned()));
+        let Answer::Found(found) = impact_with_source(&reader, Some(&repo.root), &request)? else {
+            return Err(format!("{file} must resolve").into());
+        };
+        let callers: Vec<&str> = found
+            .callers
+            .items
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        let covering: Vec<&str> = found.tests.items.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!((callers, covering), (users, tests), "{file}");
+    }
+    Ok(())
 }

@@ -506,7 +506,7 @@ pub(super) fn recognise(spec: &Spec, source: &Source<'_>) -> Vec<Found> {
                 }
             }
             let strong = matches!(guess.follow, Follow::Function | Follow::Body);
-            if strong && line.indent == 0 && !flow::is_statement(word) {
+            if strong && line.indent == 0 && !runs(word, source, at) {
                 unknown.entry(word).or_default().push(guess);
                 continue;
             }
@@ -657,6 +657,17 @@ fn follow(spec: &Spec, source: &Source<'_>, index: usize, at: usize) -> Follow {
     }
 }
 
+/// Words that lead a statement in one language and name a function in
+/// another: `open "a"` and `my ($x) = @_` run, `open(path) {` declares.
+const LEADING: &str = "my our local set val var let use open source load";
+
+/// Whether the `word` at `at`, first on its line, runs something rather than
+/// declares it.
+fn runs(word: &str, source: &Source<'_>, at: usize) -> bool {
+    let called = source.byte(at + word.len()) == b'(' && !matches!(word, "my" | "our");
+    flow::is_statement(word) || !called && listed(LEADING, word)
+}
+
 /// `name(args) {`, `name := func(args)`, `name = function(args)` and
 /// `name = (args) => ...`.
 fn bare_function(spec: &Spec, source: &Source<'_>, index: usize, at: usize) -> Option<Found> {
@@ -668,7 +679,7 @@ fn bare_function(spec: &Spec, source: &Source<'_>, index: usize, at: usize) -> O
         "@. () : <eol>",
         "@. () =>|->|do|=",
     ];
-    if flow::is_statement(source.word(at)) || line.indent > 0 && line.inside == 0 {
+    if runs(source.word(at), source, at) || line.indent > 0 && line.inside == 0 {
         return None;
     }
     let found = assigned

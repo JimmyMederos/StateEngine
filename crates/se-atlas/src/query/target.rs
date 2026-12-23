@@ -291,12 +291,14 @@ pub(crate) struct FileSymbol {
     pub name: String,
     pub line: u32,
     pub end_line: u32,
+    /// Whether another file can use it.
+    pub exported: bool,
 }
 
 /// Load every symbol with a known span in `file_id`.
 pub(crate) fn file_symbols(snapshot: &ReadSnapshot<'_>, file_id: i64) -> Result<Vec<FileSymbol>> {
     let mut select = snapshot.connection().prepare_cached(
-        "SELECT s.id, s.parent, s.key, v.tok, s.sig, s.line, s.end_line
+        "SELECT s.id, s.parent, s.key, v.tok, s.sig, s.line, s.end_line, COALESCE(s.exported, 0)
          FROM sym s JOIN vocab v ON v.id = s.name
          WHERE s.file=?1 AND s.line IS NOT NULL AND s.end_line IS NOT NULL",
     )?;
@@ -310,6 +312,7 @@ pub(crate) fn file_symbols(snapshot: &ReadSnapshot<'_>, file_id: i64) -> Result<
             name: display_name(sig.as_deref(), &lower),
             line: row.get(5)?,
             end_line: row.get(6)?,
+            exported: row.get::<_, i64>(7)? != 0,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

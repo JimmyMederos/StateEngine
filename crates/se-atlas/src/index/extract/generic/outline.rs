@@ -216,7 +216,14 @@ impl Lead {
                 let end = at + word.len();
                 match source.byte(end) {
                     // `pub(crate)`, `private[this]`.
-                    b'(' | b'[' => source.close_of(end).map_or(limit, |close| close + 1),
+                    b'(' | b'[' => {
+                        let next = source.close_of(end).map_or(limit, |close| close + 1);
+                        // `open(path) {` is a function of that name.
+                        if word != "extern" && source.byte(source.skip_blank(next)) == b'{' {
+                            break;
+                        }
+                        next
+                    }
                     _ => end,
                 }
             };

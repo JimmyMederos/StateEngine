@@ -337,6 +337,12 @@ pub(crate) fn by_tag(tag: &str) -> Option<&'static Spec> {
     LOOKUP.tags.get(tag).copied()
 }
 
+/// Whether a page or component keeps what its script declares to itself, so
+/// that a `url` in it says nothing of a test naming a `url`.
+pub(crate) fn keeps_names(path: &str) -> bool {
+    matches!(Grammar::detect(path), Grammar::Listed(spec) if spec.is(trait_of::CARRIES))
+}
+
 /// Whether the name alone says the file is prose or records.
 pub(super) fn is_prose_name(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();

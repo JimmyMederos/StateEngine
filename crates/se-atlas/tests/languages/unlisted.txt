@@ -78,6 +78,32 @@ widget Tray {
 2 function measure-reef
 5 function visit
 @@ calls measure-reef 7
+@@ src/ledger.quill
+"""
+The ledger keeps every entry that the shop has written since it opened.
+A function of this module never deletes an entry once it is there.
+"""
+option "currency" {
+    help = "The currency that every amount in the ledger is written in."
+    fallback = "The shop keeps its money in the coin of the town it is in."
+}
+
+open(path) {
+    found = read_all(path)
+    match found {
+        Ok(rows) => rows
+        Err(reason) => stop(reason)
+    }
+}
+
+fun read_all(path) {
+    say "Every entry of the ledger is read before the first one is shown."
+    return path.lines
+}
+@@ has
+10 function open
+18 function read_all
+@@ calls read_all 11
 @@ tools/deploy
 #!/usr/bin/env ruby
 def push_site(host)

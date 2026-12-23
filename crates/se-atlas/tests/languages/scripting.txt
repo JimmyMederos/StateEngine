@@ -208,6 +208,7 @@ class Report {
     String title
     def lines() { build_rows(3) }
     static int width(int n) { return n }
+    static void load(String from) { build_rows(1) }
 }
 
 def build_rows(int n) {
@@ -222,8 +223,9 @@ build_rows(2)
 5 field title
 6 method lines
 7 method width
-10 function build_rows
-@@ calls build_rows 6 15
+8 method load
+11 function build_rows
+@@ calls build_rows 6 8 16
 @@ web/menu.coffee
 fs = require './files'
 # ghost = -> 1
