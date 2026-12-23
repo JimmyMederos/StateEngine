@@ -29,7 +29,8 @@ use std::{borrow::Cow, collections::HashMap, fmt, panic::AssertUnwindSafe};
 /// `BINARY`, `TRUNCATED`, `LONG_TOKENS` and `LINK` is in the vocabulary.
 pub mod flags {
     pub const BINARY: u32 = 1;
-    /// Too dense to outline: words are listed, declarations are not.
+    /// Too dense to outline, by its long lines or by more keys than anyone
+    /// would read a list of: words are listed, declarations are not.
     pub const MINIFIED: u32 = 1 << 1;
     /// Text, words, symbols or imports past a cap were left out.
     pub const TRUNCATED: u32 = 1 << 2;
@@ -52,7 +53,13 @@ const MAX_UNIQUE_TOKENS: usize = 1 << 20;
 const MINIFIED_AVERAGE_LINE: usize = 300;
 const MINIFIED_MIN_BYTES: usize = 8 * 1024;
 /// Symbols beyond this many per file are dropped and the file is truncated.
-pub const MAX_SYMBOLS: usize = 20_000;
+/// Generated bindings reach tens of thousands.
+pub const MAX_SYMBOLS: usize = 100_000;
+/// A data file with more keys than this gets no outline at all.
+const MAX_KEYS: usize = 20_000;
+/// Brackets inside brackets past anything written or generated. Following
+/// them takes the square of their depth, so such a file gets no outline.
+const MAX_NESTING: usize = 2_000;
 
 /// An open, lowercase language name. Known names select outline rules; any
 /// other well-formed name is kept and indexed as text.
@@ -511,6 +518,18 @@ fn record_qualified_member_tokens(
     }
 }
 
+fn nested_past(masked: &str, limit: usize) -> bool {
+    let mut depth = 0usize;
+    masked.bytes().any(|byte| {
+        match byte {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth > limit
+    })
+}
+
 /// The declarations and imports of one file, adding to `tokens` the joined
 /// names only its grammar can tell.
 fn outline_text(
@@ -521,7 +540,23 @@ fn outline_text(
 ) -> Outlined {
     let masked = lex::mask_for(grammar, text);
     record_qualified_member_tokens(grammar, &masked, tokens);
+    let words_only = || Outlined {
+        flags: self::flags::MINIFIED,
+        symbols: Vec::new(),
+        imports: Vec::new(),
+    };
+    let prose = matches!(grammar, Grammar::Markdown | Grammar::Text);
+    if !prose && nested_past(&masked, MAX_NESTING) {
+        return words_only();
+    }
     let (mut symbols, truncated) = outline::outline(grammar, text, &masked);
+    let keys = matches!(
+        grammar,
+        Grammar::Json | Grammar::Yaml | Grammar::Toml | Grammar::Sql | Grammar::Markdown
+    );
+    if keys && symbols.len() > MAX_KEYS {
+        return words_only();
+    }
     outline::assign_keys(path, &mut symbols);
     let (imports, imports_truncated) = imports::extract_imports(grammar, text, &masked);
     for imp in &imports {

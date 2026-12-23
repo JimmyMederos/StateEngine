@@ -137,12 +137,16 @@ impl Engine<'_> {
                 return;
             }
         }
-        let (paths, overflowed, token) = (
+        if self.reconcile_failure.is_none() && !self.pace.due(&dirty) {
+            return;
+        }
+        let (mut paths, overflowed, token) = (
             dirty.snapshot(),
             dirty.overflowed(),
             dirty.begin_reconcile(),
         );
         drop(dirty);
+        paths.retain(|path| self.pace.may_write(path));
         if let Ok(mut progress) = self.shared.progress() {
             progress.batch_running = true;
         }

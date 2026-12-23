@@ -1,5 +1,5 @@
 //! Bounded query inputs shared by the CLI, MCP and native host read port.
-use super::inputs::Validate;
+use super::{AtlasCoverage, inputs::Validate};
 use schemars::JsonSchema;
 use se_types::{Page, Read, Result, SeError, code::*};
 use serde::{Deserialize, Serialize};
@@ -619,31 +619,6 @@ impl Validate for AtlasMap {
 pub struct AtlasMapOutput {
     #[serde(flatten)]
     pub answer: Answer<Read<RepoMap>>,
-}
-/// Whether every file is indexed, and which are not, with the reason.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AtlasCoverage {
-    #[serde(flatten)]
-    pub options: AtlasOptions,
-}
-
-impl Validate for AtlasCoverage {
-    fn validate(&self) -> Result<()> {
-        if self.options.cursor.is_some() || self.options.limit.is_some() {
-            return Err(SeError::invalid(
-                "Atlas coverage paging",
-                "no cursor or limit; raise the budget to list more names",
-            ));
-        }
-        self.options.budget(ATLAS_LIST_PAGE).map(|_| ())
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct AtlasCoverageOutput {
-    #[serde(flatten)]
-    pub answer: Answer<Read<RepoCoverage>>,
 }
 #[derive(Clone, Debug)]
 pub enum AtlasRead {

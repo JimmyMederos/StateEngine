@@ -45,10 +45,14 @@ use std::{
 const CLAIM: usize = 16;
 const MAX_WORKERS: usize = 8;
 /// Workers per one that may extract: the others wait on the disk.
-const READERS_PER_WORKER: usize = 4;
+const READERS_PER_WORKER: usize = 2;
 const FINISH_CHUNK: usize = 4_096;
 /// Words a batch holds in memory at most before it is written.
 const BATCH_WORDS: usize = 500_000;
+/// A list longer than this waits for room among the words not yet written,
+/// so many files of distinct words cannot fill the memory between them.
+const LONG_LIST: usize = 4_000;
+const WORDS_AT_ONCE: usize = 4 * BATCH_WORDS;
 /// Files above this size are read and outlined only while their sizes
 /// together stay within [`LARGE_AT_ONCE`], whatever the number of workers.
 const LARGE_FILE: u64 = 1 << 20;
@@ -102,8 +106,9 @@ pub struct BuildReport {
     pub elapsed: Duration,
 }
 
-enum Outcome {
-    Indexed(i64, Box<FileRecord>),
+enum Outcome<'a> {
+    /// The last part is the room a long word list takes until it is written.
+    Indexed(i64, Box<FileRecord>, Option<Hold<'a>>),
     Absent,
     Denied,
     Refused,
@@ -129,9 +134,9 @@ impl Store {
         options: &BuildOptions,
         discovery: walk::Discovery,
     ) -> Result<BuildReport> {
-        schema::bulk_writes(self.connection(), true)?;
+        schema::rare_checkpoints(self.connection(), true)?;
         let built = self.build(root, options, &discovery);
-        schema::bulk_writes(self.connection(), false)?;
+        schema::rare_checkpoints(self.connection(), false)?;
         built
     }
 
@@ -163,6 +168,7 @@ impl Store {
             next: AtomicUsize::new(0),
             large: Room::new(LARGE_AT_ONCE),
             extracting: Room::new(workers as u64),
+            words: Room::new(WORDS_AT_ONCE as u64),
             resolver: &resolver,
             ids: &ids,
         };
@@ -253,45 +259,66 @@ struct Work<'a> {
     next: AtomicUsize,
     large: Room,
     extracting: Room,
+    words: Room,
     resolver: &'a Resolver,
     ids: &'a HashMap<&'a str, i64>,
 }
 
-impl Work<'_> {
-    fn run(&self, sender: &SyncSender<Outcome>) {
-        let mut outcomes = Vec::with_capacity(CLAIM);
+impl<'a> Work<'a> {
+    fn run(&'a self, sender: &SyncSender<Outcome<'a>>) {
         loop {
             let start = self.next.fetch_add(CLAIM, Ordering::Relaxed);
             if start >= self.paths.len() {
                 return;
             }
             let claim = &self.paths[start..(start + CLAIM).min(self.paths.len())];
-            let verified = self.root.begin_reads().and_then(|mut reads| {
-                for (path, id) in claim.iter().zip(start as i64 + 1..) {
-                    // Extraction contains its own panics; this guards the rest
-                    // of the per-file path so one file can never take down
-                    // the host.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.read_one(&mut reads, path, id)
-                    }))
-                    .unwrap_or(Outcome::ReadFailed);
-                    outcomes.push(outcome);
-                }
-                reads.finish()
-            });
-            if let Err(error) = verified {
-                let _ = sender.send(Outcome::ScanFailed(error));
-                return;
-            }
-            for outcome in outcomes.drain(..) {
-                if sender.send(outcome).is_err() {
+            let mut claim = claim.iter().zip(start as i64 + 1..).peekable();
+            while claim.peek().is_some() {
+                if !self.read_some(&mut claim, sender) {
                     return;
                 }
             }
         }
     }
 
-    fn read_one(&self, reads: &mut GuardedReads<'_>, path: &str, id: i64) -> Outcome {
+    /// Read files up to the end of the claim or the first long word list,
+    /// then hand them over once the root is known to have stayed in place.
+    /// False when the build is over.
+    fn read_some<'p>(
+        &'a self,
+        claim: &mut impl Iterator<Item = (&'p String, i64)>,
+        sender: &SyncSender<Outcome<'a>>,
+    ) -> bool {
+        let mut outcomes = Vec::with_capacity(CLAIM);
+        let verified = self.root.begin_reads().and_then(|mut reads| {
+            for (path, id) in claim {
+                // Extraction contains its own panics; this guards the rest
+                // of the per-file path so one file can never take down
+                // the host.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.read_one(&mut reads, path, id)
+                }))
+                .unwrap_or(Outcome::ReadFailed);
+                // Room taken here is only given back by the writer, so
+                // it is handed over before this thread waits for more.
+                let long = matches!(outcome, Outcome::Indexed(_, _, Some(_)));
+                outcomes.push(outcome);
+                if long {
+                    break;
+                }
+            }
+            reads.finish()
+        });
+        if let Err(error) = verified {
+            let _ = sender.send(Outcome::ScanFailed(error));
+            return false;
+        }
+        outcomes
+            .into_iter()
+            .all(|outcome| sender.send(outcome).is_ok())
+    }
+
+    fn read_one(&'a self, reads: &mut GuardedReads<'_>, path: &str, id: i64) -> Outcome<'a> {
         // Held until the file is extracted: its text and its masked copy live
         // that long, its word list is small beside them.
         let large = |size| (size > LARGE_FILE).then(|| self.large.hold(size));
@@ -320,7 +347,9 @@ impl Work<'_> {
             targets
         };
         record.targets = record.extracted.imports.iter().map(resolve).collect();
-        Outcome::Indexed(id, Box::new(record))
+        let words = record.extracted.tokens.len();
+        let room = (words > LONG_LIST).then(|| self.words.hold(words as u64));
+        Outcome::Indexed(id, Box::new(record), room)
     }
 }
 
@@ -350,20 +379,22 @@ impl<'c> ColdWriter<'c> {
     /// Drain the workers, committing bounded batches. A custody failure
     /// reported by any worker stops at once, before another batch commits;
     /// dropping the receiver stops the other workers.
-    fn consume(&mut self, receiver: Receiver<Outcome>) -> Result<Option<io::Error>> {
-        let mut batch: Vec<(i64, Box<FileRecord>)> = Vec::new();
+    fn consume(&mut self, receiver: Receiver<Outcome<'_>>) -> Result<Option<io::Error>> {
+        let mut batch = Vec::new();
+        let mut rooms = Vec::new();
         let mut words = 0;
         let mut opened = Instant::now();
         loop {
             let hold = self.batch_time.max(self.started.elapsed() / 4);
             let wait = hold.saturating_sub(opened.elapsed());
             match receiver.recv_timeout(wait) {
-                Ok(Outcome::Indexed(id, record)) => {
+                Ok(Outcome::Indexed(id, record, room)) => {
                     if batch.is_empty() {
                         opened = Instant::now();
                     }
                     words += record.extracted.tokens.len();
                     batch.push((id, record));
+                    rooms.extend(room);
                 }
                 Ok(Outcome::Absent) => self.report.absent += 1,
                 Ok(Outcome::Denied) => self.report.denied += 1,
@@ -379,6 +410,7 @@ impl<'c> ColdWriter<'c> {
                     || opened.elapsed() >= hold)
             {
                 self.flush(&mut batch)?;
+                rooms.clear();
                 words = 0;
                 opened = Instant::now();
             }

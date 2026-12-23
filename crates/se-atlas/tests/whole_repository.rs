@@ -428,6 +428,26 @@ fn a_file_without_a_flag_has_every_word_listed() {
     assert_eq!(found.flags & missing, flags::LONG_TOKENS);
     assert!(holds(&found, "after"));
 
+    // More keys than an outline could show cost a data file its outline, not
+    // its words.
+    let keys: String = (0..25_000)
+        .map(|at| format!("\"key{at}\": {at},\n"))
+        .collect();
+    let found = extract(
+        "big.json",
+        format!("{{\n{keys}\"last\": 0}}\n").as_bytes(),
+        false,
+    );
+    assert_eq!(found.flags & missing, 0);
+    assert_ne!(found.flags & flags::MINIFIED, 0);
+    assert!(found.symbols.is_empty() && holds(&found, "key24999"));
+
+    // So does nesting nothing real reaches, whose outline would take minutes.
+    let deep = "function f<T extends {\n".repeat(20_000);
+    let found = extract("deep.ts", deep.as_bytes(), false);
+    assert_eq!(found.flags & missing, 0);
+    assert!(found.symbols.is_empty() && holds(&found, "extends"));
+
     // Past the bound on different words, words are missing outright.
     let many: String = (0..1_100_000).map(|at| format!("w{at} ")).collect();
     let found = extract("a.txt", many.as_bytes(), false);

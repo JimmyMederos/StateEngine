@@ -82,16 +82,12 @@ pub(crate) fn configure_writer(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Settings while a whole index is written. Every checkpoint waits for the
-/// disk twice, so they come after 64 MiB instead of 2, and a larger page
-/// cache keeps the token indexes from being read back while they grow. The
-/// memory goes back when the build ends.
-pub(crate) fn bulk_writes(conn: &Connection, bulk: bool) -> Result<()> {
-    conn.execute_batch(if bulk {
-        "PRAGMA wal_autocheckpoint=32768; PRAGMA cache_size=-65536;"
-    } else {
-        "PRAGMA wal_autocheckpoint=1000; PRAGMA cache_size=-8192; PRAGMA shrink_memory;"
-    })?;
+/// While a whole index is written, move the log into the database after 64 MiB
+/// instead of 2: each time waits for the disk twice, which on a busy one took
+/// most of a first build.
+pub(crate) fn rare_checkpoints(conn: &Connection, rare: bool) -> Result<()> {
+    let pages = if rare { 32_768 } else { 1_000 };
+    conn.pragma_update(None, "wal_autocheckpoint", pages)?;
     Ok(())
 }
 

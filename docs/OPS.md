@@ -329,7 +329,7 @@ With captain nudges on, an attached project's captain that sits idle on open ass
 This block is generated from the `ops!` registry in `crates/se-core/src/ops/mod.rs` and the design tables above; `cargo test` fails when it drifts from either source. Regenerate with `SE_OPS_INVENTORY_UPDATE=1 cargo test -p se-core --test ops_inventory_drift`.
 
 <!-- BEGIN GENERATED: ops-inventory (do not edit between the markers) -->
-Registered: 88 operations (80 core, 8 Atlas), 44 MCP tools (40 core, 4 Atlas). Planned: 5 operations, 1 MCP tool.
+Registered: 89 operations (80 core, 9 Atlas), 44 MCP tools (40 core, 4 Atlas). Planned: 5 operations, 1 MCP tool.
 
 | Operation | CLI | MCP tool | Auth | Effect |
 | --- | --- | --- | --- | --- |

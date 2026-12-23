@@ -145,7 +145,7 @@ impl Repository {
 
 fn stamp(root: &NativeSourceRoot, path: &str) -> Stamp {
     let facts = root.open_relative(path).ok()??.opened_revision();
-    Some((facts.file, facts.size, i128::from(facts.mtime_unix_nanos)))
+    Some((facts.file, facts.size, facts.mtime_unix_nanos))
 }
 
 /// Git replaces its index by rename, so an opened one is whole. A repository

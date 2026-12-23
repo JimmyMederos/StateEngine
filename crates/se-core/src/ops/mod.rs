@@ -2,8 +2,10 @@
 //! production operations here; no placeholder handlers or phantom tools are exposed.
 pub mod administration;
 pub mod atlas;
+pub mod atlas_coverage;
 pub mod atlas_hook;
 pub use atlas::*;
+pub use atlas_coverage::{AtlasCoverage, AtlasCoverageOutput};
 pub use atlas_hook::{AtlasAugment, AtlasHookOutput, AtlasHookTarget};
 pub mod assignment;
 pub use assignment::{

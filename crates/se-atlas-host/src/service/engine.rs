@@ -5,6 +5,7 @@
 //! Every long loop checks for a stop between files, so shutdown is prompt.
 mod batch;
 mod git;
+mod pace;
 mod tracked;
 
 use crate::service::{
@@ -110,6 +111,7 @@ struct Engine<'a> {
     /// Files a build could not read, before a reconcile names them.
     unnamed_failed: u64,
     watcher: Option<Watcher>,
+    pace: pace::Pace,
     /// What Git tracked when the tree was last walked.
     repository: Option<Arc<Repository>>,
     head: Option<Vec<u8>>,
@@ -173,6 +175,7 @@ impl<'a> Engine<'a> {
             failed: BTreeMap::new(),
             unnamed_failed: 0,
             watcher: None,
+            pace: pace::Pace::default(),
             repository: None,
             head: None,
             head_waiting: None,
@@ -389,6 +392,12 @@ impl<'a> Engine<'a> {
     fn index(&mut self, path: &str) -> Option<i64> {
         self.last_write = Instant::now();
         let outcome = (0..2).find_map(|_| self.write(path).ok());
+        let took = self.last_write.elapsed();
+        if took >= pace::SLOW
+            && matches!(crate::service::reconcile::stat(&self.source, path), Ok(Some((size, _))) if size > pace::LARGE)
+        {
+            self.pace.rest(path, took);
+        }
         if let Some(outcome) = outcome {
             self.failed.remove(path);
             return match outcome {
@@ -444,7 +453,7 @@ impl<'a> Engine<'a> {
     fn serve(&mut self, receiver: &Receiver<Msg>, on_available: &impl Fn()) {
         loop {
             let recovering = self.reconcile_failure.is_some();
-            let pending = self.shared.dirty().is_ok_and(|dirty| !dirty.is_empty());
+            let pending = self.shared.dirty().is_ok_and(|dirty| self.pace.due(&dirty));
             let message = match self.wait_duration(pending) {
                 Some(wait) => receiver.recv_timeout(wait),
                 None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),

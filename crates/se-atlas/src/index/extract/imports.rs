@@ -16,6 +16,7 @@ pub const MAX_STATEMENT: usize = 64 * 1024;
 /// How far a statement is followed once one in the file never ended, so
 /// broken code cannot make every later one cost the full length.
 const SHORT_STATEMENT: usize = 4 * 1024;
+const MAX_PREFIX: usize = 512;
 
 struct ImportCollector {
     items: Vec<ImportSpec>,
@@ -100,22 +101,21 @@ fn word_sites<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> +
 }
 
 fn rust_imports(masked: &str, out: &mut ImportCollector) {
+    let mut longest = MAX_STATEMENT;
     let mut use_spans: Vec<(usize, usize)> = Vec::new();
     for at in word_sites(masked, "use") {
         let Some(reexport) = rust_item_prefix(&masked[..at]) else {
             continue;
         };
         let rest = &masked[at + 3..];
-        let Some(end) = rest.find(';') else {
-            if rest.len() > MAX_STATEMENT {
+        let end = rest.bytes().take(longest).position(|b| b == b';');
+        let Some(end) = end else {
+            if rest.len() > longest {
+                longest = SHORT_STATEMENT;
                 out.truncated = true;
             }
             continue;
         };
-        if end > MAX_STATEMENT {
-            out.truncated = true;
-            continue;
-        }
         use_spans.push((at, at + 3 + end + 1));
         let mut leaves = Vec::new();
         reexport::expand_rust_tree(
@@ -164,6 +164,11 @@ fn module_path(leaf: &str) -> &str {
 
 /// `Some(is_pub)` when the text before a keyword ends a previous item.
 fn rust_item_prefix(before: &str) -> Option<bool> {
+    // Only `pub` or a short `pub(in path)` may stand before the keyword, so
+    // there is no need to look further back for where the item starts.
+    let before = before.trim_end();
+    let near = before.ceil_char_boundary(before.len().saturating_sub(MAX_PREFIX));
+    let before = &before[near..];
     let cut = before.rfind([';', '{', '}', ']']).map_or(0, |at| at + 1);
     let chunk = before[cut..].trim();
     if chunk.is_empty() {
