@@ -2,11 +2,11 @@
 //! what it looks like and answered in the form that fits, and several share
 //! one byte budget. A question that fails never hides the others.
 use super::{
-    AtlasFindOutput, AtlasInspectOutput, AtlasOptions, AtlasTraceOutput, INSPECT_MIN_BYTES,
-    inspect_exit,
+    AtlasFindOutput, AtlasImpact, AtlasInspectOutput, AtlasOptions, AtlasTraceOutput,
+    INSPECT_MIN_BYTES, inspect_exit,
     reading::{self, Reading},
 };
-use crate::ops::inputs::Validate;
+use crate::ops::{AnyOp, inputs::Validate};
 use schemars::JsonSchema;
 use se_types::{Result, SeError, code::*};
 use serde::{Deserialize, Serialize};
@@ -92,7 +92,43 @@ impl JsonSchema for Questions {
     }
 }
 
+/// The base of `impact --diff` or `impact --diff BASE`, with or without the
+/// `se atlas` a shell needs before it.
+fn diff(question: &str) -> Option<&str> {
+    let command = question.trim_start_matches("se atlas ");
+    match command.split_whitespace().collect::<Vec<_>>()[..] {
+        ["impact", "--diff"] => Some("HEAD"),
+        ["impact", "--diff", base] => Some(base),
+        _ => None,
+    }
+}
+
 impl AtlasAsk {
+    /// What a tool call runs: an agent without a shell asks for the report on
+    /// its edits by the words of the command, and gets that command's.
+    pub(in crate::ops) fn routed(self) -> Result<AnyOp> {
+        let texts = self.query.as_slice();
+        let Some(base) = texts.iter().find_map(|text| diff(text.as_str())) else {
+            return Ok(AnyOp::AtlasAsk(self));
+        };
+        if texts.len() > 1 || self.section.is_some() {
+            return Err(SeError::invalid(
+                "Atlas questions",
+                "impact --diff alone, without a section",
+            )
+            .advise("Ask the rest in another call."));
+        }
+        let impact = AtlasImpact {
+            target: None,
+            diff: Some(base.to_owned()),
+            depth: super::depth(),
+            include_name_only: false,
+            options: self.options,
+        };
+        impact.validate()?;
+        Ok(AnyOp::AtlasImpact(impact))
+    }
+
     /// Whether any of the questions is about calls.
     pub fn follows_calls(&self) -> bool {
         let mut questions = self.query.as_slice().iter();
@@ -322,7 +358,7 @@ impl AtlasFindOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::{AnyOp, decode_tool};
+    use crate::ops::decode_tool;
     use serde_json::json;
 
     fn asked(arguments: serde_json::Value) -> Result<Vec<String>> {
@@ -334,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn one_call_takes_a_question_an_array_or_the_other_tools_spelling() -> Result<()> {
+    fn one_call_takes_a_question_or_an_array_of_them() -> Result<()> {
         for (arguments, wanted) in [
             (json!({"query":"parse_config"}), &["parse_config"][..]),
             (
@@ -347,17 +383,40 @@ mod tests {
                 json!({"query":"open_file, close_file"}),
                 &["open_file,", "close_file"],
             ),
-            (json!({"target":"parse_config"}), &["parse_config"]),
         ] {
             assert_eq!(asked(arguments.clone())?, wanted, "{arguments}");
         }
         for refused in [
             json!({"query":[]}),
             json!({"query":vec!["a_b"; ASK_QUESTIONS + 1]}),
-            json!({"query":"a_b","target":"c_d"}),
+            json!({"target":"a_b"}),
+            json!({"query":["impact --diff","a_b"]}),
+            json!({"query":"impact --diff","section":"refs"}),
+            json!({"query":"impact --diff HEAD..main"}),
             json!({"query":["a_b","c_d"],"cursor":"r1_0"}),
         ] {
             assert!(asked(refused.clone()).is_err(), "{refused}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_words_of_the_diff_command_ask_for_its_report() -> Result<()> {
+        for (query, base) in [
+            ("impact --diff", "HEAD"),
+            ("se atlas impact --diff", "HEAD"),
+            ("impact --diff main", "main"),
+        ] {
+            let input = json!({"query":query,"byte_budget":9000});
+            let AnyOp::AtlasImpact(input) = decode_tool("stateengine_atlas", input)? else {
+                return Err(SeError::invalid("test", "an impact report"));
+            };
+            assert_eq!(input.diff.as_deref(), Some(base), "{query}");
+            assert_eq!(input.options.byte_budget, 9000);
+        }
+        // A thing of that name, and words about it, are still questions.
+        for query in ["diff", "impact", "impact of a diff"] {
+            assert_eq!(asked(json!({"query":query}))?, [query]);
         }
         Ok(())
     }

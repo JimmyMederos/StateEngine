@@ -1,5 +1,5 @@
 //! Independent controls through the public discovery and argument decoder.
-use se_core::ops::{decode_tool, mcp_tools, schema_catalogue};
+use se_core::ops::{decode_operation, decode_tool, mcp_tools, schema_catalogue};
 use se_types::{Class, Code, Detail, MessageId};
 use serde_json::{Value, json};
 
@@ -82,14 +82,10 @@ fn actual_value_grammars_remain_enforced_after_discovery_trim() -> Check {
             json!({"target_agent_id":"bad id","idempotency_key":"synthetic-review-stop"}),
         ),
         ("stateengine_resume", json!({"byte_budget":1})),
-        ("stateengine_atlas_find", json!({"query":"work","limit":0})),
+        ("stateengine_atlas", json!({"query":"work","limit":0})),
         (
-            "stateengine_atlas_inspect",
-            json!({"target":{"File":"src/example.rs"},"byte_budget":1024}),
-        ),
-        (
-            "stateengine_atlas_inspect",
-            json!({"target":"src/example.rs","limit":0}),
+            "stateengine_atlas",
+            json!({"query":"src/example.rs","byte_budget":1024}),
         ),
     ] {
         refusal(tool, arguments)?;
@@ -109,7 +105,7 @@ fn actual_value_grammars_remain_enforced_after_discovery_trim() -> Check {
         json!({"File":"src/example.rs"}),
         json!({"Symbol":{"Name":{"name":"example"}}}),
     ] {
-        decode_tool("stateengine_atlas_inspect", json!({"target":target}))?;
+        decode_operation("atlas.inspect", json!({"target":target}), None)?;
     }
     Ok(())
 }
@@ -167,13 +163,10 @@ fn discovery_keeps_registered_tools_and_accepts_nullable_choices() -> Check {
         .collect::<Check<std::collections::BTreeSet<_>>>()?;
     assert_eq!(names, expected);
     for (name, arguments) in [
+        ("stateengine_atlas", json!({"query":"work","section":null})),
         (
-            "stateengine_atlas_find",
-            json!({"query":"work","mode":null}),
-        ),
-        (
-            "stateengine_atlas_find",
-            json!({"query":"work","mode":"exact"}),
+            "stateengine_atlas",
+            json!({"query":"work","section":"refs"}),
         ),
         (
             "stateengine_agent_create",

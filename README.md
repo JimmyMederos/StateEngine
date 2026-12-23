@@ -149,15 +149,14 @@ se doctor
 
 ## What your agent can do
 
-Managed Claude Code, Codex, and ACP sessions get StateEngine's MCP tool catalogue (up to **46 MCP tools** across **93 registered operations**, scoped by each session's grants). Owner-approved external seats get the same tools as a launched agent, scoped the same way.
+Managed Claude Code, Codex, and ACP sessions get StateEngine's MCP tool catalogue (up to **41 MCP tools** across **93 registered operations**, scoped by each session's grants). Owner-approved external seats get the same tools as a launched agent, scoped the same way.
 
 ### Map the codebase before editing (Atlas)
 
 Instead of burning context tokens grepping and loading entire files, your agent queries a pure-Rust incremental code index that runs locally on Linux, macOS, and Windows:
 
 - **One call for any question (`se atlas QUESTION` or `stateengine_atlas`):** Give a name, path, `path:line`, exact text, regex or a short description, or several at once. It works out which it is, returns source, callers and tests or the matching lines, and says how it read the question.
-- **One-call pre-edit dossier (`stateengine_atlas_inspect`):** Given a path, `path:line`, or symbol name, returns declarations, callers and references, dependents within two hops, likely covering tests, the changes Atlas indexed in that file in the last seven days with the agent behind each edit it witnessed, and linked project mail.
-- **Post-edit digest (`stateengine_atlas_impact` with `diff: true`):** Lists the symbols your changed lines touch, the callers to check, the tests to run, other agents' recent edits there, and, as a separate hint, files that Git history often changed together with these.
+- **Post-edit digest (`se atlas impact --diff`, or that text as the tool's `query`):** Lists the symbols your changed lines touch, old names still used, the callers to check, the tests to run, other agents' recent edits there, and, as a separate hint, files that Git history often changed together with these.
 - **Compact pointers, not file dumps:** Returns file paths, line ranges, and verified byte sizes so the agent reads only the slice it needs.
 - **Automatic repo map & pre-edit hooks:** Resume context embeds a compact map of key files and declarations. In Claude Code and Codex (managed or adopted), pre-search and pre-read hooks automatically surface confident Atlas hints within a strict deadline (75 ms, or 100 ms on Windows) and never block tool calls. Claude Code also gets one before an edit, naming any other agent that just edited the same file.
 - **19 languages out of the box:** Rust, TypeScript, JavaScript, Python, Go, C, C++, Java, C#, Kotlin, Zig, Shell, SQL, Markdown, TOML, YAML, JSON, Makefile, and Dockerfile (with text indexing for everything else).
@@ -271,7 +270,7 @@ se remote watch --host build --target PROJECT_ID/AGENT_ID
 | [docs/USING.md](docs/USING.md) | Step-by-step walkthrough, status meanings, resume, adoption, Atlas, external seats, MCP arguments |
 | [docs/HARNESSES.md](docs/HARNESSES.md) | Providers, permission profiles, per-agent model overrides, ACP & custom harnesses |
 | [docs/REMOTE.md](docs/REMOTE.md) | SSH pairing, remote mail, permissions, remote launch, stop, and delegation |
-| [docs/OPS.md](docs/OPS.md) | Complete operation inventory (93 registered operations and 46 MCP tools) |
+| [docs/OPS.md](docs/OPS.md) | Complete operation inventory (93 registered operations and 41 MCP tools) |
 | [docs/IPC.md](docs/IPC.md) | Local-IPC v1 wire protocol, framing, mutual-auth handshake, and capability negotiation |
 | [docs/TRUST.md](docs/TRUST.md) | What the Owner/agent boundary enforces under one OS user, its limits, and when to isolate agents |
 

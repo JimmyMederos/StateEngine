@@ -168,7 +168,7 @@ fn a_diff_inside_one_function_reaches_only_its_callers_and_tests() -> TestResult
     let edit = |text: &str| live.repo.write("src/lib.rs", text);
     // Asked at once after the edit: the answer waits for the index itself.
     edit(&LIB.replace("    1\n", "    1 + 0\n"))?;
-    let output = impact(&live, json!({"diff": true, "format": "json"}))?;
+    let output = impact(&live, json!({"diff": "HEAD", "format": "json"}))?;
     let (found, value) = body(&output)?;
     let scope = found.diff.as_ref().ok_or("no diff scope")?;
     let touched: Vec<_> = scope
@@ -187,7 +187,7 @@ fn a_diff_inside_one_function_reaches_only_its_callers_and_tests() -> TestResult
         "pub mod only_beta;\n",
         "pub mod only_beta;\npub use only_beta::*;\n",
     ))?;
-    let output = impact(&live, json!({"diff": true, "format": "json"}))?;
+    let output = impact(&live, json!({"diff": "HEAD", "format": "json"}))?;
     let (found, value) = body(&output)?;
     let scope = found.diff.as_ref().ok_or("no diff scope")?;
     assert!(scope.symbols.is_empty(), "{scope:?}");
@@ -197,7 +197,7 @@ fn a_diff_inside_one_function_reaches_only_its_callers_and_tests() -> TestResult
 
     // Renamed while a caller still says `beta`: that caller must be found.
     edit(&LIB.replace("pub fn beta", "pub fn gamma"))?;
-    let output = impact(&live, json!({"diff": true, "format": "json"}))?;
+    let output = impact(&live, json!({"diff": "HEAD", "format": "json"}))?;
     let (found, value) = body(&output)?;
     let scope = found.diff.as_ref().ok_or("no diff scope")?;
     let gone = scope.removed.first().ok_or("the rename was missed")?;
@@ -293,15 +293,15 @@ fn the_whole_digest_reads_the_same_from_either_surface_and_fits_its_budget() -> 
     let mut live = live("digest")?;
     live.repo
         .write("src/lib.rs", &LIB.replace("    1\n", "    1 + 0\n"))?;
-    with_history(&live, &json!({"diff": true}))?;
+    with_history(&live, &json!({"diff": "HEAD"}))?;
     edited_by(&live, "src/lib.rs", "rhea\u{202e}")?;
 
     for format in ["json", "compact"] {
-        let tool = impact(&live, json!({"diff": true, "format": format}))?;
+        let tool = impact(&live, json!({"diff": "HEAD", "format": format}))?;
         let shell = impact(&live, json!({"diff": "HEAD", "format": format}))?;
         assert_eq!(serde_json::to_value(&tool)?, serde_json::to_value(&shell)?);
     }
-    let output = impact(&live, json!({"diff": true, "format": "compact"}))?;
+    let output = impact(&live, json!({"diff": "HEAD", "format": "compact"}))?;
     let text = compact(&output, 4096, false, Surface::Tool)?.ok_or("no text")?;
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(
@@ -333,7 +333,7 @@ fn the_whole_digest_reads_the_same_from_either_surface_and_fits_its_budget() -> 
     for budget in [1024, 1200, 1500, 2048] {
         let output = impact(
             &live,
-            json!({"diff": true, "format": "json", "byte_budget": budget}),
+            json!({"diff": "HEAD", "format": "json", "byte_budget": budget}),
         )?;
         let mut printed = Vec::new();
         se_types::terminal::write_json(&mut printed, &se_mcp::presented(&output))?;
@@ -344,7 +344,7 @@ fn the_whole_digest_reads_the_same_from_either_surface_and_fits_its_budget() -> 
         );
         let output = impact(
             &live,
-            json!({"diff": true, "format": "compact", "byte_budget": budget}),
+            json!({"diff": "HEAD", "format": "compact", "byte_budget": budget}),
         )?;
         let text = compact(&output, budget - 256, false, Surface::Cli)?.ok_or("no text")?;
         assert!(text.len() <= budget - 256, "{text}");
@@ -445,7 +445,7 @@ fn wide(lost: &str) -> Outcome<LiveRoot> {
         let path = format!("tests/{name}_check.rs");
         live.repo.write(&path, &check("assert!(1 < 2);"))?;
     }
-    with_history(&live, &json!({"diff": true}))?;
+    with_history(&live, &json!({"diff": "HEAD"}))?;
     edited_by(&live, &handler(3), "rhea")?;
     Ok(live)
 }
@@ -458,7 +458,7 @@ fn a_ten_file_diff_answers_at_the_smallest_budget_with_callers_before_companions
     let mut live = wide(&lost)?;
     let output = impact(
         &live,
-        json!({"diff": true, "format": "json", "byte_budget": 65536}),
+        json!({"diff": "HEAD", "format": "json", "byte_budget": 65536}),
     )?;
     let (found, every) = body(&output)?;
     let scope = found.diff.as_ref().ok_or("no diff scope")?;
@@ -475,7 +475,7 @@ fn a_ten_file_diff_answers_at_the_smallest_budget_with_callers_before_companions
         let ask = |format: &str| {
             impact(
                 &live,
-                json!({"diff": true, "format": format, "byte_budget": budget}),
+                json!({"diff": "HEAD", "format": format, "byte_budget": budget}),
             )
         };
         let output = ask("compact")?;
@@ -570,7 +570,7 @@ fn whole_file_and_removed_symbol_fallback_render_as_neutral_dependents() -> Test
         "export function gamma_v2() { return 1; }\nexport function keep() { return 2; }\n",
     )?;
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
-    let diff_out = impact(&live, json!({"diff": true, "format": "compact"}))?;
+    let diff_out = impact(&live, json!({"diff": "HEAD", "format": "compact"}))?;
     let (_, diff_val) = body(&diff_out)?;
     assert_eq!(diff_val.dependents.len(), 1, "{diff_val:?}");
     assert_eq!(diff_val.dependents[0].relation, None, "{diff_val:?}");
@@ -616,7 +616,7 @@ fn multi_symbol_diff_merge_pairs_caller_relation_with_direct_hop() -> TestResult
         .write("src/zeta.ts", "export function zeta() { return 20; }\n")?;
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
 
-    let out = impact(&live, json!({"diff": true, "format": "compact"}))?;
+    let out = impact(&live, json!({"diff": "HEAD", "format": "compact"}))?;
     let (_, val) = body(&out)?;
     let both = val
         .dependents

@@ -264,10 +264,10 @@ fn grouped(
             && hidden > 0
         {
             let narrow = match surface {
-                Surface::Cli => format!("--in {}", escape(path)),
-                Surface::Tool => format!("paths [\"{}\"]", escape(path)),
+                Surface::Cli => format!(": --in {}", escape(path)),
+                Surface::Tool => String::new(),
             };
-            output.push_str(&format!("  +{hidden} more here: {narrow}\n"));
+            output.push_str(&format!("  +{hidden} more here{narrow}\n"));
         }
     }
     Ok(())
