@@ -1,99 +1,88 @@
 //! A streamed prefix is provisional. Only a terminal prompt response seals it.
+mod payload;
 use super::failure;
-use crate::tool_capture::workspace_targets as targets;
-use se_types::Result;
-use serde::{Deserialize, Serialize};
+pub(crate) use payload::is_copilot_ephemeral_notice;
+pub use payload::{
+    ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText, TurnItem, TurnNote,
+    TurnNoteKind,
+};
+pub(super) use payload::{bounded_permission_tool, text};
+use payload::{bounded_tool_capture, fit, is_edit_tool};
+use se_types::{Result, SeError};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TURN: usize = 8 * 1024 * 1024;
-/// A tool-call string longer than this is captured as `{"omitted": true,
-/// "bytes": N}`, so one large edit or output cannot exhaust the turn bound.
-const MAX_TOOL_STRING: usize = 64 * 1024;
 /// One captured message becomes one canonical body, which has this bound.
 const MAX_MESSAGE: usize = se_types::Body::MAX_BYTES;
+/// Synthetic request-ID base for post-answer autonomous turns (disjoint from JSON-RPC IDs).
+pub const AUTONOMOUS_REQUEST_BASE: u64 = 1u64 << 62;
+const MAX_AUTONOMOUS_EVENTS: usize = 4096;
+const MAX_PROMPT_HELPER_EVENTS: usize = 256;
+const MAX_PROMPT_HELPER_BYTES: usize = 256 * 1024;
+const NOTE_RESERVE: usize = 512;
+const MAX_NOTE_BYTES: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CapturedMessage {
-    pub role: String,
-    pub text: String,
-}
-/// Chronology references bounded message/tool arrays without duplicating content.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TurnItem {
-    Message {
-        index: usize,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TurnKind {
+    Prompt {
+        helper_events: usize,
+        helper_bytes: usize,
+        helper_truncated: bool,
     },
-    Tool {
-        index: usize,
+    Autonomous {
+        events: usize,
+        truncated: bool,
     },
-    /// A protocol permission request refused by the saved preset during this turn.
-    Refusal {
-        index: usize,
-    },
-    /// A protocol permission request explicitly approved by the Owner during this turn.
-    Approval {
-        index: usize,
-    },
-    /// An update variant this version does not recognise, retained raw.
-    Unrecognized {
-        index: usize,
-    },
-}
-/// Permanently sealed items from an active turn (preceding a tool call or
-/// unrecognized update) ready for incremental durable capture.
-#[derive(Clone, Debug)]
-pub struct ActiveProgress {
-    pub request: u64,
-    pub input_key: String,
-    pub input: String,
-    pub messages: Vec<CapturedMessage>,
-    pub tools: Vec<Value>,
-    pub refusals: Vec<String>,
-    pub approvals: Vec<String>,
-    pub unrecognized: Vec<Value>,
-    pub order: Vec<TurnItem>,
-    pub flushed_to: usize,
-}
-/// A complete protocol turn, still awaiting host-owned durable capture.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CompletedTurn {
-    pub request: u64,
-    pub input_key: String,
-    pub input: String,
-    pub messages: Vec<CapturedMessage>,
-    pub tools: Vec<Value>,
-    #[serde(default)]
-    pub refusals: Vec<String>,
-    #[serde(default)]
-    pub approvals: Vec<String>,
-    /// Raw updates whose variant this version does not recognise.
-    #[serde(default)]
-    pub unrecognized: Vec<Value>,
-    pub order: Vec<TurnItem>,
-    pub stop_reason: String,
-}
-#[derive(Clone)]
-pub struct ProvisionalText {
-    pub text: String,
-    pub total_bytes: u64,
-    pub omitted_bytes: u64,
-}
-/// GitHub Copilot renders live-only `session.info` / `session.warning` notices
-/// (such as `"Info: /path/to/file"` during file writes) as `agent_message_chunk`
-/// frames without a `messageId`, and never persists or replays them on
-/// `session/load`. Real Copilot assistant replies always carry `messageId`.
-pub(crate) fn is_copilot_ephemeral_notice(update: &Value) -> bool {
-    update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
-        && update.get("messageId").is_none()
-        && update.pointer("/content/type").and_then(Value::as_str) == Some("text")
-        && update
-            .pointer("/content/text")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.starts_with("Info: ") || t.starts_with("Warning: "))
 }
 
+impl Default for TurnKind {
+    fn default() -> Self {
+        Self::Prompt {
+            helper_events: 0,
+            helper_bytes: 0,
+            helper_truncated: false,
+        }
+    }
+}
+
+enum TurnUpdateError {
+    BoundExceeded,
+    Fatal(SeError),
+}
+
+impl From<SeError> for TurnUpdateError {
+    fn from(err: SeError) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+impl TurnUpdateError {
+    fn into_se_error(self) -> SeError {
+        match self {
+            Self::BoundExceeded => failure("ACP capture", "eight-MiB turn bound exceeded"),
+            Self::Fatal(err) => err,
+        }
+    }
+}
+
+type UpdateResult = std::result::Result<(), TurnUpdateError>;
+
+struct SealSpec<'a> {
+    request: u64,
+    reason: &'a str,
+    autonomous: bool,
+    tools: Vec<Value>,
+    notes: Vec<TurnNote>,
+    order: Vec<TurnItem>,
+    prompt_error: Option<super::wire::PromptErrorState>,
+}
+
+fn is_terminal_tool_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled")
+}
+
+#[derive(Default)]
 pub(crate) struct Turn {
     pub request: Option<u64>,
     pub input_key: String,
@@ -103,6 +92,7 @@ pub(crate) struct Turn {
     refusals: Vec<String>,
     approvals: Vec<String>,
     unrecognized: Vec<Value>,
+    notes: Vec<TurnNote>,
     order: Vec<TurnItem>,
     statuses: BTreeMap<String, String>,
     permission_tools: BTreeSet<String>,
@@ -111,10 +101,15 @@ pub(crate) struct Turn {
     /// kind and still carry edit bodies. A subset of `statuses`, so bounded
     /// by the same turn byte count.
     edit_tools: BTreeSet<String>,
+    /// Still-open background tool IDs carried across autonomous flushes or
+    /// errored prompt retirements, mapping `toolCallId -> is_edit`.
+    carried_tools: BTreeMap<String, bool>,
     bytes: usize,
-    echo: String,
+    echo: super::wire::EchoState,
     last_message: Option<(String, Option<String>)>,
+    kind: TurnKind,
 }
+
 impl Turn {
     pub fn new(key: String, input: String) -> Result<Self> {
         if key.is_empty() || key.len() > 512 || input.is_empty() || input.len() > MAX_TURN {
@@ -125,42 +120,80 @@ impl Turn {
         }
         let bytes = input.len();
         Ok(Self {
-            request: None,
             input_key: key,
             input,
-            messages: Vec::new(),
-            tools: Vec::new(),
-            refusals: Vec::new(),
-            approvals: Vec::new(),
-            unrecognized: Vec::new(),
-            order: Vec::new(),
-            statuses: BTreeMap::new(),
-            permission_tools: BTreeSet::new(),
-            refused_tools: BTreeSet::new(),
-            edit_tools: BTreeSet::new(),
             bytes,
-            echo: String::new(),
-            last_message: None,
+            ..Self::default()
         })
     }
+
+    pub fn new_autonomous(seq: u64) -> Self {
+        Self {
+            request: Some(AUTONOMOUS_REQUEST_BASE.saturating_add(seq)),
+            input_key: format!("autonomous:{seq}"),
+            kind: TurnKind::Autonomous {
+                events: 0,
+                truncated: false,
+            },
+            ..Self::default()
+        }
+    }
+
+    fn is_autonomous(&self) -> bool {
+        matches!(self.kind, TurnKind::Autonomous { .. })
+    }
+
+    pub fn has_items(&self) -> bool {
+        !self.order.is_empty()
+    }
+
+    pub(super) fn seed_carried_tools(&mut self, tools: BTreeMap<String, bool>) {
+        self.carried_tools = tools;
+    }
+
+    pub(super) fn unsettled_tools(&self) -> Vec<(String, bool)> {
+        self.statuses
+            .iter()
+            .filter(|(_, status)| !is_terminal_tool_status(status))
+            .map(|(id, _)| {
+                let is_edit = self.edit_tools.contains(id)
+                    || self.carried_tools.get(id).copied().unwrap_or(false);
+                (id.clone(), is_edit)
+            })
+            .collect()
+    }
+
+    pub(super) fn settled_tool_ids(&self) -> Vec<String> {
+        self.statuses
+            .iter()
+            .filter(|(_, status)| is_terminal_tool_status(status))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// A permission request names a tool call before its update arrives; remember
     /// the id so an early tool_call_update cannot fail the connection.
     pub(super) fn permission_tool(&mut self, id: &str) -> Result<()> {
-        self.count(id.len())?;
+        self.count(id.len())
+            .map_err(TurnUpdateError::into_se_error)?;
         self.permission_tools.insert(id.into());
         Ok(())
     }
+
     /// Remember a tool call whose permission StateEngine refused, so an agent
     /// that omits a final `tool_call_update` after refusal still seals cleanly.
     pub(super) fn refused_tool(&mut self, id: &str) -> Result<()> {
-        self.count(id.len())?;
+        self.count(id.len())
+            .map_err(TurnUpdateError::into_se_error)?;
         self.refused_tools.insert(id.into());
         Ok(())
     }
+
     /// Record a preset permission refusal in turn order so durable capture
     /// commits it atomically with the active turn and its input key.
     pub(super) fn record_refusal(&mut self, reason: String) -> Result<()> {
-        self.count(reason.len() + std::mem::size_of::<TurnItem>())?;
+        self.count(reason.len() + std::mem::size_of::<TurnItem>())
+            .map_err(TurnUpdateError::into_se_error)?;
         self.order.push(TurnItem::Refusal {
             index: self.refusals.len(),
         });
@@ -168,10 +201,12 @@ impl Turn {
         self.last_message = None;
         Ok(())
     }
+
     /// Record an Owner-approved permission request in turn order so durable
     /// capture commits an audit trail alongside the active turn.
     pub(super) fn record_approval(&mut self, detail: String) -> Result<()> {
-        self.count(detail.len() + std::mem::size_of::<TurnItem>())?;
+        self.count(detail.len() + std::mem::size_of::<TurnItem>())
+            .map_err(TurnUpdateError::into_se_error)?;
         self.order.push(TurnItem::Approval {
             index: self.approvals.len(),
         });
@@ -179,6 +214,7 @@ impl Turn {
         self.last_message = None;
         Ok(())
     }
+
     /// Number of leading `order` entries that can never receive further chunks
     /// (every item up to and including the latest tool or unrecognized update).
     pub(super) fn flushable_order_len(&self) -> usize {
@@ -187,17 +223,10 @@ impl Turn {
         }
         self.order
             .iter()
-            .rposition(|item| {
-                matches!(
-                    item,
-                    TurnItem::Tool { .. }
-                        | TurnItem::Refusal { .. }
-                        | TurnItem::Approval { .. }
-                        | TurnItem::Unrecognized { .. }
-                )
-            })
+            .rposition(|item| !matches!(item, TurnItem::Message { .. }))
             .map_or(0, |last| last + 1)
     }
+
     /// Snapshot permanently sealed prefix items after `from_order` for live capture.
     pub(super) fn active_progress(&self, from_order: usize) -> Option<ActiveProgress> {
         let request = self.request?;
@@ -214,10 +243,12 @@ impl Turn {
             refusals: self.refusals.clone(),
             approvals: self.approvals.clone(),
             unrecognized: self.unrecognized.clone(),
+            notes: self.notes.clone(),
             order: self.order[..flushed_to].to_vec(),
             flushed_to,
         })
     }
+
     pub fn preview(&self) -> ProvisionalText {
         let total = self.messages.iter().map(|m| m.text.len()).sum::<usize>();
         let mut skip = total.saturating_sub(8192);
@@ -239,7 +270,13 @@ impl Turn {
             text,
         }
     }
+
     pub fn update(&mut self, update: &Value) -> Result<()> {
+        self.update_inner(update)
+            .map_err(TurnUpdateError::into_se_error)
+    }
+
+    fn update_inner(&mut self, update: &Value) -> UpdateResult {
         let kind = update
             .get("sessionUpdate")
             .and_then(Value::as_str)
@@ -262,7 +299,8 @@ impl Turn {
         }
         Ok(())
     }
-    fn message_chunk(&mut self, kind: &str, update: &Value) -> Result<()> {
+
+    fn message_chunk(&mut self, kind: &str, update: &Value) -> UpdateResult {
         // An image, audio or resource block is kept raw rather than dropped.
         let Some(text) = text(update.get("content"))? else {
             return self.unrecognized(update);
@@ -270,17 +308,13 @@ impl Turn {
         if text.is_empty() {
             return Ok(());
         }
-        self.count(text.len())?;
         if kind == "user_message_chunk" {
-            self.echo.push_str(text);
-            if !self.input.starts_with(&self.echo) {
-                return Err(failure(
-                    "ACP input echo",
-                    "echo differs from original offered text",
-                ));
+            if !self.is_autonomous() {
+                self.echo.observe(&self.input, text);
             }
             return Ok(());
         }
+        self.count(text.len())?;
         let id = update
             .get("messageId")
             .map(|v| {
@@ -322,18 +356,28 @@ impl Turn {
         self.last_message = Some(identity);
         Ok(())
     }
-    fn tool_call(&mut self, kind: &str, update: &Value) -> Result<()> {
+
+    fn tool_call(&mut self, kind: &str, update: &Value) -> UpdateResult {
         let id = update
             .get("toolCallId")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty() && v.len() <= 512)
             .ok_or_else(|| failure("ACP tool", "bounded tool identity required"))?;
         let status = update.get("status").and_then(Value::as_str);
+        if status.is_some_and(|s| {
+            !matches!(
+                s,
+                "pending" | "in_progress" | "completed" | "failed" | "cancelled"
+            )
+        }) {
+            return Err(failure("ACP tool", "unknown tool state").into());
+        }
         if kind == "tool_call" {
-            if self.statuses.contains_key(id) {
-                return Err(failure("ACP tool", "duplicate tool creation"));
+            if !self.is_autonomous() && self.statuses.contains_key(id) {
+                return Err(failure("ACP tool", "duplicate tool creation").into());
             }
             self.permission_tools.remove(id);
+            self.carried_tools.remove(id);
             self.statuses
                 .insert(id.into(), status.unwrap_or("pending").into());
             if is_edit_tool(update) {
@@ -341,8 +385,16 @@ impl Turn {
                 self.edit_tools.insert(id.into());
             }
         } else {
-            if !self.statuses.contains_key(id) && !self.permission_tools.remove(id) {
-                return Err(failure("ACP tool", "update has no original tool call"));
+            let carried_edit = self.carried_tools.get(id).copied();
+            if !self.is_autonomous()
+                && !self.statuses.contains_key(id)
+                && !self.permission_tools.remove(id)
+                && carried_edit.is_none()
+            {
+                return Err(failure("ACP tool", "update has no original tool call").into());
+            }
+            if carried_edit == Some(true) {
+                self.edit_tools.insert(id.into());
             }
             let original = self
                 .statuses
@@ -351,14 +403,6 @@ impl Turn {
             if let Some(status) = status {
                 *original = status.into();
             }
-        }
-        if status.is_some_and(|s| {
-            !matches!(
-                s,
-                "pending" | "in_progress" | "completed" | "failed" | "cancelled"
-            )
-        }) {
-            return Err(failure("ACP tool", "unknown tool state"));
         }
         // An update without its own kind keeps the kind its call opened with;
         // an explicit kind on the update still decides.
@@ -378,10 +422,13 @@ impl Turn {
         self.last_message = None;
         Ok(())
     }
+
     pub(crate) fn record_unrecognized(&mut self, update: &Value) -> Result<()> {
         self.unrecognized(update)
+            .map_err(TurnUpdateError::into_se_error)
     }
-    fn unrecognized(&mut self, update: &Value) -> Result<()> {
+
+    fn unrecognized(&mut self, update: &Value) -> UpdateResult {
         let bytes = serde_json::to_vec(update)
             .map_err(|_| failure("ACP update", "encoding failed"))?
             .len();
@@ -393,14 +440,155 @@ impl Turn {
         self.last_message = None;
         Ok(())
     }
-    fn count(&mut self, bytes: usize) -> Result<()> {
+
+    pub(crate) fn update_autonomous(&mut self, update: &Value) -> Result<()> {
+        let kind = update
+            .get("sessionUpdate")
+            .and_then(Value::as_str)
+            .ok_or_else(|| failure("ACP update", "variant is absent"))?;
+        if kind == "agent_thought_chunk" || !self.admit_autonomous_event() {
+            return Ok(());
+        }
+        let outcome = if kind == "plan" {
+            self.unrecognized(update)
+        } else {
+            self.update_inner(update)
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(TurnUpdateError::BoundExceeded) => {
+                self.mark_autonomous_truncated();
+                Ok(())
+            }
+            Err(TurnUpdateError::Fatal(err)) => Err(err),
+        }
+    }
+
+    pub(crate) fn record_helper_update(&mut self, helper_id: &str, update: &Value) -> Result<()> {
+        let kind = update
+            .get("sessionUpdate")
+            .and_then(Value::as_str)
+            .ok_or_else(|| failure("ACP update", "variant is absent"))?;
+        // Never write helper reasoning to durable history, matching parent thought chunks.
+        if kind == "agent_thought_chunk" {
+            return Ok(());
+        }
+        let note = TurnNote {
+            kind: TurnNoteKind::HelperUpdate,
+            text: super::wire::format_helper_note(helper_id, kind, update, MAX_NOTE_BYTES),
+        };
+        let cost =
+            note.text.len() + std::mem::size_of::<TurnNote>() + std::mem::size_of::<TurnItem>();
+        match self.kind {
+            TurnKind::Autonomous { .. } => {
+                if !self.admit_autonomous_event() {
+                    return Ok(());
+                }
+                match self.count(cost) {
+                    Ok(()) => self.push_note(note),
+                    Err(TurnUpdateError::BoundExceeded) => self.mark_autonomous_truncated(),
+                    Err(TurnUpdateError::Fatal(err)) => return Err(err),
+                }
+            }
+            TurnKind::Prompt {
+                helper_events,
+                helper_bytes,
+                helper_truncated,
+            } => {
+                if helper_truncated {
+                    return Ok(());
+                }
+                if helper_events >= MAX_PROMPT_HELPER_EVENTS
+                    || helper_bytes.saturating_add(cost) > MAX_PROMPT_HELPER_BYTES
+                {
+                    self.mark_helper_truncated();
+                    return Ok(());
+                }
+                match self.count_with_reserve(cost, NOTE_RESERVE) {
+                    Ok(()) => {
+                        self.kind = TurnKind::Prompt {
+                            helper_events: helper_events + 1,
+                            helper_bytes: helper_bytes + cost,
+                            helper_truncated: false,
+                        };
+                        self.push_note(note);
+                    }
+                    Err(TurnUpdateError::BoundExceeded) => self.mark_helper_truncated(),
+                    Err(TurnUpdateError::Fatal(err)) => return Err(err),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_note(&mut self, note: TurnNote) {
+        self.order.push(TurnItem::Note {
+            index: self.notes.len(),
+        });
+        self.notes.push(note);
+        self.last_message = None;
+    }
+
+    fn admit_autonomous_event(&mut self) -> bool {
+        let TurnKind::Autonomous { events, truncated } = &mut self.kind else {
+            return false;
+        };
+        if *truncated {
+            return false;
+        }
+        if *events >= MAX_AUTONOMOUS_EVENTS {
+            self.mark_autonomous_truncated();
+            return false;
+        }
+        *events += 1;
+        true
+    }
+
+    fn mark_autonomous_truncated(&mut self) {
+        if let TurnKind::Autonomous { truncated, .. } = &mut self.kind
+            && !*truncated
+        {
+            *truncated = true;
+            self.push_note(TurnNote {
+                kind: TurnNoteKind::AutonomousTruncated,
+                text: "Unsolicited post-answer updates exceeded the session capture limit; further autonomous updates were dropped until the next prompt.".into(),
+            });
+        }
+    }
+
+    fn mark_helper_truncated(&mut self) {
+        if let TurnKind::Prompt {
+            helper_truncated, ..
+        } = &mut self.kind
+            && !*helper_truncated
+        {
+            *helper_truncated = true;
+            self.push_note(TurnNote {
+                kind: TurnNoteKind::HelperTruncated,
+                text: "Helper session updates exceeded the per-turn capture limit; further helper updates for this turn were dropped.".into(),
+            });
+        }
+    }
+
+    fn count(&mut self, bytes: usize) -> UpdateResult {
+        let reserve = if self.is_autonomous() {
+            NOTE_RESERVE
+        } else {
+            0
+        };
+        self.count_with_reserve(bytes, reserve)
+    }
+
+    fn count_with_reserve(&mut self, bytes: usize, reserve: usize) -> UpdateResult {
+        let cap = MAX_TURN.saturating_sub(reserve);
         self.bytes = self
             .bytes
             .checked_add(bytes)
-            .filter(|n| *n <= MAX_TURN)
-            .ok_or_else(|| failure("ACP capture", "eight-MiB turn bound exceeded"))?;
+            .filter(|n| *n <= cap)
+            .ok_or(TurnUpdateError::BoundExceeded)?;
         Ok(())
     }
+
     pub fn seal(&self, request: u64, result: &Value) -> Result<CompletedTurn> {
         let reason = result
             .get("stopReason")
@@ -412,47 +600,100 @@ impl Turn {
                 )
             })
             .ok_or_else(|| failure("ACP completion", "valid terminal stop reason required"))?;
-        let unsettled = self
-            .statuses
-            .iter()
-            .filter(|(_, s)| !matches!(s.as_str(), "completed" | "failed" | "cancelled"));
-        let (mut tools, mut order) = (self.tools.clone(), self.order.clone());
-        for (id, _) in unsettled {
-            // A cancelled prompt or a permission StateEngine refused ends the
-            // tool call even if the agent omitted its final update; record that
-            // settlement explicitly instead of dropping the completed turn.
-            let settled_by = if reason == "cancelled" {
+        let (mut tools, mut notes, mut order) =
+            (self.tools.clone(), self.notes.clone(), self.order.clone());
+        for (id, status) in &self.statuses {
+            if is_terminal_tool_status(status) || self.carried_tools.contains_key(id) {
+                continue;
+            }
+            let by = if reason == "cancelled" {
                 "cancellation"
             } else if self.refused_tools.contains(id) {
                 "permission_refusal"
             } else {
                 return Err(failure("ACP completion", "a tool call remains unsettled"));
             };
-            order.push(TurnItem::Tool { index: tools.len() });
-            tools.push(
-                serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":id,
-                "status":"cancelled","_meta":{"stateengine.dev/settled_by":settled_by}}),
-            );
+            push_settled(&mut tools, &mut order, id, by);
         }
-        if !self.echo.is_empty() && self.echo != self.input {
-            return Err(failure(
-                "ACP input echo",
-                "only a partial original input was echoed",
-            ));
+        if let Some(note) = self.echo.divergence_note(&self.input) {
+            order.push(TurnItem::Note { index: notes.len() });
+            notes.push(note);
         }
-        Ok(CompletedTurn {
+        Ok(self.finish_turn(SealSpec {
             request,
-            input_key: self.input_key.clone(),
-            input: self.input.clone(),
-            messages: self.messages.clone(),
+            reason,
+            autonomous: false,
             tools,
+            notes,
+            order,
+            prompt_error: None,
+        }))
+    }
+
+    /// Seal buffered post-answer output without fabricating cancellation for
+    /// background tools that may still report completion later.
+    pub fn seal_autonomous(&self) -> CompletedTurn {
+        self.finish_turn(SealSpec {
+            request: self.request.unwrap_or(AUTONOMOUS_REQUEST_BASE),
+            reason: "autonomous",
+            autonomous: true,
+            tools: self.tools.clone(),
+            notes: self.notes.clone(),
+            order: self.order.clone(),
+            prompt_error: None,
+        })
+    }
+
+    /// Seal an errored `session/prompt` turn durably so user input, streamed
+    /// partial output, and a sanitized error note enter history and mail settles.
+    pub fn seal_prompt_error(
+        &self,
+        request: u64,
+        error: super::wire::PromptErrorState,
+    ) -> CompletedTurn {
+        let (mut notes, mut order) = (self.notes.clone(), self.order.clone());
+        if let Some(note) = self.echo.divergence_note(&self.input) {
+            order.push(TurnItem::Note { index: notes.len() });
+            notes.push(note);
+        }
+        order.push(TurnItem::Note { index: notes.len() });
+        notes.push(TurnNote {
+            kind: TurnNoteKind::PromptError,
+            text: error.diagnostic_summary(),
+        });
+        self.finish_turn(SealSpec {
+            request,
+            reason: "error",
+            autonomous: false,
+            tools: self.tools.clone(),
+            notes,
+            order,
+            prompt_error: Some(error),
+        })
+    }
+
+    fn finish_turn(&self, spec: SealSpec<'_>) -> CompletedTurn {
+        CompletedTurn {
+            request: spec.request,
+            input_key: self.input_key.clone(),
+            input: if spec.autonomous {
+                String::new()
+            } else {
+                self.input.clone()
+            },
+            messages: self.messages.clone(),
+            tools: spec.tools,
             refusals: self.refusals.clone(),
             approvals: self.approvals.clone(),
             unrecognized: self.unrecognized.clone(),
-            order,
-            stop_reason: reason.into(),
-        })
+            notes: spec.notes,
+            order: spec.order,
+            stop_reason: spec.reason.into(),
+            autonomous: spec.autonomous,
+            prompt_error: spec.prompt_error,
+        }
     }
+
     /// Observations retained after native exit, without a protocol completion
     /// or an input-acceptance claim. Pending tool statuses stay unchanged.
     pub(super) fn interrupted_prefix(&self) -> Value {
@@ -462,161 +703,19 @@ impl Turn {
             "request": self.request,
             "input_key": self.input_key,
             "offered_input": self.input,
-            "input_echo": self.echo,
+            "input_echo": self.echo.snapshot(&self.input),
             "messages": self.messages,
             "tools": self.tools,
             "unrecognized": self.unrecognized,
+            "notes": self.notes,
             "order": self.order,
         })
     }
 }
-/// The longest prefix of `text` within `max` bytes that ends on a character boundary.
-fn fit(text: &str, max: usize) -> usize {
-    let mut end = max.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-/// Normalized `rawInput` keys that hold only literal file/replacement text.
-/// Every other key (paths, directories, patches, commands, MCP metadata,
-/// encoded arguments, or unknown fields) stays whole for permission checks.
-const OMITTABLE_EDIT_TEXT_KEYS_NORM: [&str; 10] = [
-    "oldtext",
-    "newtext",
-    "oldstring",
-    "newstring",
-    "oldstr",
-    "newstr",
-    "oldcontent",
-    "newcontent",
-    "content",
-    "filetext",
-];
 
-fn omit_long_string(value: &Value) -> Value {
-    match value {
-        Value::String(text) if text.len() > MAX_TOOL_STRING => {
-            json!({"omitted": true, "bytes": text.len()})
-        }
-        other => other.clone(),
-    }
-}
-
-fn is_edit_tool(tool: &Value) -> bool {
-    tool.get("kind").and_then(Value::as_str) == Some("edit")
-}
-
-/// Lossless permission view: omits large literal edit-body text strings ONLY
-/// on explicit `kind == "edit"` tool calls (`rawInput` edit fields and ACP
-/// `diff` content blocks). Non-edit tools, unknown nested structures, paths,
-/// patches, commands, `_meta`, and `rawOutput` stay whole so oversized
-/// permission evidence fails closed instead of being silently dropped.
-pub(super) fn bounded_permission_tool(tool: &Value) -> Value {
-    if !is_edit_tool(tool) {
-        return tool.clone();
-    }
-    map_object(tool, |key, value| match key {
-        "rawInput" => bounded_edit_raw_input(value),
-        "content" => bounded_diff_content(value),
-        _ => value.clone(),
-    })
-}
-
-/// Transcript capture view: keeps all permission-relevant evidence identical
-/// to `bounded_permission_tool`, and also omits oversized strings in
-/// `rawOutput` (execution output, never read by permission policy).
-fn bounded_tool_capture(update: &Value, is_edit: bool) -> Value {
-    map_object(update, |key, value| match key {
-        "rawInput" if is_edit => bounded_edit_raw_input(value),
-        "content" if is_edit => bounded_diff_content(value),
-        "rawOutput" => bounded_output_value(value),
-        _ => value.clone(),
-    })
-}
-
-/// Only recognized top-level edit fields or a direct `arguments` object
-/// (matching the schemas `workspace_targets` inspects); `edits[]` and any
-/// other nested structures stay verbatim so oversized evidence fails closed.
-fn bounded_edit_raw_input(value: &Value) -> Value {
-    map_object(value, |key, val| {
-        if targets::matches_any_norm(key, &OMITTABLE_EDIT_TEXT_KEYS_NORM) {
-            omit_long_string(val)
-        } else if targets::eq_key_norm(key, "arguments") && val.is_object() {
-            bounded_edit_fields(val)
-        } else {
-            val.clone()
-        }
-    })
-}
-
-fn bounded_edit_fields(value: &Value) -> Value {
-    map_object(value, |key, val| {
-        if targets::matches_any_norm(key, &OMITTABLE_EDIT_TEXT_KEYS_NORM) {
-            omit_long_string(val)
-        } else {
-            val.clone()
-        }
-    })
-}
-
-fn bounded_diff_content(value: &Value) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(bounded_diff_item).collect()),
-        other => other.clone(),
-    }
-}
-
-fn bounded_diff_item(item: &Value) -> Value {
-    let Some(obj) = item.as_object() else {
-        return item.clone();
-    };
-    if obj.get("type").and_then(Value::as_str) == Some("diff") {
-        map_object(item, |key, val| {
-            if key == "oldText" || key == "newText" {
-                omit_long_string(val)
-            } else {
-                val.clone()
-            }
-        })
-    } else {
-        item.clone()
-    }
-}
-
-fn bounded_output_value(value: &Value) -> Value {
-    match value {
-        Value::String(_) => omit_long_string(value),
-        Value::Array(items) => Value::Array(items.iter().map(bounded_output_value).collect()),
-        Value::Object(_) => map_object(value, |_, val| bounded_output_value(val)),
-        other => other.clone(),
-    }
-}
-
-fn map_object(value: &Value, map: impl Fn(&str, &Value) -> Value) -> Value {
-    match value.as_object() {
-        Some(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, val)| (key.clone(), map(key, val)))
-                .collect(),
-        ),
-        None => value.clone(),
-    }
-}
-/// The text of a content block, or `None` for another named block type
-/// (image, audio, resource, resource link, or a later one).
-pub(super) fn text(content: Option<&Value>) -> Result<Option<&str>> {
-    let content = content.ok_or_else(|| failure("ACP text", "content is absent"))?;
-    match content.get("type").and_then(Value::as_str) {
-        Some("text") => content
-            .get("text")
-            .and_then(Value::as_str)
-            .map(Some)
-            .ok_or_else(|| failure("ACP text", "text value is absent")),
-        Some(_) => Ok(None),
-        None => Err(failure("ACP text", "content block type is absent")),
-    }
+fn push_settled(tools: &mut Vec<Value>, order: &mut Vec<TurnItem>, id: &str, by: &str) {
+    order.push(TurnItem::Tool { index: tools.len() });
+    tools.push(json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"cancelled","_meta":{"stateengine.dev/settled_by":by}}));
 }
 
 #[cfg(test)]
@@ -629,7 +728,7 @@ mod tests {
     #[test]
     fn an_update_keeps_its_calls_edit_kind_unless_it_names_its_own() -> se_types::Result<()> {
         let mut turn = super::Turn::new("turn-key".into(), "input".into())?;
-        let long = "x".repeat(super::MAX_TOOL_STRING + 1);
+        let long = "x".repeat(super::payload::MAX_TOOL_STRING + 1);
         let update = |kind: Option<&str>| {
             let mut update = json!({"toolCallId": "t1", "rawInput": {"newText": long}});
             if let Some(kind) = kind {
@@ -637,10 +736,14 @@ mod tests {
             }
             update
         };
-        turn.tool_call("tool_call", &update(Some("edit")))?;
-        turn.tool_call("tool_call_update", &update(None))?;
-        turn.tool_call("tool_call_update", &update(Some("execute")))?;
-        turn.tool_call("tool_call_update", &update(None))?;
+        turn.tool_call("tool_call", &update(Some("edit")))
+            .map_err(super::TurnUpdateError::into_se_error)?;
+        turn.tool_call("tool_call_update", &update(None))
+            .map_err(super::TurnUpdateError::into_se_error)?;
+        turn.tool_call("tool_call_update", &update(Some("execute")))
+            .map_err(super::TurnUpdateError::into_se_error)?;
+        turn.tool_call("tool_call_update", &update(None))
+            .map_err(super::TurnUpdateError::into_se_error)?;
         let shrunk = |tool: &Value| tool.pointer("/rawInput/newText/omitted") == Some(&json!(true));
         let kept = |tool: &Value| tool.pointer("/rawInput/newText") == Some(&json!(long));
         let tools = &turn.tools;

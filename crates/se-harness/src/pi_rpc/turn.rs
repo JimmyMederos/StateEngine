@@ -198,12 +198,7 @@ impl PiTurn {
     pub fn flushable_order_len(&self) -> usize {
         self.order
             .iter()
-            .rposition(|item| {
-                matches!(
-                    item,
-                    TurnItem::Tool { .. } | TurnItem::Refusal { .. } | TurnItem::Approval { .. }
-                )
-            })
+            .rposition(|item| !matches!(item, TurnItem::Message { .. }))
             .map_or(0, |last| last + 1)
     }
 
@@ -218,6 +213,7 @@ impl PiTurn {
             refusals: self.refusals.clone(),
             approvals: self.approvals.clone(),
             unrecognized: Vec::new(),
+            notes: Vec::new(),
             order: self.order[..flushed_to].to_vec(),
             flushed_to,
         })
@@ -276,8 +272,11 @@ impl PiTurn {
             refusals: self.refusals,
             approvals: self.approvals,
             unrecognized: Vec::new(),
+            notes: Vec::new(),
             order: self.order,
             stop_reason,
+            autonomous: false,
+            prompt_error: None,
         }
     }
 

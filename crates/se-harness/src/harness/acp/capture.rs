@@ -1,6 +1,6 @@
 //! A sealed turn is still retained until its canonical messages are read back.
 use super::*;
-use crate::acp::TurnItem;
+use crate::acp::{TurnItem, TurnNote, TurnNoteKind};
 use crate::harness::tool_capture::{self, Fact};
 use se_core::ops::transcript::{Position, Record};
 use se_store::{Role, TRANSCRIPT_EVENT_PREFIX as EVENT};
@@ -25,12 +25,23 @@ enum Content {
     PermissionApproval(String),
     /// A session update this client does not interpret, kept by variant name.
     Unrecognized { variant: String, message: String },
+    /// An agent-initiated post-answer update recorded outside user prompts.
+    AutonomousMessage(String),
+    /// A bounded sanitized diagnostic note (helper update, echo divergence, truncation).
+    Note { kind: &'static str, message: String },
     /// Durable boundary emitted only when `session/prompt` finishes and is sealed.
     TurnCompleted,
 }
 /// The largest unrecognised update copied into history. A larger one records
 /// only its size and digest.
 const UNRECOGNIZED_HISTORY_BYTES: usize = 65536;
+pub const AUTONOMOUS_PREFIX: &str = "Agent went on by itself: ";
+pub const AUTONOMOUS_CONT_PREFIX: &str = "Agent went on by itself (continued): ";
+
+pub fn strip_autonomous_prefix(text: &str) -> Option<&str> {
+    text.strip_prefix(AUTONOMOUS_PREFIX)
+        .or_else(|| text.strip_prefix(AUTONOMOUS_CONT_PREFIX))
+}
 impl Item {
     pub fn body(&self, position: Position) -> Result<Body> {
         let (kind, subtype, message) = match &self.content {
@@ -44,6 +55,8 @@ impl Item {
                 Some(variant.as_str()),
                 Some(message),
             ),
+            Content::AutonomousMessage(text) => ("acp-autonomous-update", None, Some(text)),
+            Content::Note { kind, message } => (*kind, None, Some(message)),
             Content::TurnCompleted => ("acp-turn-completed", None, None),
         };
         let mut record = Record::new(kind, subtype);
@@ -118,6 +131,7 @@ impl Binding {
     pub fn require_capture_settled(&self) -> Result<()> {
         let observed = self.session.observe()?;
         if !observed.completed.is_empty()
+            || observed.autonomous_pending
             || (observed.active_input.is_some()
                 && !self.interrupted_captured.load(Ordering::Acquire))
         {
@@ -140,57 +154,48 @@ impl Binding {
     pub fn mark_failure_reported(&self) {
         self.failure_reported.store(true, Ordering::Release);
     }
-    pub(super) fn has_unflushed_active(&self, observed: &crate::acp::Observation) -> bool {
-        let Some(input_key) = observed.active_input.as_deref() else {
-            return false;
-        };
-        if observed.active_flushable == 0 {
-            return false;
-        }
-        let flushed = self
-            .flushed_active
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .as_ref()
-                    .filter(|(key, _)| key == input_key)
-                    .map(|(_, count)| *count)
-            })
-            .unwrap_or(0);
-        observed.active_flushable > flushed
-    }
-    /// Permanently sealed items from the active turn that have not yet been
-    /// committed to canonical capture.
-    pub fn active_items(&self) -> Result<Option<(String, usize, Vec<Item>)>> {
-        let observed = self.session.observe()?;
-        let Some(input_key) = observed.active_input else {
-            return Ok(None);
-        };
-        let from_order = self
+    fn flushed_for(&self, input_key: &str) -> Result<usize> {
+        Ok(self
             .flushed_active
             .lock()
             .map_err(|_| error("active capture state poisoned"))?
             .as_ref()
-            .filter(|(key, _)| key == &input_key)
-            .map_or(0, |(_, count)| *count);
-        let Some(progress) = self.session.active_progress(&input_key, from_order)? else {
+            .filter(|(key, _)| key == input_key)
+            .map_or(0, |(_, count)| *count))
+    }
+    pub(super) fn has_unflushed_active(&self, observed: &crate::acp::Observation) -> bool {
+        observed.active_flushable > 0
+            && observed
+                .active_input
+                .as_deref()
+                .is_some_and(|k| observed.active_flushable > self.flushed_for(k).unwrap_or(0))
+    }
+    /// Permanently sealed items from the active turn that have not yet been
+    /// committed to canonical capture.
+    pub fn active_items(&self) -> Result<Option<(String, usize, Vec<Item>)>> {
+        let Some(input_key) = self.session.observe()?.active_input else {
+            return Ok(None);
+        };
+        let from_order = self.flushed_for(&input_key)?;
+        let Some(p) = self.session.active_progress(&input_key, from_order)? else {
             return Ok(None);
         };
         let items = collect_items(TurnSlice {
-            request: progress.request,
-            input_key: &progress.input_key,
-            input: &progress.input,
-            messages: &progress.messages,
-            tools: &progress.tools,
-            refusals: &progress.refusals,
-            approvals: &progress.approvals,
-            unrecognized: &progress.unrecognized,
-            order: &progress.order,
+            request: p.request,
+            input_key: &p.input_key,
+            input: &p.input,
+            messages: &p.messages,
+            tools: &p.tools,
+            refusals: &p.refusals,
+            approvals: &p.approvals,
+            unrecognized: &p.unrecognized,
+            notes: &p.notes,
+            order: &p.order,
             from_order,
+            autonomous: false,
             cwd: &self.cwd,
         })?;
-        Ok(Some((progress.input_key, progress.flushed_to, items)))
+        Ok(Some((p.input_key, p.flushed_to, items)))
     }
     pub fn acknowledge_active(&self, input_key: String, flushed_to: usize, end: u64) -> Result<()> {
         *self
@@ -215,13 +220,7 @@ impl Binding {
     }
     pub fn items(&self, request: u64) -> Result<Vec<Item>> {
         let turn = self.session.completed(request)?;
-        let from_order = self
-            .flushed_active
-            .lock()
-            .map_err(|_| error("active capture state poisoned"))?
-            .as_ref()
-            .filter(|(key, _)| key == &turn.input_key)
-            .map_or(0, |(_, count)| *count);
+        let from_order = self.flushed_for(&turn.input_key)?;
         let mut items = collect_items(TurnSlice {
             request: turn.request,
             input_key: &turn.input_key,
@@ -231,8 +230,10 @@ impl Binding {
             refusals: &turn.refusals,
             approvals: &turn.approvals,
             unrecognized: &turn.unrecognized,
+            notes: &turn.notes,
             order: &turn.order,
             from_order,
+            autonomous: turn.autonomous,
             cwd: &self.cwd,
         })?;
         let settled = serde_json::to_vec(&json!({
@@ -240,13 +241,12 @@ impl Binding {
             "item": "completed",
         }))
         .map_err(error)?;
-        items.push(Item {
-            vendor: vendor(EVENT, &turn.input_key, "completed"),
-            role: Role::System,
-            bytes: settled,
-            facts: Vec::new(),
-            content: Content::TurnCompleted,
-        });
+        items.push(system_item(
+            &turn.input_key,
+            "completed",
+            settled,
+            Content::TurnCompleted,
+        ));
         Ok(items)
     }
 }
@@ -259,8 +259,10 @@ struct TurnSlice<'a> {
     refusals: &'a [String],
     approvals: &'a [String],
     unrecognized: &'a [serde_json::Value],
+    notes: &'a [TurnNote],
     order: &'a [TurnItem],
     from_order: usize,
+    autonomous: bool,
     cwd: &'a str,
 }
 
@@ -274,12 +276,14 @@ fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
         refusals,
         approvals,
         unrecognized,
+        notes,
         order,
         from_order,
+        autonomous,
         cwd,
     } = slice;
     let mut items = Vec::new();
-    if from_order == 0 {
+    if from_order == 0 && !autonomous {
         items.push(text_item(input_key, "input", Role::User, input)?);
     }
     for item in order.get(from_order..).unwrap_or(&[]) {
@@ -288,12 +292,16 @@ fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
                 let message = messages
                     .get(index)
                     .ok_or_else(|| error("sealed message index differs"))?;
-                items.push(text_item(
-                    input_key,
-                    &format!("message/{index}"),
-                    Role::Assistant,
-                    &message.text,
-                )?);
+                if autonomous {
+                    push_autonomous_message_items(&mut items, input_key, index, &message.text)?;
+                } else {
+                    items.push(text_item(
+                        input_key,
+                        &format!("message/{index}"),
+                        Role::Assistant,
+                        &message.text,
+                    )?);
+                }
             }
             TurnItem::Tool { index } => {
                 let update = tools
@@ -335,34 +343,13 @@ fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
                 let update = unrecognized
                     .get(index)
                     .ok_or_else(|| error("sealed update index differs"))?;
-                let variant = update
-                    .get("sessionUpdate")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unnamed")
-                    .to_owned();
-                let bytes = serde_json::to_vec(update).map_err(error)?;
-                // Bounded for history. A larger update is not kept anywhere once
-                // the turn ends, so the record says so and keeps its size and digest.
-                let message = if bytes.len() <= UNRECOGNIZED_HISTORY_BYTES {
-                    json!({"interpreted": false, "update": update})
-                } else {
-                    json!({
-                        "interpreted": false,
-                        "update_bytes": bytes.len(),
-                        "update_sha256": se_types::hex_lower(&Sha256::digest(&bytes)),
-                        "update_omitted": format!("larger than {UNRECOGNIZED_HISTORY_BYTES} bytes; its content was not saved and cannot be recovered"),
-                    })
-                };
-                items.push(Item {
-                    vendor: vendor(EVENT, input_key, &format!("unrecognized/{index}")),
-                    role: Role::System,
-                    bytes,
-                    facts: Vec::new(),
-                    content: Content::Unrecognized {
-                        variant,
-                        message: serde_json::to_string(&message).map_err(error)?,
-                    },
-                });
+                items.push(unrecognized_item(input_key, index, update)?);
+            }
+            TurnItem::Note { index } => {
+                let note = notes
+                    .get(index)
+                    .ok_or_else(|| error("sealed note index differs"))?;
+                items.push(note_item(input_key, index, note));
             }
         }
     }
@@ -392,5 +379,245 @@ fn permission_item(input_key: &str, tag: &str, index: usize, text: &str, content
         bytes: text.as_bytes().to_vec(),
         facts: Vec::new(),
         content,
+    }
+}
+
+fn system_item(input_key: &str, label: &str, bytes: Vec<u8>, content: Content) -> Item {
+    Item {
+        vendor: vendor(EVENT, input_key, label),
+        role: Role::System,
+        bytes,
+        facts: Vec::new(),
+        content,
+    }
+}
+
+fn unrecognized_item(input_key: &str, index: usize, update: &serde_json::Value) -> Result<Item> {
+    let variant = update
+        .get("sessionUpdate")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unnamed")
+        .to_owned();
+    let bytes = serde_json::to_vec(update).map_err(error)?;
+    // Bounded for history. A larger update is not kept anywhere once
+    // the turn ends, so the record says so and keeps its size and digest.
+    let message = if bytes.len() <= UNRECOGNIZED_HISTORY_BYTES {
+        json!({"interpreted": false, "update": update})
+    } else {
+        json!({
+            "interpreted": false,
+            "update_bytes": bytes.len(),
+            "update_sha256": se_types::hex_lower(&Sha256::digest(&bytes)),
+            "update_omitted": format!("larger than {UNRECOGNIZED_HISTORY_BYTES} bytes; its content was not saved and cannot be recovered"),
+        })
+    };
+    Ok(system_item(
+        input_key,
+        &format!("unrecognized/{index}"),
+        bytes,
+        Content::Unrecognized {
+            variant,
+            message: serde_json::to_string(&message).map_err(error)?,
+        },
+    ))
+}
+
+fn push_autonomous_message_items(
+    items: &mut Vec<Item>,
+    input_key: &str,
+    index: usize,
+    raw: &str,
+) -> Result<()> {
+    let mut probe = Record::new("acp-autonomous-update", None);
+    probe.position = Position {
+        offset: u64::MAX,
+        length: u64::MAX,
+    };
+    probe.message = Some(String::new());
+    let overhead = serde_json::to_string(&probe).map_err(error)?.len();
+    // Stay strictly within both Body::MAX_BYTES (1 MiB) and the host store
+    // writer's 1 MiB materialized group_bytes batch ceiling (which includes
+    // SessionTurn + CaptureProgress metadata alongside the body).
+    let max_record = se_types::Body::MAX_BYTES.min(64 * 1024);
+    let max_json_inner = max_record.saturating_sub(overhead);
+    let chunk_limit = |prefix: &str| {
+        let prefix_json_len: usize = prefix.chars().map(json_char_escaped_len).sum();
+        max_json_inner.saturating_sub(prefix_json_len)
+    };
+    let mut part = 0usize;
+    let mut limit = chunk_limit(AUTONOMOUS_PREFIX);
+    let mut body = String::from(AUTONOMOUS_PREFIX);
+    let mut used = 0usize;
+    let mut chars = raw.chars().peekable();
+    let mut utf8 = [0u8; 4];
+
+    while let Some(raw_ch) = chars.next() {
+        let ch = if raw_ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            '\n'
+        } else {
+            raw_ch
+        };
+        let sanitized = se_types::terminal::text(ch.encode_utf8(&mut utf8));
+        let ch_json_len: usize = sanitized.chars().map(json_char_escaped_len).sum();
+        if used > 0 && used + ch_json_len > limit {
+            push_autonomous_chunk(items, input_key, index, part, body);
+            part += 1;
+            limit = chunk_limit(AUTONOMOUS_CONT_PREFIX);
+            body = String::from(AUTONOMOUS_CONT_PREFIX);
+            used = 0;
+        }
+        body.push_str(&sanitized);
+        used += ch_json_len;
+    }
+    push_autonomous_chunk(items, input_key, index, part, body);
+    Ok(())
+}
+
+fn push_autonomous_chunk(
+    items: &mut Vec<Item>,
+    input_key: &str,
+    index: usize,
+    part: usize,
+    body: String,
+) {
+    let label = if part == 0 {
+        format!("autonomous/{index}")
+    } else {
+        format!("autonomous/{index}/{part}")
+    };
+    items.push(system_item(
+        input_key,
+        &label,
+        body.as_bytes().to_vec(),
+        Content::AutonomousMessage(body),
+    ));
+}
+
+fn json_char_escaped_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn note_item(input_key: &str, index: usize, note: &TurnNote) -> Item {
+    let (kind, prefix) = match note.kind {
+        TurnNoteKind::HelperUpdate => ("acp-helper-update", "note"),
+        TurnNoteKind::HelperTruncated => ("acp-helper-truncated", "note"),
+        TurnNoteKind::EchoDivergence => ("acp-echo-divergence", "echo-divergence"),
+        TurnNoteKind::AutonomousTruncated => ("acp-autonomous-truncated", "note"),
+        TurnNoteKind::PromptError => ("acp-prompt-error", "prompt-error"),
+    };
+    system_item(
+        input_key,
+        &format!("{prefix}/{index}"),
+        note.text.as_bytes().to_vec(),
+        Content::Note {
+            kind,
+            message: note.text.clone(),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::{
+        CapturedMessage,
+        session::replay::{normalize_expected, same_history},
+    };
+
+    fn msg(role: &str, text: &str) -> CapturedMessage {
+        CapturedMessage {
+            role: role.into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn autonomous_ansi_chunk_splits_never_break_escapes_across_offsets() -> Result<()> {
+        let repeated = "\x1b[32mok \x1b[0m line\n".repeat(6_000);
+        for pad in 0..12 {
+            let mut raw = "p".repeat(pad);
+            raw.push_str(&repeated);
+            let mut items = Vec::new();
+            push_autonomous_message_items(&mut items, "k-ansi", 0, &raw)?;
+            assert!(items.len() >= 2, "pad={pad} should span multiple chunks");
+            let mut expected_msgs = vec![msg("user", "init"), msg("assistant", "done")];
+            for item in &items {
+                let record_body = item.body(Position {
+                    offset: 0,
+                    length: 0,
+                })?;
+                assert!(
+                    record_body.len() <= 64 * 1024,
+                    "pad={pad} chunk exceeded 64 KiB ceiling"
+                );
+                let Content::AutonomousMessage(body) = &item.content else {
+                    return Err(error("expected autonomous message item"));
+                };
+                let stripped = strip_autonomous_prefix(body)
+                    .ok_or_else(|| error("missing autonomous prefix"))?;
+                expected_msgs.push(msg("autonomous", stripped));
+            }
+            let expected = normalize_expected(expected_msgs);
+            assert!(
+                same_history(
+                    &expected,
+                    &[
+                        msg("user", "init"),
+                        msg("assistant", "done"),
+                        msg("assistant", &raw),
+                    ],
+                ),
+                "pad={pad} failed replay check"
+            );
+            assert!(
+                !same_history(
+                    &expected,
+                    &[
+                        msg("user", "init"),
+                        msg("assistant", "done"),
+                        msg("assistant", "forged"),
+                    ],
+                ),
+                "pad={pad} accepted forged replay"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_carriage_returns_normalize_before_sanitizing() -> Result<()> {
+        let raw = "first\r\nsecond\rthird\x1b[31m!\x1b[0m\r\n";
+        let mut items = Vec::new();
+        push_autonomous_message_items(&mut items, "k-cr", 0, raw)?;
+        let mut expected_msgs = vec![msg("user", "go"), msg("assistant", "ok")];
+        for item in &items {
+            let Content::AutonomousMessage(body) = &item.content else {
+                return Err(error("expected autonomous message item"));
+            };
+            let stripped =
+                strip_autonomous_prefix(body).ok_or_else(|| error("missing autonomous prefix"))?;
+            assert!(
+                !stripped.contains("\\r"),
+                "captured chunk must not contain escaped CR: {stripped}"
+            );
+            expected_msgs.push(msg("autonomous", stripped));
+        }
+        let expected = normalize_expected(expected_msgs);
+        assert!(same_history(
+            &expected,
+            &[
+                msg("user", "go"),
+                msg("assistant", "ok"),
+                msg("assistant", raw),
+            ],
+        ));
+        Ok(())
     }
 }

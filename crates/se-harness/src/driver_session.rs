@@ -135,6 +135,9 @@ impl DriverSession {
     pub fn completed(&self, request: u64) -> Result<CompletedTurn> {
         forward_sync!(self, completed(request))
     }
+    pub fn flush_autonomous(&self) -> Result<Option<u64>> {
+        forward_sync!(self, flush_autonomous())
+    }
     pub fn acknowledge(&self, request: u64) -> Result<()> {
         forward_sync!(self, acknowledge(request))
     }

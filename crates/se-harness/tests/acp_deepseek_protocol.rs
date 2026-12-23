@@ -164,12 +164,14 @@ async fn open_dsh_session(io: &Arc<FakeIo>, session: &Arc<Session>, cwd: &str) -
     Ok(open.await??)
 }
 
-async fn wait_for_failure(session: &Session) -> Check<se_types::ErrorBody> {
+async fn wait_for_prompt_error(session: &Session) -> Check<se_types::ErrorBody> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut rx = session.subscribe();
     loop {
-        if let Some(fail) = session.observe()?.failure {
-            return Ok(fail);
+        let obs = session.observe()?;
+        if let Some(pe) = obs.last_prompt_error {
+            assert!(obs.failure.is_none(), "prompt error must not kill session");
+            return Ok(pe.error);
         }
         tokio::time::timeout_at(deadline, rx.changed()).await??;
     }
@@ -381,7 +383,7 @@ async fn deepseek_prompt_32603_auth_attaches_remedy_while_quota_and_general_do_n
         }
     }))?;
     offer1.await??;
-    let fail1 = wait_for_failure(&s1).await?;
+    let fail1 = wait_for_prompt_error(&s1).await?;
     assert!(
         fail1
             .message()
@@ -424,7 +426,7 @@ async fn deepseek_prompt_32603_auth_attaches_remedy_while_quota_and_general_do_n
             "error": {"code": -32603, "message": msg}
         }))?;
         offer.await??;
-        let fail = wait_for_failure(&s).await?;
+        let fail = wait_for_prompt_error(&s).await?;
         assert!(
             fail.message().contains(want_summary),
             "{label}: unexpected summary: {}",
