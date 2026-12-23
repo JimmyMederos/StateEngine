@@ -222,6 +222,7 @@ impl<'a> Shown<'a> {
                     tag: how(call),
                     text,
                     note: Note::default(),
+                    more: 0,
                 })
                 .collect();
             list(out, &rows, Limits::ALL);

@@ -531,7 +531,11 @@ impl Table {
             return Ok(known);
         }
         let source = code.sources.get(edge.file)?;
-        let text = source.map_or(String::new(), |source| hit_text(source.line(edge.line)));
+        let text = source.map_or(String::new(), |source| {
+            let line = source.line(edge.line);
+            let callee = self.places.get(to).and_then(|to| line.find(&to.name));
+            hit_text(line, callee.unwrap_or(0))
+        });
         self.calls.push(Call {
             from,
             to,
