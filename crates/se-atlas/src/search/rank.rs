@@ -106,6 +106,8 @@ pub(crate) struct Candidate {
     pub full_compact: bool,
     pub exact_case: bool,
     pub comment_line: bool,
+    /// The line is too long to have been written by hand.
+    pub long_line: bool,
 }
 
 impl Candidate {
@@ -121,6 +123,7 @@ impl Candidate {
             full_compact: false,
             exact_case: false,
             comment_line: false,
+            long_line: false,
         }
     }
 
@@ -166,9 +169,11 @@ impl Candidate {
     /// break by path and line.
     pub fn order(&self, signal: Signal) -> Order {
         (
+            self.long_line,
             Reverse(self.matched()),
             self.typos(),
             signal,
+            Reverse(self.exact_case),
             Reverse(self.score()),
         )
     }
@@ -202,11 +207,21 @@ impl Candidate {
         self.full_compact |= other.full_compact;
         self.exact_case |= other.exact_case;
         self.comment_line &= self.field == HitField::Body;
+        self.long_line &= other.long_line;
     }
 }
 
-/// More terms matched, then fewer typos, then signal, then score.
-pub(crate) type Order = (Reverse<usize>, usize, Signal, Reverse<i64>);
+/// Lines of a readable length, then more terms matched, then fewer typos,
+/// then signal, then the word spelled just as asked, then score. A line of
+/// minified code or data holds every word there is.
+pub(crate) type Order = (
+    bool,
+    Reverse<usize>,
+    usize,
+    Signal,
+    Reverse<bool>,
+    Reverse<i64>,
+);
 
 /// Candidates keyed by `(file, line)`; adding one twice merges them.
 #[derive(Default)]

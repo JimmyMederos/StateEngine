@@ -64,6 +64,7 @@ impl Tokens {
                 .query_row([], |row| row.get(0))?;
             let mut select =
                 conn.prepare_cached("SELECT id, tok FROM vocab WHERE id > ?1 AND id <= ?2")?;
+            let letters_of: Vec<u32> = pieces.iter().map(|p| letters(p.as_bytes())).collect();
             let mut from = 0i64;
             while from < last {
                 if budget.expired() {
@@ -73,8 +74,9 @@ impl Tokens {
                 let mut rows = select.query([from, to])?;
                 while let Some(row) = rows.next()? {
                     let token = row.get_ref(1)?.as_bytes().unwrap_or_default();
-                    for (piece, ids) in pieces.iter().zip(&mut ids) {
-                        if holds(token, piece.as_bytes()) {
+                    let has = letters(token);
+                    for ((piece, needs), ids) in pieces.iter().zip(&letters_of).zip(&mut ids) {
+                        if has & needs == *needs && holds(token, piece.as_bytes()) {
                             ids.push(row.get(0)?);
                         }
                     }
@@ -101,6 +103,12 @@ impl Tokens {
                 .fold(0usize, |sum, p| sum.saturating_add(self.cost(p))),
         }
     }
+}
+
+/// The set of bytes in `text`, folded to 32 kinds: a token lacking a kind of
+/// a piece cannot hold it, which one comparison settles for most tokens.
+fn letters(text: &[u8]) -> u32 {
+    text.iter().fold(0, |set, byte| set | 1 << (byte & 31))
 }
 
 fn holds(token: &[u8], piece: &[u8]) -> bool {

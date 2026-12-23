@@ -231,11 +231,13 @@ fn assemble(
     if view.behind > 0 {
         updating(&mut index, view.behind);
     }
+    // The last page is where files that no page reads have to be admitted.
+    let short = outcome.files_beyond_best > 0 && !outcome.more_pages();
     let shape = Shape {
-        examined: Examined::of(outcome.stopped_early(), outcome.deadline_reached),
+        examined: Examined::of(outcome.stopped_early() || short, outcome.deadline_reached),
         stats: stats(outcome, view),
         matches: outcome.matches,
-        more: outcome.omitted > 0 || outcome.files_passed_over > 0,
+        more: outcome.more_pages(),
         guesses: false,
         offset,
     };
@@ -313,7 +315,7 @@ fn stats(outcome: &SearchOutcome, view: &View<'_>) -> TextSearchStats {
         omitted_matches: outcome.omitted as u64,
         matches: outcome.matches as u64,
         matches_at_least: outcome.matches_at_least(),
-        lower_ranked_files: count(outcome.files_passed_over),
+        lower_ranked_files: count(outcome.files_passed_over + outcome.files_beyond_best),
     }
 }
 

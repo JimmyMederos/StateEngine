@@ -23,6 +23,8 @@ use rusqlite::Connection;
 const JOINED_LIMIT: i64 = 8;
 /// Enclosing declarations named when a changed file is read.
 const MAX_ANCESTORS: usize = 8;
+/// Bytes past which a line is taken for generated or minified text.
+const LONG_LINE: usize = 1_000;
 
 /// A vocab token whose symbol definitions are hits for the query.
 #[derive(Clone, Copy, Debug)]
@@ -50,20 +52,24 @@ pub(crate) struct Plan {
     pub symbol_tokens: Vec<SymbolToken>,
     pub near: Vec<TokenMatch>,
     query_compact: String,
+    /// The one word of the query, as typed.
+    query_word: Option<String>,
+    /// That word when it has a capital, which then tells declarations apart.
     pub query_exact_word: Option<String>,
 }
 
 impl Plan {
     fn of(query: &str, words: &[Word], literals: &[Literal]) -> Self {
+        let word = (words.len() == 1 && literals.is_empty()).then(|| query.trim().to_owned());
         Self {
             terms: words.len() + literals.len(),
             words: words.len(),
             query_compact: tokens::compact(&query.split_whitespace().collect::<String>())
                 .to_lowercase(),
-            query_exact_word: (words.len() == 1 && literals.is_empty())
-                .then(|| query.trim())
-                .filter(|word| word.bytes().any(|b| b.is_ascii_uppercase()))
-                .map(str::to_owned),
+            query_exact_word: word
+                .clone()
+                .filter(|word| word.bytes().any(|b| b.is_ascii_uppercase())),
+            query_word: word,
             ..Self::default()
         }
     }
@@ -298,11 +304,16 @@ impl Plan {
     /// The hit a line the matcher found makes, without its path and text.
     pub fn judge(&self, file: i64, line: u32, field: HitField, text: &str) -> Option<Candidate> {
         let mut candidate = Candidate::new(file, "", line, field, self.terms);
+        candidate.long_line = text.len() > LONG_LINE;
         if self.regex {
             candidate.record(0, plain(MatchKind::Regex));
         } else {
             self.match_text(text, &mut candidate);
             candidate.comment_line = field == HitField::Body && comment(text);
+            candidate.exact_case = self
+                .query_word
+                .as_deref()
+                .is_some_and(|word| holds_word(text, word));
         }
         self.satisfied(&candidate).then_some(candidate)
     }
@@ -374,6 +385,15 @@ fn plain(kind: MatchKind) -> TermHit {
         evidence: kind.evidence(),
         idf: 0,
     }
+}
+
+/// Whether `text` holds `word` spelled just so, and not inside a longer name.
+fn holds_word(text: &str, word: &str) -> bool {
+    let outside = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    text.match_indices(word).any(|(at, found)| {
+        let (before, rest) = text.split_at(at);
+        outside(before.chars().next_back()) && outside(rest.chars().nth(found.chars().count()))
+    })
 }
 
 fn comment(text: &str) -> bool {

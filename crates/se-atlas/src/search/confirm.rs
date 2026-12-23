@@ -13,7 +13,10 @@ use crate::index::{
 use crate::search::rank::TermHit;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, sinks::Lossy};
-use std::io::{self, Read};
+use std::{
+    cell::OnceCell,
+    io::{self, Read},
+};
 
 /// Lines kept per file by [`read_masked_lines`].
 const LINES_PER_FILE: usize = 200;
@@ -71,18 +74,23 @@ impl Pattern {
     }
 }
 
-/// A line to look for patterns in: bytes while everything is ASCII, else its
-/// chars as written and lowercased, position for position.
+/// A line to look for patterns in. A plain pattern is looked for in the
+/// line's bytes, lowercased in place; any other in its chars as written and
+/// lowercased, position for position.
 pub(crate) struct LineText<'t> {
     line: &'t str,
-    wide: std::cell::OnceCell<(Vec<char>, Vec<char>)>,
+    /// `None` when a char of the line lowercases to a plain letter, which
+    /// bytes cannot show.
+    lower: OnceCell<Option<String>>,
+    wide: OnceCell<(Vec<char>, Vec<char>)>,
 }
 
 impl<'t> LineText<'t> {
     pub fn new(line: &'t str) -> Self {
         Self {
             line,
-            wide: std::cell::OnceCell::new(),
+            lower: OnceCell::new(),
+            wide: OnceCell::new(),
         }
     }
 
@@ -91,57 +99,100 @@ impl<'t> LineText<'t> {
         if pattern.text.is_empty() {
             return false;
         }
-        if pattern.chars.is_empty() && self.line.is_ascii() {
-            return self.contains_ascii(pattern.text.as_bytes());
+        let lower = self.lower.get_or_init(|| {
+            // The Kelvin sign and the dotted capital I.
+            let folds = |c| matches!(c, '\u{212a}' | '\u{130}');
+            (self.line.is_ascii() || !self.line.contains(folds))
+                .then(|| self.line.to_ascii_lowercase())
+        });
+        match lower {
+            Some(lower) if pattern.chars.is_empty() => self.contains_ascii(lower, &pattern.text),
+            _ => self.contains_wide(pattern),
         }
+    }
+
+    fn contains_ascii(&self, lower: &str, needle: &str) -> bool {
+        let first = needle.split(' ').next().unwrap_or_default();
+        let mut from = 0usize;
+        while let Some(rest) = lower.get(from..)
+            && let Some(at) = rest.find(first)
+        {
+            let start = from + at;
+            let ends = rest.get(at..).and_then(|found| spans(found, needle));
+            if ends.is_some_and(|len| self.splits(start) && self.splits(start + len)) {
+                return true;
+            }
+            // A plain needle starts with one byte.
+            from = start + 1;
+        }
+        false
+    }
+
+    /// Whether the tokenizer would split the line at byte `at`.
+    fn splits(&self, at: usize) -> bool {
+        let Some((before, after)) = self.line.split_at_checked(at) else {
+            return false;
+        };
+        let mut after = after.chars();
+        match (before.chars().next_back(), after.next()) {
+            (Some(previous), Some(current)) => split_between(previous, current, after.next()),
+            _ => true,
+        }
+    }
+
+    fn contains_wide(&self, pattern: &Pattern) -> bool {
         let (original, lower) = self
             .wide
             .get_or_init(|| (self.line.chars().collect(), lower_chars(self.line)));
-        let ascii: Vec<char>;
+        let plain: Vec<char>;
         let needle = if pattern.chars.is_empty() {
-            ascii = pattern.text.chars().collect();
-            &ascii
+            plain = pattern.text.chars().collect();
+            &plain
         } else {
             &pattern.chars
         };
+        let splits = |at: usize| match (at.checked_sub(1), original.get(at)) {
+            (Some(left), Some(&current)) => {
+                split_between(original[left], current, original.get(at + 1).copied())
+            }
+            _ => true,
+        };
         (0..lower.len()).any(|start| {
-            match_at(lower, start, needle, |have, want| have == want)
-                .is_some_and(|end| edges_split(original.len(), |at| original[at], start, end))
-        })
-    }
-
-    fn contains_ascii(&self, needle: &[u8]) -> bool {
-        let line = self.line.as_bytes();
-        (0..line.len()).any(|start| {
-            match_at(line, start, needle, |have, want| {
-                have.to_ascii_lowercase() == want
-            })
-            .is_some_and(|end| edges_split(line.len(), |at| char::from(line[at]), start, end))
+            match_at(lower, start, needle).is_some_and(|end| splits(start) && splits(end))
         })
     }
 }
 
+/// How many bytes of `text` spell `needle`, which `text` starts with; a space
+/// in it stands for any run of whitespace.
+fn spans(text: &str, needle: &str) -> Option<usize> {
+    let mut rest = text;
+    for (at, word) in needle.split(' ').enumerate() {
+        if at > 0 {
+            let next = rest.trim_start();
+            if next.len() == rest.len() {
+                return None;
+            }
+            rest = next;
+        }
+        rest = rest.strip_prefix(word)?;
+    }
+    Some(text.len() - rest.len())
+}
+
 /// Where a match of `needle` starting at `start` ends; a space in it stands
 /// for any run of whitespace.
-fn match_at<T: Copy + Into<char>>(
-    text: &[T],
-    start: usize,
-    needle: &[T],
-    same: impl Fn(T, T) -> bool,
-) -> Option<usize> {
+fn match_at(text: &[char], start: usize, needle: &[char]) -> Option<usize> {
     let mut at = start;
     for &want in needle {
-        if want.into() == ' ' {
+        if want == ' ' {
             let rest = text.get(at..)?;
-            let run = rest
-                .iter()
-                .take_while(|&&c| c.into().is_whitespace())
-                .count();
+            let run = rest.iter().take_while(|c| c.is_whitespace()).count();
             if run == 0 {
                 return None;
             }
             at += run;
-        } else if same(*text.get(at)?, want) {
+        } else if *text.get(at)? == want {
             at += 1;
         } else {
             return None;
@@ -150,18 +201,9 @@ fn match_at<T: Copy + Into<char>>(
     Some(at)
 }
 
-/// Whether `start..end` begins and ends where the tokenizer would split.
-fn edges_split(len: usize, char_at: impl Fn(usize) -> char, start: usize, end: usize) -> bool {
-    let splits = |left: usize| {
-        let (previous, current) = (char_at(left), char_at(left + 1));
-        !(previous.is_alphanumeric() && current.is_alphanumeric())
-            || boundary(
-                previous,
-                current,
-                (left + 2 < len).then(|| char_at(left + 2)),
-            )
-    };
-    (start == 0 || splits(start - 1)) && (end == 0 || end >= len || splits(end - 1))
+/// Whether a token may end at `previous` and another start at `current`.
+fn split_between(previous: char, current: char, next: Option<char>) -> bool {
+    !(previous.is_alphanumeric() && current.is_alphanumeric()) || boundary(previous, current, next)
 }
 
 fn lower_chars(text: &str) -> Vec<char> {

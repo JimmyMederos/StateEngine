@@ -133,11 +133,11 @@ fn explain_summary(value: &SearchResults) -> String {
     } else {
         match (has_code, has_records) {
             (true, false) => {
-                "terms matched, typo-free, signal: definition > source > test > docs, score, path, line"
+                "terms matched, typo-free, signal: definition > source > test > docs, spelled as asked, score, path, line"
             }
             (false, true) => "newest first (occurred_unix_ms desc)",
             _ => {
-                "code (terms matched, typo-free, signal: definition > source > test > docs, score, path, line), records (newest first)"
+                "code (terms matched, typo-free, signal: definition > source > test > docs, spelled as asked, score, path, line), records (newest first)"
             }
         }
     };
@@ -188,7 +188,7 @@ fn text_stats(stats: &TextSearchStats) -> String {
         (stats.oversized_files, "too large to read to the end"),
         (
             stats.lower_ranked_files,
-            "not read: they could only add lower-ranked matches",
+            "not read: they hold only some of the words",
         ),
         (
             stats.time_limited_files,
@@ -460,6 +460,10 @@ fn footer(index: &IndexSummary) -> String {
     };
     let c = &index.coverage;
     let mut line = match &index.state {
+        IndexState::ColdIndexing {
+            discovered_files: 0,
+            ..
+        } => format!("index: {state} · still listing files"),
         IndexState::ColdIndexing {
             discovered_files, ..
         } => format!(

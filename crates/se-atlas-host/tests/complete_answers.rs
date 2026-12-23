@@ -1,15 +1,16 @@
-//! Answers given while the first index build is still running: complete only
-//! when every file was looked at, whoever looked.
+//! An answer calls itself complete only when every file was looked at: while
+//! the first index build is still running, and on the last page of a search
+//! that leaves files out.
 mod support;
 
 use se_types::{
     Read,
-    code::{AtlasTarget, IndexState, QueryText, RefsQuery, SearchKind},
+    code::{AtlasCursor, AtlasTarget, IndexState, QueryText, RefsQuery, SearchKind},
 };
 use std::time::{Duration, Instant};
 use support::{
     DenyAllRecords, LiveRoot, SETTLE_TIMEOUT, STOP_TIMEOUT, TestResult, budget, find_query,
-    impact_query, present,
+    impact_query, present, wait_current,
 };
 
 const FILES: usize = 1_500;
@@ -107,5 +108,41 @@ fn no_answer_is_complete_before_every_file_was_looked_at() -> TestResult {
     );
     let value = present(root.find(&text, &DenyAllRecords)?.data)?;
     assert_eq!(value.page.items().len(), CALLERS + 1);
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn the_last_page_admits_files_that_no_page_reads() -> TestResult {
+    let texts: Vec<(String, String)> = (0..120)
+        .map(|n| (format!("src/one_{n:03}.rs"), "// alpha\n".to_owned()))
+        .chain([("src/both.rs".to_owned(), "// alpha beta\n".to_owned())])
+        .collect();
+    let files: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let mut live = LiveRoot::start("last-page", &files)?;
+    let root = live.root()?;
+    wait_current(root, SETTLE_TIMEOUT)?;
+    let mut query = find_query(SearchKind::Text, "alpha beta", budget(20, 65_536)?, None)?;
+    let (mut found, mut pages) = (0, 0);
+    loop {
+        let value = present(root.find(&query, &DenyAllRecords)?.data)?;
+        found += value.page.items().len();
+        pages += 1;
+        assert!(pages < 20, "paging never ends");
+        assert!(!value.page.window().complete(), "{value:?}");
+        let next = value.page.next();
+        query.next = next.map(|at| AtlasCursor::new(at.as_str())).transpose()?;
+        if query.next.is_none() {
+            break;
+        }
+    }
+    // The file with both words, and the best 50 of those with one.
+    assert_eq!(found, 51);
+    // One word leaves nothing out, and says so.
+    query.query = QueryText::new("beta")?;
+    let value = present(root.find(&query, &DenyAllRecords)?.data)?;
+    assert!(value.page.window().complete(), "{value:?}");
     live.stop(STOP_TIMEOUT)
 }

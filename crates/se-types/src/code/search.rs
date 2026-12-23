@@ -197,7 +197,7 @@ pub struct TextSearchStats {
     /// There may be matches beyond those counted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub matches_at_least: bool,
-    /// Left unread because they could only add matches ranked after this page.
+    /// Left unread because they hold only some of the query's several words.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lower_ranked_files: u32,
 }

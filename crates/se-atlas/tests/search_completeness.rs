@@ -292,3 +292,75 @@ fn a_file_flagged_for_a_long_token_is_always_read() -> TestResult {
 fn a_word_inside_a_long_token_is_found() -> TestResult {
     found_inside_the_long_token(&long_token()?)
 }
+
+#[test]
+fn the_spelling_asked_for_comes_before_other_spellings() -> TestResult {
+    let mut files: Files = (0..30)
+        .map(|n| {
+            let text = format!("fn f{n}() {{\n    let compatibility = {n};\n}}\n");
+            (format!("src/a{n:02}.rs"), text)
+        })
+        .collect();
+    files.push(("src/z.rs".into(), "// COMPATIBILITY, not equality\n".into()));
+    files.push(("src/y.rs".into(), "pub fn Compatibility() {}\n".into()));
+    let repo = build("spelling", &files)?;
+    let first_two = |query: &str| -> se_atlas::index::Result<Vec<String>> {
+        let found = places(&run(&repo, &request(query))?);
+        Ok(found.into_iter().take(2).map(|(path, _)| path).collect())
+    };
+    // A declaration leads whatever its capitals; then the word as typed.
+    assert_eq!(first_two("COMPATIBILITY")?, ["src/y.rs", "src/z.rs"]);
+    assert_eq!(first_two("compatibility")?, ["src/y.rs", "src/a00.rs"]);
+    Ok(())
+}
+
+#[test]
+fn a_line_with_every_word_is_found_in_any_file() -> TestResult {
+    let mut files: Files = (0..400)
+        .map(|n| {
+            let text = "// alpha here\n// beta there\n// alpha again, beta\n".replace(
+                "again, beta",
+                if n == 399 { "again, beta" } else { "again" },
+            );
+            (format!("src/p{n:03}.rs"), text)
+        })
+        .collect();
+    for n in 0..200 {
+        files.push((format!("src/one_{n:03}.rs"), "// gamma beta\n".into()));
+    }
+    let repo = build("every-word", &files)?;
+    let mut query = request("alpha beta");
+    query.kind = KindFilter::Text;
+    let outcome = run(&repo, &query)?;
+    assert_eq!(places(&outcome)[0], ("src/p399.rs".to_owned(), 3));
+    // Files with one of the words are looked at only so far, and say so.
+    assert_eq!(outcome.files_beyond_best, 150, "{outcome:?}");
+    assert!(!outcome.stopped_early());
+    assert!(outcome.matches_at_least(), "{outcome:?}");
+    Ok(())
+}
+
+#[test]
+fn a_line_of_data_never_leads_but_is_still_found() -> TestResult {
+    let data = format!(
+        "{{\"a\":\"{}\",\"b\":\"receipt ready remove\"}}\n",
+        "x ".repeat(900)
+    );
+    let repo = TestRepo::build(
+        "long-line",
+        &[
+            ("data/a.json", &data),
+            ("src/a.rs", "// remove the receipt\nfn a() {}\n"),
+            // The Kelvin sign lowercases to a plain `k`.
+            ("src/b.rs", "// \u{212a}2 receipt é receipt\n"),
+        ],
+    )?;
+    let mut query = request("remove receipt ready");
+    query.kind = KindFilter::Text;
+    let found = places(&run(&repo, &query)?);
+    assert_eq!(found[0], ("src/a.rs".to_owned(), 1), "{found:?}");
+    assert_eq!(found.last(), Some(&("data/a.json".to_owned(), 1)));
+    query.query = "k2".into();
+    assert_eq!(places(&run(&repo, &query)?), [("src/b.rs".to_owned(), 1)]);
+    Ok(())
+}

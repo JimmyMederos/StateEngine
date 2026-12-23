@@ -135,7 +135,8 @@ impl Best {
     /// Whether the page is full of hits matching more than `terms` terms, so
     /// that a file holding at most that many cannot change it.
     pub fn settled_above(&self, terms: usize) -> bool {
-        self.ranked.len() >= self.keep && self.ranked.iter().all(|(_, hit)| hit.matched() > terms)
+        let above = |hit: &Candidate| hit.matched() > terms && !hit.long_line;
+        self.ranked.len() >= self.keep && self.ranked.iter().all(|(_, hit)| above(hit))
     }
 
     pub fn into_hits(self) -> impl Iterator<Item = Candidate> {

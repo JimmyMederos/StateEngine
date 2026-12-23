@@ -2,9 +2,11 @@
 //! the symbols, read the files, and cut one page from everything found.
 //!
 //! Every file that may match is read, so an answer is complete unless it says
-//! otherwise. Two things leave files unread, and they are counted apart: the
-//! deadline, and, for a query of several plain words, a page already full of
-//! lines matching more words than the files left could.
+//! otherwise. Two things leave files unread, and they are counted apart. One
+//! is the deadline. The other is a query of several plain words: every file
+//! that may hold all of them is read, but a line holding only some of them is
+//! looked for in the best files alone, and not at all once the page is full
+//! of lines matching more words than the files left could.
 use crate::index::{
     Result,
     custody::{GuardedOpen, IndexSourceRoot},
@@ -14,10 +16,11 @@ use crate::index::{
 use crate::search::{
     Budget, HitField, HitSource, KindFilter, PageEnd, ScanReason, Scope, SearchOutcome,
     SearchRequest,
+    confirm::Covers,
     index::Plan,
     live::{self, Progress},
     narrow::{self, Absent, Files, Tokens},
-    query::{Literal, Parsed},
+    query::{Literal, Parsed, Word},
     rank::{self, Candidates},
     read::{self, FileRows, tf_points},
     scan::{Best, Scan, ScanFile},
@@ -28,6 +31,9 @@ use std::collections::{HashMap, HashSet};
 /// Files put in path order together, so that siblings share directory
 /// handles while the most promising files are still read first.
 const BLOCK: usize = 256;
+/// Files read for lines holding only some of a query's plain words. Common
+/// words are in most files, and a line with two of them says little.
+const PARTIAL_FILES: usize = 50;
 
 pub(crate) fn run(
     snapshot: &ReadSnapshot<'_>,
@@ -36,33 +42,36 @@ pub(crate) fn run(
     parsed: Parsed,
     budget: &Budget,
 ) -> Result<SearchOutcome> {
-    let progress = live::progress(snapshot.connection())?;
-    let (plan, literals) = match parsed {
-        Parsed::Regex(need) => (Plan::regex(need), Vec::new()),
-        Parsed::Text { words, literals } => {
-            let plan = if progress == Progress::Cold {
-                Plan::unindexed(&request.query, &words, &literals)
-            } else {
-                Plan::text(snapshot, &request.query, &words, &literals)?
-            };
-            (plan, literals)
+    match parsed {
+        Parsed::Regex(need) => {
+            let progress = live::progress(snapshot.connection())?;
+            let plan = Plan::regex(need);
+            Search::new(snapshot, root, request, budget, &plan, &[]).run(progress)
         }
+        Parsed::Text { words, literals } => {
+            text(snapshot, root, request, &words, &literals, budget)
+        }
+    }
+}
+
+/// Search for words and literals: as spelled first, and by close spellings
+/// only when nothing is spelled so.
+pub(crate) fn text(
+    snapshot: &ReadSnapshot<'_>,
+    root: &IndexSourceRoot,
+    request: &SearchRequest,
+    words: &[Word],
+    literals: &[Literal],
+    budget: &Budget,
+) -> Result<SearchOutcome> {
+    let progress = live::progress(snapshot.connection())?;
+    let plan = if progress == Progress::Cold {
+        Plan::unindexed(&request.query, words, literals)
+    } else {
+        Plan::text(snapshot, &request.query, words, literals)?
     };
-    let search = |plan: &Plan| {
-        let search = Search {
-            snapshot,
-            root,
-            request,
-            budget,
-            plan,
-            literals: &literals,
-            scope: Scope::new(request),
-            rows: FileRows::new(snapshot.connection()),
-            outcome: SearchOutcome::default(),
-            found: Candidates::default(),
-        };
-        search.run(progress)
-    };
+    let search =
+        |plan: &Plan| Search::new(snapshot, root, request, budget, plan, literals).run(progress);
     if let Some(spelled) = plan.as_spelled() {
         let outcome = search(&spelled)?;
         if outcome.matches > 0 || outcome.deadline_reached {
@@ -94,7 +103,29 @@ struct Tier {
     files: Vec<ScanFile>,
 }
 
-impl Search<'_, '_> {
+impl<'a, 's> Search<'a, 's> {
+    fn new(
+        snapshot: &'a ReadSnapshot<'s>,
+        root: &'a IndexSourceRoot,
+        request: &'a SearchRequest,
+        budget: &'a Budget,
+        plan: &'a Plan,
+        literals: &'a [Literal],
+    ) -> Self {
+        Self {
+            snapshot,
+            root,
+            request,
+            budget,
+            plan,
+            literals,
+            scope: Scope::new(request),
+            rows: FileRows::new(snapshot.connection()),
+            outcome: SearchOutcome::default(),
+            found: Candidates::default(),
+        }
+    }
+
     fn run(mut self, progress: Progress) -> Result<SearchOutcome> {
         let changed = self.changed()?;
         self.symbols(progress, &changed)?;
@@ -258,10 +289,18 @@ impl Search<'_, '_> {
         let mut ranked: Vec<(Held, i64)> = held.into_iter().map(|(file, h)| (h, file)).collect();
         ranked.sort_unstable_by(|(a, x), (b, y)| b.cmp(a).then(x.cmp(y)));
         let mut tiers: Vec<Tier> = Vec::new();
+        let mut partial = 0usize;
         for (held, id) in ranked {
             let Some(row) = self.rows.admitted(id, &self.scope)? else {
                 continue;
             };
+            if self.several() && held.terms < self.plan.terms {
+                partial += 1;
+                if partial > PARTIAL_FILES {
+                    self.outcome.files_beyond_best += 1;
+                    continue;
+                }
+            }
             let file = ScanFile {
                 id,
                 path: row.path.clone(),
@@ -316,7 +355,40 @@ impl Search<'_, '_> {
         }
         held.retain(|_, held| held.literals == literals);
         held.values_mut().for_each(|held| held.terms += open);
+        if self.several() {
+            self.weigh(&mut held)?;
+        }
         Ok(Some(held))
+    }
+
+    /// The query is several plain words.
+    fn several(&self) -> bool {
+        self.plan.terms > 1 && self.plan.literal_terms.is_empty()
+    }
+
+    /// Weigh files for a query of several words by the words themselves,
+    /// rare ones most, and not by longer words that happen to contain them.
+    /// A file that cannot hold every word is only as good as its weight.
+    fn weigh(&self, held: &mut HashMap<i64, Held>) -> Result<()> {
+        let mut weights: Vec<HashMap<i64, u32>> = vec![HashMap::new(); self.plan.terms];
+        for token in &self.plan.symbol_tokens {
+            let weight = u32::from(token.hit.evidence) * 10 + u32::from(token.hit.idf);
+            for (file, tf) in self.snapshot.files_of_any(&[token.id])? {
+                for (term, weights) in weights.iter_mut().enumerate() {
+                    if matches!(token.covers, Covers::Words) || token.covers == Covers::Term(term) {
+                        let best = weights.entry(file).or_default();
+                        *best = (*best).max(weight + tf_points(tf));
+                    }
+                }
+            }
+        }
+        for (file, held) in held.iter_mut() {
+            held.weight = weights.iter().filter_map(|files| files.get(file)).sum();
+            if held.terms < self.plan.terms {
+                held.terms = self.plan.terms - 1;
+            }
+        }
+        Ok(())
     }
 
     /// Read the tiers in order until the page cannot change any more.

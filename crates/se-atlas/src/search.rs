@@ -16,9 +16,9 @@
 //! [`SearchOutcome::scan_reason`] says so.
 //!
 //! An answer counts every match, on its page or not. When something was left
-//! unexamined it says what and why: files past the deadline, files that could
-//! only add lower-ranked matches, and files that could not be read are
-//! separate counts.
+//! unexamined it says what and why: files past the deadline, files that hold
+//! only some of several words, and files that could not be read are separate
+//! counts.
 //!
 //! No hit is invented: a literal that is not confirmed yields nothing, and
 //! close spellings found when nothing matched come back separately as
@@ -271,8 +271,11 @@ pub struct SearchOutcome {
     /// Candidates the deadline left unread.
     pub files_unread: usize,
     /// Candidates left unread because the page was already full of matches
-    /// for more of the query's terms than they hold.
+    /// for more of the query's terms than they hold. A later page reads them.
     pub files_passed_over: usize,
+    /// Files that hold only some of the query's words and are not among the
+    /// best of those. No page reads them.
+    pub files_beyond_best: usize,
     /// Indexed files no longer present.
     pub files_absent: usize,
     /// Files the policy or custody refused to open.
@@ -319,9 +322,14 @@ impl SearchOutcome {
     }
 
     /// Whether [`Self::matches`] may be short of the true count: the search
-    /// stopped early, or passed over files that rank below the page.
+    /// stopped early, or left out files that hold only some of the words.
     pub fn matches_at_least(&self) -> bool {
-        self.stopped_early() || self.files_passed_over > 0
+        self.stopped_early() || self.files_passed_over > 0 || self.files_beyond_best > 0
+    }
+
+    /// Whether a later page may hold more than this one.
+    pub fn more_pages(&self) -> bool {
+        self.omitted > 0 || self.files_passed_over > 0
     }
 }
 
