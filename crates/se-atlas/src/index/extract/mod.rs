@@ -15,6 +15,7 @@ pub(crate) mod lex;
 mod manifests;
 mod markup;
 mod outline;
+mod paths;
 mod python;
 pub(crate) mod reexport;
 mod rust;

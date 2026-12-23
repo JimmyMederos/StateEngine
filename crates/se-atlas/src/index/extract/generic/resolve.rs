@@ -5,6 +5,7 @@
 //! from the language's source folders, and then by its last part: the one
 //! file whose name and folders answer to every part. Two answers are none.
 use super::{Grammar, Role, Spec, listed};
+use crate::index::extract::paths::normalize;
 use std::collections::{HashMap, HashSet};
 
 /// Folders walked up from an importing file.
@@ -335,19 +336,4 @@ fn parts(spelling: &str) -> Vec<&str> {
         .into_iter()
         .filter(|part| !matches!(*part, "" | "." | ".." | "*" | "_"))
         .collect()
-}
-
-/// Resolve `.` and `..`; `None` when the path leaves the root.
-fn normalize(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            part => parts.push(part),
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
 }
