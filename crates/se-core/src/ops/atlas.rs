@@ -1,8 +1,10 @@
 //! Bounded query inputs shared by the CLI, MCP and native host read port.
+mod trace;
 use super::inputs::Validate;
 use schemars::JsonSchema;
 use se_types::{Page, Read, Result, SeError, code::*};
 use serde::{Deserialize, Serialize};
+pub use trace::{AtlasCallers, AtlasCalls, AtlasTrace, AtlasTraceOutput};
 fn bytes() -> u32 {
     16384
 }
@@ -629,6 +631,7 @@ pub enum AtlasRead {
     Changes(AtlasChanges),
     Outline(AtlasOutline),
     Map(AtlasMap),
+    Trace(AtlasTrace),
 }
 impl AtlasRead {
     pub fn options(&self) -> &AtlasOptions {
@@ -640,6 +643,7 @@ impl AtlasRead {
             Self::Changes(v) => &v.options,
             Self::Outline(v) => &v.options,
             Self::Map(v) => &v.options,
+            Self::Trace(v) => &v.options,
         }
     }
 }
@@ -686,6 +690,9 @@ impl super::AnyOp {
             Self::AtlasChanges(v) => Some(v.options.clone()),
             Self::AtlasOutline(v) => Some(v.options.clone()),
             Self::AtlasMap(v) => Some(v.options.clone()),
+            Self::AtlasTrace(v) => Some(v.options.clone()),
+            Self::AtlasCallers(v) => Some(v.options.clone()),
+            Self::AtlasCalls(v) => Some(v.options.clone()),
             Self::RemoteAtlas(v) => Some(AtlasOptions::from(v.request.query.options())),
             _ => None,
         }
@@ -704,6 +711,7 @@ impl super::AnyOutput {
             Self::AtlasImpact(v) => exit(&v.value.answer, require_complete, impact_facts),
             Self::AtlasOutline(v) => exit(&v.value.answer, require_complete, outline_facts),
             Self::AtlasMap(v) => exit(&v.value.answer, require_complete, map_facts),
+            Self::AtlasTrace(v) => exit(&v.value.answer, require_complete, trace::facts),
             Self::AtlasInspect(v) => inspect_exit(&v.value, require_complete),
             Self::RemoteAtlas(v) => super::remote::remote_atlas_exit(&v.value, require_complete),
             _ => return None,

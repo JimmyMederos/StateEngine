@@ -6,7 +6,7 @@ use crate::service::{
     error::index_error,
     reconcile,
     root::Root,
-    wire::{find, history, nav, outline},
+    wire::{find, history, nav, outline, trace},
 };
 use se_atlas::query::{Answer as Found, Resolved, Target, hooks::hooks, outline::OutlineRequest};
 use se_types::code::AtlasText as _;
@@ -16,7 +16,7 @@ use se_types::{
         Answer, AtlasActor, AtlasPrincipal, AtlasTarget, ChangesQuery, CodeChange, CoverageReason,
         FindQuery, Impact, ImpactQuery, IndexState, Outline, OutlineQuery, QueryText, RecordHit,
         RecordPointer, ReferenceHit, RefsQuery, RelativePath, RepoHub, RepoMap, ResumeCode,
-        ResumeRequest, SearchResults,
+        ResumeRequest, SearchResults, Trace, TraceQuery,
     },
 };
 use std::time::Instant;
@@ -129,6 +129,12 @@ impl Root {
     ) -> Result<Answer<Read<Impact>>> {
         let (index, dirty) = self.shared.snapshot()?;
         nav::impact(&self.shared, &index, &dirty, query, records)
+    }
+
+    /// Who calls a function, what it calls, or how one reaches another.
+    pub fn trace(&self, query: &TraceQuery) -> Result<Answer<Read<Trace>>> {
+        let (index, dirty) = self.shared.snapshot()?;
+        trace::trace(&self.shared, &index, &dirty, query)
     }
 
     pub fn outline(

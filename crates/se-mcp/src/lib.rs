@@ -660,6 +660,7 @@ pub fn compact(
         }
         AnyOutput::AtlasChanges(value) => render::changes(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasOutline(value) => render::outline(&value.value.answer, max_bytes, surface)?,
+        AnyOutput::AtlasTrace(value) => render::trace(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasMap(value) => render::map(&value.value.answer, max_bytes)?,
         AnyOutput::RemoteAtlas(value) => {
             let local = se_core::ops::remote::remote_atlas_local_output(&value.value);
