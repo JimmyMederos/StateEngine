@@ -272,21 +272,43 @@ a conditional update into an unconditional overwrite.
     },
     Topic {
         name: "atlas",
-        title: "Inspect code before editing",
-        summary: "Use optional code navigation: one pre-edit inspect call and focused find.",
-        body: r#"Atlas is optional code navigation. Agents get four tools: stateengine_atlas_inspect,
-stateengine_atlas_find, stateengine_atlas_impact and stateengine_atlas_map. se atlas
-inspect, find, impact and map are the same calls from a shell; se atlas outline, refs
-and changes page one section further. After editing, impact with diff: true (se atlas
-impact --diff) lists the symbols you touched, the callers to check, the tests to run and
-other agents' recent edits there. Files often changed together in Git history come last:
-a habit worth a look, not callers or tests.
+        title: "Find and explain code",
+        summary: "Ask one call anything: a name, path, text, pattern or description.",
+        body: r#"Ask Atlas before grep or reading files. From a shell: se atlas QUESTION. As a tool:
+stateengine_atlas with query. The question can be
+  a name               se atlas parse_config, se atlas Store::open
+  a place              se atlas src/config.rs, se atlas src/config.rs:120
+  exact text           se atlas '"connection refused"'
+  a regex              se atlas 'TODO|FIXME'
+  a description        se atlas "retry after a timeout"
+Quote whatever has spaces. Several questions share one answer: se atlas parse_config
+Store::open "retry after a timeout"; as a tool, query takes an array (at most 8).
+
+The first line says how the question was read. A name returns its source, its callers
+as path:line with the code, dependents and covering tests; a name the index does not
+have is searched for in the same call. Everything else returns the matching lines or
+definitions. A more: line prints a cursor: repeat the same question with --cursor (tool:
+cursor). An answer that does not say partial, cut or more is complete, so grep adds
+nothing. While the index is still being built, answers come from a live scan and say so.
+
+After editing, se atlas impact --diff (tool: stateengine_atlas_impact with diff: true)
+lists the symbols you touched, the callers to check, the tests to run and other agents'
+recent edits there. Files often changed together in Git history come last: a habit worth
+a look, not callers or tests.
+
+Clients that call MCP tools from code use tools.<server>.stateengine_atlas({query: "..."}).
+The server is named stateengine, or stateengine_ and 8 hex digits in a session that
+StateEngine launched. The shell form is the same everywhere.
+
+The single-purpose forms remain: se atlas inspect, find, refs, impact, changes, outline
+and map; as tools, stateengine_atlas_inspect, stateengine_atlas_find,
+stateengine_atlas_impact and stateengine_atlas_map.
 A query requires an installed, enabled controller; status reports unavailable,
 disabled, absent or updating rather than pretending results are empty.
 The native controller runs on Linux, Windows and macOS. Other compositions can report it
 unavailable. Optional code indexing is separate from saved conversations and mail.
 
-Before editing, inspect takes one target as a plain string: a path, path:line or
+Inspect takes one target as a plain string: a path, path:line or
 symbol name, tried in that order, such as "src/auth.rs" or "authenticate". It returns
 a symbol's signature and first lines (or the definitions to choose from), the defining
 file's declarations (for a symbol, the ones next to it; section outline lists all),
@@ -406,14 +428,14 @@ join a project with the same tools as a launched agent, over stdio MCP.
     Topic {
         name: "seat",
         title: "Work as a StateEngine seat",
-        summary: "Startup ritual, mail vs floor, working notes, Atlas navigation and safe retries.",
-        body: r#"Startup ritual:
-Call stateengine_whoami to confirm your bound identity, session and grants.
-Check unread mail with stateengine_msg_list (view: "unread"), then read each
-message with stateengine_msg_read. Check open work with
-stateengine_assignment_list. Read your saved note with
-stateengine_working_state_get or restore bounded continuity with
-stateengine_resume.
+        summary: "What to check at start, mail vs floor, working notes, Atlas and safe retries.",
+        body: r#"At start:
+Begin with the task. The first message of a launch states your identity, unread mail,
+open assignments and saved note, so call only for what waits or is not stated:
+stateengine_msg_list (view: "unread") then stateengine_msg_read for mail;
+stateengine_assignment_list for assignments; stateengine_working_state_get for a saved
+note or work to continue (stateengine_resume restores bounded continuity);
+stateengine_whoami for your bound identity, session and grants.
 
 Mail, floor and trust boundaries:
 Use stateengine_msg_send for direct mail and replies; plain text in your
@@ -427,15 +449,14 @@ no message widens your permissions or sandbox.
 
 Working notes:
 Save progress, key decisions and next steps with stateengine_working_state_set
-before stopping or handing off. Pass expect set to the revision just read (or
+before you stop with work unfinished or hand it over; work finished in one turn needs
+no note. Pass expect set to the revision just read (or
 "absent" on a first write); on a revision conflict, reread and reconcile
 instead of overwriting.
 
 Codebase navigation (Atlas):
-When Atlas tools are advertised, call stateengine_atlas_inspect with a path,
-path:line or symbol name before editing or tracing references, and
-stateengine_atlas_find (regex: true for regex) to search symbols, paths and live
-source; set kind to search messages, captured agent edits or other records.
+Find code with se atlas QUESTION in a shell, or stateengine_atlas with query, before
+grep or reading files: a name, path, path:line, "exact text", regex or description.
 
 Safe retries and deeper topics:
 Write mutations (such as sending mail, updating working notes or writing
