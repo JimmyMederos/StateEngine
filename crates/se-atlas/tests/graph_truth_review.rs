@@ -4,11 +4,12 @@
 //! - Rust workspace manifest crates, inline qualified paths, `pub use` & TS barrel re-exports
 //! - Case-sensitive symbol refs & tightest enclosing symbol
 //! - Intra-file caller chains in `impact` & ref/re-export test discovery
-//! - Overlong lines (>4 KiB), TS `${...}` template literals, and oversized (>64 KiB) ignore files
+//! - Overlong lines (>4 KiB), TS `${...}` template literals, and oversized (>1 MiB) ignore files
 mod support;
 
 use se_atlas::index::{
     extract::{SymbolKind, extract, flags},
+    rules::MAX_RULE_BYTES,
     walk::{WalkOptions, discover},
 };
 use se_atlas::query::{
@@ -417,12 +418,12 @@ fn parser_and_indexer_cliffs_preserve_outlines_templates_and_discovery() -> Test
     assert!(ts_names.contains(&("survivingSymbol", SymbolKind::Function)));
     assert!(ts_names.contains(&("afterRegex", SymbolKind::Function)));
 
-    // Oversized (>64 KiB) ignore files fail closed for their governed subtree
+    // Oversized (>1 MiB) ignore files fail closed for their governed subtree
     // while unaffected sibling subtrees continue to be discovered.
     let dir = TempDir::new("oversized-ignore")?;
     dir.write(
         "sub/.gitignore",
-        &format!("private/local.ts\n{}\n", "#".repeat(70_000)),
+        &format!("private/local.ts\n{}\n", "#".repeat(MAX_RULE_BYTES)),
     )?;
     dir.write("sub/private/local.ts", "export const secretToken = 1;\n")?;
     dir.write("sub/sibling.ts", "export const alsoBlocked = 2;\n")?;
@@ -437,7 +438,7 @@ fn parser_and_indexer_cliffs_preserve_outlines_templates_and_discovery() -> Test
     let root_oversized = TempDir::new("oversized-root-ignore")?;
     root_oversized.write(
         ".gitignore",
-        &format!("src/main.rs\n{}\n", "#".repeat(70_000)),
+        &format!("src/main.rs\n{}\n", "#".repeat(MAX_RULE_BYTES)),
     )?;
     root_oversized.write("src/main.rs", "pub fn must_not_expose() {}\n")?;
     let root_only = se_atlas::index::custody::IndexSourceRoot::open(root_oversized.path())?;
@@ -447,7 +448,7 @@ fn parser_and_indexer_cliffs_preserve_outlines_templates_and_discovery() -> Test
     assert!(!root_disc.complete);
 
     // Calls past byte 4,096 on a multi-line file are tokenized and found
-    // in reference candidates; hitting the 1 MiB token budget marks TRUNCATED.
+    // in reference candidates, and so is a word past the first megabyte.
     let long_line_src = format!(
         "use crate::def::late_line_target;\npub fn pad_a() {{}}\npub fn pad_b() {{}}\npub fn caller() {{\n    let _s = \"{}\"; late_line_target();\n}}\n",
         "x".repeat(5_000)
@@ -478,9 +479,10 @@ fn parser_and_indexer_cliffs_preserve_outlines_templates_and_discovery() -> Test
     assert_eq!(long_group.accuracy, RefAccuracy::ImportedFile);
     assert!(long_group.lines.iter().any(|l| l.line == 5));
 
-    let huge_src = "let a = 1;\n".repeat(100_000);
+    let huge_src = format!("{}let last_of_all = 1;\n", "let a = 1;\n".repeat(100_000));
     let huge_ex = extract("src/huge.rs", huge_src.as_bytes(), false);
-    assert_ne!(huge_ex.flags & flags::TRUNCATED, 0);
+    assert_eq!(huge_ex.flags & flags::TRUNCATED, 0);
+    assert!(huge_ex.tokens.iter().any(|(t, _)| t == "last_of_all"));
     Ok(())
 }
 

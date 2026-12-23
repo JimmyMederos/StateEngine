@@ -462,6 +462,7 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
             kind: Some(SymbolKind::Function),
             method: FindMethod::ExactName,
             accuracy: None,
+            enclosing_name: None,
         }),
         reason: HitReason {
             mode: SearchMode::Exact,
@@ -484,6 +485,7 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
             kind: None,
             method: FindMethod::MetadataFts,
             accuracy: None,
+            enclosing_name: None,
         }),
         reason: sym_hit.reason.clone(),
         rank_version: 5,
@@ -497,6 +499,7 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
             kind: None,
             method: FindMethod::Text,
             accuracy: None,
+            enclosing_name: None,
         }),
         reason: HitReason {
             text_only: true,
@@ -508,17 +511,15 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
     let sym_line = render::hit_line(&sym_hit);
     let path_line = render::hit_line(&path_hit);
     let text_line = render::hit_line(&text_hit);
-    assert!(
-        sym_line.contains("Function") && sym_line.contains("· symbol"),
-        "{sym_line}"
+    assert_eq!(
+        sym_line,
+        "crates/se-render/src/terminal.rs:1 definition: pub fn text(s: &str)"
     );
-    assert!(
-        path_line == "crates/se-render/src/text.rs · Exact · path",
-        "path hit must not repeat path twice: {path_line}"
-    );
-    assert!(
-        text_line.contains("· text-only") && !text_line.contains("· symbol"),
-        "{text_line}"
+    // The path is said once, and why it matched.
+    assert_eq!(path_line, "crates/se-render/src/text.rs (path match)");
+    assert_eq!(
+        text_line,
+        "crates/a/src/noise.rs:1 // comment mentioning text"
     );
 
     Ok(())

@@ -4,7 +4,7 @@
 //! happen to hold two of its words are rarely the answer. So a description is
 //! answered with definitions, in two stages. [`files`] ranks the indexed
 //! files by the words they hold, letting other forms and close words stand in
-//! ([`words`]), and keeps the best couple of hundred. Those are read through
+//! ([`words`]), and keeps the best that fit a read budget. Those are read through
 //! custody by a few threads, cut into definitions along the stored line
 //! ranges ([`parts`]), and each definition is scored on its name, owner,
 //! comment, signature, text and code ([`score`]).
@@ -20,6 +20,7 @@ mod words;
 use crate::index::{
     Result,
     custody::{GuardedRead, IndexSourceRoot},
+    decode,
     extract::{SymbolKind, display_name},
     store::ReadSnapshot,
 };
@@ -440,7 +441,9 @@ impl Task<'_> {
             match self.root.read_guarded_file(&work.path) {
                 Ok(GuardedRead::Source(source)) => {
                     outcome.files_read += 1;
-                    let text = String::from_utf8_lossy(&source.bytes);
+                    let Some(text) = decode::text(&source.bytes) else {
+                        continue;
+                    };
                     self.weigh_file(&work, &text, &mut dictionary, &mut found.guesses);
                     keep_best(&mut found.guesses);
                 }

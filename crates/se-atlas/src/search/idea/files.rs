@@ -3,7 +3,7 @@
 use super::words::{Idea, Kinship, spellings};
 use crate::index::{
     Result,
-    extract::{flags, is_prose_or_data},
+    extract::{Grammar, flags},
     store::ReadSnapshot,
 };
 use crate::search::{Budget, Scope, fuzzy};
@@ -14,6 +14,9 @@ use std::collections::{HashMap, HashSet};
 const MAX_FILES: usize = 150;
 /// Source bytes read for one description.
 const MAX_BYTES: u64 = 6 << 20;
+/// A file larger than this, mostly generated, is read only with the bytes
+/// the others leave.
+const LARGE: u64 = 512 << 10;
 /// Close spellings taken for a word the index does not hold.
 const TYPO_WORDS: usize = 3;
 /// A stem this short says little about the word it was cut from.
@@ -50,7 +53,7 @@ pub(super) struct Chosen {
 struct FileFacts {
     id: i64,
     path: String,
-    size: i64,
+    size: u64,
 }
 
 /// Saturation and length damping of a word's count in one file.
@@ -65,8 +68,8 @@ fn weight(kinship: Kinship) -> f64 {
     }
 }
 
-/// Score the scope's source files and keep the best. Prose and data files
-/// count only when the description asks for documents.
+/// Score the scope's source files and keep the best. Prose counts only when
+/// the description asks for documents, and data never: it defines nothing.
 pub(super) fn choose(
     snapshot: &ReadSnapshot<'_>,
     ideas: &[Idea],
@@ -112,31 +115,32 @@ pub(super) fn choose(
             .total_cmp(&scores[*a])
             .then_with(|| files[*a].path.cmp(&files[*b].path))
     });
-    let mut bytes = 0u64;
-    let kept = ranked
-        .iter()
-        .take(MAX_FILES)
-        .take_while(|at| {
-            bytes += files[**at].size.max(0) as u64;
-            bytes <= MAX_BYTES
-        })
-        .count();
-    ranked.truncate(kept);
-    let files = ranked
-        .into_iter()
-        .map(|at| {
-            let f = &files[at];
-            Choice {
-                id: f.id,
-                path: f.path.clone(),
-            }
-        })
-        .collect();
     Ok(Chosen {
         terms,
-        files,
+        files: affordable(ranked.iter().filter_map(|at| files.get(*at))),
         cut: counts.cut,
     })
+}
+
+/// The best files that fit the read budget. One too large for what is left is
+/// passed over, so it never costs the files ranked below it.
+fn affordable<'f>(ranked: impl Iterator<Item = &'f FileFacts>) -> Vec<Choice> {
+    let (large, usual): (Vec<_>, Vec<_>) = ranked.partition(|file| file.size > LARGE);
+    let mut left = MAX_BYTES;
+    usual
+        .into_iter()
+        .chain(large)
+        .filter(|file| {
+            let fits = file.size <= left;
+            left -= if fits { file.size } else { 0 };
+            fits
+        })
+        .take(MAX_FILES)
+        .map(|file| Choice {
+            id: file.id,
+            path: file.path.clone(),
+        })
+        .collect()
 }
 
 fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<FileFacts>> {
@@ -152,8 +156,13 @@ fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<
             continue;
         };
         let bits: u32 = row.get(4)?;
-        if bits & (flags::BINARY | flags::MINIFIED) != 0
-            || (!prose && is_prose_or_data(path))
+        let wanted = match Grammar::detect(path) {
+            Grammar::Markdown | Grammar::Text => prose,
+            Grammar::Json | Grammar::Toml | Grammar::Yaml => false,
+            _ => true,
+        };
+        if bits & (flags::BINARY | flags::MINIFIED | flags::LINK) != 0
+            || !wanted
             || !scope.admits(path, lang)
         {
             continue;
@@ -161,7 +170,7 @@ fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<
         out.push(FileFacts {
             id: row.get(0)?,
             path: path.to_owned(),
-            size: row.get(3)?,
+            size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
         });
     }
     Ok(out)

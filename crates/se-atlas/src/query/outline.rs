@@ -46,9 +46,9 @@ pub struct OutlineEntry {
 /// Why an outline may be missing symbols the file declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Incomplete {
-    /// The file looks binary; nothing was outlined.
+    /// Not text, or a link: known by its path, with nothing to outline.
     Binary,
-    /// Minified or too large: only leading tokens were indexed, no outline.
+    /// Too dense to outline; every word is still searched.
     Minified,
     /// The per-file symbol cap was reached.
     Truncated,
@@ -96,7 +96,7 @@ pub fn outline(reader: &Reader, request: &OutlineRequest) -> Result<Answer<Outli
 }
 
 fn incomplete(file_flags: u32) -> Option<Incomplete> {
-    if file_flags & flags::BINARY != 0 {
+    if file_flags & (flags::BINARY | flags::LINK) != 0 {
         Some(Incomplete::Binary)
     } else if file_flags & flags::EXTRACT_FAILED != 0 {
         Some(Incomplete::ExtractFailed)

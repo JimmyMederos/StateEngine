@@ -190,6 +190,43 @@ fn a_moved_definition_is_never_described_by_other_code() -> TestResult {
 }
 
 #[test]
+fn big_and_data_files_never_cost_the_code_its_reading() -> TestResult {
+    let mut files = FILES.to_vec();
+    let words = "auto approve file removal without asking\n";
+    // Larger than everything read for one description, and full of its words.
+    let bindings = format!("// {words}").repeat(160_000);
+    let data = format!("{{\"auto approve file removal\": \"{}\"}}\n", words.trim()).repeat(20_000);
+    files.push(("src/bindings.rs", &bindings));
+    files.push(("api/openapi.json", &data));
+    let repo = TestRepo::build("ideas-big", &files)?;
+    let mut request = request("auto approve deletion policy");
+    request.ideas = Ideas::Only;
+    let hits = find(&repo, &request)?;
+    let first = hits.first().ok_or("the big files took the whole budget")?;
+    assert_eq!(place(first), ("src/permission.rs".to_owned(), 2));
+    assert!(hits.iter().all(|hit| hit.path != "api/openapi.json"));
+    Ok(())
+}
+
+#[test]
+fn a_definition_is_read_in_the_encoding_it_was_indexed_in() -> TestResult {
+    let repo = TestRepo::build_bytes(
+        "ideas-latin",
+        &[(
+            "src/order.c",
+            b"/* Pr\xe9pare la facture d'un caf\xe9 */\nint bill(void) {\n  return 1;\n}\n",
+        )],
+    )?;
+    let mut request = request("facture caf\u{e9}");
+    request.ideas = Ideas::Only;
+    let hits = find(&repo, &request)?;
+    let first = hits.first().ok_or("no hits")?;
+    assert_eq!(place(first), ("src/order.c".to_owned(), 2));
+    assert_eq!(first.words, ["facture", "caf\u{e9}"]);
+    Ok(())
+}
+
+#[test]
 fn a_spent_deadline_says_so() -> TestResult {
     let repo = TestRepo::build("ideas-deadline", FILES)?;
     let mut request = request("auto approve file removal");

@@ -13,6 +13,7 @@
 
 pub mod changes;
 pub mod cochange;
+pub mod coverage;
 mod covering;
 mod go_pkg;
 mod homonyms;
@@ -20,7 +21,9 @@ pub mod hooks;
 pub mod impact;
 mod impact_history;
 mod intra;
+pub mod leftovers;
 pub mod map;
+pub mod names;
 pub mod outline;
 mod reexports;
 pub mod refs;

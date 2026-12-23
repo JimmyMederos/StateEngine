@@ -99,7 +99,7 @@ fn wire_refs_and_find_enforce_comment_exclusion_qualified_resolution_and_honest_
     let rendered_refs = render::refs(&ans_line, 8192, render::Surface::Cli)?;
     assert!(!rendered_refs.contains("// Comment"), "{rendered_refs}");
     assert!(
-        rendered_refs.contains("Call terminal::text(text) · in draw · ImportedFile"),
+        rendered_refs.contains("crates/se-render/src/ui.rs\n  L5 in draw: terminal::text(text)"),
         "{rendered_refs}"
     );
 
@@ -113,7 +113,7 @@ fn wire_refs_and_find_enforce_comment_exclusion_qualified_resolution_and_honest_
     };
     assert!(imp_page.items().is_empty());
 
-    // 4. Wire `find` for `terminal::text` reports ExactName Function symbol and renders `· symbol`.
+    // 4. Wire `find` for `terminal::text` reports an ExactName Function symbol and renders its definition.
     let fq = find_query(SearchKind::All, "terminal::text", budget(20, 16_384)?, None)?;
     let find_ans = live.root()?.find(&fq, &DenyAllRecords)?;
     let rendered_find = render::search(&find_ans, 8192, false, render::Surface::Cli)?;
@@ -127,7 +127,7 @@ fn wire_refs_and_find_enforce_comment_exclusion_qualified_resolution_and_honest_
     assert_eq!(code.kind, Some(SymbolKind::Function));
     assert_eq!(code.method, FindMethod::ExactName);
     assert!(
-        rendered_find.contains("Function") && rendered_find.contains("· symbol"),
+        rendered_find.contains("crates/se-render/src/terminal.rs\n  L2 definition: pub fn text("),
         "{rendered_find}"
     );
 
