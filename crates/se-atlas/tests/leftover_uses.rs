@@ -260,13 +260,11 @@ fn a_leftover_is_found_whatever_the_encoding_or_when_the_word_list_was_cut() -> 
     assert!(found.complete);
 
     // The index no longer vouches for this file's words, so it is read.
-    repo.write("notes.txt", "ask exact_host\n")?;
-    let conn = rusqlite::Connection::open(&repo.db)?;
-    conn.execute(
+    repo.repo.write("notes.txt", "ask exact_host\n")?;
+    repo.store.connection().execute(
         "UPDATE files SET flags = flags | ?1 WHERE path = 'notes.txt'",
         [i64::from(se_atlas::index::extract::flags::TRUNCATED)],
     )?;
-    drop(conn);
     let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
     let mut paths = paths(&found);
     paths.sort();
