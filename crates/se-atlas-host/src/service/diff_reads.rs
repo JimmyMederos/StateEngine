@@ -60,7 +60,7 @@ impl Root {
         self.shared.with_reader(|reader| {
             reader
                 .connection()
-                .prepare_cached("SELECT hash FROM files WHERE path = ?1")
+                .prepare_cached("SELECT hash FROM files WHERE path = ?1 AND hash IS NOT NULL")
                 .and_then(|mut select| select.query_row([path], |row| row.get(0)).optional())
                 .map_err(|e| sqlite(&e))
         })

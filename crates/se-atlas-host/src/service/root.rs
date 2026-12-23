@@ -64,6 +64,8 @@ pub(crate) enum Msg {
     Wake,
     /// Git moved `HEAD`.
     Head,
+    /// Git replaced its index.
+    Tracked,
     Feed(Box<RecordFeed>, FeedReply),
     Stop,
 }

@@ -217,6 +217,7 @@ impl Kernel {
             AnyOp::AtlasChanges(input) => plan_atlas_read(crate::ops::AtlasRead::Changes(input)),
             AnyOp::AtlasOutline(input) => plan_atlas_read(crate::ops::AtlasRead::Outline(input)),
             AnyOp::AtlasMap(input) => plan_atlas_read(crate::ops::AtlasRead::Map(input)),
+            AnyOp::AtlasCoverage(input) => plan_atlas_read(crate::ops::AtlasRead::Coverage(input)),
             AnyOp::ClientWatch(_)
             | AnyOp::RemotePrepareSend(_)
             | AnyOp::RemoteList(_)

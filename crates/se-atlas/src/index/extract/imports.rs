@@ -9,8 +9,13 @@ use super::{
 use crate::index::custody::{GuardedRead, IndexSourceRoot};
 use std::collections::{HashMap, HashSet};
 
-const MAX_IMPORTS: usize = 512;
-const MAX_STATEMENT: usize = 4096;
+/// Far past what is written by hand: generated clients and icon sets import
+/// thousands of names, in one statement or one each.
+pub const MAX_IMPORTS: usize = 8_192;
+pub const MAX_STATEMENT: usize = 64 * 1024;
+/// How far a statement is followed once one in the file never ended, so
+/// broken code cannot make every later one cost the full length.
+const SHORT_STATEMENT: usize = 4 * 1024;
 
 struct ImportCollector {
     items: Vec<ImportSpec>,
@@ -182,13 +187,13 @@ enum QuoteScan {
 }
 
 /// The first quote at bracket depth zero after `start`, before a statement end.
-fn module_quote(masked: &str, start: usize, need_from: bool) -> QuoteScan {
+fn module_quote(masked: &str, start: usize, need_from: bool, longest: usize) -> QuoteScan {
     let mut depth = 0i32;
     let mut saw_from = !need_from;
     let Some(rest) = masked.get(start..) else {
         return QuoteScan::None;
     };
-    for (i, b) in rest.bytes().enumerate().take(MAX_STATEMENT) {
+    for (i, b) in rest.bytes().enumerate().take(longest) {
         match b {
             b'{' | b'(' | b'[' => depth += 1,
             b'}' | b')' | b']' => depth -= 1,
@@ -208,7 +213,7 @@ fn module_quote(masked: &str, start: usize, need_from: bool) -> QuoteScan {
             _ => {}
         }
     }
-    if rest.len() > MAX_STATEMENT {
+    if rest.len() > longest {
         QuoteScan::Truncated
     } else {
         QuoteScan::None
@@ -236,6 +241,7 @@ fn is_js_reexport_start(after: &str) -> bool {
 }
 
 fn js_imports(text: &str, masked: &str, out: &mut ImportCollector) {
+    let mut longest = MAX_STATEMENT;
     for (word, is_export) in [("import", false), ("export", true)] {
         for at in word_sites(masked, word) {
             let after = masked[at + word.len()..].trim_start();
@@ -246,10 +252,11 @@ fn js_imports(text: &str, masked: &str, out: &mut ImportCollector) {
             } else if after.starts_with('(') || after.starts_with('.') {
                 continue;
             }
-            let quote = match module_quote(masked, at + word.len(), is_export) {
+            let quote = match module_quote(masked, at + word.len(), is_export, longest) {
                 QuoteScan::Found(quote) => quote,
                 QuoteScan::None => continue,
                 QuoteScan::Truncated => {
+                    longest = SHORT_STATEMENT;
                     out.truncated = true;
                     continue;
                 }

@@ -620,6 +620,31 @@ pub struct AtlasMapOutput {
     #[serde(flatten)]
     pub answer: Answer<Read<RepoMap>>,
 }
+/// Whether every file is indexed, and which are not, with the reason.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AtlasCoverage {
+    #[serde(flatten)]
+    pub options: AtlasOptions,
+}
+
+impl Validate for AtlasCoverage {
+    fn validate(&self) -> Result<()> {
+        if self.options.cursor.is_some() || self.options.limit.is_some() {
+            return Err(SeError::invalid(
+                "Atlas coverage paging",
+                "no cursor or limit; raise the budget to list more names",
+            ));
+        }
+        self.options.budget(ATLAS_LIST_PAGE).map(|_| ())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AtlasCoverageOutput {
+    #[serde(flatten)]
+    pub answer: Answer<Read<RepoCoverage>>,
+}
 #[derive(Clone, Debug)]
 pub enum AtlasRead {
     Find(AtlasFind),
@@ -629,6 +654,7 @@ pub enum AtlasRead {
     Changes(AtlasChanges),
     Outline(AtlasOutline),
     Map(AtlasMap),
+    Coverage(AtlasCoverage),
 }
 impl AtlasRead {
     pub fn options(&self) -> &AtlasOptions {
@@ -640,6 +666,7 @@ impl AtlasRead {
             Self::Changes(v) => &v.options,
             Self::Outline(v) => &v.options,
             Self::Map(v) => &v.options,
+            Self::Coverage(v) => &v.options,
         }
     }
 }
@@ -686,6 +713,7 @@ impl super::AnyOp {
             Self::AtlasChanges(v) => Some(v.options.clone()),
             Self::AtlasOutline(v) => Some(v.options.clone()),
             Self::AtlasMap(v) => Some(v.options.clone()),
+            Self::AtlasCoverage(v) => Some(v.options.clone()),
             Self::RemoteAtlas(v) => Some(AtlasOptions::from(v.request.query.options())),
             _ => None,
         }
@@ -704,6 +732,12 @@ impl super::AnyOutput {
             Self::AtlasImpact(v) => exit(&v.value.answer, require_complete, impact_facts),
             Self::AtlasOutline(v) => exit(&v.value.answer, require_complete, outline_facts),
             Self::AtlasMap(v) => exit(&v.value.answer, require_complete, map_facts),
+            Self::AtlasCoverage(v) => exit(&v.value.answer, require_complete, |found| {
+                (
+                    usize::try_from(found.indexed).unwrap_or(usize::MAX),
+                    !found.full,
+                )
+            }),
             Self::AtlasInspect(v) => inspect_exit(&v.value, require_complete),
             Self::RemoteAtlas(v) => super::remote::remote_atlas_exit(&v.value, require_complete),
             _ => return None,

@@ -4,17 +4,14 @@
 //! the answer is the whole file: narrowing must never hide what an edit reaches.
 use super::target::file_by_path;
 use crate::index::{
-    Result,
+    Result, decode,
     extract::{
         Grammar, Symbol, SymbolKind, covers::is_test_path, extract, flags, is_module_source, lex,
         tokens::MAX_TOKEN_BYTES,
     },
     store::Reader,
 };
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashSet},
-};
+use std::collections::{BTreeMap, HashSet};
 
 /// Symbols of one file an edit may touch and still be read one by one.
 pub const MAX_TOUCHED: usize = 12;
@@ -173,7 +170,7 @@ impl Side {
         if extracted.flags & unreliable != 0 {
             return None;
         }
-        let text: Cow<'_, str> = String::from_utf8_lossy(bytes);
+        let text = decode::text(bytes)?;
         let lines = classify(Grammar::detect(path), &text);
         let owners = owners(&extracted.symbols, lines.len());
         Some(Self {

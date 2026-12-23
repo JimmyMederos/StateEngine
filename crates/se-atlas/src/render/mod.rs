@@ -1,11 +1,13 @@
 //! Compact text is budgeted as UTF-8 and escapes source/record terminal
 //! controls, BiDi and invisible characters through the shared sanitizer.
+mod coverage;
 mod diff;
 mod inspect;
 mod pages;
 mod pointer;
 use crate::errors::{AtlasResult, capacity};
 use crate::search::Signal;
+pub use coverage::coverage;
 pub use diff::{Beside, fit_report, impact_report};
 pub use inspect::{
     INSPECT_HEADING, INSPECT_SINGLE_RESERVE, InspectSections, Surface, focus, inspect, keep_nearby,

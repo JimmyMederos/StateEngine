@@ -17,6 +17,7 @@ use crate::service::{
 use rusqlite::{Connection, OptionalExtension};
 use se_atlas::index::{
     custody::{GuardedRead, IndexSourceRoot},
+    decode,
     extract::LanguageTag,
     store::Reader,
 };
@@ -139,7 +140,6 @@ fn request(query: &FindQuery, offset: usize) -> SearchRequest {
         .min(se_atlas::search::MAX_LIMIT);
     request.max_bytes = se_atlas::search::MAX_MAX_BYTES;
     request.deadline = query.budget.work;
-    request.walk = crate::service::engine::walk_options();
     request
 }
 
@@ -547,7 +547,7 @@ fn method(field: HitField, matched: MatchKind) -> FindMethod {
 
 fn indexed_hash(conn: &Connection, path: &str) -> Result<Option<[u8; 32]>> {
     let blob: Option<Vec<u8>> = conn
-        .prepare_cached("SELECT hash FROM files WHERE path=?1")
+        .prepare_cached("SELECT hash FROM files WHERE path=?1 AND hash IS NOT NULL")
         .and_then(|mut select| select.query_row([path], |row| row.get(0)).optional())
         .map_err(|e| sqlite(&e))?;
     Ok(super::hash(blob))
@@ -573,14 +573,9 @@ fn body(source: &IndexSourceRoot, path: &str, line: u32) -> Option<HitBody> {
     let Ok(GuardedRead::Source(file)) = source.read_guarded_file(path) else {
         return None;
     };
-    let text = String::from_utf8_lossy(&file.bytes);
+    let text = decode::text(&file.bytes)?;
     let first = line.saturating_sub(2).max(1);
-    let lines: Vec<&str> = text
-        .lines()
-        .skip(first as usize - 1)
-        .take(5)
-        .map(|line| line.trim_start_matches('\u{feff}'))
-        .collect();
+    let lines: Vec<&str> = text.lines().skip(first as usize - 1).take(5).collect();
     let last = first + lines.len().saturating_sub(1) as u32;
     let excerpt = lines.join("\n");
     let origin = BodyOrigin::LiveSource {
