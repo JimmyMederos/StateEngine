@@ -314,8 +314,9 @@ counts the project again and names each file that is not held in full, with the 
 The native controller runs on Linux, Windows and macOS. Other compositions can report it
 unavailable. Optional code indexing is separate from saved conversations and mail.
 
-Inspect takes one target as a plain string: a path, path:line or
-symbol name, tried in that order, such as "src/auth.rs" or "authenticate". It returns
+Inspect takes one target as a plain string: a path, path:line, symbol
+name or path::name, such as "src/auth.rs" or "authenticate"; the end of a path is
+enough, as in "auth.rs:authenticate". It returns
 a symbol's signature and first lines (or the definitions to choose from), the defining
 file's declarations (for a symbol, the ones next to it; section outline lists all),
 callers and other references, dependents within two hops with possible covering tests

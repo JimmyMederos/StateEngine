@@ -35,6 +35,8 @@ mod members;
 #[cfg(feature = "listener")]
 mod names;
 #[cfg(feature = "listener")]
+mod target;
+#[cfg(feature = "listener")]
 mod touched;
 
 #[cfg(feature = "listener")]
@@ -308,12 +310,20 @@ fn answer(
         AtlasMapOutput, AtlasOutlineOutput, AtlasRead, AtlasRefsOutput, AtlasTraceOutput,
         ImpactPlan,
     };
-    Ok(match request {
+    let request = target::settled(engine, request)?;
+    Ok(match &*request {
         AtlasRead::Ask(input) => ask::ask(engine, input, records, viewer).into(),
-        AtlasRead::Find(input) => AtlasFindOutput {
-            answer: engine.find(&input.query()?, records)?,
+        AtlasRead::Find(input) => {
+            let query = input.query()?;
+            let answer = engine.find(&query, records).map_err(|error| {
+                if input.regex && input.options.cursor.is_none() {
+                    advised(error, "Put a backslash before ( ) [ ] { } . * + ? | to mean the character itself, or leave the pattern out and quote the text.")
+                } else {
+                    error
+                }
+            })?;
+            AtlasFindOutput { answer }.into()
         }
-        .into(),
         AtlasRead::Inspect(input) => inspect::inspect(engine, input, records, viewer)?.into(),
         AtlasRead::Refs(input) => AtlasRefsOutput {
             answer: engine.refs(&input.query()?)?,
@@ -355,15 +365,29 @@ fn answer(
             answer: repo_map(engine, input.options.byte_budget)?,
         }
         .into(),
-        AtlasRead::Trace(input) => AtlasTraceOutput {
-            answer: engine.trace(&input.query()?)?,
+        AtlasRead::Trace(input) => {
+            // Its ends are known by now: one it refuses is nothing that calls.
+            let next = "`se atlas refs NAME` lists the uses of any name; `se atlas NAME` shows what it is.";
+            let answer = engine.trace(&input.query()?);
+            AtlasTraceOutput {
+                answer: answer.map_err(|error| advised(error, next))?,
+            }
+            .into()
         }
-        .into(),
         AtlasRead::Coverage(input) => AtlasCoverageOutput {
             answer: coverage::coverage(engine, input.options.byte_budget)?,
         }
         .into(),
     })
+}
+
+/// A refused question with what to do next, instead of how to spell a command.
+#[cfg(feature = "listener")]
+fn advised(error: SeError, next: &str) -> SeError {
+    match error.class() {
+        se_types::Class::Usage => error.advise(next),
+        _ => error,
+    }
 }
 
 /// How long a map read may take before it answers that it ran out of time.
@@ -468,10 +492,10 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
                     }
                     IndexState::NotBuilt => "Atlas is not compiled into this build",
                     IndexState::Dormant | IndexState::Absent => {
-                        "The registered Atlas index has no published snapshot"
+                        "The code index of this project is not ready yet; it is built while StateEngine runs, so ask again shortly"
                     }
                     IndexState::Draining | IndexState::Closed => {
-                        "The registered Atlas index has closed reader admission"
+                        "The code index is closing down; ask again once StateEngine is running"
                     }
                     _ => crate::service::STARTING,
                 }

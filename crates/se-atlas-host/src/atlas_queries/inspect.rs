@@ -177,7 +177,8 @@ fn defining_file(resolved: &Resolved) -> Result<&str, String> {
         Resolved::Symbols { .. } => {
             return Err("this name has more definitions than the index lists; inspect one definition by its path:line".into());
         }
-        Resolved::Refused { .. } | Resolved::NotFound { .. } => {
+        Resolved::Refused { path } => return Err(crate::service::wire::nav::refused(path)),
+        Resolved::NotFound { .. } => {
             return Err("no indexed file defines this target; the refs section says why".into());
         }
     };

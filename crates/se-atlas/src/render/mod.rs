@@ -109,7 +109,7 @@ fn none(complete: bool) -> &'static str {
     if complete {
         "no matches\n"
     } else {
-        "no matches (incomplete; retry shortly or narrow the query)\n"
+        "no matches in what was read; there may be more\n"
     }
 }
 const UNFOLLOWED: &str = "Atlas does not follow what uses this kind of file";

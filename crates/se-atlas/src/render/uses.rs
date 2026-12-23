@@ -76,7 +76,8 @@ pub(super) fn uses(parts: &Uses<'_>, surface: Surface, shrink: u32) -> (String, 
     };
     let known = lines.loose.iter().map(|row| row.path);
     let known: BTreeSet<&str> = seen.iter().copied().chain(known).collect();
-    let more = further(impact, &known, &mut out, surface);
+    let told = lines.all && lines.all().next().is_some();
+    let more = further(impact, (&known, told), &mut out, surface);
     lines.tests(&mut out, parts.impact, impact, &seen, shrink);
     if !lines.loose.is_empty() {
         out.push_str(SAME_NAME);
@@ -252,10 +253,12 @@ impl<'a> Lines<'a> {
 }
 
 /// Files that call the target but whose lines the page did not reach, then
-/// how many more are only connected to it.
+/// how many more are only connected to it. When every line that uses the
+/// target was `told`, those reach it through the callers shown and are not
+/// worth another question.
 fn further(
     impact: &Impact,
-    seen: &BTreeSet<&str>,
+    (seen, told): (&BTreeSet<&str>, bool),
     out: &mut String,
     surface: Surface,
 ) -> Option<String> {
@@ -283,6 +286,9 @@ fn further(
             out.push_str(&format!("{}\n", escape(path)));
         }
         beyond += callers.len().saturating_sub(FILES) as u64;
+    }
+    if told && callers.len() <= FILES {
+        return None;
     }
     let ask = section(InspectSection::Impact, surface);
     let floor = if impact.frontier_count_complete {
