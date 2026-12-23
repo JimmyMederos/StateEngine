@@ -4,6 +4,7 @@
 mod support;
 
 use rusqlite::Connection;
+use se_atlas::index::rules::MAX_RULE_BYTES;
 use se_atlas_host::service::{Root, RootSpec};
 use se_types::{
     Read,
@@ -21,7 +22,7 @@ use support::*;
 #[test]
 fn repairing_nested_ignore_rules_wakes_parked_startup() -> TestResult {
     for rules in ["sub/.atlasignore", "sub/.gitignore"] {
-        let oversized = format!("private/local.ts\n{}\n", "#".repeat(65_537));
+        let oversized = format!("private/local.ts\n{}\n", "#".repeat(MAX_RULE_BYTES));
         let mut live = LiveRoot::start(
             "nested-rules",
             &[

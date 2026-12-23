@@ -27,14 +27,16 @@ pub(crate) fn create(conn: &Connection, identity: &StoreIdentity) -> Result<()> 
     // handful of scattered index leaves) for a few percent more file size.
     conn.pragma_update(None, "page_size", 2048)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.execute_batch(DDL)?;
-    conn.execute_batch(ADDED)?;
+    // One transaction: on its own, every statement would wait for the disk.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(DDL)?;
+    tx.execute_batch(ADDED)?;
     let epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
         });
-    conn.execute(
+    tx.execute(
         "INSERT INTO meta(singleton, project, root, physical_root, epoch, extractor_version)
          VALUES (1, ?1, ?2, ?3, ?4, ?5)",
         params![
@@ -45,7 +47,8 @@ pub(crate) fn create(conn: &Connection, identity: &StoreIdentity) -> Result<()> 
             EXTRACTOR_VERSION
         ],
     )?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -76,6 +79,15 @@ pub(crate) fn configure_writer(conn: &Connection) -> Result<()> {
          PRAGMA journal_size_limit=8388608;",
     )?;
     conn.busy_timeout(std::time::Duration::from_millis(1000))?;
+    Ok(())
+}
+
+/// While a whole index is written, move the log into the database after 64 MiB
+/// instead of 2: each time waits for the disk twice, which on a busy one took
+/// most of a first build.
+pub(crate) fn rare_checkpoints(conn: &Connection, rare: bool) -> Result<()> {
+    let pages = if rare { 32_768 } else { 1_000 };
+    conn.pragma_update(None, "wal_autocheckpoint", pages)?;
     Ok(())
 }
 

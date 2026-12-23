@@ -23,6 +23,7 @@ impl AnyOp {
             | Self::AtlasCallers(_)
             | Self::AtlasCalls(_)
             | Self::AtlasMap(_)
+            | Self::AtlasCoverage(_)
             | Self::ClientWatch(_)
             | Self::RemotePrepareSend(_)
             | Self::RemoteList(_)

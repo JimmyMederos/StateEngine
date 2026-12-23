@@ -2,8 +2,10 @@
 //! production operations here; no placeholder handlers or phantom tools are exposed.
 pub mod administration;
 pub mod atlas;
+pub mod atlas_coverage;
 pub mod atlas_hook;
 pub use atlas::*;
+pub use atlas_coverage::{AtlasCoverage, AtlasCoverageOutput};
 pub use atlas_hook::{AtlasAugment, AtlasHookOutput, AtlasHookTarget};
 pub mod assignment;
 pub use assignment::{
@@ -252,6 +254,7 @@ ops! {
     AtlasImpact => AtlasImpact, AtlasImpactOutput, key[], ("atlas.impact",leaf(&["atlas","impact"]),tool("stateengine_atlas_impact","Atlas impact","What a change reaches before you make it: callers, possible callers and dependents within depth hops (1..3, default 2), possible covering tests and linked records. Give target (path, path:line, path::name or symbol), or diff: true (or a base revision such as main) for the symbols your working tree changed. Also lists files often changed together in Git. One page, no cursor; raise byte_budget for more."),Either,false,Never,Read,Project,HostAutoStart,"se.impact",Impact,&["J3"]);
     AtlasChanges => AtlasChanges, AtlasChangesOutput, key[], ("atlas.changes",leaf(&["atlas","changes"]),no_mcp("Agents call stateengine_atlas_inspect for one target's recent edits; this command reads changes across the project, or one file with --in."),Either,false,Never,Read,Project,HostAutoStart,"se.code-changes",CodeChanges,&["J3"]);
     AtlasMap => AtlasMap, AtlasMapOutput, key[], ("atlas.map",leaf(&["atlas","map"]),tool("stateengine_atlas_map","Atlas map","Orient in the repository: its largest areas and most-imported files with their first declarations."),Either,false,Never,Read,Project,HostAutoStart,"se.repo-map",RepoMap,&["J3"]);
+    AtlasCoverage => AtlasCoverage, AtlasCoverageOutput, key[], ("atlas.coverage",leaf(&["atlas","coverage"]),no_mcp("An owner's check that nothing was missed; every agent answer already says when the index is incomplete."),Either,false,Never,Read,Project,HostAutoStart,"se.repo-coverage",RepoCoverage,&["J3"]);
     AtlasOutline => AtlasOutline, AtlasOutlineOutput, key[], ("atlas.outline",leaf(&["atlas","outline"]),no_mcp("Agents call stateengine_atlas_inspect, which returns this section for one target; this command pages it."),Either,false,Never,Read,Project,HostAutoStart,"se.outline",Outline,&["J3"]);
     AtlasTrace => AtlasTrace, AtlasTraceOutput, key[], ("atlas.trace",leaf(&["atlas","trace"]),tool("stateengine_atlas_trace","Atlas trace","Follow calls between functions. from and to together: the shortest call paths from one to the other, each step path:line caller → callee with its code. Only to: who calls it, and who calls them, with entry points and tests marked. Only from: what it calls and where each is defined. Steps marked ? are possible, not proven."),Either,false,Never,Read,Project,HostAutoStart,"se.call-trace",CallTrace,&["J3"]);
     AtlasCallers => AtlasCallers, AtlasTraceOutput, key[], ("atlas.callers",leaf(&["atlas","callers"]),no_mcp("Agents call stateengine_atlas_trace with only to."),Either,false,Never,Read,Project,HostAutoStart,"se.call-trace",CallTrace,&["J3"]);

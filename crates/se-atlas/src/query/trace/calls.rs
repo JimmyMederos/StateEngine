@@ -157,37 +157,52 @@ impl Code<'_> {
         let mut edges = Edges::default();
         for _ in 0..=MAX_RENAMES {
             waiting.extend(self.also_called(&mut sought, std::mem::take(&mut aliases))?);
-            let mut files: Vec<i64> = waiting.iter().map(|(_, file)| *file).collect();
-            files.sort_unstable();
-            files.dedup();
-            self.sources.load(&files)?;
-            for (name, file) in std::mem::take(&mut waiting) {
-                let Some(sought) = sought.get(&name).filter(|_| !self.sources.expired()) else {
-                    break;
-                };
-                let worth = self.sources.holds(file, |grammar, text| {
-                    may_use(grammar, text, &name, |site| {
+            let mut files: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+            for (name, file) in &waiting {
+                files.entry(*file).or_default().push(name.clone());
+            }
+            let used = |grammar: Grammar, text: &str, name: &str| {
+                sought.get(name).is_some_and(|sought| {
+                    may_use(grammar, text, name, |site| {
                         could_mean(grammar, site, sought)
                     })
-                });
-                if worth && let Some(source) = self.sources.get(file)? {
+                })
+            };
+            let unused = self.sources.load_for(files.into_iter(), &used)?;
+            for (name, file) in std::mem::take(&mut waiting) {
+                if self.sources.expired() {
+                    break;
+                }
+                let worth = match unused.get(&file) {
+                    Some(unused) => !unused.contains(&name),
+                    None => self.sources.holds(file, &name, &used),
+                };
+                if let Some(sought) = sought.get(&name).filter(|_| worth)
+                    && let Some(source) = self.sources.get(file)?
+                {
                     self.uses(&source, &name, sought, &mut edges, unclear)?;
                 }
-                let renamed = self.sources.renamed(file, &name).into_iter();
-                aliases.extend(renamed.map(|(other, passed_on)| {
-                    let alias = Alias {
-                        name: other,
-                        file,
-                        passed_on,
-                    };
-                    (name.clone(), alias)
-                }));
+                aliases.extend(self.renamed(file, &name));
             }
             if aliases.is_empty() {
                 break;
             }
         }
         Ok(edges.into_vec())
+    }
+
+    /// The other names the imports of `file` give `name`.
+    fn renamed(&self, file: i64, name: &str) -> impl Iterator<Item = (String, Alias)> + use<> {
+        let name = name.to_owned();
+        let renamed = self.sources.renamed(file, &name).into_iter();
+        renamed.map(move |(other, passed_on)| {
+            let alias = Alias {
+                name: other,
+                file,
+                passed_on,
+            };
+            (name.clone(), alias)
+        })
     }
 
     /// Look for each name's targets under its alias too; the files that adds.

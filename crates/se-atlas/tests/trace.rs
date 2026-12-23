@@ -462,6 +462,33 @@ fn patterns_lent_names_and_modules_in_inline_modules_are_followed() -> TestResul
     Ok(())
 }
 
+#[test]
+fn one_name_can_be_a_function_and_then_a_method() -> TestResult {
+    let repo = TestRepo::build(
+        "trace",
+        &[
+            CARGO,
+            (
+                "src/lib.rs",
+                "mod far;\nfn goal() {}\nfn run() { goal() }\npub struct Job;\nimpl Job {\n    pub fn run(&self) { run() }\n}\n",
+            ),
+            (
+                "src/far.rs",
+                "use crate::Job;\nfn start(job: &Job) { job.run() }\n",
+            ),
+        ],
+    )?;
+    assert_eq!(
+        callers(&repo, "goal", 3)?,
+        [
+            "src/far.rs:2 start>Job::run",
+            "src/lib.rs:3 run>goal",
+            "src/lib.rs:6 Job::run>run",
+        ]
+    );
+    Ok(())
+}
+
 const LADDER: &str = "pub fn top() { left(); right() }\nfn left() { goal() }\nfn right() { middle() }\nfn middle() { goal() }\npub fn goal() {}\nfn island() { shore() }\nfn shore() {}\n";
 
 #[test]

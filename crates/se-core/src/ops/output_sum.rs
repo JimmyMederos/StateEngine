@@ -90,6 +90,7 @@ AtlasChanges => AtlasChanges, AtlasChangesOutput;
 AtlasOutline => AtlasOutline, AtlasOutlineOutput;
 AtlasTrace => AtlasTrace, AtlasTraceOutput;
 AtlasMap => AtlasMap, AtlasMapOutput;
+AtlasCoverage => AtlasCoverage, AtlasCoverageOutput;
 RemotePrepareSend => RemotePrepareSendCall, RemoteSendPreparation;
 RemoteList => RemoteListCall, RemoteListOutput;
 RemoteWatch => RemoteWatchCall, RemoteWatchOutput;

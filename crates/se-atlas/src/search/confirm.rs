@@ -1,20 +1,21 @@
 //! Reading candidate files and confirming matches line by line.
 //!
-//! Files open only through [`IndexSourceRoot::open_guarded_file`], so the
-//! private-file policy and the no-follow custody apply to every byte read.
+//! Files are read only through [`IndexSourceRoot::read_guarded_file`], so the
+//! private-file policy and the no-follow custody apply to every byte read,
+//! and as the same text the index was built from.
 //! A grep prefilter finds lines holding any pattern; each such line is then
 //! checked pattern by pattern with [`LineText::contains`], which requires the
 //! match to start and end where the tokenizer would split an identifier, so
 //! `id` matches `user_id` and `userId` but not `valid`.
 use crate::index::{
     IndexError, Result,
-    custody::{FULL_READ_LIMIT, GuardedOpen, IndexSourceRoot},
+    custody::{GuardedRead, IndexSourceRoot},
+    decode,
     extract::{Grammar, char_prefix, lex, tokens::boundary},
 };
 use crate::search::{SearchOutcome, rank::TermHit};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, sinks::Lossy};
-use std::io::Read;
+use grep_searcher::{Searcher, SearcherBuilder, sinks::Lossy};
 
 /// Confirmed lines kept per file.
 const LINES_PER_FILE: usize = 200;
@@ -153,10 +154,7 @@ pub(crate) fn regex(pattern: &str) -> Result<RegexMatcher> {
 }
 
 pub(crate) fn searcher() -> Searcher {
-    SearcherBuilder::new()
-        .line_number(true)
-        .binary_detection(BinaryDetection::quit(0))
-        .build()
+    SearcherBuilder::new().line_number(true).build()
 }
 
 /// How one file read ended.
@@ -219,6 +217,16 @@ impl LiteralLines {
     }
 }
 
+/// One file's bytes up to the read limit, and whether it goes on past them.
+fn body(root: &IndexSourceRoot, path: &str) -> std::result::Result<(Vec<u8>, bool), FileRead> {
+    match root.read_guarded_file(path) {
+        Ok(GuardedRead::Source(file)) => Ok((file.bytes, file.prefix_only)),
+        Ok(GuardedRead::Absent) => Err(FileRead::Absent),
+        Ok(GuardedRead::Denied | GuardedRead::Refused) => Err(FileRead::Refused),
+        Err(_) => Err(FileRead::Failed),
+    }
+}
+
 /// Feed every line of `path` the matcher finds to `on_line` as
 /// `(line number, text)`; it answers whether it kept the line. Reading stops
 /// after [`LINES_PER_FILE`] kept or [`SCANNED_LINES_PER_FILE`] offered lines.
@@ -229,31 +237,29 @@ pub(crate) fn read_lines(
     searcher: &mut Searcher,
     mut on_line: impl FnMut(u32, &str) -> bool,
 ) -> FileRead {
-    let mut file = match root.open_guarded_file(path) {
-        Ok(GuardedOpen::File(file)) => file,
-        Ok(GuardedOpen::Absent) => return FileRead::Absent,
-        Ok(GuardedOpen::Denied | GuardedOpen::Refused) => return FileRead::Refused,
-        Err(_) => return FileRead::Failed,
+    let (raw, cut) = match body(root, path) {
+        Ok(body) => body,
+        Err(ended) => return ended,
     };
-    let size = file.opened_revision().size;
+    let bytes = raw.len() as u64;
+    let Some(text) = decode::text(&raw) else {
+        // Data has no lines, so none are missing.
+        return FileRead::Done {
+            bytes,
+            partial: false,
+        };
+    };
     let (mut kept, mut offered) = (0usize, 0usize);
     let sink = Lossy(|number, line: &str| {
         let line = line.trim_end_matches(['\r', '\n']);
-        let line = if number == 1 {
-            line.trim_start_matches('\u{feff}')
-        } else {
-            line
-        };
         offered += 1;
         kept += usize::from(on_line(u32::try_from(number).unwrap_or(u32::MAX), line));
         Ok(kept < LINES_PER_FILE && offered < SCANNED_LINES_PER_FILE)
     });
-    match searcher.search_reader(matcher, (&mut file).take(FULL_READ_LIMIT), sink) {
+    match searcher.search_slice(matcher, text.as_bytes(), sink) {
         Ok(()) => FileRead::Done {
-            bytes: size.min(FULL_READ_LIMIT),
-            partial: size > FULL_READ_LIMIT
-                || kept >= LINES_PER_FILE
-                || offered >= SCANNED_LINES_PER_FILE,
+            bytes,
+            partial: cut || kept >= LINES_PER_FILE || offered >= SCANNED_LINES_PER_FILE,
         },
         Err(_) => FileRead::Failed,
     }
@@ -283,26 +289,18 @@ pub(crate) fn read_masked_lines_with<T>(
     setup: impl FnOnce(Grammar, &str, &str) -> T,
     mut on_line: impl FnMut(&T, usize, Grammar, u32, &str, &str, Option<&str>) -> bool,
 ) -> FileRead {
-    let mut file = match root.open_guarded_file(path) {
-        Ok(GuardedOpen::File(f)) => f,
-        Ok(GuardedOpen::Absent) => return FileRead::Absent,
-        Ok(GuardedOpen::Denied | GuardedOpen::Refused) => return FileRead::Refused,
-        Err(_) => return FileRead::Failed,
+    let (buf, mut partial) = match body(root, path) {
+        Ok(body) => body,
+        Err(ended) => return ended,
     };
-    let (size, mut buf) = (file.opened_revision().size, Vec::new());
-    if (&mut file)
-        .take(FULL_READ_LIMIT)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return FileRead::Failed;
-    }
-    let (bytes, mut partial) = (buf.len() as u64, size > FULL_READ_LIMIT);
-    if buf[..buf.len().min(8 * 1024)].contains(&0) {
-        return FileRead::Done { bytes, partial };
-    }
-    let lossy = String::from_utf8_lossy(&buf);
-    let raw = lossy.strip_prefix('\u{feff}').unwrap_or(&lossy);
+    let bytes = buf.len() as u64;
+    let Some(text) = decode::text(&buf) else {
+        return FileRead::Done {
+            bytes,
+            partial: false,
+        };
+    };
+    let raw: &str = &text;
     let (grammar, mut kept) = (Grammar::detect(path), 0usize);
     let masked = lex::mask_for(grammar, raw);
     let ctx = setup(grammar, raw, &masked);
@@ -338,10 +336,7 @@ pub(crate) fn read_masked_lines_with<T>(
 /// Source `bytes` of `path` with comments and strings masked, line for line,
 /// or `None` when they look binary.
 pub(crate) fn masked_code(path: &str, bytes: &[u8]) -> Option<String> {
-    if bytes[..bytes.len().min(8 * 1024)].contains(&0) {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
+    let raw = decode::text(bytes)?;
     Some(lex::mask_for(Grammar::detect(path), &raw))
 }
 

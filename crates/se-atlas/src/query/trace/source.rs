@@ -5,16 +5,18 @@
 use super::{
     defs::test_file,
     names::renames,
-    text::{close_of, word_end},
+    text::{byte_at, byte_before, close_of, ident_byte, skip_ws, word_end},
 };
 use crate::index::{
     Result,
     custody::{GuardedRead, IndexSourceRoot},
+    decode,
     extract::{Grammar, SymbolKind, display_name, lex},
     store::ReadSnapshot,
 };
 use crate::search::Budget;
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
@@ -58,14 +60,103 @@ pub(super) struct Source {
 /// What a reader thread brings back.
 struct Text {
     raw: String,
+    grammar: Grammar,
+    /// Worked out when something first needs it: most files that hold a
+    /// common word hold no call of it.
+    code: OnceCell<Coded>,
+    /// Names looked for and not in it as a call would write them.
+    absent: Vec<String>,
+    /// The bytes are not the revision the index took its lines from.
+    moved: bool,
+    partial: bool,
+}
+
+/// Whether code, comments and strings blank, uses a name in a way that
+/// matters to who asks.
+pub(super) type Used<'a> = dyn Fn(Grammar, &str, &str) -> bool + Sync + 'a;
+
+/// A file's text as code.
+struct Coded {
+    /// Comments and strings blank.
     masked: String,
     /// Byte offset of each line's start.
     starts: Vec<usize>,
     /// Import and re-export statements, whose names are not uses.
     imports: Vec<(usize, usize)>,
-    /// The bytes are not the revision the index took its lines from.
-    moved: bool,
-    partial: bool,
+}
+
+impl Text {
+    fn new(grammar: Grammar, raw: String) -> Self {
+        Self {
+            raw,
+            grammar,
+            code: OnceCell::new(),
+            absent: Vec::new(),
+            moved: false,
+            partial: false,
+        }
+    }
+
+    fn code(&self) -> &Coded {
+        self.code.get_or_init(|| {
+            let masked = lex::mask_for(self.grammar, &self.raw);
+            let mut starts = vec![0];
+            starts.extend(masked.match_indices('\n').map(|(at, _)| at + 1));
+            let imports = import_spans(self.grammar, &masked, &starts);
+            Coded {
+                masked,
+                starts,
+                imports,
+            }
+        })
+    }
+
+    /// The names of `names` it does not use as `used` asks. Its code is ready
+    /// afterwards unless none of them is even written in it.
+    fn look_for(&mut self, names: Vec<String>, used: &Used<'_>) -> Vec<String> {
+        if names.is_empty() {
+            self.code();
+        }
+        let written = |name: &String| mentions(self.grammar, &self.raw, name);
+        let (written, absent): (Vec<_>, Vec<_>) = names.into_iter().partition(written);
+        self.absent = absent;
+        let idle = |name: &String| !used(self.grammar, &self.code().masked, name);
+        let mut unused: Vec<String> = written.into_iter().filter(idle).collect();
+        unused.extend(self.absent.iter().cloned());
+        unused
+    }
+
+    fn may_hold(&self, name: &str) -> bool {
+        !self.absent.iter().any(|absent| absent == name)
+    }
+}
+
+/// Whether the text has `name` where a call, a value or a rename could stand,
+/// comments and strings not told apart.
+fn mentions(grammar: Grammar, raw: &str, name: &str) -> bool {
+    const JOINS: &str = "and as else for if in instanceof is not or satisfies";
+    let known = matches!(
+        grammar,
+        Grammar::Rust | Grammar::Python | Grammar::TypeScript | Grammar::JavaScript
+    );
+    raw.match_indices(name).any(|(at, _)| {
+        let end = at + name.len();
+        if ident_byte(byte_before(raw, at)) || ident_byte(byte_at(raw, end)) {
+            return false;
+        }
+        if !known || byte_before(raw, at) == b'<' {
+            return true;
+        }
+        let next = skip_ws(raw, end);
+        let word = raw.get(next..word_end(raw, next)).unwrap_or("");
+        let broken = raw.get(end..next).is_some_and(|gap| gap.contains('\n'));
+        match byte_at(raw, next) {
+            _ if broken => true,
+            b'=' | b'"' | b'\'' | b'{' | b'-' => false,
+            b':' => byte_at(raw, next + 1) == b':',
+            _ => word.is_empty() || JOINS.split(' ').any(|join| join == word),
+        }
+    })
 }
 
 /// How the files a trace asked for were met.
@@ -83,29 +174,33 @@ pub struct Reads {
 
 impl Source {
     pub fn masked(&self) -> &str {
-        &self.text.masked
+        &self.text.code().masked
     }
 
     /// The 1-based line holding byte `at`.
     pub fn line_of(&self, at: usize) -> u32 {
-        let index = self.text.starts.partition_point(|start| *start <= at);
+        let index = self
+            .text
+            .code()
+            .starts
+            .partition_point(|start| *start <= at);
         u32::try_from(index.max(1)).unwrap_or(u32::MAX)
     }
 
     /// The bytes of lines `first..=last`.
     pub fn range(&self, first: u32, last: u32) -> (usize, usize) {
         let start = self.start_of(first);
-        let end = match self.text.starts.get(last as usize) {
+        let end = match self.text.code().starts.get(last as usize) {
             Some(next) => *next,
-            None => self.text.masked.len(),
+            None => self.masked().len(),
         };
         (start, end.max(start))
     }
 
     pub fn start_of(&self, line: u32) -> usize {
         let index = (line as usize).saturating_sub(1);
-        let starts = &self.text.starts;
-        starts.get(index).copied().unwrap_or(self.text.masked.len())
+        let starts = &self.text.code().starts;
+        starts.get(index).copied().unwrap_or(self.masked().len())
     }
 
     /// A line as written.
@@ -115,7 +210,7 @@ impl Source {
     }
 
     pub fn in_import(&self, at: usize) -> bool {
-        let spans = &self.text.imports;
+        let spans = &self.text.code().imports;
         let index = spans.partition_point(|(start, _)| *start <= at);
         index
             .checked_sub(1)
@@ -126,7 +221,7 @@ impl Source {
     /// Where every import statement starts, and its text with comments and
     /// strings blank.
     pub fn imports(&self) -> impl Iterator<Item = (usize, &str)> {
-        let text = &self.text;
+        let text = self.text.code();
         text.imports
             .iter()
             .filter_map(|&(start, end)| Some((start, text.masked.get(start..end)?)))
@@ -226,9 +321,10 @@ struct Fresh {
 /// One file as the index knows it.
 struct Wanted {
     id: i64,
+    names: Vec<String>,
     path: String,
     flags: Option<u32>,
-    hash: Vec<u8>,
+    hash: Option<Vec<u8>>,
 }
 
 impl<'a> Sources<'a> {
@@ -286,20 +382,20 @@ impl<'a> Sources<'a> {
         }
     }
 
-    /// Whether `test` holds of the file's language and its code with comments
-    /// and strings blank.
-    pub fn holds(&self, file: i64, test: impl Fn(Grammar, &str) -> bool) -> bool {
-        self.text(file)
-            .is_some_and(|(path, text)| test(Grammar::detect(path), &text.masked))
+    /// Whether a file read earlier uses `name` as `used` asks.
+    pub fn holds(&self, file: i64, name: &str, used: &Used<'_>) -> bool {
+        self.text(file).is_some_and(|(_, text)| {
+            text.may_hold(name) && used(text.grammar, &text.code().masked, name)
+        })
     }
 
     /// The other names the file's imports give `name`, and whether it passes
     /// each on.
     pub fn renamed(&self, file: i64, name: &str) -> Vec<(String, bool)> {
-        let Some((path, text)) = self.text(file) else {
+        let Some((path, text)) = self.text(file).filter(|(_, text)| text.may_hold(name)) else {
             return Vec::new();
         };
-        let grammar = Grammar::detect(path);
+        let (grammar, text) = (text.grammar, text.code());
         let statements = text
             .imports
             .iter()
@@ -317,8 +413,19 @@ impl<'a> Sources<'a> {
     /// Read every file of `files` not read yet, a few at once. Files past
     /// the deadline or a cap stay unread and are counted.
     pub fn load(&mut self, files: &[i64]) -> Result<()> {
+        let files = files.iter().map(|file| (*file, Vec::new()));
+        self.load_for(files, &|_, _, _| true).map(|_| ())
+    }
+
+    /// The same for files read only for the names beside each. For each file
+    /// read now, those of its names it does not use as `used` asks.
+    pub fn load_for(
+        &mut self,
+        files: impl Iterator<Item = (i64, Vec<String>)>,
+        used: &Used<'_>,
+    ) -> Result<HashMap<i64, Vec<String>>> {
         let mut wanted = Vec::new();
-        for &file in files {
+        for (file, names) in files {
             if self.known.contains_key(&file) {
                 continue;
             }
@@ -334,6 +441,7 @@ impl<'a> Sources<'a> {
                 .query_row([file], |row| {
                     Ok(Wanted {
                         id: file,
+                        names,
                         path: row.get(0)?,
                         hash: row.get(1)?,
                         flags: row.get(2)?,
@@ -341,10 +449,14 @@ impl<'a> Sources<'a> {
                 })?;
             wanted.push(row);
         }
-        let texts = read_all(self.root, &wanted, self.budget);
+        let texts = read_all(self.root, &wanted, used, self.budget);
+        let mut unused = HashMap::new();
         for (wanted, text) in wanted.into_iter().zip(texts) {
             let text = match text {
-                Fetched::Text(text) => text,
+                Fetched::Text(text, idle) => {
+                    unused.insert(wanted.id, idle);
+                    text
+                }
                 Fetched::Unreadable => {
                     self.reads.unreadable += 1;
                     continue;
@@ -365,7 +477,7 @@ impl<'a> Sources<'a> {
             });
             self.known.insert(wanted.id, Slot::Text(read));
         }
-        Ok(())
+        Ok(unused)
     }
 
     fn symbols(&self, file: i64) -> Result<Vec<FileSymbol>> {
@@ -394,24 +506,33 @@ impl<'a> Sources<'a> {
 }
 
 enum Fetched {
-    Text(Text),
+    /// With the names asked about that it does not use.
+    Text(Text, Vec<String>),
     Unreadable,
     OutOfTime,
 }
 
 /// Read `wanted` in order, on up to [`MAX_READERS`] threads.
-fn read_all(root: &IndexSourceRoot, wanted: &[Wanted], budget: &Budget) -> Vec<Fetched> {
+fn read_all(
+    root: &IndexSourceRoot,
+    wanted: &[Wanted],
+    used: &Used<'_>,
+    budget: &Budget,
+) -> Vec<Fetched> {
     let readers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(MAX_READERS)
         .min(wanted.len().div_ceil(FILES_PER_READER));
     let next = &AtomicUsize::new(0);
     if readers <= 1 {
-        return in_order(wanted.len(), vec![read_some(root, wanted, budget, next)]);
+        return in_order(
+            wanted.len(),
+            vec![read_some(root, wanted, used, budget, next)],
+        );
     }
     let parts = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..readers)
-            .map(|_| scope.spawn(move || read_some(root, wanted, budget, next)))
+            .map(|_| scope.spawn(move || read_some(root, wanted, used, budget, next)))
             .collect();
         handles
             .into_iter()
@@ -436,6 +557,7 @@ fn in_order(count: usize, parts: Vec<Vec<(usize, Fetched)>>) -> Vec<Fetched> {
 fn read_some(
     root: &IndexSourceRoot,
     wanted: &[Wanted],
+    used: &Used<'_>,
     budget: &Budget,
     next: &AtomicUsize,
 ) -> Vec<(usize, Fetched)> {
@@ -454,13 +576,13 @@ fn read_some(
         }
         let fetched = match reads.read(&file.path) {
             Ok(GuardedRead::Source(source)) => {
-                let moved = blake3::hash(&source.bytes).as_bytes().as_slice() != file.hash;
-                Fetched::Text(prepare(
-                    &file.path,
-                    &source.bytes,
-                    moved,
-                    source.prefix_only,
-                ))
+                let moved = file.hash.as_deref() != Some(blake3::hash(&source.bytes).as_bytes());
+                let raw = decode::text(&source.bytes).unwrap_or_default();
+                let mut text = Text::new(Grammar::detect(&file.path), raw.into_owned());
+                text.moved = moved;
+                text.partial = source.prefix_only;
+                let unused = text.look_for(file.names.clone(), used);
+                Fetched::Text(text, unused)
             }
             Ok(GuardedRead::Absent | GuardedRead::Denied | GuardedRead::Refused) | Err(_) => {
                 Fetched::Unreadable
@@ -474,24 +596,6 @@ fn read_some(
         }
     }
     out
-}
-
-fn prepare(path: &str, bytes: &[u8], moved: bool, partial: bool) -> Text {
-    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let raw = String::from_utf8_lossy(body).into_owned();
-    let grammar = Grammar::detect(path);
-    let masked = lex::mask_for(grammar, &raw);
-    let mut starts = vec![0];
-    starts.extend(masked.match_indices('\n').map(|(at, _)| at + 1));
-    let imports = import_spans(grammar, &masked, &starts);
-    Text {
-        raw,
-        masked,
-        starts,
-        imports,
-        moved,
-        partial,
-    }
 }
 
 /// The import and re-export statements of a file, in order. Each starts a
@@ -599,16 +703,44 @@ mod tests {
             ("a.py", "from m import a, \\\n    b\nrun()\n"),
             ("a.go", "import (\n\t\"fmt\"\n)\nfunc f() { run() }\n"),
         ] {
-            let text = prepare(path, text.as_bytes(), false, false);
-            let run = text.masked.find("run").unwrap_or(0);
-            assert_eq!(text.imports.len(), 1, "{path}: {}", text.raw);
+            let text = Text::new(Grammar::detect(path), text.to_owned());
+            let run = text.code().masked.find("run").unwrap_or(0);
+            assert_eq!(text.code().imports.len(), 1, "{path}: {}", text.raw);
             assert!(
-                text.imports.iter().all(|(_, end)| *end <= run),
+                text.code().imports.iter().all(|(_, end)| *end <= run),
                 "{path}: {:?}",
-                text.imports
+                text.code().imports
             );
         }
-        let dynamic = prepare("a.ts", b"import('./m').then(run)\n", false, false);
-        assert!(dynamic.imports.is_empty());
+        let dynamic = Text::new(Grammar::TypeScript, "import('./m').then(run)\n".into());
+        assert!(dynamic.code().imports.is_empty());
+    }
+
+    #[test]
+    fn only_words_a_use_could_follow_are_passed_over() {
+        let used = |grammar, text: &str| mentions(grammar, text, "run");
+        for text in [
+            "a.run()",
+            "run::<T>()",
+            "run /* x */ ()",
+            "use a::{run as go}",
+            "each(run)",
+            "then(\n    run\n)",
+            "run!{}",
+        ] {
+            assert!(used(Grammar::Rust, text), "{text}");
+        }
+        for text in [
+            "// run the tests",
+            "run = 1",
+            "S { run: 1 }",
+            "rerun()",
+            "run_it()",
+        ] {
+            assert!(!used(Grammar::Rust, text), "{text}");
+        }
+        assert!(used(Grammar::TypeScript, "<run prop />"));
+        assert!(used(Grammar::Python, "go = run if on else off"));
+        assert!(used(Grammar::Kotlin, "run { go() }"));
     }
 }

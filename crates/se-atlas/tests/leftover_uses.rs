@@ -1,0 +1,276 @@
+//! What a renamed or removed name leaves behind: every line that still means
+//! it, told apart from lines that only spell the same word.
+mod support;
+
+use se_atlas::{
+    index::extract::SymbolKind,
+    query::{
+        leftovers::{Leftovers, Place, file_leftovers, leftovers},
+        names::{Change, NameDelta},
+    },
+};
+use std::time::{Duration, Instant};
+use support::{TestRepo, TestResult};
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(20)
+}
+
+fn removed(path: &str, name: &str, kind: SymbolKind, container: Option<&str>) -> NameDelta {
+    NameDelta {
+        path: path.into(),
+        name: name.into(),
+        kind,
+        container: container.map(str::to_owned),
+        private: false,
+        change: Change::Removed,
+    }
+}
+
+fn places(found: &Leftovers) -> Vec<(&str, u32, Place)> {
+    let uses = found.uses.iter();
+    uses.map(|one| (one.path.as_str(), one.line, one.place))
+        .collect()
+}
+
+#[test]
+fn a_lost_function_is_found_in_code_then_in_text_and_never_in_a_namesake() -> TestResult {
+    let repo = TestRepo::build(
+        "leftovers-function",
+        &[
+            ("Cargo.toml", "[package]\nname = \"example\"\n"),
+            (
+                "src/lib.rs",
+                "pub mod guard;\npub mod other;\npub mod user;\n",
+            ),
+            (
+                "src/guard.rs",
+                "pub fn host_matches() -> bool {\n    true\n}\n",
+            ),
+            (
+                "src/user.rs",
+                concat!(
+                    "use crate::guard::exact_host;\n",
+                    "\n",
+                    "pub fn admit() -> bool {\n",
+                    "    // exact_host decides\n",
+                    "    let said = \"exact_host failed\";\n",
+                    "    exact_host() && !said.is_empty()\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/other.rs",
+                concat!(
+                    "struct Seat;\n",
+                    "impl Seat {\n",
+                    "    fn exact_host(&self) -> bool { true }\n",
+                    "    fn sits(&self) -> bool { self.exact_host() }\n",
+                    "}\n",
+                ),
+            ),
+            ("docs/guide.md", "Call `exact_host` first.\n"),
+            ("ci.yml", "run: check exact_host\n"),
+        ],
+    )?;
+    let delta = removed("src/guard.rs", "exact_host", SymbolKind::Function, None);
+    let found = leftovers(&repo.reader()?, &repo.root, &delta, soon())?;
+    assert_eq!(
+        places(&found),
+        [
+            ("src/user.rs", 1, Place::Code),
+            ("src/user.rs", 6, Place::Code),
+            ("src/user.rs", 4, Place::Comment),
+            ("src/user.rs", 5, Place::String),
+            ("docs/guide.md", 1, Place::Docs),
+            ("ci.yml", 1, Place::Config),
+        ],
+        "{found:?}"
+    );
+    assert_eq!((found.code.lines, found.code.files), (2, 1));
+    assert_eq!((found.text.lines, found.text.files), (4, 3));
+    // The method of the same name is counted, not listed.
+    assert_eq!((found.others.lines, found.others.files), (2, 1));
+    assert!(found.complete, "{found:?}");
+    let call = found.uses.iter().find(|one| one.line == 6);
+    let within = call.and_then(|one| one.enclosing.as_deref());
+    assert_eq!(within, Some("admit"));
+    Ok(())
+}
+
+#[test]
+fn a_lost_enum_value_is_known_by_the_type_before_it() -> TestResult {
+    let repo = TestRepo::build(
+        "leftovers-variant",
+        &[(
+            "src/lib.rs",
+            concat!(
+                "pub enum Reason { TimeLimit, HistoryGap }\n",
+                "pub enum Other { RetentionGap }\n",
+                "pub fn say(reason: Reason) -> bool {\n",
+                "    matches!(reason, Reason::RetentionGap)\n",
+                "}\n",
+                "pub fn else_where() -> Other {\n",
+                "    Other::RetentionGap\n",
+                "}\n",
+            ),
+        )],
+    )?;
+    let variant = removed(
+        "src/lib.rs",
+        "RetentionGap",
+        SymbolKind::Variant,
+        Some("Reason"),
+    );
+    let found = leftovers(&repo.reader()?, &repo.root, &variant, soon())?;
+    assert_eq!(
+        places(&found),
+        [("src/lib.rs", 4, Place::Code)],
+        "{found:?}"
+    );
+    assert_eq!(found.others.lines, 2, "{found:?}");
+    Ok(())
+}
+
+#[test]
+fn an_attribute_or_another_declaration_is_not_the_lost_function() -> TestResult {
+    let repo = TestRepo::build(
+        "leftovers-python",
+        &[
+            ("colors.py", "def supports_color():\n    return True\n"),
+            (
+                "console.py",
+                concat!(
+                    "import colors\n",
+                    "\n",
+                    "class Console:\n",
+                    "    def __init__(self):\n",
+                    "        self.can_colorize = colors.can_colorize()\n",
+                    "\n",
+                    "    def show(self):\n",
+                    "        return self.can_colorize\n",
+                    "\n",
+                    "    def nested(self):\n",
+                    "        def can_colorize():\n",
+                    "            return False\n",
+                ),
+            ),
+        ],
+    )?;
+    let lost = removed("colors.py", "can_colorize", SymbolKind::Function, None);
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let lines: Vec<u32> = found.uses.iter().map(|one| one.line).collect();
+    assert_eq!(lines, [5], "{found:?}");
+    assert_eq!(found.others.lines, 2, "{found:?}");
+    Ok(())
+}
+
+#[test]
+fn a_private_function_is_sought_only_in_its_own_module() -> TestResult {
+    let call = "pub fn go() -> bool { ready() }\n";
+    let repo = TestRepo::build(
+        "leftovers-private",
+        &[
+            ("src/gate.rs", call),
+            (
+                "src/gate/inner.rs",
+                "use super::*;\nfn check() { ready(); }\n",
+            ),
+            ("src/other.rs", call),
+        ],
+    )?;
+    let lost = NameDelta {
+        private: true,
+        ..removed("src/gate.rs", "ready", SymbolKind::Function, None)
+    };
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let lines = [
+        ("src/gate.rs", 1, Place::Code),
+        ("src/gate/inner.rs", 2, Place::Code),
+    ];
+    assert_eq!(places(&found), lines, "{found:?}");
+    assert_eq!(found.others.lines, 1, "{found:?}");
+    Ok(())
+}
+
+#[test]
+fn a_lost_file_is_found_by_its_module_and_by_its_name() -> TestResult {
+    let mut repo = TestRepo::build(
+        "leftovers-file",
+        &[
+            ("src/lib.rs", "pub mod parse_diagnostic;\npub mod user;\n"),
+            ("src/parse_diagnostic.rs", "pub fn show() {}\n"),
+            (
+                "src/user.rs",
+                "use crate::parse_diagnostic::show;\npub fn go() { show() }\n",
+            ),
+            ("docs/map.md", "See src/parse_diagnostic.rs for errors.\n"),
+            ("docs/prose.md", "A parse_diagnostic word alone.\n"),
+        ],
+    )?;
+    repo.remove_and_index("src/parse_diagnostic.rs")?;
+    let reader = repo.reader()?;
+    let found = file_leftovers(&reader, &repo.root, "src/parse_diagnostic.rs", soon())?;
+    assert_eq!(
+        places(&found),
+        [
+            ("src/lib.rs", 1, Place::Code),
+            ("src/user.rs", 1, Place::Code),
+            ("docs/map.md", 1, Place::Docs),
+        ],
+        "{found:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_search_cut_by_its_deadline_or_an_unreadable_file_is_incomplete() -> TestResult {
+    let repo = TestRepo::build(
+        "leftovers-incomplete",
+        &[("a.py", "x = 1\n"), ("b.py", "from a import lost_name\n")],
+    )?;
+    let lost = removed("a.py", "lost_name", SymbolKind::Const, None);
+    let late = leftovers(&repo.reader()?, &repo.root, &lost, Instant::now())?;
+    assert!(late.uses.is_empty() && !late.complete, "{late:?}");
+    Ok(())
+}
+
+#[test]
+fn a_leftover_is_found_whatever_the_encoding_or_when_the_word_list_was_cut() -> TestResult {
+    let wide = |text: &str| -> Vec<u8> {
+        let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+        b"\xff\xfe".iter().copied().chain(units).collect()
+    };
+    let script = wide("one\nrun exact_host now\n");
+    let repo = TestRepo::build_bytes(
+        "leftovers-encoding",
+        &[
+            ("src/guard.rs", b"pub fn host_matches() {}\n"),
+            ("setup.ps1", &script),
+            ("notes.txt", b"nothing yet\n"),
+        ],
+    )?;
+    let lost = removed("src/guard.rs", "exact_host", SymbolKind::Function, None);
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let paths = |found: &Leftovers| -> Vec<(String, u32)> {
+        let uses = found.uses.iter();
+        uses.map(|one| (one.path.clone(), one.line)).collect()
+    };
+    assert_eq!(paths(&found), [("setup.ps1".to_owned(), 2)]);
+    assert!(found.complete);
+
+    // The index no longer vouches for this file's words, so it is read.
+    repo.repo.write("notes.txt", "ask exact_host\n")?;
+    repo.store.connection().execute(
+        "UPDATE files SET flags = flags | ?1 WHERE path = 'notes.txt'",
+        [i64::from(se_atlas::index::extract::flags::TRUNCATED)],
+    )?;
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let mut paths = paths(&found);
+    paths.sort();
+    assert_eq!(
+        paths,
+        [("notes.txt".to_owned(), 1), ("setup.ps1".to_owned(), 2)]
+    );
+    Ok(())
+}

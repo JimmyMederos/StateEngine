@@ -5,6 +5,7 @@ use super::{
     escape, footer,
     inspect::Surface,
     pages::{available, fewest_dropped},
+    rows::{Limits, Note, Row, list},
 };
 use crate::{
     errors::{AtlasResult, capacity},
@@ -110,6 +111,7 @@ impl<'a> Shown<'a> {
         let (mut quiet, mut tested) = (Vec::new(), Vec::new());
         let mut branch = Branch::default();
         branch.opened.extend(&end.places);
+        let flat = callers && self.flat(end);
         for &root in &end.places {
             if self.under(root, callers).next().is_none() {
                 quiet.push(root);
@@ -117,6 +119,10 @@ impl<'a> Shown<'a> {
             }
             if callers && self.under(root, true).all(|call| self.is_test(call.from)) {
                 tested.push(root);
+                continue;
+            }
+            if flat {
+                self.listed(out);
                 continue;
             }
             let mut depth = 0;
@@ -134,6 +140,52 @@ impl<'a> Shown<'a> {
         self.quiet(out, "no callers outside tests", &tested, end);
         if callers {
             self.tests(out);
+        }
+    }
+
+    /// Whether every caller listed calls the one end itself.
+    fn flat(&self, end: &TraceEnd) -> bool {
+        let [root] = end.places.as_slice() else {
+            return false;
+        };
+        let mut listed = self.calls.iter().filter(|call| !self.is_test(call.from));
+        listed.all(|call| call.to == *root)
+    }
+
+    /// Callers with none of their own to show, under one header per file as
+    /// every other answer lists lines of code.
+    fn listed(&self, out: &mut String) {
+        for certain in [true, false] {
+            let wanted = |call: &&TraceCall| call.certain == certain && !self.is_test(call.from);
+            let mut lines: Vec<_> = self
+                .calls
+                .iter()
+                .filter(wanted)
+                .filter_map(|call| {
+                    let from = self.place(call.from)?;
+                    let within = format!("{}{}", from.name, self.entry(from, call.from));
+                    Some((from.path.as_str(), call, within, shortened(call)))
+                })
+                .collect();
+            lines.sort_by_key(|(path, call, ..)| (*path, call.line));
+            if lines.is_empty() {
+                continue;
+            }
+            if !certain {
+                out.push_str("maybe (the name fits; the receiver's type is not proven):\n");
+            }
+            let rows: Vec<Row<'_>> = lines
+                .iter()
+                .map(|(path, call, within, text)| Row {
+                    path,
+                    line: Some(call.line),
+                    within: Some(within),
+                    tag: how(call),
+                    text,
+                    note: Note::default(),
+                })
+                .collect();
+            list(out, &rows, Limits::ALL);
         }
     }
 
@@ -348,8 +400,10 @@ impl<'a> Shown<'a> {
     /// What the answer leaves out, each only when there is some.
     fn limits(&self, out: &mut String, cut: u64) {
         let value = self.value;
-        if self.calls.iter().any(|call| !call.certain) {
-            out.push_str("? = possible: the name fits, the receiver's type is not proven\n");
+        let flat = value.to.as_ref().is_some_and(|end| self.flat(end));
+        let marked = value.ways.is_some() || !flat;
+        if marked && self.calls.iter().any(|call| !call.certain) {
+            out.push_str("? = maybe: the name fits, the receiver's type is not proven\n");
         }
         if cut > 0 {
             let more = match self.surface {
@@ -384,23 +438,30 @@ fn doubt(call: &TraceCall) -> &'static str {
     if call.certain { "" } else { "? " }
 }
 
-/// How the call is made when it is no plain call, then its code.
-fn code(call: &TraceCall) -> String {
-    let how = match call.link {
+/// How the call is made when it is no plain call.
+fn how(call: &TraceCall) -> &'static str {
+    match call.link {
         TraceLink::Calls => "",
-        TraceLink::Renders => " renders it",
-        TraceLink::Passes => " passes it on",
-    };
-    let more = match call.more {
-        0 => String::new(),
-        more => format!(" (+{more} more here)"),
-    };
+        TraceLink::Renders => "renders it: ",
+        TraceLink::Passes => "passes it on: ",
+    }
+}
+
+/// The call's own line, and how many more the caller makes.
+fn shortened(call: &TraceCall) -> String {
     let text = call.text.trim();
     let mut shown: String = text.chars().take(CODE).collect();
     if shown.len() < text.len() {
         shown.push('…');
     }
-    format!("{how}{more}: {}", escape(&shown))
+    if call.more > 0 {
+        let _ = write!(shown, " (+{} more here)", call.more);
+    }
+    shown
+}
+
+fn code(call: &TraceCall) -> String {
+    format!(": {}{}", how(call), escape(&shortened(call)))
 }
 
 /// The first few names, then how many more.

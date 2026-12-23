@@ -7,6 +7,7 @@
 //! and the same bytes must always extract the same way.
 use se_atlas::index::extract::{
     LanguageTag, MAX_SYMBOLS, char_prefix, display_name, extract, find_word, flags,
+    imports::MAX_IMPORTS,
     tokens::{boundary, compact, is_gram_token, split_parts, trigrams},
 };
 use std::collections::HashSet;
@@ -356,7 +357,7 @@ fn check(path: &str, bytes: &[u8], prefix_only: bool) -> Result<(usize, usize), 
     let context = |what: String| format!("{path} ({} bytes): {what}", bytes.len());
     check_parent_chains(&out.symbols).map_err(context)?;
     check_tokens(&out.tokens, bytes.len() + path.len() + out.symbols.len()).map_err(context)?;
-    if out.imports.len() > 512 || out.imports.iter().any(|spec| spec.spelling.is_empty()) {
+    if out.imports.len() > MAX_IMPORTS || out.imports.iter().any(|spec| spec.spelling.is_empty()) {
         return fail(format!("{} imports out of contract", out.imports.len()));
     }
     let again = extract(path, bytes, prefix_only);

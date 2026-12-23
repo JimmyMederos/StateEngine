@@ -50,6 +50,7 @@ impl AnyOp {
             | AtlasCallers(_)
             | AtlasCalls(_)
             | AtlasMap(_)
+            | AtlasCoverage(_)
             | ClientWatch(_)
             | RemotePrepareSend(_)
             | RemoteList(_)

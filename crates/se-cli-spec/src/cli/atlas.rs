@@ -120,6 +120,26 @@ fn hops(m: &ArgMatches) -> Result<Option<u8>> {
 fn end(m: &ArgMatches, id: &str) -> Result<Option<AtlasTarget>> {
     Ok(Some(AtlasTarget::Auto(QueryText::new(required(m, id)?)?)))
 }
+fn decode_trace(name: &str, m: &ArgMatches, options: AtlasOptions) -> Result<AnyOp> {
+    Ok(match name {
+        "atlas.trace" => AnyOp::AtlasTrace(AtlasTrace {
+            from: end(m, "from")?,
+            to: end(m, "to")?,
+            depth: None,
+            options,
+        }),
+        "atlas.callers" => AnyOp::AtlasCallers(AtlasCallers {
+            target: target(m)?,
+            depth: hops(m)?,
+            options,
+        }),
+        _ => AnyOp::AtlasCalls(AtlasCalls {
+            target: target(m)?,
+            depth: hops(m)?,
+            options,
+        }),
+    })
+}
 pub(super) fn command(name: &str, c: Command) -> Command {
     command_for(name, c, false)
 }
@@ -162,6 +182,11 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
     if name == "atlas.map" {
         return root(c, remote)
             .about("Summarize the repository: its largest areas and most-imported files");
+    }
+    if name == "atlas.coverage" {
+        return root(c, remote).about(
+            "Check that every file is indexed, and name each one that is not, with the reason",
+        );
     }
     let c = common(c, remote);
     match name {
@@ -248,7 +273,8 @@ fn parse<T: serde::de::DeserializeOwned>(name: &str, value: &str) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(value.into()))
         .map_err(|_| SeError::invalid(name, "a value listed in this command's help"))
 }
-/// The options every Atlas command shares; `map` has no paging or ranking.
+/// The options every Atlas command shares; `map` and `coverage` have no paging
+/// or ranking.
 fn base_options(m: &ArgMatches, json: bool, remote: bool) -> Result<AtlasOptions> {
     let range = if remote {
         "1024..49152"
@@ -388,10 +414,13 @@ pub(super) fn decode(name: &str, m: &ArgMatches, json: bool) -> Result<AnyOp> {
 }
 
 pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -> Result<AnyOp> {
-    if name == "atlas.map" {
-        let op = AnyOp::AtlasMap(AtlasMap {
-            options: base_options(m, json, remote)?,
-        });
+    if matches!(name, "atlas.map" | "atlas.coverage") {
+        let options = base_options(m, json, remote)?;
+        let op = if name == "atlas.map" {
+            AnyOp::AtlasMap(AtlasMap { options })
+        } else {
+            AnyOp::AtlasCoverage(AtlasCoverage { options })
+        };
         op.validate()?;
         return Ok(op);
     }
@@ -483,22 +512,7 @@ pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -
             path: RelativePath::new(required(m, "path")?)?,
             options,
         }),
-        "atlas.trace" => AnyOp::AtlasTrace(AtlasTrace {
-            from: end(m, "from")?,
-            to: end(m, "to")?,
-            depth: None,
-            options,
-        }),
-        "atlas.callers" => AnyOp::AtlasCallers(AtlasCallers {
-            target: target(m)?,
-            depth: hops(m)?,
-            options,
-        }),
-        "atlas.calls" => AnyOp::AtlasCalls(AtlasCalls {
-            target: target(m)?,
-            depth: hops(m)?,
-            options,
-        }),
+        "atlas.trace" | "atlas.callers" | "atlas.calls" => decode_trace(name, m, options)?,
         _ => return Err(unknown(name)),
     };
     op.validate()?;

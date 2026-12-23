@@ -133,6 +133,7 @@ pub enum HumanKind {
     Outline,
     RepoMap,
     CallTrace,
+    RepoCoverage,
     Mcp,
     HeaderMap,
 }

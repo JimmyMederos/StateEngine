@@ -2,28 +2,45 @@
 use crate::index::{
     Result,
     custody::SourceFile,
-    extract::{Extracted, Symbol, covers::Cover, file_key, parents_first},
+    extract::{self, Extracted, Symbol, covers::Cover, file_key, parents_first},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
 /// One extracted file with its resolved import targets, ready to write.
 pub(crate) struct FileRecord {
     pub path: String,
-    pub size: u64,
-    pub mtime_ns: i64,
-    pub ident: [u8; 32],
+    /// Facts of the bytes that were read; a link has none.
+    pub facts: Option<FileFacts>,
     pub extracted: Extracted,
     /// Target file ids per entry of `extracted.imports` (empty when unresolved).
     pub targets: Vec<Vec<i64>>,
 }
 
+pub(crate) struct FileFacts {
+    size: i64,
+    mtime_ns: i64,
+    ident: [u8; 32],
+}
+
 impl FileRecord {
+    /// A link's record: found by its own path, never followed.
+    pub fn link(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            facts: None,
+            extracted: extract::link(path),
+            targets: Vec::new(),
+        }
+    }
+
     pub fn new(path: &str, source: &SourceFile, extracted: Extracted) -> Self {
         Self {
             path: path.to_owned(),
-            size: source.size,
-            mtime_ns: source.mtime_ns,
-            ident: source.ident,
+            facts: Some(FileFacts {
+                size: i64::try_from(source.size).unwrap_or(i64::MAX),
+                mtime_ns: source.mtime_ns,
+                ident: source.ident,
+            }),
             targets: vec![Vec::new(); extracted.imports.len()],
             extracted,
         }
@@ -37,7 +54,7 @@ pub(crate) fn upsert_file(
     id: Option<i64>,
     record: &FileRecord,
 ) -> Result<i64> {
-    let size = i64::try_from(record.size).unwrap_or(i64::MAX);
+    let facts = record.facts.as_ref();
     let id = tx
         .prepare_cached(
             "INSERT INTO files(id, key, path, lang, size, mtime_ns, ident, hash, flags)
@@ -53,9 +70,9 @@ pub(crate) fn upsert_file(
                 file_key(&record.path).as_slice(),
                 record.path,
                 record.extracted.lang.as_str(),
-                size,
-                record.mtime_ns,
-                record.ident.as_slice(),
+                facts.map(|facts| facts.size),
+                facts.map(|facts| facts.mtime_ns),
+                facts.map(|facts| facts.ident.as_slice()),
                 record.extracted.hash.as_slice(),
                 record.extracted.flags,
             ],
