@@ -744,3 +744,111 @@ fn an_outline_names_members_beside_their_type() -> TestResult {
     assert_eq!(rows, [("Wide", 8, 12), ("Kind", 2, 2), ("last", 0, 0)]);
     Ok(())
 }
+
+#[test]
+fn members_of_any_language_are_found_and_told_from_words_like_them() -> TestResult {
+    let swift = "\
+enum Mode {
+    case open, shut
+}
+struct Gate {
+    var depth: Int
+    func widen() -> Int { return self.depth }
+}
+func pick(gate: Gate) -> Mode {
+    let depth = gate.depth
+    print(depth)
+    return depth > 3 ? .open : Mode.shut
+}
+func make() -> Gate { return Gate(depth: 4) }
+struct Pond {
+    var depth: Int
+}
+";
+    let php = "\
+<?php
+enum Suit {
+    case Hearts;
+    case Spades;
+    public static function first(): self { return self::Hearts; }
+}
+class Order {
+    public int $total = 0;
+    function add(int $total) {
+        $this->total += $total;
+    }
+}
+function best(): Suit { return Suit::Hearts; }
+function other() { return Card::Hearts; }
+";
+    let haskell = "\
+module Shape where
+data Shape = Circle Float | Square Float
+area :: Shape -> Float
+area (Circle r) = r * r
+area (Square s) = s * s
+";
+    let repo = TestRepo::build(
+        "listed-members",
+        &[
+            ("Sources/Gate.swift", swift),
+            ("src/Order.php", php),
+            (
+                "Sources/Door.swift",
+                "func shutAll() {\n    apply(.open)\n    let open = 1\n}\n",
+            ),
+            ("src/color.h", "enum { RED, BLUE };\n"),
+            ("src/paint.c", "int pick(void) { return RED; }\n"),
+            ("src/Shape.hs", haskell),
+        ],
+    )?;
+    for (name, place) in [
+        ("Mode.open", "variant Sources/Gate.swift:2"),
+        ("Gate.depth", "field Sources/Gate.swift:5"),
+        ("Suit::Hearts", "variant src/Order.php:3"),
+        ("Order.total", "field src/Order.php:8"),
+        ("Shape.Circle", "variant src/Shape.hs:2"),
+    ] {
+        assert_eq!(places(&repo, name)?, [place], "{name}");
+    }
+    let lines = |name: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let found = uses(&repo, name)?;
+        let line = |place: &String| place.rsplit(':').next().unwrap_or("").to_owned();
+        Ok(found.iter().map(line).collect())
+    };
+    let open = uses(&repo, "Mode.open")?;
+    assert_eq!(open, ["Sources/Door.swift:2", "Sources/Gate.swift:11"]);
+    assert_eq!(uses(&repo, "RED")?, ["src/paint.c:1"]);
+    assert_eq!(lines("Gate.depth")?, ["13", "6", "9"]);
+    assert_eq!(lines("Suit::Hearts")?, ["13", "5"]);
+    assert_eq!(lines("Order.total")?, ["10"]);
+    assert_eq!(lines("Shape.Circle")?, ["4"]);
+    Ok(())
+}
+
+#[test]
+fn another_types_member_of_the_name_is_no_use_of_it() -> TestResult {
+    let script = "\
+export interface Env { depth: number }
+export type Pond = {
+    depth: number
+};
+export const fallback: Env = { depth: 1 };
+export const read = (env: Env) => env.depth;
+";
+    let repo = TestRepo::build("member-homonyms", &[("src/env.ts", script)])?;
+    assert_eq!(uses(&repo, "Env.depth")?, ["src/env.ts:5", "src/env.ts:6"]);
+    Ok(())
+}
+
+#[test]
+fn an_enum_of_any_size_keeps_every_value() {
+    let values: String = (0..3000)
+        .map(|n| format!("    CODE_{n} = {n};\n"))
+        .collect();
+    let text = format!("syntax = \"proto3\";\nenum Code {{\n{values}}}\nmessage After {{}}\n");
+    let found = extract("api/code.proto", text.as_bytes(), false).symbols;
+    let kinds = |kind| found.iter().filter(|symbol| symbol.kind == kind).count();
+    assert_eq!(kinds(SymbolKind::Variant), 3000);
+    assert!(found.iter().any(|symbol| symbol.name == "After"));
+}
