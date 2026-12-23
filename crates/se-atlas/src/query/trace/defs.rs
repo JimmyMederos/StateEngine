@@ -363,7 +363,7 @@ fn def_row(row: &Row<'_>) -> rusqlite::Result<Def> {
     let (lower, sig): (String, Option<String>) = (row.get(3)?, row.get(4)?);
     let kind = |code: Option<i64>| code.and_then(SymbolKind::from_code);
     let path: String = row.get(13)?;
-    let grammar = Grammar::detect(&path);
+    let grammar = Grammar::detect(&path).base();
     let name = display_name(sig.as_deref(), &lower);
     let sig = sig.unwrap_or_default();
     let parent_name: Option<String> = row.get(10)?;

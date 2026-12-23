@@ -6,14 +6,16 @@ use super::{
     inspect::Surface,
     pages::{available, fewest_dropped},
     rows::{Limits, Note, Row, list},
+    unfollowed,
 };
 use crate::{
     errors::{AtlasResult, capacity},
-    query::trace::MAX_DEPTH,
+    query::trace::{MAX_DEPTH, understood},
 };
 use se_types::{Read, code::*};
 use std::{collections::HashSet, fmt::Write as _};
 
+const UNFOLLOWED: &str = "Atlas does not follow imports in this kind of file";
 /// Most characters of a code line shown beside a call.
 const CODE: usize = 110;
 /// Names listed where a count stands for the rest.
@@ -28,6 +30,15 @@ pub fn trace(answer: &Answer<Read<Trace>>, max: usize, surface: Surface) -> Atla
         let mut out = String::new();
         let shown = Shown {
             value,
+            told: !unfollowed(&answer.index),
+            cut_short: answer.index.coverage.reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    CoverageReason::TimeLimit
+                        | CoverageReason::ReadFailure
+                        | CoverageReason::ResultLimit
+                )
+            }),
             calls: value.calls.get(..value.calls.len() - cut).unwrap_or(&[]),
             surface,
         };
@@ -64,6 +75,11 @@ fn bounded(text: String, max: usize) -> AtlasResult<String> {
 
 struct Shown<'a> {
     value: &'a Trace,
+    /// Every file followed is of a kind whose calls are followed, so finding
+    /// nothing means there is nothing.
+    told: bool,
+    /// Files that may hold more calls were left unread.
+    cut_short: bool,
     calls: &'a [TraceCall],
     surface: Surface,
 }
@@ -135,9 +151,32 @@ impl<'a> Shown<'a> {
             self.children(out, root, callers, depth, &mut branch);
             branch.open.pop();
         }
+        let known = |at: &u32| {
+            self.place(*at)
+                .is_none_or(|place| understood(place.path.as_str()))
+        };
+        let (quiet, untold): (Vec<u32>, Vec<u32>) = quiet.into_iter().partition(known);
         let what = if callers { "callers" } else { "calls" };
-        self.quiet(out, &format!("no {what} found"), &quiet, end);
+        let so_far = if self.cut_short {
+            " so far: not every file was read"
+        } else {
+            ""
+        };
+        self.quiet(out, &format!("no {what} found{so_far}"), &quiet, end);
+        let what = if callers {
+            "who calls it"
+        } else {
+            "what it calls"
+        };
+        self.quiet(
+            out,
+            &format!("cannot tell {what}: {UNFOLLOWED}"),
+            &untold,
+            end,
+        );
+        let (tested, untold): (Vec<u32>, Vec<u32>) = tested.into_iter().partition(known);
         self.quiet(out, "no callers outside tests", &tested, end);
+        self.quiet(out, "only tests are known to call it", &untold, end);
         if callers {
             self.tests(out);
         }
@@ -259,7 +298,8 @@ impl<'a> Shown<'a> {
             Some(TraceRole::Main) => " [main]".to_owned(),
             Some(TraceRole::Test) => " [test]".to_owned(),
             Some(TraceRole::Exported) => {
-                let ends = !place.unfollowed && self.under(at, true).next().is_none();
+                let looked = !place.unfollowed && understood(place.path.as_str());
+                let ends = looked && self.under(at, true).next().is_none();
                 if ends { " [exported]" } else { "" }.to_owned()
             }
             Some(TraceRole::Registered(mark)) => format!(" [{}]", escape(mark)),
@@ -373,13 +413,21 @@ impl<'a> Shown<'a> {
             out.push_str("both ends name the same function\n");
             return;
         }
-        out.push_str("no way found\n");
+        if self.told {
+            out.push_str("no way found\n");
+        } else {
+            let _ = writeln!(
+                out,
+                "cannot tell whether one reaches the other: {UNFOLLOWED}"
+            );
+        }
         for (looked, what, side) in [
             (gap.from, "calls followed from the first", "calls"),
             (gap.to, "callers followed from the second", "callers"),
         ] {
             let end = match looked.whole {
-                true => format!("no {side} left to follow"),
+                true if self.told => format!("no {side} left to follow"),
+                true => format!("no more {side} found"),
                 false => "stopped before the end".to_owned(),
             };
             let _ = writeln!(
@@ -405,12 +453,18 @@ impl<'a> Shown<'a> {
         if marked && self.calls.iter().any(|call| !call.certain) {
             out.push_str("? = maybe: the name fits, the receiver's type is not proven\n");
         }
+        if !self.told && !out.contains(UNFOLLOWED) {
+            let _ = writeln!(out, "more may exist: {UNFOLLOWED}");
+        }
         if cut > 0 {
-            let more = match self.surface {
-                Surface::Cli => "--budget or a lower --depth",
-                Surface::Tool => "byte_budget or a lower depth",
+            let more = match (self.surface, value.depth) {
+                (Surface::Cli, 1) => "a larger --budget",
+                (Surface::Cli, _) => "a larger --budget or a lower --depth",
+                (Surface::Tool, 1) => "a larger byte_budget",
+                (Surface::Tool, _) => "a larger byte_budget or a lower depth",
             };
-            let _ = writeln!(out, "{cut} further calls cut to fit: {more} shows them");
+            let s = if cut == 1 { "" } else { "s" };
+            let _ = writeln!(out, "{cut} further call{s} cut to fit: {more} shows them");
         }
         let depth = u32::from(value.depth);
         let ended = |place: &&TracePlace| place.unfollowed && place.level >= depth;
@@ -421,7 +475,8 @@ impl<'a> Shown<'a> {
                 Surface::Cli => format!("--depth {}", depth + 1),
                 Surface::Tool => format!("depth {}", depth + 1),
             };
-            let _ = writeln!(out, "{ended} functions not followed further: {more}");
+            let s = if ended == 1 { "" } else { "s" };
+            let _ = writeln!(out, "{ended} function{s} not followed further: {more}");
         }
         if value.unclear_uses > 0 {
             let _ = writeln!(

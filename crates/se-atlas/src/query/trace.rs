@@ -38,7 +38,12 @@ use super::{
     Answer, SymbolRef, Target, TargetOf,
     target::{FileRef, resolve_in},
 };
-use crate::index::{Result, custody::IndexSourceRoot, extract::SymbolKind, store::Reader};
+use crate::index::{
+    Result,
+    custody::IndexSourceRoot,
+    extract::{ImportSupport, SymbolKind, import_support},
+    store::Reader,
+};
 use crate::search::{Budget, hit_text};
 use calls::{Edge, Node};
 use defs::Def;
@@ -153,6 +158,9 @@ pub struct Trace {
     pub depth: u32,
     pub unclear: Unclear,
     pub reads: Reads,
+    /// The first file followed whose language's imports are not understood:
+    /// what was not found there is unknown, not none.
+    pub unfollowed: Option<String>,
     /// The cap on functions visited was met.
     pub capped: bool,
     pub deadline_reached: bool,
@@ -175,6 +183,8 @@ pub enum Traced {
         which: Which,
         name: String,
         kind: Option<SymbolKind>,
+        /// Its language's imports are understood, so nothing calls it.
+        followed: bool,
     },
 }
 
@@ -205,6 +215,7 @@ pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) ->
                 which,
                 name: found.shown,
                 kind: symbol.and_then(|symbol| symbol.kind),
+                followed: target.files().iter().all(|file| understood(&file.path)),
             });
         }
         ends[slot] = Some(found);
@@ -218,8 +229,15 @@ pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) ->
     };
     out.unclear = graph.unclear;
     out.reads = graph.code.sources.reads;
+    out.unfollowed = graph.code.unfollowed.take();
     out.deadline_reached = budget.expired();
     Ok(Traced::Found(Box::new(out)))
+}
+
+/// Whether calls between files of this kind are followed as its language
+/// resolves them, so that finding none means there is none.
+pub fn understood(path: &str) -> bool {
+    import_support(path) == ImportSupport::Understood
 }
 
 /// The functions a resolved target stands for: itself, a type's methods, or
@@ -231,7 +249,8 @@ fn ends_of(code: &mut Code<'_>, target: &TargetOf, which: Which) -> Result<Ends>
             for def in code.defs.code_of(*id)? {
                 nodes.push(code.node_of(&def));
             }
-            if which == Which::From {
+            // A file whose code is not understood still stands for itself.
+            if which == Which::From || nodes.is_empty() && !understood(path) {
                 nodes.push(Node::File(*id));
             }
             (path.clone(), 1)

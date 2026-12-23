@@ -130,3 +130,51 @@ fn a_small_budget_counts_what_it_cut_and_a_wrong_target_says_why() -> TestResult
     assert!(refused.to_string().contains("se atlas refs"), "{refused}");
     live.stop(STOP_TIMEOUT)
 }
+
+/// Finding nothing means nothing only where the language's imports are
+/// followed; elsewhere the question stays open and the answer incomplete.
+#[test]
+fn a_kind_of_file_whose_calls_are_not_followed_never_reads_as_unused() -> TestResult {
+    let mut live = LiveRoot::start(
+        "trace-cannot-tell",
+        &[
+            (
+                "Store.cs",
+                "class Store {\n    void Save() { Sync(); }\n    void Sync() { }\n}\n",
+            ),
+            ("deploy.sh", "ship() {\n    echo ship\n}\n"),
+            ("deploy/limits.yaml", "limits:\n  depth: 4\n"),
+            ("src/lonely.py", "def lonely():\n    return 1\n"),
+        ],
+    )?;
+    let root = live.root()?;
+    let _ = wait_current(root, SETTLE_TIMEOUT)?;
+    let ask = |from: Option<&str>, to: Option<&str>| -> Outcome<(String, bool)> {
+        let answer = root.trace(&query(from, to, 16_384)?)?;
+        let text = render::trace(&answer, 8_192, Surface::Tool)?;
+        Ok((text, found(answer)?.complete))
+    };
+    for (from, to) in [
+        (None, Some("Save")),
+        (None, Some("ship")),
+        (Some("ship"), None),
+        (None, Some("deploy/limits.yaml")),
+        (Some("deploy/limits.yaml"), None),
+        (Some("Sync"), Some("Save")),
+    ] {
+        let (text, complete) = ask(from, to)?;
+        assert!(text.contains("cannot tell"), "{from:?} {to:?}: {text}");
+        for none in ["no callers", "no calls", "no way", "left to follow"] {
+            assert!(!text.contains(none), "{from:?} {to:?}: {text}");
+        }
+        assert!(!complete, "{from:?} {to:?}: {text}");
+    }
+    let (text, complete) = ask(None, Some("Sync"))?;
+    assert!(text.contains("Store.Save"), "{text}");
+    assert!(text.contains("more may exist"), "{text}");
+    assert!(!complete, "{text}");
+    let (text, complete) = ask(None, Some("lonely"))?;
+    assert!(text.contains("no callers found"), "{text}");
+    assert!(complete, "{text}");
+    live.stop(STOP_TIMEOUT)
+}

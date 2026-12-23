@@ -60,6 +60,9 @@ pub(super) struct Source {
 /// What a reader thread brings back.
 struct Text {
     raw: String,
+    language: Grammar,
+    /// The language whose rules its code follows: a component file's is that
+    /// of its script.
     grammar: Grammar,
     /// Worked out when something first needs it: most files that hold a
     /// common word hold no call of it.
@@ -86,10 +89,12 @@ struct Coded {
 }
 
 impl Text {
-    fn new(grammar: Grammar, raw: String) -> Self {
+    fn new(path: &str, raw: String) -> Self {
+        let language = Grammar::detect_in(path, &raw);
         Self {
             raw,
-            grammar,
+            language,
+            grammar: language.base(),
             code: OnceCell::new(),
             absent: Vec::new(),
             moved: false,
@@ -99,7 +104,7 @@ impl Text {
 
     fn code(&self) -> &Coded {
         self.code.get_or_init(|| {
-            let masked = lex::mask_for(self.grammar, &self.raw);
+            let masked = lex::mask_for(self.language, &self.raw);
             let mut starts = vec![0];
             starts.extend(masked.match_indices('\n').map(|(at, _)| at + 1));
             let imports = import_spans(self.grammar, &masked, &starts);
@@ -363,7 +368,7 @@ impl<'a> Sources<'a> {
         let Fresh { path, test, text } = *read;
         let source = Rc::new(Source {
             id: file,
-            grammar: Grammar::detect(&path),
+            grammar: text.grammar,
             path: Rc::from(path),
             test,
             symbols: self.symbols(file)?,
@@ -578,7 +583,7 @@ fn read_some(
             Ok(GuardedRead::Source(source)) => {
                 let moved = file.hash.as_deref() != Some(blake3::hash(&source.bytes).as_bytes());
                 let raw = decode::text(&source.bytes).unwrap_or_default();
-                let mut text = Text::new(Grammar::detect(&file.path), raw.into_owned());
+                let mut text = Text::new(&file.path, raw.into_owned());
                 text.moved = moved;
                 text.partial = source.prefix_only;
                 let unused = text.look_for(file.names.clone(), used);
@@ -703,7 +708,7 @@ mod tests {
             ("a.py", "from m import a, \\\n    b\nrun()\n"),
             ("a.go", "import (\n\t\"fmt\"\n)\nfunc f() { run() }\n"),
         ] {
-            let text = Text::new(Grammar::detect(path), text.to_owned());
+            let text = Text::new(path, text.to_owned());
             let run = text.code().masked.find("run").unwrap_or(0);
             assert_eq!(text.code().imports.len(), 1, "{path}: {}", text.raw);
             assert!(
@@ -712,7 +717,7 @@ mod tests {
                 text.code().imports
             );
         }
-        let dynamic = Text::new(Grammar::TypeScript, "import('./m').then(run)\n".into());
+        let dynamic = Text::new("a.ts", "import('./m').then(run)\n".into());
         assert!(dynamic.code().imports.is_empty());
     }
 

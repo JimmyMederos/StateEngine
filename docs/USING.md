@@ -181,6 +181,8 @@ one line; with only `from`, what it calls and where each is defined. A step mark
 possible, not proven: several declarations share the name, or a trait or base class stands
 between. When there is no path it says how far it looked. From a shell these are
 `se atlas trace FROM TO`, `se atlas callers NAME --depth N` and `se atlas calls NAME`.
+In a language or kind of file whose imports Atlas does not follow, the answer says it
+cannot tell instead of "none" and is never marked complete.
 From a shell, `se atlas inspect TARGET`,
 `se atlas find QUERY`, `se atlas impact` and `se atlas map` are the same calls. `se atlas find`, `refs` and `changes` page further with `--cursor`;
 `se atlas outline` and `se atlas impact` answer in one page, and

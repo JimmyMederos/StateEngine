@@ -97,6 +97,8 @@ pub(super) struct Code<'a> {
     pub(super) holders: HashMap<i64, Rc<[i64]>>,
     /// What each expression asked about gives, with the depth it was allowed.
     pub(super) values: HashMap<(i64, usize), (Value, u8)>,
+    /// The first file followed whose language's imports are not understood.
+    pub unfollowed: Option<String>,
 }
 
 impl<'a> Code<'a> {
@@ -117,6 +119,15 @@ impl<'a> Code<'a> {
             used: HashMap::new(),
             holders: HashMap::new(),
             values: HashMap::new(),
+            unfollowed: None,
+        }
+    }
+
+    /// Note that calls to or from what `path` declares can be missed, when
+    /// its language's imports are not followed the way a compiler does.
+    pub(super) fn note_followed(&mut self, path: &str) {
+        if self.unfollowed.is_none() && !super::understood(path) {
+            self.unfollowed = Some(path.to_owned());
         }
     }
 

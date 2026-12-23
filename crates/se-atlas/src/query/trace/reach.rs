@@ -18,7 +18,7 @@ impl Code<'_> {
         let types: Vec<Rc<Def>> = named.iter().filter(|def| def.is_type()).cloned().collect();
         // These languages use no name they did not import.
         let imports_all = {
-            let grammar = Grammar::detect(&self.defs.path(file)?);
+            let grammar = Grammar::detect(&self.defs.path(file)?).base();
             super::defs::script(grammar) || grammar == Grammar::Python
         };
         if types.len() == 1 && !imports_all {
@@ -85,7 +85,7 @@ impl Code<'_> {
 
     fn look_in(&mut self, file: i64, name: &str, left: usize) -> Result<Vec<Rc<Def>>> {
         let path = self.defs.path(file)?;
-        let grammar = Grammar::detect(&path);
+        let grammar = Grammar::detect(&path).base();
         let own: Vec<Rc<Def>> = if name == "default" {
             self.defaults_of(file)?
         } else {

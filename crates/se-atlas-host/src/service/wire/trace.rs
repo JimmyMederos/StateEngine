@@ -73,12 +73,21 @@ pub(crate) fn trace(
                 Ok(()) => Ok(unknown(index, "the target resolved to nothing")),
             };
         }
-        Traced::NotCode { name, kind, .. } => {
+        Traced::NotCode {
+            name,
+            kind,
+            followed,
+            ..
+        } => {
             let what = kind.map_or("name", se_atlas::index::extract::SymbolKind::name);
+            let why = match followed {
+                true => "which nothing calls",
+                false => "and Atlas cannot tell what calls into this kind of file",
+            };
             return Err(SeError::invalid(
                 "Atlas trace target",
                 &format!(
-                    "a function, method, class or file; {name} is a {what}, which nothing calls (se atlas refs lists its uses)"
+                    "a function, method, class or file; {name} is a {what}, {why} (se atlas refs lists its uses)"
                 ),
             ));
         }
@@ -94,6 +103,7 @@ pub(crate) fn trace(
         && !found.capped
         && !found.deadline_reached
         && !pending
+        && found.unfollowed.is_none()
         && found.reads.unreadable + found.reads.unread + found.reads.partly + found.reads.moved
             == 0
         && value.places.iter().all(|place| !place.unfollowed);
@@ -111,6 +121,7 @@ fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) {
             CoverageReason::ResultLimit,
         ),
         (pending || reads.moved > 0, CoverageReason::StaleSnapshot),
+        (found.unfollowed.is_some(), CoverageReason::UnresolvedImport),
     ] {
         if met {
             index.note(reason);

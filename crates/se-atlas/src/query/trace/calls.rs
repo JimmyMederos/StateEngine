@@ -130,13 +130,19 @@ impl Code<'_> {
         let mut sought: BTreeMap<String, Sought> = BTreeMap::new();
         let mut aliases = Vec::new();
         for target in targets {
-            let Node::Symbol(id) = *target else {
-                continue;
+            let id = match *target {
+                Node::Symbol(id) => id,
+                Node::File(file) => {
+                    let path = self.defs.path(file)?;
+                    self.note_followed(&path);
+                    continue;
+                }
             };
             if self.sources.expired() {
                 break;
             }
             let def = self.defs.get(id)?;
+            self.note_followed(&def.path);
             let above = self.overridden(&def)?;
             let holders = self.holders(&def)?;
             let entry = sought.entry(def.name.clone()).or_default();
@@ -319,6 +325,8 @@ impl Code<'_> {
                 (def.file, self.bodies(&def)?)
             }
         };
+        let path = self.defs.path(file)?;
+        self.note_followed(&path);
         let Some(source) = self.sources.get(file)? else {
             return Ok(Vec::new());
         };
