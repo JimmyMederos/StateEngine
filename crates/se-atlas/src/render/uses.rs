@@ -63,7 +63,11 @@ pub(super) fn uses(parts: &Uses<'_>, surface: Surface, shrink: u32) -> (String, 
     let mut seen = BTreeSet::new();
     let lines = found.map_or_else(Lines::default, |found| Lines::new(found, impact, parts));
     if let Some(found) = found {
-        lines.callers(&mut out, found, surface, shrink);
+        if lines.code.is_empty() && unfollowed(&parts.refs.index) {
+            out.push_str(&format!("# cannot tell who uses it: {UNFOLLOWED}\n"));
+        } else {
+            lines.callers(&mut out, found, surface, shrink);
+        }
         seen.extend(lines.all().map(|row| row.path));
         seen.extend(lines.imports.keys());
     }

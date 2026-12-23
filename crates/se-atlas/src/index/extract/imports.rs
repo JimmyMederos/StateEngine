@@ -2,8 +2,9 @@
 //! code (so commented-out imports never count) with literal module names read
 //! back from the source at the same offsets.
 use super::{
-    Grammar, ImportKind, ImportSpec, js_ts,
+    Grammar, ImportKind, ImportSpec, generic, js_ts, lex,
     manifests::{self, CargoCrate},
+    paths::{crate_root, dir_of, module_dir, normalize, parent_dir},
     reexport::{self, ReexportSpec},
 };
 use crate::index::custody::{GuardedRead, IndexSourceRoot};
@@ -73,18 +74,51 @@ pub(crate) fn extract_imports(
     masked: &str,
 ) -> (Vec<ImportSpec>, bool) {
     let mut out = ImportCollector::new();
-    match grammar {
-        Grammar::Rust => rust_imports(masked, &mut out),
-        Grammar::TypeScript | Grammar::JavaScript => js_imports(text, masked, &mut out),
-        Grammar::Python => python_imports(masked, &mut out),
-        Grammar::Go => go_imports(text, masked, &mut out),
-        Grammar::C | Grammar::Cpp => include_imports(text, masked, &mut out),
-        Grammar::Java | Grammar::Kotlin => keyword_lines(masked, "import ", &mut out),
-        Grammar::CSharp => keyword_lines(masked, "using ", &mut out),
-        Grammar::Zig => zig_imports(text, masked, &mut out),
-        _ => {}
+    let carried = generic::imports::carried(grammar, text, |inner, text, masked| {
+        collect(inner, text, masked, &mut out);
+    });
+    if !carried {
+        collect(grammar.base(), text, masked, &mut out);
+    }
+    if let Some(spec) = grammar
+        .listed()
+        .filter(|_| grammar.base() != grammar || carried)
+    {
+        // A page's own markup is hidden where its scripts are read.
+        let page = spec.is(generic::trait_of::ELEMENTS);
+        let own = page.then(|| lex::mask_with(text, &spec.lex, true));
+        listed_imports(spec, text, own.as_deref().unwrap_or(masked), &mut out);
     }
     (out.items, out.truncated)
+}
+
+fn listed_imports(spec: &generic::Spec, text: &str, masked: &str, out: &mut ImportCollector) {
+    for spelling in generic::imports::spellings(spec, text, masked) {
+        out.push_plain(spelling, ImportKind::Import, false);
+    }
+}
+
+fn sourced(text: &str, masked: &str, words: &str, out: &mut ImportCollector) {
+    for spelling in generic::imports::sourced(text, masked, words) {
+        out.push_plain(spelling, ImportKind::Import, false);
+    }
+}
+
+fn collect(grammar: Grammar, text: &str, masked: &str, out: &mut ImportCollector) {
+    match grammar {
+        Grammar::Rust => rust_imports(masked, out),
+        Grammar::TypeScript | Grammar::JavaScript => js_imports(text, masked, out),
+        Grammar::Python => python_imports(masked, out),
+        Grammar::Go => go_imports(text, masked, out),
+        Grammar::C | Grammar::Cpp => include_imports(text, masked, out),
+        Grammar::Java | Grammar::Kotlin => keyword_lines(masked, "import ", out),
+        Grammar::CSharp => keyword_lines(masked, "using ", out),
+        Grammar::Zig => zig_imports(text, masked, out),
+        Grammar::Listed(spec) => listed_imports(spec, text, masked, out),
+        Grammar::Shell => sourced(text, masked, "source .", out),
+        Grammar::Makefile => sourced(text, masked, "include -include sinclude", out),
+        _ => {}
+    }
 }
 
 /// Offsets of `word` in `text` with identifier boundaries on both sides.
@@ -419,6 +453,7 @@ pub struct Resolver {
     manifest_crates: HashMap<String, CargoCrate>,
     go_modules: HashMap<String, (String, String)>,
     classes: HashMap<String, String>,
+    names: generic::resolve::Names,
 }
 
 impl Resolver {
@@ -503,6 +538,7 @@ impl Resolver {
         if !self.files.insert(path.to_owned()) {
             return;
         }
+        self.names.insert(path);
         let entries = self.dirs.entry(dir_of(path).to_owned()).or_default();
         let at = entries.partition_point(|entry| entry.as_str() < path);
         entries.insert(at, path.to_owned());
@@ -534,6 +570,7 @@ impl Resolver {
 
     pub fn remove(&mut self, path: &str) {
         if self.files.remove(path) {
+            self.names.remove(path);
             if let Some(entries) = self.dirs.get_mut(dir_of(path)) {
                 entries.retain(|entry| entry != path);
             }
@@ -568,7 +605,8 @@ impl Resolver {
 
     fn resolve_any(&self, from: &str, spec: &ImportSpec) -> Option<String> {
         let spelling = spec.spelling.as_str();
-        match Grammar::detect(from) {
+        let grammar = Grammar::detect(from);
+        match grammar.base() {
             Grammar::Rust => self.rust(from, spelling, spec.kind),
             Grammar::TypeScript | Grammar::JavaScript => self.js(from, spelling),
             Grammar::Python => self.python(from, spelling),
@@ -583,6 +621,22 @@ impl Resolver {
             }
             _ => None,
         }
+        .or_else(|| {
+            let described = grammar
+                .listed()
+                .or_else(|| generic::resolve::fallback(grammar))?;
+            self.listed(from, described, spelling)
+        })
+    }
+
+    /// The file a listed language's import means; see `generic::resolve`.
+    fn listed(&self, from: &str, spec: &generic::Spec, spelling: &str) -> Option<String> {
+        generic::resolve::Lookup {
+            files: &self.files,
+            names: &self.names,
+            from,
+        }
+        .find(spec, spelling)
     }
 
     fn first(&self, candidates: impl IntoIterator<Item = String>) -> Option<String> {
@@ -664,6 +718,7 @@ impl Resolver {
                     .map(|ext| format!("{stem}.{ext}")),
             );
         }
+        candidates.extend(["vue", "svelte"].iter().map(|ext| format!("{base}.{ext}")));
         self.first(candidates)
     }
 
@@ -753,50 +808,4 @@ impl Resolver {
         ]);
         self.first(candidates)
     }
-}
-
-/// Directory part of a path, with a trailing slash, or empty at the root.
-fn dir_of(path: &str) -> &str {
-    path.rfind('/').map_or("", |at| &path[..=at])
-}
-
-fn parent_dir(dir: &str) -> String {
-    let trimmed = dir.trim_end_matches('/');
-    trimmed
-        .rfind('/')
-        .map_or(String::new(), |at| trimmed[..=at].to_owned())
-}
-
-/// The directory holding a Rust file's child modules.
-fn module_dir(from: &str) -> String {
-    let dir = dir_of(from);
-    let name = &from[dir.len()..];
-    let stem = name.strip_suffix(".rs").unwrap_or(name);
-    if matches!(stem, "lib" | "main" | "mod") {
-        dir.to_owned()
-    } else {
-        format!("{dir}{stem}/")
-    }
-}
-
-fn crate_root(from: &str) -> Option<String> {
-    if from.starts_with("src/") {
-        return Some("src/".to_owned());
-    }
-    from.rfind("/src/").map(|at| from[..at + 5].to_owned())
-}
-
-/// Resolve `.` and `..` segments; `None` when the path leaves the root.
-fn normalize(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            part => parts.push(part),
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
 }

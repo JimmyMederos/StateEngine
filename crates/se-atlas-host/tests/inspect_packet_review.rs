@@ -8,6 +8,7 @@ mod support;
 use se_atlas_host::atlas_queries::{Surface, compact, execute};
 use se_core::ops::{
     AnyOutput, AtlasImpact, AtlasInspect, AtlasInspectOutput, AtlasMap, AtlasOptions, AtlasRead,
+    AtlasRefs,
 };
 use se_types::{
     Read,
@@ -988,5 +989,54 @@ fn a_much_used_definition_shows_some_uses_and_counts_them_all() -> TestResult {
     // Those without their code still say where they are.
     let named = |line: usize| rendered.contains(&format!("L{line}"));
     assert!((2..=31).all(named), "{rendered}");
+    live.stop(STOP_TIMEOUT)
+}
+
+/// A settings file may be read by any code there is, so an empty answer about
+/// one is a question left open; for a source file it stays a checked "none".
+#[test]
+fn a_file_whose_users_cannot_be_followed_never_reads_as_unused() -> TestResult {
+    let mut live = LiveRoot::start(
+        "cannot-tell",
+        &[
+            ("deploy/limits.yaml", "limits:\n  depth: 4\n"),
+            ("src/lonely.py", "def lonely():\n    return 1\n"),
+            ("docs/guide.md", "# Guide\n"),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let ask = |path: &str| -> Outcome<[String; 3]> {
+        let target = AtlasTarget::Auto(QueryText::new(path)?);
+        let options = options(AtlasFormat::Compact);
+        let refs = AtlasRefs {
+            target: target.clone(),
+            kinds: Vec::new(),
+            include_name_only: false,
+            options: options.clone(),
+        };
+        let impact = AtlasImpact {
+            target: Some(target),
+            diff: None,
+            depth: 2,
+            include_name_only: false,
+            options,
+        };
+        let inspect = inspect_input(path, AtlasFormat::Compact)?;
+        Ok([
+            text(run(&live, AtlasRead::Refs(refs))?, Surface::Cli)?,
+            text(run(&live, AtlasRead::Impact(impact))?, Surface::Cli)?,
+            text(run(&live, AtlasRead::Inspect(inspect))?, Surface::Tool)?,
+        ])
+    };
+    for answer in ask("deploy/limits.yaml")? {
+        assert!(answer.contains("cannot tell"), "{answer}");
+        assert!(!answer.contains("no matches"), "{answer}");
+        assert!(!answer.contains("none reach"), "{answer}");
+    }
+    for path in ["src/lonely.py", "docs/guide.md"] {
+        for answer in ask(path)? {
+            assert!(!answer.contains("cannot tell"), "{answer}");
+        }
+    }
     live.stop(STOP_TIMEOUT)
 }

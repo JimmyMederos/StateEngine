@@ -5,7 +5,8 @@
 use crate::index::{
     decode,
     extract::{
-        Grammar, Symbol, SymbolKind, covers::is_test_path, extract, flags, is_module_source, lex,
+        Grammar, Symbol, SymbolKind, covers::is_test_path, extract, flags, generic,
+        is_module_source, lex,
     },
 };
 use std::collections::{BTreeMap, HashSet};
@@ -152,7 +153,7 @@ impl Side {
             return None;
         }
         let text = decode::text(bytes)?;
-        let lines = classify(Grammar::detect(path), &text);
+        let lines = classify(Grammar::detect_in(path, &text), &text);
         let owners = owners(&extracted.symbols, lines.len());
         Some(Self {
             symbols: extracted.symbols,
@@ -301,8 +302,8 @@ fn classify(grammar: Grammar, text: &str) -> Vec<Line> {
     text.split('\n')
         .zip(code.split('\n').zip(bare.split('\n')))
         .map(|(raw, (code, bare))| {
+            let import = open > 0 || imports(grammar, raw, bare);
             let code = code.trim();
-            let import = open > 0 || imports(grammar, code);
             if import {
                 open = bare.bytes().fold(open, |open, byte| match byte {
                     b'(' | b'[' | b'{' => open + 1,
@@ -325,10 +326,12 @@ fn classify(grammar: Grammar, text: &str) -> Vec<Line> {
         .collect()
 }
 
-/// Whether a line starts an import that stays private to its file. A C
-/// `#include` and a Rust `pub use` reach the files that use this one.
-pub(super) fn imports(grammar: Grammar, code: &str) -> bool {
-    let words: &[&str] = match grammar {
+/// Whether a line, as written and masked, starts an import that stays private
+/// to its file. A C `#include` and a Rust `pub use` reach the files that use
+/// this one.
+pub(super) fn imports(grammar: Grammar, raw: &str, bare: &str) -> bool {
+    let words: &[&str] = match grammar.base() {
+        Grammar::Listed(spec) => return generic::imports::is_import(spec, raw, bare),
         Grammar::Rust => &["use "],
         Grammar::TypeScript | Grammar::JavaScript => &["import ", "import{"],
         Grammar::Python => &["import ", "from "],
@@ -336,6 +339,7 @@ pub(super) fn imports(grammar: Grammar, code: &str) -> bool {
         Grammar::CSharp => &["using "],
         _ => &[],
     };
+    let code = bare.trim();
     words.iter().any(|word| code.starts_with(word))
 }
 

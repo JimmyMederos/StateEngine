@@ -28,6 +28,7 @@ mod query;
 mod rank;
 mod read;
 pub(crate) mod ref_lines;
+mod ref_listed;
 mod ref_scope;
 mod regex;
 mod symbols;

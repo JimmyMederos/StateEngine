@@ -7,7 +7,7 @@
 //! languages, at a completed line) it may name a bodyless declaration.
 //! Headers are capped at 32 lines (128 in TypeScript, whose type lists run
 //! long) and 4 KiB.
-use super::{Grammar, MAX_SYMBOLS, c_family, go, js_ts, lex, markup, python, rust};
+use super::{Grammar, MAX_SYMBOLS, c_family, generic, go, js_ts, lex, markup, python, rust};
 use std::collections::HashMap;
 
 /// What a symbol declares; stored as `sym.kind`.
@@ -223,6 +223,7 @@ pub(crate) fn outline(grammar: Grammar, text: &str, masked: &str) -> (Vec<Symbol
             BraceScan::new(grammar, text, masked, classify, &mut builder).run();
         }
         (None, Grammar::Python) => python::outline(text, masked, &mut builder),
+        (None, Grammar::Listed(spec)) => generic::outline(spec, text, masked, &mut builder),
         (None, _) => markup::outline(grammar, text, masked, &mut builder),
     }
     if matches!(grammar, Grammar::TypeScript | Grammar::JavaScript) {

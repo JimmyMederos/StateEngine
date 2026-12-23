@@ -212,6 +212,12 @@ data/dump.sql (first 32.0 MiB of 40.1 MiB indexed)
 
 It says 100% only when nothing is missing and nothing kept that from being checked.
 
+Declarations, callers and imports are read in every common language, and in one Atlas has
+no rules for by the shape of its code. A name with a scope answers to both spellings, such
+as `AlignText` and `s:AlignText` in Vim or `pay` and `shop::pay` in Lisp. When nothing is
+found for a kind of file whose users Atlas cannot follow, such as a YAML settings file or
+an SQL script, the answer says that it cannot tell and never that nothing uses it.
+
 A change reads `edited by NAME 6m ago` only when StateEngine witnessed that agent's edit:
 
 - its edit hook named the file and the file then changed within 30 seconds, or
