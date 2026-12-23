@@ -472,6 +472,38 @@ async fn terminal_controls_are_escaped_and_line_breaks_kept() -> Check {
     Ok(())
 }
 
+/// Protects: escaped controls and the same characters typed out read alike, so
+/// the request says which it was, and that alone never makes it incomplete.
+#[tokio::test]
+async fn a_request_says_when_its_text_was_escaped() -> Check {
+    let pi = Pi::open("escaped").await?;
+    for (id, (sent, escaped)) in [
+        (json!({"command": "ls -a"}), false),
+        (json!({"command": "a\n\tb \u{e9}"}), false),
+        (json!({"command": "a\\u{1b}[2J"}), false),
+        (json!({"command": "a\u{1b}[2J"}), true),
+        (json!({"command": "a\u{7}"}), true),
+        (json!({"command": "a\u{9b}2J"}), true),
+        (json!({"command": "a\u{202e}b"}), true),
+        (json!({"list": [{"deep": "a\u{2066}b"}]}), true),
+        (json!({"k\u{1b}": "v"}), true),
+        (json!({"k\nx": "v"}), true),
+        (json!({"k\\u{1b}": "v"}), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pending = pi.ask(id, "bash", sent.clone()).await?;
+        let request = &pending.summary.request;
+        assert_eq!(request.terminal_escaped, escaped, "{sent}");
+        assert!(pending.summary.request_complete(), "{sent}");
+        assert!(!request.redacted, "{sent}");
+        let wire = serde_json::to_value(&**request)?;
+        assert_eq!(wire.get("terminal_escaped").is_some(), escaped, "{sent}");
+    }
+    Ok(())
+}
+
 /// Protects: a request past its bound is cut, says where, and keeps its small fields.
 #[tokio::test]
 async fn an_oversized_request_is_bounded_and_names_what_it_cut() -> Check {

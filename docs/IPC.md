@@ -179,6 +179,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
       - Each `approval_id` (`apr_` and 16 lowercase hex digits) stands for one parked request that never changes. If the harness withdraws or replaces the request, even under the same request ID, the old approval is refused and the new request gets a new ID. No ID is used twice while a host runs.
       - A request that arrives without the part that says what a yes allows (the command, the file changes, the permissions or the tool's input) has `request_complete: false` and `summary_complete: false`.
       - Every approval carries `grant`.
+      - `request.terminal_escaped` tells escaped control characters from the same text sent literally.
       - `tool_approval_decide` accepts `exact_id`.
 
 ---
@@ -421,6 +422,7 @@ The output schema is `se.approval-list/v1`:
   - `raw_input`, `locations`, `content`: the tool's input, file locations and content blocks, with every field, path and line break.
   - `metadata`: every other field, under its original name. Fields of the permission request beside the tool call are prefixed `request.`.
   - `redacted`: `true` when a credential-shaped value was replaced by `[REDACTED]`. Field names, flags, headers, URL credentials, query parameters, private keys and known token shapes are checked. No filter can prove arbitrary text free of secrets.
+  - `terminal_escaped`: `true` when a value or field name held terminal control or bidirectional characters (or a field name held a line break or tab) that were escaped as visible text. Absent otherwise, also when the harness itself sent text such as `\\u{1b}`, which reads the same. It does not change `request_complete`. A program that cannot show the difference should offer only a denial.
   - `omitted`: what was left out, as `{ "field": "<JSON pointer>", "bytes": n }`. `bytes` is absent when the harness itself did not send the value. A `field` of `*` totals the omissions past the first 32. Absent when nothing was left out.
 - `request_complete` is `true` only when `request` is present and `omitted` is empty. A redacted value does not make a request incomplete. With `tool_approvals.bound`, `omitted` also names an action the harness left out: `/raw_input/command`, `/raw_input/fileChanges` or `/raw_input/permissions` for Codex, and `/raw_input` (or `/name`, for a tool without a name) for the others. Offer only a denial for these.
 - `grant` says what a yes gives and for how long. Hosts without `tool_approvals.bound` omit it.

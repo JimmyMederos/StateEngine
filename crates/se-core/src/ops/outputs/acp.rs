@@ -64,6 +64,10 @@ pub struct RedactedToolRequest {
     /// Whether any credential-shaped value was replaced.
     #[serde(default)]
     pub redacted: bool,
+    /// Whether any value or name held terminal controls, now escaped as visible
+    /// text. The same text sent literally leaves this false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_escaped: bool,
     /// Everything shortened or left out; empty when the request is complete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted: Vec<RequestOmission>,
