@@ -2,7 +2,7 @@
 use super::staging;
 use crate::{
     channel::{unavailable, unavailable_with_next_step},
-    ssh::command::ssh,
+    ssh::command::ssh_discover,
 };
 use se_proc::canonicalize_path;
 use se_remote::ssh::validate_destination;
@@ -48,7 +48,7 @@ pub(crate) async fn describe(destination: &str, distribution: &Path) -> Result<I
         // "MSYS_NT-10.0-26100 x86_64"), is verified through the Windows
         // architecture probe before it is rejected.
         _ => {
-            let probe = ssh(
+            let probe = ssh_discover(
                 destination,
                 staging::powershell(
                     "[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()",
@@ -131,17 +131,13 @@ pub(crate) async fn describe(destination: &str, distribution: &Path) -> Result<I
     })
 }
 
-/// The SSH client stderr tail a discovery refusal should name: the
-/// fallback probe's, when it names a cause, otherwise the first probe's
-/// (a failed `uname -sm` that reported the real verdict, such as a
-/// permission denial, while the fallback said nothing).
 /// Probe fixed Unix `uname -sm` commands without mutating the remote host.
 async fn probe_uname(destination: &str) -> Result<crate::ssh_transport::SshOutcome> {
-    let mut probe = ssh(destination, "uname -sm".into()).await?;
+    let mut probe = ssh_discover(destination, "uname -sm".into()).await?;
     if !probe.success {
         // A login shell whose built-in `uname` rejects `-sm` fails the bare
         // probe; POSIX sh runs the system `uname` instead.
-        let retry = ssh(destination, staging::sh("uname -sm")).await?;
+        let retry = ssh_discover(destination, staging::sh("uname -sm")).await?;
         if retry.success {
             return Ok(retry);
         }
@@ -156,6 +152,10 @@ async fn probe_uname(destination: &str) -> Result<crate::ssh_transport::SshOutco
     Ok(probe)
 }
 
+/// The SSH client stderr tail a discovery refusal should name: the
+/// fallback probe's, when it names a cause, otherwise the first probe's
+/// (a failed `uname -sm` that reported the real verdict, such as a
+/// permission denial, while the fallback said nothing).
 fn reported_discovery_cause<'a>(first: &'a str, fallback: &'a str) -> &'a str {
     if fallback.is_empty() { first } else { fallback }
 }

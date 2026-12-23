@@ -40,6 +40,7 @@ impl LaunchCoordinator {
             deadline,
             LaunchHandoff {
                 images,
+                qualified_command: None,
                 takeover: None,
             },
             Some(permit),

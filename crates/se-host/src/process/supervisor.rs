@@ -39,6 +39,7 @@ pub(super) const LAUNCH_CLEANUP_RESERVE: Duration = Duration::from_secs(8);
 
 pub(super) struct LaunchHandoff {
     pub images: Option<crate::harness::grapt_process::ImagePair>,
+    pub qualified_command: Option<super::launch_util::QualifiedCommand>,
     pub takeover: Option<(
         se_core::ops::agent_launch::TakeoverReport,
         tokio::sync::OwnedMutexGuard<()>,
@@ -241,6 +242,7 @@ impl LaunchCoordinator {
         retained_deadline: Deadline,
         launch_guard: tokio::sync::OwnedMutexGuard<()>,
         images: Option<crate::harness::grapt_process::ImagePair>,
+        qualified_command: Option<super::launch_util::QualifiedCommand>,
     ) -> Result<()> {
         let (coordinator, owned) = (self.clone(), job.clone());
         let sign_in = crate::launch_sign_in::current(); // `None` for a host restore.
@@ -251,7 +253,13 @@ impl LaunchCoordinator {
                 let mut launch_guard = Some(launch_guard);
                 let start = crate::launch_sign_in::scope(
                     sign_in,
-                    coordinator.start(&mut state, &mut launch_guard, images, &deadline),
+                    Box::pin(coordinator.start(
+                        &mut state,
+                        &mut launch_guard,
+                        images,
+                        qualified_command,
+                        &deadline,
+                    )),
                 );
                 let started = crate::runtime::tasks::caught(start, false).await
                     .unwrap_or_else(|()| Err(error("launch session task", "panicked with its original key and partial custody retained; reconcile before retry")));
@@ -373,6 +381,7 @@ impl LaunchCoordinator {
                 retained_deadline,
                 launch_guard,
                 handoff.images,
+                handoff.qualified_command,
             )?;
         } else {
             drop(launch_guard);

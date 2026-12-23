@@ -1,7 +1,6 @@
 //! Bounded OpenSSH stderr readers and streaming forward diagnostics.
 use super::classify::{
-    SshFailure, classify_ssh_failure, classify_ssh_line, failure_rank, forward_ssh_error,
-    hostname_resolution_error,
+    SshFailure, classify_ssh_line, failure_rank, forward_ssh_error, hostname_resolution_error,
 };
 use se_remote::channel::unavailable;
 use se_types::{Detail, Result, SeError, details};
@@ -34,33 +33,80 @@ fn forwarding_error(port: u16) -> SeError {
     }))
 }
 
+fn observe_error_line(
+    line: &[u8],
+    saw_non_empty: &mut bool,
+    best: &mut Option<SshFailure>,
+) -> bool {
+    if line.starts_with(b"ssh: Could not resolve hostname ") {
+        return true;
+    }
+    let text = String::from_utf8_lossy(line);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    *saw_non_empty = true;
+    if let Some(candidate) = classify_ssh_line(trimmed)
+        && best.is_none_or(|current| failure_rank(candidate) > failure_rank(current))
+    {
+        *best = Some(candidate);
+    }
+    false
+}
+
+fn push_rolling_tail(tail: &mut Vec<u8>, chunk: &[u8], limit: usize) {
+    if chunk.len() >= limit {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - limit..]);
+        return;
+    }
+    let overflow = tail.len().saturating_add(chunk.len()).saturating_sub(limit);
+    if overflow > 0 {
+        tail.drain(..overflow);
+    }
+    tail.extend_from_slice(chunk);
+}
+
 pub(super) async fn read_errors(
     destination: &str,
     mut reader: impl tokio::io::AsyncRead + Unpin,
 ) -> Result<StderrSummary> {
-    let mut bytes = Vec::new();
+    const MAX_TAIL_BYTES: usize = 4096;
+    const MAX_LINE_BYTES: usize = 512;
+    let mut tail_bytes = Vec::new();
+    let mut line = Vec::new();
+    let mut best_failure = None;
+    let mut saw_non_empty = false;
     let mut block = [0u8; 512];
     loop {
         let count = reader
             .read(&mut block)
             .await
             .map_err(|_| unavailable("SSH error diagnostics unreadable"))?;
-        if bytes.len() < 4096 {
-            let take = (4096 - bytes.len()).min(count);
-            bytes.extend_from_slice(&block[..take]);
-        }
-        if bytes
-            .split(|byte| *byte == b'\n')
-            .any(|line| line.starts_with(b"ssh: Could not resolve hostname "))
-        {
-            return Err(hostname_resolution_error(destination));
-        }
         if count == 0 {
-            let text = String::from_utf8_lossy(&bytes);
+            if !line.is_empty() && observe_error_line(&line, &mut saw_non_empty, &mut best_failure)
+            {
+                return Err(hostname_resolution_error(destination));
+            }
+            let transport_failure =
+                best_failure.or_else(|| (!saw_non_empty).then_some(SshFailure::Unreachable(None)));
             return Ok(StderrSummary {
-                tail: sanitized_stderr_tail(&bytes),
-                transport_failure: classify_ssh_failure(Some(255), &text),
+                tail: sanitized_stderr_tail(&tail_bytes),
+                transport_failure,
             });
+        }
+        let chunk = &block[..count];
+        push_rolling_tail(&mut tail_bytes, chunk, MAX_TAIL_BYTES);
+        for &byte in chunk {
+            if byte == b'\n' {
+                if observe_error_line(&line, &mut saw_non_empty, &mut best_failure) {
+                    return Err(hostname_resolution_error(destination));
+                }
+                line.clear();
+            } else if line.len() < MAX_LINE_BYTES {
+                line.push(byte);
+            }
         }
     }
 }
@@ -307,16 +353,19 @@ impl Diagnostics {
     }
 
     pub async fn close(&mut self) -> Result<()> {
-        let Some(mut task) = self.task.take() else {
+        // Keep the JoinHandle in `self.task` while awaiting so cancelling
+        // `close()` and dropping `Diagnostics` still aborts the reader task.
+        let Some(task) = self.task.as_mut() else {
             return Ok(());
         };
-        let finished = match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
+        let finished = match tokio::time::timeout(Duration::from_secs(1), &mut *task).await {
             Ok(result) => result,
             Err(_) => {
                 task.abort();
                 task.await
             }
         };
+        self.task = None;
         match finished {
             Ok(Ok(())) => Ok(()),
             Err(error) if error.is_cancelled() => Ok(()),
@@ -547,6 +596,71 @@ mod tests {
             );
             diag.close().await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_close_still_aborts_reader_on_drop() -> Check {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut diag = Diagnostics::start(reader);
+        // Cancel `close()` mid-await while the writer is still open.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), diag.close())
+                .await
+                .is_err()
+        );
+        drop(diag);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match writer.write_all(b"probe\n").await {
+                Err(_) => return Ok(()),
+                Ok(()) if tokio::time::Instant::now() >= deadline => {
+                    return Err("reader task stayed alive after cancelled close and drop".into());
+                }
+                Ok(()) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_errors_classifies_and_reports_tail_after_long_banner() -> Check {
+        let mut bytes = "Welcome banner line for authorized users only.\n"
+            .repeat(120)
+            .into_bytes();
+        assert!(bytes.len() > 4096);
+        bytes.extend_from_slice(b"user@host: Permission denied (publickey).\n");
+
+        let summary = read_errors("dest", tokio::io::BufReader::new(&bytes[..])).await?;
+        assert_eq!(summary.tail, "user@host: Permission denied (publickey).");
+        assert_eq!(
+            summary.failure_for(Some(255)),
+            Some(SshFailure::AuthenticationRefused)
+        );
+
+        let mut unresolved = "Long banner padding line before resolution verdict.\n"
+            .repeat(120)
+            .into_bytes();
+        assert!(unresolved.len() > 4096);
+        unresolved.extend_from_slice(
+            b"ssh: Could not resolve hostname ghost: Name or service not known\n",
+        );
+        let error = match read_errors("ghost", tokio::io::BufReader::new(&unresolved[..])).await {
+            Ok(summary) => {
+                return Err(format!("expected hostname refusal, got {:?}", summary.tail).into());
+            }
+            Err(error) => error,
+        };
+        let Detail::ListenerUnavailable(detail) = error.body.detail() else {
+            return Err(format!(
+                "expected ListenerUnavailable, got {:?}",
+                error.body.detail()
+            )
+            .into());
+        };
+        assert!(detail.reason.contains("ghost"), "{}", detail.reason);
         Ok(())
     }
 }

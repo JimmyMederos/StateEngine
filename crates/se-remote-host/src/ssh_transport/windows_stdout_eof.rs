@@ -159,6 +159,7 @@ async fn shipped_command_qualifies(exe: &Path, root: &Path) {
         "localhost",
         marker.to_str().unwrap().to_owned(),
         Duration::from_secs(2),
+        DeadlineContext::InitialConnect,
     )
     .await
     .unwrap_err();

@@ -15,13 +15,11 @@ use std::{sync::atomic::Ordering, time::Duration};
 mod replacement;
 mod selection;
 
-/// Minimum time strictly above `LAUNCH_CLEANUP_RESERVE` needed to stop the
-/// original selection, replan, and start the successor during takeover.
+/// Force-kill wait (500 ms) plus stop/capture/replan overhead during takeover.
+const TAKEOVER_STOP_OVERHEAD: Duration = Duration::from_secs(1);
+/// Minimum time strictly above `LAUNCH_CLEANUP_RESERVE` needed to start the
+/// successor once the original selection has stopped.
 const TAKEOVER_SUCCESSOR_HEADROOM: Duration = Duration::from_secs(4);
-/// Minimum remaining caller budget required before takeover may stop the
-/// original agent (`LAUNCH_CLEANUP_RESERVE` + `TAKEOVER_SUCCESSOR_HEADROOM`).
-pub(super) const TAKEOVER_REPLACEMENT_MIN_BUDGET: Duration =
-    super::supervisor::LAUNCH_CLEANUP_RESERVE.saturating_add(TAKEOVER_SUCCESSOR_HEADROOM);
 type Stopped =
     Arc<tokio::sync::Mutex<std::collections::BTreeMap<se_types::LifecycleId, TakeoverReport>>>;
 use selection::{combine_reports, process_identity};
@@ -29,7 +27,46 @@ use selection::{combine_reports, process_identity};
 #[derive(Clone)]
 struct ReplacementPreflight {
     images: Option<ImagePair>,
+    qualified_command: Arc<std::sync::Mutex<Option<super::launch_util::QualifiedCommand>>>,
+    configured_command: Option<String>,
     fallback: Option<se_types::Read<se_types::ProviderSessionId>>,
+}
+
+impl ReplacementPreflight {
+    fn take_qualified_command(
+        &self,
+        live: &ConfigFile,
+        plan: &LaunchPlan,
+    ) -> Option<super::launch_util::QualifiedCommand> {
+        if configured_provider_command(live, plan) != self.configured_command {
+            return None;
+        }
+        self.qualified_command
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+}
+
+fn configured_provider_command(cfg: &ConfigFile, plan: &LaunchPlan) -> Option<String> {
+    match plan.profile.harness.as_deref() {
+        Some(name) => cfg.harness(name).ok().map(|h| h.command.clone()),
+        None => Some(cfg.provider_command(plan.details().provider).to_owned()),
+    }
+}
+
+/// Minimum remaining caller budget required before takeover may stop the
+/// original agent: `LAUNCH_CLEANUP_RESERVE` + successor startup headroom +
+/// graceful stop window (`stop_grace_ms` or `DEFAULT_STOP_GRACE_MS`) +
+/// force-kill/cleanup overhead.
+pub(super) fn takeover_replacement_min_budget(stop_grace_ms: Option<u32>) -> Duration {
+    let stop_grace = Duration::from_millis(u64::from(
+        stop_grace_ms.unwrap_or(ProcessOptions::DEFAULT_STOP_GRACE_MS),
+    ));
+    super::supervisor::LAUNCH_CLEANUP_RESERVE
+        .saturating_add(TAKEOVER_SUCCESSOR_HEADROOM)
+        .saturating_add(stop_grace)
+        .saturating_add(TAKEOVER_STOP_OVERHEAD)
 }
 
 struct TakeoverStop<'a> {
@@ -128,6 +165,7 @@ impl LaunchCoordinator {
                     deadline,
                     LaunchHandoff {
                         images,
+                        qualified_command: None,
                         takeover: None,
                     },
                     #[cfg(feature = "remote")]
@@ -148,11 +186,22 @@ impl LaunchCoordinator {
         // the original agent is still running. Cap qualification so a slow or
         // hanging probe leaves enough budget for stopping and launching the
         // successor (or sending the refusal reply inside the caller's clock).
-        let qualify_deadline = takeover_qualify_deadline(&plan.agent.name, deadline)?;
-        self.qualify(&plan, images.clone(), &qualify_deadline)
+        let qualify_deadline =
+            takeover_qualify_deadline(&plan.agent.name, self.options.stop_grace_ms, deadline)?;
+        let configured_command = configured_provider_command(&self.live_configuration(), &plan);
+        let qualified = self
+            .qualify(&plan, images.clone(), None, &qualify_deadline)
             .await?;
         let preflight = ReplacementPreflight {
             images,
+            qualified_command: Arc::new(std::sync::Mutex::new(Some(
+                super::launch_util::QualifiedCommand {
+                    command: qualified.command,
+                    #[cfg(unix)]
+                    alias_parent: qualified.alias_parent,
+                },
+            ))),
+            configured_command,
             fallback: (plan.conversation != original_conversation)
                 .then(|| plan.conversation.clone()),
         };
@@ -556,33 +605,47 @@ fn inventory(
     Ok((jobs, scope.to_owned()))
 }
 
-fn insufficient_takeover_budget(agent: &str, remaining: Duration) -> SeError {
+fn insufficient_takeover_budget(agent: &str, remaining: Duration, required: Duration) -> SeError {
+    let required_label = if required.subsec_millis() == 0 {
+        format!("{}s", required.as_secs())
+    } else {
+        format!("{}ms", required.as_millis())
+    };
     SeError::new(se_types::Detail::LaunchFailed(
         se_types::details::LaunchFailed {
             subject: agent.into(),
             reason: format!(
-                "not enough launch deadline remains ({}ms left; at least {}s required) to stop the running agent and start a successor safely; no process was stopped",
+                "not enough launch deadline remains ({}ms left; at least {required_label} required) to stop the running agent and start a successor safely; no process was stopped",
                 remaining.as_millis(),
-                TAKEOVER_REPLACEMENT_MIN_BUDGET.as_secs()
             ),
             next_step: "Retry `se launch --force` once the machine is less busy or with a full launch deadline.".into(),
         },
     ))
 }
 
-fn takeover_qualify_deadline(agent: &str, deadline: &Deadline) -> Result<Deadline> {
+fn takeover_qualify_deadline(
+    agent: &str,
+    stop_grace_ms: Option<u32>,
+    deadline: &Deadline,
+) -> Result<Deadline> {
     let remaining = deadline.remaining()?;
-    let budget = remaining.saturating_sub(TAKEOVER_REPLACEMENT_MIN_BUDGET);
+    let required = takeover_replacement_min_budget(stop_grace_ms);
+    let budget = remaining.saturating_sub(required);
     if budget.is_zero() {
-        return Err(insufficient_takeover_budget(agent, remaining));
+        return Err(insufficient_takeover_budget(agent, remaining, required));
     }
     deadline.stage(budget)
 }
 
-pub(super) fn ensure_takeover_replacement_budget(agent: &str, deadline: &Deadline) -> Result<()> {
+pub(super) fn ensure_takeover_replacement_budget(
+    agent: &str,
+    stop_grace_ms: Option<u32>,
+    deadline: &Deadline,
+) -> Result<()> {
     let remaining = deadline.remaining()?;
-    if remaining < TAKEOVER_REPLACEMENT_MIN_BUDGET {
-        return Err(insufficient_takeover_budget(agent, remaining));
+    let required = takeover_replacement_min_budget(stop_grace_ms);
+    if remaining < required {
+        return Err(insufficient_takeover_budget(agent, remaining, required));
     }
     Ok(())
 }
@@ -595,8 +658,8 @@ struct InspectedJob {
 #[cfg(test)]
 mod tests {
     use super::{
-        TAKEOVER_REPLACEMENT_MIN_BUDGET, ensure_takeover_replacement_budget,
-        takeover_qualify_deadline,
+        ensure_takeover_replacement_budget, takeover_qualify_deadline,
+        takeover_replacement_min_budget,
     };
     use crate::client::lease::Deadline;
     use se_types::Detail;
@@ -610,40 +673,62 @@ mod tests {
     #[test]
     fn takeover_qualify_deadline_reserves_replacement_budget_and_refuses_short_deadlines() -> Check
     {
-        let full = Deadline::new(Duration::from_secs(30), Arc::new(AtomicBool::new(false)))?;
-        let capped = takeover_qualify_deadline("worker", &full)?;
-        let reserved = full.at().saturating_duration_since(capped.at());
-        assert!(
-            reserved >= TAKEOVER_REPLACEMENT_MIN_BUDGET - Duration::from_millis(50),
-            "expected at least {:?} reserved, got {:?}",
-            TAKEOVER_REPLACEMENT_MIN_BUDGET,
-            reserved
-        );
-        ensure_takeover_replacement_budget("worker", &full)?;
+        for (stop_grace_ms, expected_min, short_cases) in [
+            (
+                None,
+                Duration::from_secs(18),
+                [Duration::from_secs(12), Duration::from_secs(17)],
+            ),
+            (
+                Some(500),
+                Duration::from_millis(13_500),
+                [Duration::from_secs(8), Duration::from_secs(13)],
+            ),
+        ] {
+            assert_eq!(takeover_replacement_min_budget(stop_grace_ms), expected_min);
+            let full = Deadline::new(Duration::from_secs(30), Arc::new(AtomicBool::new(false)))?;
+            let capped = takeover_qualify_deadline("worker", stop_grace_ms, &full)?;
+            let reserved = full.at().saturating_duration_since(capped.at());
+            assert!(
+                reserved >= expected_min - Duration::from_millis(50),
+                "expected at least {expected_min:?} reserved, got {reserved:?}"
+            );
+            ensure_takeover_replacement_budget("worker", stop_grace_ms, &full)?;
 
-        for short in [Duration::from_secs(7), Duration::from_secs(11)] {
-            let deadline = Deadline::new(short, Arc::new(AtomicBool::new(false)))?;
-            let qualify_err = match takeover_qualify_deadline("worker", &deadline) {
-                Ok(_) => return Err(format!("short qualify {short:?} unexpectedly passed").into()),
-                Err(error) => error,
-            };
-            let replace_err = match ensure_takeover_replacement_budget("worker", &deadline) {
-                Ok(()) => {
-                    return Err(format!("short replacement {short:?} unexpectedly passed").into());
-                }
-                Err(error) => error,
-            };
-            for error in [qualify_err, replace_err] {
-                let Detail::LaunchFailed(detail) = error.body.detail() else {
-                    return Err(
-                        format!("expected LaunchFailed, got {:?}", error.body.detail()).into(),
+            for short in short_cases {
+                let deadline = Deadline::new(short, Arc::new(AtomicBool::new(false)))?;
+                let qualify_err =
+                    match takeover_qualify_deadline("worker", stop_grace_ms, &deadline) {
+                        Ok(_) => {
+                            return Err(
+                                format!("short qualify {short:?} unexpectedly passed").into()
+                            );
+                        }
+                        Err(error) => error,
+                    };
+                let replace_err =
+                    match ensure_takeover_replacement_budget("worker", stop_grace_ms, &deadline) {
+                        Ok(()) => {
+                            return Err(
+                                format!("short replacement {short:?} unexpectedly passed").into()
+                            );
+                        }
+                        Err(error) => error,
+                    };
+                for error in [qualify_err, replace_err] {
+                    let Detail::LaunchFailed(detail) = error.body.detail() else {
+                        return Err(format!(
+                            "expected LaunchFailed, got {:?}",
+                            error.body.detail()
+                        )
+                        .into());
+                    };
+                    assert!(
+                        detail.reason.contains("no process was stopped"),
+                        "{}",
+                        detail.reason
                     );
-                };
-                assert!(
-                    detail.reason.contains("no process was stopped"),
-                    "{}",
-                    detail.reason
-                );
+                }
             }
         }
         Ok(())

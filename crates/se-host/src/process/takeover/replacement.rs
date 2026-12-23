@@ -16,7 +16,11 @@ impl LaunchCoordinator {
         let mut checked = self.replan_launch(&plan, &admission, deadline).await?;
         checked.prepare_replacement(&plan, None, false)?;
         if reports.is_empty() {
-            ensure_takeover_replacement_budget(&plan.agent.name, deadline)?;
+            ensure_takeover_replacement_budget(
+                &plan.agent.name,
+                self.options.stop_grace_ms,
+                deadline,
+            )?;
         }
         let mut failures = Vec::new();
         let embedded = self
@@ -79,6 +83,7 @@ impl LaunchCoordinator {
                 ),
             ));
         }
+        let qualified_command = preflight.take_qualified_command(&self.live_configuration(), &next);
         next.prepare_replacement(&plan, preflight.fallback, report.new_conversation)
             .map_err(|failure| successor_failure(&report, failure))?;
         let successor_admission = next.successor_admission(admission);
@@ -88,6 +93,7 @@ impl LaunchCoordinator {
             deadline,
             LaunchHandoff {
                 images: preflight.images,
+                qualified_command,
                 takeover: Some((report.clone(), agent_guard)),
             },
             #[cfg(feature = "remote")]

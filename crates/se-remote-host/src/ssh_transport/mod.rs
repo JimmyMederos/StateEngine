@@ -111,8 +111,34 @@ impl Default for DeadlineEvidence {
     }
 }
 
+/// Whether an SSH command is an initial discovery probe or runs after discovery
+/// already proved the remote host reachable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeadlineContext {
+    InitialConnect,
+    PostDiscovery,
+}
+
 pub async fn command(destination: &str, command: String) -> Result<SshOutcome> {
-    run("ssh", destination, command, BOOTSTRAP_BOUND).await
+    run(
+        "ssh",
+        destination,
+        command,
+        BOOTSTRAP_BOUND,
+        DeadlineContext::PostDiscovery,
+    )
+    .await
+}
+
+pub async fn discover_command(destination: &str, command: String) -> Result<SshOutcome> {
+    run(
+        "ssh",
+        destination,
+        command,
+        BOOTSTRAP_BOUND,
+        DeadlineContext::InitialConnect,
+    )
+    .await
 }
 
 async fn run(
@@ -120,6 +146,7 @@ async fn run(
     destination: &str,
     command: String,
     bound: Duration,
+    context: DeadlineContext,
 ) -> Result<SshOutcome> {
     validate_destination(destination)?;
     let mut child = se_harness::child_io::spawn(
@@ -192,10 +219,12 @@ async fn run(
             // end) is a different failure than a running one; the refusal
             // says which.
             let refusal = match child.try_wait() {
-                Ok(Some(_status)) => deadline_refusal(&evidence, bound, "had already exited"),
+                Ok(Some(_status)) => {
+                    deadline_refusal(&evidence, bound, "had already exited", context)
+                }
                 _ => {
                     close(&mut child).await?;
-                    deadline_refusal(&evidence, bound, "was still running")
+                    deadline_refusal(&evidence, bound, "was still running", context)
                 }
             };
             match other {
@@ -279,7 +308,12 @@ impl<T: AsyncRead + Unpin> AsyncRead for Counting<T> {
 
 /// The deadline refusal: the bound, what each pipe carried and whether it
 /// had closed, and whether the client was still alive when it hit.
-fn deadline_refusal(ev: &Mutex<DeadlineEvidence>, bound: Duration, child_state: &str) -> SeError {
+fn deadline_refusal(
+    ev: &Mutex<DeadlineEvidence>,
+    bound: Duration,
+    child_state: &str,
+    context: DeadlineContext,
+) -> SeError {
     let (stdout, stdout_closed, stderr, stderr_closed) = ev
         .lock()
         .map(|seen| {
@@ -295,10 +329,13 @@ fn deadline_refusal(ev: &Mutex<DeadlineEvidence>, bound: Duration, child_state: 
         .unwrap_or((0, false, 0, false));
     let number = bound.as_secs();
     let unit = if number == 1 { "second" } else { "seconds" };
-    let next_step = if child_state == "was still running" && stdout == 0 {
-        "The remote machine may be powered off or unreachable; check that it is powered on and reachable, verify the saved SSH destination and machine name, then retry the bootstrap."
-    } else {
-        "Check the saved SSH destination and machine name, then retry the bootstrap."
+    let next_step = match context {
+        DeadlineContext::InitialConnect if child_state == "was still running" && stdout == 0 => {
+            "The remote machine may be powered off or unreachable; check that it is powered on and reachable, verify the saved SSH destination and machine name, then retry the bootstrap."
+        }
+        DeadlineContext::InitialConnect | DeadlineContext::PostDiscovery => {
+            "Check the saved SSH destination and machine name, then retry the bootstrap."
+        }
     };
     unavailable_with_next_step(
         &format!(
@@ -379,6 +416,7 @@ mod tests {
             "localhost",
             "uname -sm".into(),
             Duration::from_secs(10),
+            DeadlineContext::InitialConnect,
         )
         .await
         .unwrap();
@@ -409,9 +447,14 @@ mod tests {
             "localhost",
             "uname -sm".into(),
             Duration::from_secs(2),
+            DeadlineContext::InitialConnect,
         )
         .await
         .unwrap_err();
+        let next_step = match error.body.detail() {
+            Detail::ListenerUnavailable(detail) => detail.next_step.clone(),
+            other => panic!("expected listener-unavailable, got {other:?}"),
+        };
         let reason = deadline_reason(error);
         assert!(
             reason.contains("SSH bootstrap exceeded 2 seconds"),
@@ -429,6 +472,28 @@ mod tests {
             reason.contains("the client was still running at the deadline"),
             "{reason}"
         );
+        assert!(
+            next_step.contains("powered off or unreachable"),
+            "{next_step}"
+        );
+
+        let post = run(
+            program.to_str().unwrap(),
+            "localhost",
+            "se remote __accept".into(),
+            Duration::from_secs(2),
+            DeadlineContext::PostDiscovery,
+        )
+        .await
+        .unwrap_err();
+        let post_step = match post.body.detail() {
+            Detail::ListenerUnavailable(detail) => detail.next_step.clone(),
+            other => panic!("expected listener-unavailable, got {other:?}"),
+        };
+        assert!(
+            !post_step.contains("powered off or unreachable"),
+            "{post_step}"
+        );
         std::fs::remove_file(&program).ok();
     }
 
@@ -442,6 +507,7 @@ mod tests {
             "localhost",
             "uname -sm".into(),
             Duration::from_secs(2),
+            DeadlineContext::InitialConnect,
         )
         .await
         .unwrap_err();
@@ -471,6 +537,7 @@ mod tests {
             "localhost",
             "uname -sm".into(),
             Duration::from_secs(2),
+            DeadlineContext::InitialConnect,
         )
         .await
         .unwrap_err();
@@ -497,6 +564,7 @@ mod tests {
             "localhost",
             "uname -sm".into(),
             Duration::from_secs(5),
+            DeadlineContext::InitialConnect,
         )
         .await
         .unwrap_err();
@@ -515,6 +583,7 @@ mod tests {
             "localhost",
             "uname -sm".into(),
             Duration::from_secs(5),
+            DeadlineContext::InitialConnect,
         )
         .await
         .unwrap();
