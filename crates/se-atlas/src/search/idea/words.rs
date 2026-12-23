@@ -292,7 +292,7 @@ mod tests {
             assert!(stems.iter().all(|s| *s == stems[0]), "{group}: {stems:?}");
         }
         for (a, b) in [
-            ("state", "station"),
+            ("state", "status"),
             ("number", "numeric"),
             ("treat", "tree"),
         ] {

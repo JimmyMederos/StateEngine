@@ -166,12 +166,15 @@ impl<'t> Layers<'t> {
         self.last
     }
 
-    /// Text the lexer blanked is a comment when a comment mark opens it, and
-    /// otherwise a string, whose quotes may have been left in the code. With
-    /// no code in between, it goes on being what the word before it was.
+    /// Text the lexer blanked goes on being what the word before it was until
+    /// code comes in between. After code it is a comment when a comment mark
+    /// opens it, and otherwise a string, whose opening quote may show as code.
     fn hidden(&self, at: usize) -> Layer {
         let between = self.code.get(self.end..at).unwrap_or(&[]);
         let shown = between.iter().rposition(|byte| !byte.is_ascii_whitespace());
+        if shown.is_none() && self.last != Layer::Code {
+            return self.last;
+        }
         let opening = self.end + shown.map_or(0, |last| last + 1);
         let lead = self.raw.get(opening..at).unwrap_or("");
         let quoted = shown.is_some_and(|last| matches!(between[last], b'"' | b'\'' | b'`'))
@@ -181,10 +184,8 @@ impl<'t> Layers<'t> {
             .any(|mark| lead.trim_start().starts_with(mark));
         if marked && !quoted {
             Layer::Comment
-        } else if shown.is_some() || self.last == Layer::Code {
-            Layer::Text
         } else {
-            self.last
+            Layer::Text
         }
     }
 }
@@ -230,6 +231,8 @@ pub(super) struct Parts {
     pub name_words: usize,
     /// Marked as a test by an attribute.
     pub test: bool,
+    /// A function, or a value that is one: `const save = useCallback(() => ..`.
+    pub function: bool,
 }
 
 impl Parts {
@@ -311,6 +314,18 @@ impl<'t> Page<'t> {
         }
     }
 
+    /// Whether a named value is a function wrapped in a call, which its kind
+    /// does not say.
+    fn holds_function(&self, definition: &Definition) -> bool {
+        let first = (definition.line as usize).saturating_sub(1);
+        let last = (definition.end as usize).min(first + HEADER_LINES);
+        matches!(definition.kind, SymbolKind::Const | SymbolKind::Variable)
+            && self
+                .code
+                .get(self.start(first)..self.start(last))
+                .is_some_and(|code| code.contains("=>") || code.contains("function"))
+    }
+
     /// The first line of the comment and attributes above line `first`, and
     /// whether an attribute there marks a test.
     fn above(&self, first: usize) -> (usize, bool) {
@@ -367,11 +382,12 @@ impl<'t> Page<'t> {
         meanings: &Meanings,
         dictionary: &mut Dictionary,
     ) -> Parts {
-        let function = is_function(definition.kind);
         let first = (definition.line as usize).saturating_sub(1);
+        let function = is_function(definition.kind) || self.holds_function(definition);
         let (top, test) = self.above(first);
         let mut out = Parts {
             test,
+            function,
             ..Parts::default()
         };
         let mut names = Vec::new();
@@ -450,7 +466,7 @@ impl<'t> Page<'t> {
     }
 }
 
-pub(super) fn is_function(kind: SymbolKind) -> bool {
+fn is_function(kind: SymbolKind) -> bool {
     matches!(
         kind,
         SymbolKind::Function | SymbolKind::Method | SymbolKind::Test
