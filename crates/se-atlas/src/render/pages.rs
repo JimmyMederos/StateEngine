@@ -1,11 +1,13 @@
 //! Compact graph/history pages retain coverage and continuation labels.
+use super::reach::{View, reach};
+use super::rows::{Limits, Note, Row, list};
 use super::*;
 use se_types::Page;
 
 /// The longest agent name shown with a change, in bytes.
 const MAX_AUTHOR: usize = 64;
 
-fn record(value: &RecordHit) -> String {
+pub(super) fn record(value: &RecordHit) -> String {
     format!(
         "{:?} {} \"{}\"",
         value.pointer.kind,
@@ -65,7 +67,7 @@ fn finish(
     if output.is_empty() {
         output.push_str(none(complete));
     } else if !complete {
-        output.push_str("[partial; inspect coverage or narrow the query]\n");
+        output.push_str("[partial: more may exist than was read or listed]\n");
     }
     if let Some(next) = next {
         output.push_str(&more(next.as_str(), surface));
@@ -94,31 +96,30 @@ pub fn refs(
             return finish(output, &answer.index, true, None, fit);
         }
     };
+    let sites = |tied: bool| {
+        let sites = value.items().iter().filter_map(|hit| match hit {
+            ReferenceHit::Code(site) => Some(site),
+            ReferenceHit::Record(_) => None,
+        });
+        let sites = sites.filter(|site| (site.accuracy != Accuracy::NameOnly) == tied);
+        sites.map(row).collect::<Vec<_>>()
+    };
+    list(&mut output, &sites(true), Limits::ALL);
+    let loose = sites(false);
+    if !loose.is_empty() {
+        output.push_str(SAME_NAME);
+        list(&mut output, &loose, Limits::ALL);
+    }
     for hit in value.items() {
-        let line = match hit {
-            ReferenceHit::Code(site) => {
-                let mut text = format!(
-                    "{} {:?} {}",
-                    pointer(&site.site),
-                    site.kind,
-                    escape(&site.spelling),
-                );
-                if let Some(enclosing) = &site.enclosing_name {
-                    text.push_str(&format!(" · in {}", escape(enclosing)));
-                }
-                text.push_str(&format!(" · {:?}", site.accuracy));
-                text.push_str(&of(site.definition.as_ref()));
-                text
-            }
-            ReferenceHit::Record(hit) => record(hit),
-        };
-        output.push_str(&line);
-        output.push('\n');
+        if let ReferenceHit::Record(hit) = hit {
+            output.push_str(&record(hit));
+            output.push('\n');
+        }
     }
     finish(
         output,
         &answer.index,
-        value.window().complete(),
+        whole(value),
         value
             .next()
             .map(|c| c.as_str())
@@ -128,6 +129,43 @@ pub fn refs(
         fit,
     )
 }
+
+/// Over rows found by their name alone.
+pub(super) const SAME_NAME: &str = "maybe (the same name; nothing ties it to this definition):\n";
+
+/// Whether everything a page looked through was read: rows left for the next
+/// page are not missing.
+pub(super) fn whole<T>(page: &Page<T>) -> bool {
+    page.window().exit_code(false) == 0
+}
+
+const IMPORTS: [&str; 8] = [
+    "import ", "from ", "use ", "pub ", "mod ", "export ", "#include", "pub(",
+];
+
+pub(super) fn row(site: &Reference) -> Row<'_> {
+    Row {
+        path: site.site.path.as_str(),
+        line: site.site.span.map(|span| span.start.line),
+        within: site.enclosing_name.as_deref(),
+        // Most languages' own import lines say what they are.
+        tag: match site.kind {
+            _ if IMPORTS.iter().any(|word| site.spelling.starts_with(word)) => "",
+            ReferenceKind::Import => "import: ",
+            ReferenceKind::Export => "re-export: ",
+            ReferenceKind::Call | ReferenceKind::TypeUse | ReferenceKind::ValueUse => "",
+        },
+        text: &site.spelling,
+        note: Note {
+            of: site.definition.as_ref().map(|path| path.as_str()),
+            stale: match site.site.freshness {
+                SnapshotFreshness::Current => None,
+                state @ (SnapshotFreshness::Stale | SnapshotFreshness::Unknown) => Some(state),
+            },
+            import: None,
+        },
+    }
+}
 /// Which definition a row reaches, when the target names several.
 fn of(definition: Option<&RelativePath>) -> String {
     definition.map_or_else(String::new, |path| {
@@ -135,15 +173,14 @@ fn of(definition: Option<&RelativePath>) -> String {
     })
 }
 pub fn impact(answer: &Answer<Read<Impact>>, max: usize, surface: Surface) -> AtlasResult<String> {
-    impact_page(answer, max, surface, true)
+    impact_page(answer, max, surface, None)
 }
-/// `targeted` is false when a diff changed nothing, so no target was walked,
-/// or changed a test itself, so an empty test list would read as untested.
+/// One target's whole page, or with `view` what a diff reaches.
 pub(super) fn impact_page(
     answer: &Answer<Read<Impact>>,
     max: usize,
     surface: Surface,
-    targeted: bool,
+    view: Option<&View<'_>>,
 ) -> AtlasResult<String> {
     let fit = Fit { max, surface };
     let mut output = String::new();
@@ -154,6 +191,32 @@ pub(super) fn impact_page(
             return finish(output, &answer.index, true, None, fit);
         }
     };
+    output.push_str(&match view {
+        Some(view) => reach(answer, value, view, surface),
+        None => target_reach(answer, value),
+    });
+    if value.omitted_frontier > 0 {
+        let floor = if value.frontier_count_complete {
+            ""
+        } else {
+            " or more"
+        };
+        output.push_str(&format!(
+            "[{}{floor} files past the list limit]\n",
+            value.omitted_frontier
+        ));
+    }
+    finish(
+        output,
+        &answer.index,
+        value.complete,
+        value.next.as_ref(),
+        fit,
+    )
+}
+/// Everything one target reaches, each with the way it is reached.
+fn target_reach(answer: &Answer<Read<Impact>>, value: &Impact) -> String {
+    let mut output = String::new();
     for (heading, wanted) in [
         ("callers:", Some(DependentRelation::Caller)),
         ("dependents:", None),
@@ -191,31 +254,17 @@ pub(super) fn impact_page(
         output.push_str(&record(hit));
         output.push('\n');
     }
-    if !value.frontier_count_complete {
-        output.push_str("[additional frontier count unknown]\n");
-    } else if value.omitted_frontier > 0 {
-        output.push_str(&format!(
-            "[{} frontier nodes omitted]\n",
-            value.omitted_frontier
-        ));
-    }
     // A complete walk that reached no test says so: checked and empty is a
     // fact, distinct from a walk cut short, which stays marked partial.
-    if targeted && value.tests.is_empty() && covered(answer, value) {
+    if value.tests.is_empty() && covered(answer, value) {
         output.push_str("tests: none reach this target\n");
     }
-    finish(
-        output,
-        &answer.index,
-        value.complete,
-        value.next.as_ref(),
-        fit,
-    )
+    output
 }
 /// Classify a dependent row: checked symbol relations keep their variant,
 /// while unchecked whole-file dependents stay `None` unless a hop is
 /// name-only.
-fn dependent_relation(dependent: &Dependent) -> Option<DependentRelation> {
+pub(super) fn dependent_relation(dependent: &Dependent) -> Option<DependentRelation> {
     dependent.relation.or_else(|| {
         dependent
             .has_name_only_hop()
@@ -259,7 +308,7 @@ fn render_dependent(
 
 /// Whether an impact answer walked everything it could reach, in one
 /// snapshot of an index that holds every file.
-fn covered(answer: &Answer<Read<Impact>>, value: &Impact) -> bool {
+pub(super) fn covered(answer: &Answer<Read<Impact>>, value: &Impact) -> bool {
     value.complete
         && value.frontier_count_complete
         && value.omitted_frontier == 0
@@ -276,10 +325,15 @@ fn covered(answer: &Answer<Read<Impact>>, value: &Impact) -> bool {
 /// Fitted for the CLI, whose hints are the longer spelling, so it fits
 /// either surface.
 pub fn fit_impact(answer: &mut Answer<Read<Impact>>, max: usize) {
+    fit_view(answer, max, None);
+}
+/// [`fit_impact`] for a page read as `view`.
+pub(super) fn fit_view(answer: &mut Answer<Read<Impact>>, max: usize, view: Option<&View<'_>>) {
     let Read::Present { value } = &answer.data else {
         return;
     };
-    if impact(answer, max, Surface::Cli).is_ok() {
+    let fits = |answer: &_| impact_page(answer, max, Surface::Cli, view).is_ok();
+    if fits(answer) {
         return;
     }
     let trimmed = |count: usize| {
@@ -289,9 +343,7 @@ pub fn fit_impact(answer: &mut Answer<Read<Impact>>, max: usize) {
         }
         answer
     };
-    let count = fewest_dropped(impact_rows(value), |count| {
-        impact(&trimmed(count), max, Surface::Cli).is_ok()
-    });
+    let count = fewest_dropped(impact_rows(value), |count| fits(&trimmed(count)));
     *answer = trimmed(count);
 }
 /// The rows an impact fitter may drop: tests, dependents and records.
@@ -346,33 +398,13 @@ pub fn changes(
         }
     };
     let now = crate::index::store::now_unix_ms();
-    for change in value.items() {
-        match change {
-            CodeChange::Edit(edit) => {
-                let author = author(edit, now);
-                output.push_str(&format!(
-                    "{} {:?} · {author}{}\n",
-                    pointer(&edit.pointer),
-                    edit.kind,
-                    if edit.baseline_reset {
-                        " · baseline reset"
-                    } else {
-                        ""
-                    }
-                ));
-            }
-            CodeChange::Bulk(bulk) => output.push_str(&format!(
-                "repository activity: {} files · {:?}{}\n",
-                bulk.files,
-                bulk.reason,
-                if bulk.complete { "" } else { " · incomplete" }
-            )),
-        }
+    for item in value.items() {
+        output.push_str(&change(item, now));
     }
     finish(
         output,
         &answer.index,
-        value.window().complete(),
+        whole(value),
         value
             .next()
             .map(|c| c.as_str())
@@ -381,6 +413,28 @@ pub fn changes(
             .as_ref(),
         fit,
     )
+}
+/// One observed change on its own line.
+pub(super) fn change(change: &CodeChange, now: i64) -> String {
+    match change {
+        CodeChange::Edit(edit) => format!(
+            "{} {:?} · {}{}\n",
+            pointer(&edit.pointer),
+            edit.kind,
+            author(edit, now),
+            if edit.baseline_reset {
+                " · baseline reset"
+            } else {
+                ""
+            }
+        ),
+        CodeChange::Bulk(bulk) => format!(
+            "repository activity: {} files · {:?}{}\n",
+            bulk.files,
+            bulk.reason,
+            if bulk.complete { "" } else { " · incomplete" }
+        ),
+    }
 }
 /// `edited by NAME 6m ago`, or that no single agent is known to have edited.
 fn author(edit: &CodeEdit, now_unix_ms: i64) -> String {
@@ -423,20 +477,7 @@ pub fn outline(
             return finish(output, &answer.index, true, None, fit);
         }
     };
-    output.push_str(&format!(
-        "{} · {}\n",
-        pointer(&value.file),
-        coverage(&value.coverage)
-    ));
-    for symbol in &value.symbols {
-        output.push_str(&format!(
-            "{} {:?} {}{}\n",
-            location(&value.file.path, Some(symbol.span)),
-            symbol.kind,
-            escape(&symbol.name),
-            members::inline(symbol)
-        ));
-    }
+    output.push_str(&declarations(value, usize::MAX));
     for hit in &value.records {
         output.push_str(&record(hit));
         output.push('\n');
@@ -448,4 +489,24 @@ pub fn outline(
         value.next.as_ref(),
         fit,
     )
+}
+
+/// A file's first `most` declarations under its path, and its coverage when
+/// that is not simply whole.
+pub(super) fn declarations(value: &Outline, most: usize) -> String {
+    let mut output = pointer(&value.file);
+    if !matches!(value.coverage, FileCoverage::Indexed) {
+        output.push_str(&format!(" · {}", coverage(&value.coverage)));
+    }
+    output.push('\n');
+    for symbol in value.symbols.iter().take(most) {
+        output.push_str(&format!(
+            "  L{} {:?} {}{}\n",
+            extent(symbol.span),
+            symbol.kind,
+            escape(&symbol.name),
+            members::inline(symbol)
+        ));
+    }
+    output
 }

@@ -612,6 +612,14 @@ fn a_missing_member_suggests_its_own_types() -> TestResult {
     Ok(())
 }
 
+/// A macro that makes an enum from a table of names and messages.
+const CODES: &str = r#"
+macro_rules! codes {
+    ($($name:ident => $text:literal),*) => { pub enum Code { $($name),* } };
+}
+codes! { Deadline => "compute the deadline first", Other => "" }
+"#;
+
 /// One word of a description names many fields; listed as definitions they
 /// would push the declarations it describes off the page.
 #[test]
@@ -627,6 +635,7 @@ fn a_description_lists_declarations_and_a_name_lists_its_field() -> TestResult {
                 "src/clock.rs",
                 "pub fn deadline(now: u64) -> u64 {\n    now\n}\n",
             ),
+            ("src/codes.rs", CODES),
         ],
     )?;
     let kinds = |query: &str| -> Result<Vec<SymbolKind>, Box<dyn std::error::Error>> {
@@ -637,10 +646,11 @@ fn a_description_lists_declarations_and_a_name_lists_its_field() -> TestResult {
             .filter_map(|hit| hit.symbol_kind)
             .collect())
     };
-    assert_eq!(
-        kinds("deadline")?,
-        [SymbolKind::Function, SymbolKind::Field]
-    );
+    let named = kinds("deadline")?;
+    assert_eq!(named.first(), Some(&SymbolKind::Function), "{named:?}");
+    for member in [SymbolKind::Field, SymbolKind::Variant] {
+        assert!(named.contains(&member), "{named:?}");
+    }
     assert_eq!(kinds("compute the deadline")?, [SymbolKind::Function]);
     Ok(())
 }

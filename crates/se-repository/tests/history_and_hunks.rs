@@ -220,6 +220,13 @@ fn both_readers_report_the_same_changed_lines() -> Check {
             assert!(found.paths.iter().any(|path| path == whole), "{found:?}");
             assert!(!found.hunks.contains_key(whole), "{whole} has no lines");
         }
+        // What a deleted file held is still known, and what is new is named.
+        let deleted: Vec<_> = found.deleted.iter().collect();
+        assert_eq!(
+            deleted,
+            [(&"gone.rs".to_owned(), &base.as_bytes().to_vec())]
+        );
+        assert!(found.added.iter().eq(["new.rs"]), "{found:?}");
     }
     assert_eq!(library.hunks, command_line.hunks);
     Ok(())

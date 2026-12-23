@@ -7,7 +7,7 @@
 use crate::index::{
     Result,
     extract::{
-        SymbolKind,
+        Symbol, SymbolKind,
         rust::macros::{CallArg, Makes, made_by, makes_of},
     },
 };
@@ -71,6 +71,23 @@ impl Judge {
             None => Verdict::Uses,
         })
     }
+}
+
+/// The kind of a freshly extracted `symbol` of `path`, or `None` for a name a
+/// macro call only uses, or may only use.
+pub(crate) fn settled_symbol(
+    judge: &mut Judge,
+    conn: &Connection,
+    path: &str,
+    symbol: &Symbol,
+) -> Result<Option<SymbolKind>> {
+    let Some(arg) = symbol.made else {
+        return Ok(Some(symbol.kind));
+    };
+    Ok(match judge.verdict(conn, path, &symbol.sig, arg)? {
+        Verdict::Declares { kind, .. } => Some(kind),
+        Verdict::Uses | Verdict::Unknown => None,
+    })
 }
 
 /// The kind of the symbol stored as `(kind, sig, accuracy)` in `path`, or

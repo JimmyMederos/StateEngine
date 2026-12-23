@@ -1,12 +1,12 @@
-//! A packet's nearby declarations never claim more than the outline holds: a
-//! cut or partly indexed file is not "no other declarations", and a list that
-//! stopped above the definition is not its neighbourhood.
+//! A packet counts what else a definition's file declares and never claims
+//! more than the outline holds: a cut outline is a floor, and a partly indexed
+//! file keeps its coverage label.
 use se_atlas::render::{self, InspectSections, Surface};
 use se_types::{ProjectId, Read, code::*};
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
-const NONE: &str = "no other declarations in this file";
+const MORE: &str = "in this file";
 
 fn symbol(line: u32, end: u32) -> OutlineSymbol {
     let at = |line| Position {
@@ -63,6 +63,8 @@ fn packet(value: Outline, lines: (u32, u32), surface: Surface) -> Outcome<String
         path: RelativePath::new("src/lib.rs")?,
         lines,
         sig: None,
+        container: None,
+        uses: None,
     };
     let answer = Answer {
         index: index.clone(),
@@ -85,25 +87,38 @@ fn packet(value: Outline, lines: (u32, u32), surface: Surface) -> Outcome<String
         impact: Some(&impact),
         changes: None,
     };
-    Ok(render::inspect("", &sections, 8192, [2048; 4], surface)?)
+    Ok(render::inspect("", &sections, 8192, surface)?)
 }
 
 #[test]
-fn only_a_whole_outline_says_there_are_no_other_declarations() -> Outcome<()> {
-    let whole = packet(outline(vec![symbol(5, 9)])?, (5, 9), Surface::Tool)?;
-    assert!(whole.contains(NONE), "{whole}");
+fn other_declarations_are_counted_and_a_cut_outline_is_a_floor() -> Outcome<()> {
+    // The definition and what stands inside it are not its neighbours.
+    let own = || vec![symbol(5, 9), symbol(6, 7)];
+    let alone = packet(outline(own())?, (5, 9), Surface::Tool)?;
+    assert!(!alone.contains(MORE), "{alone}");
 
-    let mut cut = outline(vec![symbol(5, 9)])?;
+    let mut symbols = own();
+    symbols.push(symbol(20, 22));
+    let one = packet(outline(symbols.clone())?, (5, 9), Surface::Cli)?;
+    let said = "1 more declaration in this file (--section outline)";
+    assert!(one.contains(said), "{one}");
+    assert!(!one.contains("decl_"), "{one}");
+    symbols.push(symbol(30, 32));
+    let two = packet(outline(symbols.clone())?, (5, 9), Surface::Tool)?;
+    let said = "2 more declarations in this file (section \"outline\")";
+    assert!(two.contains(said), "{two}");
+
+    let mut cut = outline(symbols.clone())?;
     cut.complete = false;
-    let cut = packet(cut, (5, 9), Surface::Tool)?;
-    assert!(!cut.contains(NONE), "{cut}");
-    assert!(cut.contains("section \"outline\""), "{cut}");
-
-    let mut paged = outline(vec![symbol(5, 9)])?;
+    let mut paged = outline(symbols)?;
     paged.next = Some(AtlasCursor::new("o1")?);
-    let paged = packet(paged, (5, 9), Surface::Cli)?;
-    assert!(!paged.contains(NONE), "{paged}");
-    assert!(paged.contains("--section outline"), "{paged}");
+    let mut unseen = outline(own())?;
+    unseen.complete = false;
+    for (value, said) in [(cut, "2+ more"), (paged, "2+ more"), (unseen, "0+ more")] {
+        let text = packet(value, (5, 9), Surface::Cli)?;
+        assert!(text.contains(said), "{text}");
+        assert!(text.contains("--section outline"), "{text}");
+    }
     Ok(())
 }
 
@@ -137,49 +152,7 @@ fn a_file_not_wholly_indexed_keeps_its_coverage_label() -> Outcome<()> {
         let mut value = outline(vec![symbol(5, 9)])?;
         value.coverage = coverage;
         let text = packet(value, (5, 9), Surface::Tool)?;
-        assert!(text.contains(&format!("src/lib.rs · {label}")), "{text}");
-        assert!(!text.contains(NONE), "{text}");
+        assert!(text.contains(&format!("file {label}")), "{text}");
     }
-    Ok(())
-}
-
-#[test]
-fn a_list_cut_short_above_the_definition_is_not_its_neighbourhood() -> Outcome<()> {
-    // The last listed one may even enclose the definition.
-    for last in [symbol(30, 35), symbol(30, 900)] {
-        let mut value = outline(vec![symbol(10, 12), symbol(20, 22), last])?;
-        value.complete = false;
-        for (surface, hint) in [
-            (Surface::Cli, "--section outline"),
-            (Surface::Tool, "section \"outline\""),
-        ] {
-            let text = packet(value.clone(), (400, 410), surface)?;
-            assert!(!text.contains("# nearby declarations"), "{text}");
-            assert!(!text.contains("decl_"), "{text}");
-            assert!(text.contains("cut short before line 400"), "{text}");
-            assert!(text.contains(hint), "{text}");
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn a_long_outline_is_trimmed_around_the_definition() -> Outcome<()> {
-    let mut symbols: Vec<_> = (1..=200).map(|n| symbol(n * 10, n * 10 + 5)).collect();
-    // The definition's own members never crowd out what follows it.
-    symbols.splice(150..150, (1501..1505).map(|line| symbol(line, line)));
-    let mut value = outline(symbols)?;
-    render::keep_nearby(&mut value, (1500, 1505), 9);
-    assert!(!value.complete && value.symbols.len() <= 9, "{value:?}");
-    let text = packet(value, (1500, 1505), Surface::Tool)?;
-    assert!(text.contains("# nearby declarations"), "{text}");
-    for near in [1470, 1480, 1490, 1510, 1520, 1530] {
-        assert!(text.contains(&format!("decl_{near}\n")), "{near}: {text}");
-    }
-    assert!(!text.contains("decl_1460\n"), "{text}");
-
-    let mut short = outline(vec![symbol(1, 2), symbol(5, 9)])?;
-    render::keep_nearby(&mut short, (5, 9), 9);
-    assert!(short.complete && short.symbols.len() == 2);
     Ok(())
 }

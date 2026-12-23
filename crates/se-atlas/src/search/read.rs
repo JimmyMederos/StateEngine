@@ -152,9 +152,12 @@ impl Reads<'_> {
     }
 }
 
+/// The lines that declare something: not a member's, nor one that only a macro
+/// call names, whose text is often a row of a long table.
 fn symbol_lines(conn: &Connection, file: i64) -> Result<HashSet<u32>> {
     let mut select = conn.prepare_cached(&format!(
-        "SELECT line FROM sym WHERE file=?1 AND COALESCE(kind, 0) NOT IN {MEMBER_KINDS}"
+        "SELECT line FROM sym WHERE file=?1 AND COALESCE(kind, 0) NOT IN {MEMBER_KINDS}
+           AND COALESCE(accuracy, 0) < 16"
     ))?;
     let lines = select.query_map([file], |row| row.get::<_, i64>(0))?;
     let mut out = HashSet::new();

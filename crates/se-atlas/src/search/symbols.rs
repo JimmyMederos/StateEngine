@@ -129,7 +129,7 @@ pub(crate) fn token_hits(
             let Some(row) = rows.admitted(file, scope)? else {
                 continue;
             };
-            if !settle(&mut judge, conn, &row.path, &mut symbol)? {
+            if !settle(&mut judge, conn, &row.path, &mut symbol)? || !(whole || declares(&symbol)) {
                 continue;
             }
             let mut candidate = candidate(plan, &row, symbol, file);

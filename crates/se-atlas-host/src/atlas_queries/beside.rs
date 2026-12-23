@@ -77,12 +77,21 @@ pub(super) fn fit(found: &mut AtlasImpactOutput, compact: Option<usize>, max: us
         while size(&scope.symbols) > max / 4 && scope.symbols.pop().is_some() {
             scope.more = true;
         }
+        let all = uses(scope);
+        let names = |count: usize| {
+            let mut scope = scope.clone();
+            drop_uses(&mut scope, count);
+            scope
+        };
+        let count = render::fewest_dropped(all, |count| size(&names(count).names) <= max / 2);
+        drop_uses(scope, count);
     }
     trim(found, max);
 }
 
 /// Drop the last companions and other agents' edits, then tests, dependents
-/// and records, then what the diff changed, and last its paths, until the
+/// and records, then the uses of changed names, then what the diff changed,
+/// and last its paths, until the
 /// whole JSON answer fits `max` bytes. Each dropped row counts as omitted; a
 /// dropped path or symbol leaves `more` set. The fewest dropped entries are found by bisection, so the
 /// answer is measured a logarithmic number of times however many it holds.
@@ -113,6 +122,9 @@ fn trim(found: &mut AtlasImpactOutput, max: usize) {
         if let Some(scope) = &mut found.diff {
             let kept = left;
             drop_last(&mut scope.changed_tests, &mut left);
+            let dropped = uses(scope).min(left);
+            drop_uses(scope, dropped);
+            left -= dropped;
             drop_last(&mut scope.removed, &mut left);
             drop_last(&mut scope.symbols, &mut left);
             drop_last(&mut scope.paths, &mut left);
@@ -127,12 +139,36 @@ fn trim(found: &mut AtlasImpactOutput, max: usize) {
     let scope = found.diff.as_ref().map_or(0, |scope| {
         scope.edits.len()
             + scope.changed_tests.len()
+            + uses(scope)
             + scope.removed.len()
             + scope.symbols.len()
             + scope.paths.len()
     });
     let count = render::fewest_dropped(rows + beside + scope, |count| size(&trimmed(count)) <= max);
     *found = trimmed(count);
+}
+
+/// Every listed use of a changed name, and the name itself.
+fn uses(scope: &DiffScope) -> usize {
+    let names = scope.names.iter();
+    names.map(|name| name.uses.len() + 1).sum()
+}
+
+/// Drop the last `count` of [`uses`]: the last name's uses, then the name.
+/// Its totals still count a dropped use, and `more_names` a dropped name.
+fn drop_uses(scope: &mut DiffScope, mut count: usize) {
+    while count > 0
+        && let Some(name) = scope.names.last_mut()
+    {
+        let dropped = name.uses.len().min(count);
+        name.uses.truncate(name.uses.len() - dropped);
+        count -= dropped;
+        if count > 0 {
+            scope.names.pop();
+            scope.more_names = true;
+            count -= 1;
+        }
+    }
 }
 
 /// Drop up to `left` entries from the end, counting them off it.
