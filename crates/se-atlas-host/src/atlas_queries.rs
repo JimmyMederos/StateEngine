@@ -254,7 +254,8 @@ pub fn execute(
 ) -> AtlasResult<se_core::ops::AnyOutput> {
     use se_core::ops::{
         AtlasChangesOutput, AtlasCoverageOutput, AtlasFindOutput, AtlasImpactOutput,
-        AtlasMapOutput, AtlasOutlineOutput, AtlasRead, AtlasRefsOutput, ImpactPlan,
+        AtlasMapOutput, AtlasOutlineOutput, AtlasRead, AtlasRefsOutput, AtlasTraceOutput,
+        ImpactPlan,
     };
     Ok(match request {
         AtlasRead::Find(input) => AtlasFindOutput {
@@ -300,6 +301,10 @@ pub fn execute(
         .into(),
         AtlasRead::Map(input) => AtlasMapOutput {
             answer: repo_map(engine, input.options.byte_budget)?,
+        }
+        .into(),
+        AtlasRead::Trace(input) => AtlasTraceOutput {
+            answer: engine.trace(&input.query()?)?,
         }
         .into(),
         AtlasRead::Coverage(input) => AtlasCoverageOutput {
@@ -349,6 +354,7 @@ fn note(output: &mut se_core::ops::AnyOutput, reason: CoverageReason) {
         AnyOutput::AtlasChanges(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasOutline(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasMap(v) => v.value.answer.index.note(reason),
+        AnyOutput::AtlasTrace(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasCoverage(v) => v.value.answer.index.note(reason),
         _ => (),
     }
@@ -451,6 +457,10 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
         }
         .into(),
         AtlasRead::Map(_) => AtlasMapOutput {
+            answer: answer(index),
+        }
+        .into(),
+        AtlasRead::Trace(_) => AtlasTraceOutput {
             answer: answer(index),
         }
         .into(),
