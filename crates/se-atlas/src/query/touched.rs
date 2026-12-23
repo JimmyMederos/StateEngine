@@ -388,6 +388,23 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_in_a_table_language_is_read_past_blank_lines() {
+        let base = "require 'json'\n\ndef load(path)\n  path\nend\n\ndef keep\n  1\nend\n";
+        let current = base.replace("  path\n", "  path.strip\n");
+        let found = touched(&Edit {
+            path: "lib/a.rb",
+            base: base.as_bytes(),
+            current: current.as_bytes(),
+            removed: &[(4, 4)],
+            added: &[(4, 4)],
+        });
+        let names: Vec<String> = found
+            .map(|found| found.symbols.into_iter().map(|s| s.name).collect())
+            .unwrap_or_default();
+        assert_eq!(names, ["load"]);
+    }
+
+    #[test]
     fn a_renamed_symbol_is_gone_and_a_changed_inline_test_is_a_test()
     -> std::result::Result<(), String> {
         let read = |current: &str, line: u32| {
