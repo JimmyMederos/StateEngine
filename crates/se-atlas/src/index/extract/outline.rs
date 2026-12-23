@@ -141,8 +141,8 @@ struct BraceScan<'a, 'b> {
     call: Option<(usize, usize)>,
     /// The TypeScript object type just closed, which a `|` or `&` extends.
     union: Option<Unfinished>,
-    /// The C `typedef struct {...}` just closed, whose names come next.
-    typedef: Option<Option<usize>>,
+    /// What the names after the C type just closed declare, and its symbol.
+    trailing: Option<(c_family::Trailing, Option<usize>)>,
 }
 
 impl<'a, 'b> BraceScan<'a, 'b> {
@@ -168,7 +168,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             group: None,
             call: None,
             union: None,
-            typedef: None,
+            trailing: None,
         }
     }
 
@@ -355,6 +355,11 @@ impl<'a, 'b> BraceScan<'a, 'b> {
         let range = self.header(i);
         let header = self.masked.get(range.0..range.1).unwrap_or("");
         let saved_paren = self.paren;
+        if let Some(trailing) = self.trailing.take().filter(|_| header.ends_with('=')) {
+            // `struct Node {...} root = {`.
+            self.name_trailing(trailing, range);
+        }
+        let header = self.masked.get(range.0..range.1).unwrap_or("");
         let pattern = self.javascript() && js_ts::members::opens_pattern(header);
         if self.paren == 0 && (pattern || self.in_type_list(i)) {
             // Its members are types or bound names: read them as if inside
@@ -368,11 +373,9 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             None if outer.is_none() => (self.block_symbol(range, i), range.0),
             None => (None, range.0),
         };
-        let kind = symbol.and_then(|index| self.kind_of(index)).or_else(|| {
-            let grammar = matches!(self.grammar, Grammar::C | Grammar::Cpp);
-            (grammar && self.scope(false).outer() && c_family::groups_declarations(header))
-                .then_some(SymbolKind::Namespace)
-        });
+        let kind = self
+            .unnamed_kind(header)
+            .or_else(|| symbol.and_then(|index| self.kind_of(index)));
         if self.javascript()
             && kind == Some(SymbolKind::Class)
             && let Some(symbol) = symbol
@@ -409,27 +412,44 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             .filter(|_| header.starts_with(['|', '&']) && header.ends_with(['|', '&']))
     }
 
+    fn c_family(&self) -> bool {
+        matches!(self.grammar, Grammar::C | Grammar::Cpp)
+    }
+
+    /// What a C or C++ block with no name of its own holds: more declarations
+    /// of the scope around it, or the fields of a type around or after it.
+    fn unnamed_kind(&self, header: &str) -> Option<SymbolKind> {
+        if !self.c_family() {
+            return None;
+        }
+        let scope = self.scope(false);
+        let fields = (scope.outer() || scope.in_type()) && c_family::anonymous_block(header);
+        let groups = scope.outer() && c_family::groups_declarations(header);
+        fields
+            .then_some(SymbolKind::Struct)
+            .or_else(|| groups.then_some(SymbolKind::Namespace))
+    }
+
     fn block_symbol(&mut self, range: (usize, usize), i: usize) -> Option<usize> {
         if let Some(symbol) = self.classify_header(range, false) {
             return Some(symbol);
         }
         let header = self.masked.get(range.0..range.1)?;
-        if !matches!(self.grammar, Grammar::C | Grammar::Cpp) || !self.stack.is_empty() {
+        if !self.c_family() || !self.scope(false).outer() {
             return None;
         }
         let decl = c_family::anonymous_typedef(header, self.masked, i)?;
-        self.builder.open(decl, range, None)
+        let parent = self.enclosing_symbol();
+        let index = self.builder.open(decl, range, parent)?;
+        self.builder.show_name(index);
+        Some(index)
     }
 
     fn block_entries(&self, header: &str, kind: Option<SymbolKind>) -> Option<SymbolKind> {
         match kind {
             Some(kind) if self.javascript() && !js_ts::members::holds_entries(header, kind) => None,
             Some(kind) => entries_of(self.grammar, kind),
-            None if matches!(self.grammar, Grammar::C | Grammar::Cpp)
-                && c_family::anonymous_enum(header) =>
-            {
-                Some(SymbolKind::Const)
-            }
+            None if self.c_family() && c_family::anonymous_enum(header) => Some(SymbolKind::Const),
             None => None,
         }
     }
@@ -452,6 +472,9 @@ impl<'a, 'b> BraceScan<'a, 'b> {
         if let Some(index) = frame.symbol {
             self.builder.close(index, (frame.start, i + 1));
             self.after_type(index, &frame, i);
+        }
+        if self.c_family() {
+            self.trailing = self.names_after(&frame);
         }
         if frame.call {
             self.macro_call(frame.start, frame.open, i);
@@ -484,33 +507,65 @@ impl<'a, 'b> BraceScan<'a, 'b> {
                     start: frame.start,
                 });
             }
-            (Grammar::C | Grammar::Cpp, _) => {
-                let header = self.masked.get(frame.start..frame.open).unwrap_or("");
-                self.typedef = keyword(header, "typedef").map(|_| Some(index));
-            }
             _ => {}
         }
     }
 
+    /// What the names between the block just closed and its `;` declare.
+    fn names_after(&self, frame: &Frame) -> Option<(c_family::Trailing, Option<usize>)> {
+        use c_family::Trailing::{Typedef, Value};
+        let header = self.masked.get(frame.start..frame.open).unwrap_or("");
+        if frame.outer.is_some() || header.trim_end().ends_with(['=', ')']) {
+            return None;
+        }
+        let scope = self.scope(true);
+        let kind = frame.kind.or(frame.entries)?;
+        let what = match kind {
+            _ if keyword(header, "typedef").is_some() => Typedef,
+            SymbolKind::Struct | SymbolKind::Class | SymbolKind::Enum | SymbolKind::Const => {
+                match (scope.in_type(), scope.outer()) {
+                    (true, _) => Value(SymbolKind::Field),
+                    (false, true) => Value(SymbolKind::Variable),
+                    (false, false) => return None,
+                }
+            }
+            _ => return None,
+        };
+        Some((what, frame.symbol))
+    }
+
     fn statement(&mut self, i: usize) {
         let range = self.header(i);
-        let header = self.masked.get(range.0..range.1).unwrap_or("");
+        let trailing = self.trailing.take();
         if self.finish(i) || range.0 >= range.1 {
             self.reset(i + 1);
             return;
         }
         self.union = None;
-        if let Some(named) = self.typedef.take() {
-            let known = named.and_then(|index| self.builder.symbols.get(index));
-            let known = known.map(|symbol| symbol.name.clone());
-            for decl in c_family::typedef_names(header, known.as_deref()) {
-                self.builder.open(decl, range, None);
-            }
+        if let Some(trailing) = trailing {
+            self.name_trailing(trailing, range);
         } else if let Some(index) = self.classify_header(range, true) {
             self.builder.close(index, (range.0, i + 1));
             self.literal_fields(index, range);
         }
         self.reset(i + 1);
+    }
+
+    /// Record the names after a C type's block, which `range` holds.
+    fn name_trailing(
+        &mut self,
+        (what, symbol): (c_family::Trailing, Option<usize>),
+        range: (usize, usize),
+    ) {
+        let header = self.masked.get(range.0..range.1).unwrap_or("");
+        let known = symbol.and_then(|index| self.builder.symbols.get(index));
+        let known = known.map(|symbol| symbol.name.clone());
+        let parent = self.enclosing_symbol();
+        for decl in c_family::trailing_names(header, what, known.as_deref()) {
+            if let Some(index) = self.builder.open(decl, range, parent) {
+                self.builder.close(index, (range.0, range.1 + 1));
+            }
+        }
     }
 
     /// Close the declaration whose header was cut off, if one is open.

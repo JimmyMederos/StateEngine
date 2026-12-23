@@ -3,7 +3,7 @@
 //! member, and references tell a member's uses from words spelled like it.
 mod support;
 
-use se_atlas::index::extract::{SymbolKind, extract};
+use se_atlas::index::extract::{SymbolKind, display_name, extract};
 use se_atlas::query::{
     Answer, Resolved, SymbolRef, Target,
     impact::{CallerVia, ImpactRequest, impact_with_source},
@@ -389,6 +389,69 @@ const val LIMIT = 3
             "variant Color.RED:4",
             "variant Color.GREEN:4",
             "const LIMIT:5",
+        ]
+    );
+}
+
+#[test]
+fn a_type_named_after_its_block_keeps_its_spelling() {
+    let text = "typedef struct { int e; } ExtName;\nstatic struct { int e; } theConfig;\n";
+    let found = extract("c/names.h", text.as_bytes(), false).symbols;
+    let shown = |line: u32| {
+        let named = found.iter().find(|symbol| symbol.line == line);
+        named.map(|symbol| display_name(Some(&symbol.sig), &symbol.name.to_lowercase()))
+    };
+    assert_eq!(shown(1).as_deref(), Some("ExtName"));
+    assert_eq!(shown(2).as_deref(), Some("theConfig"));
+}
+
+/// An attribute, an export macro or a function's return type is not the type
+/// a header defines, and an unnamed block's fields belong to what holds it.
+#[test]
+fn c_type_headers_name_what_they_define() {
+    let text = "\
+class LLVM_ABI Module final : public Base { int depth; };
+struct __attribute__((packed)) Header { int kind; } PACKED;
+struct Node *make_node(void) { return 0; }
+struct Node value_of(int a) { return x; }
+static struct Node nodes[] = { { 1 } };
+static SQLITE_WSD struct Global { int isInit; } global_state;
+struct Expr {
+  union { int iJoin; struct { int iAddr; } sub; } w;
+  void (SQLITE_CDECL*log)(int);
+  int (*step)(void *);
+};
+static struct { int port; } config = { 1 };
+extern \"C\" { typedef struct { int e; } Ext; }
+static __attribute__((noinline)) int slow(int a) { return a; }
+int last;
+";
+    assert_eq!(
+        listed("src/types.cpp", text),
+        [
+            "class Module:1",
+            "field Module.depth:1",
+            "struct Header:2",
+            "field Header.kind:2",
+            "function make_node:3",
+            "function value_of:4",
+            "variable nodes:5",
+            "struct Global:6",
+            "field Global.isInit:6",
+            "variable global_state:6",
+            "struct Expr:7",
+            "field Expr.iJoin:8",
+            "field Expr.iAddr:8",
+            "field Expr.sub:8",
+            "field Expr.w:8",
+            "field Expr.log:9",
+            "field Expr.step:10",
+            "variable config:12",
+            "field config.port:12",
+            "struct Ext:13",
+            "field Ext.e:13",
+            "function slow:14",
+            "variable last:15",
         ]
     );
 }

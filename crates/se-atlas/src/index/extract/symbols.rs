@@ -186,6 +186,16 @@ impl<'t> Builder<'t> {
         Some(index)
     }
 
+    /// Show a name its header leaves out: the `Node` of `typedef struct {...}
+    /// Node`. The spelling of a name is read back from its signature.
+    pub fn show_name(&mut self, index: usize) {
+        if let Some(symbol) = self.symbols.get_mut(index)
+            && find_word(&symbol.sig, &symbol.name).is_none()
+        {
+            symbol.sig = format!("{} {}", symbol.sig, symbol.name);
+        }
+    }
+
     /// The signature shown for the header spanning `header`, and its hash.
     fn signature(&self, header: (usize, usize)) -> (String, i64) {
         let collapsed = collapse(self.raw.get(header.0..header.1).unwrap_or(""));

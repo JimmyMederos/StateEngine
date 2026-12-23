@@ -1,6 +1,10 @@
 //! Outline rules for C, C++, Java, C#, Kotlin and Zig: type declarations,
 //! namespaces, functions and methods recognized by their parameter list,
 //! enum values, and the fields and globals recognized by a type before a name.
+mod types;
+
+pub(crate) use types::{Trailing, anonymous_block, anonymous_typedef, trailing_names};
+
 use super::{
     members::{Part, Place, offset_in, split_top},
     outline::{Decl, Scope, SymbolKind, before_paren, ident, keyword, skip_group},
@@ -97,8 +101,8 @@ pub(crate) fn classify_c(header: &str, _raw: &str, scope: Scope) -> Option<Decl>
     if let Some(value) = enum_value(text, scope) {
         return Some(value);
     }
-    let rest = skip_modifiers(skip_access(text));
-    if let Some(decl) = type_decl(rest, scope, exported, false) {
+    let rest = skip_modifiers(types::skip_macros(skip_modifiers(skip_access(text))));
+    if let Some(decl) = type_decl(rest, scope, exported, Family::C) {
         return Some(decl);
     }
     if scope.outer()
@@ -112,8 +116,8 @@ pub(crate) fn classify_c(header: &str, _raw: &str, scope: Scope) -> Option<Decl>
             .then(|| function(rest, scope, exported))
             .flatten();
     }
-    let pointer = before_paren(rest).is_some_and(|before| rest[before.len()..].starts_with("(*"));
-    (!pointer)
+    types::pointer(rest)
+        .is_none()
         .then(|| function(rest, scope, exported))
         .flatten()
         .or_else(|| variables(text, scope, exported))
@@ -130,7 +134,7 @@ pub(crate) fn classify_managed(header: &str, _raw: &str, scope: Scope) -> Option
         let decl = Decl::new(ident(after.trim_start()), SymbolKind::Class, exported)?;
         return Some(decl.with_parts(parameter_fields(header, after, last_word)));
     }
-    if let Some(decl) = type_decl(rest, scope, exported, false) {
+    if let Some(decl) = type_decl(rest, scope, exported, Family::Managed) {
         return Some(decl);
     }
     if !scope.in_type() {
@@ -178,7 +182,7 @@ pub(crate) fn classify_kotlin(header: &str, _raw: &str, scope: Scope) -> Option<
         let name = if name.is_empty() { "Companion" } else { name };
         return Decl::new(name, SymbolKind::Class, exported);
     }
-    let decl = type_decl(rest, scope, exported, true)?;
+    let decl = type_decl(rest, scope, exported, Family::Kotlin)?;
     Some(decl.with_parts(parameter_fields(header, rest, kotlin_property)))
 }
 
@@ -329,7 +333,15 @@ fn skip_modifiers(mut text: &str) -> &str {
     }
 }
 
-fn type_decl(rest: &str, scope: Scope, exported: bool, kotlin: bool) -> Option<Decl> {
+/// Which languages' type headers to read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    C,
+    Managed,
+    Kotlin,
+}
+
+fn type_decl(rest: &str, scope: Scope, exported: bool, family: Family) -> Option<Decl> {
     let (word, after) = rest.split_once(char::is_whitespace)?;
     let mut after = after.trim_start();
     let kind = match word {
@@ -347,11 +359,13 @@ fn type_decl(rest: &str, scope: Scope, exported: bool, kotlin: bool) -> Option<D
         }
         _ => return None,
     };
-    if scope.statement && !kotlin {
+    if scope.statement && family != Family::Kotlin {
         return None;
     }
     let name = if kind == SymbolKind::Namespace {
         qualified(after)
+    } else if family == Family::C {
+        types::defined(after)?
     } else {
         ident(after)
     };
@@ -366,13 +380,14 @@ fn qualified(text: &str) -> &str {
 }
 
 fn function(rest: &str, scope: Scope, exported: bool) -> Option<Decl> {
+    let (rest, attributed) = types::past_attributes(rest);
     let before = before_paren(rest)?.trim_end();
     if before.contains('=') && !before.contains("operator") {
         return None;
     }
     let mut tokens = before.split_whitespace();
     let last = tokens.next_back()?;
-    let has_type = tokens.next().is_some();
+    let has_type = attributed || tokens.next().is_some();
     let qualified_member = last.contains("::");
     if !(has_type || qualified_member || scope.in_type()) {
         return None;
@@ -487,9 +502,8 @@ fn variables(text: &str, scope: Scope, exported: bool) -> Option<Decl> {
 /// The name one declarator declares, and whether a type stands before it.
 fn declarator(text: &str) -> Option<(&str, bool)> {
     let text = value_start(text).map_or(text, |at| &text[..at]).trim_end();
-    if let Some((before, inner)) = text.split_once("(*").or_else(|| text.split_once("(^")) {
-        let name = ident(inner.trim_start());
-        return (!name.is_empty()).then_some((name, !before.trim().is_empty()));
+    if let Some((before, name)) = types::pointer(text) {
+        return Some((name, !before.trim().is_empty()));
     }
     let mut text = text;
     while text.ends_with(']') {
@@ -580,29 +594,6 @@ pub(crate) fn define(line: &str) -> Option<Decl> {
     Decl::new(name, SymbolKind::Macro, true)
 }
 
-/// Bytes read past an unnamed `typedef struct {` for the name after its `}`.
-const MAX_TYPEDEF_BYTES: usize = 64 * 1024;
-
-/// `typedef struct {...} Name;`, named by what follows the block at `open`.
-pub(crate) fn anonymous_typedef(header: &str, masked: &str, open: usize) -> Option<Decl> {
-    let rest = keyword(header, "typedef")?.trim_start();
-    let (kind, tail) = ["struct", "union", "enum"]
-        .into_iter()
-        .find_map(|word| Some((word, keyword(rest, word)?)))?;
-    let end = masked.floor_char_boundary(masked.len().min(open + MAX_TYPEDEF_BYTES));
-    let after = skip_group(masked.get(open..end)?, b'{', b'}').trim_start();
-    let name = ident(after);
-    let kind = if kind == "enum" {
-        SymbolKind::Enum
-    } else {
-        SymbolKind::Struct
-    };
-    tail.trim()
-        .is_empty()
-        .then(|| Decl::new(name, kind, true))
-        .flatten()
-}
-
 /// Whether a block's header is an `enum` with no name of its own.
 pub(crate) fn anonymous_enum(header: &str) -> bool {
     let header = keyword(header, "typedef").map_or(header, str::trim_start);
@@ -610,17 +601,6 @@ pub(crate) fn anonymous_enum(header: &str) -> bool {
     after.is_some_and(|after| {
         after.is_empty() || after.starts_with(':') || matches!(after, "class" | "struct")
     })
-}
-
-/// The names after a `typedef struct {...}`, but the one already recorded.
-pub(crate) fn typedef_names(text: &str, known: Option<&str>) -> Vec<Decl> {
-    split_top(text, b',')
-        .into_iter()
-        .filter_map(|name| {
-            let name = trailing_ident(name.trim());
-            Decl::new(name, SymbolKind::Type, true).filter(|_| Some(name) != known)
-        })
-        .collect()
 }
 
 /// Whether a block only groups declarations: `extern "C" {` and an unnamed
