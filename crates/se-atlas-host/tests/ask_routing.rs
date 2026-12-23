@@ -351,6 +351,17 @@ fn several_json_answers_stay_inside_the_byte_budget() -> TestResult {
     let kept = |a: &&se_core::ops::AskAnswer| !matches!(a.reply, AskReply::Refused(_));
     assert_eq!(found.value.answers.len(), 5);
     assert!(found.value.answers.iter().filter(kept).count() >= 1);
+    let refused = found.value.answers.iter().find_map(|a| match &a.reply {
+        AskReply::Refused(error) => Some(error),
+        _ => None,
+    });
+    let refused = refused.ok_or("nothing was left out")?;
+    let next = refused.remedy(&se_types::RenderCx::default())?.text;
+    let refused = format!("{refused}; {next}");
+    assert!(
+        refused.contains("larger than allowed") && refused.contains("--budget"),
+        "says that it is about size, and what to do: {refused}"
+    );
     Ok(())
 }
 
