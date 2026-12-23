@@ -322,6 +322,8 @@ pub struct Namesakes {
     /// The first few, by path then line.
     pub shown: Vec<SymbolRef>,
     pub total: usize,
+    /// How many of them are fields or enum values.
+    pub members: usize,
 }
 
 pub(super) fn is_data(symbol: &SymbolRef) -> bool {
@@ -370,6 +372,7 @@ pub fn namesakes(reader: &Reader, symbols: &[SymbolRef]) -> Result<Namesakes> {
             continue;
         }
         out.total += 1;
+        out.members += usize::from(symbol.is_member());
         if out.shown.len() < MAX_NAMESAKES {
             out.shown.push(symbol);
         }

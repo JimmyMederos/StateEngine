@@ -36,6 +36,10 @@ pub enum InspectFocus {
         items: Vec<InspectCandidate>,
         /// The name has more definitions than the index lists.
         capped: bool,
+        /// Fields and enum values of the name, which are no definitions to
+        /// choose from and stay out of `items`.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        members: u32,
     },
 }
 

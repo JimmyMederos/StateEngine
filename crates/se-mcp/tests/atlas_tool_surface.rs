@@ -177,6 +177,7 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
         focus: Some(InspectFocus::Candidates {
             items: vec![candidate(1), candidate(9)],
             capped: false,
+            members: 0,
         }),
         outline: Some(answer(Read::Present { value: outline })?),
         refs: Some(unknown()?),

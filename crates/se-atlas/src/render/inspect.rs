@@ -76,7 +76,11 @@ pub fn focus(focus: Option<&InspectFocus>, room: usize) -> String {
             output.push_str(&also);
             output
         }
-        Some(InspectFocus::Candidates { items, capped }) => choices(items, *capped, room),
+        Some(InspectFocus::Candidates {
+            items,
+            capped,
+            members,
+        }) => choices(items, *capped, *members, room),
     }
 }
 
@@ -158,8 +162,9 @@ fn lines_of(item: &InspectCandidate) -> String {
 }
 
 /// Same-named definitions, one line each, then how many more and where.
-fn choices(items: &[InspectCandidate], capped: bool, room: usize) -> String {
+fn choices(items: &[InspectCandidate], capped: bool, members: u32, room: usize) -> String {
     let name = items.first().map_or("", |item| item.name.as_str());
+    let name = terminal::preview_line(name, SIG_BYTES, "…");
     let more = if capped { "+" } else { "" };
     let apart = items.iter().filter(|item| item.apart.is_some()).count();
     let types = items.len() - apart;
@@ -173,10 +178,13 @@ fn choices(items: &[InspectCandidate], capped: bool, room: usize) -> String {
             s(apart)
         ),
     };
-    let mut output = format!(
-        "{what} of {}; inspect one by its path:line\n",
-        terminal::preview_line(name, SIG_BYTES, "…")
-    );
+    // `Type.name` finds them; they are no definitions to choose from.
+    let members = match members {
+        0 => String::new(),
+        1 => format!("; 1 member too: Type.{name}"),
+        more => format!("; {more} members too: Type.{name}"),
+    };
+    let mut output = format!("{what} of {name}; inspect one by its path:line{members}\n");
     let mut shown = 0;
     for item in items.iter().take(CHOICES) {
         let mut line = lines_of(item);

@@ -38,6 +38,18 @@ pub(super) fn signature(symbol: &SymbolRef) -> Option<String> {
     })
 }
 
+/// What a list of the same-named `symbols` says of the rest that bear the name:
+/// further choices, and how many there are, when it lists members itself; only
+/// how many members when it lists definitions, which they are not.
+pub(super) fn beside(engine: &Root, symbols: &[SymbolRef]) -> (Vec<InspectCandidate>, u32, u32) {
+    if symbols.iter().any(SymbolRef::is_member) {
+        let (also, total) = also(engine, symbols);
+        return (also, total, 0);
+    }
+    let members = engine.namesakes(symbols).map_or(0, |found| found.members);
+    (Vec::new(), 0, u32::try_from(members).unwrap_or(u32::MAX))
+}
+
 /// What else bears the name of `symbols`, and how many do.
 pub(super) fn also(engine: &Root, symbols: &[SymbolRef]) -> (Vec<InspectCandidate>, u32) {
     // The definition still answers when its namesakes cannot be read.

@@ -240,7 +240,7 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
     let mut items = choices(engine, symbols, &homes, input);
     let mut capped = *capped || items.len() > most;
     items.truncate(most);
-    let (also, also_total) = members::also(engine, symbols);
+    let (also, also_total, members) = members::beside(engine, symbols);
     let left = most.saturating_sub(items.len());
     capped |= also_total as usize > also.len().min(left);
     items.extend(also.into_iter().take(left));
@@ -248,6 +248,7 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
         let focus = InspectFocus::Candidates {
             items: items.clone(),
             capped,
+            members,
         };
         // The last candidates go until the JSON fits.
         if !json || items.is_empty() || size(&focus) <= room {
