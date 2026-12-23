@@ -340,10 +340,10 @@ pub(super) fn inline_depth(source: &Source, at: usize) -> usize {
 
 /// The files `#[path = ".."]` attributes above `mod name;` point at: one, or
 /// one per platform.
-pub(super) fn mounted(source: &Source, name: &str) -> Vec<String> {
+fn mounted(source: &Source, lines: &[u32]) -> Vec<String> {
     const MAX_ABOVE: u32 = 12;
     let mut out = Vec::new();
-    for line in declaring(source, name) {
+    for &line in lines {
         for above in (line.saturating_sub(MAX_ABOVE)..line).rev() {
             if above == 0 {
                 break;
@@ -362,30 +362,32 @@ pub(super) fn mounted(source: &Source, name: &str) -> Vec<String> {
     out
 }
 
-/// The lines holding `mod name;` or `mod name {`.
-fn declaring(source: &Source, name: &str) -> Vec<u32> {
+/// The lines each `mod name;` or `mod name {` stands on.
+fn declaring(source: &Source) -> HashMap<&str, Vec<u32>> {
     let text = source.masked();
-    let declares = |at: &usize| {
+    let mut out: HashMap<&str, Vec<u32>> = HashMap::new();
+    for (at, _) in text.match_indices("mod ") {
         let start = at + 4;
-        !ident_byte(byte_before(text, *at)) && text.get(start..word_end(text, start)) == Some(name)
-    };
-    text.match_indices("mod ")
-        .map(|(at, _)| at)
-        .filter(declares)
-        .map(|at| source.line_of(at))
-        .collect()
+        if let Some(name) = text.get(start..word_end(text, start))
+            && !name.is_empty()
+            && !ident_byte(byte_before(text, at))
+        {
+            out.entry(name).or_default().push(source.line_of(at));
+        }
+    }
+    out
 }
 
 /// Where `mod name;` inside inline modules keeps its file: in a folder named
 /// for each of them.
-fn nested(source: &Source, name: &str) -> Vec<String> {
+fn nested(source: &Source, name: &str, lines: &[u32]) -> Vec<String> {
     let path: &str = &source.path;
     let own = match path.rsplit('/').next() {
         Some("lib.rs" | "main.rs" | "mod.rs") => dir_of(path),
         _ => path.strip_suffix(".rs").unwrap_or(path),
     };
     let mut out = Vec::new();
-    for line in declaring(source, name) {
+    for &line in lines {
         let around = source.inline_modules(line);
         if !around.is_empty() {
             let folder = joined(own, &around.join("/"));
@@ -447,16 +449,19 @@ pub(super) fn declared(
     placed: impl Iterator<Item = (String, Option<i64>)>,
 ) -> Result<HashMap<String, Vec<i64>>> {
     let mut out: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut lines = None;
     for (name, file) in placed {
         let files = out.entry(name.clone()).or_default();
         files.extend(file);
         if file.is_some() {
             continue;
         }
-        let mut paths = mounted(source, &name);
+        let lines = lines.get_or_insert_with(|| declaring(source));
+        let lines = lines.get(name.as_str()).map_or(&[][..], Vec::as_slice);
+        let mut paths = mounted(source, lines);
         if paths.is_empty() {
             paths = beside(&source.path, &name);
-            paths.extend(nested(source, &name));
+            paths.extend(nested(source, &name, lines));
         }
         for path in paths {
             let found: Option<i64> = snapshot
