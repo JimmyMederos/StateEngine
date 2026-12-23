@@ -288,6 +288,7 @@ pub(crate) fn guesses(
                 match_kind: MatchKind::Guess,
                 terms_matched: 0,
                 terms: plan.terms,
+                words: Vec::new(),
                 score: 0,
                 source: HitSource::Index,
             });
