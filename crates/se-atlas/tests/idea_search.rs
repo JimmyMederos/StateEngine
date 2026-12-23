@@ -236,22 +236,28 @@ fn the_code_a_test_tests_stands_above_it() -> TestResult {
 #[test]
 fn pages_are_cut_from_one_list() -> TestResult {
     let repo = TestRepo::build("ideas-pages", FILES)?;
-    let mut request = request("session file answer");
-    let whole = find(&repo, &request)?;
-    assert!(whole.len() > 3, "{whole:#?}");
-    for limit in 1..whole.len() {
-        request.limit = limit;
-        let outcome = search(&repo.reader()?, &repo.root, &request)?;
-        assert_eq!(outcome.hits, whole[..limit]);
-        // While guesses are left, the word matches after them are not looked
-        // for, and the count says it is a floor.
-        let left = whole.len() - limit;
-        if outcome.omitted_at_least {
-            assert!((1..=left).contains(&outcome.omitted), "{}", outcome.omitted);
-        } else {
-            assert_eq!(outcome.omitted, left);
+    // The second is a name, the third a path, both as written.
+    for query in ["session file answer", "delete session", "render test"] {
+        let mut request = request(query);
+        let whole = find(&repo, &request)?;
+        assert!(whole.len() > 3, "{whole:#?}");
+        for limit in 1..whole.len() {
+            request.limit = limit;
+            let outcome = search(&repo.reader()?, &repo.root, &request)?;
+            assert_eq!(outcome.hits, whole[..limit], "{query}");
+            // While guesses are left, the word matches after them are not
+            // looked for, and the count says it is a floor.
+            let left = whole.len() - limit;
+            if outcome.omitted_at_least {
+                assert!((1..=left).contains(&outcome.omitted), "{}", outcome.omitted);
+            } else {
+                assert_eq!(outcome.omitted, left);
+            }
         }
     }
+    let paths = find(&repo, &request("render test"))?;
+    assert_eq!(paths[0].path, "tests/render_test.rs", "{paths:#?}");
+    assert_ne!(paths[0].match_kind, MatchKind::Idea);
     Ok(())
 }
 

@@ -16,8 +16,9 @@ pub const ATLAS_MAX_BYTES: u32 = 262_144;
 pub const ATLAS_SOFT_WORK: Duration = Duration::from_millis(250);
 /// `(default, max)` page sizes: find, the refs/impact/changes lists, outline.
 pub const ATLAS_FIND_PAGE: (u16, u16) = (20, 200);
-/// Guesses on a find page whose size was not asked for: of 1,700 descriptions
-/// answered at all, nine in ten had their answer among the first eight.
+/// Guesses on a find page whose size was not asked for. Of 2,200 searches in
+/// five repositories, 93 in 100 of those answered within 40 guesses had the
+/// answer among the first eight.
 pub const ATLAS_GUESS_PAGE: u16 = 8;
 pub const ATLAS_LIST_PAGE: (u16, u16) = (50, 500);
 pub const ATLAS_OUTLINE_PAGE: (u16, u16) = (300, ATLAS_MAX_RESULTS);

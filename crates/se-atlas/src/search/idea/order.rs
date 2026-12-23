@@ -26,9 +26,9 @@ const MOST_FOUND: usize = 60;
 /// Guesses looked through for a test to follow its code.
 const TESTS_AMONG: usize = 40;
 
-/// The files in scope where the whole query stands on one line as written,
-/// but for case and punctuation. `None` when they are too many to name, or
-/// the deadline fell first.
+/// The files in scope where the whole query stands on one line as written, or
+/// in the path, but for case and punctuation. `None` when they are too many
+/// to name, or the deadline fell first.
 pub(super) fn holding_whole(
     snapshot: &ReadSnapshot<'_>,
     root: &IndexSourceRoot,
@@ -40,6 +40,7 @@ pub(super) fn holding_whole(
         return Ok(None);
     };
     let whole = squash(query);
+    let mut named = named_whole(snapshot, &whole, scope)?;
     let next = AtomicUsize::new(0);
     let look = || {
         let mut found = Vec::new();
@@ -68,11 +69,33 @@ pub(super) fn holding_whole(
         Some(found)
     });
     Ok(found
-        .filter(|found| found.len() <= MOST_FOUND)
         .map(|mut found| {
+            found.append(&mut named);
             found.sort_unstable();
+            found.dedup();
             found
-        }))
+        })
+        .filter(|found| found.len() <= MOST_FOUND))
+}
+
+/// The files in scope whose path holds `whole`.
+fn named_whole(snapshot: &ReadSnapshot<'_>, whole: &str, scope: &Scope) -> Result<Vec<String>> {
+    let mut select = snapshot
+        .connection()
+        .prepare_cached("SELECT path, lang FROM files WHERE length(path) >= ?1")?;
+    let least = i64::try_from(whole.chars().count()).unwrap_or(i64::MAX);
+    let mut rows = select.query([least])?;
+    let mut named = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (path, lang) = (row.get_ref(0)?, row.get_ref(1)?);
+        if let (Ok(path), Ok(lang)) = (path.as_str(), lang.as_str())
+            && squash(path).contains(whole)
+            && scope.admits(path, lang)
+        {
+            named.push(path.to_owned());
+        }
+    }
+    Ok(named)
 }
 
 /// Whether a line of `text` holds `whole`, letters and digits alone compared.

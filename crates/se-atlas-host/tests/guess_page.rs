@@ -7,10 +7,7 @@ mod support;
 use se_atlas::render::{self, Surface};
 use se_types::{
     Cursor,
-    code::{
-        ATLAS_GUESS_PAGE, AtlasCursor, AtlasText as _, FindQuery, HitTarget, SearchKind,
-        SearchResults,
-    },
+    code::{ATLAS_GUESS_PAGE, AtlasCursor, FindQuery, HitTarget, SearchKind, SearchResults},
 };
 use std::collections::BTreeSet;
 use support::*;

@@ -226,6 +226,8 @@ pub(super) struct Page<'t> {
     lines: Vec<usize>,
     marks: Vec<Mark>,
     path: Vec<Option<usize>>,
+    /// The description says the name of the file or of its folder in full.
+    named: bool,
     grammar: Grammar,
 }
 
@@ -250,6 +252,8 @@ pub(super) struct Parts {
     pub test: bool,
     /// A function, or a value that is one: `const save = useCallback(() => ..`.
     pub function: bool,
+    /// In a file or folder whose name the description says in full.
+    pub path_said: bool,
 }
 
 impl Parts {
@@ -284,6 +288,10 @@ impl<'t> Page<'t> {
             lines,
             marks,
             path: folders,
+            named: stem
+                .rsplit('/')
+                .take(2)
+                .any(|name| says(name, meanings, dictionary)),
             grammar: Grammar::detect_in(path, raw),
         }
     }
@@ -436,6 +444,7 @@ impl<'t> Page<'t> {
         let mut out = Parts {
             test,
             function,
+            path_said: self.named,
             ..Parts::default()
         };
         let mut names = Vec::new();
@@ -568,6 +577,21 @@ fn scan(raw: &str, meanings: &Meanings, dictionary: &mut Dictionary) -> (Vec<usi
         keep(run, bytes.len());
     }
     (lines, marks)
+}
+
+/// Whether the description says `name`, of a file or folder, in full.
+fn says(name: &str, meanings: &Meanings, dictionary: &mut Dictionary) -> bool {
+    let (mut words, mut said) = (Vec::new(), 0.0);
+    each_word(name, |_, word| {
+        if words.contains(&word) {
+            return;
+        }
+        words.push(word);
+        let place = dictionary.place(word, meanings);
+        let found = place.map_or(&[][..], |place| dictionary.meanings(place));
+        said += found.iter().map(|m| m.kinship.says()).fold(0.0, f64::max);
+    });
+    super::score::says_in_full(said, words.len())
 }
 
 /// Every word of `text` with its byte offset: identifiers are split where the

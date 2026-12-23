@@ -625,7 +625,11 @@ write save store persist put
 wrong invalid incorrect
 zero empty none
 
+argument parameter
+
 # A fault as people describe it, and the words of the code that deals with it.
+# In code they count little: on 323 searches that name a fault, counting them
+# for more put the answer lower. In the name of a file or folder they count.
 > ambiguous resolve candidate
 > blocked wait lock timeout
 > broken repair malformed invalid corrupt fix recover damaged

@@ -30,7 +30,7 @@ use crate::search::{
     Scope, SearchOutcome, SearchRequest, index,
     query::{Literal, Word},
 };
-use files::{Choice, Chosen, Term};
+use files::{Allowance, Choice, Chosen, Term};
 use parts::{Definition, Dictionary, Meaning, Meanings, Page};
 use score::{Standing, Wanted};
 use std::{
@@ -54,6 +54,8 @@ pub enum Ideas {
 
 /// Definitions offered for one description.
 const MAX_IDEAS: usize = 40;
+/// Definitions kept until the code of a test has been looked for among them.
+const KEPT: usize = 3 * MAX_IDEAS;
 /// Exact lines shown before the guesses; a definition named exactly always is.
 const LEADING_LINES: usize = 3;
 const MAX_WORKERS: usize = 8;
@@ -99,21 +101,29 @@ pub(crate) fn text(
     // skips a hit of an earlier one.
     let mut whole = request.clone();
     (whole.limit, whole.max_bytes) = (MAX_LIMIT, MAX_MAX_BYTES);
-    // While guesses are left to show, only what leads them is looked for: the
-    // query as written, in the files where it stands. The other matches come
-    // after the last guess and are looked for on that page.
+    let matches =
+        |whole: &SearchRequest| index::text(snapshot, root, whole, words, literals, budget);
+    // What leads the guesses is the query as written, looked for in the files
+    // where it stands.
     let query = (request.query.as_str(), ideas.as_slice());
-    if guesses.len() > request.limit()
-        && let Some(paths) =
-            order::holding_whole(snapshot, root, query, &Scope::new(request), budget)?
-    {
-        outcome.omitted_at_least = true;
-        if paths.is_empty() {
-            return Ok(merge(request, outcome, guesses, SearchOutcome::default()));
+    let scope = Scope::new(request);
+    let holding = order::holding_whole(snapshot, root, query, &scope, budget)?;
+    let lead = match &holding {
+        Some(paths) if !paths.is_empty() => {
+            let mut narrow = whole.clone();
+            narrow.in_paths.clone_from(paths);
+            matches(&narrow)?
         }
-        whole.in_paths = paths;
+        _ => SearchOutcome::default(),
+    };
+    // The other matches come after the last guess and are looked for on that
+    // page: they are most of the work.
+    if holding.is_some() && guesses.len() > request.limit() {
+        outcome.omitted_at_least = true;
+        return Ok(merge(request, outcome, guesses, lead));
     }
-    let matched = index::text(snapshot, root, &whole, words, literals, budget)?;
+    let mut matched = matches(&whole)?;
+    matched.hits.splice(0..0, lead.hits);
     Ok(merge(request, outcome, guesses, matched))
 }
 
@@ -207,8 +217,26 @@ fn squash(text: &str) -> String {
 
 /// One file with the definitions to weigh in it.
 struct Work {
-    path: String,
-    definitions: Vec<Definition>,
+    file: Choice,
+    rows: Vec<Row>,
+}
+
+/// One definition as the index stores it.
+struct Row {
+    id: i64,
+    parent: Option<i64>,
+    kind: Option<SymbolKind>,
+    line: u32,
+    end: u32,
+    /// Its name in lowercase, and as declared in its header.
+    lower: String,
+    header: Option<String>,
+}
+
+impl Row {
+    fn name(&self) -> String {
+        display_name(self.header.as_deref(), &self.lower)
+    }
 }
 
 /// What every worker reads.
@@ -254,7 +282,6 @@ fn guess(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    outcome.candidate_files = files.len();
     let task = Task {
         root,
         budget,
@@ -269,32 +296,30 @@ fn guess(
     let mut guesses = Vec::new();
     for found in task.run(snapshot, files)? {
         guesses.extend(found.guesses);
+        outcome.candidate_files += found.outcome.candidate_files;
         outcome.files_read += found.outcome.files_read;
         outcome.files_absent += found.outcome.files_absent;
         outcome.files_refused += found.outcome.files_refused;
         outcome.files_read_failed += found.outcome.files_read_failed;
         outcome.deadline_reached |= found.outcome.deadline_reached;
     }
-    sort(&mut guesses);
+    // Each worker kept as many of its own, so these are the best of all,
+    // whichever worker had which file.
+    keep_best(&mut guesses);
     order::code_before_tests(snapshot, &mut guesses)?;
     guesses.truncate(MAX_IDEAS);
     Ok(guesses.into_iter().map(|guess| guess.hit).collect())
 }
 
-/// Keep the best of one worker's guesses.
+/// Order by score, then path and line, and keep the best.
 fn keep_best(guesses: &mut Vec<Guess>) {
-    sort(guesses);
-    guesses.truncate(MAX_IDEAS);
-}
-
-/// Order by score, then path and line.
-fn sort(guesses: &mut [Guess]) {
     guesses.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.hit.path.cmp(&b.hit.path))
             .then(a.hit.line.cmp(&b.hit.line))
     });
+    guesses.truncate(KEPT);
 }
 
 fn meanings(terms: &[Term]) -> Meanings {
@@ -312,40 +337,34 @@ fn meanings(terms: &[Term]) -> Meanings {
     out
 }
 
-/// The definitions of a file a description can be about, by line.
-fn definitions(snapshot: &ReadSnapshot<'_>, file: &Choice) -> Result<Vec<Definition>> {
-    struct Row {
-        id: i64,
-        parent: Option<i64>,
-        kind: Option<SymbolKind>,
-        line: u32,
-        end: u32,
-        name: String,
-        header: String,
-    }
+/// What the index holds of a file, by line.
+fn rows(snapshot: &ReadSnapshot<'_>, file: i64) -> Result<Vec<Row>> {
     let mut select = snapshot.connection().prepare_cached(
         "SELECT s.id, s.parent, s.kind, s.line, coalesce(s.end_line, s.line), v.tok, s.sig
          FROM sym s JOIN vocab v ON v.id = s.name WHERE s.file=?1 ORDER BY s.line, s.id",
     )?;
     let rows = select
-        .query_map([file.id], |row| {
-            let lower: String = row.get(5)?;
-            let header: Option<String> = row.get(6)?;
+        .query_map([file], |row| {
             Ok(Row {
                 id: row.get(0)?,
                 parent: row.get(1)?,
                 kind: SymbolKind::from_code(row.get(2)?),
                 line: u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
                 end: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                name: display_name(header.as_deref(), &lower),
-                header: header.unwrap_or(lower),
+                lower: row.get(5)?,
+                header: row.get(6)?,
             })
         })?
-        .collect::<rusqlite::Result<Vec<Row>>>()?;
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// The definitions among `rows` that a description can be about.
+fn definitions(rows: &[Row], headings: bool) -> Vec<Definition> {
     let by_id: HashMap<i64, usize> = rows.iter().enumerate().map(|(at, r)| (r.id, at)).collect();
     let mut out = Vec::new();
-    for row in &rows {
-        let Some(kind) = row.kind.filter(|kind| answers(*kind, file.headings)) else {
+    for row in rows {
+        let Some(kind) = row.kind.filter(|kind| answers(*kind, headings)) else {
             continue;
         };
         let (mut owners, mut in_tests) = (Vec::new(), false);
@@ -358,11 +377,12 @@ fn definitions(snapshot: &ReadSnapshot<'_>, file: &Choice) -> Result<Vec<Definit
             else {
                 break;
             };
+            let name = owner.name();
             match owner.kind {
                 Some(SymbolKind::Module | SymbolKind::Namespace) => {
-                    in_tests |= matches!(owner.name.as_str(), "tests" | "test");
+                    in_tests |= matches!(name.as_str(), "tests" | "test");
                 }
-                _ => owners.insert(0, owner.name.clone()),
+                _ => owners.insert(0, name),
             }
             parent = owner.parent;
         }
@@ -370,13 +390,13 @@ fn definitions(snapshot: &ReadSnapshot<'_>, file: &Choice) -> Result<Vec<Definit
             line: row.line,
             end: row.end.max(row.line),
             kind,
-            name: row.name.clone(),
-            header: row.header.clone(),
+            name: row.name(),
+            header: row.header.clone().unwrap_or_else(|| row.lower.clone()),
             owners,
             in_tests,
         });
     }
-    Ok(out)
+    out
 }
 
 /// Kinds that can be the answer to a description. An enum value or a field
@@ -426,20 +446,7 @@ impl Task<'_> {
                 .map(|_| scope.spawn(|| self.weigh(&receive)))
                 .collect();
             let mut all = Found::default();
-            let sent = files.into_iter().try_for_each(|file| {
-                if self.budget.expired() {
-                    all.outcome.deadline_reached = true;
-                    return Ok(());
-                }
-                let definitions = definitions(snapshot, &file)?;
-                let path = file.path;
-                // Sending fails only when every worker is gone, which joining
-                // them reports.
-                if !definitions.is_empty() && send.send(Work { path, definitions }).is_err() {
-                    all.outcome.files_read_failed += 1;
-                }
-                Ok(())
-            });
+            let sent = self.feed(snapshot, files, &send, &mut all.outcome);
             drop(send);
             let mut out = vec![all];
             for thread in threads {
@@ -453,6 +460,42 @@ impl Task<'_> {
         })
     }
 
+    /// Hand out the best files that fit what may be read and define something.
+    fn feed(
+        &self,
+        snapshot: &ReadSnapshot<'_>,
+        files: Vec<Choice>,
+        send: &mpsc::Sender<Work>,
+        outcome: &mut SearchOutcome,
+    ) -> Result<()> {
+        let mut allowance = Allowance::default();
+        for file in files {
+            if allowance.spent() {
+                break;
+            }
+            if self.budget.expired() {
+                outcome.deadline_reached = true;
+                break;
+            }
+            if !allowance.fits(&file) {
+                continue;
+            }
+            let rows = rows(snapshot, file.id)?;
+            let answer = |row: &Row| row.kind.is_some_and(|kind| answers(kind, file.headings));
+            if !rows.iter().any(answer) {
+                continue;
+            }
+            allowance.spend(&file);
+            outcome.candidate_files += 1;
+            // Sending fails only when every worker is gone, which joining
+            // them reports.
+            if send.send(Work { file, rows }).is_err() {
+                outcome.files_read_failed += 1;
+            }
+        }
+        Ok(())
+    }
+
     fn weigh(&self, work: &Mutex<mpsc::Receiver<Work>>) -> Found {
         let mut found = Found::default();
         let mut dictionary = Dictionary::default();
@@ -464,7 +507,7 @@ impl Task<'_> {
                 break;
             }
             let outcome = &mut found.outcome;
-            match self.root.read_guarded_file(&work.path) {
+            match self.root.read_guarded_file(&work.file.path) {
                 Ok(GuardedRead::Source(source)) => {
                     outcome.files_read += 1;
                     let Some(text) = decode::text(&source.bytes) else {
@@ -488,9 +531,10 @@ impl Task<'_> {
         dictionary: &mut Dictionary,
         guesses: &mut Vec<Guess>,
     ) {
-        let page = Page::read(&work.path, text, &self.meanings, dictionary);
-        let standing = Standing::of(&work.path);
-        for definition in &work.definitions {
+        let path = work.file.path.as_str();
+        let page = Page::read(path, text, &self.meanings, dictionary);
+        let standing = Standing::of(path);
+        for definition in &definitions(&work.rows, work.file.headings) {
             let (shares, least) = (&self.shares, LEAST_COVERED);
             if !page.may_cover(definition, shares, least, &self.meanings, dictionary)
                 || !page.holds(definition)
@@ -514,7 +558,7 @@ impl Task<'_> {
                 score: fit.score,
                 test: fit.test,
                 hit: Hit {
-                    path: work.path.clone(),
+                    path: path.to_owned(),
                     line: definition.line,
                     field: HitField::Symbol,
                     symbol_kind: Some(definition.kind),
@@ -540,9 +584,7 @@ impl Task<'_> {
                 let (kinship, place) = (*found)?;
                 Some(match kinship {
                     Kinship::Own => term.word.clone(),
-                    Kinship::Same | Kinship::Close => {
-                        format!("{} ({})", term.word, dictionary.word(place))
-                    }
+                    _ => format!("{} ({})", term.word, dictionary.word(place)),
                 })
             })
             .collect()

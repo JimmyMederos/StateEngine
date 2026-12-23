@@ -7,9 +7,17 @@
 //! kind of definition it is and for words that stand side by side as they do
 //! in the description.
 //!
-//! The constants were fitted offline on descriptions of functions in two
-//! large Rust and Python repositories, and checked on TypeScript and Python
-//! ones that took no part in the fit. Nothing is learned at run time.
+//! The constants were fitted offline on some 2,300 searches in five
+//! repositories: two of mostly Rust, the others Python, Go and TypeScript.
+//! Most searches describe a function, some state a fault or a wish, and a few
+//! are commit subjects. They lie about halfway between that fit and an earlier
+//! one on the two Rust repositories and their Python: all of the way cost Rust
+//! more first places than it was worth. What to keep was judged on each
+//! repository in turn with a fit on the other four, though for the two Rust
+//! ones the earlier fit had seen them. The earlier constants were also tried
+//! on a TypeScript and a Python repository kept apart; what that showed led to
+//! fitting on Python too, and the ones below have not been tried there.
+//! Nothing is learned at run time.
 use super::{
     files::Term,
     parts::{Definition, Dictionary, PARTS, Part, Parts, Said},
@@ -20,25 +28,25 @@ use crate::index::extract::SymbolKind;
 /// Per part, in the order of [`Part`]: how much a word there counts, how
 /// strongly the part's length damps it, and the part's usual length.
 const PART: [(f64, f64, f64); PARTS] = [
-    (4.36, 0.95, 3.0),
-    (1.10, 0.83, 0.7),
-    (0.31, 0.37, 6.7),
-    (1.40, 0.76, 7.0),
-    (5.82, 0.80, 6.9),
-    (1.67, 0.84, 4.8),
-    (1.47, 0.95, 13.9),
-    (0.85, 0.95, 49.7),
+    (4.95, 0.91, 3.0),
+    (1.38, 0.63, 0.7),
+    (0.37, 0.48, 6.7),
+    (1.43, 0.79, 7.0),
+    (4.92, 0.88, 6.9),
+    (1.37, 0.90, 4.8),
+    (1.24, 0.95, 13.9),
+    (0.80, 0.91, 49.7),
 ];
 /// Parts longer than this many usual lengths damp no further.
 const LONGEST: f64 = 8.0;
-const OWN: f64 = 1.93;
-const SAME: f64 = 0.94;
+const OWN: f64 = 2.07;
+const SAME: f64 = 0.84;
 const CLOSE: f64 = 0.13;
 /// Saturation of the weighed sum, and of plain presence.
-const K_SUM: f64 = 1.47;
-const K_PRESENT: f64 = 0.41;
-const SUM: f64 = 8.08;
-const PRESENT: f64 = 6.13;
+const K_SUM: f64 = 2.05;
+const K_PRESENT: f64 = 0.3;
+const SUM: f64 = 8.01;
+const PRESENT: f64 = 6.15;
 /// How far a rarer word outweighs a common one: its inverse document
 /// frequency to this power. A description's commoner words say as much about
 /// what is meant as its rarest one.
@@ -46,16 +54,19 @@ const RARITY: f64 = 0.4;
 /// Keeps the logarithm of an absent word finite.
 const FLOOR: f64 = 0.02;
 
-const IN_TESTS: f64 = -4.09;
-const IS_TYPE: f64 = -2.88;
-const IS_VALUE: f64 = -1.58;
-const NAME_SAID: f64 = 0.79;
-const BODY_LENGTH: f64 = -3.78;
-const VENDORED: f64 = -0.6;
-const SIDE_CODE: f64 = -1.58;
-const SIDE_BY_SIDE: f64 = 3.9;
-const TINY_BODY: f64 = -1.06;
-const DOCUMENTED: f64 = -2.44;
+const IN_TESTS: f64 = -4.69;
+const IS_TYPE: f64 = -3.47;
+const IS_VALUE: f64 = -2.11;
+const NAME_SAID: f64 = 0.56;
+/// The same for the name of the file or its folder. Picked from a few values
+/// tried on those searches, not fitted with the rest.
+const PATH_SAID: f64 = 1.0;
+const BODY_LENGTH: f64 = -4.45;
+const VENDORED: f64 = -0.58;
+const SIDE_CODE: f64 = -1.39;
+const SIDE_BY_SIDE: f64 = 3.61;
+const TINY_BODY: f64 = -1.27;
+const DOCUMENTED: f64 = -2.09;
 
 /// A part's worth when the description's words stand side by side in it.
 const ADJACENT: [f64; PARTS] = [1.0, 0.0, 0.0, 0.5, 0.7, 0.5, 0.5, 0.4];
@@ -152,9 +163,15 @@ pub(super) struct Fit {
     pub test: bool,
 }
 
+/// Whether a name of several words is said in full when `said` of them are.
+/// One word alone is as likely said by chance.
+pub(super) fn says_in_full(said: f64, words: usize) -> bool {
+    words >= 2 && said >= 0.9 * words as f64
+}
+
 /// How much of a description each of its words is, by how telling it is.
 pub(super) fn shares(terms: &[Term]) -> Vec<f64> {
-    let telling = |term: &Term| term.idf.powf(RARITY);
+    let telling = |term: &Term| term.worth * term.idf.powf(RARITY);
     let whole: f64 = terms.iter().map(telling).sum::<f64>().max(1e-9);
     terms.iter().map(|term| telling(term) / whole).collect()
 }
@@ -186,7 +203,7 @@ pub(super) fn fit(
     let mut score = SUM * (sum + FLOOR).ln() + PRESENT * (present + FLOOR).ln();
     // A name of several words that the description says in full.
     let named: f64 = tally.named.iter().sum();
-    let name_said = parts.name_words >= 2 && named >= 0.9 * parts.name_words as f64;
+    let name_said = says_in_full(named, parts.name_words);
     let code = lengths[Part::Code as usize];
     let test = !wanted.tests
         && (standing.test
@@ -201,6 +218,7 @@ pub(super) fn fit(
         + yes(lengths[Part::Doc as usize] > 0, DOCUMENTED)
         + BODY_LENGTH * (1.0 + code as f64).ln() / 6.0
         + yes(name_said, NAME_SAID)
+        + yes(parts.path_said, PATH_SAID)
         + SIDE_BY_SIDE * tally.side_by_side();
     if !parts.function {
         score += match definition.kind {
@@ -243,14 +261,14 @@ impl Tally {
         let at = said.part as usize;
         let mut own = None;
         for meaning in dictionary.meanings(said.place) {
-            let (weight, close) = match meaning.kinship {
-                Kinship::Own => (OWN, 1.0),
-                Kinship::Same => (SAME, 0.9),
-                Kinship::Close => (CLOSE, 0.55),
+            let weight = match meaning.kinship {
+                Kinship::Own => OWN,
+                Kinship::Same => SAME,
+                Kinship::Remedy | Kinship::Close => CLOSE,
             };
             self.weights[meaning.term] += PART[at].0 * weight * meaning.share * damp;
             if said.part == Part::Name {
-                self.named[meaning.term] = self.named[meaning.term].max(close);
+                self.named[meaning.term] = self.named[meaning.term].max(meaning.kinship.says());
             }
             let found = &mut self.found[meaning.term];
             if found.is_none_or(|(known, _)| meaning.kinship < known) {
