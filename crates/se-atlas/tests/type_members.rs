@@ -164,6 +164,53 @@ function run() { const local = { a: 1 }; }
 }
 
 #[test]
+fn a_property_may_be_named_by_a_keyword() {
+    let text = "\
+export interface Config {
+  readonly default: string;
+  readonly export?: boolean;
+  readonly readonly?: boolean;
+  readonly enum: readonly string[];
+}
+";
+    let expected = [
+        "field Config.default:2",
+        "field Config.export:3",
+        "field Config.readonly:4",
+        "field Config.enum:5",
+    ];
+    holds("web/config.ts", text, &expected);
+}
+
+/// `</b>}</i>` and `/>{x}</i>` are tags, not regular expressions: read as
+/// one, its `}` was lost and the rest of the file fell inside the function.
+#[test]
+fn jsx_tags_do_not_swallow_the_braces_after_them() {
+    let text = "\
+export function List(props: Props) {
+  return <i>{(row) => <b title={row.t}>{row.text}</b>}</i>;
+}
+export function Row(props: Props) {
+  return <i><b a={1} />{(row) => <b c={row} />}</i>;
+}
+export type RowProps = { title: string };
+export const clean = (text: string) => { return text.replace(/>}/g, ''); };
+export function last() {}
+";
+    assert_eq!(
+        listed("web/list.tsx", text),
+        [
+            "function List:1",
+            "function Row:4",
+            "type RowProps:7",
+            "field RowProps.title:7",
+            "function clean:8",
+            "function last:9",
+        ]
+    );
+}
+
+#[test]
 fn python_classes_hold_their_attributes_and_values() {
     let text = "\
 class Color(str, enum.Enum):

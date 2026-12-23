@@ -460,6 +460,12 @@ fn rust_char(bytes: &[u8], i: usize) -> Option<Span> {
 }
 
 fn regex_may_start(bytes: &[u8], i: usize, previous: u8) -> bool {
+    // `</Tag>` and `prop={value} />` close JSX elements.
+    let closes_tag = i.checked_sub(1).and_then(|at| bytes.get(at)) == Some(&b'<')
+        || (previous == b'}' && bytes.get(i + 1) == Some(&b'>'));
+    if closes_tag {
+        return false;
+    }
     if b"(,=:[!&|?{};+-*%<>~^\n".contains(&previous) {
         return true;
     }

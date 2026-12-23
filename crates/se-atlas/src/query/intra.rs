@@ -249,7 +249,9 @@ pub fn same_file_callers(
     deadline: Instant,
 ) -> Result<SameFileCallers> {
     let expired = || Instant::now() >= deadline;
-    let Some(symbol) = definitions.first().filter(|_| !expired()) else {
+    // A bare word is no use of a field or an enum value.
+    let named = definitions.first().filter(|first| !first.is_member());
+    let Some(symbol) = named.filter(|_| !expired()) else {
         return Ok(SameFileCallers::default());
     };
     let Ok(GuardedRead::Source(file)) = root.read_guarded_file(&symbol.file.path) else {

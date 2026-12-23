@@ -2,7 +2,7 @@
 //! what else bears its name.
 use super::inspect::candidate;
 use crate::service::Root;
-use se_atlas::query::{SymbolRef, target::namesakes};
+use se_atlas::query::SymbolRef;
 use se_types::code::InspectCandidate;
 
 /// Lines of the type shown before and after a member.
@@ -40,11 +40,8 @@ pub(super) fn signature(symbol: &SymbolRef) -> Option<String> {
 
 /// What else bears the name of `symbols`, and how many do.
 pub(super) fn also(engine: &Root, symbols: &[SymbolRef]) -> (Vec<InspectCandidate>, u32) {
-    let found = engine.shared.with_reader(|reader| {
-        namesakes(reader, symbols).map_err(|error| crate::service::error::index_error(&error))
-    });
     // The definition still answers when its namesakes cannot be read.
-    let Ok(found) = found else {
+    let Ok(found) = engine.namesakes(symbols) else {
         return (Vec::new(), 0);
     };
     (

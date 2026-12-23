@@ -24,13 +24,14 @@ const MODIFIERS: &[&str] = &[
 
 pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
     let text = strip_decorators(header);
-    if members::is_property(text, scope) {
-        return members::member(text, scope);
-    }
     let exported = keyword(text, "export").is_some() && scope.top_level;
     let mut default_export = false;
     let mut rest = text;
     loop {
+        // `readonly default: T` declares a property named by a keyword.
+        if members::is_property(rest, scope) {
+            return members::member(rest, scope);
+        }
         let (word, after) = split_word(rest);
         if !MODIFIERS.contains(&word) {
             break;
@@ -38,7 +39,7 @@ pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
         if exported && word == "default" {
             default_export = true;
         }
-        rest = after;
+        rest = after.trim_start();
     }
     let (word, after) = split_word(rest);
     let named = |kind| Decl::new(ident(after.trim_start()), kind, exported);
