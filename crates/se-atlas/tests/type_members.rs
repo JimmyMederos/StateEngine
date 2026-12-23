@@ -186,6 +186,39 @@ export interface Config {
 /// `</b>}</i>` and `/>{x}</i>` are tags, not regular expressions: read as
 /// one, its `}` was lost and the rest of the file fell inside the function.
 #[test]
+fn a_method_may_be_named_by_a_keyword() {
+    holds(
+        "store.ts",
+        "\
+class Store {
+  delete(key: string) {
+    if (key) { return 1 }
+  }
+  as<T>(name: string): this { return this }
+  static async import(path: string) {
+    for (const part of path) { drop(part) }
+  }
+  catch(run: () => void) { return this }
+}
+export const lib = {
+  delete(key) { return key },
+  in(list) { return list },
+}
+",
+        &[
+            "method Store.delete:2",
+            "method Store.as:5",
+            "method Store.import:6",
+            "method Store.catch:9",
+            "method lib.delete:12",
+            "method lib.in:13",
+        ],
+    );
+    let made = listed("a.ts", "class A {\n  static { if (x) { y() } }\n}\n");
+    assert_eq!(made, ["class A:1"]);
+}
+
+#[test]
 fn jsx_tags_do_not_swallow_the_braces_after_them() {
     let text = "\
 export function List(props: Props) {
