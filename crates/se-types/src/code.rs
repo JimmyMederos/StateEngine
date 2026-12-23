@@ -558,6 +558,8 @@ mod records;
 pub use records::*;
 mod search;
 pub use search::*;
+mod trace;
+pub use trace::*;
 mod validation;
 pub use validation::Validate;
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

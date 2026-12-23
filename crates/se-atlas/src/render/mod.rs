@@ -4,6 +4,7 @@ mod diff;
 mod inspect;
 mod pages;
 mod pointer;
+mod trace;
 use crate::errors::{AtlasResult, capacity};
 use crate::search::Signal;
 pub use diff::{Beside, fit_report, impact_report};
@@ -16,6 +17,7 @@ pub use pages::{
 };
 use pointer::{extent, location, pointer};
 use se_types::{Read, code::*, terminal};
+pub use trace::trace;
 /// Hits shown under one file; the rest of that file's hits on the page are
 /// counted, so one noisy file cannot fill the screen.
 pub const HITS_PER_FILE: usize = 3;
