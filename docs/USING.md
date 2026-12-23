@@ -157,8 +157,8 @@ Each section keeps its own coverage; refs and recent changes continue with a cur
 `stateengine_atlas_find` locates symbols, paths and live source text by query. Several
 plain words that name nothing (`auto approve file removal`) are read as a description:
 after any exact match it ranks the functions and types that fit, each marked `guess` with
-the words it matched. `mode: "related"` returns only those guesses and `mode: "broad"`
-only word matches. Project
+the words it matched. It shows eight of them and counts the rest; `limit` asks for more.
+`mode: "related"` returns only those guesses and `mode: "broad"` only word matches. Project
 messages, working notes, captured agent edits, commits and turns are searched by
 setting `kind`. `stateengine_atlas_impact` shows what a change reaches: callers, files that
 use the name with no import to prove it (marked `possible caller`), dependents,

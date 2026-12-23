@@ -2,6 +2,10 @@
 //! one line that says what was not read and why.
 use super::*;
 
+/// The longest declaration a guess shows, and the longest owner.
+const GUESS_BYTES: usize = 100;
+const OWNER_BYTES: usize = 60;
+
 pub fn search(
     answer: &Answer<Read<SearchResults>>,
     max_bytes: usize,
@@ -72,7 +76,11 @@ fn results(
         None => (),
     }
     grouped(items, value.mode, explain, surface, output)?;
-    if let Some(total) = value.text.as_ref().and_then(|stats| total(value, stats)) {
+    if let Some(total) = value
+        .text
+        .as_ref()
+        .and_then(|stats| total(value, stats, surface))
+    {
         output.push_str(&total);
     }
     if let Some(next) = value.page.next() {
@@ -98,7 +106,7 @@ fn results(
             "[partial: {}; narrow the query or its paths]\n",
             unread.join(", ")
         ));
-    } else if !value.page.window().complete() && !items.is_empty() {
+    } else if !value.page.window().complete() && !items.is_empty() && (timed || !guesses) {
         output.push_str("[partial: not every file was read; narrow the query or its paths]\n");
     }
     if explain {
@@ -108,8 +116,18 @@ fn results(
 }
 
 /// How many matches there are past the ones shown, when they were counted.
-fn total(value: &SearchResults, stats: &TextSearchStats) -> Option<String> {
-    let shown = value.page.items().len() as u64;
+fn total(value: &SearchResults, stats: &TextSearchStats, surface: Surface) -> Option<String> {
+    let items = value.page.items();
+    let shown = items.len() as u64;
+    if stats.omitted_matches > 0 && items.last().is_some_and(|hit| hit.reason.related) {
+        let left = stats.omitted_matches;
+        let all = (shown + left).min(u64::from(ATLAS_FIND_PAGE.1));
+        let limit = match surface {
+            Surface::Cli => format!("--limit {all}"),
+            Surface::Tool => format!("limit {all}"),
+        };
+        return Some(format!("[{left} more fit less well: {limit}]\n"));
+    }
     (stats.omitted_matches > 0).then(|| {
         let floor = if value.page.window().complete() {
             ""
@@ -305,8 +323,17 @@ fn target(hit: &SearchHit, with_path: bool) -> String {
         Some(span) => format!("L{}", extent(span)),
         None => "file".to_owned(),
     };
-    let name = escape(&code.name);
+    let name = if hit.reason.related {
+        terminal::preview_line(&code.name, GUESS_BYTES, "…")
+    } else {
+        escape(&code.name)
+    };
     match (code.kind, &code.enclosing_name) {
+        // The owner first: `fn from(_: String) -> Self` says little alone.
+        (Some(_), Some(owner)) => {
+            let owner = terminal::preview_line(owner, OWNER_BYTES, "…");
+            format!("{place} in {owner}: {name}")
+        }
         // A signature says what it declares; a bare name needs its kind.
         (Some(_), _) if name.contains(char::is_whitespace) => {
             format!("{place} definition: {name}")
