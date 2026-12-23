@@ -35,8 +35,8 @@ const EDITS: usize = 3;
 
 /// Inspect's sections; each is absent when the call asked for another.
 pub struct InspectSections<'a> {
-    /// The one definition the packet is about. A whole packet then lists
-    /// only the declarations near it; `section` outline still has them all.
+    /// The one definition the packet is about. A whole packet then counts
+    /// the other declarations in its file; `section` outline lists them.
     pub definition: Option<&'a InspectCandidate>,
     pub outline: Option<&'a Answer<Read<Outline>>>,
     pub refs: Option<&'a Answer<Read<Page<ReferenceHit>>>>,

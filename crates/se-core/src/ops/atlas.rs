@@ -532,10 +532,6 @@ impl AtlasInspect {
     pub fn definition_room(max: usize) -> usize {
         (max / 4).min(DEFINITION_MAX)
     }
-    /// The byte share each section renders into, in output order.
-    pub fn shares(max: usize) -> [usize; 4] {
-        [OUTLINE.0, REFS.0, IMPACT.0, CHANGES.0].map(|share| max / 16 * share as usize)
-    }
     /// The smallest text budget any surface renders a compact answer into,
     /// or `None` for JSON, which the query budget bounds.
     pub fn compact_max(&self) -> Option<usize> {
