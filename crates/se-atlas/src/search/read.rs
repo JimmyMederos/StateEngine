@@ -2,6 +2,7 @@
 //! rows, choosing which candidate files to read, confirming their lines
 //! through custody, and paging the ranked hits.
 use crate::index::{Result, custody::IndexSourceRoot, extract::flags};
+use crate::query::target::MEMBER_KINDS;
 use crate::search::{
     Budget, HitField, HitSource, MAX_CONFIRM_FILES, Scope, SearchOutcome, SearchRequest, confirm,
     keeps,
@@ -179,8 +180,13 @@ impl Reads<'_> {
     }
 }
 
+/// The lines that declare something: not a member's, nor one that only a macro
+/// call names, whose text is often a row of a long table.
 fn symbol_lines(conn: &Connection, file: i64) -> Result<HashSet<u32>> {
-    let mut select = conn.prepare_cached("SELECT line FROM sym WHERE file=?1")?;
+    let mut select = conn.prepare_cached(&format!(
+        "SELECT line FROM sym WHERE file=?1 AND COALESCE(kind, 0) NOT IN {MEMBER_KINDS}
+           AND COALESCE(accuracy, 0) < 16"
+    ))?;
     let lines = select.query_map([file], |row| row.get::<_, i64>(0))?;
     let mut out = HashSet::new();
     for line in lines {

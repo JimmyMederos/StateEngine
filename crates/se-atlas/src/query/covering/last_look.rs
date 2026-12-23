@@ -16,7 +16,8 @@ use crate::query::{
     homonyms::bound_elsewhere,
     impact::{CallerVia, ImpactIncomplete, Postings, WalkedCallers},
     name_postings,
-    refs::{decode_scan_names, scan_profile},
+    profile::scan_profile,
+    refs::decode_scan_names,
     target::{FileRef, file_symbols, resolve_in, symbol_scope, tightest_enclosing},
 };
 use crate::search::{

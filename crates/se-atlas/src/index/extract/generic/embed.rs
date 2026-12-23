@@ -8,7 +8,7 @@
 //! tags, bound attributes and `{expressions}`.
 use super::{Grammar, Spec, by_tag, sniff, trait_of};
 use crate::index::extract::{
-    Symbol, SymbolKind, lex, markup,
+    MAX_MEMBERS, MAX_SYMBOLS, Symbol, SymbolKind, lex, markup,
     outline::{self, Builder, Decl},
 };
 
@@ -163,7 +163,9 @@ pub(crate) fn outline(
             .is_some_and(|spec| spec.family() == "css");
         add(found, cut, styles.filter(|_| css));
     }
-    symbols.truncate(crate::index::extract::MAX_SYMBOLS);
+    let most = MAX_SYMBOLS + MAX_MEMBERS;
+    truncated |= symbols.len() > most;
+    symbols.truncate(most);
     Some((symbols, truncated))
 }
 

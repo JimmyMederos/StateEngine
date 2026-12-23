@@ -57,10 +57,9 @@ pub(crate) fn is_import(spec: &Spec, raw: &str, code: &str) -> bool {
 }
 
 fn line(spec: &Spec, source: &Source<'_>, index: usize, out: &mut Spellings) {
-    let line = &source.lines[index];
-    if line.is_blank() {
+    let Some(line) = source.lines.get(index).filter(|line| !line.is_blank()) else {
         return;
-    }
+    };
     for pattern in spec.imports {
         if *pattern == "./" || !may_match(pattern, spec, source.slice(line.body, line.end)) {
             continue;

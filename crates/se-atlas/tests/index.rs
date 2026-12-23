@@ -74,6 +74,7 @@ fn rust_outline_handles_multiline_headers_and_use_trees() {
         [
             (SymbolKind::Module, "tests", None),
             (SymbolKind::Struct, "Holder", None),
+            (SymbolKind::Field, "name", Some("Holder")),
             (SymbolKind::Impl, "Holder", None),
             (SymbolKind::Method, "fmt", Some("Holder")),
             (SymbolKind::Function, "run", None),
@@ -81,9 +82,9 @@ fn rust_outline_handles_multiline_headers_and_use_trees() {
     );
     let holder = &extracted.symbols[1];
     assert!(holder.exported && holder.sig.starts_with("pub struct Holder"));
-    let fmt = &extracted.symbols[3];
+    let fmt = &extracted.symbols[4];
     assert_eq!((fmt.line, fmt.end_line), (16, 19));
-    assert_eq!(extracted.symbols[2].end_line, 20);
+    assert_eq!(extracted.symbols[3].end_line, 20);
     assert_eq!(
         spellings(&extracted),
         [
@@ -121,6 +122,7 @@ fn typescript_go_and_python_outlines_and_imports() {
         outline(&extracted),
         [
             (SymbolKind::Struct, "Server", None),
+            (SymbolKind::Field, "Name", Some("Server")),
             (SymbolKind::Method, "Start", Some("Server")),
             (SymbolKind::Function, "helper", None),
         ]

@@ -563,6 +563,7 @@ impl<'a> Sources<'a> {
             "SELECT s.id, s.parent, v.tok, s.sig, s.kind, s.line, s.end_line
              FROM sym s JOIN vocab v ON v.id = s.name
              WHERE s.file=?1 AND s.line IS NOT NULL AND s.end_line IS NOT NULL
+               AND COALESCE(s.accuracy, 0) < 16
              ORDER BY s.line, s.id",
         )?;
         let rows = select.query_map([file], |row| {

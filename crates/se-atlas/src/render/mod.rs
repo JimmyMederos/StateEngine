@@ -4,6 +4,7 @@ mod coverage;
 mod diff;
 mod find;
 mod inspect;
+mod members;
 mod names;
 mod pages;
 mod pointer;

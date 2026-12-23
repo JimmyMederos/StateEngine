@@ -385,7 +385,8 @@ schema atlas.inspect --json`; without `--json` it prints only the operation name
   provider conversation; `resume: "session-id"` selects a saved session. `force`
   explicitly consents to stopping the existing lifecycle and jobs.
 - An Atlas `target` is a plain path, `path:line` or symbol name, such as
-  `"src/auth.rs"` or `"authenticate"`. The tagged forms
+  `"src/auth.rs"`, `"authenticate"`, or a field or enum value as `"Session.expires"`
+  and `"Role::Admin"`. The tagged forms
   `{"Symbol":{"Name":{"name":"authenticate"}}}` and `{"File":"src/auth.rs"}` narrow a
   symbol or force a file. Its `root` selects a registered worktree, and `regex` searches live source with a
   case-sensitive expression (`(?i)` ignores case). Remote watch's `measure` reports

@@ -31,6 +31,8 @@ mod diff;
 #[cfg(feature = "listener")]
 mod inspect;
 #[cfg(feature = "listener")]
+mod members;
+#[cfg(feature = "listener")]
 mod names;
 #[cfg(feature = "listener")]
 mod touched;

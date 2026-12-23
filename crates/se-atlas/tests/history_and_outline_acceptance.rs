@@ -67,16 +67,22 @@ fn js_ts_outline_default_params_callbacks_typed_arrows_and_header_cap() -> TestR
             ("build", SymbolKind::Function, true),
             ("f", SymbolKind::Function, true),
             ("Runner", SymbolKind::Class, true),
+            ("list", SymbolKind::Field, false),
             ("add", SymbolKind::Method, false),
             ("onDone", SymbolKind::Method, false),
             ("run", SymbolKind::Method, false),
+            ("hugeDefault", SymbolKind::Function, true),
             ("afterResumedCap", SymbolKind::Function, true),
+            ("hugeParams", SymbolKind::Function, true),
             ("afterLineCap", SymbolKind::Function, true),
         ]
     );
-    assert!(!summary.iter().any(|(name, _, _)| *name == "list"));
-    assert!(!summary.iter().any(|(name, _, _)| *name == "hugeDefault"));
-    assert!(!summary.iter().any(|(name, _, _)| *name == "hugeParams"));
+    // A header past its cap still names its function, down to its last line.
+    for name in ["hugeDefault", "hugeParams"] {
+        let lines = extracted.symbols.iter().find(|s| s.name == name);
+        let lines = lines.map(|s| s.end_line - s.line);
+        assert_eq!(lines, Some(39), "{name}");
+    }
 
     // Confirm the same outline persists through the store and outline query.
     let repo = TestRepo::build("jsts-outline", &[("web/runner.ts", &source)])?;
@@ -102,7 +108,9 @@ fn js_ts_outline_default_params_callbacks_typed_arrows_and_header_cap() -> TestR
             ("add", Some(SymbolKind::Method), 1),
             ("onDone", Some(SymbolKind::Method), 1),
             ("run", Some(SymbolKind::Method), 1),
+            ("hugeDefault", Some(SymbolKind::Function), 0),
             ("afterResumedCap", Some(SymbolKind::Function), 0),
+            ("hugeParams", Some(SymbolKind::Function), 0),
             ("afterLineCap", Some(SymbolKind::Function), 0),
         ]
     );
