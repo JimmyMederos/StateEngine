@@ -179,6 +179,17 @@ pub fn import_support(path: &str) -> ImportSupport {
     }
 }
 
+/// Whether other files may use `path` in a way nothing here can see. No code
+/// imports prose or a package's manifest, so nothing is missed there.
+pub(crate) fn imports_unknown(path: &str) -> bool {
+    let alone = match Grammar::detect(path) {
+        Grammar::Markdown => true,
+        Grammar::Text => generic::is_prose_name(path),
+        _ => manifests::is_manifest(path),
+    };
+    !alone && import_support(path) == ImportSupport::NotUnderstood
+}
+
 /// Outline rules selected for one file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Grammar {

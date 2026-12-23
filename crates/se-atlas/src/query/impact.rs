@@ -23,7 +23,12 @@ use super::{
     name_postings,
     target::{FileRef, resolve_in},
 };
-use crate::index::{Result, custody::IndexSourceRoot, extract::covers::CoverHow, store::Reader};
+use crate::index::{
+    Result,
+    custody::IndexSourceRoot,
+    extract::{covers::CoverHow, imports_unknown},
+    store::Reader,
+};
 use crate::search::{Budget, DEFAULT_DEADLINE};
 use callers::walk_callers;
 use listing::finalize_callers;
@@ -164,17 +169,21 @@ pub struct ImpactIncomplete {
     pub partial_source: bool,
     /// Caller-chain, re-export, or reverse-import expansion hit an internal cap.
     pub limit_reached: bool,
+    /// Nothing proven was found, in a kind of file whose imports are not
+    /// understood: unknown, not none.
+    pub imports_unknown: bool,
 }
 
 impl ImpactIncomplete {
     pub fn any(self) -> bool {
-        self.unreadable_source || self.partial_source || self.limit_reached
+        self.unreadable_source || self.partial_source || self.limit_reached || self.imports_unknown
     }
 
     pub(crate) fn merge(&mut self, other: Self) {
         self.unreadable_source |= other.unreadable_source;
         self.partial_source |= other.partial_source;
         self.limit_reached |= other.limit_reached;
+        self.imports_unknown |= other.imports_unknown;
     }
 }
 
@@ -283,6 +292,15 @@ pub fn impact_with_source(
         out.tests.more_is_floor || out.deadline_reached || out.incomplete.any();
     out.tests = section;
     finalize_callers(&snapshot, walked, &test_ids, &mut out)?;
+    let proven = |caller: &Caller| matches!(caller.via, CallerVia::Imports | CallerVia::Dependent);
+    if out.tests.items.is_empty()
+        && !out.callers.items.iter().any(proven)
+        && out.files.iter().any(|file| imports_unknown(&file.path))
+    {
+        out.incomplete.imports_unknown = true;
+        out.callers.more_is_floor = true;
+        out.tests.more_is_floor = true;
+    }
     if on_time(&mut out) {
         records(&snapshot, &target, &budget, &mut out)?;
     } else {
