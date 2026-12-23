@@ -3,7 +3,7 @@
 use super::*;
 
 /// The longest declaration a guess shows, and the longest owner.
-const GUESS_BYTES: usize = 100;
+const GUESS_BYTES: usize = 90;
 const OWNER_BYTES: usize = 60;
 
 pub fn search(
@@ -328,6 +328,12 @@ fn target(hit: &SearchHit, with_path: bool) -> String {
     } else {
         escape(&code.name)
     };
+    // Every guess is a definition; only other hits need telling apart.
+    let label = if hit.reason.related {
+        ""
+    } else {
+        "definition: "
+    };
     match (code.kind, &code.enclosing_name) {
         // The owner first: `fn from(_: String) -> Self` says little alone.
         (Some(_), Some(owner)) => {
@@ -336,9 +342,9 @@ fn target(hit: &SearchHit, with_path: bool) -> String {
         }
         // A signature says what it declares; a bare name needs its kind.
         (Some(_), _) if name.contains(char::is_whitespace) => {
-            format!("{place} definition: {name}")
+            format!("{place} {label}{name}")
         }
-        (Some(kind), _) => format!("{place} definition: {kind:?} {name}"),
+        (Some(kind), _) => format!("{place} {label}{kind:?} {name}"),
         (None, _) if code.method == FindMethod::MetadataFts && code.pointer.span.is_none() => {
             format!("{place} (path match)")
         }
