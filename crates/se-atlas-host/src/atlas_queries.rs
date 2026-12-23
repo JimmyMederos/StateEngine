@@ -15,6 +15,8 @@ use se_types::{ProjectId, Read};
 use se_types::{SeError, code::*};
 
 #[cfg(feature = "listener")]
+mod ask;
+#[cfg(feature = "listener")]
 mod beside;
 #[cfg(feature = "listener")]
 mod blocks;
@@ -29,6 +31,8 @@ mod names;
 #[cfg(feature = "listener")]
 mod touched;
 
+#[cfg(feature = "listener")]
+pub use ask::{settle, starting};
 /// One presentation path for CLI and MCP. JSON remains the typed wire family.
 pub use se_atlas::render::Surface;
 pub use se_mcp::compact;
@@ -132,6 +136,14 @@ pub fn owner_read<R: Snapshot>(
         ));
     }
     if !readable(&summary) {
+        if let se_core::ops::AtlasRead::Ask(input) = request
+            && let Ok(engine) = owner.engine(project, root)
+        {
+            return within_budget(
+                request.options(),
+                ask::scan(&engine, input, &summary).into(),
+            );
+        }
         return within_budget(request.options(), unavailable(request, summary));
     }
     let engine = owner.engine(project, root)?;
@@ -256,6 +268,7 @@ pub fn execute(
         ImpactPlan,
     };
     Ok(match request {
+        AtlasRead::Ask(input) => ask::ask(engine, input, records, viewer).into(),
         AtlasRead::Find(input) => AtlasFindOutput {
             answer: engine.find(&input.query()?, records)?,
         }
@@ -345,6 +358,12 @@ fn repo_map(engine: &crate::service::Root, budget: u32) -> AtlasResult<Answer<Re
 fn note(output: &mut se_core::ops::AnyOutput, reason: CoverageReason) {
     use se_core::ops::AnyOutput;
     match output {
+        AnyOutput::AtlasAsk(v) => v
+            .value
+            .answers
+            .iter_mut()
+            .flat_map(|answer| answer.reply.indexes_mut())
+            .for_each(|index| index.note(reason)),
         AnyOutput::AtlasFind(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasInspect(v) => v.value.indexes_mut().for_each(|index| index.note(reason)),
         AnyOutput::AtlasRefs(v) => v.value.answer.index.note(reason),
@@ -421,6 +440,12 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
         crate::service::wire::answer(&index, data)
     }
     match request {
+        AtlasRead::Ask(input) => ask::unread(input, || {
+            AskReply::Find(Box::new(AtlasFindOutput {
+                answer: answer(index.clone()),
+            }))
+        })
+        .into(),
         AtlasRead::Find(_) => AtlasFindOutput {
             answer: answer(index),
         }

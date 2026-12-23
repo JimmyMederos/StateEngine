@@ -145,7 +145,20 @@ printed by `se status` (or the file selected by `SE_CONFIG`), set `enabled = tru
 `[atlas]`, then run `se down` and `se up` with the same `--home` you normally use.
 `se config set` changes saved agent settings only.
 
-Agents get five Atlas tools. `stateengine_atlas_inspect` takes one target before an
+One call answers most questions: `se atlas QUESTION` in a shell, or the
+`stateengine_atlas` tool with `query`. The question can be a name (`parse_config`,
+`Store::open`), a path, `path:line`, `"exact text"`, a regex, a few words describing
+the code, or a question of calls (`who calls parse_config`, `what does main call`,
+`how does main reach parse_config`), and the first line of the answer says how it was
+read. A name returns its
+source, callers and covering tests; a name the index does not have is searched for in
+the same call; anything else returns the matching lines or definitions. Up to eight
+questions share one answer: `se atlas parse_config Store::open "retry after a timeout"`.
+A question that cannot be answered says why in its place and never hides the others.
+While the index is still being built, answers come from a live scan of the files and
+say so. A shell removes the outer quotes, so exact text is written `'"exact text"'`.
+
+Five more tools serve one purpose each. `stateengine_atlas_inspect` takes one target before an
 edit and returns, in one call, the definition with its signature and first lines,
 callers and other references, dependents within two hops with possible covering
 tests and linked records, and the changes Atlas indexed in that file in the last
@@ -366,7 +379,9 @@ schema atlas.inspect --json`; without `--json` it prints only the operation name
   explicit `work.addressees`. `quiet` leaves mail unread but suppresses its
   notification.
 - `working_state_set.expect` is the revision just read, or `absent` on first write.
-  Launch starts fresh with StateEngine context. `resume: true` reopens the latest saved
+  Launch starts fresh with StateEngine context. Its first message states the agent's
+  identity, unread mail, open assignments and whether it left a saved note, and tells an
+  agent with a task and nothing waiting to begin without startup calls. `resume: true` reopens the latest saved
   provider conversation; `resume: "session-id"` selects a saved session. `force`
   explicitly consents to stopping the existing lifecycle and jobs.
 - An Atlas `target` is a plain path, `path:line` or symbol name, such as
