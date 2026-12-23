@@ -33,6 +33,10 @@ pub(super) struct CodexBinding {
     pub server: Option<se_proc::ProcessIdentity>,
 }
 
+/// Readiness leaves six seconds for retained cleanup and two for its
+/// response, rather than spending the caller's whole clock first.
+pub(super) const LAUNCH_CLEANUP_RESERVE: Duration = Duration::from_secs(8);
+
 pub(super) struct LaunchHandoff {
     pub images: Option<crate::harness::grapt_process::ImagePair>,
     pub takeover: Option<(
@@ -328,11 +332,9 @@ impl LaunchCoordinator {
                 "the host is joining its owned processes; reconnect after shutdown completes",
             ));
         }
-        // Readiness leaves six seconds for retained cleanup and two for its
-        // response, rather than spending the caller's whole clock first.
         let retained_deadline = deadline
             .retained()
-            .stage(deadline.remaining()?.saturating_sub(Duration::from_secs(8)))?;
+            .stage(deadline.remaining()?.saturating_sub(LAUNCH_CLEANUP_RESERVE))?;
         let attended = !plan.input.detach && plan.profile.provider == se_store::Provider::Claude;
         let waiter = if attended {
             // The CLI's call budget also covers cold host startup. Return a

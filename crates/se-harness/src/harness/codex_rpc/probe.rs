@@ -19,6 +19,7 @@ pub const DEFAULT_BUDGET: Duration = Duration::from_secs(30);
 const MAX_ATTEMPT_BUDGET: Duration = Duration::from_secs(15);
 const MAX_ATTEMPTS: usize = 2;
 const MIN_RETRY_BUDGET: Duration = Duration::from_millis(250);
+const MAX_REAP_HEADROOM: Duration = Duration::from_secs(2);
 const OUTPUT_PER_STREAM: u64 = 8 * 1024;
 
 enum AttemptError {
@@ -102,8 +103,9 @@ fn timeout_error(attempts: usize) -> SeError {
 
 fn attempt_deadlines(budget: Duration) -> (Instant, Instant) {
     let end = Instant::now() + budget;
-    // Reserve part of this attempt's ceiling for killing and reaping.
-    let run_end = end - (budget / 5).min(Duration::from_millis(500));
+    // Reserve part of this attempt's ceiling for killing and reaping, with
+    // enough headroom for a stalled disk while staying within short budgets.
+    let run_end = end - (budget / 5).min(MAX_REAP_HEADROOM);
     (end, run_end)
 }
 
@@ -156,8 +158,12 @@ async fn reap_child(child: &mut crate::child_io::Child, end: Instant) -> Result<
     }
     match tokio::time::timeout_at(tokio::time::Instant::from_std(end), child.wait()).await {
         Ok(Ok(_)) => Ok(()),
-        _ => Err(incompatible(
-            "version probe failed and its child exit is unproved",
+        Ok(Err(error)) => Err(incompatible(
+            &format!("version probe failed and waiting on its child failed: {error}"),
+            "Reconcile the exact probe child before retrying.",
+        )),
+        Err(_) => Err(incompatible(
+            "version probe failed and its child exit is unproved before the probe deadline",
             "Reconcile the exact probe child before retrying.",
         )),
     }
@@ -271,6 +277,63 @@ fn parse_version(
         version: version.into(),
         protocol: "app-server/stdio-json-lines".into(),
     })
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::{MAX_REAP_HEADROOM, attempt_deadlines, probe, timeout_error};
+    use se_types::Detail;
+    use std::{path::Path, time::Duration};
+
+    type Check = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn attempt_deadlines_scales_reap_headroom_up_to_cap() {
+        let (full_end, full_run) = attempt_deadlines(Duration::from_secs(15));
+        assert_eq!(
+            full_end.saturating_duration_since(full_run),
+            MAX_REAP_HEADROOM
+        );
+
+        let (short_end, short_run) = attempt_deadlines(Duration::from_millis(500));
+        assert_eq!(
+            short_end.saturating_duration_since(short_run),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn timeout_error_reports_busy_machine_for_single_and_retried_probes() -> Check {
+        for (attempts, expect_retry) in [(1, false), (2, true)] {
+            let error = timeout_error(attempts);
+            let Detail::ProviderIncompatible(detail) = error.body.detail() else {
+                return Err(format!(
+                    "expected ProviderIncompatible, got {:?}",
+                    error.body.detail()
+                )
+                .into());
+            };
+            assert!(detail.reason.contains("timed out"), "{}", detail.reason);
+            assert!(detail.reason.contains("busy"), "{}", detail.reason);
+            assert_eq!(detail.reason.contains("after retry"), expect_retry);
+            assert!(
+                detail.next_step.contains("less busy"),
+                "{}",
+                detail.next_step
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relative_command_and_zero_budget_refuse_promptly() -> Check {
+        let rel = probe(Path::new("codex"), Duration::from_secs(1)).await;
+        assert!(rel.is_err());
+        let abs = std::env::current_exe()?;
+        let zero = probe(&abs, Duration::ZERO).await;
+        assert!(zero.is_err());
+        Ok(())
+    }
 }
 
 #[cfg(all(test, unix))]

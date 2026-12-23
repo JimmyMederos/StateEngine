@@ -15,6 +15,9 @@ impl LaunchCoordinator {
         let mut reports = stopped.lock().await;
         let mut checked = self.replan_launch(&plan, &admission, deadline).await?;
         checked.prepare_replacement(&plan, None, false)?;
+        if reports.is_empty() {
+            ensure_takeover_replacement_budget(&plan.agent.name, deadline)?;
+        }
         let mut failures = Vec::new();
         let embedded = self
             .retire_embedded_bindings(

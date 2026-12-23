@@ -11,9 +11,17 @@ use se_core::ops::{
 use se_store::{Admission, EventBody};
 use se_types::{LifecycleId, Result, SeError, SessionId};
 use sha2::Digest;
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Duration};
 mod replacement;
 mod selection;
+
+/// Minimum time strictly above `LAUNCH_CLEANUP_RESERVE` needed to stop the
+/// original selection, replan, and start the successor during takeover.
+const TAKEOVER_SUCCESSOR_HEADROOM: Duration = Duration::from_secs(4);
+/// Minimum remaining caller budget required before takeover may stop the
+/// original agent (`LAUNCH_CLEANUP_RESERVE` + `TAKEOVER_SUCCESSOR_HEADROOM`).
+pub(super) const TAKEOVER_REPLACEMENT_MIN_BUDGET: Duration =
+    super::supervisor::LAUNCH_CLEANUP_RESERVE.saturating_add(TAKEOVER_SUCCESSOR_HEADROOM);
 type Stopped =
     Arc<tokio::sync::Mutex<std::collections::BTreeMap<se_types::LifecycleId, TakeoverReport>>>;
 use selection::{combine_reports, process_identity};
@@ -137,8 +145,12 @@ impl LaunchCoordinator {
             .preflight_relaunch(&mut plan, &admission, deadline)
             .await?;
         // Anything the successor's launch would refuse is refused here, while
-        // the original agent is still running.
-        self.qualify(&plan, images.clone(), deadline).await?;
+        // the original agent is still running. Cap qualification so a slow or
+        // hanging probe leaves enough budget for stopping and launching the
+        // successor (or sending the refusal reply inside the caller's clock).
+        let qualify_deadline = takeover_qualify_deadline(&plan.agent.name, deadline)?;
+        self.qualify(&plan, images.clone(), &qualify_deadline)
+            .await?;
         let preflight = ReplacementPreflight {
             images,
             fallback: (plan.conversation != original_conversation)
@@ -544,7 +556,96 @@ fn inventory(
     Ok((jobs, scope.to_owned()))
 }
 
+fn insufficient_takeover_budget(agent: &str, remaining: Duration) -> SeError {
+    SeError::new(se_types::Detail::LaunchFailed(
+        se_types::details::LaunchFailed {
+            subject: agent.into(),
+            reason: format!(
+                "not enough launch deadline remains ({}ms left; at least {}s required) to stop the running agent and start a successor safely; no process was stopped",
+                remaining.as_millis(),
+                TAKEOVER_REPLACEMENT_MIN_BUDGET.as_secs()
+            ),
+            next_step: "Retry `se launch --force` once the machine is less busy or with a full launch deadline.".into(),
+        },
+    ))
+}
+
+fn takeover_qualify_deadline(agent: &str, deadline: &Deadline) -> Result<Deadline> {
+    let remaining = deadline.remaining()?;
+    let budget = remaining.saturating_sub(TAKEOVER_REPLACEMENT_MIN_BUDGET);
+    if budget.is_zero() {
+        return Err(insufficient_takeover_budget(agent, remaining));
+    }
+    deadline.stage(budget)
+}
+
+pub(super) fn ensure_takeover_replacement_budget(agent: &str, deadline: &Deadline) -> Result<()> {
+    let remaining = deadline.remaining()?;
+    if remaining < TAKEOVER_REPLACEMENT_MIN_BUDGET {
+        return Err(insufficient_takeover_budget(agent, remaining));
+    }
+    Ok(())
+}
+
 struct InspectedJob {
     identity: se_proc::ProcessIdentity,
     view: TakeoverJob,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        TAKEOVER_REPLACEMENT_MIN_BUDGET, ensure_takeover_replacement_budget,
+        takeover_qualify_deadline,
+    };
+    use crate::client::lease::Deadline;
+    use se_types::Detail;
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::Duration,
+    };
+
+    type Check = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn takeover_qualify_deadline_reserves_replacement_budget_and_refuses_short_deadlines() -> Check
+    {
+        let full = Deadline::new(Duration::from_secs(30), Arc::new(AtomicBool::new(false)))?;
+        let capped = takeover_qualify_deadline("worker", &full)?;
+        let reserved = full.at().saturating_duration_since(capped.at());
+        assert!(
+            reserved >= TAKEOVER_REPLACEMENT_MIN_BUDGET - Duration::from_millis(50),
+            "expected at least {:?} reserved, got {:?}",
+            TAKEOVER_REPLACEMENT_MIN_BUDGET,
+            reserved
+        );
+        ensure_takeover_replacement_budget("worker", &full)?;
+
+        for short in [Duration::from_secs(7), Duration::from_secs(11)] {
+            let deadline = Deadline::new(short, Arc::new(AtomicBool::new(false)))?;
+            let qualify_err = match takeover_qualify_deadline("worker", &deadline) {
+                Ok(_) => return Err(format!("short qualify {short:?} unexpectedly passed").into()),
+                Err(error) => error,
+            };
+            let replace_err = match ensure_takeover_replacement_budget("worker", &deadline) {
+                Ok(()) => {
+                    return Err(format!("short replacement {short:?} unexpectedly passed").into());
+                }
+                Err(error) => error,
+            };
+            for error in [qualify_err, replace_err] {
+                let Detail::LaunchFailed(detail) = error.body.detail() else {
+                    return Err(
+                        format!("expected LaunchFailed, got {:?}", error.body.detail()).into(),
+                    );
+                };
+                assert!(
+                    detail.reason.contains("no process was stopped"),
+                    "{}",
+                    detail.reason
+                );
+            }
+        }
+        Ok(())
+    }
 }

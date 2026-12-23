@@ -261,7 +261,7 @@ async fn exchange(
                 remedy.command = None;
                 return Err(body.with_remedy(remedy).into());
             }
-            return Err(authorization_refusal(&diagnostics));
+            return Err(authorization_refusal(status.code(), &diagnostics));
         }
         Ok(response)
     })
@@ -272,23 +272,27 @@ async fn exchange(
             super::command::close(&mut child).await?;
             match result {
                 Ok(Err(error)) => Err(error),
-                _ => Err(unavailable(
-                    "SSH native command timed out; the remote machine may be off or unreachable, or its startup or authorization exceeded the deadline",
+                _ => Err(super::unavailable_with_next_step(
+                    "SSH native command timed out; the remote machine may be powered off or unreachable, or its startup or authorization exceeded the deadline",
+                    "Check that the remote machine is powered on and reachable on the network, and verify the saved SSH destination and machine name. Keep the original request key when retrying a send.",
                 )),
             }
         }
     }
 }
 
-fn authorization_refusal(diagnostics: &[u8]) -> se_types::SeError {
+fn authorization_refusal(exit_code: Option<i32>, diagnostics: &[u8]) -> se_types::SeError {
     let text = String::from_utf8_lossy(diagnostics);
-    if let Some(cause) = crate::ssh_transport::unreachable_reason(&text) {
-        return super::unavailable(&format!(
-            "SSH authorization failed because the remote machine may be off or unreachable (SSH reported: {cause})"
-        ));
+    if let Some(failure) = crate::ssh_transport::classify_ssh_failure(exit_code, &text) {
+        return crate::ssh_transport::classified_unavailable(
+            "SSH authorization failed",
+            "",
+            failure,
+            true,
+        );
     }
     super::unavailable(
-        "SSH authorization failed; the remote machine may be off or unreachable, or the saved SSH destination, login or native owner access was refused",
+        "SSH authorization refused; check the saved SSH destination and native owner access",
     )
 }
 
@@ -334,19 +338,19 @@ mod tests {
     }
 
     #[test]
-    fn authorization_refusal_names_unreachable_host_without_echoing_raw_stderr() {
-        let error = authorization_refusal(
-            b"secret-arg [31m ssh: connect to host sleeper port 22: No route to host
-",
+    fn authorization_refusal_never_echoes_raw_stderr() {
+        let unreachable = authorization_refusal(
+            Some(255),
+            b"secret-arg \x1b[31m\nssh: connect to host secret-box.internal port 22: No route to host\n",
         );
-        let se_types::Detail::ListenerUnavailable(detail) = error.body.detail() else {
+        let se_types::Detail::ListenerUnavailable(detail) = unreachable.body.detail() else {
             panic!(
                 "expected listener-unavailable, got {:?}",
-                error.body.detail()
+                unreachable.body.detail()
             );
         };
         assert!(
-            detail.reason.contains("off or unreachable"),
+            detail.reason.contains("powered off or unreachable"),
             "{}",
             detail.reason
         );
@@ -355,20 +359,96 @@ mod tests {
             "{}",
             detail.reason
         );
-        assert!(!detail.reason.contains("secret-arg"), "{}", detail.reason);
-        assert!(!detail.reason.contains(''), "{}", detail.reason);
-
-        let generic = authorization_refusal(b"");
-        let se_types::Detail::ListenerUnavailable(detail) = generic.body.detail() else {
-            panic!(
-                "expected listener-unavailable, got {:?}",
-                generic.body.detail()
-            );
-        };
         assert!(
-            detail.reason.contains("off or unreachable"),
+            detail.next_step.contains("powered on and reachable"),
             "{}",
-            detail.reason
+            detail.next_step
         );
+        assert!(!detail.reason.contains("secret-arg"), "{}", detail.reason);
+        assert!(!detail.reason.contains("secret-box"), "{}", detail.reason);
+        assert!(!detail.reason.contains('\x1b'), "{}", detail.reason);
+    }
+
+    #[test]
+    fn authorization_refusal_distinguishes_ssh_failure_classes() {
+        for (exit_code, stderr, expect_reason, forbid_off) in [
+            (
+                Some(255),
+                &b"ssh: connect to host sleeper port 22: Connection timed out\n"[..],
+                "powered off or unreachable",
+                false,
+            ),
+            (Some(255), &b""[..], "powered off or unreachable", false),
+            (
+                Some(255),
+                &b"ssh: connect to host sleeper port 22: Connection refused\n"[..],
+                "refused the SSH connection",
+                true,
+            ),
+            (
+                Some(255),
+                &b"banner exchange: Connection to 127.0.0.1 port 22: Connection refused\n"[..],
+                "refused the SSH connection",
+                true,
+            ),
+            (
+                Some(255),
+                &b"Permission denied (publickey).\n"[..],
+                "SSH authentication was refused",
+                true,
+            ),
+            (
+                Some(255),
+                &b"Host key verification failed.\n"[..],
+                "SSH host key verification failed",
+                true,
+            ),
+            (
+                Some(255),
+                &b"Could not resolve hostname ghost\n"[..],
+                "hostname could not be resolved",
+                true,
+            ),
+            (
+                Some(127),
+                &b"bash: se: command not found\n"[..],
+                "SSH authorization refused",
+                true,
+            ),
+            (
+                Some(1),
+                &b"se: cannot reach local host socket: Connection refused (os error 111)\n"[..],
+                "SSH authorization refused",
+                true,
+            ),
+        ] {
+            let error = authorization_refusal(exit_code, stderr);
+            let se_types::Detail::ListenerUnavailable(detail) = error.body.detail() else {
+                panic!(
+                    "expected listener-unavailable, got {:?}",
+                    error.body.detail()
+                );
+            };
+            assert!(
+                detail.reason.contains(expect_reason),
+                "exit={exit_code:?} stderr={:?} reason={}",
+                String::from_utf8_lossy(stderr),
+                detail.reason
+            );
+            if forbid_off {
+                assert!(
+                    !detail.reason.contains("off or unreachable"),
+                    "stderr={:?} reason={}",
+                    String::from_utf8_lossy(stderr),
+                    detail.reason
+                );
+                assert!(
+                    !detail.next_step.contains("powered on"),
+                    "stderr={:?} next_step={}",
+                    String::from_utf8_lossy(stderr),
+                    detail.next_step
+                );
+            }
+        }
     }
 }

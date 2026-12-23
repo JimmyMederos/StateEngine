@@ -1,7 +1,7 @@
 //! Owned loopback forwarding through the user's SSH configuration.
 //! Dropping a forward closes only SSH; it never stops a remote host or agent.
 use super::RemoteReady;
-use super::channel::unavailable;
+use super::channel::{unavailable, unavailable_with_next_step};
 use crate::ssh_transport::Diagnostics;
 use se_harness::child_io::Child;
 mod authorization;
@@ -99,16 +99,22 @@ impl Forward {
         // kills) it rather than leaving an unverified forward to be reused.
         let ready = timeout(Duration::from_secs(15), async {
             loop {
-                let running = child.try_wait().map_err(|_| unavailable("cannot inspect SSH readiness"))?.is_none();
-                if !running {
+                if let Some(status) = child
+                    .try_wait()
+                    .map_err(|_| unavailable("cannot inspect SSH readiness"))?
+                {
                     if let Some(error) = diagnostics
-                        .exit_refusal(&self.config.destination, self.config.remote_port)
+                        .exit_refusal(
+                            &self.config.destination,
+                            self.config.remote_port,
+                            status.code(),
+                        )
                         .await
                     {
                         return Err(error);
                     }
                     return Err(unavailable(
-                        "SSH connection or forwarding failed; the remote machine may be off or unreachable, or SSH login, host-key trust or forwarding permission was refused",
+                        "SSH forwarding failed; check authentication, host-key trust and forwarding permission",
                     ));
                 }
                 if let Ok(Ok(stream)) = timeout(Duration::from_millis(100), tokio::net::TcpStream::connect(self.config.local)).await {
@@ -125,8 +131,9 @@ impl Forward {
                 self.close().await?;
                 match result {
                     Ok(Err(error)) => Err(error),
-                    _ => Err(unavailable(
-                        "SSH connection timed out after fifteen seconds; the remote machine may be off or unreachable",
+                    _ => Err(unavailable_with_next_step(
+                        "SSH connection timed out after fifteen seconds; the remote machine may be powered off or unreachable",
+                        "Check that the remote machine is powered on and reachable on the network, and verify the saved SSH destination and machine name. Keep the original request key when retrying a send.",
                     )),
                 }
             }

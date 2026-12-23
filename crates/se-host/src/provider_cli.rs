@@ -7,7 +7,8 @@ use std::{
     time::Duration,
 };
 
-const BUDGET: Duration = se_harness::codex_rpc::probe::DEFAULT_BUDGET;
+const CLAUDE_BUDGET: Duration = Duration::from_secs(5);
+const CODEX_BUDGET: Duration = se_harness::codex_rpc::probe::DEFAULT_BUDGET;
 
 /// One provider CLI as launch would find it. A refusal keeps the launch probe's own reason.
 pub enum CliState {
@@ -136,10 +137,14 @@ fn version(executable: &Path, kind: Kind) -> Result<String> {
                     })?;
                 runtime.block_on(async {
                     match kind {
-                        Kind::Claude => se_harness::probe_claude_version(executable, BUDGET).await,
-                        Kind::Codex => se_harness::codex_rpc::probe::probe(executable, BUDGET)
-                            .await
-                            .map(|probed| probed.version),
+                        Kind::Claude => {
+                            se_harness::probe_claude_version(executable, CLAUDE_BUDGET).await
+                        }
+                        Kind::Codex => {
+                            se_harness::codex_rpc::probe::probe(executable, CODEX_BUDGET)
+                                .await
+                                .map(|probed| probed.version)
+                        }
                     }
                 })
             })

@@ -51,7 +51,7 @@ pub async fn upload(
     let started = std::time::Instant::now();
     let result = {
         let transfer = async {
-            let (_, _, stderr_tail) = tokio::try_join!(
+            let (_, _, stderr_summary) = tokio::try_join!(
                 async {
                     input
                         .write_all(batch.as_bytes())
@@ -67,19 +67,21 @@ pub async fn upload(
                 drain(output, 65536),
                 read_errors(destination, errors)
             )?;
-            if !child
+            let status = child
                 .wait()
                 .await
-                .map_err(|_| unavailable("SFTP image completion unreadable"))?
-                .success()
-            {
-                if let Some(cause) = super::unreachable_reason(&stderr_tail) {
-                    return Err(unavailable(&format!(
-                        "SFTP image transfer failed because the remote machine may be off or unreachable (SSH reported: {cause}); the image was not published"
-                    )));
+                .map_err(|_| unavailable("SFTP image completion unreadable"))?;
+            if !status.success() {
+                if let Some(failure) = stderr_summary.failure_for(status.code()) {
+                    return Err(super::classified_unavailable(
+                        "SFTP image transfer failed",
+                        "; the image was not published",
+                        failure,
+                        false,
+                    ));
                 }
                 return Err(unavailable(
-                    "SFTP image stream failed; the remote machine may be off or unreachable, or the SSH transfer was refused; the image was not published",
+                    "SFTP image stream failed; the image was not published",
                 ));
             }
             Ok(())

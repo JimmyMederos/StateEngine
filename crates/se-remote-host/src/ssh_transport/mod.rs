@@ -19,14 +19,15 @@ use tokio::{
     process::Command,
     time::timeout,
 };
+mod classify;
 mod diagnostics;
 mod sftp;
 mod transfer;
 #[cfg(all(test, windows))]
 mod windows_stdout_eof;
+pub(crate) use classify::{SshFailure, classified_unavailable, classify_ssh_failure};
 pub use diagnostics::Diagnostics;
-use diagnostics::read_errors;
-pub(crate) use diagnostics::unreachable_reason;
+use diagnostics::{StderrSummary, read_errors};
 pub use transfer::upload;
 
 /// Require an already trusted host key on every StateEngine SSH channel.
@@ -77,8 +78,10 @@ const BOOTSTRAP_BOUND: Duration = Duration::from_secs(25);
 #[derive(Debug)]
 pub struct SshOutcome {
     pub success: bool,
+    pub exit_code: Option<i32>,
     pub stdout: zeroize::Zeroizing<Vec<u8>>,
     pub stderr_tail: String,
+    pub(crate) ssh_failure: Option<SshFailure>,
 }
 
 /// What the deadline refusal can still know once the readers are dropped:
@@ -146,7 +149,7 @@ async fn run(
     let result = timeout(bound, {
         async {
             let ev = Arc::clone(&evidence);
-            let (_, stderr_tail) = tokio::try_join!(
+            let (_, stderr_summary) = tokio::try_join!(
                 drain_stdout(stdout, &ev),
                 drain_stderr(destination, stderr, &ev)
             )?;
@@ -165,6 +168,7 @@ async fn run(
                 .wait()
                 .await
                 .map_err(|_| unavailable("SSH completion could not be observed"))?;
+            let exit_code = status.code();
             // The evidence keeps every observed byte until the child is joined,
             // so a deadline refusal below still counts them.
             let stdout = ev
@@ -173,8 +177,10 @@ async fn run(
                 .unwrap_or_default();
             Ok(SshOutcome {
                 success: status.success(),
+                exit_code,
                 stdout,
-                stderr_tail,
+                ssh_failure: stderr_summary.failure_for(exit_code),
+                stderr_tail: stderr_summary.tail,
             })
         }
     })
@@ -233,7 +239,7 @@ async fn drain_stderr(
     destination: &str,
     stderr: impl AsyncRead + Unpin,
     ev: &Arc<Mutex<DeadlineEvidence>>,
-) -> Result<String> {
+) -> Result<StderrSummary> {
     read_errors(
         destination,
         Counting {
@@ -289,13 +295,18 @@ fn deadline_refusal(ev: &Mutex<DeadlineEvidence>, bound: Duration, child_state: 
         .unwrap_or((0, false, 0, false));
     let number = bound.as_secs();
     let unit = if number == 1 { "second" } else { "seconds" };
+    let next_step = if child_state == "was still running" && stdout == 0 {
+        "The remote machine may be powered off or unreachable; check that it is powered on and reachable, verify the saved SSH destination and machine name, then retry the bootstrap."
+    } else {
+        "Check the saved SSH destination and machine name, then retry the bootstrap."
+    };
     unavailable_with_next_step(
         &format!(
             "SSH bootstrap exceeded {number} {unit}: {stdout} stdout bytes ({}), {stderr} stderr bytes ({}); the client {child_state} at the deadline",
             pipe_state(stdout_closed),
             pipe_state(stderr_closed),
         ),
-        "The remote machine may be off or unreachable; check that it is powered on and reachable, verify the saved SSH destination and machine name, then retry the bootstrap.",
+        next_step,
     )
 }
 
