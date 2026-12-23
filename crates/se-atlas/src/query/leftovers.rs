@@ -1,0 +1,529 @@
+//! Every line that still says a name its file no longer declares, found by
+//! reading each indexed file that holds the word and split into code and the
+//! prose around it. A line that says the word for something else is counted
+//! apart, never mixed in and never dropped without a count.
+use super::{
+    WalkBounds, dir_of,
+    names::{Change, NameDelta},
+    symbol_importers,
+    target::{file_by_path, file_symbols, symbols_named, tightest_enclosing},
+};
+use crate::index::{
+    Result,
+    custody::{GuardedRead, IndexSourceRoot},
+    extract::{
+        Grammar, SymbolKind, find_words, is_module_source, lex,
+        tokens::{MAX_TOKEN_BYTES, split_parts},
+    },
+    store::{ReadSnapshot, Reader},
+};
+use crate::search::{Budget, confirm::hit_text};
+use std::{collections::HashSet, time::Instant};
+
+/// Lines kept for one name; every line found is still counted.
+const MAX_KEPT: usize = 200;
+/// Files whose outline is read to name the function around a line.
+const MAX_OUTLINED: usize = 64;
+
+/// Where on its line a name stands, in the order an editor needs them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Place {
+    Code,
+    Comment,
+    String,
+    Docs,
+    Config,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Use {
+    pub path: String,
+    pub line: u32,
+    pub text: String,
+    pub enclosing: Option<String>,
+    pub place: Place,
+}
+
+/// Lines, and the files they are in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Total {
+    pub lines: u32,
+    pub files: u32,
+}
+
+impl Total {
+    fn add(&mut self, lines: u32) {
+        self.lines = self.lines.saturating_add(lines);
+        self.files = self.files.saturating_add(u32::from(lines > 0));
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Leftovers {
+    /// Code first, then by path and line.
+    pub uses: Vec<Use>,
+    pub code: Total,
+    pub text: Total,
+    /// Lines whose word is another declaration's, or may be.
+    pub others: Total,
+    /// Every file that may hold the name was read whole.
+    pub complete: bool,
+}
+
+/// What still says the name `delta` lost, as the files read now.
+pub fn leftovers(
+    reader: &Reader,
+    root: &IndexSourceRoot,
+    delta: &NameDelta,
+    deadline: Instant,
+) -> Result<Leftovers> {
+    let snapshot = reader.snapshot()?;
+    let judge = Judge::new(&snapshot, delta, deadline)?;
+    let scan = Scan {
+        snapshot: &snapshot,
+        root,
+        own: &delta.path,
+        deadline,
+    };
+    scan.run(&delta.name, |file, path, bytes| {
+        judge.read(file, path, bytes)
+    })
+}
+
+/// What still names a file that is gone from `path`: imports of its module,
+/// and its file name in scripts, docs and configuration.
+pub fn file_leftovers(
+    reader: &Reader,
+    root: &IndexSourceRoot,
+    path: &str,
+    deadline: Instant,
+) -> Result<Leftovers> {
+    let snapshot = reader.snapshot()?;
+    let named = NamedFile::new(&snapshot, path)?;
+    let scan = Scan {
+        snapshot: &snapshot,
+        root,
+        own: path,
+        deadline,
+    };
+    // One word of the name finds the files; the whole name is checked there.
+    let words = split_words(named.module.unwrap_or(named.stem));
+    let word = words.max_by_key(|word| word.len()).unwrap_or_default();
+    scan.run(word, |_, path, bytes| (named.read(path, bytes), 0))
+}
+
+/// One bounded read of every indexed file that holds a word.
+struct Scan<'a> {
+    snapshot: &'a ReadSnapshot<'a>,
+    root: &'a IndexSourceRoot,
+    /// The changed file, read first.
+    own: &'a str,
+    deadline: Instant,
+}
+
+impl Scan<'_> {
+    /// `judge` answers the uses in one file and how many of its lines say the
+    /// word for something else.
+    fn run(
+        &self,
+        word: &str,
+        judge: impl Fn(i64, &str, &[u8]) -> (Vec<Use>, u32),
+    ) -> Result<Leftovers> {
+        let mut out = Leftovers {
+            complete: true,
+            ..Leftovers::default()
+        };
+        let Some(mut files) = holders(self.snapshot, word)? else {
+            // The index does not keep this spelling as one word.
+            out.complete = false;
+            return Ok(out);
+        };
+        files.sort_unstable_by(|a, b| (a.1 != self.own, &a.1).cmp(&(b.1 != self.own, &b.1)));
+        let mut outlined = 0;
+        for (file, path) in &files {
+            if Instant::now() >= self.deadline {
+                out.complete = false;
+                break;
+            }
+            let bytes = match self.root.read_guarded_file(path) {
+                Ok(GuardedRead::Source(source)) => {
+                    out.complete &= !source.prefix_only;
+                    source.bytes
+                }
+                // Gone since it was indexed: it says nothing any more.
+                Ok(GuardedRead::Absent) => continue,
+                Ok(GuardedRead::Denied | GuardedRead::Refused) | Err(_) => {
+                    out.complete = false;
+                    continue;
+                }
+            };
+            let (mut uses, others) = judge(*file, path, &bytes);
+            let code = uses.iter().filter(|one| one.place == Place::Code).count();
+            out.others.add(others);
+            out.code.add(u32::try_from(code).unwrap_or(u32::MAX));
+            out.text
+                .add(u32::try_from(uses.len() - code).unwrap_or(u32::MAX));
+            if code > 0 && outlined < MAX_OUTLINED {
+                outlined += 1;
+                self.enclose(*file, &mut uses)?;
+            }
+            out.uses.append(&mut uses);
+        }
+        out.uses
+            .sort_by(|a, b| (a.place, &a.path, a.line).cmp(&(b.place, &b.path, b.line)));
+        out.uses.truncate(MAX_KEPT);
+        Ok(out)
+    }
+
+    /// Name the function or type around each line of code.
+    fn enclose(&self, file: i64, uses: &mut [Use]) -> Result<()> {
+        let symbols = file_symbols(self.snapshot, file)?;
+        for one in uses.iter_mut().filter(|one| one.place == Place::Code) {
+            let around = tightest_enclosing(&symbols, one.line);
+            one.enclosing = around.map(|symbol| symbol.name.clone());
+        }
+        Ok(())
+    }
+}
+
+/// The parts of a file name the index keeps as words.
+fn split_words(name: &str) -> impl Iterator<Item = &str> {
+    name.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+}
+
+/// `(id, path)` of every indexed file that holds `name`, or `None` when the
+/// index cannot say.
+fn holders(snapshot: &ReadSnapshot<'_>, name: &str) -> Result<Option<Vec<(i64, String)>>> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    if name.is_empty() || name.len() > MAX_TOKEN_BYTES || !name.chars().all(word) {
+        return Ok(None);
+    }
+    let Some(token) = snapshot.token_id(&name.to_lowercase())? else {
+        return Ok(Some(Vec::new()));
+    };
+    let mut path_of = snapshot
+        .connection()
+        .prepare_cached("SELECT path FROM files WHERE id=?1")?;
+    let files = snapshot.read_postings(token)?.into_iter();
+    files
+        .map(|(file, _)| Ok((file, path_of.query_row([file], |row| row.get(0))?)))
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+/// Tells a line that uses the lost name from one that uses the same word.
+struct Judge<'a> {
+    delta: &'a NameDelta,
+    /// Files that import the name from the file that lost it, when another
+    /// declaration of the same name exists to be confused with.
+    bound: Option<HashSet<i64>>,
+    /// The word is no plain English word, so prose that says it means it.
+    distinct: bool,
+    rust: bool,
+    /// The old file's module name, which a moved name is imported by.
+    module: Option<&'a str>,
+}
+
+impl<'a> Judge<'a> {
+    fn new(snapshot: &ReadSnapshot<'_>, delta: &'a NameDelta, deadline: Instant) -> Result<Self> {
+        let moved = match &delta.change {
+            Change::Moved { path, .. } | Change::Renamed { path, .. } => Some(path.as_str()),
+            Change::Removed | Change::Redeclared { .. } => None,
+        };
+        let (same, _) = symbols_named(snapshot, &delta.name)?;
+        let own = |path: &str| path == delta.path || Some(path) == moved;
+        // Values and fields are always told apart by the type before them.
+        let confusable = !delta.kind.is_member()
+            && same
+                .iter()
+                .any(|symbol| !own(&symbol.file.path) && symbol.kind != Some(SymbolKind::Test));
+        let bound = match file_by_path(snapshot, &delta.path)? {
+            Some(file) if confusable => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let budget = Budget::start(left);
+                let bounds = WalkBounds::new(Some(&budget));
+                let (found, _) = symbol_importers(snapshot, file.id, &delta.name, bounds)?;
+                let mut found: HashSet<i64> = found.into_keys().collect();
+                found.insert(file.id);
+                Some(found)
+            }
+            None if confusable => Some(HashSet::new()),
+            Some(_) | None => None,
+        };
+        let first = delta.name.chars().next();
+        let parts = split_parts(&delta.name).len();
+        Ok(Self {
+            delta,
+            bound,
+            distinct: parts > 1
+                || delta.name.contains('_')
+                || first.is_some_and(char::is_uppercase),
+            rust: Grammar::detect(&delta.path) == Grammar::Rust,
+            module: match &delta.change {
+                Change::Moved { .. } => module_of(&delta.path),
+                Change::Removed | Change::Renamed { .. } | Change::Redeclared { .. } => None,
+            },
+        })
+    }
+
+    /// The lines of one file that use the name, and how many others say it.
+    fn read(&self, file: i64, path: &str, bytes: &[u8]) -> (Vec<Use>, u32) {
+        // Prose and configuration import nothing, so they are never told
+        // apart by what they import.
+        let foreign = is_module_source(path)
+            && self
+                .bound
+                .as_ref()
+                .is_some_and(|bound| !bound.contains(&file));
+        let (uses, others) = each_line(path, bytes, &self.delta.name, |place, spot, line| {
+            !foreign
+                && self.means(place, line.of(place), spot)
+                && self
+                    .module
+                    .is_none_or(|module| !find_words(line.quoted, module, true).is_empty())
+        });
+        // A moved name is still right wherever it is not imported.
+        (uses, if self.module.is_none() { others } else { 0 })
+    }
+
+    /// Whether the word at `spot` can be the lost name rather than another
+    /// thing called the same.
+    fn means(&self, place: Place, line: &str, (start, end): (usize, usize)) -> bool {
+        let before = line.get(..start).unwrap_or_default().trim_end();
+        let after = line.get(end..).unwrap_or_default().trim_start();
+        let member = before.ends_with('.') || before.ends_with("?.");
+        let scoped = before.ends_with("::");
+        if self.delta.kind.is_member() {
+            return self.means_member(line, before, after, member || scoped);
+        }
+        if place != Place::Code {
+            // A plain word in prose is a word; written as code it is the name.
+            return self.distinct
+                || member
+                || scoped
+                || before.ends_with('`')
+                || after.starts_with(['(', '`'])
+                || after.starts_with("::");
+        }
+        if declares(before) {
+            return false;
+        }
+        match self.delta.kind {
+            // Rust calls a method on something and a function on nothing.
+            SymbolKind::Method if self.rust => member || scoped,
+            SymbolKind::Function if self.rust => !member,
+            // What stands on its own is no attribute of an object.
+            _ if self.delta.container.is_none() => {
+                let object = before.trim_end_matches(['?', '.']);
+                let own = ["self", "this", "cls"].iter().any(|own| {
+                    let rest = object.strip_suffix(own);
+                    rest.is_some_and(|rest| !rest.ends_with(|c: char| c.is_alphanumeric()))
+                });
+                !(member && own)
+            }
+            _ => true,
+        }
+    }
+
+    /// An enum value or field, known by the type written before it, or as a
+    /// field by the dot before or the colon after it.
+    fn means_member(&self, line: &str, before: &str, after: &str, reached: bool) -> bool {
+        let holder = self.delta.container.as_deref();
+        let named = holder.is_some_and(|holder| {
+            let before = before.trim_end_matches(['.', ':']);
+            before.ends_with(holder) || before.ends_with("Self") || before.ends_with("self")
+        });
+        if self.delta.kind == SymbolKind::Variant {
+            return reached && named;
+        }
+        let near = holder.is_some_and(|holder| !find_words(line, holder, true).is_empty());
+        reached && !after.starts_with('(') || (after.starts_with(':') && near)
+    }
+}
+
+/// Whether the code before a name declares it anew: the lost declaration is
+/// gone, so this is another one. An import's `type` declares nothing.
+fn declares(before: &str) -> bool {
+    const WORDS: [&str; 16] = [
+        "fn",
+        "def",
+        "function",
+        "func",
+        "fun",
+        "class",
+        "struct",
+        "enum",
+        "interface",
+        "trait",
+        "type",
+        "const",
+        "static",
+        "let",
+        "var",
+        "val",
+    ];
+    let word = before.split_whitespace().next_back().unwrap_or_default();
+    WORDS.contains(&word) && !before.contains(['{', ',', '='])
+}
+
+/// One line as written, without comments, and without comments and strings.
+#[derive(Clone, Copy)]
+struct Masks<'l> {
+    raw: &'l str,
+    quoted: &'l str,
+    bare: &'l str,
+}
+
+impl<'l> Masks<'l> {
+    fn of(self, place: Place) -> &'l str {
+        match place {
+            Place::Code => self.bare,
+            Place::String => self.quoted,
+            Place::Comment | Place::Docs | Place::Config => self.raw,
+        }
+    }
+}
+
+/// The lines of one file that say `name` as a whole word and `keep` accepts
+/// at one of its places, and how many it refuses. Binary content has no lines.
+fn each_line(
+    path: &str,
+    bytes: &[u8],
+    name: &str,
+    keep: impl Fn(Place, (usize, usize), Masks<'_>) -> bool,
+) -> (Vec<Use>, u32) {
+    let raw = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
+    if bytes.iter().take(8 * 1024).any(|byte| *byte == 0) || find_words(&raw, name, true).is_empty()
+    {
+        return (Vec::new(), 0);
+    }
+    let grammar = Grammar::detect(path);
+    let bare = lex::mask_for(grammar, &raw);
+    let quoted = lex::mask_comments_for(grammar, &raw);
+    let (mut uses, mut others) = (Vec::new(), 0u32);
+    let masked = quoted.split('\n').zip(bare.split('\n'));
+    for (number, (raw, (quoted, bare))) in raw.split('\n').zip(masked).enumerate() {
+        let line = Masks { raw, quoted, bare };
+        let place = match grammar {
+            Grammar::Markdown => Place::Docs,
+            Grammar::Text if prose(path) => Place::Docs,
+            Grammar::Json | Grammar::Toml | Grammar::Yaml => Place::Config,
+            _ if !find_words(bare, name, true).is_empty() => Place::Code,
+            _ if !find_words(quoted, name, true).is_empty() => Place::String,
+            _ => Place::Comment,
+        };
+        let said = find_words(line.of(place), name, true);
+        others = others.saturating_add(u32::from(!said.is_empty()));
+        if said.into_iter().any(|spot| keep(place, spot, line)) {
+            others -= 1;
+            uses.push(Use {
+                path: path.to_owned(),
+                line: u32::try_from(number + 1).unwrap_or(u32::MAX),
+                text: hit_text(raw),
+                enclosing: None,
+                place,
+            });
+        }
+    }
+    (uses, others)
+}
+
+/// How other files spell one that is gone.
+struct NamedFile<'a> {
+    /// The file name with its extension.
+    name: &'a str,
+    stem: &'a str,
+    /// What an import calls it, for source code.
+    module: Option<&'a str>,
+    dir: &'a str,
+    /// Other files answer to the same module name, so only an import that
+    /// names this one's folder too, or stands in it, is surely this one.
+    shared: bool,
+}
+
+impl<'a> NamedFile<'a> {
+    fn new(snapshot: &ReadSnapshot<'_>, path: &'a str) -> Result<Self> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let module = is_module_source(path).then(|| module_of(path)).flatten();
+        let mut shared = false;
+        if let Some(module) = module {
+            let mut paths = snapshot
+                .connection()
+                .prepare_cached("SELECT path FROM files WHERE path LIKE '%' || ?1 || '%'")?;
+            let mut rows = paths.query([module])?;
+            while let Some(row) = rows.next()? {
+                let other: String = row.get(0)?;
+                shared |= other != path && module_of(&other) == Some(module);
+            }
+        }
+        Ok(Self {
+            name,
+            stem: name.split('.').next().unwrap_or(name),
+            module,
+            dir,
+            shared,
+        })
+    }
+
+    fn read(&self, path: &str, bytes: &[u8]) -> Vec<Use> {
+        let near = dir_of(path) == self.dir;
+        let folder = self.dir.rsplit('/').next().unwrap_or_default();
+        let (mut uses, _) = each_line(path, bytes, self.stem, |_, (start, _), line| {
+            // The spot is in one of three masks, all as long as the line.
+            let rest = line.raw.get(start..).unwrap_or_default();
+            rest.starts_with(self.name)
+                && (!self.shared
+                    || near
+                    || folder.is_empty()
+                    || !find_words(line.raw, folder, true).is_empty())
+        });
+        let Some(module) = self.module else {
+            return uses;
+        };
+        let grammar = Grammar::detect(path);
+        let (imports, _) = each_line(path, bytes, module, |place, (start, end), line| {
+            let text = line.quoted;
+            let before = text.get(..start).unwrap_or_default();
+            let after = text.get(end..).unwrap_or_default();
+            let quoted = place == Place::String
+                && before.ends_with(['/', '"', '\''])
+                && after.starts_with(['"', '\'', '.', '/']);
+            let coded = place == Place::Code
+                && (after.starts_with("::")
+                    || before.trim_end().ends_with("mod")
+                    || super::touched::imports(grammar, line.bare.trim()));
+            (quoted || coded)
+                && (!self.shared || near || !find_words(text, folder, true).is_empty())
+        });
+        for one in imports {
+            if !uses.iter().any(|known| known.line == one.line) {
+                uses.push(one);
+            }
+        }
+        uses
+    }
+}
+
+/// A file's module name as an import spells it.
+fn module_of(path: &str) -> Option<&str> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let stem = name.split('.').next().filter(|stem| !stem.is_empty())?;
+    if matches!(stem, "mod" | "lib" | "index" | "__init__" | "main") {
+        return dir.rsplit('/').next().filter(|name| !name.is_empty());
+    }
+    Some(stem)
+}
+
+/// A plain-text file people read, rather than code in a language that has no
+/// grammar here.
+fn prose(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').is_none_or(|(_, kind)| {
+        let kind = kind.to_ascii_lowercase();
+        matches!(
+            kind.as_str(),
+            "txt" | "rst" | "adoc" | "org" | "tex" | "log"
+        )
+    })
+}

@@ -1,0 +1,321 @@
+//! What a diff renamed, moved, removed or declared differently, and every
+//! line that still uses it: the edit's unfinished work, read from the files
+//! as they are now.
+use crate::service::{Root, wire::kind};
+use se_atlas::{
+    errors::AtlasResult,
+    index::extract::{SymbolKind as V5Kind, covers::is_test_path},
+    query::{
+        Resolved,
+        leftovers::{Leftovers, Place, Total},
+        names::{Change, NameDelta, Texts, changed_names, gone_files},
+    },
+};
+use se_types::{Read, code::*};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
+
+/// How long looking for uses may take, all names together.
+const NAME_WORK: Duration = Duration::from_millis(1_500);
+/// Uses of one redeclared name listed.
+const MAX_USES: usize = 200;
+/// Uses listed for all names together, so an answer fits one reply.
+const MAX_LISTED: usize = 600;
+
+/// The changed names, and whether some were left unchecked.
+#[derive(Default)]
+pub(super) struct Names {
+    pub found: Vec<ChangedName>,
+    pub more: bool,
+}
+
+impl Names {
+    /// Whether every use of what `path` lost is known.
+    pub fn checked(&self, path: &str) -> bool {
+        let lost = |name: &&ChangedName| name.path.as_str() == path && is_lost(name);
+        !self.more && self.found.iter().filter(lost).all(|name| name.complete)
+    }
+
+    /// Whether `path` is a deleted file whose every use is known.
+    pub fn settles(&self, path: &str) -> bool {
+        let file = |name: &ChangedName| {
+            name.kind == Some(SymbolKind::Module) && name.path.as_str() == path
+        };
+        self.found.iter().any(file) && self.checked(path)
+    }
+
+    /// The names that are gone, as older readers know them.
+    pub fn removed(&self) -> Vec<RemovedSymbol> {
+        let gone = self.found.iter().filter(|name| is_lost(name));
+        gone.filter(|name| name.kind != Some(SymbolKind::Module))
+            .map(|name| RemovedSymbol {
+                path: name.path.clone(),
+                name: name.name.clone(),
+                named_elsewhere: name.others.lines > 0
+                    || !name.complete
+                    || (name.uses.len() as u64)
+                        < u64::from(name.code.lines) + u64::from(name.text.lines)
+                    || name.uses.iter().any(|one| one.path != name.path),
+            })
+            .collect()
+    }
+
+    /// Add each unchanged file whose code still says a lost name to what the
+    /// diff reaches, unless it is there already.
+    pub fn reach(&self, impact: &mut Impact, changed: &BTreeSet<&str>) -> AtlasResult<()> {
+        let lost = self.found.iter().filter(|name| is_lost(name));
+        for one in lost.flat_map(|name| &name.uses) {
+            let path = one.path.as_str();
+            let known = |rows: &[Dependent]| rows.iter().any(|row| row.pointer.path == one.path);
+            if one.place != UsePlace::Code
+                || changed.contains(path)
+                || known(&impact.dependents)
+                || known(&impact.tests)
+            {
+                continue;
+            }
+            let line = Some((one.line, one.line));
+            let fresh = SnapshotFreshness::Current;
+            let row = Dependent {
+                pointer: crate::service::wire::pointer(path, line, None, fresh)?,
+                symbol: None,
+                hops: Vec::new(),
+                file_hops: Vec::new(),
+                definition: None,
+                // Like a whole file's dependent: connected, not verified.
+                relation: None,
+            };
+            if is_test_path(path) {
+                impact.tests.push(row);
+            } else {
+                impact.dependents.push(row);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_lost(name: &ChangedName) -> bool {
+    match name.change {
+        NameChange::Removed | NameChange::Renamed { .. } | NameChange::Moved { .. } => true,
+        NameChange::Redeclared { .. } => false,
+    }
+}
+
+/// Every name the changed files lost or declare differently, with its uses.
+pub(super) fn names(engine: &Root, texts: &[Texts<'_>]) -> AtlasResult<Names> {
+    let deadline = Instant::now() + NAME_WORK;
+    let files = gone_files(texts);
+    let (mut deltas, more) = changed_names(texts);
+    // A file that moved whole took its names along.
+    deltas.retain(|delta| {
+        let Change::Moved { path, .. } = &delta.change else {
+            return true;
+        };
+        !files
+            .iter()
+            .any(|file| file.path == delta.path && file.to.as_ref() == Some(path))
+    });
+    let mut out = Names {
+        found: Vec::with_capacity(files.len() + deltas.len()),
+        more,
+    };
+    for file in files {
+        let found = engine.file_leftovers(&file.path, deadline)?;
+        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+        let change = match file.to {
+            Some(to) => NameChange::Renamed {
+                to: to.rsplit('/').next().unwrap_or(&to).to_owned(),
+                path: RelativePath::new(to)?,
+                line: 1,
+            },
+            None => NameChange::Removed,
+        };
+        out.found.push(ChangedName {
+            name: name.to_owned(),
+            kind: Some(SymbolKind::Module),
+            change,
+            ..named(&file.path, found)?
+        });
+    }
+    for delta in deltas {
+        if Instant::now() >= deadline {
+            out.more = true;
+            break;
+        }
+        let change = wire_change(&delta.change)?;
+        let found = match &delta.change {
+            Change::Redeclared { line, .. } => users(engine, &delta, *line, deadline)?,
+            Change::Removed | Change::Renamed { .. } | Change::Moved { .. } => {
+                named(&delta.path, engine.leftovers(&delta, deadline)?)?
+            }
+        };
+        out.found.push(ChangedName {
+            name: delta.name,
+            kind: Some(kind(delta.kind)),
+            container: delta.container,
+            change,
+            ..found
+        });
+    }
+    // Every name keeps some; the totals count what is not listed.
+    let mut most = MAX_USES;
+    while most > 1 && listed(&out.found, most) > MAX_LISTED {
+        most /= 2;
+    }
+    for name in &mut out.found {
+        name.uses.truncate(most);
+    }
+    Ok(out)
+}
+
+fn listed(names: &[ChangedName], most: usize) -> usize {
+    names.iter().map(|name| name.uses.len().min(most)).sum()
+}
+
+fn wire_change(change: &Change) -> AtlasResult<NameChange> {
+    Ok(match change {
+        Change::Removed => NameChange::Removed,
+        Change::Renamed { to, path, line } => NameChange::Renamed {
+            to: to.clone(),
+            path: RelativePath::new(path)?,
+            line: *line,
+        },
+        Change::Moved { path, line } => NameChange::Moved {
+            path: RelativePath::new(path)?,
+            line: *line,
+        },
+        Change::Redeclared { line, was, now } => NameChange::Redeclared {
+            line: *line,
+            was: was.clone(),
+            now: now.clone(),
+        },
+    })
+}
+
+/// The uses of a name `path` lost; the caller names it.
+fn named(path: &str, found: Leftovers) -> AtlasResult<ChangedName> {
+    let total = |total: Total| UseTotal {
+        lines: total.lines,
+        files: total.files,
+    };
+    let uses = found.uses.into_iter().map(|one| {
+        Ok(NameUse {
+            path: RelativePath::new(one.path)?,
+            line: one.line,
+            text: one.text,
+            enclosing: one.enclosing,
+            place: match one.place {
+                Place::Code => UsePlace::Code,
+                Place::Comment => UsePlace::Comment,
+                Place::String => UsePlace::String,
+                Place::Docs => UsePlace::Docs,
+                Place::Config => UsePlace::Config,
+            },
+        })
+    });
+    Ok(ChangedName {
+        path: RelativePath::new(path)?,
+        name: String::new(),
+        kind: None,
+        container: None,
+        change: NameChange::Removed,
+        uses: uses.collect::<AtlasResult<_>>()?,
+        code: total(found.code),
+        text: total(found.text),
+        others: total(found.others),
+        complete: found.complete,
+    })
+}
+
+/// The lines that use a declaration whose signature or value changed: its
+/// verified callers, and those told by name alone when no other declaration
+/// has the name.
+fn users(
+    engine: &Root,
+    delta: &NameDelta,
+    line: u32,
+    deadline: Instant,
+) -> AtlasResult<ChangedName> {
+    let path = RelativePath::new(&delta.path)?;
+    let same = engine.resolve(&AtlasTarget::Symbol(SymbolSelector::Name {
+        name: QueryText::new(&delta.name)?,
+        path: None,
+        container: None,
+        kind: None,
+        line: None,
+    }))?;
+    let alone = match same {
+        Resolved::Symbols { symbols, .. } => {
+            let mut others = symbols.iter().filter(|one| one.kind != Some(V5Kind::Impl));
+            others.all(|one| one.file.path == delta.path)
+        }
+        Resolved::File(_) | Resolved::Refused { .. } | Resolved::NotFound { .. } => true,
+    };
+    let mut query = RefsQuery {
+        target: AtlasTarget::Symbol(SymbolSelector::At {
+            path,
+            position: Position {
+                line,
+                byte_column: 0,
+            },
+        }),
+        kinds: vec![
+            ReferenceKind::Call,
+            ReferenceKind::Export,
+            ReferenceKind::TypeUse,
+            ReferenceKind::ValueUse,
+        ],
+        include_name_only: true,
+        next: None,
+        budget: QueryBudget {
+            max_results: 100,
+            max_bytes: ATLAS_MAX_BYTES,
+            work: ATLAS_SOFT_WORK,
+        },
+    };
+    let mut found = named(&delta.path, Leftovers::default())?;
+    let (mut code, mut others) = (BTreeSet::new(), BTreeSet::new());
+    loop {
+        let page = match engine.refs(&query)?.data {
+            Read::Present { value } => value,
+            Read::Absent { .. } | Read::Unknown { .. } | Read::Unreadable { .. } => break,
+        };
+        for hit in page.items() {
+            let ReferenceHit::Code(site) = hit else {
+                continue;
+            };
+            let (path, line) = (&site.site.path, site.site.span.map_or(0, |s| s.start.line));
+            if site.accuracy == Accuracy::NameOnly && !alone {
+                found.others.lines += 1;
+                others.insert(path.as_str().to_owned());
+                continue;
+            }
+            found.code.lines += 1;
+            code.insert(path.as_str().to_owned());
+            if found.uses.len() < MAX_USES {
+                found.uses.push(NameUse {
+                    path: path.clone(),
+                    line,
+                    text: site.spelling.clone(),
+                    enclosing: site.enclosing_name.clone(),
+                    place: UsePlace::Code,
+                });
+            }
+        }
+        let next = page.next().map(|next| AtlasCursor::new(next.as_str()));
+        query.next = match next.transpose()? {
+            None => {
+                found.complete = page.window().complete();
+                break;
+            }
+            Some(_) if Instant::now() >= deadline => break,
+            next => next,
+        };
+    }
+    found.code.files = u32::try_from(code.len()).unwrap_or(u32::MAX);
+    found.others.files = u32::try_from(others.len()).unwrap_or(u32::MAX);
+    Ok(found)
+}

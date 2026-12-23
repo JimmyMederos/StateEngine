@@ -726,6 +726,14 @@ pub(super) fn map_facts(map: &RepoMap) -> (usize, bool) {
 /// target has one defining file to read them from, or are the one section
 /// asked for.
 pub(super) fn inspect_exit(v: &AtlasInspectOutput, required: bool) -> u8 {
+    // Definitions to choose from are the answer when nothing else came.
+    if let (Some(InspectFocus::Candidates { capped, .. }), None, None) =
+        (&v.focus, &v.refs, &v.impact)
+    {
+        let index = v.outline.as_ref().map(|answer| &answer.index);
+        let whole = !capped && index.is_some_and(IndexSummary::negative_complete);
+        return if required && !whole { 2 } else { 0 };
+    }
     let only = v.sections() == 1;
     let mut codes = Vec::new();
     codes.extend(v.refs.as_ref().map(|a| exit(a, required, page_facts)));

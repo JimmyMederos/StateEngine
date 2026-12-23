@@ -1,7 +1,8 @@
 //! Inspect: the target's definition, then its outline, refs, impact and
 //! recent edits. Outline and recent edits read the one file that defines the
 //! target; without exactly one, they say why and the definition block lists
-//! the candidates instead. A `section` call answers that section alone.
+//! the candidates instead, which is all a compact answer then needs. A
+//! `section` call answers that section alone.
 use crate::service::{
     RecordCheck, Root,
     wire::{file_id, kind, size, span, unknown},
@@ -10,16 +11,18 @@ use se_atlas::{
     errors::AtlasResult,
     index::{
         custody::{GuardedRead, IndexSourceRoot},
-        extract::SymbolKind as V5Kind,
+        extract::{SymbolKind as V5Kind, covers::is_test_path},
     },
     query::{Resolved, SymbolRef},
-    render::{self, INSPECT_HEADING, INSPECT_SINGLE_RESERVE},
+    render::{self, INSPECT_SINGLE_RESERVE},
 };
 use se_core::ops::{AtlasInspect, AtlasInspectOutput};
 use se_types::{Read, code::*};
+use std::collections::BTreeMap;
 
-/// Definitions a disambiguation list names at most.
-const CANDIDATES: usize = 12;
+/// Definitions a disambiguation list names at most, in JSON and in compact
+/// text, which takes a line for the best and a line number for the rest.
+const CANDIDATES: (usize, usize) = (12, 40);
 /// Body lines read at most, the ceiling of any hit body.
 const BODY_LINES: u32 = 40;
 /// Longest signature carried, in bytes.
@@ -27,9 +30,14 @@ const SIG_BYTES: usize = 512;
 /// Sections are fitted with the CLI's hints, the longer spelling, so a
 /// fitted section renders on either surface.
 const CLI: render::Surface = render::Surface::Cli;
-/// Declarations read to find a definition's neighbours: within
-/// [`ATLAS_MAX_BYTES`] of JSON, and past the page an outline section shows.
+/// JSON bytes a compact packet reads per section, to count what it leaves out:
+/// all of them together still fit one remote reply.
+const PACKET_BYTES: u32 = ATLAS_MAX_BYTES / 4;
+/// Declarations counted in a definition's file, as many as those bytes hold.
 const NEARBY_SCAN: u16 = 600;
+/// Uses read for a compact answer, which shows the first with their code and
+/// counts the rest: a count is worth more than a cursor.
+const USES_SCAN: u16 = 200;
 
 pub(super) fn inspect(
     engine: &Root,
@@ -44,35 +52,36 @@ pub(super) fn inspect(
         Some(_) => None,
         None => focus(engine, &resolved, input),
     };
-    // A compact section that overflows its share is asked again for a smaller
-    // page, so the answer keeps its cursor instead of losing a section. The
-    // shares are the renderer's: what the definition block leaves.
+    // A compact section asked for alone is asked again for a smaller page
+    // when it overflows, so it keeps its cursor. A compact packet is read
+    // whole and bounded where it is rendered.
     let max = input.compact_max();
-    let shares = max.map(|max| {
-        let room = AtlasInspect::definition_room(max);
-        AtlasInspect::shares(max - render::focus(focus.as_ref(), room).len())
-    });
-    let room = |section: usize| match (max, shares, queries.only()) {
-        (Some(max), _, Some(_)) => Some(max.saturating_sub(INSPECT_SINGLE_RESERVE)),
-        (_, Some(shares), None) => Some(shares[section].saturating_sub(INSPECT_HEADING)),
-        _ => None,
-    };
-    let refs = queries
-        .answers(InspectSection::Refs)
+    let room = max.map(|max| max.saturating_sub(INSPECT_SINGLE_RESERVE));
+    let packet = max.is_some() && queries.only().is_none();
+    let choosing = packet && matches!(focus, Some(InspectFocus::Candidates { .. }));
+    let refs = (queries.answers(InspectSection::Refs) && !choosing)
         .then(|| {
+            if packet {
+                let limit = input.options.limit.unwrap_or(USES_SCAN);
+                return engine.refs(&whole(queries.refs(limit)));
+            }
             fitted(
                 refs_limit,
                 |limit| engine.refs(&queries.refs(limit)),
-                |answer| room(1).is_none_or(|room| render::refs(answer, room, CLI).is_ok()),
+                |answer| room.is_none_or(|room| render::refs(answer, room, CLI).is_ok()),
             )
         })
         .transpose()?;
-    let impact = queries
-        .answers(InspectSection::Impact)
+    let impact = (queries.answers(InspectSection::Impact) && !choosing)
         .then(|| -> AtlasResult<_> {
+            let mut query = queries.impact(impact_limit);
+            if packet {
+                query.budget.max_bytes = PACKET_BYTES;
+                return engine.impact(&query, records);
+            }
             // One impact answer, trimmed to fit: its page is cut by bytes.
-            let mut impact = engine.impact(&queries.impact(impact_limit), records)?;
-            if let Some(room) = room(2) {
+            let mut impact = engine.impact(&query, records)?;
+            if let Some(room) = room {
                 render::fit_impact(&mut impact, room);
             }
             Ok(impact)
@@ -82,29 +91,23 @@ pub(super) fn inspect(
         Ok(path) => {
             let path = RelativePath::new(path)?;
             let outline = queries.answers(InspectSection::Outline).then(|| {
-                // Compact text lists only a definition's neighbours, however
-                // far down the file it is, so the whole outline's size and
-                // page never decide which declarations those are.
-                if let (Some(InspectFocus::Definition(at)), Some(_)) = (&focus, max) {
+                // Compact text only counts a definition's neighbours.
+                if let (Some(InspectFocus::Definition(_)), true) = (&focus, packet) {
                     let mut query = queries.outline(path.clone(), NEARBY_SCAN);
-                    query.budget.max_bytes = ATLAS_MAX_BYTES;
-                    let mut answer = engine.outline(&query, records)?;
-                    if let Read::Present { value } = &mut answer.data {
-                        render::keep_nearby(value, at.candidate.lines, outline_limit.into());
-                    }
-                    return Ok(answer);
+                    query.budget.max_bytes = PACKET_BYTES;
+                    return engine.outline(&query, records);
                 }
                 fitted(
                     outline_limit,
                     |limit| engine.outline(&queries.outline(path.clone(), limit), records),
-                    |answer| room(0).is_none_or(|room| render::outline(answer, room, CLI).is_ok()),
+                    |answer| room.is_none_or(|room| render::outline(answer, room, CLI).is_ok()),
                 )
             });
             let changes = queries.answers(InspectSection::Changes).then(|| {
                 fitted(
                     changes_limit,
                     |limit| engine.changes(&queries.changes(path.clone(), limit), viewer),
-                    |answer| room(3).is_none_or(|room| render::changes(answer, room, CLI).is_ok()),
+                    |answer| room.is_none_or(|room| render::changes(answer, room, CLI).is_ok()),
                 )
             });
             (outline.transpose()?, changes.transpose()?)
@@ -128,6 +131,12 @@ pub(super) fn inspect(
         impact,
         changes,
     })
+}
+
+/// `query` with room for every row it asks for.
+fn whole(mut query: RefsQuery) -> RefsQuery {
+    query.budget.max_bytes = PACKET_BYTES;
+    query
 }
 
 /// The one file that defines the target, or why there is none. A capped
@@ -191,12 +200,10 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
             lines /= 2;
         }
     }
-    let mut items: Vec<_> = symbols
-        .iter()
-        .take(CANDIDATES)
-        .filter_map(candidate)
-        .collect();
-    let mut capped = *capped || symbols.len() > CANDIDATES;
+    let most = if json { CANDIDATES.0 } else { CANDIDATES.1 };
+    let mut items = choices(engine, symbols, input);
+    let mut capped = *capped || items.len() > most;
+    items.truncate(most);
     loop {
         let focus = InspectFocus::Candidates {
             items: items.clone(),
@@ -209,6 +216,76 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
         items.pop();
         capped = true;
     }
+}
+
+/// The definitions to choose from, the likeliest first: code before tests,
+/// types and functions before their members, the most used before the rest.
+fn choices(engine: &Root, symbols: &[SymbolRef], input: &AtlasInspect) -> Vec<InspectCandidate> {
+    let uses = uses(engine, symbols, input);
+    let mut items: Vec<_> = symbols
+        .iter()
+        .filter_map(|symbol| {
+            let mut item = candidate(symbol)?;
+            // Not knowing its container leaves the choice as it was.
+            item.container = engine.enclosing(&symbol.file.path, item.lines.0).ok()?;
+            item.uses = uses.get(&symbol.file.path).copied();
+            let member = symbol.kind.is_some_and(V5Kind::is_member);
+            let used = item.uses.map_or(0, |uses| uses.lines);
+            let rank = (is_test_path(&symbol.file.path), member, u32::MAX - used);
+            Some((rank, item))
+        })
+        .collect();
+    items.sort_by(|(a_rank, a), (b_rank, b)| {
+        a_rank
+            .cmp(b_rank)
+            .then_with(|| a.path.as_str().cmp(b.path.as_str()))
+            .then_with(|| a.lines.cmp(&b.lines))
+    });
+    items.into_iter().map(|(_, item)| item).collect()
+}
+
+/// How many lines are known to use the one definition a file holds. Files
+/// that hold several, and lines that could mean another, are not counted;
+/// the latter leave every count a floor.
+fn uses(engine: &Root, symbols: &[SymbolRef], input: &AtlasInspect) -> BTreeMap<String, UseCount> {
+    let mut held: BTreeMap<&str, u32> = BTreeMap::new();
+    for symbol in symbols {
+        *held.entry(&symbol.file.path).or_default() += 1;
+    }
+    let mut counts: BTreeMap<String, UseCount> = held
+        .iter()
+        .filter(|(_, held)| **held == 1)
+        .map(|(path, _)| ((*path).to_owned(), UseCount::default()))
+        .collect();
+    let read = input.query().and_then(|queries| {
+        let answer = engine.refs(&whole(queries.refs(ATLAS_LIST_PAGE.1)))?;
+        Ok(match answer.data {
+            Read::Present { value } => Some(value),
+            Read::Absent { .. } | Read::Unknown { .. } | Read::Unreadable { .. } => None,
+        })
+    });
+    // A list without counts still answers; the counts only order it.
+    let Ok(Some(page)) = read else {
+        return BTreeMap::new();
+    };
+    let mut at_least = !page.window().complete();
+    for hit in page.items() {
+        let ReferenceHit::Code(site) = hit else {
+            continue;
+        };
+        let reached = site.definition.as_ref().map(|path| path.as_str());
+        match reached.and_then(|path| counts.get_mut(path)) {
+            Some(_) if site.kind == ReferenceKind::Import => {}
+            Some(count) => count.lines += 1,
+            None => at_least = true,
+        }
+    }
+    for count in counts.values_mut() {
+        count.at_least = at_least;
+    }
+    // "Perhaps some" tells no one apart.
+    counts.retain(|_, count| count.lines > 0 || !count.at_least);
+    counts
 }
 
 /// The one definition among `symbols`: the only one, or a type whose other
@@ -237,6 +314,8 @@ fn candidate(symbol: &SymbolRef) -> Option<InspectCandidate> {
             let end = sig.floor_char_boundary(SIG_BYTES);
             sig[..end].to_owned()
         }),
+        container: None,
+        uses: None,
     })
 }
 

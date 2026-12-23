@@ -125,7 +125,10 @@ fn one_definition_arrives_with_its_signature_and_bounded_body() -> TestResult {
         )?,
         Surface::Tool,
     )?;
-    assert!(rendered.starts_with("# definition\n"), "{rendered}");
+    assert!(
+        rendered.starts_with("Function src/lib.rs:5-8\n```\npub fn alpha(x: u32) -> u32 {\n"),
+        "{rendered}"
+    );
     assert!(rendered.contains("let y = x + 1;"), "{rendered}");
     assert!(!rendered.contains("se atlas"), "{rendered}");
     // A coverage footer the sections share closes the packet once.
@@ -208,7 +211,13 @@ fn several_definitions_list_once_and_text_stays_sanitized() -> TestResult {
         )?,
         Surface::Tool,
     )?;
-    assert!(rendered.starts_with("# 2 definitions"), "{rendered}");
+    assert!(
+        rendered.starts_with(
+            "2 definitions of twin; inspect one by its path:line\n\
+             src/twin_a.rs:1: pub fn twin() -> u8"
+        ),
+        "{rendered}"
+    );
     assert_eq!(rendered.matches("src/twin_a.rs:1").count(), 1, "{rendered}");
 
     // A BiDi override in a signature and body reaches JSON intact but never
@@ -258,17 +267,17 @@ fn one_section_pages_on_with_its_cursor_and_hints_name_the_surface() -> TestResu
     input.options.format = AtlasFormat::Compact;
     let output = run(&live, AtlasRead::Inspect(input.clone()))?;
     let tool = text(output.clone(), Surface::Tool)?;
-    assert!(tool.starts_with("# refs: "), "{tool}");
+    // The path once, then a line for each caller in it.
+    assert!(tool.starts_with("src/caller.rs\n  "), "{tool}");
+    assert_eq!(tool.matches("src/caller.rs").count(), 1, "{tool}");
     assert!(
-        tool.contains("more: ") && tool.contains("section NAME"),
+        tool.contains("\n  L2 pub fn call_0() -> u32 { alpha(0) }\n"),
         "{tool}"
     );
-    assert!(!tool.contains("se atlas"), "{tool}");
+    assert!(tool.contains("more: section \"refs\" cursor "), "{tool}");
+    assert!(!tool.contains("--"), "{tool}");
     let cli = text(output, Surface::Cli)?;
-    assert!(
-        cli.contains("se atlas inspect TARGET --section NAME"),
-        "{cli}"
-    );
+    assert!(cli.contains("more: --section refs --cursor "), "{cli}");
 
     // A cursor names one section's page, so it needs that section.
     input.section = None;
@@ -897,7 +906,7 @@ fn inspect_outline_limit_fails_require_complete() -> TestResult {
 }
 
 #[test]
-fn a_definition_deep_in_a_long_file_still_lists_its_neighbours() -> TestResult {
+fn a_definition_deep_in_a_long_file_counts_its_neighbours() -> TestResult {
     let mut deep = String::new();
     for n in 0..150 {
         let _ = writeln!(deep, "pub fn declared_{n:03}() -> u32 {{ {n} }}");
@@ -906,23 +915,32 @@ fn a_definition_deep_in_a_long_file_still_lists_its_neighbours() -> TestResult {
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
     let input = inspect_input("declared_120", AtlasFormat::Compact)?;
     let output = run(&live, AtlasRead::Inspect(input))?;
-    let AnyOutput::AtlasInspect(packet) = &output else {
-        return Err("not an inspect answer".into());
-    };
-    // The answer still carries no more than one outline page.
-    let outline = packet.value.outline.as_ref().ok_or("no outline")?;
-    assert!(
-        matches!(&outline.data, Read::Present { value } if value.symbols.len() <= 60 && !value.complete),
-        "{outline:?}"
-    );
     let rendered = text(output, Surface::Tool)?;
-    let nearby = rendered
-        .split("# nearby declarations\n")
-        .nth(1)
-        .ok_or("no nearby declarations")?;
-    for near in [117, 118, 119, 121, 122, 123] {
-        assert!(nearby.contains(&format!("declared_{near}\n")), "{rendered}");
-    }
-    assert!(!nearby.contains("declared_000\n"), "{rendered}");
+    // Past one outline page the count is still the whole file's.
+    assert!(
+        rendered.contains("149 more declarations in this file (section \"outline\")"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("declared_119"), "{rendered}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn a_much_used_definition_shows_some_uses_and_counts_them_all() -> TestResult {
+    let mut live = start("inspect-used-by")?;
+    let output = run(
+        &live,
+        AtlasRead::Inspect(inspect_input("alpha", AtlasFormat::Compact)?),
+    )?;
+    let rendered = text(output, Surface::Tool)?;
+    assert!(
+        rendered.contains(
+            "# used by 30 lines in 1 file\nsrc/caller.rs (import L1)\n  L2 pub fn call_0() "
+        ),
+        "{rendered}"
+    );
+    // Those without their code still say where they are.
+    let named = |line: usize| rendered.contains(&format!("L{line}"));
+    assert!((2..=31).all(named), "{rendered}");
     live.stop(STOP_TIMEOUT)
 }
