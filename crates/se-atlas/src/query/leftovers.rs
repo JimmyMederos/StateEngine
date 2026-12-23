@@ -13,7 +13,7 @@ use crate::index::{
     custody::{GuardedRead, IndexSourceRoot},
     decode,
     extract::{
-        Grammar, SymbolKind, find_words, flags, is_module_source, lex,
+        Grammar, SymbolKind, find_words, flags, generic, is_module_source, lex,
         tokens::{MAX_TOKEN_BYTES, split_parts},
     },
     store::{ReadSnapshot, Reader},
@@ -222,7 +222,9 @@ impl Scan<'_> {
             out.code.add(u32::try_from(code).unwrap_or(u32::MAX));
             out.text
                 .add(u32::try_from(uses.len() - code).unwrap_or(u32::MAX));
-            if data(path) && uses.len() > DATA_ROWS {
+            // A file whose text turned out to be code keeps every line.
+            let settled = uses.iter().all(|one| one.place == Place::Config);
+            if settled && data(path) && uses.len() > DATA_ROWS {
                 let more = uses.len() - DATA_ROWS;
                 uses.truncate(DATA_ROWS);
                 if let Some(last) = uses.last_mut() {
@@ -477,7 +479,7 @@ fn each_line(
     else {
         return (Vec::new(), 0);
     };
-    let grammar = Grammar::detect(path);
+    let grammar = Grammar::detect_in(path, &raw);
     let bare = lex::mask_for(grammar, &raw);
     let quoted = lex::mask_comments_for(grammar, &raw);
     let (mut uses, mut others) = (Vec::new(), 0u32);
@@ -492,7 +494,8 @@ fn each_line(
         let place = match grammar {
             Grammar::Markdown => Place::Docs,
             Grammar::Text if prose(path) => Place::Docs,
-            _ if data(path) => Place::Config,
+            Grammar::Listed(spec) if spec.role == generic::Role::Data => Place::Config,
+            _ if records(grammar, path) => Place::Config,
             _ if !find_words(bare, name, true).is_empty() => Place::Code,
             _ if !find_words(quoted, name, true).is_empty() => Place::String,
             _ => Place::Comment,
@@ -577,7 +580,7 @@ impl<'a> NamedFile<'a> {
             let coded = place == Place::Code
                 && (after.starts_with("::")
                     || before.trim_end().ends_with("mod")
-                    || super::touched::imports(grammar, line.bare.trim()));
+                    || super::touched::imports(grammar, line.raw, line.bare));
             (quoted || coded)
                 && (!self.shared || near || !find_words(text, folder, true).is_empty())
         });
@@ -609,17 +612,25 @@ pub(super) fn module_of(path: &str) -> Option<&str> {
 
 /// A file of data or settings, which may say one name on every line.
 pub(crate) fn data(path: &str) -> bool {
-    const ENDINGS: &str = "csv tsv xml plist ini cfg conf properties env lock jsonl ndjson \
-                           geojson ipynb snap svg po";
-    let grammar = Grammar::detect(path);
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let ending = name.rsplit_once('.').map(|(_, kind)| kind);
-    matches!(grammar, Grammar::Json | Grammar::Toml | Grammar::Yaml)
-        || grammar == Grammar::Text
-            && ending.is_some_and(|kind| {
-                let mut known = ENDINGS.split_whitespace();
-                known.any(|known| known.eq_ignore_ascii_case(kind))
-            })
+    records(Grammar::detect(path), path)
+}
+
+/// Whether a file in `grammar` holds records or settings. Styles and typeset
+/// documents call nothing either, but people write them line by line.
+fn records(grammar: Grammar, path: &str) -> bool {
+    const WRITTEN: [&str; 6] = ["css", "scss", "less", "sass", "latex", "roff"];
+    const ENDINGS: &str = "csv tsv psv lock jsonl ndjson geojson har snap svg po pot xliff";
+    match grammar {
+        Grammar::Json | Grammar::Toml | Grammar::Yaml => true,
+        Grammar::Listed(spec) => spec.role == generic::Role::Data && !WRITTEN.contains(&spec.tag),
+        Grammar::Text => {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let mut known = ENDINGS.split_whitespace();
+            name.rsplit_once('.')
+                .is_some_and(|(_, kind)| known.any(|known| known.eq_ignore_ascii_case(kind)))
+        }
+        _ => false,
+    }
 }
 
 /// A plain-text file people read, rather than code in a language that has no

@@ -138,3 +138,56 @@ fn a_type_with_blocks_in_other_files_is_still_one_definition() -> TestResult {
     assert!(hands.contains(said), "{hands}");
     live.stop(STOP_TIMEOUT)
 }
+
+#[test]
+fn only_blocks_named_after_their_type_stand_under_one() -> TestResult {
+    let mut live = LiveRoot::start(
+        "inspect-block-languages",
+        &[
+            (
+                "Sources/Account.swift",
+                "public struct Account {\n    let id: Int\n}\n",
+            ),
+            (
+                "Sources/Account+Text.swift",
+                "public extension Account {\n    func text() -> String { \"\" }\n}\n",
+            ),
+            // An instance goes by its class, a Dart extension by its own name.
+            (
+                "src/Geometry.hs",
+                "module Geometry where\n\nclass Shape a where\n  area :: a -> Int\n",
+            ),
+            (
+                "src/Circle.hs",
+                "module Circle where\n\nimport Geometry\n\ninstance Shape Circle where\n  area _ = 3\n",
+            ),
+            ("lib/money.dart", "class Money {\n  int cents = 0;\n}\n"),
+            (
+                "lib/format.dart",
+                "extension Money on int {\n  String text() => '$this';\n}\n",
+            ),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let ask = |name: &str| -> Outcome<String> {
+        let input = asked(name, AtlasFormat::Compact)?;
+        text(run(&live, AtlasRead::Inspect(input))?, Surface::Cli)
+    };
+    let swift = ask("Account")?;
+    let said = "Struct Sources/Account.swift:1-3\n  extension Sources/Account+Text.swift L1-3\n";
+    assert!(swift.starts_with(said), "{swift}");
+    for name in ["Shape", "Money"] {
+        let found = ask(name)?;
+        let said = format!("2 definitions of {name}; inspect one by its path:line\n");
+        assert!(found.starts_with(&said), "{found}");
+        assert!(
+            !found.contains("\n  impl ") && !found.contains("\n  extension "),
+            "{found}"
+        );
+        assert!(
+            !found.contains("declared elsewhere") && !found.contains("unclear"),
+            "{found}"
+        );
+    }
+    live.stop(STOP_TIMEOUT)
+}

@@ -64,8 +64,12 @@ fn finish(
     fit: Fit,
 ) -> AtlasResult<String> {
     let Fit { max, surface } = fit;
-    if output.is_empty() {
+    if output.is_empty() && unfollowed(index) {
+        output.push_str(&format!("cannot tell: {UNFOLLOWED}\n"));
+    } else if output.is_empty() {
         output.push_str(none(complete));
+    } else if !complete && unfollowed(index) {
+        output.push_str(&format!("[more uses may exist: {UNFOLLOWED}]\n"));
     } else if !complete {
         output.push_str("[partial: more may exist than was read or listed]\n");
     }

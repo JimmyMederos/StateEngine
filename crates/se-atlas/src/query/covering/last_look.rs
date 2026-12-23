@@ -8,7 +8,7 @@
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{flags, same_family},
+    extract::{flags, generic, same_family},
     store::ReadSnapshot,
 };
 use crate::query::{
@@ -144,9 +144,10 @@ impl LastLook<'_> {
         let mut names: BTreeSet<(String, String, Vec<i64>)> = BTreeSet::new();
         for file in self.files.iter().filter(|f| f.flags & flags::TEST == 0) {
             let declared: Vec<String> = if self.target.symbols().is_empty() {
+                let closed = generic::keeps_names(&file.path);
                 file_symbols(self.snapshot, file.id)?
                     .into_iter()
-                    .filter(|symbol| symbol.parent.is_none())
+                    .filter(|symbol| symbol.parent.is_none() && (symbol.exported || !closed))
                     .map(|symbol| symbol.name)
                     .collect()
             } else {

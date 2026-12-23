@@ -1,0 +1,133 @@
+@@ app/models/invoice.rb -> app/lib/tax_rate.rb lib/billing/ledger.rb lib/billing/report.rb
+require_relative '../lib/tax_rate'
+require 'billing/ledger'
+require 'json'
+Billing::Report.new
+@@ src/Http/Router.php -> src/Http/Route.php src/Http/boot.php
+<?php
+namespace Acme\Http;
+use Acme\Http\Route;
+use Symfony\Component\Console;
+require __DIR__ . '/boot.php';
+@@ lib/Acme/Mail.pm -> lib/Acme/Post.pm
+package Acme::Mail;
+use strict;
+use Acme::Post;
+@@ lua/plug/init.lua -> lua/plug/keys.lua
+local keys = require("plug.keys")
+@@ lib/shop_web/page.ex -> lib/shop/orders.ex lib/shop/stock.ex
+defmodule ShopWeb.Page do
+  alias Shop.Orders
+  def show, do: Shop.Stock.count()
+end
+@@ src/harbour.erl -> include/ship.hrl src/tugboat.erl
+-module(harbour).
+-include("ship.hrl").
+go() -> tugboat:pull(1).
+@@ src/Farm/Barn.hs -> src/Farm/Field.hs
+module Farm.Barn where
+import qualified Farm.Field as Field
+import Data.List
+@@ lib/kitchen.ml -> lib/mixer.ml
+open Mixer
+@@ src/Pages/About.elm -> src/Pages/Home.elm
+module Pages.About exposing (..)
+import Pages.Home exposing (view)
+@@ lib/src/screen/face.dart -> lib/src/dial.dart lib/src/screen/hands.dart
+import 'package:clockwork/src/dial.dart';
+import 'hands.dart';
+import 'dart:io';
+@@ src/main/scala/farm/Silo.scala -> src/main/scala/farm/crops/Wheat.scala src/main/scala/farm/crops/Oats.scala
+package farm
+import farm.crops.{Wheat, Oats}
+@@ src/bakery/cake.clj -> src/bakery/icing_kit.clj
+(ns bakery.cake
+  (:require [bakery.icing-kit :as icing]
+            [clojure.string :as str]))
+@@ lisp/quill.el -> lisp/ink-pot.el
+(require 'ink-pot)
+@@ scheme/maze.scm -> scheme/walls.scm
+(load "walls.scm")
+@@ ios/KiteView.m -> ios/Kite.h
+#import "Kite.h"
+#import <UIKit/UIKit.h>
+@@ shaders/sky.frag -> shaders/fog.glsl
+#include "fog.glsl"
+@@ rtl/top.sv -> rtl/defs.svh
+`include "defs.svh"
+@@ infra/main.tf -> infra/modules/net/main.tf
+module "net" {
+  source = "./modules/net"
+}
+@@ nix/shell.nix -> nix/base.nix nix/tools/default.nix
+{ base = import ./base.nix; tools = import ./tools; }
+@@ site/BUILD.bazel -> build_defs/paths.bzl
+load("//build_defs:paths.bzl", "join")
+@@ CMakeLists.txt -> cmake/warnings.cmake glaze/CMakeLists.txt
+include(cmake/warnings.cmake)
+add_subdirectory(glaze)
+@@ loom/meson.build -> loom/thread/meson.build
+subdir('thread')
+@@ proto/mail.proto -> proto/post/address.proto
+import "post/address.proto";
+@@ styles/main.scss -> styles/_theme.scss styles/reset.css
+@use "theme";
+@import "reset.css";
+@@ web/index.html -> web/start.js web/site.css
+<link rel="stylesheet" href="site.css">
+<script src="start.js"></script>
+@@ src/ui/Panel.vue -> src/ui/SideBar.vue src/ui/Card.vue src/ui/sizes.ts
+<script setup lang="ts">
+import SideBar from './SideBar.vue'
+import Card from '@/ui/Card.vue'
+import { wide } from './sizes'
+</script>
+@@ src/pages/index.astro -> src/ui/Hero.astro
+---
+import Hero from '../ui/Hero.astro'
+---
+<Hero />
+@@ src/main.ts -> src/ui/Panel.vue
+import Panel from './ui/Panel.vue'
+@@ docs/guide.mdx -> src/ui/Hero.astro
+import Hero from '../src/ui/Hero.astro'
+@@ templates/page.jinja -> templates/layout.jinja
+{% extends "layout.jinja" %}
+@@ views/list.ejs -> views/head.ejs
+<%- include('head') %>
+@@ paper/main.tex -> paper/intro.tex
+\input{intro}
+@@ tools/Backup.psm1 -> tools/Paths.ps1
+. "$PSScriptRoot/Paths.ps1"
+@@ tools/deploy.sh -> tools/common.sh tools/env.sh
+source ./common.sh
+. "$(dirname "$0")/env.sh"
+@@ Makefile -> rules/base.mk
+include rules/base.mk
+@@ delphi/Bell.pas -> delphi/Tower.pas
+unit Bell;
+uses SysUtils, Tower;
+@@ fortran/heat.f90 -> fortran/grid_kit.f90
+module heat
+  use grid_kit
+end module
+@@ contracts/Vault.sol -> contracts/Token.sol
+import "./Token.sol";
+@@ nimble/basket.nim -> nimble/stock.nim
+import std/tables, stock
+@@ julia/Orbit.jl -> julia/bodies.jl
+include("bodies.jl")
+@@ R/growth.R -> R/helpers.R
+source("R/helpers.R")
+@@ zork/kettle.zork -> zork/water.zork
+import water
+fn boil(x) {
+  return heat(x)
+}
+fn heat(x) {
+  return x
+}
+@@ twins/use.lua ->
+require("same")
+@@ twins/a/same.lua ->
+@@ twins/b/same.lua ->

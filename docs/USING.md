@@ -153,8 +153,8 @@ seven days, with the agent and age of each edit StateEngine witnessed. A file ta
 symbol shows its source, the lines that use it with the function each stands in, and the
 tests that name it. Everything further off is one count that names the `section` to ask
 for it. A name with several definitions lists them to choose from, likeliest first. A type
-is one definition however many `impl` blocks or extensions add to it: they are listed
-under it by path and line.
+is one definition however many Rust `impl` blocks or Swift extensions add to it: they are
+listed under it by path and line.
 Each section keeps its own coverage; refs and recent changes continue with a cursor.
 `stateengine_atlas_find` locates symbols, paths and live source text by query; project
 messages, working notes, captured agent edits, commits and turns are searched by
@@ -211,6 +211,12 @@ data/dump.sql (first 32.0 MiB of 40.1 MiB indexed)
 ```
 
 It says 100% only when nothing is missing and nothing kept that from being checked.
+
+Declarations, callers and imports are read in every common language, and in one Atlas has
+no rules for by the shape of its code. A name with a scope answers to both spellings, such
+as `AlignText` and `s:AlignText` in Vim or `pay` and `shop::pay` in Lisp. When nothing is
+found for a kind of file whose users Atlas cannot follow, such as a YAML settings file or
+an SQL script, the answer says that it cannot tell and never that nothing uses it.
 
 A change reads `edited by NAME 6m ago` only when StateEngine witnessed that agent's edit:
 

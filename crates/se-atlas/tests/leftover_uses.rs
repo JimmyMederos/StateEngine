@@ -294,6 +294,15 @@ fn a_data_file_keeps_two_lines_around_the_name_and_counts_the_rest() -> TestResu
             ("src/user.rs", &user),
             ("inventory.json", &inventory),
             ("table.csv", "exact_host,1\nexact_host,2\nexact_host,3\n"),
+            (
+                "guard.ini",
+                "[guard]\na = exact_host\nb = exact_host\nc = exact_host\n",
+            ),
+            // Styles call nothing either, but every line was written by hand.
+            (
+                "look.scss",
+                ".a { @include exact_host; }\n.b { @include exact_host; }\n.c { @include exact_host; }\n",
+            ),
         ],
     )?;
     let lost = removed("src/guard.rs", "exact_host", SymbolKind::Function, None);
@@ -309,8 +318,10 @@ fn a_data_file_keeps_two_lines_around_the_name_and_counts_the_rest() -> TestResu
     );
     assert_eq!(of("inventory.json"), [(2, 0), (3, 3)]);
     assert_eq!(of("table.csv"), [(1, 0), (2, 1)]);
+    assert_eq!(of("guard.ini"), [(2, 0), (3, 1)]);
+    assert_eq!(of("look.scss"), [(1, 0), (2, 0), (3, 0)]);
     assert_eq!((found.code.lines, found.code.files), (5, 1));
-    assert_eq!((found.text.lines, found.text.files), (8, 2));
+    assert_eq!((found.text.lines, found.text.files), (14, 4));
     let long = found.uses.iter().find(|one| one.path == "inventory.json");
     let text = &long.ok_or("no data line")?.text;
     assert!(

@@ -40,6 +40,13 @@ pub enum Home {
     Unclear,
 }
 
+/// Whether `symbol` is a block that adds to the type it is named after. Other
+/// languages list blocks of the same kind under a name of their own: a
+/// Haskell instance under its class, a Dart extension under the extension.
+pub fn is_block(symbol: &SymbolRef) -> bool {
+    symbol.kind == Some(SymbolKind::Impl) && matches!(symbol.file.lang.as_str(), "rust" | "swift")
+}
+
 /// The home of each of `symbols`, all of one name and `capped` when it has
 /// more: by its own file, then by what its file imports, then by its crate
 /// and module.
@@ -50,8 +57,7 @@ pub fn homes(
     deadline: Instant,
 ) -> Result<Vec<Home>> {
     let snapshot = reader.snapshot()?;
-    let blocks = |symbol: &SymbolRef| symbol.kind == Some(SymbolKind::Impl);
-    if !symbols.iter().any(blocks) {
+    if !symbols.iter().any(is_block) {
         return Ok(vec![Home::Own; symbols.len()]);
     }
     let types = symbols.iter().enumerate().filter(|(_, symbol)| {
@@ -76,7 +82,7 @@ pub fn homes(
     };
     symbols
         .iter()
-        .map(|symbol| match blocks(symbol) {
+        .map(|symbol| match is_block(symbol) {
             true => finder.home(symbol),
             false => Ok(Home::Own),
         })

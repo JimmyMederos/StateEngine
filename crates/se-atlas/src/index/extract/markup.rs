@@ -481,6 +481,8 @@ pub(crate) fn classify_shell(header: &str, _raw: &str, scope: Scope) -> Option<D
         }
         name
     };
+    // `log::warn` is `warn` of the `log` family.
+    let name = name.rsplit("::").next().unwrap_or(name);
     Decl::new(name, SymbolKind::Function, true)
 }
 

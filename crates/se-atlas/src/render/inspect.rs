@@ -123,11 +123,11 @@ fn blocks(item: &InspectCandidate) -> String {
 
 /// What its language calls a block that adds to a type.
 fn block_word(sig: Option<&str>) -> &'static str {
-    let first = sig.and_then(|sig| sig.split_whitespace().next());
-    if first == Some("extension") {
-        "extension"
-    } else {
-        "impl"
+    // `public extension Name`: what stands before the word is a modifier.
+    let mut words = sig.unwrap_or_default().split_whitespace();
+    match words.find(|word| *word == "extension" || word.starts_with("impl")) {
+        Some("extension") => "extension",
+        Some(_) | None => "impl",
     }
 }
 

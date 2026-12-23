@@ -15,7 +15,10 @@ use se_atlas::{
         decode,
         extract::{SymbolKind as V5Kind, covers::is_test_path},
     },
-    query::{Resolved, SymbolRef, blocks::Home},
+    query::{
+        Resolved, SymbolRef,
+        blocks::{Home, is_block},
+    },
     render::{self, INSPECT_SINGLE_RESERVE},
 };
 use se_core::ops::{AtlasInspect, AtlasInspectOutput};
@@ -294,7 +297,7 @@ fn choices(
 /// the latter leave every count a floor.
 fn uses(engine: &Root, symbols: &[SymbolRef], input: &AtlasInspect) -> BTreeMap<String, UseCount> {
     let mut held: BTreeMap<&str, u32> = BTreeMap::new();
-    for symbol in symbols.iter().filter(|s| s.kind != Some(V5Kind::Impl)) {
+    for symbol in symbols.iter().filter(|symbol| !is_block(symbol)) {
         *held.entry(&symbol.file.path).or_default() += 1;
     }
     let mut counts: BTreeMap<String, UseCount> = held
@@ -334,10 +337,21 @@ fn uses(engine: &Root, symbols: &[SymbolRef], input: &AtlasInspect) -> BTreeMap<
 }
 
 /// The one definition among `symbols`: the only one, or a type whose other
-/// entries are all blocks of it, in its file or in others.
+/// entries are all blocks of it, in its file or in others. A language whose
+/// blocks go by names of their own has one beside them in the same file.
 fn primary(symbols: &[SymbolRef], homes: &[Home]) -> Option<usize> {
+    let first = symbols.first()?;
     if symbols.len() == 1 {
         return Some(0);
+    }
+    if !symbols.iter().any(is_block) {
+        if symbols.iter().any(|one| one.file.id != first.file.id) {
+            return None;
+        }
+        let named = |one: &SymbolRef| one.kind != Some(V5Kind::Impl);
+        let own = symbols.iter().position(named)?;
+        let others = symbols.iter().filter(|one| named(one)).count();
+        return (others == 1).then_some(own);
     }
     let own = homes.iter().position(|home| *home == Home::Own)?;
     let rest = homes.iter().enumerate().filter(|(at, _)| *at != own);

@@ -67,6 +67,7 @@ impl SearchScope {
                 Language::Rust => "Rust",
                 Language::Python => "Python",
                 Language::Go => "Go",
+                Language::Named(name) => name.as_str(),
             };
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(0);
