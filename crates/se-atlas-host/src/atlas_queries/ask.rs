@@ -6,7 +6,7 @@ use crate::{
 };
 use se_atlas::{
     errors::AtlasResult,
-    index::custody::IndexSourceRoot,
+    index::{custody::IndexSourceRoot, store::Reader},
     query::Resolved,
     search::{QueryMode, SearchRequest},
 };
@@ -83,11 +83,20 @@ fn each(
 /// What a question is called before, or without, asking the index.
 fn looks(reading: &Reading) -> ReadAs {
     match reading {
+        Reading::Target(target) if placed(target) => ReadAs::Line,
+        Reading::Target(target) if target.contains('/') => ReadAs::File,
         Reading::Target(_) => ReadAs::Name,
         Reading::Text(_) => ReadAs::Text,
         Reading::Regex(_) => ReadAs::Regex,
         Reading::Words(_) => ReadAs::Description,
     }
+}
+
+/// `path:line`.
+fn placed(target: &str) -> bool {
+    target
+        .rsplit_once(':')
+        .is_some_and(|(_, line)| line.parse::<u32>().is_ok())
 }
 
 fn refused(reading: &Reading, error: SeError) -> (ReadAs, AskReply) {
@@ -210,9 +219,7 @@ impl Asked<'_> {
         let continued = self.section();
         if continued != Some(None) {
             let section = continued.flatten();
-            let line = target
-                .rsplit_once(':')
-                .is_some_and(|(_, line)| line.parse::<u32>().is_ok());
+            let line = placed(&target);
             match self.engine.resolve(&auto(&target)?)? {
                 Resolved::File(_) if line => {
                     return Ok((ReadAs::Line, self.inspect(&target, section)?));
@@ -409,7 +416,8 @@ fn scan_one(
     request.limit = usize::from(limit.unwrap_or(SCAN_LINES));
     request.deadline = SCAN_WORK;
     request.walk = crate::service::walk_options();
-    let outcome = se_atlas::search::scan(source, &request)
+    let outcome = Reader::empty()
+        .and_then(|empty| se_atlas::search::search(&empty, source, &request))
         .map_err(|error| crate::service::index_error(&error))?;
     let lines = outcome.hits.iter().filter_map(|hit| {
         Some(LiveLine {

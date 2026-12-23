@@ -5,10 +5,7 @@ use se_types::{Page, Read, Result, SeError, code::*};
 use serde::{Deserialize, Serialize};
 mod ask;
 mod reading;
-pub use ask::{
-    ASK_QUESTIONS, AskAnswer, AskReply, AtlasAsk, AtlasAskOutput, FileList, LiveLine, LiveScan,
-    Questions, ReadAs,
-};
+pub use ask::*;
 pub use reading::{Reading, questions};
 fn bytes() -> u32 {
     16384
@@ -593,15 +590,6 @@ impl AtlasInspectOutput {
         present.into_iter().filter(|present| *present).count()
     }
     /// Every section's coverage summary, for notes that apply to all of them.
-    /// The index state its sections were read under.
-    pub fn index(&self) -> Option<&IndexSummary> {
-        let outline = self.outline.as_ref().map(|a| &a.index);
-        let refs = self.refs.as_ref().map(|a| &a.index);
-        let impact = self.impact.as_ref().map(|a| &a.index);
-        let changes = self.changes.as_ref().map(|a| &a.index);
-        outline.or(refs).or(impact).or(changes)
-    }
-
     pub fn indexes_mut(&mut self) -> impl Iterator<Item = &mut IndexSummary> {
         let outline = self.outline.as_mut().map(|a| &mut a.index);
         let refs = self.refs.as_mut().map(|a| &mut a.index);

@@ -60,9 +60,11 @@ fn heading(answer: &AskAnswer, several: bool) -> String {
         ReadAs::Regex => "regex",
         ReadAs::Description => "description; best matches first",
         ReadAs::Files => "several files end in this path",
-        ReadAs::UnknownName if nothing(&answer.reply) => "no such name, path or text",
+        ReadAs::UnknownName if matches!(&answer.reply, AskReply::Find(v) if v.nothing()) => {
+            "no such name, path or text"
+        }
         ReadAs::UnknownName => "no such name or path; searched for it instead",
-        ReadAs::MissingText => "not found as written; searched for its words instead",
+        ReadAs::MissingText => "no line found as written; searched for its words instead",
     };
     if !several {
         return format!("[read as: {read_as}]\n");
@@ -71,11 +73,6 @@ fn heading(answer: &AskAnswer, several: bool) -> String {
     let end = question.floor_char_boundary(QUESTION_BYTES);
     let more = if end < question.len() { "…" } else { "" };
     format!("## {}{more} [{read_as}]\n", &question[..end])
-}
-
-/// A search that found no line, name or path at all.
-fn nothing(reply: &AskReply) -> bool {
-    matches!(reply, AskReply::Find(found) if !found.found())
 }
 
 fn body(

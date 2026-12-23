@@ -134,7 +134,7 @@ fn an_unknown_name_is_searched_for_in_the_same_call() -> TestResult {
     );
     // Text that is nowhere as written is looked for by its words.
     let shown = text(&live, &["\"check the header\""])?;
-    assert!(shown.contains("not found as written"), "{shown}");
+    assert!(shown.contains("no line found as written"), "{shown}");
     assert!(shown.contains("tests/store.rs"), "{shown}");
     Ok(())
 }

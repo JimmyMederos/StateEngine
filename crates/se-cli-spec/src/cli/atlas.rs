@@ -13,7 +13,7 @@ Ask about this project's code: a name, a path, path:line, \"exact text\", a rege
   se atlas parse_config Store::open    several questions in one answer
   se atlas impact --diff               after editing: callers to check, tests to run
 
-An answer is complete unless it says partial, cut or more, so it needs no grep check.";
+Each part of an answer is complete unless that part says partial, cut or more, so it needs no grep check.";
 
 /// Flags of `se` and `se atlas` whose value is the next argument.
 const VALUED: [&str; 9] = [

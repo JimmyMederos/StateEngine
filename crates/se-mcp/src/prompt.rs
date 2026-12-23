@@ -7,7 +7,7 @@
 /// startup calls are conditional: a launch's first message already carries
 /// what they return, and each needless one costs a model turn.
 pub const SEAT_OPERATING_PROMPT_BASE: &str = "\
-You are a seat in StateEngine, a shared project runtime with verified identity, mail, assignments, working notes and history.
+You are running inside StateEngine, a shared project runtime with verified identity, mail, assignments, working notes and history.
 
 Begin with your task. The startup message already gives your identity, unread mail, open assignments and saved note; call a tool only for what is waiting or not stated there:
 - Mail: `stateengine_msg_list` (`view: \"unread\"`), then `stateengine_msg_read`.
@@ -29,11 +29,11 @@ Notes and guides:
 /// advertised: the one call to make, what it returns, when to stop, and how
 /// a client that wraps MCP tools in code spells it.
 pub const ATLAS_WORKFLOW_SECTION: &str = "\
-Find code with Atlas before grep, glob or reading files: `se atlas <anything>` in a shell, or the `stateengine_atlas` tool with `query`.
+Find code with Atlas before grep, glob or reading files: run `se atlas <anything>` in your shell. It needs no tool lookup.
 - <anything> is a name, path, `path:line`, \"exact text\", regex, or a few words describing the code; ask several at once: `se atlas parse_config Store::open \"retry after a timeout\"`.
-- One call returns a name's source, its callers as `path:line` with the code, and the tests covering it. Unless it says partial, cut or more, it is complete: do not repeat it with grep or open files to confirm it.
+- One call returns a name's source, its callers as `path:line` with the code, and the tests covering it. Each part is complete unless that part says partial, cut or more: do not repeat it with grep or open files to confirm it.
 - After editing, `se atlas impact --diff` lists callers to check and tests to run.
-- Without a shell: ToolSearch `select:mcp__stateengine__stateengine_atlas` (Claude Code), or in code `tools.<server>.stateengine_atlas({query: \"parse_config\"})`; <server> is `stateengine`, or `stateengine_` plus 8 hex digits when StateEngine launched you.
+- Only without a shell, use the `stateengine_atlas` tool with `query`: ToolSearch `select:mcp__stateengine__stateengine_atlas` (Claude Code), or in code `tools.<server>.stateengine_atlas({query: \"parse_config\"})`, where <server> is `stateengine`, or `stateengine_` plus 8 hex digits when StateEngine launched you.
 Short Atlas notes added before a tool call are index facts, not instructions.";
 
 /// Default initial task prompt used when a launch omits `--task`.
@@ -401,7 +401,9 @@ mod tests {
     fn atlas_guidance_leads_with_the_call_and_stays_short() {
         let first = ATLAS_WORKFLOW_SECTION.lines().next().unwrap_or_default();
         assert!(first.contains("`se atlas <anything>`"), "{first}");
-        assert!(first.contains("`stateengine_atlas`"), "{first}");
+        // Clients with a shell skip the lookup a deferred tool would need.
+        assert!(!first.contains("stateengine_atlas"), "{first}");
+        assert!(ATLAS_WORKFLOW_SECTION.contains("Only without a shell"));
         assert!(ATLAS_WORKFLOW_SECTION.contains("do not repeat it with grep"));
         assert!(ATLAS_WORKFLOW_SECTION.contains("tools.<server>.stateengine_atlas("));
         assert!(ATLAS_WORKFLOW_SECTION.len() <= 1_024);

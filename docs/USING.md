@@ -327,7 +327,9 @@ schema atlas.inspect --json`; without `--json` it prints only the operation name
   explicit `work.addressees`. `quiet` leaves mail unread but suppresses its
   notification.
 - `working_state_set.expect` is the revision just read, or `absent` on first write.
-  Launch starts fresh with StateEngine context. `resume: true` reopens the latest saved
+  Launch starts fresh with StateEngine context. Its first message states the agent's
+  identity, unread mail, open assignments and whether it left a saved note, and tells an
+  agent with a task and nothing waiting to begin without startup calls. `resume: true` reopens the latest saved
   provider conversation; `resume: "session-id"` selects a saved session. `force`
   explicitly consents to stopping the existing lifecycle and jobs.
 - An Atlas `target` is a plain path, `path:line` or symbol name, such as

@@ -33,19 +33,21 @@ impl Planner {
                 .map(|_| context.state_directory.clone()),
         }
     }
-    /// A question about an index that is only just starting waits for it, so
-    /// it runs with no store read held.
-    pub(super) fn waits_for_index(&self, call: &HostedCall) -> bool {
-        let HostedInput::Operation(se_core::ops::AnyOp::AtlasAsk(input)) = &call.input else {
-            return false;
-        };
-        let se_store::Scope::Project(project) = &call.admission.scope else {
-            return false;
-        };
-        crate::atlas_queries::starting(&self.atlas, project, input.options.root.as_ref())
-    }
-    pub(super) fn has_reconcilable_external(&self, now_us: i64) -> bool {
-        self.external.has_reconcilable_leases(now_us)
+    /// Calls that wait or write before they plan, so must hold no store read:
+    /// one that settles expired external leases first, and a question about an
+    /// index that is only just starting.
+    pub(super) fn defers(&self, call: &HostedCall) -> bool {
+        use se_core::ops::AnyOp;
+        match (&call.input, &call.admission.scope) {
+            (HostedInput::Operation(AnyOp::ProjectStatus(_) | AnyOp::AgentShow(_)), _) => {
+                super::start::now_unix_micros()
+                    .is_ok_and(|now_us| self.external.has_reconcilable_leases(now_us))
+            }
+            (HostedInput::Operation(AnyOp::AtlasAsk(input)), se_store::Scope::Project(project)) => {
+                crate::atlas_queries::starting(&self.atlas, project, input.options.root.as_ref())
+            }
+            _ => false,
+        }
     }
     pub(super) fn prepare(
         self,

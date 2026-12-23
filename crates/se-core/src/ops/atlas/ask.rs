@@ -7,7 +7,7 @@ use super::{
 };
 use crate::ops::inputs::Validate;
 use schemars::JsonSchema;
-use se_types::{Page, Result, SeError, code::*};
+use se_types::{Result, SeError, code::*};
 use serde::{Deserialize, Serialize};
 
 /// Questions one call answers at most.
@@ -100,13 +100,18 @@ impl AtlasAsk {
     /// The options one question is answered with: an even share of what the
     /// headings leave of the byte budget, but never less than a whole answer
     /// needs. The answers are cut to the budget together, where a short one
-    /// leaves room for a long one.
+    /// leaves room for a long one. JSON cannot be cut, so there each may use
+    /// it all and the largest are left out until the rest fit.
     pub fn share(&self) -> AtlasOptions {
         const HEADING_BYTES: u32 = 512;
         let count = u32::try_from(self.query.as_slice().len())
             .unwrap_or(1)
             .max(1);
-        let share = (self.options.byte_budget / count).saturating_sub(HEADING_BYTES);
+        let share = match self.options.format {
+            AtlasFormat::Compact => self.options.byte_budget / count,
+            AtlasFormat::Json => self.options.byte_budget,
+        }
+        .saturating_sub(HEADING_BYTES);
         AtlasOptions {
             byte_budget: share.max(INSPECT_MIN_BYTES),
             require_complete: false,
@@ -238,6 +243,17 @@ pub(super) fn ask_exit(output: &AtlasAskOutput, required: bool) -> u8 {
     }
 }
 
+impl AtlasInspectOutput {
+    /// The index state its sections were read under.
+    pub fn index(&self) -> Option<&IndexSummary> {
+        let outline = self.outline.as_ref().map(|a| &a.index);
+        let refs = self.refs.as_ref().map(|a| &a.index);
+        let impact = self.impact.as_ref().map(|a| &a.index);
+        let changes = self.changes.as_ref().map(|a| &a.index);
+        outline.or(refs).or(impact).or(changes)
+    }
+}
+
 impl AtlasFindOutput {
     pub fn into_reply(self) -> AskReply {
         AskReply::Find(Box::new(self))
@@ -247,12 +263,10 @@ impl AtlasFindOutput {
     pub fn found(&self) -> bool {
         matches!(&self.answer.data, se_types::Read::Present { value } if super::find_facts(value).0 > 0)
     }
-    /// The page itself, when the search could run.
-    pub fn page(&self) -> Option<&Page<SearchHit>> {
-        match &self.answer.data {
-            se_types::Read::Present { value } => Some(&value.page),
-            _ => None,
-        }
+    /// Whether a finished search found no row at all, not even a loose guess.
+    pub fn nothing(&self) -> bool {
+        matches!(&self.answer.data, se_types::Read::Present { value }
+            if value.page.items().is_empty() && !super::find_facts(value).1)
     }
 }
 

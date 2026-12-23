@@ -288,8 +288,8 @@ The first line says how the question was read. A name returns its source, its ca
 as path:line with the code, dependents and covering tests; a name the index does not
 have is searched for in the same call. Everything else returns the matching lines or
 definitions. A more: line prints a cursor: repeat the same question with --cursor (tool:
-cursor). An answer that does not say partial, cut or more is complete, so grep adds
-nothing. While the index is still being built, answers come from a live scan and say so.
+cursor). Each part of an answer is complete unless that part says partial, cut or more,
+so grep adds nothing. While the index is still being built, answers come from a live scan and say so.
 
 After editing, se atlas impact --diff (tool: stateengine_atlas_impact with diff: true)
 lists the symbols you touched, the callers to check, the tests to run and other agents'
