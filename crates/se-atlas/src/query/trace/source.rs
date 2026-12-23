@@ -687,6 +687,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reader_that_died_leaves_its_files_unread() {
+        let read = |at: usize| (at, Fetched::OutOfTime);
+        let parts = std::thread::scope(|scope| {
+            joined(vec![
+                scope.spawn(|| vec![read(0), read(2)]),
+                scope.spawn(|| panic!("a file no reader survives")),
+            ])
+        });
+        let found = in_order(3, parts);
+        assert!(matches!(
+            found.as_slice(),
+            [Fetched::OutOfTime, Fetched::Unreadable, Fetched::OutOfTime]
+        ));
+    }
+
+    #[test]
     fn import_statements_are_found_whole_and_calls_after_them_are_not() {
         for (path, text) in [
             ("a.rs", "use a::{\n    b,\n    c,\n};\nrun();\n"),
