@@ -3,9 +3,12 @@
 pub(crate) use super::correlate::{
     CorrelatedTool, FrameLabel, correlate_tool_call, frame_label_claim, inspect_correlated_targets,
 };
-use super::correlate::{agreed_alias, is_foreign_qualified_mcp};
+use super::correlate::{SentRequest, agreed_alias, is_foreign_qualified_mcp};
 use super::failure;
-use crate::tool_capture::summary as describe;
+use crate::tool_capture::{
+    approval_request::{ApprovalSummary, Asked},
+    summary as describe,
+};
 pub(crate) use describe::sanitize_summary;
 pub use describe::{describe_refused_tool, describe_tool_call};
 use se_types::Result;
@@ -305,17 +308,21 @@ pub(super) struct Permission {
     pub stateengine_mcp: bool,
     pub policy_reason: Option<&'static str>,
     pub requested_at_us: i64,
+    sent: SentRequest,
+    /// What the Owner sees, built once when the request parks.
+    owner_view: Option<ApprovalSummary>,
 }
 impl Permission {
     pub fn parse(number: u64, id: Value, params: &Value) -> Result<Self> {
         // Omit only explicit large edit-body text strings; every target, patch,
         // command, _meta, extra parameter, and unknown field stays whole so
         // oversized permission evidence fails closed at the 64 KiB bound.
-        let tool = params
+        let sent = params
             .get("toolCall")
             .filter(|v| v.is_object())
-            .map(super::turn::bounded_permission_tool)
             .ok_or_else(|| failure("ACP permission", "original tool call is absent"))?;
+        let tool = super::turn::bounded_permission_tool(sent);
+        let sent = SentRequest::new(params, sent, &tool);
         let mut checked = params.clone();
         if let Some(obj) = checked.as_object_mut() {
             obj.insert("toolCall".into(), tool.clone());
@@ -369,6 +376,8 @@ impl Permission {
             stateengine_mcp: false,
             policy_reason: None,
             requested_at_us,
+            sent,
+            owner_view: None,
         })
     }
     pub fn should_park_for_owner(
@@ -391,6 +400,8 @@ impl Permission {
             Ok(()) => false,
             Err(reason) => {
                 self.policy_reason = Some(reason);
+                self.owner_view = Some(self.present(workspace));
+                self.sent.release();
                 true
             }
         }
@@ -467,22 +478,25 @@ impl Permission {
     pub fn tool_label(&self) -> String {
         describe::tool_label(&self.correlated.tool)
     }
-    pub fn summary(&self) -> String {
-        let raw = describe::describe_tool_call_prioritized(
-            &self.correlated.tool,
-            &self.prioritized_targets,
-        )
-        .unwrap_or_else(|| {
-            let fallback = self
-                .correlated
-                .tool
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("tool call");
-            describe::sanitize_refusal_detail(fallback)
-        });
-        let line = se_types::terminal::line(&raw);
-        crate::tool_capture::redact::cap_utf8(&line, crate::tool_capture::redact::MAX_DETAIL_BYTES)
+    pub fn summary(&self) -> ApprovalSummary {
+        self.owner_view
+            .clone()
+            .unwrap_or_else(|| self.present(WorkspaceCheck::NotRequired))
+    }
+    fn present(&self, workspace: WorkspaceCheck) -> ApprovalSummary {
+        let sent = self.sent.whole_tool(&self.correlated);
+        Asked {
+            tool: &sent,
+            policy_reason: self.policy_reason,
+            prioritized: &self.prioritized_targets,
+            // Without a workspace check these only order the summary.
+            flagged: match workspace {
+                WorkspaceCheck::OutsideOrUnverified => &self.prioritized_targets,
+                WorkspaceCheck::NotRequired | WorkspaceCheck::Contained => &[],
+            },
+            unsent: None,
+        }
+        .describe(&self.correlated.tool)
     }
     /// Combine the policy reason with a sanitized, bounded summary of the
     /// refused command or tool so operators see what was refused.

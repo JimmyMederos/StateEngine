@@ -1,4 +1,6 @@
 //! Native tool facts without authority, inferred edits, or tool output prose.
+pub(crate) mod approval_request;
+pub(crate) mod coverage;
 pub(crate) mod redact;
 pub(crate) mod summary;
 pub(crate) mod workspace_targets;

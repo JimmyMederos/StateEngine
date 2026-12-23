@@ -24,6 +24,9 @@ pub(crate) struct CorrelatedTool {
     /// True when any matching prior update carried `_meta` explicitly
     /// identifying an MCP server or tool other than the session's own.
     pub(crate) prior_non_stateengine_mcp: bool,
+    /// The latest `locations` and `content` from earlier updates that this
+    /// request does not repeat. Shown to the Owner; never read by the policy.
+    pub(crate) earlier: Map<String, Value>,
 }
 
 impl CorrelatedTool {
@@ -34,7 +37,63 @@ impl CorrelatedTool {
             conflicting_evidence: false,
             has_raw_command_key,
             prior_non_stateengine_mcp: false,
+            earlier: Map::new(),
         }
+    }
+}
+
+/// What a permission request carried beyond the shortened tool view the policy
+/// reads, kept until the Owner's copy of it is built.
+pub(super) struct SentRequest {
+    /// The tool call as sent, kept only when the policy's view shortened it.
+    unshortened: Option<Value>,
+    /// Fields of the request itself beyond the tool call and its options.
+    beside_tool: Map<String, Value>,
+}
+
+impl SentRequest {
+    pub(super) fn new(params: &Value, sent: &Value, view: &Value) -> Self {
+        Self {
+            unshortened: (view != sent).then(|| sent.clone()),
+            beside_tool: params
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| !matches!(key.as_str(), "sessionId" | "toolCall" | "options"))
+                .map(|(key, value)| (format!("request.{key}"), value.clone()))
+                .collect(),
+        }
+    }
+
+    /// Drop the retained copy once the Owner's view exists.
+    pub(super) fn release(&mut self) {
+        self.unshortened = None;
+        self.beside_tool.clear();
+    }
+
+    /// The correlated tool with its edit text at full length, plus whatever
+    /// only earlier updates or the request itself carried.
+    pub(super) fn whole_tool(&self, correlated: &CorrelatedTool) -> Value {
+        let mut tool = correlated.tool.clone();
+        let Some(fields) = tool.as_object_mut() else {
+            return tool;
+        };
+        let unshortened = self.unshortened.iter().filter_map(Value::as_object);
+        for (key, value) in unshortened.flatten() {
+            match (key.as_str(), fields.get_mut(key), value) {
+                ("rawInput", Some(Value::Object(merged)), Value::Object(sent)) => {
+                    merged.extend(sent.clone());
+                }
+                ("rawInput" | "content", _, _) => {
+                    fields.insert(key.clone(), value.clone());
+                }
+                _ => {}
+            }
+        }
+        for (key, value) in correlated.earlier.iter().chain(&self.beside_tool) {
+            fields.insert(key.clone(), value.clone());
+        }
+        tool
     }
 }
 
@@ -54,8 +113,8 @@ pub(crate) fn inspect_correlated_targets(tool: &Value, prior_tools: &[Value]) ->
 /// Correlate a `session/request_permission` `toolCall` (including minimal
 /// `{ toolCallId }` frames) with matching prior `tool_call` / `tool_call_update`
 /// frames into one shared representation for both policy evaluation and Owner
-/// display. Uses exact `toolCallId` matching (matching `turn.rs`) and avoids
-/// copying `locations`/`content` arrays or cloning prior updates. `own` is the
+/// display. Uses exact `toolCallId` matching (matching `turn.rs`) and copies
+/// `locations`/`content` only when the request omits them. `own` is the
 /// session's attached per-launch StateEngine MCP server.
 pub(crate) fn correlate_tool_call(
     tool: &Value,
@@ -92,12 +151,27 @@ pub(crate) fn correlate_tool_call(
     let (meta_conflict, prior_non_stateengine_mcp) =
         reconcile_meta_mcp(&merged, base, &matching, own);
     let (raw_conflict, has_raw_command_key) = reconcile_raw_input(&mut merged, base, &matching);
+    let earlier = ["locations", "content"]
+        .into_iter()
+        .filter(|key| lacks(base, key))
+        .filter_map(|key| {
+            let frame = matching.iter().rev().find(|frame| !lacks(frame, key))?;
+            Some((key.to_owned(), frame.get(key)?.clone()))
+        })
+        .collect();
     CorrelatedTool {
         tool: Value::Object(merged),
         conflicting_evidence: kind_conflict || label_conflict || meta_conflict || raw_conflict,
         has_raw_command_key,
         prior_non_stateengine_mcp,
+        earlier,
     }
+}
+
+fn lacks(frame: &Map<String, Value>, key: &str) -> bool {
+    frame
+        .get(key)
+        .is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
 }
 
 /// Return `None` when neither alias is present, `Some(Some(s))` when present

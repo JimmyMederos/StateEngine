@@ -75,6 +75,11 @@ pub(crate) fn is_path_key(raw: &str) -> bool {
         || matches_any_norm(raw, &BASE_DIR_KEYS_NORM)
 }
 
+/// Whether `raw` names the folder a tool works in.
+pub(crate) fn is_base_dir_key(raw: &str) -> bool {
+    matches_any_norm(raw, &BASE_DIR_KEYS_NORM)
+}
+
 /// One real target discovered in a tool call: a single human-facing `display`
 /// label paired with every raw, prefixed, and joined `check_paths` form that
 /// containment must verify.

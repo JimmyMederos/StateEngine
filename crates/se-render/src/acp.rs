@@ -154,6 +154,12 @@ pub(super) fn pending_approvals(
         let tool = se_types::terminal::line(&item.tool);
         let preview = se_types::terminal::preview_line(&item.summary, 240, &hint);
         writeln!(out, "    {indent}Needs approval ({id}): {tool} — {preview}")?;
+        if !item.summary_complete {
+            writeln!(
+                out,
+                "    {indent}That line leaves something out. See the full request: {se} approve"
+            )?;
+        }
         writeln!(out, "    {indent}Run: {se} approve {id}  |  {se} deny {id}")?;
     }
     Ok(())

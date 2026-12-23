@@ -7,7 +7,10 @@ use crate::{
         client::{Client, WorkspaceOutcome},
     },
     harness::binding::PendingApproval,
-    tool_capture::{summary, workspace_targets},
+    tool_capture::{
+        approval_request::{ApprovalSummary, Asked},
+        summary, workspace_targets,
+    },
 };
 use serde_json::{Map, Value, json};
 
@@ -137,20 +140,24 @@ pub(super) struct PiPermission {
     pub targets_truncated: bool,
     pub prioritized_targets: Vec<String>,
     pub view: PermissionView,
-    pub policy_reason: Option<&'static str>,
+    policy_reason: Option<&'static str>,
     pub requested_at_us: i64,
+    /// Pointer to what the guard could not send, when it said so.
+    unsent: Option<&'static str>,
+    /// What the Owner sees, built once when the request parks.
+    owner_view: Option<ApprovalSummary>,
 }
 
 impl PiPermission {
     pub fn from_guard_message(request_num: u64, ui_id: String, message: &str) -> Self {
         let parsed = serde_json::from_str::<Value>(message).ok();
-        let tool_name = parsed
+        let named = parsed
             .as_ref()
             .and_then(|v| v.get("toolName"))
             .and_then(Value::as_str)
-            .filter(|v| !v.is_empty() && v.len() <= 256)
-            .unwrap_or("unknown");
-        let unverified = parsed.as_ref().is_some_and(|v| {
+            .filter(|v| !v.is_empty() && v.len() <= 256);
+        let tool_name = named.unwrap_or("unknown");
+        let unverified = parsed.as_ref().is_none_or(|v| {
             v.get("oversized").and_then(Value::as_bool) == Some(true)
                 || v.get("unserializable").and_then(Value::as_bool) == Some(true)
         });
@@ -190,6 +197,13 @@ impl PiPermission {
                 kind: "reject_once".into(),
             },
         ];
+        let unsent = if unverified {
+            Some("/raw_input")
+        } else if named.is_none() {
+            Some("/title")
+        } else {
+            None
+        };
         Self {
             ui_id,
             view: PermissionView {
@@ -203,6 +217,8 @@ impl PiPermission {
             prioritized_targets: Vec::new(),
             policy_reason: None,
             requested_at_us,
+            unsent,
+            owner_view: None,
         }
     }
 
@@ -271,24 +287,28 @@ impl PiPermission {
         }
     }
 
+    /// Hold this request for the Owner because of `reason`.
+    pub fn park(&mut self, reason: &'static str) {
+        self.policy_reason = Some(reason);
+        self.owner_view = Some(self.present());
+    }
+
+    fn present(&self) -> ApprovalSummary {
+        Asked {
+            tool: &self.tool,
+            policy_reason: self.policy_reason,
+            prioritized: &self.prioritized_targets,
+            flagged: &self.prioritized_targets,
+            unsent: self.unsent,
+        }
+        .describe(&self.tool)
+    }
+
     pub fn to_pending(&self) -> PendingApproval {
-        let raw = summary::describe_tool_call_prioritized(&self.tool, &self.prioritized_targets)
-            .unwrap_or_else(|| {
-                summary::sanitize_refusal_detail(
-                    self.tool
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool call"),
-                )
-            });
-        let line = se_types::terminal::line(&raw);
         PendingApproval {
             harness_request_id: self.view.request.to_string(),
             tool: summary::tool_label(&self.tool),
-            summary: crate::tool_capture::redact::cap_utf8(
-                &line,
-                crate::tool_capture::redact::MAX_DETAIL_BYTES,
-            ),
+            summary: self.owner_view.clone().unwrap_or_else(|| self.present()),
             requested_at_us: self.requested_at_us,
         }
     }

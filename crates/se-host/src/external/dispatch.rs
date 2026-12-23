@@ -186,7 +186,7 @@ fn execute_tool_approval_list(
     let approvals = custody.list_approvals(project, chief_home)?;
     Ok(DispatchOutput::plain(encode(
         "se.approval-list/v1",
-        &ToolApprovalListOutput { approvals },
+        &crate::approvals::bounded_list(approvals)?,
     )?))
 }
 

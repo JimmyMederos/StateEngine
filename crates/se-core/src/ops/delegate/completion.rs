@@ -175,6 +175,8 @@ pub struct ApprovalNoticeInput {
     pub provider: se_store::Provider,
     pub tool: String,
     pub summary: String,
+    /// Whether `summary` shows the whole request.
+    pub summary_complete: bool,
     pub home: std::path::PathBuf,
 }
 
@@ -187,8 +189,13 @@ pub fn approval_notice_batch<R: Snapshot>(
 ) -> Result<AtomicBatch> {
     let key: IdempotencyKey = format!("approval-request-{}", input.approval_id).parse()?;
     let se = super::super::AgentCommand::se_prefix(Some(&input.home));
+    let shortened = if input.summary_complete {
+        String::new()
+    } else {
+        format!("\nThe action line leaves something out. See the full request: {se} approve")
+    };
     let text = format!(
-        "[StateEngine approval needed] Agent {} ({}, {}) paused awaiting your approval.\nAction: {} — {}\nApprove: {se} approve {}\nDeny:    {se} deny {}",
+        "[StateEngine approval needed] Agent {} ({}, {}) paused awaiting your approval.\nAction: {} — {}{shortened}\nApprove: {se} approve {}\nDeny:    {se} deny {}",
         input.agent.name,
         input.agent.id,
         input.provider.id(),

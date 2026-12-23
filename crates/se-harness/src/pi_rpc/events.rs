@@ -342,12 +342,12 @@ impl Session {
         match decision {
             Ok(()) => Ok(Some(true)),
             Err(reason) => {
-                perm.policy_reason = Some(reason);
                 if !perm.targets_truncated
                     && matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
                     && active.permissions.len() < MAX_PENDING_PERMISSIONS
                 {
                     let slot = active.turn.reserve_audit_slot(MAX_AUDIT_ENTRY_BYTES)?;
+                    perm.park(reason);
                     active.permissions.insert(
                         req_num,
                         PendingPermission {

@@ -188,6 +188,7 @@ for raw in sys.stdin:
         else:
             pending_prompt_id = req_id
             pending_perm_id = 7000 + prompt_count
+            custom = os.path.join(os.path.dirname(session_file), "tool_call.json")
             cmd = "git commit -m approved-step" if prompt_count == 1 else "rm -rf /tmp/denied-step"
             sys.stdout.write(json.dumps({
                 "jsonrpc": "2.0",
@@ -195,7 +196,7 @@ for raw in sys.stdin:
                 "method": "session/request_permission",
                 "params": {
                     "sessionId": f"conv-{mode}",
-                    "toolCall": {
+                    "toolCall": json.load(open(custom)) if os.path.exists(custom) else {
                         "toolCallId": f"call-{prompt_count}",
                         "title": cmd,
                         "kind": "execute",
@@ -480,6 +481,77 @@ fn owner_approval_queue_routes_to_owner_blocks_parent_and_resolves_approve_and_d
         "hist2:\n{hist2}"
     );
 
+    let (ok_down, _, err_down) = run_se_env(&home, &repo, &["down"], &[])?;
+    assert!(ok_down, "se down failed: {err_down}");
+    Ok(())
+}
+
+/// Protects: a request the one-line summary cannot hold reaches the Owner whole
+/// through the installed binary, while compact views only flag it, and one
+/// approval takes one decision.
+#[test]
+fn an_incomplete_summary_is_flagged_and_the_full_request_is_listed() -> Check {
+    let root = TempRoot::new("approval-request")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    let patch = "*** Begin Patch\n*** Update File: a.rs\n-old line\n+new line\n*** End Patch";
+    let paths = ["/o/1", "/o/2", "/o/3", "/o/4", "/o/5", "/o/6"];
+    let input = serde_json::json!({"cwd": "/o/work", "patchText": patch, "files": paths,
+        "api_token": "synthetic-token-value", "a": 1, "b": 2, "c": 3});
+    let tool = serde_json::json!({"toolCallId": "call-1", "title": "Apply the patch",
+        "kind": "edit", "rawInput": input});
+    fs::write(root.path().join("tool_call.json"), tool.to_string())?;
+    let _ = setup_approval_env(root.path(), &home, &repo)?;
+    let id = wait_approval(&home, &repo, "helper")?;
+
+    let listed = run_se_json(&home, &repo, &["approve"])?;
+    let item = &listed["approvals"][0];
+    assert_eq!(item["summary_complete"], false, "{item}");
+    assert_eq!(item["request_complete"], true, "{item}");
+    assert_eq!(listed["omitted_requests"], 0);
+    let mut expected = input.clone();
+    expected["api_token"] = "[REDACTED]".into();
+    assert_eq!(item["request"]["raw_input"], expected);
+    assert_eq!(item["request"]["cwd"], "/o/work");
+    assert_eq!(item["request"]["title"], "Apply the patch");
+    assert_eq!(item["request"]["redacted"], true);
+
+    let agents = run_se_json(&home, &repo, &["agent", "list"])?;
+    let row = agents["items"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["name"] == "helper"))
+        .ok_or_else(|| format!("no helper row: {agents}"))?;
+    let flagged = &row["pending_approvals"][0];
+    assert_eq!(flagged["summary_complete"], false, "{flagged}");
+    assert!(flagged.get("request").is_none(), "{flagged}");
+
+    let mut shown = String::new();
+    for args in [&["approve"][..], &["status"], &["msg", "inbox"]] {
+        let (ok, out, err) = run_se_env(&home, &repo, args, &[])?;
+        assert!(ok, "se {args:?} failed: {err}");
+        assert!(out.contains("leaves something out"), "se {args:?}:\n{out}");
+        assert!(
+            !out.contains("synthetic-token-value"),
+            "se {args:?}:\n{out}"
+        );
+        if args == ["approve"] {
+            shown = out;
+        }
+    }
+    for line in [
+        "folder: /o/work",
+        "      | -old line",
+        "input.files[5]: /o/6",
+        "input.c: 3",
+    ] {
+        assert!(shown.contains(line), "missing {line:?}:\n{shown}");
+    }
+
+    let decided = run_se_json(&home, &repo, &["approve", &id])?;
+    assert_eq!(decided["decision"], "approved");
+    let (again, out, err) = run_se_env(&home, &repo, &["deny", &id], &[])?;
+    assert!(!again, "a second decision was accepted: {out}{err}");
     let (ok_down, _, err_down) = run_se_env(&home, &repo, &["down"], &[])?;
     assert!(ok_down, "se down failed: {err_down}");
     Ok(())

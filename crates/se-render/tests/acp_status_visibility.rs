@@ -499,6 +499,9 @@ fn status_compacts_long_pending_approval_summary_with_hint() -> Check {
         provider: se_types::Provider::Codex,
         tool: "command".into(),
         summary: long_summary,
+        summary_complete: true,
+        request: None,
+        request_complete: false,
         requested_at: "2026-12-14T18:00:00Z".into(),
         requested_at_us: 1_797_271_200_000_000,
     }];
@@ -800,6 +803,9 @@ fn pending_approvals_include_home_when_rendered_via_output_at() -> Check {
         provider: se_types::Provider::Acp,
         tool: "command".into(),
         summary: format!("run {}", "x".repeat(260)),
+        summary_complete: false,
+        request: None,
+        request_complete: false,
         requested_at: "2026-12-14T18:00:00Z".into(),
         requested_at_us: 1_797_271_200_000_000,
     }];

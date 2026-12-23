@@ -157,20 +157,14 @@ fn write_list(
     if listed.approvals.is_empty() {
         return writeln!(stdout, "No pending tool approvals.");
     }
-    let se = se_core::ops::AgentCommand::se_prefix(Some(home));
     for item in &listed.approvals {
-        let id = terminal::line(&item.approval_id);
+        se_render::approval::pending(item, home, stdout)?;
+    }
+    if listed.omitted_approvals > 0 {
         writeln!(
             stdout,
-            "{id}  {} ({})  {} — {}",
-            terminal::line(&item.agent_name),
-            item.provider.id(),
-            terminal::line(&item.tool),
-            terminal::line(&item.summary),
-        )?;
-        writeln!(
-            stdout,
-            "  Approve: {se} approve {id}  |  Deny: {se} deny {id}"
+            "{} newer approvals did not fit in this list. Answer some of these, then run it again.",
+            listed.omitted_approvals
         )?;
     }
     Ok(())
