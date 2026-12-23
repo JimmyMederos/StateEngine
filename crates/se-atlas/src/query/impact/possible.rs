@@ -15,8 +15,8 @@ use crate::index::{
 use crate::query::{
     TargetOf,
     homonyms::bound_elsewhere,
-    refs::{decode_scan_names, scan_profile},
-    target::owner_holders,
+    profile::{owner_holders, scan_profile},
+    refs::decode_scan_names,
 };
 use crate::search::{
     Budget, FileRead,

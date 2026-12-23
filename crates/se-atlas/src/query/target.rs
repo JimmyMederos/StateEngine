@@ -12,10 +12,7 @@
 pub(crate) use super::pick::symbols_named;
 pub use super::pick::{Namesakes, namesakes};
 
-use super::{
-    TargetOf,
-    pick::{named_in_file, path_suggestions, symbol_suggestions},
-};
+use super::pick::{named_in_file, path_suggestions, symbol_suggestions};
 use crate::index::{
     Result,
     extract::{
@@ -27,7 +24,6 @@ use crate::index::{
     store::{ReadSnapshot, Reader},
 };
 use rusqlite::{OptionalExtension, Row, params};
-use std::collections::{BTreeSet, HashSet};
 
 /// Close spellings offered for a target that matched nothing.
 pub const MAX_SUGGESTIONS: usize = 3;
@@ -335,13 +331,15 @@ pub(crate) struct FileSymbol {
     pub name: String,
     pub line: u32,
     pub end_line: u32,
+    /// Whether another file can use it.
+    pub exported: bool,
 }
 
 /// Load every declaration with a known span in `file_id`. Fields and enum
 /// values enclose nothing, so the type around them does.
 pub(crate) fn file_symbols(snapshot: &ReadSnapshot<'_>, file_id: i64) -> Result<Vec<FileSymbol>> {
     let mut select = snapshot.connection().prepare_cached(&format!(
-        "SELECT s.id, s.parent, s.key, v.tok, s.sig, s.line, s.end_line
+        "SELECT s.id, s.parent, s.key, v.tok, s.sig, s.line, s.end_line, COALESCE(s.exported, 0)
          FROM sym s JOIN vocab v ON v.id = s.name
          WHERE s.file=?1 AND s.line IS NOT NULL AND s.end_line IS NOT NULL
            AND COALESCE(s.kind, 0) NOT IN {MEMBER_KINDS}"
@@ -356,6 +354,7 @@ pub(crate) fn file_symbols(snapshot: &ReadSnapshot<'_>, file_id: i64) -> Result<
             name: display_name(sig.as_deref(), &lower),
             line: row.get(5)?,
             end_line: row.get(6)?,
+            exported: row.get::<_, i64>(7)? != 0,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -423,31 +422,6 @@ pub(super) fn attach_owners(snapshot: &ReadSnapshot<'_>, symbols: &mut [SymbolRe
             .optional()?;
     }
     Ok(())
-}
-
-/// The files naming a type that holds one of the target's fields or enum
-/// values; `None` for any other target.
-pub(crate) fn owner_holders(
-    snapshot: &ReadSnapshot<'_>,
-    target: &TargetOf,
-) -> Result<Option<HashSet<i64>>> {
-    let symbols = target.symbols();
-    if symbols.is_empty() || !symbols.iter().all(SymbolRef::is_member) {
-        return Ok(None);
-    }
-    let owners: BTreeSet<String> = symbols
-        .iter()
-        .filter_map(|symbol| symbol.owner.as_ref())
-        .map(|owner| owner.name.to_lowercase())
-        .collect();
-    let mut holding = HashSet::new();
-    for owner in owners {
-        if let Some(token) = snapshot.token_id(&owner)? {
-            let postings = snapshot.read_postings(token)?;
-            holding.extend(postings.into_iter().map(|(file, _)| file));
-        }
-    }
-    Ok(Some(holding))
 }
 
 /// Walk up a symbol's parent chain (outermost first), bounded against cycles.

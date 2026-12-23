@@ -3,10 +3,14 @@
 //! each file alone, whatever lines the diff touched, so a rename is seen even
 //! beside an edit that makes the whole file count as changed.
 use super::made::{Judge, settled_symbol};
-use crate::index::extract::{
-    Grammar, Symbol, SymbolKind, extract, find_words, flags, is_module_source, tokens::split_parts,
+use crate::index::{
+    Result, decode,
+    extract::{
+        Grammar, Symbol, SymbolKind, extract, find_words, flags, is_module_source,
+        tokens::split_parts,
+    },
+    store::Reader,
 };
-use crate::index::{Result, decode, store::Reader};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
@@ -671,6 +675,35 @@ mod tests {
         assert_eq!(deltas(path, &private, BASE), []);
         assert_eq!(deltas(path, BASE, &private).len(), 1);
         assert_eq!(deltas(path, BASE, &BASE.replace("len()", "chars()")), []);
+    }
+
+    #[test]
+    fn a_rename_is_seen_in_any_language_and_text_encoding() {
+        let ruby = "def load(path)\n  text = read(path)\n  count(text)\nend\n";
+        let unlisted = "fun load(path) {\n    text = read(path)\n    count(text)\n}\n\nfun keep(a) {\n    emit(a)\n}\n";
+        for (path, base) in [("lib/a.rb", ruby), ("lib/a.newlang", unlisted)] {
+            let edited = base.replace("load", "open_file");
+            let expected = [("load".to_owned(), renamed("open_file", path, 1))];
+            assert_eq!(deltas(path, base, &edited), expected, "{path}");
+        }
+        let wide = |text: &str| -> Vec<u8> {
+            let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+            [0xff, 0xfe].into_iter().chain(units).collect()
+        };
+        let (base, current) = (wide(BASE), wide(&BASE.replace("= 25", "= 50")));
+        let file = Texts {
+            path: "src/a.rs",
+            base: Some(&base),
+            current: Some(&current),
+        };
+        let found = changed_among(&[file], &mut |_, symbol| Some(symbol.kind)).0;
+        let [NameDelta { change, .. }] = &found[..] else {
+            panic!("{found:?}");
+        };
+        assert!(
+            matches!(change, Change::Redeclared { was, .. } if was.contains("LIMIT: usize = 25")),
+            "{change:?}"
+        );
     }
 
     #[test]

@@ -9,11 +9,17 @@
 use super::{
     confirm::{FileRead, hit_text, read_masked_lines_with},
     ref_lines::{RefScanSpec, import_state, pick},
+    ref_listed::mentions,
     ref_scope::{ImplTracker, prev_ident},
 };
 use crate::index::{
     custody::IndexSourceRoot,
-    extract::{Grammar, declared::norm_segment, find_words},
+    extract::{
+        Grammar,
+        declared::norm_segment,
+        find_words,
+        generic::{self, Spec, trait_of},
+    },
 };
 use se_types::code::ReferenceKind as K;
 use std::collections::HashSet;
@@ -41,19 +47,29 @@ pub(super) fn scan_member_file(
     let mut brackets = Brackets::default();
     let mut impls = ImplTracker::default();
     let mut depth = 0i32;
+    let declared_here = spec.declarations.iter().any(|(file, _)| *file == file_id);
     read_masked_lines_with(
         root,
         path,
         false,
-        |grammar, _, masked| opened_enums(grammar, masked),
+        |grammar, _, masked| opened_enums(grammar.base(), masked),
         |opened, _, grammar, line, raw, code, _| {
-            let import = import_state(code, &mut import_block);
+            // A component file is read by the rules of the code it carries.
+            let grammar = grammar.base();
+            let listed = grammar.listed();
+            let import = match listed {
+                Some(row) => generic::imports::is_import(row, raw, code).then_some(K::Import),
+                None => import_state(code, &mut import_block),
+            };
             let mut best = None;
             if !spec.declarations.contains(&(file_id, line)) {
-                for (start, end) in names
-                    .iter()
-                    .flat_map(|(name, exact)| find_words(code, name, *exact))
-                {
+                for (start, end) in names.iter().flat_map(|(name, exact)| match listed {
+                    Some(row) => {
+                        let exact = *exact && !row.is(trait_of::FOLDS_CASE);
+                        mentions(row, code, name, exact)
+                    }
+                    None => find_words(code, name, *exact),
+                }) {
                     let site = MemberSite {
                         grammar,
                         code,
@@ -64,12 +80,12 @@ pub(super) fn scan_member_file(
                         brackets: &brackets,
                         opened,
                         owners: spec.expected_qualifiers,
-                        self_is_owner: impls.self_matches_at(
-                            code,
-                            start,
-                            depth,
-                            spec.expected_qualifiers,
-                        ),
+                        self_is_owner: match listed {
+                            Some(_) => declared_here,
+                            None => {
+                                impls.self_matches_at(code, start, depth, spec.expected_qualifiers)
+                            }
+                        },
                     };
                     if let Some(kind) = site.classify(member) {
                         best = pick(best, kind);
@@ -235,6 +251,7 @@ impl MemberSite<'_> {
     pub fn classify(&self, member: Member) -> Option<K> {
         match (member, self.import) {
             (Member::Field, Some(_)) => None,
+            (_, None) if self.grammar.listed().is_some() => self.listed(member),
             (Member::Field, None) => self.field(),
             (Member::Variant, Some(kind)) => self.imported().then_some(kind),
             (Member::Variant, None) => self.variant(),
@@ -242,7 +259,8 @@ impl MemberSite<'_> {
     }
 
     fn owns(&self, name: &str) -> bool {
-        if name == "Self" {
+        let own = self.grammar.listed().is_some() && matches!(name, "self" | "static");
+        if name == "Self" || own {
             return self.self_is_owner;
         }
         !name.is_empty() && self.owners.contains(&norm_segment(name))
@@ -261,6 +279,41 @@ impl MemberSite<'_> {
         ))
     }
 
+    /// A use in a language that a row of `generic::table` describes.
+    fn listed(&self, member: Member) -> Option<K> {
+        const SIGNS: &[&str] = &["::", "->", "?.", "&.", ".", "@"];
+        let is = |traits| {
+            self.grammar
+                .listed()
+                .is_some_and(|row: &Spec| row.is(traits))
+        };
+        let glued = self.before.len() == self.start;
+        // `Order::$total` and `@total` name a property too.
+        let before = self.before.strip_suffix('$').unwrap_or(self.before);
+        let through = SIGNS.iter().find_map(|sign| before.strip_suffix(sign));
+        let receiver = through
+            .filter(|rest| glued && !rest.ends_with('.'))
+            .map(|rest| prev_ident(rest.trim_end()));
+        match (member, receiver) {
+            (Member::Field, Some(_)) if self.after.starts_with('(') => Some(K::Call),
+            (Member::Field, Some(_)) => Some(K::ValueUse),
+            // A record's field is a function of the record.
+            (Member::Field, None) if is(trait_of::EQUATIONS) => Some(K::ValueUse),
+            (Member::Field, None) => self.field(),
+            // `.open` leaves out an enum the compiler infers.
+            (Member::Variant, Some(name)) => {
+                (name.is_empty() || self.owns(name)).then_some(K::ValueUse)
+            }
+            // A lowercase word is as likely a local, unless this language
+            // writes its values bare.
+            (Member::Variant, None) => {
+                let bare = trait_of::SUM_TYPES | trait_of::EQUATIONS | trait_of::FOLDS_CASE;
+                let named = self.code[self.start..].starts_with(char::is_uppercase);
+                (named || is(bare)).then_some(K::ValueUse)
+            }
+        }
+    }
+
     fn field(&self) -> Option<K> {
         if self.receiver().is_some() {
             let called = self.after.starts_with('(');
@@ -271,7 +324,10 @@ impl MemberSite<'_> {
                 (false, _) => Some(K::ValueUse),
             };
         }
-        let keyed = self.after.starts_with(':') && !self.after.starts_with("::");
+        let listed = self.grammar.listed().is_some();
+        let named_argument = self.after.starts_with('=') && !self.after.starts_with("==");
+        let keyed = self.after.starts_with(':') && !self.after.starts_with("::")
+            || listed && named_argument;
         let script = matches!(self.grammar, Grammar::JavaScript | Grammar::TypeScript);
         let leads = self.before.is_empty()
             || self.before.ends_with(['{', ','])
@@ -279,7 +335,6 @@ impl MemberSite<'_> {
         let ends = self.after.is_empty()
             || self.after.starts_with([',', '}'])
             || (script && self.after.starts_with('=') && !self.after.starts_with("=="));
-        let named_argument = self.after.starts_with('=') && !self.after.starts_with("==");
         if !(leads || self.before.ends_with('(')) || !(keyed || ends || named_argument) {
             return None;
         }
@@ -288,9 +343,10 @@ impl MemberSite<'_> {
             (b'{', Head::Named(name)) => leads && (keyed || ends) && self.owns(&name),
             // An object literal or a pattern that names no type may be one.
             (b'{', Head::Bare) => {
-                leads && (keyed || ends) && (script || self.grammar == Grammar::Go)
+                let go = self.grammar == Grammar::Go;
+                leads && (keyed || ends && !listed) && (script || go || listed)
             }
-            (b'(', Head::Named(name)) => named_argument && self.owns(&name),
+            (b'(', Head::Named(name)) => (named_argument || listed && keyed) && self.owns(&name),
             _ => false,
         };
         used.then_some(K::ValueUse)

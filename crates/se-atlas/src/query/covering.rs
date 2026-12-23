@@ -12,8 +12,9 @@ use super::{
     TargetOf,
     impact::{CoveringTest, ImpactIncomplete, Postings, WalkedCallers},
     importers_with_chains, match_qualifiers, matched_symbol_entries,
+    profile::{declaring_lines, scan_profile},
     reexports::{SymbolMatch, direct_import_matches, symbol_match_present},
-    refs::{decode_scan_names, scan_profile},
+    refs::decode_scan_names,
     symbol_importers_with_chains,
     target::FileRef,
 };
@@ -71,11 +72,7 @@ impl<'a> TestCollector<'a> {
     ) -> Result<Self> {
         let symbol_name = target.symbols().first().map(|s| s.name.as_str());
         let (profile, base_qualifiers) = scan_profile(snapshot, target)?;
-        let declarations: HashSet<(i64, u32)> = target
-            .symbols()
-            .iter()
-            .map(|s| (s.file.id, s.line))
-            .collect();
+        let declarations = declaring_lines(snapshot, target)?;
         let target_is_method = target
             .symbols()
             .iter()

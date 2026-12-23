@@ -4,8 +4,8 @@
 //! replacement. Close spellings offered when nothing matched are a labelled
 //! fallback, never ordinary hits.
 use super::{
-    Examined, PageFacts, answer, checked, cursor, file_id, kind, language_tags, page, pointer,
-    size, span, unknown,
+    Examined, PageFacts, answer, check_scope, checked, cursor, file_id, kind, language_tags, page,
+    pointer, size, span, unknown,
 };
 use crate::service::{
     dirty::Change,
@@ -48,7 +48,7 @@ pub(crate) fn find(
     query: &FindQuery,
     records: &dyn RecordCheck,
 ) -> Result<Answer<Read<SearchResults>>> {
-    query.scope.validate()?;
+    check_scope(&query.scope)?;
     if query.regex
         && (!matches!(
             query.kind,

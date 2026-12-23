@@ -2,28 +2,59 @@
 //! length in which comments and string contents are blanked to spaces, so the
 //! delimiter scanner and outline rules never mistake a quoted brace for code.
 //! Newlines survive, so offsets and line numbers stay aligned with the source.
-use super::Grammar;
+mod scripting;
 
-/// Lexical features a grammar enables.
-mod feature {
+use super::{Grammar, generic::embed};
+
+/// Lexical features a language enables.
+pub(crate) mod feature {
     /// Block comments nest.
-    pub const NESTED: u8 = 1;
+    pub const NESTED: u32 = 1;
     /// Simple strings may span lines; otherwise a newline ends them.
-    pub const MULTILINE: u8 = 1 << 1;
+    pub const MULTILINE: u32 = 1 << 1;
     /// `"""` and `'''` strings.
-    pub const TRIPLE: u8 = 1 << 2;
+    pub const TRIPLE: u32 = 1 << 2;
     /// Raw backtick strings that may span lines, with no escapes (Go).
-    pub const BACKTICK: u8 = 1 << 3;
+    pub const BACKTICK: u32 = 1 << 3;
     /// Raw strings `r#"..."#`, `br"..."`, `cr"..."` and the
     /// character-literal/lifetime split.
-    pub const RUST: u8 = 1 << 4;
+    pub const RUST: u32 = 1 << 4;
     /// Regular-expression literals after an operator.
-    pub const REGEX: u8 = 1 << 5;
+    pub const REGEX: u32 = 1 << 5;
     /// `#` starts a comment only at line start or after whitespace.
-    pub const HASH_AFTER_SPACE: u8 = 1 << 6;
+    pub const HASH_AFTER_SPACE: u32 = 1 << 6;
     /// Template literals: escapes, and `${...}` code that may nest strings
     /// and templates of its own.
-    pub const TEMPLATE: u8 = 1 << 7;
+    pub const TEMPLATE: u32 = 1 << 7;
+    /// `'` opens a character literal (`'a'`, `'\n'`) and nothing else: in
+    /// `foldl'`, `'a list`, `X'First` and `'quoted` it is code.
+    pub const CHAR: u32 = 1 << 8;
+    /// A backslash inside a string is an ordinary character.
+    pub const NO_ESCAPE: u32 = 1 << 9;
+    /// Regular expressions may also follow a word such as `if` or `split`.
+    pub const REGEX_AFTER_WORD: u32 = 1 << 10;
+    /// Here-documents: `<<EOS`, `<<~EOS`, `<<-"EOS"`, `<<<EOS`.
+    pub const HEREDOC: u32 = 1 << 11;
+    /// Perl's `q{}`, `qw()`, `m//`, `s///`, `tr///`.
+    pub const PERL_QUOTES: u32 = 1 << 12;
+    /// Ruby's `%w[]` and `%q()`.
+    pub const PERCENT_QUOTES: u32 = 1 << 13;
+    /// Elixir's `~r/../` and `~s(..)`, and its character `?x`.
+    pub const SIGILS: u32 = 1 << 14;
+    /// Lua's `[[..]]` and `[==[..]==]`, also behind a comment marker.
+    pub const LONG_BRACKETS: u32 = 1 << 15;
+    /// One quoted character: `#\(`, `\(` and `?(`.
+    pub const LISP_CHAR: u32 = 1 << 16;
+    /// Erlang's `$x` character.
+    pub const DOLLAR_CHAR: u32 = 1 << 17;
+    /// A comment marker behind a backslash is text (TeX `\%`).
+    pub const ESCAPED_MARKER: u32 = 1 << 18;
+    /// A backtick, not a backslash, escapes inside strings (PowerShell).
+    pub const BACKTICK_ESCAPE: u32 = 1 << 19;
+    /// `'` is a transpose after a value and opens a string elsewhere.
+    pub const TRANSPOSE: u32 = 1 << 20;
+    /// Single-quoted strings know no escape, double-quoted ones do.
+    pub const RAW_SINGLE: u32 = 1 << 21;
 }
 
 /// Interpolations nested deeper than this blank the rest of the file.
@@ -32,31 +63,55 @@ use feature::*;
 
 #[derive(Clone, Copy)]
 pub(crate) struct LexSpec {
-    line: &'static [&'static str],
-    block: Option<(&'static str, &'static str)>,
-    quotes: &'static [u8],
-    features: u8,
+    /// Markers of a comment that runs to the end of its line.
+    pub line: &'static [&'static str],
+    /// The same, only as the first thing on a line, in any case. A leading
+    /// `|` asks for the first column, a leading `7` for the seventh.
+    pub start: &'static [&'static str],
+    /// Block comment delimiters. One written `^=begin` opens and closes only
+    /// at the start of a line and takes whole lines; an empty closer means
+    /// the end of the file.
+    pub blocks: &'static [(&'static str, &'static str)],
+    pub quotes: &'static [u8],
+    /// Raw strings that may span lines, such as `{|` and `|}`.
+    pub raw: &'static [(&'static str, &'static str)],
+    /// What opens code inside a double-quoted string, such as `#{`.
+    pub interpolation: &'static str,
+    pub features: u32,
 }
 
 impl LexSpec {
-    fn has(&self, feature: u8) -> bool {
+    /// No comments and no strings.
+    pub const PLAIN: Self = Self {
+        line: &[],
+        start: &[],
+        blocks: &[],
+        quotes: b"",
+        raw: &[],
+        interpolation: "",
+        features: 0,
+    };
+    pub const C_LIKE: Self = Self {
+        line: &["//"],
+        blocks: &[("/*", "*/")],
+        quotes: b"\"'",
+        features: TRIPLE,
+        ..Self::PLAIN
+    };
+    pub const HASH_LIKE: Self = Self {
+        line: &["#"],
+        quotes: b"\"'",
+        features: HASH_AFTER_SPACE,
+        ..Self::PLAIN
+    };
+
+    pub(super) fn has(&self, feature: u32) -> bool {
         self.features & feature != 0
     }
 }
 
-const C_LIKE: LexSpec = LexSpec {
-    line: &["//"],
-    block: Some(("/*", "*/")),
-    quotes: b"\"'",
-    features: TRIPLE,
-};
-
-const HASH_LIKE: LexSpec = LexSpec {
-    line: &["#"],
-    block: None,
-    quotes: b"\"'",
-    features: HASH_AFTER_SPACE,
-};
+const C_LIKE: LexSpec = LexSpec::C_LIKE;
+const HASH_LIKE: LexSpec = LexSpec::HASH_LIKE;
 
 fn spec_for(grammar: Grammar) -> Option<LexSpec> {
     Some(match grammar {
@@ -75,7 +130,7 @@ fn spec_for(grammar: Grammar) -> Option<LexSpec> {
         },
         Grammar::C | Grammar::Cpp | Grammar::Java | Grammar::CSharp | Grammar::Kotlin => C_LIKE,
         Grammar::Zig => LexSpec {
-            block: None,
+            blocks: &[],
             features: 0,
             ..C_LIKE
         },
@@ -94,15 +149,15 @@ fn spec_for(grammar: Grammar) -> Option<LexSpec> {
         Grammar::Yaml | Grammar::Makefile | Grammar::Dockerfile => HASH_LIKE,
         Grammar::Sql => LexSpec {
             line: &["--"],
-            block: Some(("/*", "*/")),
-            quotes: b"'\"",
             features: 0,
+            ..C_LIKE
         },
         Grammar::Json => LexSpec {
             quotes: b"\"",
             features: 0,
             ..C_LIKE
         },
+        Grammar::Listed(spec) => spec.lex,
         Grammar::Markdown | Grammar::Text => return None,
     })
 }
@@ -110,34 +165,119 @@ fn spec_for(grammar: Grammar) -> Option<LexSpec> {
 /// Mask comments and string contents for the grammar; prose formats are
 /// returned unchanged.
 pub(crate) fn mask_for(grammar: Grammar, text: &str) -> String {
-    match spec_for(grammar) {
-        Some(spec) => mask_with(text, &spec, true),
-        None => text.to_owned(),
-    }
+    masked(grammar, text, true)
 }
 
 /// Mask only comments for the grammar while respecting string boundaries so
 /// comment delimiters inside string literals are left untouched.
 pub(crate) fn mask_comments_for(grammar: Grammar, text: &str) -> String {
-    match spec_for(grammar) {
-        Some(spec) => mask_with(text, &spec, false),
+    masked(grammar, text, false)
+}
+
+fn masked(grammar: Grammar, text: &str, mask_strings: bool) -> String {
+    if let Some(composed) = embed::mask(grammar, text, mask_strings) {
+        return composed;
+    }
+    match spec_for(grammar.base()) {
+        Some(spec) => mask_with(text, &spec, mask_strings),
         None => text.to_owned(),
     }
 }
 
-fn mask_with(text: &str, spec: &LexSpec, mask_strings: bool) -> String {
+/// Bytes that can open a comment or a string, so every other byte is code
+/// at the cost of one lookup.
+fn openers(spec: &LexSpec) -> [bool; 256] {
+    let mut table = [false; 256];
+    let texts = spec
+        .line
+        .iter()
+        .chain(spec.blocks.iter().map(|(open, _)| open));
+    let texts = texts.chain(spec.raw.iter().map(|(open, _)| open));
+    for text in texts {
+        if let Some(byte) = text.trim_start_matches('^').as_bytes().first() {
+            table[usize::from(*byte)] = true;
+        }
+    }
+    for byte in spec.quotes {
+        table[usize::from(*byte)] = true;
+    }
+    for (feature, bytes) in [
+        (BACKTICK | TEMPLATE, &b"`"[..]),
+        (RUST, b"r'"),
+        (REGEX, b"/"),
+        (CHAR | TRANSPOSE, b"'"),
+        (HEREDOC, b"<"),
+        (PERL_QUOTES, b"qmsty$"),
+        (PERCENT_QUOTES, b"%"),
+        (SIGILS, b"~?"),
+        (LONG_BRACKETS, b"["),
+        (LISP_CHAR, b"#\\?"),
+        (DOLLAR_CHAR, b"$"),
+    ] {
+        if spec.has(feature) {
+            for byte in bytes {
+                table[usize::from(*byte)] = true;
+            }
+        }
+    }
+    table
+}
+
+pub(super) fn mask_with(text: &str, spec: &LexSpec, mask_strings: bool) -> String {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
-    let mut i = 0;
-    let mut previous = b'\n';
+    let opens = openers(spec);
+    let mut heredocs = scripting::Heredocs::default();
+    let (mut i, mut previous, mut leading) = (0, b'\n', true);
     while i < bytes.len() {
+        if leading
+            && !bytes[i].is_ascii_whitespace()
+            && let Some(end) = leading_comment_end(bytes, i, spec)
+        {
+            blank(&mut out, i, end);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            leading = true;
+            i += 1;
+            if let Some(end) = heredocs.body_end(bytes, i) {
+                if mask_strings {
+                    blank(&mut out, i, end);
+                }
+                i = end;
+            }
+            continue;
+        }
+        if !opens[usize::from(bytes[i])] {
+            if !bytes[i].is_ascii_whitespace() {
+                previous = bytes[i];
+                leading = false;
+            }
+            i += 1;
+            continue;
+        }
         if let Some(end) = comment_end(bytes, i, spec) {
             blank(&mut out, i, end);
             i = end;
             continue;
         }
+        leading = false;
+        if spec.has(HEREDOC)
+            && let Some(end) = heredocs.opened(bytes, i)
+        {
+            previous = b'"';
+            i = end;
+            continue;
+        }
         if spec.has(TEMPLATE) && bytes[i] == b'`' {
             let end = mask_template(bytes, &mut out, i, spec, mask_strings);
+            previous = b'"';
+            i = end;
+            continue;
+        }
+        if !spec.interpolation.is_empty() && bytes[i] == b'"' {
+            let end = scripting::interpolated(bytes, &mut out, i, spec, mask_strings);
             previous = b'"';
             i = end;
             continue;
@@ -170,8 +310,62 @@ fn blank(out: &mut [u8], start: usize, end: usize) {
     }
 }
 
+/// The end of a comment that must be the first thing on its line.
+fn leading_comment_end(bytes: &[u8], i: usize, spec: &LexSpec) -> Option<usize> {
+    if spec.start.is_empty() && !spec.blocks.iter().any(|(open, _)| open.starts_with('^')) {
+        return None;
+    }
+    let column = i - bytes[..i]
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let begins = |marker: &str| {
+        let head = bytes.get(i..i + marker.len());
+        let bounded = !marker.ends_with(|c: char| c.is_ascii_alphabetic())
+            || !bytes.get(i + marker.len()).copied().is_some_and(is_ident);
+        bounded && head.is_some_and(|head| head.eq_ignore_ascii_case(marker.as_bytes()))
+    };
+    let line_end = || find_from(bytes, i, b"\n").unwrap_or(bytes.len());
+    for marker in spec.start {
+        let (marker, at) = match (marker.strip_prefix('|'), marker.strip_prefix('7')) {
+            (Some(marker), _) => (marker, Some(0)),
+            (_, Some(marker)) => (marker, Some(6)),
+            _ => (*marker, None),
+        };
+        if at.is_none_or(|at| at == column) && begins(marker) {
+            return Some(line_end());
+        }
+    }
+    for (open, close) in spec.blocks {
+        let Some(open) = open.strip_prefix('^') else {
+            continue;
+        };
+        let word = open != "=" || bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic);
+        if column != 0 || !word || !begins(open) {
+            continue;
+        }
+        let Some(close) = close.strip_prefix('^') else {
+            return Some(bytes.len());
+        };
+        let needle = [b"\n", close.as_bytes()].concat();
+        return Some(find_from(bytes, i, &needle).map_or(bytes.len(), |at| {
+            find_from(bytes, at + 1, b"\n").unwrap_or(bytes.len())
+        }));
+    }
+    None
+}
+
 fn comment_end(bytes: &[u8], i: usize, spec: &LexSpec) -> Option<usize> {
     let rest = &bytes[i..];
+    if spec.has(ESCAPED_MARKER) && i > 0 && bytes[i - 1] == b'\\' {
+        return None;
+    }
+    for (open, close) in spec.blocks {
+        if rest.starts_with(open.as_bytes()) {
+            let nested = spec.has(NESTED);
+            return Some(block_end(bytes, i + open.len(), open, close, nested));
+        }
+    }
     for marker in spec.line {
         if !rest.starts_with(marker.as_bytes()) {
             continue;
@@ -183,19 +377,14 @@ fn comment_end(bytes: &[u8], i: usize, spec: &LexSpec) -> Option<usize> {
         {
             continue;
         }
+        if spec.has(LONG_BRACKETS)
+            && let Some((_, end)) = scripting::long_bracket(bytes, i + marker.len())
+        {
+            return Some(end);
+        }
         return Some(find_from(bytes, i, b"\n").unwrap_or(bytes.len()));
     }
-    let (open, close) = spec.block?;
-    if !rest.starts_with(open.as_bytes()) {
-        return None;
-    }
-    Some(block_end(
-        bytes,
-        i + open.len(),
-        open,
-        close,
-        spec.has(NESTED),
-    ))
+    None
 }
 
 fn block_end(bytes: &[u8], mut i: usize, open: &str, close: &str, nested: bool) -> usize {
@@ -222,6 +411,9 @@ type Span = ((usize, usize), usize);
 /// The blanked interior and the resume offset of a string starting at `i`.
 fn string_span(bytes: &[u8], i: usize, spec: &LexSpec, previous: u8) -> Option<Span> {
     let b = bytes[i];
+    if let Some(span) = scripting::quote_like(bytes, i, spec) {
+        return Some(span);
+    }
     if spec.has(RUST) {
         if let Some(span) = rust_raw(bytes, i) {
             return Some(span);
@@ -233,7 +425,8 @@ fn string_span(bytes: &[u8], i: usize, spec: &LexSpec, previous: u8) -> Option<S
     if spec.has(TRIPLE) && spec.quotes.contains(&b) && bytes[i..].starts_with(&[b, b, b]) {
         // The delimiters are blanked too, so a closing quote line never
         // reads as code at column zero.
-        let close = find_escaped(bytes, i + 3, &[b, b, b], true).unwrap_or(bytes.len());
+        let escapes = !spec.has(NO_ESCAPE);
+        let close = find_escaped(bytes, i + 3, &[b, b, b], escapes).unwrap_or(bytes.len());
         let end = (close + 3).min(bytes.len());
         return Some(((i, end), end));
     }
@@ -242,9 +435,15 @@ fn string_span(bytes: &[u8], i: usize, spec: &LexSpec, previous: u8) -> Option<S
         return Some(((i + 1, close), (close + 1).min(bytes.len())));
     }
     if spec.quotes.contains(&b) {
-        return Some(quoted(bytes, i, b, spec.has(MULTILINE)));
+        let raw = spec.has(RAW_SINGLE) && b == b'\'';
+        return Some(if raw || spec.has(NO_ESCAPE | BACKTICK_ESCAPE) {
+            scripting::quoted_without_backslash(bytes, i, spec)
+        } else {
+            quoted(bytes, i, b, spec.has(MULTILINE))
+        });
     }
-    if spec.has(REGEX) && b == b'/' && regex_may_start(bytes, i, previous) {
+    let after_word = spec.has(REGEX_AFTER_WORD) && scripting::regex_word_before(bytes, i);
+    if spec.has(REGEX) && b == b'/' && (after_word || regex_may_start(bytes, i, previous)) {
         return regex(bytes, i);
     }
     None

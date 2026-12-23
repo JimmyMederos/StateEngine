@@ -9,7 +9,7 @@
 //! long) and 4 KiB; a declaration whose header outgrows them is named by its
 //! start. Inside an enum or a field list a comma ends an entry too.
 use super::{
-    Grammar, c_family, go, js_ts,
+    Grammar, c_family, generic, go, js_ts,
     kind::Accuracy,
     lex, markup,
     members::{angle_after, entries_of},
@@ -80,6 +80,7 @@ pub(crate) fn outline(grammar: Grammar, text: &str, masked: &str) -> (Vec<Symbol
             BraceScan::new(grammar, text, masked, classify, &mut builder).run();
         }
         (None, Grammar::Python) => python::outline(text, masked, &mut builder),
+        (None, Grammar::Listed(spec)) => generic::outline(spec, text, masked, &mut builder),
         (None, _) => markup::outline(grammar, text, masked, &mut builder),
     }
     if matches!(grammar, Grammar::TypeScript | Grammar::JavaScript) {

@@ -1,0 +1,135 @@
+@@ src/ui/Greeting.vue
+<template>
+  <!-- ghost() -->
+  <button :title="labelFor(name)" @click="wave">Hi {{ labelFor('x') }} labelFor()</button>
+  <SideBar />
+</template>
+<script setup lang="ts">
+import SideBar from './SideBar.vue'
+const text = 'function fake() {}'
+function labelFor(n: string) { return n }
+const wave = () => labelFor(text)
+</script>
+<style scoped>
+.greeting { color: red; }
+</style>
+@@ has
+1 class Greeting
+8 const text
+9 function labelFor
+10 function wave
+13 class greeting
+@@ calls labelFor 3 10
+@@ src/ui/SideBar.vue
+<template><nav>side</nav></template>
+@@ has
+1 class SideBar
+@@ src/ui/Counter.svelte
+<script lang="ts">
+  import { bump } from './math'
+  export let start = 0
+  function addOne() { start = bump(start) }
+</script>
+{#if start > 1}
+  <button on:click={addOne}>addOne {start}</button>
+{/if}
+<style>
+  .count { color: red; }
+</style>
+@@ has
+1 class Counter
+3 variable start
+4 function addOne
+10 class count
+@@ src/ui/math.ts
+export function bump(n: number) { return n + 1 }
+@@ has
+1 function bump
+@@ calls bump src/ui/Counter.svelte:4 web/page.ejs:2
+@@ src/pages/index.astro
+---
+import Hero from '../ui/Hero.astro'
+const title = shorten('home')
+function shorten(s: string) { return s }
+---
+<Hero title={shorten(title)}>shorten</Hero>
+@@ has
+1 class index
+3 const title
+4 function shorten
+@@ calls shorten 3 6
+@@ src/ui/Hero.astro
+---
+const { title } = Astro.props
+---
+<h1>{title}</h1>
+@@ has
+1 class Hero
+2 const title
+@@ docs/guide.mdx
+import Hero from '../src/ui/Hero.astro'
+export const year = 2024
+
+# Guide
+
+<Hero title={year} />
+
+```js
+function ghost() {}
+```
+@@ has
+2 const year
+4 section Guide
+@@ web/list.html.erb
+<%# def ghost %>
+<ul>
+<% items.each do |item| %>
+  <li><%= weigh_items [item] %> def fake</li>
+<% end %>
+</ul>
+@@ has
+@@ web/page.ejs
+<ul><% rows.forEach(function (row) { %>
+  <li><%= bump(row) %></li>
+<% }) %></ul>
+@@ has
+@@ web/base.jinja
+{# {% macro ghost() %} #}
+{% extends "layout.html" %}
+{% block body %}{{ field_for('a') }}{% endblock %}
+{% macro field_for(name) %}<input name="{{ name }}">{% endmacro %}
+@@ has
+3 section body
+4 macro field_for
+@@ calls field_for 3
+@@ notebooks/trial.ipynb
+{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "source": [
+    "def ghost(): pass\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "source": [
+    "import json\n",
+    "def fit_line(xs):\n",
+    "    return \"def fake()\"\n",
+    "fit_line([1])\n"
+   ]
+  }
+ ],
+ "metadata": { "kernelspec": { "language": "python", "name": "python3" } }
+}
+@@ has
+13 function fit_line
+@@ calls fit_line 15
+@@ db/report.pgsql
+-- create table ghost (id int);
+create table bills (id int);
+create function bill_total() returns int as 'select 1' language sql;
+@@ has
+2 table bills
+3 function bill_total

@@ -1,7 +1,7 @@
 //! Test detection and bounded covering-test edges: direct imports, inline
 //! Rust test modules, filename conventions, and imports made through a small
 //! shared test helper.
-use super::flags;
+use super::{flags, generic::tests_of};
 use std::collections::HashSet;
 
 /// A helper module is expanded only when it imports at most this many files.
@@ -53,7 +53,7 @@ pub fn is_test_path(path: &str) -> bool {
     }
     let lower = name.to_ascii_lowercase();
     let (stem, _) = lower.rsplit_once('.').unwrap_or((lower.as_str(), ""));
-    ["_spec.rb"].iter().any(|s| lower.ends_with(s))
+    tests_of::is_test_name(path)
         || ["Test.java", "Tests.java", "Test.kt", "Tests.cs"]
             .iter()
             .any(|s| name.ends_with(s))
@@ -229,6 +229,11 @@ pub(crate) fn name_candidates(path: &str) -> Vec<String> {
             format!("{krate}src/{stem}.rs"),
             format!("{krate}src/{stem}/mod.rs"),
         ]);
+    }
+    for source in tests_of::sources(path) {
+        if !out.contains(&source) {
+            out.push(source);
+        }
     }
     out
 }

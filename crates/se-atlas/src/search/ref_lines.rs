@@ -1,6 +1,7 @@
 //! Lexical-aware reference line scanning and classification for `query::refs`.
 use super::{
     confirm::{FileRead, hit_text, read_masked_lines_with},
+    ref_listed::line_use,
     ref_members::{Member, scan_member_file},
     ref_scope::{
         FileContext, ImplTracker, LineTail, ParamScope, build_file_context, dot_receiver_before,
@@ -9,7 +10,7 @@ use super::{
 };
 use crate::index::{
     custody::IndexSourceRoot,
-    extract::{Grammar, declared::norm_segment, find_words},
+    extract::{Grammar, declared::norm_segment, find_words, generic},
 };
 use se_types::code::ReferenceKind as K;
 use std::collections::HashSet;
@@ -64,11 +65,22 @@ pub(crate) fn scan_ref_file(
     file_id: i64,
     name_only: bool,
     spec: &RefScanSpec<'_>,
+    emit: impl FnMut(u32, String, K),
+) -> FileRead {
+    match spec.profile {
+        TargetProfile::Member(member) => scan_member_file(root, path, file_id, member, spec, emit),
+        _ => scan_declared_file(root, path, file_id, name_only, spec, emit),
+    }
+}
+
+fn scan_declared_file(
+    root: &IndexSourceRoot,
+    path: &str,
+    file_id: i64,
+    name_only: bool,
+    spec: &RefScanSpec<'_>,
     mut emit: impl FnMut(u32, String, K),
 ) -> FileRead {
-    if let TargetProfile::Member(member) = spec.profile {
-        return scan_member_file(root, path, file_id, member, spec, emit);
-    }
     let mut imp_block = None;
     let mut line_tail = LineTail::default();
     let mut impl_tracker = ImplTracker::default();
@@ -83,8 +95,12 @@ pub(crate) fn scan_ref_file(
         root,
         path,
         is_file,
-        |grammar, raw, masked| build_file_context(grammar, raw, masked, is_file, need_dynamic),
+        |grammar, raw, masked| {
+            build_file_context(grammar.base(), raw, masked, is_file, need_dynamic)
+        },
         |ctx, line_start, grammar, line, raw, code, comments| {
+            // A component file is read by the rules of the code it carries.
+            let grammar = grammar.base();
             let indent = code.bytes().take_while(u8::is_ascii_whitespace).count() as i32;
             let in_py_header = grammar == Grammar::Python
                 && ctx
@@ -97,7 +113,12 @@ pub(crate) fn scan_ref_file(
                     stack.retain(|e| e.depth <= indent);
                 }
             }
-            let imp = import_state(code, &mut imp_block);
+            let imp = match grammar.listed() {
+                Some(listed) => {
+                    (is_file && generic::imports::is_import(listed, raw, code)).then_some(K::Import)
+                }
+                None => import_state(code, &mut imp_block),
+            };
             let kind = if spec.declarations.contains(&(file_id, line)) {
                 None
             } else if is_file {
@@ -116,26 +137,25 @@ pub(crate) fn scan_ref_file(
                 for (&(name, case_exact, member_filter), stack) in
                     spec.names.iter().zip(&mut locals)
                 {
-                    if let Some(k) = symbol_line(
-                        code,
-                        name,
-                        LineEnv {
-                            case_exact,
-                            member_filter,
-                            line_tail: &line_tail,
-                            impl_tracker: &impl_tracker,
-                            ctx,
-                            line_start,
-                            line,
-                            grammar,
-                            name_only,
-                            imp,
-                            depth,
-                            indent,
-                        },
-                        spec,
-                        stack,
-                    ) {
+                    let env = LineEnv {
+                        case_exact,
+                        member_filter,
+                        line_tail: &line_tail,
+                        impl_tracker: &impl_tracker,
+                        ctx,
+                        line_start,
+                        line,
+                        grammar,
+                        name_only,
+                        imp,
+                        depth,
+                        indent,
+                    };
+                    let used = match grammar.listed() {
+                        Some(listed) => line_use(listed, raw, code, name, &env, spec),
+                        None => symbol_line(code, name, env, spec, stack),
+                    };
+                    if let Some(k) = used {
                         best = pick(best, k);
                     }
                 }
@@ -164,16 +184,16 @@ pub(crate) fn scan_ref_file(
     )
 }
 
-struct LineEnv<'a> {
-    case_exact: bool,
-    member_filter: MemberFilter<'a>,
+pub(super) struct LineEnv<'a> {
+    pub case_exact: bool,
+    pub member_filter: MemberFilter<'a>,
     line_tail: &'a LineTail,
     impl_tracker: &'a ImplTracker,
     ctx: &'a FileContext,
     line_start: usize,
     line: u32,
     grammar: Grammar,
-    name_only: bool,
+    pub name_only: bool,
     imp: Option<K>,
     depth: i32,
     indent: i32,
@@ -190,7 +210,7 @@ struct UseSite<'a> {
     verified_member: bool,
 }
 
-fn matches_member_filter(env: &LineEnv<'_>, before: &str, start: usize) -> bool {
+pub(super) fn matches_member_filter(env: &LineEnv<'_>, before: &str, start: usize) -> bool {
     match env.member_filter {
         MemberFilter::Any => true,
         MemberFilter::Receiver(want) => dot_receiver_before(before, env.line_tail) == Some(want),
@@ -380,6 +400,21 @@ fn classify_use(site: &UseSite<'_>, env: &LineEnv<'_>, spec: &RefScanSpec<'_>) -
     let call = site.after.starts_with('(')
         || site.after.starts_with("::<")
         || site.after.starts_with("!(");
+    let callable = matches!(spec.profile, TargetProfile::Callable(_));
+    if env.grammar == Grammar::Shell && callable && runs_command(site) {
+        let (code, start) = (site.code, site.start);
+        let (quals, tracker) = (spec.expected_qualifiers, env.impl_tracker);
+        let other = bad_qual(
+            code,
+            start,
+            site.before,
+            quals,
+            env.grammar,
+            tracker,
+            env.depth,
+        );
+        return (!other).then_some(K::Call);
+    }
     if site.before.ends_with("::") {
         let ok = !bad_qual(
             site.code,
@@ -437,6 +472,24 @@ fn classify_use(site: &UseSite<'_>, env: &LineEnv<'_>, spec: &RefScanSpec<'_>) -
             (!(site.shadowed && env.name_only)).then_some(K::ValueUse)
         }
     }
+}
+
+/// Whether a shell function's name stands where a command does.
+fn runs_command(site: &UseSite<'_>) -> bool {
+    if site.after.starts_with('=') {
+        return false;
+    }
+    let scope = |c: char| c.is_alphanumeric() || "_-:.".contains(c);
+    let before = match site.before.ends_with("::") {
+        true => site.before.trim_end_matches(scope).trim_end(),
+        false => site.before,
+    };
+    let word = before.rsplit(char::is_whitespace).next().unwrap_or("");
+    before.is_empty()
+        || before.ends_with([';', '|', '&', '(', ')', '{', '`', '!'])
+        || kw("then do else elif if while until time exec command eval", word)
+        // `LANG=C sort_names`.
+        || word.contains('=') && !word.ends_with('=')
 }
 
 fn bad_qual(

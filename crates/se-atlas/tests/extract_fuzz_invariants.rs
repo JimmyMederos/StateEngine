@@ -73,6 +73,18 @@ const PATHS: &[&str] = &[
     "Cargo.lock",
 ];
 
+/// The samples of `language_samples.rs`: one real file per listed language.
+const SAMPLES: &[&str] = &[
+    include_str!("languages/scripting.txt"),
+    include_str!("languages/general.txt"),
+    include_str!("languages/functional.txt"),
+    include_str!("languages/hardware.txt"),
+    include_str!("languages/data.txt"),
+    include_str!("languages/embedded.txt"),
+    include_str!("languages/unlisted.txt"),
+    include_str!("languages/scoped.txt"),
+];
+
 /// Language-flavored fragments, delimiters, line endings, multibyte text,
 /// BiDi and homoglyph characters, and invalid UTF-8 sequences.
 const FRAGMENTS: &[&[u8]] = &[
@@ -419,6 +431,34 @@ fn check_tokens(tokens: &[(String, u32)], input_bytes: usize) -> Result<(), Stri
         Some(bad) => Err(format!("token out of contract: {bad:?}")),
         None => Ok(()),
     }
+}
+
+/// Every listed language against damaged copies of its own sample and
+/// against the shared soup, so each row's rules meet broken input.
+#[test]
+fn damaged_samples_of_every_language_extract_within_contract() -> Check {
+    let mut rng = Rng(0x5EED_A71A_5000_0002);
+    for group in SAMPLES {
+        for sample in group
+            .split("@@ ")
+            .filter(|part| part.contains('.') || part.contains('/'))
+        {
+            let Some((path, text)) = sample.split_once('\n') else {
+                continue;
+            };
+            if path.starts_with("calls ") {
+                continue;
+            }
+            for _ in 0..4 {
+                let mut bytes = text.repeat(rng.below(3) + 1).into_bytes();
+                mutate(&mut rng, &mut bytes);
+                mutate(&mut rng, &mut bytes);
+                check(path, &bytes, false)?;
+            }
+            check(path, &generate(&mut rng), false)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

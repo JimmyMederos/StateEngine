@@ -1,0 +1,152 @@
+@@ src/kettle.zork
+// function ghost() {
+import water
+
+record Kettle {
+    volume: number
+}
+
+function boil(kettle) {
+    print("function fake() {")
+    return heatUp(kettle.volume)
+}
+
+function heatUp(amount) {
+    return amount + 1
+}
+@@ has
+4 struct Kettle
+8 function boil
+13 function heatUp
+@@ calls heatUp 10
+@@ src/sail.brz
+# routine ghost
+module Harbour
+  routine hoist(rope)
+    write "routine fake(x)"
+    tighten(rope, 2)
+  end
+
+  routine tighten(rope, turns)
+    rope.turns = turns
+  end
+end
+@@ has
+2 module Harbour
+3 function hoist
+8 function tighten
+@@ calls tighten 5
+@@ src/orchard.pim
+-- fun ghost(x):
+fun pick(tree):
+    note = "fun fake(x):"
+    count_fruit(tree)
+
+fun count_fruit(tree):
+    return tree.apples + 1
+
+pick(oak)
+@@ has
+2 function pick
+6 function count_fruit
+@@ calls count_fruit 4
+@@ src/panel.wdg
+// a file of made-up widgets
+widget Clock {
+    size: 4;
+    onTick() {
+        redraw(this);
+    }
+}
+
+widget Tray {
+    size: 2;
+}
+@@ has
+2 class Clock
+4 method onTick
+9 class Tray
+@@ src/reef.lsq
+; (define (ghost) 1)
+(define (measure-reef n)
+  (add n 1))
+
+(define (visit site)
+  (say "(define (fake) 1)")
+  (measure-reef site))
+@@ has
+2 function measure-reef
+5 function visit
+@@ calls measure-reef 7
+@@ src/ledger.quill
+"""
+The ledger keeps every entry that the shop has written since it opened.
+A function of this module never deletes an entry once it is there.
+"""
+option "currency" {
+    help = "The currency that every amount in the ledger is written in."
+    fallback = "The shop keeps its money in the coin of the town it is in."
+}
+
+open(path) {
+    found = read_all(path)
+    match found {
+        Ok(rows) => rows
+        Err(reason) => stop(reason)
+    }
+}
+
+fun read_all(path) {
+    say "Every entry of the ledger is read before the first one is shown."
+    return path.lines
+}
+@@ has
+10 function open
+18 function read_all
+@@ calls read_all 11
+@@ src/pill.form
+// shape Ghost {
+shape Capsule {
+    radius: 4
+}
+
+fun fill_in(colour) {
+    emit colour
+}
+
+forever Loop {
+    fill_in(red)
+}
+@@ has
+2 class Capsule
+6 function fill_in
+@@ calls fill_in 11
+@@ tools/deploy
+#!/usr/bin/env ruby
+def push_site(host)
+  puts "def fake"
+end
+push_site "a"
+@@ has
+2 function push_site
+@@ calls push_site 5
+@@ notes/meeting.rec
+We met on Tuesday to talk about the function of the new team.
+definition of done: agreed (all three parts).
+The class of 2024 will join us, and the module for training is ready.
+
+Define the scope first. Test the plan (twice) before we start.
+Someone will record the session: ask for the link.
+@@ has
+@@ data/readings.dat
+time,station,value,flag
+2024-01-01,north,4.2,ok
+2024-01-02,north,4.4,ok
+2024-01-03,south,3.9,low
+@@ has
+@@ data/server.trace
+2024-01-01 10:00:01 INFO start service main (pid=12)
+2024-01-01 10:00:02 WARN function handler(timeout) took 30ms
+2024-01-01 10:00:03 INFO class loader ready: 12 items
+[12:00:04] module net loaded { size=4 }
+@@ has

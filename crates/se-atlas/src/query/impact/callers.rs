@@ -15,8 +15,9 @@ use crate::query::{
         possible::{Possible, PossibleQuery, possible_users},
     },
     match_qualifiers, matched_symbol_entries,
+    profile::{declaring_lines, scan_profile},
     reexports::{SymbolMatch, collect_direct_importers},
-    refs::{decode_scan_names, scan_profile},
+    refs::decode_scan_names,
     symbol_importers_with_chains,
     target::FileRef,
 };
@@ -95,11 +96,7 @@ impl<'a> CallerWalk<'a> {
             .symbols()
             .iter()
             .any(|sym| sym.is_member() || sym.kind == Some(SymbolKind::Method));
-        let declarations = target
-            .symbols()
-            .iter()
-            .map(|sym| (sym.file.id, sym.line))
-            .collect();
+        let declarations = declaring_lines(snapshot, target)?;
         let path_cache = defining.iter().map(|f| (f.id, f.path.clone())).collect();
         Ok(Self {
             snapshot,
