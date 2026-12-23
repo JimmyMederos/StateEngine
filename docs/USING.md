@@ -145,7 +145,7 @@ printed by `se status` (or the file selected by `SE_CONFIG`), set `enabled = tru
 `[atlas]`, then run `se down` and `se up` with the same `--home` you normally use.
 `se config set` changes saved agent settings only.
 
-Agents get four Atlas tools. `stateengine_atlas_inspect` takes one target before an
+Agents get five Atlas tools. `stateengine_atlas_inspect` takes one target before an
 edit and returns, in one call, the definition with its signature and first lines,
 callers and other references, dependents within two hops with possible covering
 tests and linked records, and the changes Atlas indexed in that file in the last
@@ -182,7 +182,16 @@ first-parent commits, without merges or commits of more than 40 files: a hint of
 to look at next, never a caller or a test. A repository that lands work through merge
 commits, or renames a file, has less of it.
 `stateengine_atlas_map` returns a short digest of the repository: its largest areas and
-the files most others import. From a shell, `se atlas inspect TARGET`,
+the files most others import. `stateengine_atlas_trace` follows calls: with `from` and `to`,
+the shortest call paths from one function to the other, each step with its `path:line` and
+code; with only `to`, who calls it and who calls them, with entry points marked and tests in
+one line; with only `from`, what it calls and where each is defined. A step marked `?` is
+possible, not proven: several declarations share the name, or a trait or base class stands
+between. When there is no path it says how far it looked. From a shell these are
+`se atlas trace FROM TO`, `se atlas callers NAME --depth N` and `se atlas calls NAME`.
+In a language or kind of file whose imports Atlas does not follow, the answer says it
+cannot tell instead of "none" and is never marked complete.
+From a shell, `se atlas inspect TARGET`,
 `se atlas find QUERY`, `se atlas impact` and `se atlas map` are the same calls. `se atlas find`, `refs` and `changes` page further with `--cursor`;
 `se atlas outline` and `se atlas impact` answer in one page, and
 `se atlas impact --diff [BASE]` combines what the working tree changed against BASE
