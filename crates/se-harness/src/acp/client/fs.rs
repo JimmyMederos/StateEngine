@@ -286,7 +286,10 @@ impl Workspace {
     /// off Tokio worker threads.
     pub(crate) fn contains_target_path(&self, raw: &str) -> bool {
         let trimmed = raw.trim();
-        if is_unverifiable_target_syntax(trimmed) || self.held.check().is_err() {
+        if is_unverifiable_target_syntax(trimmed)
+            || (cfg!(windows) && names_a_stream(trimmed))
+            || self.held.check().is_err()
+        {
             return false;
         }
         let raw_path = Path::new(trimmed);
@@ -316,9 +319,13 @@ impl Workspace {
         let mut cursor = normalized.as_path();
         loop {
             match std::fs::symlink_metadata(cursor) {
+                // Only a folder can hold the missing rest of the path. Windows
+                // reports a path below a file as not found, like a new file.
                 Ok(_) => {
-                    return se_proc::canonicalize_path(cursor)
-                        .is_ok_and(|resolved| path_within(&resolved, &self.physical));
+                    return se_proc::canonicalize_path(cursor).is_ok_and(|resolved| {
+                        path_within(&resolved, &self.physical)
+                            && (cursor == normalized.as_path() || resolved.is_dir())
+                    });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     if cursor == normalized.as_path() && trimmed.contains(", ") {
@@ -351,6 +358,16 @@ fn is_unverifiable_target_syntax(trimmed: &str) -> bool {
         || trimmed.contains("://")
         || trimmed.to_ascii_lowercase().starts_with("file:")
         || trimmed.contains(['$', '%'])
+}
+
+/// Whether a Windows path has a `:` anywhere but after its drive letter. That
+/// names a stream hidden inside another file, or nothing Windows can open.
+fn names_a_stream(path: &str) -> bool {
+    let names = match path.as_bytes() {
+        [drive, b':', names @ ..] if drive.is_ascii_alphabetic() => names,
+        names => names,
+    };
+    names.contains(&b':')
 }
 
 fn has_verbatim_or_device_prefix(path: &Path) -> bool {
@@ -516,4 +533,25 @@ fn text<'a>(params: &'a Value, name: &str) -> Result<&'a str, Refusal> {
         .get(name)
         .and_then(Value::as_str)
         .ok_or_else(|| Refusal::invalid(format!("`{name}` must be a string")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_a_stream;
+
+    #[test]
+    fn a_colon_past_the_drive_letter_names_a_stream() {
+        for path in [r"C:\ws\a.txt", "c:/ws/a.txt", r"src\a.txt", "a.txt"] {
+            assert!(!names_a_stream(path), "{path}");
+        }
+        for path in [
+            "a.txt:s",
+            r"C:\ws\a.txt:s",
+            r"@C:\ws\a.txt",
+            "src::x/a",
+            "\u{e9}:s",
+        ] {
+            assert!(names_a_stream(path), "{path}");
+        }
+    }
 }

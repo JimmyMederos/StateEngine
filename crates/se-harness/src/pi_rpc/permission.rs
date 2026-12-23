@@ -11,35 +11,6 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 
-const PATH_LIKE_KEYS_NORM: [&str; 26] = [
-    "filepath",
-    "path",
-    "targetfile",
-    "filename",
-    "oldpath",
-    "newpath",
-    "notebookpath",
-    "absolutepath",
-    "cwd",
-    "workdir",
-    "workingdir",
-    "workingdirectory",
-    "basedir",
-    "rootdir",
-    "root",
-    "directory",
-    "directorypath",
-    "parentdir",
-    "dir",
-    "source",
-    "destination",
-    "from",
-    "to",
-    "target",
-    "dest",
-    "dst",
-];
-const EXTRA_PATH_KEYS_NORM: [&str; 3] = ["src", "targetpath", "destinationpath"];
 const PATH_ARRAY_KEYS_NORM: [&str; 4] = ["files", "paths", "locations", "targets"];
 
 pub(super) fn pi_tool_kind(tool_name: &str) -> &'static str {
@@ -112,60 +83,47 @@ pub(super) fn normalize_pi_path(raw: &str) -> (String, bool) {
     (out, is_file_url)
 }
 
-fn is_path_key(key: &str) -> bool {
-    workspace_targets::matches_any_norm(key, &PATH_LIKE_KEYS_NORM)
-        || workspace_targets::matches_any_norm(key, &EXTRA_PATH_KEYS_NORM)
+/// The form of `raw` that a tool which does not strip Pi's `@` could open.
+/// Windows allows no `:` in a name, so `@C:\file` opens nothing there and only
+/// the path behind the `@` is reachable. A `..` could cancel the `@C:` part, and
+/// any other `@name` is a real name that may be a link, so both stay as sent.
+fn openable_path(raw: &str, windows: bool) -> &str {
+    let Some(rest) = raw.strip_prefix('@').filter(|_| windows) else {
+        return raw;
+    };
+    let on_a_drive = matches!(
+        rest.as_bytes(),
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
+    );
+    if on_a_drive && !rest.contains("..") {
+        rest
+    } else {
+        raw
+    }
 }
 
-fn normalize_value(
-    value: &Value,
-    in_path_list: bool,
-    unverifiable: &mut Vec<String>,
-    changed: &mut bool,
-) -> Value {
+/// Rebuilds a tool payload with `map` applied to every path the workspace
+/// check inspects.
+fn map_paths(value: &Value, in_path_list: bool, map: &mut dyn FnMut(&str) -> String) -> Value {
     match value {
-        Value::String(s) if in_path_list => {
-            let (norm, is_url) = normalize_pi_path(s);
-            if norm != *s {
-                *changed = true;
-            }
-            if is_url {
-                unverifiable.push(norm.clone());
-            }
-            Value::String(norm)
-        }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| normalize_value(item, in_path_list, unverifiable, changed))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                let next = if is_path_key(k) {
-                    if let Some(s) = v.as_str() {
-                        let (norm, is_url) = normalize_pi_path(s);
-                        if norm != s {
-                            *changed = true;
-                        }
-                        if is_url {
-                            unverifiable.push(norm.clone());
-                        }
-                        Value::String(norm)
-                    } else {
-                        normalize_value(v, true, unverifiable, changed)
-                    }
-                } else if workspace_targets::matches_any_norm(k, &PATH_ARRAY_KEYS_NORM) {
-                    normalize_value(v, true, unverifiable, changed)
-                } else if workspace_targets::eq_key_norm(k, "arguments")
-                    || workspace_targets::eq_key_norm(k, "rawinput")
+        Value::String(path) if in_path_list => Value::String(map(path)),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| map_paths(item, in_path_list, map))
+            .collect(),
+        Value::Object(fields) => {
+            let mut out = Map::with_capacity(fields.len());
+            for (key, field) in fields {
+                let next = if workspace_targets::is_path_key(key)
+                    || workspace_targets::matches_any_norm(key, &PATH_ARRAY_KEYS_NORM)
                 {
-                    normalize_value(v, false, unverifiable, changed)
+                    map_paths(field, true, map)
+                } else if workspace_targets::matches_any_norm(key, &["arguments", "rawinput"]) {
+                    map_paths(field, false, map)
                 } else {
-                    v.clone()
+                    field.clone()
                 };
-                out.insert(k.clone(), next);
+                out.insert(key.clone(), next);
             }
             Value::Object(out)
         }
@@ -248,9 +206,10 @@ impl PiPermission {
         }
     }
 
-    /// Evaluates workspace containment against both the raw tool payload and
-    /// Pi's normalized path representation (`@` stripping, Unicode spaces,
-    /// `file://`, Windows shell drive paths). Both must verify inside the
+    /// Evaluates workspace containment against both the paths as sent (see
+    /// [`openable_path`]) and Pi's normalized form (`@` stripping, Unicode
+    /// spaces, `file://`, Windows shell drive paths). An extension may replace a
+    /// built-in tool and open the path as sent, so both must verify inside the
     /// workspace for automatic approval under `default`.
     pub async fn check_workspace(
         &self,
@@ -259,7 +218,14 @@ impl PiPermission {
     ) -> WorkspaceOutcome {
         let mut unverifiable = Vec::new();
         let mut changed = false;
-        let normalized = normalize_value(&self.tool, false, &mut unverifiable, &mut changed);
+        let normalized = map_paths(&self.tool, false, &mut |path| {
+            let (norm, is_url) = normalize_pi_path(path);
+            changed |= norm != path;
+            if is_url {
+                unverifiable.push(norm.clone());
+            }
+            norm
+        });
         if !unverifiable.is_empty() {
             let truncated =
                 crate::tool_capture::workspace_targets::inspect_target_paths(&self.tool).truncated
@@ -274,7 +240,10 @@ impl PiPermission {
                 truncated,
             };
         }
-        let raw = client.check_tool_workspace(policy, &self.tool).await;
+        let as_sent = map_paths(&self.tool, false, &mut |path| {
+            openable_path(path, cfg!(windows)).to_owned()
+        });
+        let raw = client.check_tool_workspace(policy, &as_sent).await;
         if !changed {
             return raw;
         }
@@ -415,5 +384,33 @@ impl PendingPermission {
         let mut view = self.perm.view.clone();
         view.response_uncertain = matches!(self.delivery, PermissionDelivery::Uncertain);
         view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::openable_path;
+
+    #[test]
+    fn only_an_at_sign_before_a_windows_drive_path_is_dropped() {
+        for path in [r"@C:\ws\a.txt", "@c:/ws/a.txt", r"@D:\outside\a.txt"] {
+            assert_eq!(openable_path(path, true), &path[1..]);
+            assert_eq!(openable_path(path, false), path);
+        }
+        for kept in [
+            r"C:\ws\a.txt",
+            r"@C:\..\..\outside.txt",
+            r"@..\outside.txt",
+            "@C:a.txt",
+            "@@C:/ws/a.txt",
+            "@notes/a.txt",
+            "@/ws/a.txt",
+            r"@\\server\share\a.txt",
+            "@file:///C:/outside.txt",
+            "@\u{e9}:/a.txt",
+            "@",
+        ] {
+            assert_eq!(openable_path(kept, true), kept);
+        }
     }
 }

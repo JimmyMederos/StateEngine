@@ -24,6 +24,12 @@ struct Case {
 
 impl Case {
     fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+        Self::configured(label, None)
+    }
+
+    /// A case whose repository sets `core.autocrlf` itself, or leaves it to
+    /// whatever this machine's Git settings say.
+    fn configured(label: &str, autocrlf: Option<bool>) -> Result<Self, Box<dyn Error>> {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("se-managed-{label}-{}-{seq}", std::process::id()));
@@ -33,7 +39,14 @@ impl Case {
         let (home, root) = (dir.join("home"), dir.join("main"));
         fs::write(root.join("README.md"), "hello\n")?;
         fs::write(root.join(".gitignore"), "*.ignored\n")?;
-        commit(&Repository::init(&root)?, "HEAD")?;
+        let repository = Repository::init(&root)?;
+        if let Some(convert) = autocrlf {
+            repository
+                .config()?
+                .open_level(git2::ConfigLevel::Local)?
+                .set_bool("core.autocrlf", convert)?;
+        }
+        commit(&repository, "HEAD")?;
         let wanted = ManagedWorktree {
             path: home.join("worktrees").join("project").join("agent"),
             branch: "se/delegate/tmp-helper-0a1b2c3d".into(),
@@ -109,7 +122,7 @@ fn an_untouched_worktree_is_removed_with_its_branch_and_repeating_that_is_safe()
     let case = Case::made("clean")?;
     assert!(exists(&case.wanted)?);
     assert_eq!(
-        fs::read_to_string(case.wanted.path.join("README.md"))?,
+        fs::read_to_string(case.wanted.path.join("README.md"))?.replace("\r\n", "\n"),
         "hello\n"
     );
     assert_eq!(case.branch()?.as_deref(), Some(case.wanted.base.as_str()));
@@ -118,6 +131,33 @@ fn an_untouched_worktree_is_removed_with_its_branch_and_repeating_that_is_safe()
     assert!(!case.wanted.root.join(".git").join("worktrees").exists());
     assert_eq!(case.settle()?, Settled::Gone { note: None });
     assert!(!exists(&case.wanted)?);
+    Ok(())
+}
+
+/// Windows Git usually checks text out with CRLF. That is not a change, and a
+/// real edit beside it still is.
+#[test]
+fn line_endings_converted_at_checkout_are_not_a_change() -> TestResult {
+    for (convert, expected) in [(true, "hello\r\n"), (false, "hello\n")] {
+        let case = Case::configured("autocrlf", Some(convert))?;
+        create(&case.home, &case.wanted, soon()).map_err(|refusal| refusal.reason)?;
+        let readme = case.wanted.path.join("README.md");
+        assert_eq!(fs::read_to_string(&readme)?, expected);
+
+        fs::write(&readme, format!("{expected}again\n"))?;
+        let seen = case.kept("uncommitted changes")?;
+        assert_eq!((seen.unstaged, seen.files.len()), (1, 1));
+        assert_eq!(seen.files[0].lines, Some((1, 0)));
+
+        fs::write(&readme, expected)?;
+        let untouched = settle(&case.wanted, Cleanup::Never, soon())?;
+        let Settled::Kept { witness, .. } = untouched else {
+            return Err(format!("a look must not remove it: {untouched:?}").into());
+        };
+        assert_eq!((witness.unstaged, witness.files.len()), (0, 0));
+        assert_eq!(case.settle()?, Settled::Cleaned { note: None });
+        assert!(!case.wanted.path.exists() && case.branch()?.is_none());
+    }
     Ok(())
 }
 

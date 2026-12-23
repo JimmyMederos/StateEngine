@@ -178,6 +178,70 @@ async fn pi_rpc_at_prefix_tilde_file_url_and_cancel_audit() -> Check {
     Ok(())
 }
 
+/// Pi drops a leading `@`, but an extension that replaces its tool may not, so
+/// a path is approved only when neither reading leaves the workspace.
+#[tokio::test]
+async fn pi_rpc_at_prefix_is_approved_only_when_every_reading_stays_inside() -> Check {
+    let (_g, cwd, sessions) = temp_workspace("atreal")?;
+    let ws = PathBuf::from(&cwd);
+    let outside = ws.with_file_name("outside");
+    std::fs::create_dir(&outside)?;
+    std::fs::write(ws.join("inside.txt"), "x")?;
+    let (io, session) = open_pi(
+        &cwd,
+        sessions,
+        "se-pi-guard:real",
+        "se-guard-real",
+        "pi-real",
+        None,
+    )
+    .await?;
+    start_prompt(&io, &session, 2, "k1", "check paths").await?;
+    let ask = |id: String, path: &str| {
+        let input = json!({"path": path, "content": "x"});
+        emit_confirm(&io, "se-pi-guard:real", &id, "write", &id, input)
+    };
+
+    let inside = [
+        format!("@{}", ws.join("inside.txt").display()),
+        format!("@{}", ws.join("new.txt").display()),
+        "@new.txt".to_owned(),
+    ];
+    for (index, path) in inside.iter().enumerate() {
+        ask(format!("in-{index}"), path)?;
+        let reply = io.write(3 + index).await?;
+        assert_eq!(reply["confirmed"], true, "{path}");
+    }
+
+    let mut escapes = vec![
+        format!("@{}", outside.join("a.txt").display()),
+        format!("@{}", ws.join("..").join("outside").join("a.txt").display()),
+        format!("@..{}outside", std::path::MAIN_SEPARATOR),
+        format!("@file:///{}", ws.join("inside.txt").display()),
+        format!("@{}", ws.join("inside.txt").join("new.rs").display()),
+    ];
+    #[cfg(windows)]
+    escapes.extend([
+        format!("@{}:stream", ws.join("inside.txt").display()),
+        "inside.txt:stream".to_owned(),
+        format!("@@{}", ws.join("inside.txt").display()),
+    ]);
+    // Read as sent, `@notes` is a link out; without its `@` it is a new folder.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, ws.join("@notes"))?;
+        escapes.push("@notes/a.txt".to_owned());
+    }
+    for (index, path) in escapes.iter().enumerate() {
+        ask(format!("out-{index}"), path)?;
+        wait_until_cond(|| Ok(session.pending_approvals()?.len() == index + 1))
+            .await
+            .map_err(|error| format!("{path} was not parked: {error}"))?;
+    }
+    session.close(cx()?).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn pi_rpc_oversized_ignored_events_skipped_and_resume_limit_guides_recovery() -> Check {
     let (_g, cwd, sessions) = temp_workspace("oversized")?;

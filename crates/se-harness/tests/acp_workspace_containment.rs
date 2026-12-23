@@ -704,6 +704,7 @@ async fn acp_default_blocks_adversarial_escapes() -> Check {
     std::fs::create_dir_all(&sub_dir)?;
     let inside_a = tmp.ws_dir.join("a.rs");
     let outside_file = tmp.outside_dir.join("escape.txt");
+    std::fs::write(tmp.ws_dir.join("file.txt"), "x")?;
 
     let f = Fixture::open_default_in(&tmp.ws_dir).await?;
     let mut write_idx = f.io.writes.lock().map_err(|_| "poisoned")?.len();
@@ -750,6 +751,22 @@ async fn acp_default_blocks_adversarial_escapes() -> Check {
         ] {
             assert_parked_and_denied(&f, &mut write_idx, id, tool, None).await?;
         }
+    }
+
+    // A regular file cannot hold the rest of a path, missing or not.
+    let below_file = tmp.ws_dir.join("file.txt").join("new.rs");
+    for (id, path) in (240u64..).zip([
+        "file.txt/new.rs",
+        "file.txt/./missing/./new.rs",
+        "sub/../file.txt/new.rs",
+        &below_file.display().to_string(),
+        #[cfg(windows)]
+        "file.txt:stream",
+        #[cfg(windows)]
+        "new.txt:stream",
+    ]) {
+        let tool = json!({"toolCallId": format!("file-{id}"), "kind": "edit", "rawInput": {"filePath": path}});
+        assert_parked_and_denied(&f, &mut write_idx, id, tool, None).await?;
     }
 
     for (id, tool) in patch_escape_cases(&inside_a, &tmp.outside_dir, &outside_file)
