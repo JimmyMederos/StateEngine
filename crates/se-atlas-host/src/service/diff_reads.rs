@@ -12,17 +12,21 @@ use se_atlas::{
         store::Reader,
     },
     query::{
+        SymbolRef,
+        blocks::{Home, homes},
         cochange::{Companions, companions},
-        leftovers::{Leftovers, file_leftovers, leftovers},
+        leftovers::{Leftovers, Mentions, file_leftovers, leftovers, mentions},
         names::{NameDelta, Texts, changed_names},
     },
 };
 use se_types::{AgentId, Result};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
+/// How long finding the types that `impl` blocks belong to may take.
+const HOME_WORK: Duration = Duration::from_millis(150);
 /// How often a wait for the writer looks again.
 const SETTLE_POLL: Duration = Duration::from_millis(15);
 
@@ -90,13 +94,33 @@ impl Root {
         self.read_leftovers(|reader, source| file_leftovers(reader, source, path, deadline))
     }
 
-    fn read_leftovers(
+    /// How many lines besides the `known` ones say a name that `delta`
+    /// declares differently at `line`, counted until `deadline`.
+    pub(crate) fn mentions(
         &self,
-        read: impl FnOnce(&Reader, &IndexSourceRoot) -> se_atlas::index::Result<Leftovers>,
-    ) -> Result<Leftovers> {
+        delta: &NameDelta,
+        line: u32,
+        known: &BTreeMap<String, BTreeSet<u32>>,
+        deadline: Instant,
+    ) -> Result<Mentions> {
+        self.read_leftovers(|reader, source| mentions(reader, source, delta, line, known, deadline))
+    }
+
+    /// Which of `symbols` each block that reopens a type belongs to.
+    pub(crate) fn block_homes(&self, symbols: &[SymbolRef], capped: bool) -> Result<Vec<Home>> {
+        self.shared.with_reader(|reader| {
+            let deadline = Instant::now() + HOME_WORK;
+            homes(reader, symbols, capped, deadline).map_err(|e| index_error(&e))
+        })
+    }
+
+    fn read_leftovers<T: Default>(
+        &self,
+        read: impl FnOnce(&Reader, &IndexSourceRoot) -> se_atlas::index::Result<T>,
+    ) -> Result<T> {
         let Some(source) = self.shared.source() else {
             // Nothing was read, which `complete` false says.
-            return Ok(Leftovers::default());
+            return Ok(T::default());
         };
         self.shared
             .with_reader(|reader| read(reader, &source).map_err(|e| index_error(&e)))

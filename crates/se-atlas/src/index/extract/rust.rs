@@ -140,6 +140,12 @@ fn split_word(text: &str) -> (&str, &str) {
 /// The self type of an `impl` header: `impl<T> Trait for path::Type<T>` names
 /// `Type`.
 fn impl_name(after: &str) -> &str {
+    let path = impl_path(after);
+    ident(path.rsplit("::").next().unwrap_or(path))
+}
+
+/// The self type of what follows `impl`, with the modules written before it.
+pub(crate) fn impl_path(after: &str) -> &str {
     let mut rest = after.trim_start();
     if rest.starts_with('<') {
         rest = skip_group(rest, b'<', b'>').trim_start();
@@ -153,8 +159,7 @@ fn impl_name(after: &str) -> &str {
     let path_end = target
         .find(|c: char| c == '<' || c.is_whitespace() || c == '{')
         .unwrap_or(target.len());
-    let path = &target[..path_end];
-    ident(path.rsplit("::").next().unwrap_or(path))
+    &target[..path_end]
 }
 
 fn top_level_for(text: &str) -> Option<usize> {

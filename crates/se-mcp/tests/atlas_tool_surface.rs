@@ -164,6 +164,9 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
         sig: Some("pub fn wide()".into()),
         container: None,
         uses: None,
+        blocks: Vec::new(),
+        more_blocks: 0,
+        apart: None,
     };
     fn unknown<T>() -> std::result::Result<Answer<Read<T>>, Box<dyn std::error::Error>> {
         answer(Read::Unknown {

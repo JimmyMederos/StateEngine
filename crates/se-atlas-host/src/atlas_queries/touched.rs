@@ -139,6 +139,9 @@ fn narrowed(
         sig: None,
         container: None,
         uses: None,
+        blocks: Vec::new(),
+        more_blocks: 0,
+        apart: None,
     });
     scope.symbols.extend(listed);
     Ok(Some(targets))

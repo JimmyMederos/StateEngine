@@ -3,6 +3,7 @@
 //! target; without exactly one, they say why and the definition block lists
 //! the candidates instead, which is all a compact answer then needs. A
 //! `section` call answers that section alone.
+use super::blocks::{apart, blocks_of, homes_of};
 use super::members;
 use crate::service::{
     RecordCheck, Root,
@@ -15,7 +16,10 @@ use se_atlas::{
         decode,
         extract::{SymbolKind as V5Kind, covers::is_test_path},
     },
-    query::{Resolved, SymbolRef},
+    query::{
+        Resolved, SymbolRef,
+        blocks::{Home, is_block},
+    },
     render::{self, INSPECT_SINGLE_RESERVE},
 };
 use se_core::ops::{AtlasInspect, AtlasInspectOutput};
@@ -47,13 +51,32 @@ pub(super) fn inspect(
     records: &dyn RecordCheck,
     viewer: &AtlasPrincipal,
 ) -> AtlasResult<AtlasInspectOutput> {
-    let queries = input.query()?;
-    let [outline_limit, refs_limit, impact_limit, changes_limit] = queries.limits();
-    let resolved = engine.resolve(&input.target)?;
+    let mut queries = input.query()?;
+    let mut resolved = engine.resolve(&input.target)?;
     let focus = match queries.only() {
         Some(_) => None,
         None => focus(engine, &resolved, input),
     };
+    // A type with blocks in other files is one definition all the same: the
+    // rest is asked about the place that declares it.
+    if let Some(InspectFocus::Definition(found)) = &focus
+        && defining_file(&resolved).is_err()
+    {
+        let target = AtlasTarget::Symbol(SymbolSelector::At {
+            path: found.candidate.path.clone(),
+            position: Position {
+                line: found.candidate.lines.0,
+                byte_column: 0,
+            },
+        });
+        resolved = engine.resolve(&target)?;
+        queries = AtlasInspect {
+            target,
+            ..input.clone()
+        }
+        .query()?;
+    }
+    let [outline_limit, refs_limit, impact_limit, changes_limit] = queries.limits();
     // A compact section asked for alone is asked again for a smaller page
     // when it overflows, so it keeps its cursor. A compact packet is read
     // whole and bounded where it is rendered.
@@ -180,8 +203,11 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
     // JSON counts every escaped byte against the room; compact text is fitted
     // where it is rendered.
     let json = input.options.format == AtlasFormat::Json;
-    if let (Some(symbol), false) = (primary(symbols), *capped) {
-        let candidate = candidate(symbol)?;
+    let homes = homes_of(engine, symbols, *capped);
+    if let (Some(at), false) = (primary(symbols, &homes), *capped) {
+        let symbol = symbols.get(at)?;
+        let mut candidate = candidate(symbol)?;
+        (candidate.blocks, candidate.more_blocks) = blocks_of(at, symbols, &homes);
         let source = match (input.include_body, engine.shared.source()) {
             (true, Some(source)) => live(&source, symbol),
             _ => None,
@@ -211,7 +237,7 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
         }
     }
     let most = if json { CANDIDATES.0 } else { CANDIDATES.1 };
-    let mut items = choices(engine, symbols, input);
+    let mut items = choices(engine, symbols, &homes, input);
     let mut capped = *capped || items.len() > most;
     items.truncate(most);
     let (also, also_total) = members::also(engine, symbols);
@@ -227,31 +253,50 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
         if !json || items.is_empty() || size(&focus) <= room {
             return Some(focus);
         }
-        items.pop();
-        capped = true;
+        // What a block implements goes before any type does.
+        let blocks = items.iter_mut().flat_map(|item| &mut item.blocks);
+        let sigs = blocks.filter_map(|block| block.sig.take()).count();
+        if sigs == 0 {
+            items.pop();
+            capped = true;
+        }
     }
 }
 
 /// The definitions to choose from, the likeliest first: code before tests,
 /// types and functions before their members, the most used before the rest.
-fn choices(engine: &Root, symbols: &[SymbolRef], input: &AtlasInspect) -> Vec<InspectCandidate> {
+/// The blocks that reopen a type stand under it, one with no type listed by
+/// itself at the end.
+fn choices(
+    engine: &Root,
+    symbols: &[SymbolRef],
+    homes: &[Home],
+    input: &AtlasInspect,
+) -> Vec<InspectCandidate> {
     let uses = uses(engine, symbols, input);
     let mut items: Vec<_> = symbols
         .iter()
-        .filter_map(|symbol| {
+        .zip(homes)
+        .enumerate()
+        .filter(|(_, (_, home))| !matches!(home, Home::Of(_)))
+        .filter_map(|(at, (symbol, home))| {
             let mut item = candidate(symbol)?;
+            (item.blocks, item.more_blocks) = blocks_of(at, symbols, homes);
+            item.apart = apart(*home);
             // Not knowing its container leaves the choice as it was.
             item.container = engine.enclosing(&symbol.file.path, item.lines.0).ok()?;
             if item.container.is_some() {
                 // Its container already names a member's type.
                 item.sig = symbol.sig.as_deref().map(bounded);
             }
-            item.uses = uses.get(&symbol.file.path).copied();
+            let own = item.apart.is_none();
+            item.uses = uses.get(&symbol.file.path).copied().filter(|_| own);
             let member = symbol
                 .kind
                 .is_some_and(|kind| kind.is_member() || matches!(kind, V5Kind::Key | V5Kind::Item));
             let used = item.uses.map_or(0, |uses| uses.lines);
-            let rank = (is_test_path(&symbol.file.path), member, u32::MAX - used);
+            let test = is_test_path(&symbol.file.path);
+            let rank = (!own, test, member, u32::MAX - used);
             Some((rank, item))
         })
         .collect();
@@ -269,7 +314,7 @@ fn choices(engine: &Root, symbols: &[SymbolRef], input: &AtlasInspect) -> Vec<In
 /// the latter leave every count a floor.
 fn uses(engine: &Root, symbols: &[SymbolRef], input: &AtlasInspect) -> BTreeMap<String, UseCount> {
     let mut held: BTreeMap<&str, u32> = BTreeMap::new();
-    for symbol in symbols {
+    for symbol in symbols.iter().filter(|symbol| !is_block(symbol)) {
         *held.entry(&symbol.file.path).or_default() += 1;
     }
     let mut counts: BTreeMap<String, UseCount> = held
@@ -309,18 +354,26 @@ fn uses(engine: &Root, symbols: &[SymbolRef], input: &AtlasInspect) -> BTreeMap<
 }
 
 /// The one definition among `symbols`: the only one, or a type whose other
-/// entries are its own impl blocks in the same file.
-fn primary(symbols: &[SymbolRef]) -> Option<&SymbolRef> {
-    if let [one] = symbols {
-        return Some(one);
-    }
+/// entries are all blocks of it, in its file or in others. A language whose
+/// blocks go by names of their own has one beside them in the same file.
+fn primary(symbols: &[SymbolRef], homes: &[Home]) -> Option<usize> {
     let first = symbols.first()?;
-    if symbols.iter().any(|s| s.file.id != first.file.id) {
-        return None;
+    if symbols.len() == 1 {
+        return Some(0);
     }
-    let mut named = symbols.iter().filter(|s| s.kind != Some(V5Kind::Impl));
-    let one = named.next()?;
-    named.next().is_none().then_some(one)
+    if !symbols.iter().any(is_block) {
+        if symbols.iter().any(|one| one.file.id != first.file.id) {
+            return None;
+        }
+        let named = |one: &SymbolRef| one.kind != Some(V5Kind::Impl);
+        let own = symbols.iter().position(named)?;
+        let others = symbols.iter().filter(|one| named(one)).count();
+        return (others == 1).then_some(own);
+    }
+    let own = homes.iter().position(|home| *home == Home::Own)?;
+    let rest = homes.iter().enumerate().filter(|(at, _)| *at != own);
+    let mut rest = rest.map(|(_, home)| *home);
+    rest.all(|home| home == Home::Of(own)).then_some(own)
 }
 
 pub(super) fn candidate(symbol: &SymbolRef) -> Option<InspectCandidate> {
@@ -333,6 +386,9 @@ pub(super) fn candidate(symbol: &SymbolRef) -> Option<InspectCandidate> {
         sig: members::signature(symbol).as_deref().map(bounded),
         container: None,
         uses: None,
+        blocks: Vec::new(),
+        more_blocks: 0,
+        apart: None,
     })
 }
 

@@ -8,7 +8,7 @@
 //! callers rank the files that name the type before the ones that do not.
 use super::{
     confirm::{FileRead, hit_text, read_masked_lines_with},
-    ref_lines::{RefScanSpec, import_state, pick},
+    ref_lines::{RefScanSpec, first_spot, import_state, pick},
     ref_listed::mentions,
     ref_scope::{ImplTracker, prev_ident},
 };
@@ -101,7 +101,7 @@ pub(super) fn scan_member_file(
             brackets.advance(grammar, code);
             let kept = best.filter(|kind| spec.kinds.is_empty() || spec.kinds.contains(kind));
             if let Some(kind) = kept {
-                emit(line, hit_text(raw), kind);
+                emit(line, hit_text(raw, first_spot(spec, code)), kind);
             }
             kept.is_some()
         },
