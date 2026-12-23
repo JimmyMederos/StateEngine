@@ -53,6 +53,11 @@ pub fn search(
                 )),
                 None => (),
             }
+            if value.page.items().iter().any(|hit| hit.reason.related) {
+                output.push_str(
+                    "guesses fit the description, best first; each lists the words it matched\n",
+                );
+            }
             grouped(value.page.items(), explain, surface, &mut output)?;
             if let Some(next) = value.page.next() {
                 output.push_str(&more(next.as_str(), surface));
@@ -300,8 +305,14 @@ fn target(hit: &SearchHit, with_path: bool) -> String {
     }
 }
 fn reason(hit: &SearchHit) -> String {
-    let mut reason = format!("{:?}", hit.reason.mode);
-    if let HitTarget::Code(code) = &hit.target {
+    let mut reason = if hit.reason.related {
+        format!("guess: {}", escape(&hit.reason.matched.join(", ")))
+    } else {
+        format!("{:?}", hit.reason.mode)
+    };
+    if let HitTarget::Code(code) = &hit.target
+        && !hit.reason.related
+    {
         if code.kind.is_some() {
             reason.push_str(" · symbol");
         } else if code.method == FindMethod::MetadataFts {
@@ -322,9 +333,6 @@ fn reason(hit: &SearchHit) -> String {
     }
     if hit.reason.text_only {
         reason.push_str(" · text-only");
-    }
-    if hit.reason.related {
-        reason.push_str(" · related");
     }
     if let HitTarget::Code(code) = &hit.target {
         match code.pointer.freshness {

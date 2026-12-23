@@ -471,6 +471,7 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
             cited_messages: 0,
             text_only: false,
             related: false,
+            matched: Vec::new(),
         },
         rank_version: 5,
         body: None,
