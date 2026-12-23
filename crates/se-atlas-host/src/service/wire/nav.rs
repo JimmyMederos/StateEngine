@@ -157,7 +157,7 @@ pub(crate) fn refs(
         || refs.traversal_truncated
         || refs.files_read_failed > 0
         || refs.files_partly_read > 0
-        || refs.imports_unknown
+        || refs.unfollowed.is_some()
         || pending;
     let mut index = index.clone();
     note_refs_coverage(&mut index, &refs, pending);
@@ -294,6 +294,7 @@ pub(crate) fn impact(
         || found.tests.more_is_floor
         || found.deadline_reached
         || found.incomplete.any()
+        || found.unfollowed.is_some()
         || linked.limited
         || pending;
     let mut value = Impact {
@@ -461,7 +462,7 @@ fn note_impact_coverage(
     if found.incomplete.limit_reached {
         index.note(CoverageReason::ResultLimit);
     }
-    if found.incomplete.imports_unknown {
+    if found.unfollowed.is_some() {
         index.note(CoverageReason::UnresolvedImport);
     }
     if pending || dropped > 0 {
@@ -482,7 +483,7 @@ fn note_refs_coverage(index: &mut IndexSummary, refs: &se_atlas::query::refs::Re
     if refs.files_partly_read > 0 {
         index.note(CoverageReason::SourceBytesLimit);
     }
-    if refs.imports_unknown {
+    if refs.unfollowed.is_some() {
         index.note(CoverageReason::UnresolvedImport);
     }
     if pending {

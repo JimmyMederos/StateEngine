@@ -29,8 +29,7 @@ use crate::index::{
     Result,
     custody::IndexSourceRoot,
     extract::{
-        Grammar, SymbolKind, generic::spelling, imports_unknown, is_module_source,
-        is_prose_or_data, same_family,
+        Grammar, SymbolKind, generic::spelling, is_module_source, is_prose_or_data, same_family,
     },
     store::{ReadSnapshot, Reader},
 };
@@ -143,9 +142,9 @@ pub struct Refs {
     pub deadline_reached: bool,
     /// A re-export traversal hit the hop or barrel cap before exhausting every importer.
     pub traversal_truncated: bool,
-    /// Nothing proven was found, in a kind of file whose imports are not
-    /// understood: unknown, not none.
-    pub imports_unknown: bool,
+    /// The defining file whose users cannot be followed, when nothing proven
+    /// was found: unknown, not none.
+    pub unfollowed: Option<String>,
 }
 
 impl Refs {
@@ -291,12 +290,9 @@ fn refs_with_hook(
     }
     attach_enclosing(&snapshot, &group_files, &mut out.groups)?;
     let proven = |group: &RefGroup| group.accuracy == RefAccuracy::ImportedFile;
-    out.imports_unknown = request.cursor.is_none()
-        && !out.groups.iter().any(proven)
-        && target
-            .files()
-            .iter()
-            .any(|file| imports_unknown(&file.path));
+    if request.cursor.is_none() && !out.groups.iter().any(proven) {
+        out.unfollowed = super::unfollowed(target.files());
+    }
     out.name = name;
     Ok(Answer::Found(out))
 }

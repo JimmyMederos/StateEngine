@@ -110,6 +110,30 @@ pub(crate) fn token_hits(
     Ok((files, truncated))
 }
 
+/// Definitions another spelling of `text` names: `brand` for `--brand`, or
+/// `s:save` and `shop::pay` for what is declared with that scope.
+fn respelled(snapshot: &ReadSnapshot<'_>, text: &str, cap: i64) -> Result<Vec<SymbolRow>> {
+    let mut by_name = snapshot.connection().prepare_cached(BY_NAME)?;
+    let mut named = |name: &str| -> Result<Vec<SymbolRow>> {
+        let Some(id) = snapshot.token_id(name)? else {
+            return Ok(Vec::new());
+        };
+        let rows = by_name.query_map(rusqlite::params![id, cap], symbol_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let mut found = Vec::new();
+    for name in spelling::decorated(text) {
+        found.extend(named(&name)?);
+    }
+    if found.is_empty()
+        && let Some(name) = spelling::plain(text)
+    {
+        found = named(name)?;
+        found.retain(|symbol| spelling::declares(symbol.3.as_deref().unwrap_or_default(), text));
+    }
+    Ok(found)
+}
+
 /// Symbol definitions a literal names: the literal as one name, or a
 /// qualified name whose last segment is the symbol and whose qualifier ends
 /// in its parent's name. Only that last qualifier segment is compared; for a
@@ -189,26 +213,7 @@ pub(crate) fn literal_hits(
             }
         }
         if found.is_empty() {
-            for name in spelling::decorated(&literal.text) {
-                if let Some(id) = snapshot.token_id(&name)? {
-                    let rows = by_name.query_map(rusqlite::params![id, cap + 1], symbol_row)?;
-                    found.extend(rows.take(cap_usize).collect::<rusqlite::Result<Vec<_>>>()?);
-                }
-            }
-        }
-        if found.is_empty()
-            && let Some(name) = spelling::plain(&literal.text)
-            && let Some(id) = snapshot.token_id(name)?
-        {
-            // `s:save` and `shop::pay` name what is declared with that scope.
-            let rows = by_name.query_map(rusqlite::params![id, cap + 1], symbol_row)?;
-            for symbol in rows.take(cap_usize) {
-                let symbol = symbol?;
-                let header = symbol.3.as_deref().unwrap_or_default();
-                if spelling::declares(header, &literal.text) {
-                    found.push(symbol);
-                }
-            }
+            found = respelled(snapshot, &literal.text, cap)?;
         }
         for symbol in found {
             let place = (symbol.0, symbol.1);
