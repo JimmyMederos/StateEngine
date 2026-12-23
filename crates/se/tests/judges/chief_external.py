@@ -17,7 +17,7 @@ import uuid
 from judge_records import wait_json
 from mail_cli import Fixture
 
-ATLAS_TOOLS = {"stateengine_atlas_find", "stateengine_atlas_inspect"}
+ATLAS_TOOLS = {"stateengine_atlas"}
 
 
 class Judge(Fixture):

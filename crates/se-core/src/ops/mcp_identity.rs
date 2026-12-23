@@ -74,11 +74,6 @@ pub const MCP_IDENTITY_ARGUMENT_ROLES: &[(&str, &[FieldRole])] = &[
     ("stateengine_delegate", CALLER_FIELDS),
     ("stateengine_delegate_cancel", CALLER_FIELDS),
     ("stateengine_atlas", CALLER_FIELDS),
-    ("stateengine_atlas_inspect", CALLER_FIELDS),
-    ("stateengine_atlas_find", CALLER_FIELDS),
-    ("stateengine_atlas_impact", CALLER_FIELDS),
-    ("stateengine_atlas_map", CALLER_FIELDS),
-    ("stateengine_atlas_trace", CALLER_FIELDS),
 ];
 pub fn fields(tool: &str) -> Result<&'static [FieldRole]> {
     MCP_IDENTITY_ARGUMENT_ROLES.iter().find_map(|(name, fields)| (*name == tool).then_some(*fields))

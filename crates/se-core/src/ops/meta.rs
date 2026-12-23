@@ -212,7 +212,10 @@ pub fn decode_tool(name: &str, arguments: serde_json::Value) -> Result<AnyOp> {
         .iter()
         .find(|meta| matches!(meta.mcp,McpExposure::Tool {name:registered,..} if registered==name))
         .ok_or_else(|| SeError::invalid("tool", "an exposed registered StateEngine tool name"))?;
-    decode_registered(meta, arguments)
+    match decode_registered(meta, arguments)? {
+        AnyOp::AtlasAsk(input) => input.routed(),
+        operation => Ok(operation),
+    }
 }
 /// IPC/linked ingress preserves the original key in both its transport identity
 /// and closed DTO. Neither a transport field nor a read can manufacture a write.
@@ -258,16 +261,6 @@ fn decode_registered(
             ));
         }
         object.insert("message_id".into(), id);
-    }
-    // The other Atlas tools say `target`; a wrong word here costs a whole turn.
-    if meta.name == "atlas.ask"
-        && let Some(object) = arguments.as_object_mut()
-        && !object.contains_key("query")
-        && let Some(asked) = ["target", "queries"]
-            .iter()
-            .find_map(|habit| object.remove(*habit))
-    {
-        object.insert("query".into(), asked);
     }
     if matches!(meta.name, "continuity.resume" | "handoff.export") {
         super::continuity::validate_resume_since(&arguments)?;

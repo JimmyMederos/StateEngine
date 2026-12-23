@@ -294,8 +294,7 @@ grep adds nothing. For the rest of a part, repeat the question with what it prin
 as --section refs or --cursor (tool: section, cursor). While the index is still being
 built, answers come from a live scan and say so.
 
-After an edit or rename, se atlas impact --diff (tool: stateengine_atlas_impact with
-diff: true) lists leftover uses of old names, the callers to check, the tests to run and
+After an edit or rename, se atlas impact --diff (tool: query "impact --diff") lists leftover uses of old names, the callers to check, the tests to run and
 other agents' recent edits there. Files often changed together in Git history come last: a habit worth
 a look, not callers or tests.
 
@@ -303,10 +302,8 @@ Clients that call MCP tools from code use tools.<server>.stateengine_atlas({quer
 The server is named stateengine, or stateengine_ and 8 hex digits in a session that
 StateEngine launched. The shell form is the same everywhere.
 
-The single-purpose forms remain: se atlas inspect, find, refs, impact, trace, callers,
-calls, changes, outline and map; as tools, stateengine_atlas_inspect,
-stateengine_atlas_find, stateengine_atlas_impact, stateengine_atlas_trace and
-stateengine_atlas_map.
+The single-purpose forms are commands only: se atlas inspect, find, refs, impact, trace,
+callers, calls, changes, outline and map.
 A query requires an installed, enabled controller; status reports unavailable,
 disabled, absent or updating rather than pretending results are empty.
 Everything Git tracks is indexed, and every file it would not ignore; se atlas coverage
@@ -328,9 +325,9 @@ the target has no single defining file; section plus its more: cursor continues 
 its complete grammar. root selects a registered worktree when a project has several;
 copy its ID from results. File paths are relative to that registered root.
 
-For stateengine_atlas_find, regex: true treats query as a case-sensitive regular
-expression over live source; (?i) requests case-insensitive matching. Its default kind
-searches symbols, paths and live source; set kind to message, working, edit (captured
+se atlas find --regex takes a case-sensitive regular expression over live
+source; (?i) requests case-insensitive matching. The default kind
+searches symbols, paths and live source; set --kind to message, working, edit (captured
 agent edits), commit or turn to search those records instead. Inspect
 coverage, index state, confidence, omissions and continuation on bounded answers.
 Name-only reference candidates are not claimed as resolved references.

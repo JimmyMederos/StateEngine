@@ -505,8 +505,7 @@ impl<'a> Shown<'a> {
             let more = match (self.surface, value.depth) {
                 (Surface::Cli, 1) => "a larger --budget",
                 (Surface::Cli, _) => "a larger --budget or a lower --depth",
-                (Surface::Tool, 1) => "a larger byte_budget",
-                (Surface::Tool, _) => "a larger byte_budget or a lower depth",
+                (Surface::Tool, _) => "a larger byte_budget",
             };
             let s = if cut == 1 { "" } else { "s" };
             let _ = writeln!(out, "{cut} further call{s} cut to fit: {more} shows them");
@@ -516,9 +515,8 @@ impl<'a> Shown<'a> {
         let ended = value.places.iter().filter(ended).count();
         if ended > 0 && value.ways.is_none() {
             let more = match self.surface {
-                _ if depth >= MAX_DEPTH => "ask about one of them".to_owned(),
-                Surface::Cli => format!("--depth {}", depth + 1),
-                Surface::Tool => format!("depth {}", depth + 1),
+                Surface::Cli if depth < MAX_DEPTH => format!("--depth {}", depth + 1),
+                _ => "ask about one of them".to_owned(),
             };
             let s = if ended == 1 { "" } else { "s" };
             let _ = writeln!(out, "{ended} function{s} not followed further: {more}");

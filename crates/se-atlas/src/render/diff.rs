@@ -133,7 +133,7 @@ fn worktree_base(
     let base = preview_line(base, BASE_BYTES, "");
     let ask = match surface {
         Surface::Cli => format!("--diff {base}"),
-        Surface::Tool => format!("diff \"{base}\""),
+        Surface::Tool => format!("query \"impact --diff {base}\""),
     };
     Some(format!(
         "this worktree started at {base}; {ask} covers its commits too"

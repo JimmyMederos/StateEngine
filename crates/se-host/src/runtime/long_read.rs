@@ -80,29 +80,21 @@ fn busy() -> SeError {
 mod tests {
     use super::*;
     use crate::client::ClientOptions;
-    use se_core::ops::{self, AnyOp};
+    use se_core::ops;
     use serde_json::json;
     use std::{num::NonZeroU32, time::Instant};
     type Check = std::result::Result<(), Box<dyn std::error::Error>>;
 
-    fn asked(tool: &str, arguments: serde_json::Value) -> Result<AnyOp> {
-        ops::decode_tool(tool, arguments)
-    }
-
     #[test]
     fn only_a_question_about_calls_waits_for_a_turn() -> Check {
-        for (tool, arguments, long) in [
-            ("stateengine_atlas_trace", json!({"to": "alpha"}), true),
-            (
-                "stateengine_atlas",
-                json!({"query": "who calls alpha"}),
-                true,
-            ),
-            ("stateengine_atlas", json!({"query": "alpha"}), false),
-            ("stateengine_atlas_find", json!({"query": "alpha"}), false),
+        for (name, arguments, long) in [
+            ("atlas.trace", json!({"to": "alpha"}), true),
+            ("atlas.ask", json!({"query": "who calls alpha"}), true),
+            ("atlas.ask", json!({"query": "alpha"}), false),
+            ("atlas.find", json!({"query": "alpha"}), false),
         ] {
-            let operation = asked(tool, arguments.clone())?;
-            assert_eq!(operation.is_long_read(), long, "{tool} {arguments}");
+            let operation = ops::decode_operation(name, arguments.clone(), None)?;
+            assert_eq!(operation.is_long_read(), long, "{name} {arguments}");
             assert_eq!(is_long(&HostedInput::Operation(operation)), long);
         }
         Ok(())
