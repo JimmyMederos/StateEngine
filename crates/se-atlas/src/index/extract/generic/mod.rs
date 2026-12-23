@@ -21,6 +21,7 @@ pub(super) mod resolve;
 mod sniff;
 mod source;
 mod special;
+pub(crate) mod spelling;
 mod table;
 pub(super) mod tests_of;
 
@@ -183,6 +184,9 @@ pub(crate) struct Spec {
     pub lex: LexSpec,
     /// Characters a name may hold beyond letters, digits and `_`.
     pub name_chars: &'static str,
+    /// What parts a scope from the name it holds, longest first: `s:save`,
+    /// `shop::pay`. The last part is the name.
+    pub scopes: &'static [&'static str],
     pub shape: Shape,
     /// Words that may stand before a declaring keyword.
     pub mods: &'static str,
@@ -216,6 +220,7 @@ impl Spec {
         run: "",
         lex: LexSpec::PLAIN,
         name_chars: "",
+        scopes: &[],
         shape: Shape::Braces,
         mods: "",
         public: "",

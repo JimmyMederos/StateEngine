@@ -81,6 +81,7 @@ const SAMPLES: &[&str] = &[
     include_str!("languages/data.txt"),
     include_str!("languages/embedded.txt"),
     include_str!("languages/unlisted.txt"),
+    include_str!("languages/scoped.txt"),
 ];
 
 /// Language-flavored fragments, delimiters, line endings, multibyte text,

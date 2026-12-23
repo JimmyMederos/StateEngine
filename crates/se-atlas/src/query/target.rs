@@ -11,12 +11,13 @@ use super::dir_of;
 use crate::index::{
     Result,
     extract::{
-        SymbolKind,
+        Grammar, SymbolKind,
         declared::{
             file_module_segments, norm_segment, parse_qualified, qualifiers_match,
             split_symbol_segments,
         },
         display_name,
+        generic::spelling,
     },
     policy,
     store::{ReadSnapshot, Reader},
@@ -379,12 +380,53 @@ fn named_among(
     // PHP parts a namespace with `\`.
     let joined = text.trim_start_matches('\\').replace('\\', "::");
     let (qualifiers, name) = parse_qualified(&joined);
-    let found = named_as(snapshot, file, &qualifiers, name)?;
+    let mut found = named_as(snapshot, file, &qualifiers, name)?;
     if found.0.is_empty() && !qualifiers.is_empty() {
-        // `plot.growth` in R and `notes#open` in Vim are names in one piece.
-        return named_as(snapshot, file, &[], text);
+        // `plot.growth` in R is a name in one piece.
+        found = named_as(snapshot, file, &[], text)?;
+    }
+    if found.0.is_empty() {
+        return named_in_full(snapshot, file, text);
+    }
+    if !qualifiers.is_empty() {
+        // `task Driver::stop` gives a body to what `class Driver` declares.
+        for symbol in named_in_full(snapshot, file, text)?.0 {
+            let listed = Grammar::detect(&symbol.file.path).listed().is_some();
+            if listed && found.0.iter().all(|known| known.id != symbol.id) {
+                found.0.push(symbol);
+            }
+        }
+        found.0.truncate(MAX_DEFINITIONS);
     }
     Ok(found)
+}
+
+/// The definitions whose own header writes the scope or sigil `text` does:
+/// `s:save` in Vim, `shop::pay` in Lisp, `$count`.
+fn named_in_full(
+    snapshot: &ReadSnapshot<'_>,
+    file: Option<i64>,
+    text: &str,
+) -> Result<(Vec<SymbolRef>, bool)> {
+    let Some(name) = spelling::plain(text) else {
+        for text in spelling::decorated(text) {
+            let found = named_as(snapshot, file, &[], &text)?;
+            if !found.0.is_empty() {
+                return Ok(found);
+            }
+        }
+        return Ok((Vec::new(), false));
+    };
+    let (mut found, capped) = named_as(snapshot, file, &[], name)?;
+    let header = |symbol: &SymbolRef| symbol.sig.clone().unwrap_or_default();
+    found.retain(|symbol| spelling::declares(&header(symbol), text));
+    if found
+        .iter()
+        .any(|symbol| spelling::writes(&header(symbol), text))
+    {
+        found.retain(|symbol| spelling::writes(&header(symbol), text));
+    }
+    Ok((found, capped))
 }
 
 fn named_as(

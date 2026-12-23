@@ -17,6 +17,9 @@ const LISP: Spec = Spec {
     ..Spec::NONE
 };
 
+/// `list:first` and `string/upper` are names in one piece.
+const SCHEME: &str = "-+*/<>=!?&%$~^.:";
+
 pub(super) static ROWS: &[Spec] = &[
     Spec {
         tag: "clojure",
@@ -27,6 +30,7 @@ pub(super) static ROWS: &[Spec] = &[
             ..SEMICOLON
         },
         name_chars: "-+*<>=!?&'%|",
+        scopes: &["/", "."],
         forms: &[
             def("( ns ~^ @.", Module),
             def("( defmacro ~^ @", Macro),
@@ -37,7 +41,8 @@ pub(super) static ROWS: &[Spec] = &[
             def("( defprotocol|definterface ~^ @", Interface),
             def("( defrecord|deftype ~^ @", Class),
             def("( deftest|deftest-|defspec ~^ @", Test),
-            def("( def|defonce|s/def ~^ @", Variable),
+            def("( def|defonce ~^ @", Variable),
+            def("( s/def ~:: ~: @", Variable),
             def("( s/fdef ~^ @", Function),
         ],
         imports: &[
@@ -54,9 +59,11 @@ pub(super) static ROWS: &[Spec] = &[
         tag: "common-lisp",
         ext: "lisp lsp cl asd",
         run: "sbcl clisp",
+        scopes: &["::", ":"],
         forms: &[
             def("( defmacro|define-compiler-macro @", Macro),
             def("( defun|defgeneric|defmethod|defsetf @", Function),
+            def("( defun|defgeneric|defmethod ( setf @", Function),
             def("( defclass|define-condition @", Class),
             def("( defstruct ~( @", Struct),
             def("( deftype @", Type),
@@ -79,6 +86,7 @@ pub(super) static ROWS: &[Spec] = &[
         tag: "scheme",
         ext: "scm ss sld sls sps",
         run: "guile scheme chibi-scheme csi gosh",
+        name_chars: SCHEME,
         forms: &[
             def(
                 "( define|define*|define-public|define-inlinable ( @",
@@ -106,6 +114,7 @@ pub(super) static ROWS: &[Spec] = &[
         tag: "racket",
         ext: "rkt rktl rktd scrbl",
         run: "racket",
+        name_chars: SCHEME,
         forms: &[
             def(
                 "( define|define/contract|define/public|define/private|define/override|define-values ( @",
@@ -171,6 +180,8 @@ pub(super) static ROWS: &[Spec] = &[
             features: MULTILINE | HASH_AFTER_SPACE,
             ..SEMICOLON
         },
+        name_chars: "-+*<>=!?&%$~^",
+        scopes: &[".", ":", "/"],
         forms: &[
             def("( macro|defmacro|defmacro- @", Macro),
             def("( fn|lambda|defn|defn-|varfn @", Function),

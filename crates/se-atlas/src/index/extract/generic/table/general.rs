@@ -590,7 +590,7 @@ pub(super) static ROWS: &[Spec] = &[
             features: NO_ESCAPE,
             ..LexSpec::PLAIN
         },
-        name_chars: "~/",
+        scopes: &["~", "/"],
         shape: ends(
             "endclass endmethod endform endfunction endinterface endmodule",
             "",
@@ -667,7 +667,7 @@ pub(super) static ROWS: &[Spec] = &[
             def("define ... \\@ @", Function),
             one("declare ... \\@ @", Function),
             one("\\@ @ =", Variable),
-            one("% @ = type", Type),
+            one("% ~struct.|class.|union. @ = type", Type),
         ],
         ..Spec::NONE
     },

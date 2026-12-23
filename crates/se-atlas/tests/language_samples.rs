@@ -6,10 +6,12 @@ mod support;
 use se_atlas::{
     index::extract::{extract, imports::Resolver},
     query::{
-        Answer, Target,
+        Answer, Resolved, Target,
         impact::{ImpactRequest, impact_with_source},
         refs::{RefsRequest, refs},
+        resolve,
     },
+    search::{KindFilter, SearchRequest, search},
 };
 use se_types::code::ReferenceKind;
 use std::collections::BTreeSet;
@@ -23,6 +25,7 @@ const GROUPS: &[&str] = &[
     include_str!("languages/data.txt"),
     include_str!("languages/embedded.txt"),
     include_str!("languages/unlisted.txt"),
+    include_str!("languages/scoped.txt"),
 ];
 
 #[derive(Default)]
@@ -33,10 +36,13 @@ struct Sample<'a> {
     defines: BTreeSet<&'a str>,
     /// A name and where it is called: a line here, or `path:line`.
     calls: Vec<(&'a str, BTreeSet<String>)>,
+    /// A spelling with its scope, and the lines it finds in this file.
+    full: Vec<(&'a str, BTreeSet<String>)>,
 }
 
-/// `@@ path` starts a sample, `@@ has` its definitions and `@@ calls name
-/// places` its callers.
+/// `@@ path` starts a sample, `@@ has` its definitions `@@ calls name
+/// places` its callers, and `@@ full spelling = lines` what a name written
+/// with its scope finds.
 fn samples() -> Vec<Sample<'static>> {
     let mut all: Vec<Sample<'static>> = Vec::new();
     for group in GROUPS {
@@ -66,6 +72,13 @@ fn samples() -> Vec<Sample<'static>> {
                     false => format!("{}:{place}", sample.path),
                 });
                 sample.calls.push((name, places.collect()));
+            } else if let Some(full) = mark.strip_prefix("full ")
+                && let Some(sample) = all.last_mut()
+            {
+                let (spelling, lines) = full.split_once(" =").unwrap_or((full, ""));
+                let lines = lines.split_whitespace();
+                let places = lines.map(|line| format!("{}:{line}", sample.path));
+                sample.full.push((spelling, places.collect()));
             } else if !defines {
                 all.push(Sample {
                     path: mark,
@@ -132,6 +145,45 @@ fn every_language_finds_its_callers_and_nothing_in_comments_or_strings() -> Test
             if found != *places {
                 let path = sample.path;
                 wrong.push(format!("{path} {name}: want {places:?}, found {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// An agent asks for the plain name, or copies the whole spelling it sees.
+#[test]
+fn a_scoped_name_is_found_by_its_last_part_and_in_full() -> TestResult {
+    let all: Vec<Sample<'_>> = samples()
+        .into_iter()
+        .filter(|s| !s.full.is_empty())
+        .collect();
+    let files: Vec<(&str, &str)> = all.iter().map(|s| (s.path, s.text.as_str())).collect();
+    let repo = TestRepo::build("language-scopes", &files)?;
+    let reader = repo.reader()?;
+    let mut wrong = Vec::new();
+    for sample in &all {
+        for (spelling, places) in &sample.full {
+            let target = Target::Symbol((*spelling).to_owned());
+            let found: BTreeSet<String> = match resolve(&reader, &target)? {
+                Resolved::Symbols { symbols, .. } => symbols
+                    .iter()
+                    .map(|one| format!("{}:{}", one.file.path, one.line))
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+            let mut request = SearchRequest::new(*spelling);
+            request.kind = KindFilter::Symbol;
+            let hits = search(&reader, &repo.root, &request)?.hits;
+            let listed = places.iter().all(|place| {
+                hits.iter()
+                    .any(|hit| *place == format!("{}:{}", hit.path, hit.line))
+            });
+            if found != *places || !listed {
+                wrong.push(format!(
+                    "{spelling}: want {places:?}, found {found:?}, listed {listed}"
+                ));
             }
         }
     }

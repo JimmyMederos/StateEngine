@@ -7,6 +7,7 @@ use crate::index::{
         SymbolKind,
         declared::{norm_segment, parse_qualified, qualifiers_match},
         display_name,
+        generic::spelling,
     },
     store::ReadSnapshot,
 };
@@ -183,6 +184,28 @@ pub(crate) fn literal_hits(
                 }
                 let ancestors = ancestor_names(snapshot, parent_id)?;
                 if qualifiers_match(&qualifiers, &path, &ancestors).is_some() {
+                    found.push(symbol);
+                }
+            }
+        }
+        if found.is_empty() {
+            for name in spelling::decorated(&literal.text) {
+                if let Some(id) = snapshot.token_id(&name)? {
+                    let rows = by_name.query_map(rusqlite::params![id, cap + 1], symbol_row)?;
+                    found.extend(rows.take(cap_usize).collect::<rusqlite::Result<Vec<_>>>()?);
+                }
+            }
+        }
+        if found.is_empty()
+            && let Some(name) = spelling::plain(&literal.text)
+            && let Some(id) = snapshot.token_id(name)?
+        {
+            // `s:save` and `shop::pay` name what is declared with that scope.
+            let rows = by_name.query_map(rusqlite::params![id, cap + 1], symbol_row)?;
+            for symbol in rows.take(cap_usize) {
+                let symbol = symbol?;
+                let header = symbol.3.as_deref().unwrap_or_default();
+                if spelling::declares(header, &literal.text) {
                     found.push(symbol);
                 }
             }

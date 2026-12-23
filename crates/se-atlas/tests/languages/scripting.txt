@@ -328,20 +328,20 @@ proc paint_edge {w size} {
 @@ autoload/notes.vim
 " function! Ghost()
 let g:notes_dir = '~/notes'
-function! notes#open(name) abort
+function! notes#open_note(name) abort
   call s:edit_note(a:name)
 endfunction
 function! s:edit_note(name)
   echo 'function! Fake()'
 endfunction
-command! -nargs=1 Note call notes#open(<q-args>)
+command! -nargs=1 Note call notes#open_note(<q-args>)
 @@ has
-2 variable g:notes_dir
-3 function notes#open
-6 function s:edit_note
+2 variable notes_dir
+3 function open_note
+6 function edit_note
 9 macro Note
-@@ calls s:edit_note 4
-@@ calls notes#open 9
+@@ calls edit_note 4
+@@ calls open_note 9
 @@ tools/sum.awk
 # function ghost() {}
 function add_up(a, b) {

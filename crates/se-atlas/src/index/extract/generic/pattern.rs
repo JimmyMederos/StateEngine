@@ -7,7 +7,8 @@
 //! |---|---|
 //! | `word`, `:=` | itself, as a whole word where it is one |
 //! | `a\|b` | either |
-//! | `@` | a name, captured |
+//! | `@` | a name, captured; past the scopes the language writes before one |
+//! | `@1` | a name up to its first scope mark |
 //! | `@_` | a name or a number, not captured |
 //! | `@A` | a name with a leading capital |
 //! | `@~` | a name or an operator |
@@ -107,7 +108,8 @@ impl Run<'_, '_> {
 
     fn token(&self, token: &str, state: Match) -> Option<Match> {
         match token {
-            "@" => self.name(state),
+            "@" => self.scoped(state),
+            "@1" => self.name(state),
             "@_" => {
                 let text = self.source.slice(state.end, self.limit);
                 let len = text.find(|c| !self.spec.name_char(c)).unwrap_or(text.len());
@@ -123,7 +125,7 @@ impl Run<'_, '_> {
             "@~" => self.qualified(state).or_else(|| self.operator(state)),
             "@." => self.qualified(state),
             "@\"" => self.quoted(state),
-            "@*" => self.quoted(state).or_else(|| self.name(state)),
+            "@*" => self.quoted(state).or_else(|| self.scoped(state)),
             "@/" => self.path(state),
             "@<" => self.angle_path(state),
             "\\@" => (self.source.byte(state.end) == b'@').then_some(Match {
@@ -250,18 +252,36 @@ impl Run<'_, '_> {
         })
     }
 
+    /// `s:save`, `shop::pay` and `/ACME/pay`, by the marks the spec names.
+    fn scoped(&self, mut state: Match) -> Option<Match> {
+        state.end += self.separator(self.spec.scopes, state.end).unwrap_or(0);
+        self.parts(self.spec.scopes, state)
+    }
+
     fn qualified(&self, state: Match) -> Option<Match> {
+        self.parts(&["::", ".", "\\", ":", "#", "/"], state)
+    }
+
+    /// The length of the separator at `at`.
+    fn separator(&self, separators: &[&str], at: usize) -> Option<usize> {
+        let rest = self.source.slice(at, self.limit);
+        let found = separators.iter().find(|mark| rest.starts_with(**mark))?;
+        Some(found.len())
+    }
+
+    /// A name whose parts `separators` hold together; the last one counts.
+    fn parts(&self, separators: &[&str], state: Match) -> Option<Match> {
         let start = state.end;
         let mut state = self.name(state)?;
         loop {
-            let rest = self.source.slice(state.end, self.limit);
-            let separator = ["::", ".", "\\", ":", "#", "/"]
-                .iter()
-                .find(|separator| rest.starts_with(**separator));
-            let Some(separator) = separator else {
-                break;
+            let from = match self.separator(separators, state.end) {
+                Some(len) => state.end + len,
+                // `TBox<T>.Size` is a member of `TBox`.
+                None => match self.angles(state) {
+                    Some(group) if self.source.byte(group.end) == b'.' => group.end + 1,
+                    _ => break,
+                },
             };
-            let from = state.end + separator.len();
             let Some(end) = name_end(self.spec, self.source, from, self.limit) else {
                 break;
             };
@@ -285,9 +305,16 @@ impl Run<'_, '_> {
             .raw
             .get(from..self.limit)?
             .find(char::from(quote))?;
+        // `"git clean"` is `clean` of `git` where names are quoted whole.
+        let text = self.source.raw_slice(from, from + len);
+        let cut = self.spec.scopes.iter().filter_map(|mark| {
+            let at = text.rfind(mark).filter(|at| *at > 0)?;
+            (at + mark.len() < len).then_some((at + mark.len(), at))
+        });
+        let cut = cut.max();
         (len > 0).then_some(Match {
-            name: (from, from + len),
-            owner: None,
+            name: (from + cut.map_or(0, |(name, _)| name), from + len),
+            owner: cut.map(|(_, owner)| (from, from + owner)),
             end: from + len + 1,
         })
     }

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::index::extract::{
     declared::norm_segment,
-    generic::{self, Spec, trait_of},
+    generic::{self, Spec, spelling, trait_of},
 };
 use se_types::code::ReferenceKind as K;
 
@@ -37,6 +37,13 @@ pub(super) fn line_use(
     for (start, end) in mentions(spec, code, name, exact) {
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
         if !matches_member_filter(env, before, start) {
+            continue;
+        }
+        let expected = scan.expected_qualifiers;
+        if spec.tag == "vim"
+            && !expected.is_empty()
+            && !spelling::same_scope(&code[..start], expected.iter())
+        {
             continue;
         }
         let imports = *imports.get_or_insert_with(|| generic::imports::is_import(spec, raw, code));
@@ -217,7 +224,9 @@ impl Mention<'_> {
     fn commands(&self, member: bool) -> bool {
         let lisp = self.spec.shape == generic::Shape::Parens;
         if lisp {
-            return self.before.ends_with('(') && self.glued;
+            // `(M.open x)` and `(shop::pay x)` call by a longer name.
+            let part = |c: char| self.spec.name_char(c) || ".:/".contains(c);
+            return self.glued && self.before.trim_end_matches(part).ends_with('(');
         }
         let word = prev_ident(self.before);
         let opens = self.before.is_empty()

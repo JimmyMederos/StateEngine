@@ -229,7 +229,7 @@ const SIGNS: &[Sign] = &[
     ("inc", &[""], &[], "assembly"),
     (
         "pp",
-        &["=>", "\nclass ", "\nnode ", "\ninclude "],
+        &["=>", "\nclass ", "\nnode ", "\ninclude ", "\ndefine "],
         &["\nbegin", "\nunit ", "\nprogram ", "\nuses "],
         "puppet",
     ),
@@ -267,7 +267,8 @@ pub(super) fn settle(path: &str, known: Grammar, text: &str) -> Grammar {
     if ext.contains('/') || !SIGNS.iter().any(|sign| sign.0.eq_ignore_ascii_case(ext)) {
         return known;
     }
-    let head = char_prefix(text, SAMPLE);
+    // A sign that opens a line may stand on the first one.
+    let head = format!("\n{}", char_prefix(text, SAMPLE));
     let holds = |signs: &[&str]| signs.iter().any(|sign| head.contains(sign));
     let found = SIGNS
         .iter()

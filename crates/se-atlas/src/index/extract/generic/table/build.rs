@@ -87,6 +87,7 @@ pub(super) static ROWS: &[Spec] = &[
         },
         name_chars: "-",
         shape: Shape::Line,
+        scopes: &["::"],
         forms: &[
             with("function ( @", Function, ends("endfunction", "", "")),
             with("macro ( @", Macro, ends("endmacro", "", "")),

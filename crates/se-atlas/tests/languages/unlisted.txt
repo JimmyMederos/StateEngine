@@ -104,6 +104,23 @@ fun read_all(path) {
 10 function open
 18 function read_all
 @@ calls read_all 11
+@@ src/pill.form
+// shape Ghost {
+shape Capsule {
+    radius: 4
+}
+
+fun fill_in(colour) {
+    emit colour
+}
+
+forever Loop {
+    fill_in(red)
+}
+@@ has
+2 class Capsule
+6 function fill_in
+@@ calls fill_in 11
 @@ tools/deploy
 #!/usr/bin/env ruby
 def push_site(host)

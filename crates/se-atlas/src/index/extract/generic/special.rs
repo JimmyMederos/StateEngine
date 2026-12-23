@@ -187,11 +187,19 @@ fn clauses(spec: &Spec, source: &Source<'_>, found: &mut Vec<Found>) {
         }
         let head = pattern::name_end(spec, source, line.body, line.end)
             .filter(|_| source.byte(line.body).is_ascii_lowercase());
-        let Some(end) = head else {
+        let Some(mut end) = head else {
             last = None;
             continue;
         };
-        let name = source.slice(line.body, end);
+        let mut from = line.body;
+        // `lists:first(X) :- ..` adds a clause to another module.
+        while spec.scopes.contains(&":") && source.byte(end) == b':' {
+            let Some(next) = pattern::name_end(spec, source, end + 1, line.end) else {
+                break;
+            };
+            (from, end) = (end + 1, next);
+        }
+        let name = source.slice(from, end);
         let open = source.skip_blank(end);
         let after = match source.byte(open) {
             b'(' => source.close_of(open).map_or(line.end, |close| close + 1),

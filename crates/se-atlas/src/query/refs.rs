@@ -28,7 +28,9 @@ use super::{
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{SymbolKind, is_module_source, is_prose_or_data, same_family},
+    extract::{
+        Grammar, SymbolKind, generic::spelling, is_module_source, is_prose_or_data, same_family,
+    },
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{
@@ -415,6 +417,10 @@ pub(crate) fn scan_profile(
         let (parent, scopes) = symbol_scope(snapshot, sym)?;
         has_parent |= parent;
         quals.extend(scopes);
+        if let Some(header) = &sym.sig {
+            let grammar = Grammar::detect(&sym.file.path);
+            quals.extend(spelling::scopes(grammar, header, &sym.name));
+        }
     }
     if !has_parent && symbols.iter().any(|s| s.file.path == "src/lib.rs") {
         // With no manifest indexed, any qualifier may be the crate's name.

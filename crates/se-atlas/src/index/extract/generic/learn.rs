@@ -532,13 +532,14 @@ pub(super) fn recognise(spec: &Spec, source: &Source<'_>) -> Vec<Found> {
             .map(|guess| source.slice(guess.name.0, guess.name.1))
             .collect();
         let all = leads.get(word).copied().unwrap_or(usize::MAX);
-        if names.len() < 2
-            || guesses.len() * 10 < all * 7
-            || found.len() + guesses.len() > MAX_SYMBOLS
-        {
+        if found.len() + guesses.len() > MAX_SYMBOLS {
             continue;
         }
+        let repeated = names.len() > 1 && guesses.len() * 10 >= all * 7;
         for guess in &guesses {
+            if !repeated && !titled(source, guess) {
+                continue;
+            }
             let kind = if guess.follow == Follow::Function {
                 SymbolKind::Function
             } else {
@@ -549,6 +550,25 @@ pub(super) fn recognise(spec: &Spec, source: &Source<'_>) -> Vec<Found> {
         }
     }
     found
+}
+
+/// Words that open a block of statements and may stand before a capital.
+const CONTROL: &str = "do loop repeat forever always initial parallel sync synchronized atomic critical unsafe \
+    default otherwise fallthrough after before select receive guard defer autoreleasepool finally ensure rescue";
+
+/// `shape Capsule {`: one block with a capitalised name says it declares
+/// something, whatever the word before the name is.
+fn titled(source: &Source<'_>, guess: &Guess) -> bool {
+    let line = &source.lines[guess.index];
+    let word = source.slice(guess.word.0, guess.word.1);
+    let name = source.slice(guess.name.0, guess.name.1);
+    let block = source.slice(guess.name.1, line.end).trim() == "{";
+    block
+        && name.starts_with(char::is_uppercase)
+        && name.contains(char::is_lowercase)
+        && word.len() > 2
+        && word.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        && !listed(CONTROL, word)
 }
 
 fn fits(kind: SymbolKind, follow: Follow) -> bool {

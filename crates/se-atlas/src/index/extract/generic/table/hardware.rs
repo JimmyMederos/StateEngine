@@ -15,6 +15,7 @@ pub(super) static ROWS: &[Spec] = &[
         name_chars: "$",
         shape: ends("end", "", ""),
         mods: "virtual static automatic extern pure local protected export rand randc",
+        scopes: &["::"],
         forms: &[
             none("end|endmodule|endfunction|endtask|endclass|typedef class"),
             def("module|macromodule ~automatic|static @", Module),
@@ -36,7 +37,7 @@ pub(super) static ROWS: &[Spec] = &[
             one("parameter|localparam ... @ =", Const),
             one("`define @", Macro),
         ],
-        imports: &["`include @\"", "import @ ::"],
+        imports: &["`include @\"", "import @1 ::"],
         roots: "rtl src hdl include",
         traits: TYPED_ENDS,
         ..Spec::NONE

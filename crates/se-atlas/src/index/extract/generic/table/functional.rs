@@ -352,6 +352,7 @@ pub(super) static ROWS: &[Spec] = &[
         tag: "prolog",
         ext: "pro prolog plt",
         run: "swipl gprolog",
+        scopes: &[":"],
         lex: LexSpec {
             blocks: &[("/*", "*/")],
             ..PERCENT

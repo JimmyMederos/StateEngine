@@ -126,6 +126,7 @@ pub(super) static ROWS: &[Spec] = &[
             ..HASH
         },
         mods: "public private protected static final abstract readonly var",
+        scopes: &["\\"],
         forms: &[
             def("function ~& @", Function),
             def("class @", Class),
@@ -224,6 +225,7 @@ pub(super) static ROWS: &[Spec] = &[
             ..HASH
         },
         name_chars: ".",
+        scopes: &["::"],
         forms: &[
             def("@* <-|= function", Function),
             def("@* <-|= \\(", Function),
@@ -467,7 +469,7 @@ pub(super) static ROWS: &[Spec] = &[
             features: RAW_SINGLE,
             ..LexSpec::PLAIN
         },
-        name_chars: ":#",
+        scopes: &[":", "#"],
         shape: ends(
             "endfunction endfunc endf enddef endclass endinterface endenum",
             "",
@@ -501,6 +503,7 @@ pub(super) static ROWS: &[Spec] = &[
             features: HASH_AFTER_SPACE | REGEX | REGEX_AFTER_WORD,
             ..HASH
         },
+        scopes: &["::"],
         forms: &[def("function|func @", Function)],
         imports: &["@include|@load @\""],
         ..Spec::NONE
@@ -538,6 +541,7 @@ pub(super) static ROWS: &[Spec] = &[
         },
         name_chars: "-",
         mods: "my our multi proto only unit",
+        scopes: &["::"],
         forms: &[
             def("sub|method|submethod|token|rule|regex @", Function),
             def("class|grammar @.", Class),

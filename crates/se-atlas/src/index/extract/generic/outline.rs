@@ -312,7 +312,9 @@ fn by_form<'t>(spec: &Spec, source: &Source<'t>, of: Statement, lead: &Lead) -> 
             one.owner = found
                 .owner
                 .map(|(from, to)| source.slice(from, to).to_owned());
-            one.exported &= lead.public && !lead.private;
+            // Vim's `s:` keeps a name to its script.
+            let script = spec.tag == "vim" && one.owner.as_deref() == Some("s");
+            one.exported &= lead.public && !lead.private && !script;
             if form.shape == Some(Shape::Section) {
                 one.rank = Some(section_rank(form.kind));
             }
