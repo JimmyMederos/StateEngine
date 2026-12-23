@@ -18,7 +18,6 @@ mod fields;
 mod imports;
 mod modules;
 mod names;
-mod packages;
 mod patterns;
 mod reach;
 mod resolve;

@@ -2,20 +2,17 @@
 //! says which file every module spelling reaches; Rust and Python statements
 //! are read again from the source for the exact name each binds, which the
 //! index keeps only as "something from there".
-use super::{
-    defs::script,
-    modules::{declared, inline_depth},
-    source::Source,
-    text::pieces,
-};
+use super::{defs::script, modules::inline_depth, source::Source, text::pieces};
 use crate::index::{
     Result,
     extract::{
         Grammar, ImportKind,
         reexport::{ReexportSpec, expand_rust_tree, normalize_rust_tree},
+        rust_mods::declared_name,
     },
     store::ReadSnapshot,
 };
+use crate::query::dir_of;
 use std::collections::HashMap;
 
 /// What an imported name stands for.
@@ -59,12 +56,7 @@ struct Edge {
 }
 
 impl Imports {
-    /// `packaged` places a script's import the index did not.
-    pub fn read(
-        snapshot: &ReadSnapshot<'_>,
-        source: &Source,
-        mut packaged: impl FnMut(&str) -> Result<Option<i64>>,
-    ) -> Result<Self> {
+    pub fn read(snapshot: &ReadSnapshot<'_>, source: &Source) -> Result<Self> {
         let mut select = snapshot.connection().prepare_cached(
             "SELECT spelling, target_file, kind, reexport, reexport_names FROM imp WHERE file=?1",
         )?;
@@ -82,8 +74,10 @@ impl Imports {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if script(source.grammar) {
+            // The index links no file to itself, as one that names its own
+            // exports does (`export * as Log from "./log"`).
             for edge in edges.iter_mut().filter(|edge| edge.file.is_none()) {
-                edge.file = packaged(&edge.spelling)?;
+                edge.file = names_itself(&source.path, &edge.spelling).then_some(source.id);
             }
         }
         let mut out = Self::default();
@@ -91,7 +85,7 @@ impl Imports {
             out.spelled.insert(edge.spelling.clone(), edge.file);
         }
         match source.grammar {
-            Grammar::Rust => out.rust(snapshot, source, &edges)?,
+            Grammar::Rust => out.rust(source, &edges),
             Grammar::Python => out.python(source),
             grammar if script(grammar) => out.script(&edges),
             Grammar::C | Grammar::Cpp => out.globs.extend(edges.iter().filter_map(|e| e.file)),
@@ -138,7 +132,7 @@ impl Imports {
 
     /// Rust paths are kept as written; [`super::modules`] follows them when
     /// a name is looked up.
-    fn rust(&mut self, snapshot: &ReadSnapshot<'_>, source: &Source, edges: &[Edge]) -> Result<()> {
+    fn rust(&mut self, source: &Source, edges: &[Edge]) {
         for (at, statement) in source.imports() {
             let Some((_, tree)) = statement.split_once("use ") else {
                 continue;
@@ -161,12 +155,15 @@ impl Imports {
                 }
             }
         }
-        let placed = edges.iter().filter_map(|edge| {
-            let name = edge.spelling.strip_prefix("mod ")?;
-            (edge.kind == Some(ImportKind::Module)).then(|| (name.to_owned(), edge.file))
-        });
-        self.mods = declared(snapshot, source, placed)?;
-        Ok(())
+        let modules = edges
+            .iter()
+            .filter(|edge| edge.kind == Some(ImportKind::Module));
+        for edge in modules {
+            if let Some(name) = declared_name(&edge.spelling) {
+                let files = self.mods.entry(name.to_owned()).or_default();
+                files.extend(edge.file.filter(|file| !files.contains(file)));
+            }
+        }
     }
 
     fn python(&mut self, source: &Source) {
@@ -287,6 +284,17 @@ impl Imports {
             self.bind(&last, Bound::Name { file, name });
         }
     }
+}
+
+/// Whether `spelling` in the script at `path` leads back to it.
+fn names_itself(path: &str, spelling: &str) -> bool {
+    let Some(beside) = spelling.strip_prefix("./") else {
+        return false;
+    };
+    let beside = beside.strip_suffix(".js").unwrap_or(beside);
+    let name = path.get(dir_of(path).len()..).unwrap_or(path);
+    let rest = name.trim_start_matches('/').strip_prefix(beside);
+    rest.is_some_and(|ending| ending.is_empty() || ending.starts_with('.'))
 }
 
 /// A path written inside inline modules as the file's top level would write

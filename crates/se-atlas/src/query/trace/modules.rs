@@ -1,23 +1,14 @@
 //! Rust module paths, followed the way the compiler does: from the crate
 //! root, a parent, a sibling `mod` or another crate, down through modules and
-//! what each passes on. The index records where most import paths lead; this
-//! also follows `#[path]` modules, `super` out of them, and names a parent
-//! brings into scope for its children, which it does not.
-use super::{
-    imports::{Bound, Imports},
-    resolve::{Code, package_of},
-    source::Source,
-    text::{byte_before, ident_byte, word_end},
-};
-use crate::index::{Result, extract::find_word, store::ReadSnapshot};
-use crate::query::dir_of;
-use rusqlite::OptionalExtension;
+//! what each passes on. The index records the file of every `mod` and where
+//! most import paths lead; this also follows paths through modules kept
+//! elsewhere, and names a parent brings into scope for its children.
+use super::{imports::Bound, resolve::Code, source::Source};
+use crate::index::{Result, store::ReadSnapshot};
 use std::{collections::HashMap, rc::Rc};
 
 /// Modules and re-exports followed for one path.
 const MAX_STEPS: usize = 12;
-/// Files with a `#[path]` module looked at to find who mounts a file.
-const MAX_MOUNTERS: usize = 24;
 
 /// What module lookups have settled so far.
 #[derive(Default)]
@@ -211,7 +202,7 @@ impl Code<'_> {
         if let Some(known) = self.modules.parents.get(&file) {
             return Ok(Rc::clone(known));
         }
-        let mut found = self
+        let found = self
             .snapshot
             .connection()
             .prepare_cached(
@@ -219,56 +210,9 @@ impl Code<'_> {
             )?
             .query_map([file], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
-        if found.is_empty() {
-            for mounter in self.mounters(file)? {
-                let mounts = self
-                    .imports_of(mounter)?
-                    .is_some_and(|imports| imports.mounts(file));
-                if mounts {
-                    found.push(mounter);
-                }
-            }
-        }
         let found: Rc<[i64]> = found.into();
         self.modules.parents.insert(file, Rc::clone(&found));
         Ok(found)
-    }
-
-    /// Files with a module the index could not place that also hold the
-    /// file's name, as the text of a `#[path]` does.
-    fn mounters(&mut self, file: i64) -> Result<Vec<i64>> {
-        let path = self.defs.path(file)?;
-        let stem = path.strip_suffix("/mod.rs").unwrap_or(&path);
-        let stem = stem.rsplit('/').next().unwrap_or(stem);
-        let stem = stem.strip_suffix(".rs").unwrap_or(stem).to_lowercase();
-        let Some(token) = self.snapshot.token_id(&stem)? else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::new();
-        for (holder, _) in self.snapshot.read_postings(token)? {
-            let unplaced = self
-                .snapshot
-                .connection()
-                .prepare_cached(
-                    "SELECT 1 FROM imp WHERE file=?1 AND target_file IS NULL
-                     AND spelling GLOB 'mod *' LIMIT 1",
-                )?
-                .query_row([holder], |_| Ok(()))
-                .optional()?;
-            if unplaced.is_some() {
-                out.push(holder);
-            }
-        }
-        // The mounter of a shared file is most likely near it.
-        let package = package_of(&path).to_owned();
-        let mut near = Vec::new();
-        for holder in out {
-            let far = package_of(&self.defs.path(holder)?) != package;
-            near.push((far, holder));
-        }
-        near.sort_unstable();
-        near.truncate(MAX_MOUNTERS);
-        Ok(near.into_iter().map(|(_, holder)| holder).collect())
     }
 
     /// Whether the first word of `path` is a crate or module the index does
@@ -280,6 +224,34 @@ impl Code<'_> {
         let local = matches!(head, "crate" | "self" | "super")
             || head.starts_with(|c: char| c.is_uppercase());
         Ok(!local && self.module_at(file, &[head])?.is_empty())
+    }
+
+    /// The file holding `namespace name { .. }` that `file` declares or
+    /// passes on.
+    pub(super) fn namespace(&mut self, file: i64, name: &str, left: usize) -> Result<Option<i64>> {
+        if self
+            .sources
+            .get(file)?
+            .is_some_and(|source| source.has_inline(name))
+        {
+            return Ok(Some(file));
+        }
+        let Some(imports) = self.imports_of(file)?.filter(|_| left > 0) else {
+            return Ok(None);
+        };
+        for bound in imports.exported(name) {
+            if let Bound::Name { file, name } = bound
+                && let Some(home) = self.namespace(*file, name, left - 1)?
+            {
+                return Ok(Some(home));
+            }
+        }
+        for &from in &imports.export_globs {
+            if let Some(home) = self.namespace(from, name, left - 1)? {
+                return Ok(Some(home));
+            }
+        }
+        Ok(None)
     }
 
     fn crate_root(&mut self, file: i64) -> Result<i64> {
@@ -335,153 +307,5 @@ fn split(path: &str) -> Vec<&str> {
 
 /// Inline `mod name { .. }` blocks around byte `at`.
 pub(super) fn inline_depth(source: &Source, at: usize) -> usize {
-    source.inline_modules(source.line_of(at)).len()
-}
-
-/// The lines each `mod name;` or `mod name {` stands on.
-fn declaring(source: &Source) -> HashMap<&str, Vec<u32>> {
-    let text = source.masked();
-    let mut out: HashMap<&str, Vec<u32>> = HashMap::new();
-    for (at, _) in text.match_indices("mod ") {
-        let start = at + 4;
-        if let Some(name) = text.get(start..word_end(text, start))
-            && !name.is_empty()
-            && !ident_byte(byte_before(text, at))
-        {
-            out.entry(name).or_default().push(source.line_of(at));
-        }
-    }
-    out
-}
-
-/// The files `mod name;` on `line` may keep its code in, as the compiler
-/// looks for them: in a folder named for each inline module around it, unless
-/// a `#[path = ".."]` says otherwise.
-fn homes(source: &Source, name: &str, line: u32) -> Vec<String> {
-    let path: &str = &source.path;
-    let beside = dir_of(path);
-    // The root of a crate, and every file right under these folders is one.
-    let folder = beside.rsplit('/').next();
-    let root = matches!(folder, Some("tests" | "benches" | "examples" | "bin"))
-        || matches!(
-            path.rsplit('/').next(),
-            Some("lib.rs" | "main.rs" | "mod.rs")
-        );
-    let mut home = match root {
-        true => beside.to_owned(),
-        false => path.strip_suffix(".rs").unwrap_or(path).to_owned(),
-    };
-    let around = source.inline_modules(line);
-    for (name, line) in &around {
-        home = joined(&home, path_above(source, *line).unwrap_or(name));
-    }
-    match path_above(source, line) {
-        Some(path) if around.is_empty() => vec![joined(beside, path)],
-        Some(path) => vec![joined(&home, path)],
-        None => vec![
-            joined(&home, &format!("{name}.rs")),
-            joined(&home, &format!("{name}/mod.rs")),
-        ],
-    }
-}
-
-/// What a `#[path = ".."]` among the attributes above `line` says.
-fn path_above(source: &Source, line: u32) -> Option<&str> {
-    const MAX_ABOVE: u32 = 12;
-    for above in (line.saturating_sub(MAX_ABOVE).max(1)..line).rev() {
-        let written = source.line(above).trim();
-        if let Some(path) = path_value(written) {
-            return Some(path);
-        }
-        // Another item ends this one's attributes.
-        if written.ends_with([';', '}', '{']) || written.is_empty() {
-            break;
-        }
-    }
-    None
-}
-
-/// `x` of `#[path = "x"]`, alone or inside a `cfg_attr`.
-fn path_value(line: &str) -> Option<&str> {
-    if !line.starts_with("#[") {
-        return None;
-    }
-    let at = find_word(line, "path")?;
-    let value = line.get(at + 4..)?.trim_start().strip_prefix('=')?;
-    let value = value.trim_start().strip_prefix('"')?;
-    value.split('"').next()
-}
-
-pub(super) fn joined(folder: &str, path: &str) -> String {
-    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
-    for part in path.split(['/', '\\']) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    parts.join("/")
-}
-
-/// The module tables of a Rust file: its `mod` declarations, whichever way
-/// each names its file.
-pub(super) fn declared(
-    snapshot: &ReadSnapshot<'_>,
-    source: &Source,
-    placed: impl Iterator<Item = (String, Option<i64>)>,
-) -> Result<HashMap<String, Vec<i64>>> {
-    let mut out: HashMap<String, Vec<i64>> = HashMap::new();
-    let mut lines = None;
-    for (name, file) in placed {
-        let files = out.entry(name.clone()).or_default();
-        files.extend(file);
-        let lines = lines.get_or_insert_with(|| declaring(source));
-        let lines = lines.get(name.as_str()).map_or(&[][..], Vec::as_slice);
-        // The index keeps one row for a name several inline modules declare.
-        if file.is_some() && lines.len() < 2 {
-            continue;
-        }
-        for path in lines.iter().flat_map(|line| homes(source, &name, *line)) {
-            let found: Option<i64> = snapshot
-                .connection()
-                .prepare_cached("SELECT id FROM files WHERE path=?1")?
-                .query_row([path], |row| row.get(0))
-                .optional()?;
-            files.extend(found.filter(|found| !files.contains(found)));
-        }
-    }
-    Ok(out)
-}
-
-impl Imports {
-    /// Whether one of this file's modules is `file`.
-    fn mounts(&self, file: i64) -> bool {
-        self.mods.values().any(|files| files.contains(&file))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_mounted_module_is_found_beside_the_file_that_mounts_it() {
-        assert_eq!(
-            path_value("#[path = \"../rebind/mail.rs\"]"),
-            Some("../rebind/mail.rs")
-        );
-        assert_eq!(
-            path_value("#[cfg_attr(unix, path = \"unix.rs\")]"),
-            Some("unix.rs")
-        );
-        assert_eq!(path_value("#[doc = \"path\"]"), None);
-        assert_eq!(
-            joined("crates/core/src/ops", "../rebind/mail.rs"),
-            "crates/core/src/rebind/mail.rs"
-        );
-        assert_eq!(joined("", "./a/b.rs"), "a/b.rs");
-    }
+    source.inline_modules(source.line_of(at))
 }

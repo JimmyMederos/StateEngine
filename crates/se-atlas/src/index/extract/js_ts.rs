@@ -1,6 +1,8 @@
 //! JavaScript and TypeScript outline rules: functions, classes and members,
 //! interfaces, type aliases, enums, namespaces, and arrow functions bound to
 //! `const`/`let`/`var`.
+pub(crate) mod projects;
+mod settings;
 pub(super) mod type_args;
 
 use super::outline::{Decl, Scope, SymbolKind, ident, keyword, skip_group};

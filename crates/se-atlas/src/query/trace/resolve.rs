@@ -11,7 +11,6 @@ use super::{
     defs::{Def, Defs, Owner},
     imports::{Bound, Imports},
     modules::Modules,
-    packages::Packages,
     site::{Form, How, Site, qualifiers},
     source::{Source, Sources, runs},
     text::byte_at,
@@ -89,7 +88,6 @@ pub(super) struct Code<'a> {
     pub defs: Defs<'a>,
     pub(super) snapshot: &'a ReadSnapshot<'a>,
     pub(super) modules: Modules,
-    pub(super) packages: Packages,
     imports: HashMap<i64, Option<Rc<Imports>>>,
     pub(super) passed_on: HashMap<(i64, String), Rc<[Rc<Def>]>>,
     traits: HashMap<String, Rc<HashSet<String>>>,
@@ -112,7 +110,6 @@ impl<'a> Code<'a> {
             defs: Defs::new(snapshot),
             snapshot,
             modules: Modules::default(),
-            packages: Packages::default(),
             imports: HashMap::new(),
             passed_on: HashMap::new(),
             traits: HashMap::new(),
@@ -206,11 +203,7 @@ impl<'a> Code<'a> {
             return Ok(known.clone());
         }
         let table = match self.sources.get(file)? {
-            Some(source) => {
-                let snapshot = self.snapshot;
-                let place = |spelling: &str| self.package_file(&source.path, spelling);
-                Some(Rc::new(Imports::read(snapshot, &source, place)?))
-            }
+            Some(source) => Some(Rc::new(Imports::read(self.snapshot, &source)?)),
             None => None,
         };
         self.imports.insert(file, table.clone());

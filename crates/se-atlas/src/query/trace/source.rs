@@ -232,11 +232,6 @@ impl Source {
             .filter_map(|&(start, end)| Some((start, text.masked.get(start..end)?)))
     }
 
-    /// The text as it is on disk.
-    pub fn raw(&self) -> &str {
-        &self.text.raw
-    }
-
     /// Whether the file holds a `mod name { .. }` or `namespace` block.
     pub fn has_inline(&self, name: &str) -> bool {
         self.symbols.iter().any(|symbol| {
@@ -246,20 +241,13 @@ impl Source {
         })
     }
 
-    /// The inline `mod name { .. }` blocks around `line`, outermost first,
-    /// each with the line it starts on.
-    pub fn inline_modules(&self, line: u32) -> Vec<(&str, u32)> {
-        let mut around: Vec<_> = self
-            .symbols
-            .iter()
-            .filter(|symbol| symbol.kind == SymbolKind::Module)
-            .filter(|symbol| symbol.end_line > symbol.line && symbol.spans(line))
-            .collect();
-        around.sort_by_key(|symbol| std::cmp::Reverse(symbol.end_line - symbol.line));
-        let named = around
-            .iter()
-            .map(|symbol| (symbol.name.as_str(), symbol.line));
-        named.collect()
+    /// How many inline `mod name { .. }` blocks stand around `line`.
+    pub fn inline_modules(&self, line: u32) -> usize {
+        let modules = self.symbols.iter().filter(|symbol| {
+            let inline = symbol.kind == SymbolKind::Module && symbol.end_line > symbol.line;
+            inline && symbol.spans(line)
+        });
+        modules.count()
     }
 
     pub fn symbol(&self, id: i64) -> Option<&FileSymbol> {
