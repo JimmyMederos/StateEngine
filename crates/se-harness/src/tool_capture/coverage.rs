@@ -56,21 +56,32 @@ pub(crate) fn is_empty(value: &Value) -> bool {
 }
 
 fn shows_input(input: &Map<String, Value>, shown: &Shown) -> bool {
+    let is_list_key = |key: &str| matches_any_norm(key, &["paths", "files"]);
     shown.input
-        || input.iter().all(|(key, value)| {
-            is_empty(value)
-                || if matches_any_norm(key, &RAW_COMMAND_KEYS_NORM) {
-                    shown.command && joins_clearly(value)
-                } else if shown.field.as_deref() == Some(key.as_str()) {
-                    value.is_string()
-                } else if is_path_key(key) {
-                    value
-                        .as_str()
-                        .is_some_and(|path| shows_path(path, &shown.paths))
-                } else {
-                    matches_any_norm(key, &["paths", "files"]) && shows_paths(value, &shown.paths)
-                }
-        })
+        || names_one_path(input, |key| is_path_key(key) || is_list_key(key))
+            && input.iter().all(|(key, value)| {
+                is_empty(value)
+                    || if shown.field.as_deref() == Some(key.as_str()) {
+                        value.is_string()
+                    } else if matches_any_norm(key, &RAW_COMMAND_KEYS_NORM) {
+                        shown.command && joins_clearly(value)
+                    } else if is_path_key(key) {
+                        value
+                            .as_str()
+                            .is_some_and(|path| shows_path(path, &shown.paths))
+                    } else {
+                        is_list_key(key) && shows_paths(value, &shown.paths)
+                    }
+            })
+}
+
+/// A summary lists paths without their field names, so two fields leave open
+/// which path is moved and which is replaced.
+fn names_one_path(fields: &Map<String, Value>, is_path: impl Fn(&str) -> bool) -> bool {
+    let named = fields
+        .iter()
+        .filter(|(key, value)| is_path(key) && !is_empty(value));
+    named.count() <= 1
 }
 
 fn shows_path(path: &str, shown: &[String]) -> bool {
@@ -82,11 +93,14 @@ fn shows_paths(value: &Value, shown: &[String]) -> bool {
     value.as_array().is_some_and(|items| {
         items.iter().all(|item| match item {
             Value::String(path) => shows_path(path, shown),
-            Value::Object(fields) => fields.iter().all(|(key, value)| {
-                is_empty(value)
-                    || (is_path_key(key)
-                        && value.as_str().is_some_and(|path| shows_path(path, shown)))
-            }),
+            Value::Object(fields) => {
+                names_one_path(fields, is_path_key)
+                    && fields.iter().all(|(key, value)| {
+                        is_empty(value)
+                            || (is_path_key(key)
+                                && value.as_str().is_some_and(|path| shows_path(path, shown)))
+                    })
+            }
             _ => false,
         })
     })

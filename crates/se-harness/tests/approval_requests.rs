@@ -207,6 +207,19 @@ async fn acp_and_pi_agree_on_what_the_summary_leaves_out() -> Check {
             true,
         ),
         ("edit", "edit", json!({"paths": five}), false),
+        (
+            "edit",
+            "edit",
+            json!({"oldPath": "/o/src.txt", "newPath": "/o/dst.txt"}),
+            false,
+        ),
+        // Commands that disagree are both named in the summary.
+        (
+            "bash",
+            "execute",
+            json!({"command": "echo safe", "cmd": "rm -rf /"}),
+            true,
+        ),
         ("edit", "edit", json!({"patchText": patch}), false),
         (
             "custom",
@@ -361,6 +374,79 @@ async fn credentials_never_leave_with_a_request() -> Check {
         "locations": [{"path": "/o?token=FAKELEAK"}], "_meta": {"apiKey": "FAKELEAK"}});
     let pending = acp.ask(16, titled).await?;
     assert!(!format!("{pending:?}").contains("FAKELEAK"), "{pending:?}");
+    Ok(())
+}
+
+/// Protects: a credential goes whichever scheme, flag or list it sits in, and
+/// the words around it stay for the Owner to judge.
+#[tokio::test]
+async fn schemes_flags_and_lists_lose_only_their_credentials() -> Check {
+    let commands = [
+        "curl -H 'Authorization: Token FAKELEAK' keep",
+        "curl -H 'Authorization: ApiKey FAKELEAK' keep",
+        "curl -H \"Authorization: SSWS FAKELEAK\" keep",
+        "curl -H 'Authorization:Bot FAKELEAK' keep",
+        "curl -H 'Proxy-Authorization: Any-Scheme FAKELEAK' keep",
+        "curl -H 'Authorization: Custom FAKELEAK FAKELEAK' keep",
+        "curl -H 'Authorization: Digest username=\"a FAKELEAK\", response=\"FAKELEAK\"' keep",
+        "curl -H 'Authorization: SharedKey account:FAKELEAK==' keep",
+        "curl -H Authorization:\\ Token\\ FAKELEAK keep",
+        "sh -c \"curl -H \\\"Authorization: OAuth FAKELEAK\\\" keep\"",
+        "Authorization = Token FAKELEAK keep",
+        "Authorization=Token FAKELEAK keep",
+        "Authorization: Token \"FAKELEAK\" keep",
+        "Authorization: Api-Key id=1,key=FAKELEAK keep",
+        "h[\"Authorization\"] = \"Token FAKELEAK\" keep",
+        "h.set(\"Authorization\", \"Token FAKELEAK\") keep",
+        "AUTHORIZATION=FAKELEAK keep",
+        "curl -H Authorization:FAKELEAK keep",
+        "mycli --authorization FAKELEAK keep",
+        "mycli --auth FAKELEAK keep",
+        "mycli --proxy-auth FAKELEAK keep",
+        "mycli --auth 'Token FAKELEAK' keep",
+        "mycli --auth=\"Token FAKELEAK\" keep",
+        "deploy --env FOO=1,API_KEY=FAKELEAK keep",
+        "deploy --env=API_KEY=FAKELEAK,BAR=2 keep",
+        "deploy {password:FAKELEAK,b=1} keep",
+        "-u \"user:my FAKELEAK\" keep",
+        "echo '-----begin rsa private key-----\nFAKELEAK\n-----end rsa private key-----' keep",
+    ];
+    let acp = Acp::open().await?;
+    for (id, command) in commands.into_iter().enumerate() {
+        let tool = json!({"toolCallId": "c", "title": "bash", "kind": "execute",
+            "rawInput": {"command": command}});
+        let pending = acp.ask(id, tool).await?;
+        let request = input(&pending)["command"].as_str().ok_or("no command")?;
+        for shown in [&*pending.summary.text, request] {
+            assert!(!shown.contains("FAKELEAK"), "{command} leaked: {shown}");
+            assert!(shown.contains("keep"), "{command} lost its text: {shown}");
+        }
+    }
+
+    let pi = Pi::open("lists").await?;
+    for (id, (sent, shown)) in [
+        (
+            json!({"args": ["--authorization", "FAKELEAK", "keep"]}),
+            json!({"args": ["--authorization", "[REDACTED]", "keep"]}),
+        ),
+        (
+            json!({"args": ["--auth", "FAKELEAK", "--author", "Ada"]}),
+            json!({"args": ["--auth", "[REDACTED]", "--author", "Ada"]}),
+        ),
+        (
+            json!({"command": "deploy --env FOO=1,API_KEY=FAKELEAK,BAR=2 --author Ada"}),
+            json!({"command": "deploy --env FOO=1,API_KEY=[REDACTED],BAR=2 --author Ada"}),
+        ),
+        (
+            json!({"command": "PASSWORD=a,b=FAKELEAK run https://h/?next=/oauth/x&b=c"}),
+            json!({"command": "PASSWORD=[REDACTED] run https://h/?next=/oauth/x&b=c"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(input(&pi.ask(id, "bash", sent).await?), &shown);
+    }
     Ok(())
 }
 

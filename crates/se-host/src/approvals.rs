@@ -15,6 +15,8 @@ const MAX_LIST_BYTES: usize = 224 * 1024;
 /// Approvals on one agent row past this many bytes keep only short summaries.
 const MAX_ROW_BYTES: usize = 16 * 1024;
 const SHORT_SUMMARY_BYTES: usize = 160;
+/// What a request adds to its approval besides its own JSON.
+const REQUEST_FIELD_BYTES: usize = "\"request\":,".len();
 
 fn encoded_len(value: &impl serde::Serialize) -> Result<usize> {
     serde_json::to_vec(value)
@@ -27,11 +29,17 @@ fn encoded_len(value: &impl serde::Serialize) -> Result<usize> {
 pub(crate) fn bounded_list(approvals: Vec<PendingApprovalView>) -> Result<ToolApprovalListOutput> {
     let total = approvals.len();
     let mut listed = Vec::new();
-    let mut used = 0;
+    let mut used = encoded_len(&ToolApprovalListOutput {
+        approvals: Vec::new(),
+        omitted_requests: u64::MAX,
+        omitted_approvals: u64::MAX,
+    })?;
+    let held_back = MAX_REQUEST_BYTES + REQUEST_FIELD_BYTES;
     for mut view in approvals {
         let request = view.request.take();
-        let size = encoded_len(&view)? + 1;
-        if used + size > MAX_LIST_BYTES - MAX_REQUEST_BYTES {
+        // A comma, and one more byte should `request_complete` turn false below.
+        let size = encoded_len(&view)? + 2;
+        if !listed.is_empty() && used + size > MAX_LIST_BYTES - held_back {
             break;
         }
         used += size;
@@ -42,7 +50,7 @@ pub(crate) fn bounded_list(approvals: Vec<PendingApprovalView>) -> Result<ToolAp
     let mut out = Vec::with_capacity(listed.len());
     for (mut view, request) in listed {
         if let Some(request) = request {
-            let size = encoded_len(&request)? + "\"request\":,".len();
+            let size = encoded_len(&request)? + REQUEST_FIELD_BYTES;
             if used + size <= MAX_LIST_BYTES {
                 used += size;
                 view.request = Some(request);
@@ -404,6 +412,41 @@ mod tests {
                 out.omitted_requests + out.omitted_approvals == 0,
                 count == 3
             );
+        }
+        Ok(())
+    }
+
+    /// Protects: the oldest approval keeps the largest request allowed however
+    /// full the rest of the list is, and the reply still honors its limit.
+    #[test]
+    fn a_list_filled_to_its_limit_still_carries_the_oldest_request() -> Result<()> {
+        let (registry, ..) = waiting(300, &"s".repeat(1024), 1000)?;
+        let mut views = registry.list(None, None)?;
+        let sized = |bytes: usize| se_core::ops::RedactedToolRequest {
+            raw_input: Some(serde_json::json!("x".repeat(bytes))),
+            ..Default::default()
+        };
+        let largest = sized(MAX_REQUEST_BYTES - encoded_len(&sized(0))?);
+        assert_eq!(encoded_len(&largest)?, MAX_REQUEST_BYTES);
+        views[0].request = Some(largest);
+
+        let row = encoded_len(&views[1].compact())? + 1;
+        let limit = MAX_LIST_BYTES - MAX_REQUEST_BYTES;
+        views.truncate(limit / row);
+        let spare = limit - views.len() * row;
+        // Walk the listed rows across the sizes just under the limit, in steps
+        // smaller than the bytes a request's own field name takes.
+        for slack in (0..256).step_by(REQUEST_FIELD_BYTES - 1) {
+            let mut views = views.clone();
+            let summary = &mut views[1].summary;
+            if slack <= spare {
+                summary.push_str(&"s".repeat(spare - slack));
+            } else {
+                summary.truncate(summary.len() - (slack - spare));
+            }
+            let out = bounded_list(views)?;
+            assert!(out.approvals[0].request.is_some(), "slack {slack}");
+            assert!(encoded_len(&out)? <= MAX_LIST_BYTES, "slack {slack}");
         }
         Ok(())
     }

@@ -360,7 +360,7 @@ fn base_label(kind: Option<&str>, label: Option<&str>) -> String {
 }
 
 impl Shown {
-    fn field(key: &str) -> Self {
+    pub(crate) fn field(key: &str) -> Self {
         Self {
             field: Some(key.to_owned()),
             ..Self::default()

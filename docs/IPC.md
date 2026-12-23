@@ -406,7 +406,7 @@ The output schema is `se.approval-list/v1`:
 ```
 
 - `approvals` runs oldest first.
-- `summary` is one line of at most 1,024 bytes. `summary_complete` is `true` only when that line shows every non-empty field of the request whole. It is `false` when a value was shortened, a list was capped, line breaks were folded, or a field such as the working folder, a title or an edit's text is not in the line. When it is `false`, show the user `request` before asking for a decision.
+- `summary` is one line of at most 1,024 bytes. `summary_complete` is `true` only when that line shows every non-empty field of the request whole. It is `false` when a value was shortened, a list was capped, line breaks were folded, two fields name paths the line does not label, or a field such as the working folder, a title or an edit's text is not in the line. When it is `false`, show the user `request` before asking for a decision.
 - `request` holds what the harness sent. Empty fields are omitted.
   - `title`, `kind`, `name`: the harness's own labels.
   - `cwd`: the working folder the request names. Absent when it names none.

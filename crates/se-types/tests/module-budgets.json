@@ -4,11 +4,11 @@
   "default_crate_lines": 40000,
   "default_directory_lines": 2000,
   "crates": {
-    "se-host": 72149,
+    "se-host": 72190,
     "se-core": 34283,
     "se-store": 36490,
     "se": 30281,
-    "se-harness": 38899,
+    "se-harness": 39063,
     "se-native-proc": 18300,
     "se-state-files": 10927,
     "se-remote-host": 10520,
@@ -38,7 +38,7 @@
     "crates/se-host/src/runtime": 22981,
     "crates/se-host/src/process": 21507,
     "crates/se/src/route": 13410,
-    "crates/se-harness/src/harness": 15436,
+    "crates/se-harness/src/harness": 15503,
     "crates/se-state-files/src/state_files": 10136,
     "crates/se-native-proc/src/platform": 7326,
     "crates/se-store/src/read": 6625,
@@ -95,7 +95,7 @@
     "crates/se-remote-host/src/listener": 1241,
     "crates/se-harness/src/process_io": 1219,
     "crates/se-store/src/transaction": 1171,
-    "crates/se-harness/src/harness/claude_harness": 1293,
+    "crates/se-harness/src/harness/claude_harness": 1360,
     "crates/se-custody/src/checkpoint": 1129,
     "crates/se/src/installer": 1127,
     "crates/se-proc/src/runtime/launch_stop": 1079,
@@ -164,7 +164,7 @@
     "crates/se-atlas-host/src/atlas_hooks": 913,
     "crates/se-host/src/remote/client": 342,
     "crates/se-host/src/process/status": 339,
-    "crates/se-harness/src/tool_capture": 3114,
+    "crates/se-harness/src/tool_capture": 3211,
     "crates/se-harness/src/pi_rpc": 3740
   }
 }
