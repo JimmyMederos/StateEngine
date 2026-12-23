@@ -296,3 +296,44 @@ fn a_spent_deadline_says_so() -> TestResult {
     assert!(outcome.deadline_reached && outcome.omitted_at_least);
     Ok(())
 }
+
+#[test]
+fn a_type_answers_for_its_members_and_a_macro_for_what_it_makes() -> TestResult {
+    let repo = TestRepo::build(
+        "ideas-members",
+        &[
+            (
+                "src/ids.rs",
+                "macro_rules! opaque_id {\n    ($name:ident) => { pub struct $name(String); };\n}\n\
+                 macro_rules! show {\n    ($name:ident) => { impl Display for $name {} };\n}\n\
+                 // Names one refund the customer asked for.\nopaque_id!(RefundTicket);\n\
+                 // Prints one refund the customer asked for.\nshow!(RefundTicket);\n",
+            ),
+            (
+                "src/refund.rs",
+                "/// How a customer refund ends.\npub enum RefundOutcome {\n    \
+                 /// The customer refund was rejected.\n    CustomerRefundRejected,\n}\n\
+                 pub struct Refund {\n    /// Whether the customer refund was rejected.\n    \
+                 pub customer_refund_rejected: bool,\n}\n",
+            ),
+        ],
+    )?;
+    let mut request = request("customer refund rejected");
+    request.ideas = Ideas::Only;
+    let hits = find(&repo, &request)?;
+    let member = |hit: &&Hit| {
+        hit.symbol_kind
+            .is_some_and(se_atlas::index::extract::SymbolKind::is_member)
+    };
+    assert_eq!(hits.iter().find(member), None);
+    let types: Vec<(String, u32)> = hits.iter().map(place).collect();
+    assert!(
+        types.contains(&("src/refund.rs".into(), 2)),
+        "the enum answers for its value: {types:?}"
+    );
+    request.query = "refund ticket".into();
+    let places: Vec<(String, u32)> = find(&repo, &request)?.iter().map(place).collect();
+    assert!(places.contains(&("src/ids.rs".into(), 8)), "{places:?}");
+    assert!(!places.contains(&("src/ids.rs".into(), 10)), "{places:?}");
+    Ok(())
+}

@@ -116,7 +116,7 @@ fn build(conn: &Connection) -> Result<Map> {
     // when a file declares nothing else, as a crate root often does.
     let mut declared = conn.prepare_cached(
         "SELECT v.tok, s.sig FROM sym s JOIN vocab v ON v.id = s.name
-         WHERE s.file=?1 AND s.parent IS NULL
+         WHERE s.file=?1 AND s.parent IS NULL AND COALESCE(s.accuracy, 0) < 16
          ORDER BY COALESCE(s.kind, -1) IN (?3, ?4, ?5, ?6), s.line, s.id LIMIT ?2",
     )?;
     let grouping = [

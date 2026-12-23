@@ -4,6 +4,7 @@
 //! the candidates instead, which is all a compact answer then needs. A
 //! `section` call answers that section alone.
 use super::blocks::{apart, blocks_of, homes_of};
+use super::members;
 use crate::service::{
     RecordCheck, Root,
     wire::{file_id, kind, size, span, unknown},
@@ -213,16 +214,24 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
             _ => None,
         };
         let mut lines = BODY_LINES;
+        let shown = InspectCandidate {
+            lines: members::shown_lines(symbol),
+            ..candidate.clone()
+        };
+        let (mut also, also_total) = members::also(engine, symbols);
         loop {
             let body = source
                 .as_ref()
-                .and_then(|source| body(source, &candidate, room, lines));
+                .and_then(|source| body(source, &shown, room, lines));
             let focus = InspectFocus::Definition(Box::new(InspectDefinition {
                 candidate: candidate.clone(),
                 body,
+                also: also.clone(),
+                also_total,
             }));
-            // Fewer lines until the JSON fits; without its body it must.
-            if !json || lines == 0 || size(&focus) <= room {
+            // Fewer lines until the JSON fits, then fewer namesakes; without
+            // either it must.
+            if !json || size(&focus) <= room || (lines == 0 && also.pop().is_none()) {
                 return Some(focus);
             }
             lines /= 2;
@@ -232,10 +241,15 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
     let mut items = choices(engine, symbols, &homes, input);
     let mut capped = *capped || items.len() > most;
     items.truncate(most);
+    let (also, also_total, members) = members::beside(engine, symbols);
+    let left = most.saturating_sub(items.len());
+    capped |= also_total as usize > also.len().min(left);
+    items.extend(also.into_iter().take(left));
     loop {
         let focus = InspectFocus::Candidates {
             items: items.clone(),
             capped,
+            members,
         };
         // The last candidates go until the JSON fits.
         if !json || items.is_empty() || size(&focus) <= room {
@@ -273,6 +287,10 @@ fn choices(
             item.apart = apart(*home);
             // Not knowing its container leaves the choice as it was.
             item.container = engine.enclosing(&symbol.file.path, item.lines.0).ok()?;
+            if item.container.is_some() {
+                // Its container already names a member's type.
+                item.sig = symbol.sig.as_deref().map(bounded);
+            }
             let own = item.apart.is_none();
             item.uses = uses.get(&symbol.file.path).copied().filter(|_| own);
             let member = symbol
@@ -360,23 +378,24 @@ fn primary(symbols: &[SymbolRef], homes: &[Home]) -> Option<usize> {
     rest.all(|home| home == Home::Of(own)).then_some(own)
 }
 
-fn candidate(symbol: &SymbolRef) -> Option<InspectCandidate> {
+pub(super) fn candidate(symbol: &SymbolRef) -> Option<InspectCandidate> {
     let first = symbol.line.max(1);
     Some(InspectCandidate {
         name: symbol.name.clone(),
         kind: symbol.kind.map(kind),
         path: RelativePath::new(symbol.file.path.clone()).ok()?,
         lines: (first, symbol.end_line.max(first)),
-        sig: symbol.sig.as_deref().map(|sig| {
-            let end = sig.floor_char_boundary(SIG_BYTES);
-            sig[..end].to_owned()
-        }),
+        sig: members::signature(symbol).as_deref().map(bounded),
         container: None,
         uses: None,
         blocks: Vec::new(),
         more_blocks: 0,
         apart: None,
     })
+}
+
+fn bounded(sig: &str) -> String {
+    sig[..sig.floor_char_boundary(SIG_BYTES)].to_owned()
 }
 
 /// The defining file read live through custody, only while it is the very

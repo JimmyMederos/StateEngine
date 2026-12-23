@@ -2,6 +2,7 @@
 use crate::index::{
     Result,
     extract::{
+        SymbolKind,
         declared::{display_name, file_module_segments, norm_segment},
         go,
         reexport::{ReexportSpec, is_rust_module_reexport, rust_module_stem},
@@ -448,25 +449,56 @@ pub(super) fn initial_bindings(
             out.push(binding);
         }
     }
-    let mut parents = snapshot.connection().prepare_cached(
-        "SELECT DISTINCT p.sig, pv.tok
+    for container in containers(snapshot, target, symbol, &lower)? {
+        let binding = ExportedBinding::MemberOf {
+            container,
+            member: symbol.to_owned(),
+        };
+        if !out.contains(&binding) {
+            out.push(binding);
+        }
+    }
+    Ok(out)
+}
+
+/// The types in `target` that hold a symbol spelled `symbol`. A field or enum
+/// value that shares a declaration's exact name is not what an answer about
+/// the declaration follows, and `Absent` is not `absent`.
+fn containers(
+    snapshot: &ReadSnapshot<'_>,
+    target: i64,
+    symbol: &str,
+    lower: &str,
+) -> Result<Vec<String>> {
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT s.kind, s.sig, p.sig, pv.tok
          FROM sym s JOIN vocab v ON v.id = s.name
-         JOIN sym p ON p.id = s.parent JOIN vocab pv ON pv.id = p.name
+         LEFT JOIN sym p ON p.id = s.parent LEFT JOIN vocab pv ON pv.id = p.name
          WHERE s.file = ?1 AND v.tok = ?2",
     )?;
-    for row in parents.query_map(rusqlite::params![target, lower], |row| {
-        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
-    })? {
-        let (sig, parent_lower) = row?;
-        let container = display_name(sig.as_deref(), &parent_lower);
-        if !container.is_empty() && container != symbol {
-            let binding = ExportedBinding::MemberOf {
-                container,
-                member: symbol.to_owned(),
-            };
-            if !out.contains(&binding) {
-                out.push(binding);
-            }
+    let rows = select.query_map(rusqlite::params![target, lower], |row| {
+        let kind = row.get::<_, Option<i64>>(0)?;
+        let sig: Option<String> = row.get(1)?;
+        let parent_sig: Option<String> = row.get(2)?;
+        let parent: Option<String> = row.get(3)?;
+        let member = kind
+            .and_then(SymbolKind::from_code)
+            .is_some_and(SymbolKind::is_member);
+        let exact = display_name(sig.as_deref(), lower) == symbol;
+        let container = parent.map(|lower| display_name(parent_sig.as_deref(), &lower));
+        Ok((exact, member, container))
+    })?;
+    let mut found: Vec<(bool, bool, Option<String>)> = rows.collect::<rusqlite::Result<_>>()?;
+    if found.iter().any(|(exact, _, _)| *exact) {
+        found.retain(|(exact, _, _)| *exact);
+    }
+    if found.iter().any(|(_, member, _)| !member) {
+        found.retain(|(_, member, _)| !member);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for container in found.into_iter().filter_map(|(_, _, container)| container) {
+        if !container.is_empty() && container != symbol && !out.contains(&container) {
+            out.push(container);
         }
     }
     Ok(out)

@@ -5,6 +5,10 @@ use crate::index::{
     extract::{Grammar, SymbolKind, covers::is_test_path, display_name, find_word, flags},
     store::ReadSnapshot,
 };
+use crate::query::{
+    made::{Judge, settled},
+    target::MEMBER_KINDS,
+};
 use rusqlite::{OptionalExtension, Row};
 use std::{collections::HashMap, rc::Rc};
 
@@ -237,10 +241,11 @@ pub(super) struct Defs<'a> {
     by_id: HashMap<i64, Rc<Def>>,
     by_name: HashMap<String, Rc<[Rc<Def>]>>,
     paths: HashMap<i64, Rc<str>>,
+    judge: Judge,
 }
 
 const COLUMNS: &str = "SELECT s.id, s.file, s.key, v.tok, s.sig, s.kind, s.line, s.end_line,
-    s.exported, s.parent, pv.tok, p.sig, p.kind, f.path, f.flags
+    s.exported, s.parent, pv.tok, p.sig, p.kind, f.path, f.flags, s.accuracy
     FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file
     LEFT JOIN sym p ON p.id = s.parent LEFT JOIN vocab pv ON pv.id = p.name";
 
@@ -251,6 +256,7 @@ impl<'a> Defs<'a> {
             by_id: HashMap::new(),
             by_name: HashMap::new(),
             paths: HashMap::new(),
+            judge: Judge::default(),
         }
     }
 
@@ -267,24 +273,39 @@ impl<'a> Defs<'a> {
         Ok(self.keep(def))
     }
 
-    /// Every declaration spelled exactly `name`, by path then line.
+    /// Every declaration spelled exactly `name`, by path then line. A name
+    /// passed to a macro is one only if the macro declares it.
     pub fn named(&mut self, name: &str) -> Result<Rc<[Rc<Def>]>> {
         if let Some(known) = self.by_name.get(name) {
             return Ok(Rc::clone(known));
         }
         let mut found = Vec::new();
         if let Some(token) = self.snapshot.token_id(&name.to_lowercase())? {
-            let sql = format!("{COLUMNS} WHERE s.name=?1 ORDER BY f.path, s.line, s.id LIMIT ?2");
+            let sql = format!(
+                "{COLUMNS} WHERE s.name=?1 AND COALESCE(s.kind, 0) NOT IN {MEMBER_KINDS}
+                 ORDER BY f.path, s.line, s.id LIMIT ?2"
+            );
             let mut select = self.snapshot.connection().prepare_cached(&sql)?;
-            let rows = select.query_map([token, MAX_NAMED], def_row)?;
+            let rows = select.query_map([token, MAX_NAMED], |row| {
+                Ok((def_row(row)?, row.get::<_, Option<i64>>(15)?))
+            })?;
             for row in rows {
-                let def = row?;
-                let other = def.kind.is_member()
-                    || matches!(
-                        def.kind,
-                        SymbolKind::Impl | SymbolKind::Module | SymbolKind::Namespace
-                    );
-                if def.name == name && !other {
+                let (mut def, accuracy) = row?;
+                let place = matches!(
+                    def.kind,
+                    SymbolKind::Impl | SymbolKind::Module | SymbolKind::Namespace
+                );
+                if def.name != name || place {
+                    continue;
+                }
+                let stored = (def.kind.code(), Some(def.sig.as_str()), accuracy);
+                let conn = self.snapshot.connection();
+                let made = settled(&mut self.judge, conn, &def.path, stored)?;
+                let Some(kind) = made.and_then(SymbolKind::from_code) else {
+                    continue;
+                };
+                def.kind = kind;
+                if !kind.is_member() {
                     found.push(def);
                 }
             }
@@ -298,8 +319,9 @@ impl<'a> Defs<'a> {
     /// that adds to the same type.
     pub fn members(&mut self, of: &Def) -> Result<Vec<Rc<Def>>> {
         let sql = format!(
-            "{COLUMNS} WHERE s.parent=?1 OR s.parent IN (
-               SELECT o.id FROM sym o WHERE o.name=(SELECT name FROM sym WHERE id=?1) AND o.kind=?2)
+            "{COLUMNS} WHERE (s.parent=?1 OR s.parent IN (
+               SELECT o.id FROM sym o WHERE o.name=(SELECT name FROM sym WHERE id=?1) AND o.kind=?2))
+               AND COALESCE(s.accuracy, 0) < 16
              ORDER BY f.path, s.line, s.id"
         );
         let mut select = self.snapshot.connection().prepare_cached(&sql)?;
@@ -314,7 +336,9 @@ impl<'a> Defs<'a> {
 
     /// What in a file runs code, in order.
     pub fn code_of(&mut self, file: i64) -> Result<Vec<Rc<Def>>> {
-        let sql = format!("{COLUMNS} WHERE s.file=?1 ORDER BY s.line, s.id");
+        let sql = format!(
+            "{COLUMNS} WHERE s.file=?1 AND COALESCE(s.accuracy, 0) < 16 ORDER BY s.line, s.id"
+        );
         let mut select = self.snapshot.connection().prepare_cached(&sql)?;
         let rows = select.query_map([file], def_row)?;
         let found: Vec<Def> = rows.collect::<rusqlite::Result<_>>()?;

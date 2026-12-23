@@ -19,14 +19,14 @@ use se_atlas::index::{
 };
 use se_atlas::query::{
     Answer as Found, Target,
-    outline::{Incomplete, OutlineRequest},
+    outline::{Incomplete, Members, OutlineRequest},
 };
 use se_types::code::AtlasText as _;
 use se_types::{
     Read, Result,
     code::{
-        Answer, AtlasTarget, CoverageReason, FileCoverage, IndexSummary, Outline, OutlineQuery,
-        OutlineSymbol, SnapshotFreshness, SymbolId,
+        Answer, AtlasTarget, CoverageReason, FileCoverage, IndexSummary, MemberNames, Outline,
+        OutlineQuery, OutlineSymbol, SnapshotFreshness, SymbolId,
     },
 };
 use std::collections::HashMap;
@@ -126,6 +126,7 @@ fn indexed(conn: &Connection, outline: &se_atlas::query::outline::Outline) -> Re
                 name: entry.name.clone(),
                 kind: kind(entry.kind?),
                 span: span(entry.line, entry.end_line),
+                members: names(&entry.members),
             })
         })
         .collect();
@@ -149,6 +150,13 @@ fn indexed(conn: &Connection, outline: &se_atlas::query::outline::Outline) -> Re
         symbols,
         records: Vec::new(),
         next: None,
+    })
+}
+
+fn names(members: &Members) -> Option<MemberNames> {
+    (members.total > 0).then(|| MemberNames {
+        names: members.names.clone(),
+        total: u32::try_from(members.total).unwrap_or(u32::MAX),
     })
 }
 
@@ -187,11 +195,24 @@ fn live(shared: &Shared, path: &str, limit: usize) -> Result<Live> {
         GuardedRead::Denied | GuardedRead::Refused => return Ok(Live::Refused),
     };
     let extracted = extract::extract(path, &file.bytes, file.prefix_only);
-    let symbols: Vec<OutlineSymbol> = extracted
-        .symbols
-        .iter()
+    let mut held: HashMap<usize, Members> = HashMap::new();
+    let mut listed = Vec::new();
+    for (at, symbol) in extracted.symbols.iter().enumerate() {
+        // What a macro makes is only known from the index's own copy of it.
+        match symbol.parent {
+            Some(parent) if symbol.kind.is_member() => {
+                held.entry(parent).or_default().add(|| symbol.name.clone());
+            }
+            _ if !symbol.only_named_to_a_macro() => listed.push((at, symbol)),
+            _ => {}
+        }
+    }
+    let total = listed.len();
+    let symbols: Vec<OutlineSymbol> = listed
+        .into_iter()
         .take(limit)
-        .map(|symbol| OutlineSymbol {
+        .map(|(at, symbol)| OutlineSymbol {
+            members: held.get(&at).and_then(names),
             id: SymbolId(symbol.key),
             parent: symbol
                 .parent
@@ -223,7 +244,7 @@ fn live(shared: &Shared, path: &str, limit: usize) -> Result<Live> {
     Ok(Live::Outline(Box::new(Outline {
         file: pointer(path, None, Some(extracted.hash), SnapshotFreshness::Current)?,
         language: language(extracted.lang.as_str(), path),
-        complete: matches!(coverage, FileCoverage::Indexed) && extracted.symbols.len() <= limit,
+        complete: matches!(coverage, FileCoverage::Indexed) && total <= limit,
         coverage,
         symbols,
         records: Vec::new(),
