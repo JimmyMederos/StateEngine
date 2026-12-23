@@ -16,6 +16,8 @@ const MAX_FILES: usize = 150;
 const MAX_BYTES: u64 = 6 << 20;
 /// Close spellings taken for a word the index does not hold.
 const TYPO_WORDS: usize = 3;
+/// A stem this short says little about the word it was cut from.
+const SHORT_STEM: usize = 3;
 
 /// A word of the description as the index knows it.
 #[derive(Clone, Debug)]
@@ -207,11 +209,19 @@ impl Counts<'_, '_> {
     /// spellings, and takes the rarity of its rarest kin.
     fn term(&mut self, idea: &Idea, files: usize) -> Result<Option<Term>> {
         let mut stems = idea.stems.clone();
-        let mut own = self.of(&stems[0].0)?.len();
+        let Some((first, _)) = stems.first().cloned() else {
+            return Ok(None);
+        };
+        let mut own = self.of(&first)?.len();
         if self.cut {
             return Ok(None);
         }
-        if own == 0 {
+        // `sesion` is no form of `ses`: a word the index lacks, cut down to a
+        // few letters, is as likely a slip.
+        let slip = first.len() <= SHORT_STEM
+            && idea.word.len() >= first.len() + SHORT_STEM
+            && fuzzy::live_token_id(self.snapshot, &idea.word)?.is_none();
+        if own == 0 || slip {
             for close in fuzzy::resolve(self.snapshot, &idea.word)?
                 .matches
                 .into_iter()
@@ -223,6 +233,8 @@ impl Counts<'_, '_> {
                     stems.push((stem, Kinship::Same));
                 }
             }
+        }
+        if own == 0 {
             let mut rarest = None;
             for (stem, _) in stems.iter().skip(1) {
                 let df = self.of(stem)?.len();

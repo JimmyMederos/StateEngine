@@ -1,1 +1,201 @@
+//! Searching by description: definitions nobody named, ranked behind exact
+//! matches, honest about being guesses, and the same whatever the page.
+mod support;
 
+use se_atlas::search::{Hit, HitField, Ideas, KindFilter, MatchKind, SearchRequest, search};
+use std::time::Duration;
+use support::{TestRepo, TestResult};
+
+const FILES: &[(&str, &str)] = &[
+    (
+        "src/permission.rs",
+        "/// Whether a deletion may go ahead without asking the user.\n\
+         pub fn silently_permitted(change: &Change, policy: &Policy) -> bool {\n\
+         \x20   policy.automatic && change.kind == Kind::Delete\n\
+         }\n\n\
+         pub fn ask_user(prompt: &str) -> Reply {\n\
+         \x20   terminal::question(prompt)\n\
+         }\n",
+    ),
+    (
+        "src/session.rs",
+        "pub struct Session;\n\n\
+         impl Session {\n\
+         \x20   /// Forget the session and leave a tombstone behind.\n\
+         \x20   pub fn delete_session(&mut self) {\n\
+         \x20       self.store.erase(self.id);\n\
+         \x20   }\n\n\
+         \x20   pub fn open(&self) -> File {\n\
+         \x20       // the session file\n\
+         \x20       File::open(self.path)\n\
+         \x20   }\n\
+         }\n",
+    ),
+    (
+        "src/render.rs",
+        "/// Shorten the answer of a child agent to fit one screen.\n\
+         pub fn clip_reply(text: &str, limit: usize) -> &str {\n\
+         \x20   text.get(..limit).unwrap_or(text)\n\
+         }\n\n\
+         pub fn banner() -> &'static str {\n\
+         \x20   \"answer\"\n\
+         }\n\n\
+         pub fn sample_id() -> &'static str {\n\
+         \x20   \"ses_1\"\n\
+         }\n",
+    ),
+    (
+        "tests/render_test.rs",
+        "/// Shorten the answer of a child agent to fit one screen.\n\
+         #[test]\n\
+         fn child_agent_answer_is_truncated() {\n\
+         \x20   assert_eq!(clip_reply(\"abc\", 2), \"ab\");\n\
+         }\n",
+    ),
+    (
+        "tools/report.py",
+        "def fmt_amount(value):\n\
+         \x20   \"\"\"Format a price with two decimals and its currency.\"\"\"\n\
+         \x20   return f\"{value:.2f} USD\"\n",
+    ),
+];
+
+fn request(query: &str) -> SearchRequest {
+    let mut request = SearchRequest::new(query);
+    // The suite may run on a crowded machine; the deadline has its own test.
+    request.deadline = Duration::from_secs(60);
+    request
+}
+
+fn find(repo: &TestRepo, request: &SearchRequest) -> Result<Vec<Hit>, Box<dyn std::error::Error>> {
+    Ok(search(&repo.reader()?, &repo.root, request)?.hits)
+}
+
+fn place(hit: &Hit) -> (String, u32) {
+    (hit.path.clone(), hit.line)
+}
+
+#[test]
+fn a_description_finds_the_definition_nobody_named() -> TestResult {
+    let repo = TestRepo::build("ideas-find", FILES)?;
+    for (query, path, line) in [
+        ("auto approve file removal", "src/permission.rs", 2),
+        ("truncate child agent answer", "src/render.rs", 2),
+        ("how do we format a money amount?", "tools/report.py", 1),
+        ("remove session tombstone", "src/session.rs", 5),
+        ("shortn the anwser of a child", "src/render.rs", 2),
+    ] {
+        let hits = find(&repo, &request(query))?;
+        let first = hits.first().ok_or("no hits")?;
+        assert_eq!(place(first), (path.to_owned(), line), "{query}: {hits:#?}");
+        assert_eq!(first.match_kind, MatchKind::Idea, "{query}");
+        assert_eq!(first.field, HitField::Symbol);
+        assert_eq!(first.words.len(), first.terms_matched);
+        assert!(first.terms_matched <= first.terms);
+    }
+    let hits = find(&repo, &request("auto approve file removal"))?;
+    assert!(
+        hits[0].words.contains(&"removal (deletion)".to_owned()),
+        "a stand-in is shown beside the word it stands for: {:?}",
+        hits[0].words
+    );
+    // `sesion` cut down to `ses` would find only the sample's `ses_1`.
+    let mut slip = request("sesion");
+    slip.ideas = Ideas::Only;
+    let hits = find(&repo, &slip)?;
+    assert!(
+        hits.iter()
+            .any(|hit| hit.path == "src/session.rs" && hit.words == ["sesion (session)"]),
+        "{hits:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_exact_name_leads_and_modes_keep_guesses_apart() -> TestResult {
+    let repo = TestRepo::build("ideas-exact", FILES)?;
+    let hits = find(&repo, &request("delete session"))?;
+    assert_eq!(place(&hits[0]), ("src/session.rs".to_owned(), 5));
+    assert_ne!(hits[0].match_kind, MatchKind::Idea);
+    let mut places: Vec<_> = hits.iter().map(place).collect();
+    places.sort();
+    let shown = places.len();
+    places.dedup();
+    assert_eq!(places.len(), shown, "one place is one hit: {hits:#?}");
+
+    let guess = |hit: &Hit| hit.match_kind == MatchKind::Idea;
+    let mut off = request("auto approve file removal");
+    off.ideas = Ideas::Off;
+    assert!(!find(&repo, &off)?.iter().any(guess));
+    let mut only = request("removal");
+    assert!(!find(&repo, &only)?.iter().any(guess), "one word is a name");
+    only.ideas = Ideas::Only;
+    let related = find(&repo, &only)?;
+    assert!(!related.is_empty() && related.iter().all(guess));
+    let mut lines = request("auto approve file removal");
+    lines.kind = KindFilter::Text;
+    assert!(!find(&repo, &lines)?.iter().any(guess));
+    let quoted = find(&repo, &request("\"auto approve\" file removal"))?;
+    assert!(
+        quoted.is_empty(),
+        "a quoted phrase must be there: {quoted:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn production_code_leads_unless_the_description_asks_for_tests() -> TestResult {
+    let repo = TestRepo::build("ideas-tests", FILES)?;
+    let first = |query: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let hits = find(&repo, &request(query))?;
+        Ok(hits.first().ok_or("no hits")?.path.clone())
+    };
+    assert_eq!(first("shorten child agent answer")?, "src/render.rs");
+    assert_eq!(
+        first("test that a child agent answer is truncated")?,
+        "tests/render_test.rs"
+    );
+    Ok(())
+}
+
+#[test]
+fn pages_are_cut_from_one_list() -> TestResult {
+    let repo = TestRepo::build("ideas-pages", FILES)?;
+    let mut request = request("session file answer");
+    let whole = find(&repo, &request)?;
+    assert!(whole.len() > 3, "{whole:#?}");
+    for limit in 1..whole.len() {
+        request.limit = limit;
+        let outcome = search(&repo.reader()?, &repo.root, &request)?;
+        assert_eq!(outcome.hits, whole[..limit]);
+        assert_eq!(outcome.omitted, whole.len() - limit);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_definition_is_never_described_by_other_code() -> TestResult {
+    let repo = TestRepo::build("ideas-moved", FILES)?;
+    let padding = "// spacing\n".repeat(30);
+    repo.repo
+        .write("src/render.rs", &format!("{padding}{}", FILES[2].1))?;
+    let hits = find(&repo, &request("shorten child agent answer"))?;
+    assert!(
+        !hits
+            .iter()
+            .any(|hit| hit.match_kind == MatchKind::Idea && hit.path == "src/render.rs"),
+        "{hits:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_spent_deadline_says_so() -> TestResult {
+    let repo = TestRepo::build("ideas-deadline", FILES)?;
+    let mut request = request("auto approve file removal");
+    request.deadline = Duration::ZERO;
+    let outcome = search(&repo.reader()?, &repo.root, &request)?;
+    assert!(outcome.hits.iter().all(|h| h.match_kind != MatchKind::Idea));
+    assert!(outcome.deadline_reached && outcome.omitted_at_least);
+    Ok(())
+}
