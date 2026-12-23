@@ -224,7 +224,7 @@ impl Counts<'_, '_> {
                 }
             }
             let mut rarest = None;
-            for (stem, _) in &stems[1..] {
+            for (stem, _) in stems.iter().skip(1) {
                 let df = self.of(stem)?.len();
                 if df > 0 && rarest.is_none_or(|known| df < known) {
                     rarest = Some(df);

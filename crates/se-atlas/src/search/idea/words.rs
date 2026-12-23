@@ -242,7 +242,9 @@ fn strip_ending(w: &mut String) {
 fn undouble(w: &str) -> &str {
     let bytes = w.as_bytes();
     match bytes {
-        [.., a, b] if bytes.len() > 3 && a == b && b"bdgklmnprt".contains(b) => &w[..w.len() - 1],
+        [.., a, b] if bytes.len() > 3 && a == b && b"bdgklmnprt".contains(b) => {
+            w.get(..w.len() - 1).unwrap_or(w)
+        }
         _ => w,
     }
 }

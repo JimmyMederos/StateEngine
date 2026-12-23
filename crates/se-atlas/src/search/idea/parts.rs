@@ -276,8 +276,9 @@ impl<'t> Page<'t> {
         });
         let name = path.rsplit('/').next().unwrap_or(path);
         let extension = name.rfind('.').map_or(0, |dot| name.len() - dot);
+        let stem = path.get(..path.len() - extension).unwrap_or(path);
         let mut folders = Vec::new();
-        each_word(&path[..path.len() - extension], |_, word| {
+        each_word(stem, |_, word| {
             folders.push(dictionary.place(word, meanings));
         });
         Self {
@@ -350,7 +351,7 @@ impl<'t> Page<'t> {
         let bytes = header.unwrap_or("").as_bytes();
         let mut depth = 0usize;
         for (at, byte) in bytes.iter().enumerate() {
-            let rest = &bytes[at + 1..];
+            let rest = bytes.get(at + 1..).unwrap_or(&[]);
             let ends_line = || {
                 let next = rest.iter().find(|b| !matches!(b, b' ' | b'\t' | b'\r'));
                 next.is_none_or(|b| *b == b'\n')
@@ -445,7 +446,10 @@ impl<'t> Page<'t> {
             *signature = signature.saturating_sub(name_length);
         }
         let from = self.marks.partition_point(|mark| mark.at < above);
-        for mark in self.marks[from..].iter().take_while(|mark| mark.at < end) {
+        for mark in self.marks.iter().skip(from) {
+            if mark.at >= end {
+                break;
+            }
             let part = match mark.layer {
                 Layer::Comment if mark.at < start => Part::Doc,
                 Layer::Code | Layer::Text if mark.at < start => continue,
@@ -487,17 +491,19 @@ pub(super) fn each_word<'t>(text: &'t str, mut on_word: impl FnMut(usize, &'t st
             at = each_wide_word(text, start, &mut on_word);
             continue;
         }
-        let run = &bytes[start..at];
-        let mut from = 0;
-        for next in 1..run.len() {
-            let following = run.get(next + 1).map(|byte| char::from(*byte));
-            if tokens::boundary(char::from(run[next - 1]), char::from(run[next]), following) {
-                on_word(start + from, &text[start + from..start + next]);
+        let run = bytes.get(start..at).unwrap_or(&[]);
+        let mut from = start;
+        for (next, pair) in (start + 1..).zip(run.windows(2)) {
+            let &[before, here] = pair else { continue };
+            let following = bytes.get(next + 1..at).and_then(<[u8]>::first);
+            let following = following.map(|byte| char::from(*byte));
+            if tokens::boundary(char::from(before), char::from(here), following) {
+                on_word(from, text.get(from..next).unwrap_or(""));
                 from = next;
             }
         }
-        if from < run.len() {
-            on_word(start + from, &text[start + from..at]);
+        if from < at {
+            on_word(from, text.get(from..at).unwrap_or(""));
         }
         at += usize::from(at == start || at < bytes.len());
     }
@@ -510,16 +516,17 @@ fn each_wide_word<'t>(
     start: usize,
     on_word: &mut impl FnMut(usize, &'t str),
 ) -> usize {
-    let rest = &text[start..];
+    let rest = text.get(start..).unwrap_or("");
     let end = rest
         .find(|c: char| !c.is_alphanumeric())
         .unwrap_or(rest.len());
+    let (run, after) = rest.split_at(end);
     let mut at = start;
-    for part in tokens::split_parts(&rest[..end]) {
+    for part in tokens::split_parts(run) {
         on_word(at, part);
         at += part.len();
     }
-    let skipped = rest[end..].chars().next().map_or(0, char::len_utf8);
+    let skipped = after.chars().next().map_or(0, char::len_utf8);
     start + end + skipped
 }
 

@@ -129,6 +129,8 @@ fn explain_summary(value: &SearchResults) -> String {
         && matches!(value.mode, SearchMode::Broad | SearchMode::Related)
     {
         "near-match spelling suggestions (did you mean)"
+    } else if items.iter().any(|hit| hit.reason.related) {
+        "live edits, exact names and lines, then guesses (words said by the name, comment, signature, text and code of each definition, rarer words a little more), then other word matches"
     } else {
         match (has_code, has_records) {
             (true, false) => {
