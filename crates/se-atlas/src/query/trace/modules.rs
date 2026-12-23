@@ -9,11 +9,7 @@ use super::{
     source::Source,
     text::{byte_before, ident_byte, word_end},
 };
-use crate::index::{
-    Result,
-    extract::{SymbolKind, find_word},
-    store::ReadSnapshot,
-};
+use crate::index::{Result, extract::find_word, store::ReadSnapshot};
 use crate::query::dir_of;
 use rusqlite::OptionalExtension;
 use std::{collections::HashMap, rc::Rc};
@@ -339,32 +335,15 @@ fn split(path: &str) -> Vec<&str> {
 
 /// Inline `mod name { .. }` blocks around byte `at`.
 pub(super) fn inline_depth(source: &Source, at: usize) -> usize {
-    let mut symbol = source.enclosing(source.line_of(at));
-    let mut depth = 0;
-    for _ in 0..16 {
-        let Some(current) = symbol else {
-            break;
-        };
-        depth += usize::from(current.kind == SymbolKind::Module);
-        symbol = current.parent.and_then(|id| source.symbol(id));
-    }
-    depth
+    source.inline_modules(source.line_of(at)).len()
 }
 
 /// The files `#[path = ".."]` attributes above `mod name;` point at: one, or
 /// one per platform.
 pub(super) fn mounted(source: &Source, name: &str) -> Vec<String> {
     const MAX_ABOVE: u32 = 12;
-    let text = source.masked();
     let mut out = Vec::new();
-    for (at, _) in text.match_indices("mod ") {
-        let start = at + 4;
-        let declares = !ident_byte(byte_before(text, at))
-            && text.get(start..word_end(text, start)) == Some(name);
-        if !declares {
-            continue;
-        }
-        let line = source.line_of(at);
+    for line in declaring(source, name) {
         for above in (line.saturating_sub(MAX_ABOVE)..line).rev() {
             if above == 0 {
                 break;
@@ -378,6 +357,40 @@ pub(super) fn mounted(source: &Source, name: &str) -> Vec<String> {
             if written.ends_with([';', '}']) || written.is_empty() {
                 break;
             }
+        }
+    }
+    out
+}
+
+/// The lines holding `mod name;` or `mod name {`.
+fn declaring(source: &Source, name: &str) -> Vec<u32> {
+    let text = source.masked();
+    let declares = |at: &usize| {
+        let start = at + 4;
+        !ident_byte(byte_before(text, *at)) && text.get(start..word_end(text, start)) == Some(name)
+    };
+    text.match_indices("mod ")
+        .map(|(at, _)| at)
+        .filter(declares)
+        .map(|at| source.line_of(at))
+        .collect()
+}
+
+/// Where `mod name;` inside inline modules keeps its file: in a folder named
+/// for each of them.
+fn nested(source: &Source, name: &str) -> Vec<String> {
+    let path: &str = &source.path;
+    let own = match path.rsplit('/').next() {
+        Some("lib.rs" | "main.rs" | "mod.rs") => dir_of(path),
+        _ => path.strip_suffix(".rs").unwrap_or(path),
+    };
+    let mut out = Vec::new();
+    for line in declaring(source, name) {
+        let around = source.inline_modules(line);
+        if !around.is_empty() {
+            let folder = joined(own, &around.join("/"));
+            out.push(joined(&folder, &format!("{name}.rs")));
+            out.push(joined(&folder, &format!("{name}/mod.rs")));
         }
     }
     out
@@ -443,6 +456,7 @@ pub(super) fn declared(
         let mut paths = mounted(source, &name);
         if paths.is_empty() {
             paths = beside(&source.path, &name);
+            paths.extend(nested(source, &name));
         }
         for path in paths {
             let found: Option<i64> = snapshot

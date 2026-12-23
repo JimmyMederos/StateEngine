@@ -433,6 +433,35 @@ fn other_languages_follow_packages_types_and_their_own_methods() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn patterns_lent_names_and_modules_in_inline_modules_are_followed() -> TestResult {
+    let repo = TestRepo::build(
+        "trace",
+        &[
+            CARGO,
+            (
+                "src/lib.rs",
+                "pub mod ops;\npub mod wire {\n    pub mod kit;\n}\nuse ops::{Op, Read, Write};\nuse wire::kit::pack;\nfn run(op: Op) {\n    match op {\n        Op::Read(op) => op.id(),\n        Op::Write { to, .. } => to.id(),\n    }\n}\nfn find() -> Option<Write> { None }\nfn arm() {\n    match find() {\n        Some(it) => it.id(),\n        None => pack(),\n    }\n}\nfn lend() {\n    let mut it = Read;\n    touch(&mut it, 1);\n    it.id()\n}\nfn touch(_: &mut Read, _: u8) {}\n",
+            ),
+            (
+                "src/ops.rs",
+                "pub struct Read;\nimpl Read {\n    pub fn id(&self) {}\n}\npub struct Write;\nimpl Write {\n    pub fn id(&self) {}\n}\npub enum Op {\n    Read(Read),\n    Write { to: Write, at: u8 },\n}\n",
+            ),
+            ("src/wire/kit.rs", "pub fn pack() {}\n"),
+        ],
+    )?;
+    assert_eq!(
+        callers(&repo, "Read::id", 1)?,
+        ["src/lib.rs:23 lend>Read::id", "src/lib.rs:9 run>Read::id"]
+    );
+    assert_eq!(
+        callers(&repo, "Write::id", 1)?,
+        ["src/lib.rs:10 run>Write::id", "src/lib.rs:16 arm>Write::id"]
+    );
+    assert_eq!(callers(&repo, "pack", 1)?, ["src/lib.rs:17 arm>pack"]);
+    Ok(())
+}
+
 const LADDER: &str = "pub fn top() { left(); right() }\nfn left() { goal() }\nfn right() { middle() }\nfn middle() { goal() }\npub fn goal() {}\nfn island() { shore() }\nfn shore() {}\n";
 
 #[test]

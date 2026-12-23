@@ -453,6 +453,7 @@ impl Code<'_> {
                 Value::Outside => Value::Outside,
                 _ => Value::Unknown,
             },
+            Binding::Taken(path, at) => self.taken_apart(source, path, at, fuel)?,
             Binding::Opaque => Value::Unknown,
         })
     }

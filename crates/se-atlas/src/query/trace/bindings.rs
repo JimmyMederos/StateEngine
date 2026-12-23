@@ -2,6 +2,7 @@
 //! expression to read its type from, found in the text alone.
 use super::{
     defs::script,
+    patterns::{matched, pattern_of},
     text::{
         byte_at, byte_before, close_of, generic_start, skip_ws, top_level, trim_back, word_before,
         word_end,
@@ -22,6 +23,9 @@ pub(super) enum Binding {
     /// What the expression ending here holds: `Some(name) = expression` or
     /// `for name in expression`.
     Held(usize),
+    /// Taken from the variant or struct whose path ends at the first, by the
+    /// name at the second.
+    Taken(usize, usize),
     /// Bound by something whose type is not written there.
     Opaque,
 }
@@ -36,10 +40,13 @@ pub(super) fn binds(grammar: Grammar, text: &str, at: usize, end: usize) -> Opti
     }
     let after = skip_ws(text, end);
     let next = byte_at(text, after);
-    let led = matches!(
-        word,
-        "let" | "mut" | "const" | "var" | "val" | "ref" | "static"
-    );
+    // `&mut name` lends it.
+    let lent = word == "mut" && byte_before(text, trim_back(text, word_at)) == b'&';
+    let led = !lent
+        && matches!(
+            word,
+            "let" | "mut" | "const" | "var" | "val" | "ref" | "static"
+        );
     // Python writes `name: Type` anywhere, and these write `Type name`.
     let anywhere = matches!(
         grammar,
@@ -62,6 +69,13 @@ pub(super) fn binds(grammar: Grammar, text: &str, at: usize, end: usize) -> Opti
     }
     if let Some(part) = part(grammar, text, at) {
         return Some(part);
+    }
+    if grammar == Grammar::Rust
+        && matches!(next, b')' | b',' | b'}')
+        && (matches!(last, b'(' | b',' | b'{' | b':') || matches!(word, "ref" | "mut"))
+        && let Some(path) = pattern_of(text, at)
+    {
+        return Some(Binding::Taken(path, at));
     }
     if grammar == Grammar::Rust && last == b'(' && next == b')' {
         return unwraps(grammar, text, before, after);
@@ -138,12 +152,19 @@ fn unwraps(grammar: Grammar, text: &str, before: usize, close: usize) -> Option<
     let equals = skip_ws(text, close + 1);
     let (_, led_at) = word_before(text, pattern_at);
     let led = text.get(led_at..pattern_at).map(str::trim) == Some("let");
-    if led && byte_at(text, equals) == b'=' && matches!(pattern, "Some" | "Ok") {
-        return Some(Binding::Held(loop_end(grammar, text, equals + 1)));
-    }
+    let holds = matches!(pattern, "Some" | "Ok");
     let arm = text
         .get(equals..)
         .is_some_and(|rest| rest.starts_with("=>"));
+    if led && byte_at(text, equals) == b'=' && holds {
+        return Some(Binding::Held(loop_end(grammar, text, equals + 1)));
+    }
+    if arm
+        && holds
+        && let Some(end) = matched(text, pattern_at)
+    {
+        return Some(Binding::Held(end));
+    }
     (led || arm).then_some(Binding::Opaque)
 }
 

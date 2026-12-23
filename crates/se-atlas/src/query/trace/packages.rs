@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn settings_with_comments_and_trailing_commas_are_read() {
         let text = "{ // paths\n \"a\": [1, 2,], /* x, */ \"b\": \"// no, \\\" }\", }";
-        let value: Value = serde_json::from_str(&strict(text)).unwrap();
+        let value: Value = serde_json::from_str(&strict(text)).unwrap_or_default();
         assert_eq!(value, json!({ "a": [1, 2], "b": "// no, \" }" }));
     }
 }

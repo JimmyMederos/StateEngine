@@ -146,6 +146,18 @@ impl Source {
         })
     }
 
+    /// The inline `mod name { .. }` blocks around `line`, outermost first.
+    pub fn inline_modules(&self, line: u32) -> Vec<&str> {
+        let mut around: Vec<_> = self
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == SymbolKind::Module)
+            .filter(|symbol| symbol.end_line > symbol.line && symbol.spans(line))
+            .collect();
+        around.sort_by_key(|symbol| std::cmp::Reverse(symbol.end_line - symbol.line));
+        around.iter().map(|symbol| symbol.name.as_str()).collect()
+    }
+
     pub fn symbol(&self, id: i64) -> Option<&FileSymbol> {
         self.symbols.iter().find(|symbol| symbol.id == id)
     }

@@ -59,7 +59,12 @@ impl Code<'_> {
         Ok(Value::Unknown)
     }
 
-    fn declared_field(&mut self, owner: &Def, name: &str, fuel: u8) -> Result<Option<Value>> {
+    pub(super) fn declared_field(
+        &mut self,
+        owner: &Def,
+        name: &str,
+        fuel: u8,
+    ) -> Result<Option<Value>> {
         let Some(source) = self.sources.get(owner.file)? else {
             return Ok(None);
         };
