@@ -405,30 +405,6 @@ pub(super) static ROWS: &[Spec] = &[
         ..Spec::NONE
     },
     Spec {
-        tag: "nushell",
-        ext: "nu",
-        run: "nu",
-        lex: LexSpec {
-            features: HASH_AFTER_SPACE | MULTILINE | RAW_SINGLE,
-            ..HASH
-        },
-        name_chars: "-",
-        mods: "export",
-        public: "export",
-        forms: &[
-            def("def|def-env ~--env|--wrapped ~--env|--wrapped @*", Function),
-            def("extern @*", Function),
-            def("module @", Module),
-            one("alias @*", Function),
-            one("const @", Const),
-            one("let @ =", Variable),
-        ],
-        imports: &["overlay use @/", "~export use|source|source-env @/"],
-        index: "mod",
-        traits: BARE_CALLS,
-        ..Spec::NONE
-    },
-    Spec {
         tag: "tcl",
         ext: "tcl tk itcl exp tm",
         run: "tclsh wish expect",
@@ -495,67 +471,6 @@ pub(super) static ROWS: &[Spec] = &[
         ..Spec::NONE
     },
     Spec {
-        tag: "awk",
-        ext: "awk gawk mawk",
-        run: "awk gawk mawk nawk",
-        lex: LexSpec {
-            quotes: b"\"",
-            features: HASH_AFTER_SPACE | REGEX | REGEX_AFTER_WORD,
-            ..HASH
-        },
-        scopes: &["::"],
-        forms: &[def("function|func @", Function)],
-        imports: &["@include|@load @\""],
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "gdscript",
-        ext: "gd",
-        lex: LexSpec {
-            features: HASH_AFTER_SPACE | TRIPLE,
-            ..HASH
-        },
-        shape: Shape::Indent,
-        mods: "static",
-        forms: &[
-            def("func @", Function),
-            def("class @", Class),
-            one("class_name @", Class),
-            def("enum @", Enum),
-            one("signal @", Function),
-            one("const @", Const),
-            one("var @", Variable),
-        ],
-        imports: &["... preload|load ( @\"", "extends @\""],
-        traits: DECORATORS | ENUM_BODY,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "raku",
-        ext: "raku rakumod rakutest p6 pm6",
-        run: "raku perl6",
-        lex: LexSpec {
-            blocks: &[("^=begin", "^=end")],
-            features: HASH_AFTER_SPACE | MULTILINE,
-            ..HASH
-        },
-        name_chars: "-",
-        mods: "my our multi proto only unit",
-        scopes: &["::"],
-        forms: &[
-            def("sub|method|submethod|token|rule|regex @", Function),
-            def("class|grammar @.", Class),
-            def("role @.", Interface),
-            def("module|package @.", Module),
-            def("enum @", Enum),
-            one("has ... $|@|% ~.|! @", Field),
-        ],
-        imports: &["use|need|require @."],
-        roots: "lib",
-        traits: BARE_CALLS,
-        ..Spec::NONE
-    },
-    Spec {
         tag: "matlab",
         ext: "matlab octave",
         run: "octave",
@@ -574,23 +489,6 @@ pub(super) static ROWS: &[Spec] = &[
         ],
         imports: &["import @."],
         traits: SHARES_FOLDER,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "applescript",
-        ext: "applescript",
-        lex: LexSpec {
-            line: &["--", "#"],
-            blocks: &[("(*", "*)")],
-            quotes: b"\"",
-            ..LexSpec::PLAIN
-        },
-        shape: ends("end", "", ""),
-        forms: &[
-            none("on error"),
-            def("on|to @", Function),
-            one("property @ :", Variable),
-        ],
         ..Spec::NONE
     },
 ];

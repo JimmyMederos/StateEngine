@@ -63,25 +63,15 @@ pub(crate) mod trait_of {
     pub const SELECTORS: u32 = 1 << 11;
     /// Markup elements: headings, `id="..."`.
     pub const ELEMENTS: u32 = 1 << 12;
-    /// `[section]` and `key = value`.
-    pub const SETTINGS: u32 = 1 << 13;
-    /// `\section{Title}`.
-    pub const TEX: u32 = 1 << 14;
     /// The spec was guessed from one file's text.
     pub const LEARNED: u32 = 1 << 15;
     /// `end` names what it ends: `End Sub`, `end function`, `endmodule`.
     pub const TYPED_ENDS: u32 = 1 << 16;
     /// Names may start with a digit (COBOL paragraphs, batch labels).
     pub const DIGIT_NAMES: u32 = 1 << 17;
-    /// A function's name is the first part of `- (T)name:(A)a other:(B)b`.
-    pub const SELECTOR_METHODS: u32 = 1 << 18;
     /// A dotted import may leave out leading parts of its path, as a root
     /// namespace maps to a source folder.
     pub const ROOT_PREFIX: u32 = 1 << 19;
-    /// A call holding `name = "x"` declares the build target `x`.
-    pub const NAMED_CALLS: u32 = 1 << 20;
-    /// Labels and macros of an assembler.
-    pub const LABELS: u32 = 1 << 21;
     /// The file carries other languages; see [`embed`](super::embed).
     pub const CARRIES: u32 = 1 << 22;
     /// Code names another module where it uses it, without importing it.
@@ -112,8 +102,6 @@ pub(crate) enum Shape {
     Line,
     /// At the first `;` outside brackets.
     Semicolon,
-    /// With the next line that starts with this text.
-    Until(&'static str),
     /// Before the next declaration of the same rank.
     Section,
 }
@@ -322,7 +310,7 @@ static LOOKUP: LazyLock<Lookup> = LazyLock::new(|| {
 const PROSE: &str = "txt text rst adoc asciidoc org textile wiki log out csv tsv psv dat po pot srt vtt eml mbox \
     ics vcf bib ris diff patch rej sum sha256 sha512 sha1 md5 asc pem crt cer key pub sig lst man 1 2 3 4 5 6 7 8 \
     stderr stdout snap ndjson jsonl geojson map har dic aff ftl strings xliff lock license rtf svg \
-    pod ps eps afm xpm xbm page dtd ent pc la";
+    pod ps eps afm xpm xbm page dtd ent pc la tex sty ltx dtx latex roff mdoc ms me mm1 tmac";
 const PROSE_NAMES: &str = "license licence copying copyright readme changelog changes history news authors \
     contributors credits notice todo install thanks maintainers version codeowners owners patents unlicense";
 

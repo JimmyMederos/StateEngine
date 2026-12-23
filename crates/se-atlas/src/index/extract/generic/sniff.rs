@@ -2,7 +2,7 @@
 //!
 //! A `#!` line or an editor's mode line names it; a shared ending (`.m`,
 //! `.v`, `.pl`) is settled by words only one of its languages uses.
-use super::{Grammar, LOOKUP, by_tag};
+use super::{Grammar, LOOKUP, by_tag, learn};
 use crate::index::extract::char_prefix;
 
 /// Text read to judge a file.
@@ -124,7 +124,7 @@ fn mode_line(line: &str) -> Option<Grammar> {
 
 /// Words that give a shared ending to another of its languages: the ending,
 /// text of which any one must be there, text that rules it out, and the
-/// language. The first row that fits wins.
+/// language, `code` for one without a row. The first row that fits wins.
 type Sign = (
     &'static str,
     &'static [&'static str],
@@ -185,13 +185,13 @@ const SIGNS: &[Sign] = &[
             "\nInductive ",
         ],
         &["endmodule"],
-        "coq",
+        "code",
     ),
     (
         "v",
         &["\nfn ", "fn main", "\npub fn ", "\nmodule main\n"],
         &["endmodule"],
-        "vlang",
+        "code",
     ),
     (
         "fs",
@@ -210,13 +210,13 @@ const SIGNS: &[Sign] = &[
         "cls",
         &["\\ProvidesClass", "\\LoadClass", "\\NeedsTeXFormat"],
         &[],
-        "latex",
+        "text",
     ),
     (
         "cls",
         &["{"],
         &["Attribute VB_", "End Sub", "VERSION 1.0"],
-        "apex",
+        "code",
     ),
     ("inc", &["<?"], &[], "php"),
     (
@@ -226,12 +226,12 @@ const SIGNS: &[Sign] = &[
         "c",
     ),
     ("inc", &["procedure ", "begin\n"], &[], "pascal"),
-    ("inc", &[""], &[], "assembly"),
+    ("inc", &[""], &[], "code"),
     (
         "pp",
         &["=>", "\nclass ", "\nnode ", "\ninclude ", "\ndefine "],
         &["\nbegin", "\nunit ", "\nprogram ", "\nuses "],
-        "puppet",
+        "code",
     ),
     (
         "d",
@@ -240,22 +240,14 @@ const SIGNS: &[Sign] = &[
         "text",
     ),
     ("config", &["="], &["<"], "ini"),
-    ("s", &[""], &[], "assembly"),
     (
         "sc",
         &["\\", "SynthDef"],
         &["import ", "object ", "class ", "def "],
         "code",
     ),
-    ("res", &["[gd_resource"], &[], "ini"),
     ("props", &["="], &["<"], "ini"),
     ("theme", &["{"], &["\n["], "text"),
-    (
-        "as",
-        &["\n    mov", "\n\tmov", "SECTION"],
-        &["class ", "function "],
-        "assembly",
-    ),
     ("html", &["{%"], &["<script"], "jinja"),
 ];
 
@@ -275,6 +267,7 @@ pub(super) fn settle(path: &str, known: Grammar, text: &str) -> Grammar {
         .find(|(end, any, never, _)| end.eq_ignore_ascii_case(ext) && holds(any) && !holds(never));
     match found {
         Some((.., "text")) => Grammar::Text,
+        Some((.., "code")) => learn::learned(text).map_or(Grammar::Text, Grammar::Listed),
         Some((.., tag)) => named(tag).unwrap_or(known),
         None => known,
     }

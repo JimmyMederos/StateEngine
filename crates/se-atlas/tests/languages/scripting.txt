@@ -370,8 +370,6 @@ func take_hit(amount):
     print("func fake():")
     health -= amount
 @@ has
-2 class Player
-4 function hurt
 5 const SPEED
 6 variable health
 7 enum Mode
@@ -395,7 +393,6 @@ sub high-water($n) is export {
 @@ has
 3 module Tide
 4 class Wave
-5 field height
 6 method crash
 8 function high-water
 @@ calls high-water 6
@@ -424,7 +421,7 @@ on moveFiles(n)
 end moveFiles
 @@ has
 2 variable folderName
-3 function run
+3 class run
 6 function moveFiles
 @@ calls moveFiles 4
 @@ lib/plate.cr

@@ -203,13 +203,6 @@ impl Mention<'_> {
             // In a Lisp `name (other)` passes `name` along.
             return !self.spec.is(trait_of::BARE_CALLS) || !self.spaced || self.commands(member);
         }
-        // `[painter draw:x]` and `[painter draw]`.
-        if self.spec.is(trait_of::SELECTOR_METHODS) {
-            let sent = self.before.ends_with([']', ')']) || !self.glued && !self.before.is_empty();
-            return after.starts_with([':', ']'])
-                && sent
-                && !self.before.ends_with(['@', ',', '=']);
-        }
         // A recipe runs the ones listed after its colon.
         if self.spec.tag == "just" && self.before.contains(':') {
             return true;
@@ -237,6 +230,10 @@ impl Mention<'_> {
             || ["<-", "->", "=>", "<|"].iter().any(|sign| self.before.ends_with(sign))
             || generic::listed("do then else and or not if unless while until return in begin try when print say puts echo", word);
         let ends = |sign: &str| self.after.starts_with(sign);
+        // An unlisted language may write `measure-disk` as one name.
+        if self.spec.is(trait_of::LEARNED) && !self.spaced && ends("-") {
+            return false;
+        }
         if ["=", ":", ",", "."].iter().any(|sign| ends(sign)) && !ends("==") {
             return member && ends(".") && !ends("..");
         }

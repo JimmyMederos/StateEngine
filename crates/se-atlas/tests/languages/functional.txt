@@ -50,15 +50,9 @@ trimName s =
     "fake x = x"
 @@ has
 1 module View
-1 namespace Main
-4 enum Msg
-4 variant Open
-4 variant Close
-5 struct Model
-6 function save
-7 function view
-10 function trimName
-@@ calls trimName 9
+4 class Msg
+6 variable save
+@@ calls trimName
 @@ src/Data/Shape.purs
 module Data.Shape where
 import Prelude
@@ -71,14 +65,8 @@ squareOf :: Number -> Number
 squareOf n = n * n
 @@ has
 1 module Shape
-1 namespace Data
-4 enum Shape
-4 variant Round
-4 variant Flat
-5 function pi2
-6 function area
-8 function squareOf
-@@ calls squareOf 7
+4 class Shape
+@@ calls squareOf
 @@ lib/stove.ml
 open Kitchen
 (* let ghost x = x *)
@@ -140,14 +128,10 @@ end
 signature BAGS = sig
 end
 @@ has
-1 module Lists
-3 enum bag
-3 variant Nil
-3 variant Item
-4 function size_of
+1 struct Lists
 6 variable one
-8 interface BAGS
-@@ calls size_of 6
+8 class BAGS
+@@ calls size_of
 @@ src/Badge.res
 open Belt
 // let ghost = () => 1
@@ -162,9 +146,7 @@ let make = (~size) => {
   paintBadge(size)
 }
 @@ has
-3 enum color
-3 variant Red
-3 variant Blue
+3 class color
 4 module Style
 5 variable width
 7 function paintBadge
@@ -184,9 +166,7 @@ pub fn send(l: Letter) -> Int {
 }
 fn seal_up(l) { 1 }
 @@ has
-3 enum Letter
-4 variant Short
-5 variant Long
+3 class Letter
 7 const limit
 8 function send
 12 function seal_up
@@ -264,13 +244,7 @@ size (Cons n) = plusOne n
 plusOne : Nat -> Nat
 plusOne n = S n
 @@ has
-1 module Vec
-4 enum Vec
-4 variant Nil
-4 variant Cons
-6 function size
-9 function plusOne
-@@ calls plusOne 8
+@@ calls plusOne
 @@ src/Sums.lean
 import Mathlib.Tactic
 /- theorem ghost : 1 = 1 -/
@@ -285,14 +259,10 @@ inductive Tree
   | node (l : Tree)
 end Sums
 @@ has
-3 namespace Sums
+3 module Sums
 4 struct Pair
-5 field left
 6 function twiceOf
 7 function even_sum
-9 enum Tree
-10 variant leaf
-11 variant node
 @@ calls twiceOf 7
 @@ theories/Even.v
 Require Import Arith.
@@ -302,12 +272,8 @@ Definition half_of (n : nat) := n / 2.
 Lemma half_zero : half_of 0 = 0.
 Proof. reflexivity. Qed.
 @@ has
-3 enum tree
-3 variant leaf
-3 variant node
-4 function half_of
 5 function half_zero
-@@ calls half_of 5
+@@ calls half_of
 @@ specs/Lock.tla
 ---- MODULE Lock ----
 EXTENDS Naturals
@@ -319,13 +285,7 @@ Take(p) == FreeNow(p) /\ owner' = p
 FreeNow(p) == owner = 0
 ====
 @@ has
-1 module Lock
-3 const Procs
-4 variable owner
-6 function Init
-7 function Take
-8 function FreeNow
-@@ calls FreeNow 7
+@@ calls FreeNow
 @@ config/types.dhall
 let Size = Natural
 -- let ghost = 1
@@ -333,7 +293,7 @@ let double = \(n : Natural) -> n * 2
 in  { a = double 3 }
 @@ has
 1 variable Size
-3 function double
+3 variable double
 @@ calls double 4
 @@ src/bakery/oven.clj
 (ns bakery.oven
@@ -440,8 +400,6 @@ in  { a = double 3 }
   (light-up n))
 (local limit 4)
 @@ has
-1 variable fuse
 3 function light-up
 4 function show
-7 variable limit
 @@ calls light-up 6

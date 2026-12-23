@@ -157,11 +157,7 @@ start:
 wipe_ram:
     bx lr
 @@ has
-3 const STACK
-4 macro save_all
-8 function start
-14 function wipe_ram
-@@ calls wipe_ram 10
+@@ calls wipe_ram
 @@ boot/entry.asm
 ; ghost:
 %include "gdt.inc"
@@ -174,10 +170,7 @@ entry:
 load_disk:
     ret
 @@ has
-3 const SIZE
-6 function entry
-9 function load_disk
-@@ calls load_disk 7
+@@ calls load_disk
 @@ boards/lamp.dts
 /dts-v1/;
 #include "soc.dtsi"
@@ -209,11 +202,6 @@ SECTIONS
     _stack_top = 0x100;
 }
 @@ has
-3 section MEMORY
-5 key ROM
-7 section SECTIONS
-9 key .text
-10 variable _stack_top
 @@ ir/loop.ll
 ; define void @ghost() {
 @limit = global i32 4
@@ -226,11 +214,7 @@ define internal i32 @step_once(i32 %n) {
 }
 declare void @puts(ptr)
 @@ has
-2 variable limit
-3 function run_loop
-7 function step_once
-10 function puts
-@@ calls step_once 4
+@@ calls step_once
 @@ td/Ops.td
 include "Base.td"
 // def Ghost;
@@ -242,7 +226,4 @@ def AddOp : Op<"add"> {
 defm Mul : Pair<"mul">;
 @@ has
 3 class Op
-4 class Pair
-4 field A
-5 variable AddOp
-8 variable Mul
+5 function AddOp

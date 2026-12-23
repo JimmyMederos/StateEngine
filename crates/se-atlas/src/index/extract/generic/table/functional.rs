@@ -1,7 +1,7 @@
 //! Functional languages, and those that prove things.
 use super::{
-    C_LIKE, DASHES, HASH, LexSpec, Shape, Spec, SymbolKind::*, def, ends, feature::*, none, one,
-    trait_of::*, with,
+    DASHES, HASH, LexSpec, Shape, Spec, SymbolKind::*, def, ends, feature::*, none, one,
+    trait_of::*,
 };
 
 const BRACED_COMMENTS: LexSpec = LexSpec {
@@ -47,96 +47,6 @@ pub(super) static ROWS: &[Spec] = &[
         imports: &["import ~safe ~qualified ~@\" @."],
         roots: "src lib app test tests library",
         traits: EQUATIONS | SUM_TYPES | BARE_CALLS,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "purescript",
-        ext: "purs",
-        lex: LexSpec {
-            features: NESTED | CHAR | TRIPLE,
-            ..BRACED_COMMENTS
-        },
-        name_chars: "'",
-        shape: Shape::Indent,
-        forms: &[
-            one("module @.", Module),
-            def("data|newtype @A", Type),
-            def("class ... <= @A", Interface),
-            def("class @A", Interface),
-            def("instance @ ::|:", Impl),
-            def("instance @A", Impl),
-            def("type @A", Type),
-            one("foreign import ~data @", Function),
-            none("import|derive|infixl|infixr|infix"),
-        ],
-        imports: &["import @."],
-        roots: "src test",
-        traits: EQUATIONS | SUM_TYPES | BARE_CALLS,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "elm",
-        ext: "elm",
-        lex: LexSpec {
-            features: NESTED | CHAR | TRIPLE,
-            ..BRACED_COMMENTS
-        },
-        shape: Shape::Indent,
-        forms: &[
-            one("~port|effect module @.", Module),
-            one("port @ :", Function),
-            def("type alias @A", Struct),
-            def("type @A", Type),
-            none("import"),
-        ],
-        imports: &["import @."],
-        roots: "src",
-        traits: EQUATIONS | SUM_TYPES | BARE_CALLS,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "idris",
-        ext: "idr lidr agda",
-        lex: BRACED_COMMENTS,
-        name_chars: "'",
-        shape: Shape::Indent,
-        mods: "public export private partial total covering abstract",
-        forms: &[
-            one("module @.", Module),
-            def("data|record|codata @", Type),
-            def("interface|class @A", Interface),
-            def("namespace @", Namespace),
-            none("import|open"),
-        ],
-        imports: &["import ~public @.", "open import @."],
-        roots: "src",
-        traits: EQUATIONS | SUM_TYPES | BARE_CALLS,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "lean",
-        ext: "lean",
-        lex: LexSpec {
-            line: &["--"],
-            blocks: &[("/-", "-/")],
-            features: NESTED | CHAR | MULTILINE,
-            ..DASHES
-        },
-        name_chars: "'?!",
-        shape: Shape::Indent,
-        mods: "private protected noncomputable partial unsafe scoped local",
-        forms: &[
-            def("def|theorem|lemma|abbrev|axiom|opaque @.", Function),
-            def("structure @.", Struct),
-            def("class ~inductive @.", Interface),
-            def("inductive @.", Type),
-            one("@ : @_", Field),
-            def("instance @. :", Impl),
-            def("macro|syntax @", Macro),
-            one("namespace|section @.", Namespace),
-        ],
-        imports: &["import @."],
-        traits: DECORATORS | BARE_CALLS | SUM_TYPES,
         ..Spec::NONE
     },
     Spec {
@@ -209,79 +119,6 @@ pub(super) static ROWS: &[Spec] = &[
         roots: "src",
         traits: SUM_TYPES | BARE_CALLS | DECORATORS,
         family: "csharp",
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "sml",
-        ext: "sml fun",
-        lex: LexSpec {
-            raw: &[],
-            features: NESTED | MULTILINE,
-            ..ML_COMMENTS
-        },
-        name_chars: "'",
-        shape: Shape::Indent,
-        forms: &[
-            def("fun ' @_ @", Function),
-            def("fun @", Function),
-            one("val ~rec @", Variable),
-            def("datatype|type|eqtype ~() @", Type),
-            def("structure @", Module),
-            def("signature @", Interface),
-            def("functor @", Module),
-            one("exception @", Type),
-        ],
-        imports: &["open @.", "use @\""],
-        traits: SUM_TYPES | BARE_CALLS,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "rescript",
-        ext: "res resi re rei",
-        lex: LexSpec {
-            quotes: b"\"",
-            features: CHAR | BACKTICK | MULTILINE | NESTED,
-            ..C_LIKE
-        },
-        name_chars: "'",
-        forms: &[
-            none("let _|()"),
-            def("let ~rec @ = ~async () =>", Function),
-            def("let ~rec @ = ~async () :", Function),
-            def("let ~rec @ = ~async @_ =>", Function),
-            def("let ~rec @ = ~async (", Function),
-            def("let ~rec @", Variable),
-            def("and @", Type),
-            def("type ~rec|nonrec @", Type),
-            def("module type @", Interface),
-            def("module ~rec @", Module),
-            one("external @", Function),
-            one("exception @", Type),
-        ],
-        imports: &["open ~! @.", "include @.", "@module ( @\""],
-        roots: "src",
-        traits: SUM_TYPES | DECORATORS | SHARES_FOLDER,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "gleam",
-        ext: "gleam",
-        lex: LexSpec {
-            quotes: b"\"",
-            features: MULTILINE,
-            ..C_LIKE
-        },
-        mods: "pub opaque",
-        public: "pub",
-        forms: &[
-            def("fn @", Function),
-            def("type @", Type),
-            one("const @", Const),
-        ],
-        imports: &["import @."],
-        roots: "src test",
-        traits: SUM_TYPES | DECORATORS,
-        family: "elixir",
         ..Spec::NONE
     },
     Spec {
@@ -361,71 +198,6 @@ pub(super) static ROWS: &[Spec] = &[
         forms: &[one(":- module ( @*", Module), none(":-")],
         imports: &[":- use_module|ensure_loaded|consult|include ( ~library ~( @*"],
         traits: CLAUSES,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "tlaplus",
-        ext: "tla",
-        lex: LexSpec {
-            line: &["\\*"],
-            blocks: &[("(*", "*)")],
-            quotes: b"\"",
-            features: NESTED,
-            ..LexSpec::PLAIN
-        },
-        shape: Shape::Indent,
-        forms: &[
-            one("... module @", Module),
-            def("@ ~() ==", Function),
-            one("constant|constants @ ~,", Const),
-            one("variable|variables @ ~,", Variable),
-        ],
-        imports: &["extends @ ~,", "... instance @"],
-        traits: FOLDS_CASE,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "coq",
-        ext: "coq",
-        lex: ML_COMMENTS,
-        name_chars: "'",
-        shape: Shape::Dot,
-        mods: "Local Global Program",
-        forms: &[
-            def(
-                "Definition|Fixpoint|Function|CoFixpoint|Theorem|Lemma|Corollary|Proposition|Example|Fact|Remark @",
-                Function,
-            ),
-            def("Inductive|CoInductive|Variant @", Type),
-            def("Record|Structure @", Struct),
-            def("Class @", Interface),
-            def("Instance @", Impl),
-            one("Module ~Type @", Module),
-            one("Section @", Namespace),
-            one("Ltac @", Macro),
-            one("Axiom|Parameter|Hypothesis|Variable @", Const),
-        ],
-        imports: &[
-            "Require ~Import|Export @.",
-            "From ... Require ~Import|Export @.",
-        ],
-        traits: SUM_TYPES | BARE_CALLS,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "dhall",
-        ext: "dhall",
-        lex: LexSpec {
-            features: NESTED,
-            ..BRACED_COMMENTS
-        },
-        shape: Shape::Indent,
-        forms: &[
-            with("let @ = \\", Function, Shape::Line),
-            with("let @", Variable, Shape::Line),
-        ],
-        imports: &["./"],
-        traits: SUM_TYPES | BARE_CALLS,
         ..Spec::NONE
     },
 ];

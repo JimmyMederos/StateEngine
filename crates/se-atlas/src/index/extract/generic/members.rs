@@ -1,6 +1,6 @@
 //! The values of an enum and the alternatives of a sum type.
 use super::{Spec, outline::Found, source::Source, trait_of};
-use crate::index::extract::{MAX_MEMBERS, SymbolKind};
+use crate::index::extract::{MAX_MEMBERS, SymbolKind, members::split_after};
 
 pub(super) fn add(spec: &Spec, source: &Source<'_>, found: &mut Vec<Found>) {
     let mut added = Vec::new();
@@ -16,7 +16,7 @@ pub(super) fn add(spec: &Spec, source: &Source<'_>, found: &mut Vec<Found>) {
                 values(spec, source, one, &mut added);
             }
             SymbolKind::Type | SymbolKind::Enum if spec.is(trait_of::SUM_TYPES) => {
-                alternatives(spec, source, one, &mut added);
+                alternatives(source, one, &mut added);
             }
             _ => {}
         }
@@ -94,7 +94,7 @@ fn values(spec: &Spec, source: &Source<'_>, one: &Found, added: &mut Vec<Found>)
             continue;
         };
         // Some languages part values by blanks alone.
-        if matches!(spec.tag, "graphql" | "vlang") && !rest.is_empty() {
+        if spec.tag == "graphql" && !rest.is_empty() {
             for name in item.split_whitespace().map_while(leading) {
                 push(source, name.0, added);
             }
@@ -108,34 +108,15 @@ fn values(spec: &Spec, source: &Source<'_>, one: &Found, added: &mut Vec<Found>)
 }
 
 /// `text` cut at any of `separators` outside brackets.
-fn split_top<'x>(text: &'x str, separators: &'x [u8]) -> impl Iterator<Item = &'x str> {
-    let mut rest = Some(text);
-    std::iter::from_fn(move || {
-        let text = rest?;
-        let mut depth = 0i32;
-        for (at, byte) in text.bytes().enumerate() {
-            match byte {
-                b'(' | b'[' | b'{' | b'<' => depth += 1,
-                b')' | b']' | b'}' | b'>' => depth = (depth - 1).max(0),
-                _ if depth == 0 && separators.contains(&byte) => {
-                    rest = text.get(at + 1..);
-                    return Some(&text[..at]);
-                }
-                _ => {}
-            }
-        }
-        rest = None;
-        Some(text)
-    })
+fn split_top<'x>(text: &'x str, separators: &[u8]) -> impl Iterator<Item = &'x str> {
+    let parts = split_after(text, separators).into_iter();
+    parts.map(|(_, part)| part)
 }
 
 /// The constructors after `=`, each led by `|`, or listed in a `{...}` body.
-fn alternatives(spec: &Spec, source: &Source<'_>, one: &Found, added: &mut Vec<Found>) {
+fn alternatives(source: &Source<'_>, one: &Found, added: &mut Vec<Found>) {
     let text = source.slice(one.start, one.end);
-    // Proof languages write constructors in lower case, after `|` or `:=`.
-    let lower = matches!(spec.tag, "lean" | "coq");
-    let bar = text.find('|').filter(|_| lower);
-    let Some(equals) = text.find('=').or(bar) else {
+    let Some(equals) = text.find('=') else {
         if let Some(open) = text.find('{') {
             for line in text[open + 1..].lines() {
                 let named = leading(line.trim_start());
@@ -157,7 +138,7 @@ fn alternatives(spec: &Spec, source: &Source<'_>, one: &Found, added: &mut Vec<F
         if let Some((name, rest)) = leading(part) {
             // `type Id = String` names another type, `type P = P Int` its own.
             let constructor =
-                lower || name.starts_with(char::is_uppercase) && !rest.starts_with(['.', '<', '*']);
+                name.starts_with(char::is_uppercase) && !rest.starts_with(['.', '<', '*']);
             if constructor {
                 names.push(name);
             }
@@ -167,8 +148,7 @@ fn alternatives(spec: &Spec, source: &Source<'_>, one: &Found, added: &mut Vec<F
     if names == [one.name.as_str()] {
         return;
     }
-    let sum = lower
-        || names.len() > 1
+    let sum = names.len() > 1
         || body.trim_start().starts_with('|')
         || text.starts_with("data")
         || text.starts_with("newtype");

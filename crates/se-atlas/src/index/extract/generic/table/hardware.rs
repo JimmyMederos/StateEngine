@@ -72,23 +72,6 @@ pub(super) static ROWS: &[Spec] = &[
         ..Spec::NONE
     },
     Spec {
-        tag: "assembly",
-        ext: "s asm nasm yasm masm a51 inc68 65s sx",
-        lex: LexSpec {
-            line: &["//", ";", "#"],
-            start: &["@", "*"],
-            blocks: &[("/*", "*/")],
-            quotes: b"\"",
-            features: HASH_AFTER_SPACE,
-            ..LexSpec::PLAIN
-        },
-        name_chars: ".$@?",
-        shape: Shape::Section,
-        traits: LABELS | FOLDS_CASE | BARE_CALLS,
-        imports: &["#include|%include|.include|include @\"", "#include @<"],
-        ..Spec::NONE
-    },
-    Spec {
         tag: "devicetree",
         ext: "dts dtsi dtso overlay",
         lex: LexSpec {
@@ -105,33 +88,6 @@ pub(super) static ROWS: &[Spec] = &[
         ],
         imports: &["#include|/include/ @\"", "#include @<"],
         role: Role::Data,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "linker-script",
-        ext: "ld lds ldscript",
-        lex: C_LIKE,
-        name_chars: ".",
-        forms: &[
-            def("@=SECTIONS|MEMORY|PHDRS", Section),
-            def("@ ~() :", Key),
-            one("@ =", Variable),
-        ],
-        imports: &["INCLUDE @/"],
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "tablegen",
-        ext: "td",
-        lex: LexSpec {
-            quotes: b"\"",
-            ..C_LIKE
-        },
-        forms: &[
-            def("class|multiclass @", Class),
-            def("def|defm @", Variable),
-        ],
-        imports: &["include @\""],
         ..Spec::NONE
     },
 ];
