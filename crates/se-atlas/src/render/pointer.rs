@@ -33,11 +33,14 @@ pub(super) fn extent(span: Span) -> String {
 }
 
 pub(super) fn pointer(value: &CodePointer) -> String {
-    let mut output = location(&value.path, value.span);
-    output.push_str(match value.freshness {
+    location(&value.path, value.span) + freshness(value.freshness)
+}
+
+/// What a reader must know of a file that may have changed since it was read.
+pub(super) fn freshness(value: SnapshotFreshness) -> &'static str {
+    match value {
         SnapshotFreshness::Current => "",
         SnapshotFreshness::Stale => " [stale]",
         SnapshotFreshness::Unknown => " [unverified revision]",
-    });
-    output
+    }
 }
