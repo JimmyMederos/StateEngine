@@ -219,3 +219,49 @@ fn unflushed_status_never_allows_the_next_dispatch() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn plain_pending_status_reads_as_in_progress_and_flushes_key_before_dispatch() -> io::Result<()> {
+    let input = input()?;
+    let prepared = preparation(&input)?;
+    let mut stderr = Observed::default();
+    let observer = stderr.clone();
+    let mut stdout = Vec::new();
+    let mut calls = 0;
+    let code = run(
+        &tests::TestPresentation,
+        AnyOp::RemoteSend(input),
+        false,
+        false,
+        &mut stdout,
+        &mut stderr,
+        &mut |operation, _| {
+            calls += 1;
+            let text = String::from_utf8_lossy(&observer.0.borrow().0).into_owned();
+            assert!(text.contains("synthetic-review-key"), "{text}");
+            assert!(text.contains("waiting for durable receipt..."), "{text}");
+            assert!(!text.contains("no durable receipt yet"), "{text}");
+            match operation {
+                AnyOp::RemotePrepareSend(_) => Ok(prepared.clone().into()),
+                AnyOp::RemoteSend(_) => Err(SeError::invalid(
+                    "synthetic final refusal",
+                    "retry the same binding",
+                )),
+                _ => panic!("unexpected operation"),
+            }
+        },
+    )?;
+    assert_eq!((code, calls), (1, 2));
+    assert!(stdout.is_empty());
+    let text = String::from_utf8_lossy(&stderr.0.borrow().0).into_owned();
+    assert!(
+        text.contains("Pending remote send synthetic-review-key"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Prepared remote send synthetic-review-key"),
+        "{text}"
+    );
+    assert!(!text.contains("no durable receipt yet"), "{text}");
+    Ok(())
+}

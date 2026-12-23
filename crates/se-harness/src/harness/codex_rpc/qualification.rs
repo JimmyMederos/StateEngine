@@ -5,8 +5,7 @@ use crate::Deadline;
 use se_proc::native_ipc::ExecutableStamp;
 
 pub(super) struct Qualified {
-    stamp: Option<ExecutableStamp>,
-    minimum: (u16, u16, u16),
+    stamped: Option<(ExecutableStamp, (u16, u16, u16), ProviderVersion)>,
     pub version: ProviderVersion,
 }
 impl CodexHarness {
@@ -44,12 +43,11 @@ impl CodexHarness {
             let qualified = self.probed.lock().map_err(|_| poisoned())?;
             qualified
                 .as_ref()
-                .filter(|entry| {
-                    stamp.is_some()
-                        && stamp == entry.stamp
-                        && entry.minimum == crate::CODEX_MINIMUM_VERSION
+                .and_then(|entry| entry.stamped.as_ref())
+                .filter(|(cached_stamp, minimum, _)| {
+                    stamp.as_ref() == Some(cached_stamp) && *minimum == crate::CODEX_MINIMUM_VERSION
                 })
-                .map(|entry| entry.version.clone())
+                .map(|(_, _, version)| version.clone())
         };
         let (mut found, reused) = match cached {
             Some(version) => (version, true),
@@ -102,9 +100,16 @@ impl CodexHarness {
             "app-server/stdio-json-lines"
         }
         .into();
-        *self.probed.lock().map_err(|_| poisoned())? = Some(Qualified {
-            stamp,
-            minimum: crate::CODEX_MINIMUM_VERSION,
+        // Keep any previously verified native-image stamp when probing an alias
+        // or script (`stamp: None`), so alias checks on its resolved image still
+        // reuse the stamped qualification while `attach` sees the latest version.
+        let mut guard = self.probed.lock().map_err(|_| poisoned())?;
+        let stamped = match stamp {
+            Some(stamp) => Some((stamp, crate::CODEX_MINIMUM_VERSION, found.clone())),
+            None => guard.as_ref().and_then(|entry| entry.stamped.clone()),
+        };
+        *guard = Some(Qualified {
+            stamped,
             version: found.clone(),
         });
         Ok(found)

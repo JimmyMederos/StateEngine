@@ -33,8 +33,13 @@ pub(super) struct CodexBinding {
     pub server: Option<se_proc::ProcessIdentity>,
 }
 
+/// Readiness leaves six seconds for retained cleanup and two for its
+/// response, rather than spending the caller's whole clock first.
+pub(super) const LAUNCH_CLEANUP_RESERVE: Duration = Duration::from_secs(8);
+
 pub(super) struct LaunchHandoff {
     pub images: Option<crate::harness::grapt_process::ImagePair>,
+    pub qualified_command: Option<super::launch_util::QualifiedCommand>,
     pub takeover: Option<(
         se_core::ops::agent_launch::TakeoverReport,
         tokio::sync::OwnedMutexGuard<()>,
@@ -237,6 +242,7 @@ impl LaunchCoordinator {
         retained_deadline: Deadline,
         launch_guard: tokio::sync::OwnedMutexGuard<()>,
         images: Option<crate::harness::grapt_process::ImagePair>,
+        qualified_command: Option<super::launch_util::QualifiedCommand>,
     ) -> Result<()> {
         let (coordinator, owned) = (self.clone(), job.clone());
         let sign_in = crate::launch_sign_in::current(); // `None` for a host restore.
@@ -247,7 +253,13 @@ impl LaunchCoordinator {
                 let mut launch_guard = Some(launch_guard);
                 let start = crate::launch_sign_in::scope(
                     sign_in,
-                    coordinator.start(&mut state, &mut launch_guard, images, &deadline),
+                    Box::pin(coordinator.start(
+                        &mut state,
+                        &mut launch_guard,
+                        images,
+                        qualified_command,
+                        &deadline,
+                    )),
                 );
                 let started = crate::runtime::tasks::caught(start, false).await
                     .unwrap_or_else(|()| Err(error("launch session task", "panicked with its original key and partial custody retained; reconcile before retry")));
@@ -328,11 +340,9 @@ impl LaunchCoordinator {
                 "the host is joining its owned processes; reconnect after shutdown completes",
             ));
         }
-        // Readiness leaves six seconds for retained cleanup and two for its
-        // response, rather than spending the caller's whole clock first.
         let retained_deadline = deadline
             .retained()
-            .stage(deadline.remaining()?.saturating_sub(Duration::from_secs(8)))?;
+            .stage(deadline.remaining()?.saturating_sub(LAUNCH_CLEANUP_RESERVE))?;
         let attended = !plan.input.detach && plan.profile.provider == se_store::Provider::Claude;
         let waiter = if attended {
             // The CLI's call budget also covers cold host startup. Return a
@@ -371,6 +381,7 @@ impl LaunchCoordinator {
                 retained_deadline,
                 launch_guard,
                 handoff.images,
+                handoff.qualified_command,
             )?;
         } else {
             drop(launch_guard);

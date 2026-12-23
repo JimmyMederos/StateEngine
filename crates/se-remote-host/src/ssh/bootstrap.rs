@@ -15,13 +15,36 @@ use std::path::PathBuf;
 /// A refused bootstrap answer carries the peer's own error body: mark it as
 /// far-origin so the renderer escapes its terminal text. An unstructured
 /// refusal stays a local error.
-fn refused_setup(bytes: &[u8]) -> se_types::SeError {
+fn refused_setup(
+    exit_code: Option<i32>,
+    bytes: &[u8],
+    stderr_tail: &str,
+    classified: Option<crate::ssh_transport::SshFailure>,
+) -> se_types::SeError {
     if let Ok(body) = serde_json::from_slice::<se_types::ErrorBody>(bytes) {
         return body.with_far_origin().into();
     }
-    unavailable(
-        "remote bootstrap refused without a structured reason; the existing host was preserved",
-    )
+    let failure =
+        classified.or_else(|| crate::ssh_transport::classify_ssh_failure(exit_code, stderr_tail));
+    match failure {
+        Some(
+            failure @ (crate::ssh_transport::SshFailure::Unreachable(Some(_))
+            | crate::ssh_transport::SshFailure::ConnectionRefused
+            | crate::ssh_transport::SshFailure::HostnameUnresolved
+            | crate::ssh_transport::SshFailure::AuthenticationRefused
+            | crate::ssh_transport::SshFailure::HostKeyFailed),
+        ) => crate::ssh_transport::classified_unavailable(
+            "remote bootstrap failed",
+            "; the existing host was preserved",
+            failure,
+            false,
+        ),
+        // Post-discovery bootstrap already reached the host; non-255 exits or
+        // silent/unclassified refusals must not claim the machine is off.
+        Some(crate::ssh_transport::SshFailure::Unreachable(None)) | None => unavailable(
+            "remote bootstrap refused without a structured reason; the existing host was preserved",
+        ),
+    }
 }
 pub async fn connect(
     destination: &str,
@@ -68,7 +91,12 @@ pub async fn connect(
         if bytes.starts_with(format!("{}\n", image_commands::VERIFY_FAILED).as_bytes()) {
             return Err(super::command::verification_error(&bytes));
         }
-        return Err(refused_setup(&bytes));
+        return Err(refused_setup(
+            outcome.exit_code,
+            &bytes,
+            &outcome.stderr_tail,
+            outcome.ssh_failure,
+        ));
     }
     #[derive(serde::Deserialize)]
     struct Envelope {
@@ -202,7 +230,12 @@ pub async fn run_verified_se_command(
         if let Ok(envelope) = serde_json::from_slice::<se_types::ErrorEnvelope>(&outcome.stdout) {
             return Err(envelope.body().clone().with_far_origin().into());
         }
-        return Err(refused_setup(&outcome.stdout));
+        return Err(refused_setup(
+            outcome.exit_code,
+            &outcome.stdout,
+            &outcome.stderr_tail,
+            outcome.ssh_failure,
+        ));
     }
     // Moves the single allocation out; no copy is made.
     Ok(std::mem::take(&mut *outcome.stdout))
@@ -215,13 +248,90 @@ mod tests {
     #[test]
     fn refused_setup_marks_the_peer_body_far_origin() {
         let bytes = br#"{"code":"listener-unavailable","detail":{"subject":"the socket","reason":"peer says \u001b[31mbad","next_step":"reconnect \u001b[1mnow"}}"#;
-        let error = refused_setup(bytes);
+        let error = refused_setup(Some(1), bytes, "", None);
         assert!(error.body.far(), "peer body must be marked far-origin");
     }
 
     #[test]
-    fn refused_setup_without_a_structured_body_stays_local() {
-        let error = refused_setup(b"no structured body");
-        assert!(!error.body.far());
+    fn refused_setup_without_structured_body_never_falsely_claims_offline_host() {
+        for (exit_code, stderr) in [
+            (Some(1), "no structured body"),
+            (Some(127), "bash: se: command not found"),
+            (
+                Some(1),
+                "se: cannot reach local host socket: Connection refused (os error 111)",
+            ),
+            (Some(255), ""),
+        ] {
+            let error = refused_setup(exit_code, b"no structured body", stderr, None);
+            assert!(!error.body.far());
+            let se_types::Detail::ListenerUnavailable(detail) = error.body.detail() else {
+                panic!(
+                    "expected listener-unavailable, got {:?}",
+                    error.body.detail()
+                );
+            };
+            assert!(
+                !detail.reason.contains("off or unreachable"),
+                "exit={exit_code:?} stderr={stderr:?} reason={}",
+                detail.reason
+            );
+            assert!(
+                !detail.next_step.contains("powered on"),
+                "exit={exit_code:?} stderr={stderr:?} next_step={}",
+                detail.next_step
+            );
+        }
+    }
+
+    #[test]
+    fn refused_setup_reports_explicit_exit_255_ssh_failures_accurately() {
+        let offline = refused_setup(
+            Some(255),
+            b"",
+            "ssh: connect to host sleeper port 22: Host is down",
+            None,
+        );
+        assert!(!offline.body.far());
+        let se_types::Detail::ListenerUnavailable(detail) = offline.body.detail() else {
+            panic!(
+                "expected listener-unavailable, got {:?}",
+                offline.body.detail()
+            );
+        };
+        assert!(
+            detail.reason.contains("powered off or unreachable"),
+            "{}",
+            detail.reason
+        );
+        assert!(detail.reason.contains("host is down"), "{}", detail.reason);
+        assert!(
+            detail.next_step.contains("powered on"),
+            "{}",
+            detail.next_step
+        );
+
+        let auth = refused_setup(Some(255), b"", "Permission denied (publickey).", None);
+        let se_types::Detail::ListenerUnavailable(detail) = auth.body.detail() else {
+            panic!(
+                "expected listener-unavailable, got {:?}",
+                auth.body.detail()
+            );
+        };
+        assert!(
+            detail.reason.contains("SSH authentication was refused"),
+            "{}",
+            detail.reason
+        );
+        assert!(
+            !detail.reason.contains("off or unreachable"),
+            "{}",
+            detail.reason
+        );
+        assert!(
+            !detail.next_step.contains("powered on"),
+            "{}",
+            detail.next_step
+        );
     }
 }

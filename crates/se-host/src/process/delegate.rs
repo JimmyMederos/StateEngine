@@ -281,6 +281,7 @@ impl LaunchCoordinator {
     }
 
     async fn qualify_delegate(&self, plan: &DelegateStartPlan, deadline: &Deadline) -> Result<()> {
+        let qualify_deadline = delegate_qualify_deadline(deadline)?;
         let harness = self.harness_for(plan.stored_provider)?;
         let provider = plan.provider;
         let configuration = self.live_configuration();
@@ -289,7 +290,7 @@ impl LaunchCoordinator {
         let (command, qualification) = self
             .store
             .pool
-            .run_owned(deadline, move || {
+            .run_owned(&qualify_deadline, move || {
                 let command = super::launch_util::resolve_provider_launch(
                     &configuration,
                     provider,
@@ -312,7 +313,7 @@ impl LaunchCoordinator {
                     command: command.executable,
                 },
                 qualification,
-                super::launch_util::call(self.store.generation, deadline)?,
+                super::launch_util::call(self.store.generation, &qualify_deadline)?,
             )
             .await?;
         Ok(())
@@ -639,6 +640,63 @@ impl LaunchCoordinator {
                 job.wake.event.notify_one();
             }
         }
+        Ok(())
+    }
+}
+
+/// Reserve `LAUNCH_CLEANUP_RESERVE` plus startup headroom so a slow-but-successful
+/// qualification still leaves room to create and start the worker, and a hanging
+/// probe refuses well inside the caller's clock with margin to send the reply.
+const DELEGATE_POST_QUALIFY_RESERVE: Duration =
+    super::supervisor::LAUNCH_CLEANUP_RESERVE.saturating_add(Duration::from_secs(4));
+const DELEGATE_REPLY_HEADROOM: Duration = Duration::from_secs(2);
+
+fn delegate_qualify_deadline(deadline: &Deadline) -> Result<Deadline> {
+    let remaining = deadline.remaining()?;
+    let reserve = if remaining > DELEGATE_POST_QUALIFY_RESERVE {
+        DELEGATE_POST_QUALIFY_RESERVE
+    } else if remaining > DELEGATE_REPLY_HEADROOM {
+        DELEGATE_REPLY_HEADROOM
+    } else {
+        Duration::ZERO
+    };
+    deadline.stage(remaining.saturating_sub(reserve))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DELEGATE_POST_QUALIFY_RESERVE, DELEGATE_REPLY_HEADROOM, delegate_qualify_deadline,
+    };
+    use crate::client::lease::Deadline;
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::Duration,
+    };
+
+    type Check = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn delegate_qualify_deadline_keeps_startup_and_reply_headroom() -> Check {
+        let full = Deadline::new(Duration::from_secs(30), Arc::new(AtomicBool::new(false)))?;
+        let capped = delegate_qualify_deadline(&full)?;
+        let reserved = full.at().saturating_duration_since(capped.at());
+        assert!(
+            reserved >= DELEGATE_POST_QUALIFY_RESERVE - Duration::from_millis(50),
+            "expected at least {:?} reserved on full deadline, got {:?}",
+            DELEGATE_POST_QUALIFY_RESERVE,
+            reserved
+        );
+
+        let shorter = Deadline::new(Duration::from_secs(8), Arc::new(AtomicBool::new(false)))?;
+        let capped_short = delegate_qualify_deadline(&shorter)?;
+        let reserved_short = shorter.at().saturating_duration_since(capped_short.at());
+        assert!(
+            reserved_short >= DELEGATE_REPLY_HEADROOM - Duration::from_millis(50),
+            "expected at least {:?} reply headroom on shorter deadline, got {:?}",
+            DELEGATE_REPLY_HEADROOM,
+            reserved_short
+        );
         Ok(())
     }
 }

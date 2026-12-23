@@ -2,7 +2,7 @@
 use super::staging;
 use crate::{
     channel::{unavailable, unavailable_with_next_step},
-    ssh::command::ssh,
+    ssh::command::ssh_discover,
 };
 use se_proc::canonicalize_path;
 use se_remote::ssh::validate_destination;
@@ -32,22 +32,9 @@ impl Image {
 }
 pub(crate) async fn describe(destination: &str, distribution: &Path) -> Result<Image> {
     validate_destination(destination)?;
-    // Probe fixed commands, not caller-controlled shell fragments. No probe
-    // mutates the remote host or stops an incompatible incumbent.
-    let mut probe = ssh(destination, "uname -sm".into()).await?;
-    if !probe.success {
-        // A login shell whose built-in `uname` rejects `-sm` fails the bare
-        // probe; POSIX sh runs the system `uname` instead.
-        let retry = ssh(destination, staging::sh("uname -sm")).await?;
-        if retry.success {
-            probe = retry;
-        } else if !retry.stderr_tail.is_empty() {
-            // The system `uname` path's verdict is the one a refusal should
-            // name; the bare probe's stays when the retry said nothing.
-            probe.stderr_tail = retry.stderr_tail;
-        }
-    }
-    let first_tail = probe.stderr_tail;
+    let mut probe = probe_uname(destination).await?;
+    let (first_exit, first_failure, first_tail) =
+        (probe.exit_code, probe.ssh_failure, probe.stderr_tail);
     let (unix, platform) = (probe.success, std::mem::take(&mut *probe.stdout));
     let platform = String::from_utf8(platform)
         .map_err(|_| unavailable("SSH platform response is not UTF-8"))?;
@@ -61,7 +48,7 @@ pub(crate) async fn describe(destination: &str, distribution: &Path) -> Result<I
         // "MSYS_NT-10.0-26100 x86_64"), is verified through the Windows
         // architecture probe before it is rejected.
         _ => {
-            let probe = ssh(
+            let probe = ssh_discover(
                 destination,
                 staging::powershell(
                     "[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()",
@@ -88,9 +75,10 @@ pub(crate) async fn describe(destination: &str, distribution: &Path) -> Result<I
                     terminal::line(&named)
                 )));
             } else {
-                return Err(discovery_failure(
+                return Err(discovery_failure_from_probes(
                     destination,
-                    reported_discovery_cause(&first_tail, &probe.stderr_tail),
+                    (first_exit, &first_tail, first_failure),
+                    (probe.exit_code, &probe.stderr_tail, probe.ssh_failure),
                 ));
             }
         }
@@ -143,6 +131,27 @@ pub(crate) async fn describe(destination: &str, distribution: &Path) -> Result<I
     })
 }
 
+/// Probe fixed Unix `uname -sm` commands without mutating the remote host.
+async fn probe_uname(destination: &str) -> Result<crate::ssh_transport::SshOutcome> {
+    let mut probe = ssh_discover(destination, "uname -sm".into()).await?;
+    if !probe.success {
+        // A login shell whose built-in `uname` rejects `-sm` fails the bare
+        // probe; POSIX sh runs the system `uname` instead.
+        let retry = ssh_discover(destination, staging::sh("uname -sm")).await?;
+        if retry.success {
+            return Ok(retry);
+        }
+        if !retry.stderr_tail.is_empty() {
+            // The system `uname` path's verdict is the one a refusal should
+            // name; the bare probe's stays when the retry said nothing.
+            probe.exit_code = retry.exit_code;
+            probe.ssh_failure = retry.ssh_failure;
+            probe.stderr_tail = retry.stderr_tail;
+        }
+    }
+    Ok(probe)
+}
+
 /// The SSH client stderr tail a discovery refusal should name: the
 /// fallback probe's, when it names a cause, otherwise the first probe's
 /// (a failed `uname -sm` that reported the real verdict, such as a
@@ -151,23 +160,97 @@ fn reported_discovery_cause<'a>(first: &'a str, fallback: &'a str) -> &'a str {
     if fallback.is_empty() { first } else { fallback }
 }
 
+fn discovery_failure_from_probes(
+    destination: &str,
+    first: (Option<i32>, &str, Option<crate::ssh_transport::SshFailure>),
+    fallback: (Option<i32>, &str, Option<crate::ssh_transport::SshFailure>),
+) -> SeError {
+    let reported = reported_discovery_cause(first.1, fallback.1);
+    let (exit_code, failure) = if !fallback.1.is_empty() {
+        (fallback.0, fallback.2)
+    } else if !first.1.is_empty() {
+        (first.0, first.2)
+    } else {
+        (fallback.0.or(first.0), fallback.2.or(first.2))
+    };
+    discovery_failure(destination, exit_code, reported, failure)
+}
+
 /// A discovery refusal names the SSH client's own verdict when the client
-/// said one; the uninformative fallback stays when stderr carried nothing.
-fn discovery_failure(destination: &str, reported: &str) -> SeError {
-    if reported.is_empty() {
-        return unavailable(
-            "remote platform discovery failed; check the SSH destination and supported native platform",
-        );
-    }
+/// said one; classify distinct OpenSSH exit-255 failures accurately so answered
+/// hosts are never misreported as powered off.
+fn discovery_failure(
+    destination: &str,
+    exit_code: Option<i32>,
+    reported: &str,
+    classified: Option<crate::ssh_transport::SshFailure>,
+) -> SeError {
+    use crate::ssh_transport::SshFailure;
+    let failure =
+        classified.or_else(|| crate::ssh_transport::classify_ssh_failure(exit_code, reported));
+    let tail_clause = if reported.is_empty() {
+        String::new()
+    } else {
+        format!("; the SSH client reported: {}", terminal::line(reported))
+    };
+    let (reason, next_step) = match failure {
+        Some(SshFailure::Unreachable(_)) => (
+            format!(
+                "remote platform discovery failed because the remote machine may be powered off or unreachable{tail_clause}"
+            ),
+            format!(
+                "Check that the remote machine is powered on and reachable on the network, verify the destination with `ssh {destination} true`, then retry the pairing."
+            ),
+        ),
+        Some(SshFailure::ConnectionRefused) => (
+            format!(
+                "remote platform discovery failed because the remote machine refused the SSH connection (it may be reachable, but the SSH service is not listening on that port or is blocked by a firewall){tail_clause}"
+            ),
+            format!(
+                "Check that the SSH service is running on {destination} and not blocked by a firewall, verify with `ssh {destination} true`, then retry the pairing."
+            ),
+        ),
+        Some(SshFailure::HostnameUnresolved) => (
+            format!(
+                "remote platform discovery failed because the remote hostname could not be resolved{tail_clause}"
+            ),
+            format!(
+                "Check the SSH host name, DNS settings, or destination alias in your SSH configuration with `ssh {destination} true`, then retry the pairing."
+            ),
+        ),
+        Some(SshFailure::AuthenticationRefused) => (
+            format!(
+                "remote platform discovery failed because SSH authentication was refused{tail_clause}"
+            ),
+            format!(
+                "Check the SSH user, key, and remote authorized_keys with `ssh {destination} true`, then retry the pairing."
+            ),
+        ),
+        Some(SshFailure::HostKeyFailed) => (
+            format!(
+                "remote platform discovery failed because SSH host key verification failed{tail_clause}"
+            ),
+            format!(
+                "Check ~/.ssh/known_hosts and verify the host fingerprint with `ssh {destination} true`, then retry the pairing."
+            ),
+        ),
+        None if reported.is_empty() => (
+            "remote platform discovery failed; check the SSH destination and supported native platform".into(),
+            format!(
+                "Verify the destination login and platform with `ssh {destination} true`, then retry the pairing."
+            ),
+        ),
+        None => (
+            format!("remote platform discovery failed{tail_clause}"),
+            format!(
+                "Verify the destination login and remote shell with `ssh {destination} true`, fix what it reports, then retry the pairing."
+            ),
+        ),
+    };
     SeError::new(Detail::ListenerUnavailable(details::ListenerUnavailable {
         subject: "remote machine connection".into(),
-        reason: format!(
-            "remote platform discovery failed; the SSH client reported: {}",
-            terminal::line(reported)
-        ),
-        next_step: format!(
-            "Verify the destination login with `ssh {destination} true`, fix what it reports (key, account or network), then retry the pairing."
-        ),
+        reason,
+        next_step,
     }))
 }
 
@@ -224,7 +307,8 @@ fn image(target: &str, executable: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::reported_discovery_cause;
+    use super::{discovery_failure, reported_discovery_cause};
+    use se_types::Detail;
 
     #[test]
     fn keeps_the_first_cause_when_the_fallback_is_silent() {
@@ -245,5 +329,107 @@ mod tests {
     #[test]
     fn stays_empty_when_both_probes_said_nothing() {
         assert_eq!(reported_discovery_cause("", ""), "");
+    }
+
+    #[test]
+    fn discovery_failure_distinguishes_offline_refused_auth_hostkey_dns_and_remote_errors() {
+        for tail in [
+            "ssh: connect to host sleeper port 22: Connection timed out",
+            "ssh: connect to host sleeper port 22: Operation timed out",
+            "ssh: connect to host sleeper port 22: No route to host",
+            "ssh: connect to host sleeper port 22: Host is down",
+            "ssh: connect to host sleeper port 22: Network is unreachable",
+            "",
+        ] {
+            let error = discovery_failure("sleeper", Some(255), tail, None);
+            let Detail::ListenerUnavailable(detail) = error.body.detail() else {
+                panic!(
+                    "expected listener-unavailable, got {:?}",
+                    error.body.detail()
+                );
+            };
+            assert!(
+                detail.reason.contains("powered off or unreachable"),
+                "tail={tail:?} reason={}",
+                detail.reason
+            );
+            assert!(
+                detail.next_step.contains("powered on and reachable"),
+                "tail={tail:?} next_step={}",
+                detail.next_step
+            );
+            assert!(
+                detail.next_step.contains("ssh sleeper true"),
+                "tail={tail:?} next_step={}",
+                detail.next_step
+            );
+        }
+
+        for (exit_code, tail, expect_reason) in [
+            (
+                Some(255),
+                "ssh: connect to host sleeper port 22: Connection refused",
+                "refused the SSH connection",
+            ),
+            (
+                Some(255),
+                "banner exchange: Connection to 127.0.0.1 port 22: Connection refused",
+                "refused the SSH connection",
+            ),
+            (
+                Some(255),
+                "user@sleeper: Permission denied (publickey).",
+                "SSH authentication was refused",
+            ),
+            (
+                Some(255),
+                "Permission denied (publickey).",
+                "SSH authentication was refused",
+            ),
+            (
+                Some(255),
+                "Host key verification failed.",
+                "SSH host key verification failed",
+            ),
+            (
+                Some(255),
+                "Could not resolve hostname ghost",
+                "hostname could not be resolved",
+            ),
+            (
+                Some(127),
+                "bash: se: command not found",
+                "bash: se: command not found",
+            ),
+            (
+                Some(1),
+                "se: cannot reach local host socket: Connection refused (os error 111)",
+                "se: cannot reach local host socket: Connection refused (os error 111)",
+            ),
+            (Some(1), "", "supported native platform"),
+        ] {
+            let error = discovery_failure("sleeper", exit_code, tail, None);
+            let Detail::ListenerUnavailable(detail) = error.body.detail() else {
+                panic!(
+                    "expected listener-unavailable, got {:?}",
+                    error.body.detail()
+                );
+            };
+            assert!(
+                detail.reason.contains(expect_reason),
+                "exit={exit_code:?} tail={tail:?} reason={}",
+                detail.reason
+            );
+            assert!(
+                !detail.reason.contains("off or unreachable"),
+                "exit={exit_code:?} tail={tail:?} reason={}",
+                detail.reason
+            );
+            assert!(
+                !detail.next_step.contains("powered on"),
+                "exit={exit_code:?} tail={tail:?} next_step={}",
+                detail.next_step
+            );
+        }
     }
 }
