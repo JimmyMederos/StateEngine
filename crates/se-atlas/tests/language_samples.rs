@@ -179,13 +179,13 @@ fn imports_lead_to_the_one_file_they_name() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// What a component's script declares stays inside it: a test with a `url`
-/// of its own is no test of the component, one importing it is.
+/// What a component's script declares stays inside it: a test using some
+/// other `url` is no test of the component, one importing it is.
 #[test]
 fn a_component_is_tested_by_what_imports_it_not_by_a_shared_local_name() -> TestResult {
     let card = "---\nconst url = Astro.props.url;\n---\n<a href={url}>go</a>\n";
     let page = "---\nimport Card from '../ui/Card.astro';\n---\n<Card url=\"/\" />\n";
-    let loose = "test('links', () => { const url = '/'; open(url); });\n";
+    let loose = "import { url } from 'site';\ntest('links', () => visit(url));\n";
     let own = "import Panel from '../src/ui/Panel.vue';\ntest('panel', () => mount(Panel));\n";
     let repo = TestRepo::build(
         "component-impact",
