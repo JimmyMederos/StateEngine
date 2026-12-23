@@ -7,8 +7,15 @@ use crate::service::{
 };
 use rusqlite::OptionalExtension;
 use se_atlas::{
-    index::custody::GuardedRead,
-    query::cochange::{Companions, companions},
+    index::{
+        custody::{GuardedRead, IndexSourceRoot},
+        store::Reader,
+    },
+    query::{
+        cochange::{Companions, companions},
+        leftovers::{Leftovers, file_leftovers, leftovers},
+        names::NameDelta,
+    },
 };
 use se_types::{AgentId, Result};
 use std::{
@@ -66,11 +73,33 @@ impl Root {
         })
     }
 
-    /// Whether an indexed file other than `path` still holds `name`.
-    pub(crate) fn named_elsewhere(&self, name: &str, path: &str) -> Result<bool> {
+    /// What still says a name the diff took from its file, by `deadline`.
+    pub(crate) fn leftovers(&self, delta: &NameDelta, deadline: Instant) -> Result<Leftovers> {
+        self.read_leftovers(|reader, source| leftovers(reader, source, delta, deadline))
+    }
+
+    /// What still names a file that is gone from `path`, by `deadline`.
+    pub(crate) fn file_leftovers(&self, path: &str, deadline: Instant) -> Result<Leftovers> {
+        self.read_leftovers(|reader, source| file_leftovers(reader, source, path, deadline))
+    }
+
+    fn read_leftovers(
+        &self,
+        read: impl FnOnce(&Reader, &IndexSourceRoot) -> se_atlas::index::Result<Leftovers>,
+    ) -> Result<Leftovers> {
+        let Some(source) = self.shared.source() else {
+            // Nothing was read, which `complete` false says.
+            return Ok(Leftovers::default());
+        };
+        self.shared
+            .with_reader(|reader| read(reader, &source).map_err(|e| index_error(&e)))
+    }
+
+    /// The innermost function or type in `path` that holds `line`.
+    pub(crate) fn enclosing(&self, path: &str, line: u32) -> Result<Option<String>> {
         self.shared.with_reader(|reader| {
-            se_atlas::query::touched::named_elsewhere(reader, name, path)
-                .map_err(|e| index_error(&e))
+            let snapshot = reader.snapshot().map_err(|e| index_error(&e))?;
+            super::wire::find::enclosing_name(snapshot.connection(), path, line)
         })
     }
 

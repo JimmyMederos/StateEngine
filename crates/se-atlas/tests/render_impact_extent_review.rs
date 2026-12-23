@@ -372,6 +372,8 @@ fn busy_diff(files: usize, base: &str, stem: &str) -> Made<DiffScope> {
             path: path.clone(),
             lines: (100, 220),
             sig: None,
+            container: None,
+            uses: None,
         });
         scope.removed.push(RemovedSymbol {
             path: path.clone(),

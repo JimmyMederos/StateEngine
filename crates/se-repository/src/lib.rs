@@ -20,7 +20,7 @@ mod watch_inventory;
 #[cfg(any(windows, target_os = "macos"))]
 mod watch_repository;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock, mpsc},
     time::Instant,
@@ -123,6 +123,11 @@ pub struct ChangedPaths {
     /// The changed lines of modified text files among the first listed paths.
     /// A path without them is new, deleted, binary, large or past the bound.
     pub hunks: Hunks,
+    /// The base text of deleted files among the first listed paths, but for a
+    /// large one.
+    pub deleted: BTreeMap<String, Vec<u8>>,
+    /// Listed paths known not to exist at the base.
+    pub added: BTreeSet<String>,
 }
 
 /// What `root`'s working tree changed against `base` (a branch, tag, commit

@@ -161,6 +161,8 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
         path: path.clone(),
         lines: (line, line),
         sig: Some("pub fn wide()".into()),
+        container: None,
+        uses: None,
     };
     fn unknown<T>() -> std::result::Result<Answer<Read<T>>, Box<dyn std::error::Error>> {
         answer(Read::Unknown {
@@ -191,11 +193,9 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
     let text = reply["result"]["content"][0]["text"]
         .as_str()
         .ok_or("no text")?;
-    assert!(text.starts_with("# 2 definitions"), "{text}");
-    assert!(
-        text.contains("call again with section \"outline\""),
-        "{text}"
-    );
+    assert!(text.starts_with("2 definitions of wide; "), "{text}");
+    assert!(text.contains("(section \"outline\")"), "{text}");
+    assert!(!text.contains("--section"), "{text}");
     assert!(!text.contains("se atlas"), "{text}");
     Ok(())
 }

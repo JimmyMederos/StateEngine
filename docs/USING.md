@@ -150,7 +150,9 @@ edit and returns, in one call, the definition with its signature and first lines
 callers and other references, dependents within two hops with possible covering
 tests and linked records, and the changes Atlas indexed in that file in the last
 seven days, with the agent and age of each edit StateEngine witnessed. A file target lists its declarations; a
-symbol lists the declarations next to it, and `section: "outline"` returns them all.
+symbol shows its source, the lines that use it with the function each stands in, and the
+tests that name it. Everything further off is one count that names the `section` to ask
+for it. A name with several definitions lists them to choose from, likeliest first.
 Each section keeps its own coverage; refs and recent changes continue with a cursor.
 `stateengine_atlas_find` locates symbols, paths and live source text by query; project
 messages, working notes, captured agent edits, commits and turns are searched by
@@ -159,9 +161,13 @@ use the name with no import to prove it (marked `possible caller`), dependents,
 possible covering tests (or that none reach it) and linked records, for one target or,
 with `diff: true` or a base revision, for what the working tree changed. A diff follows
 only the functions and types your changed lines touch, so an edit inside one function
-does not list the callers of its neighbours; a change outside every symbol, or a name
-that is gone but still used elsewhere, lists what the whole file reaches. It also names
-changed tests to run and other agents' witnessed edits of the same files in the last day.
+does not list the callers of its neighbours; a change outside every symbol lists what the
+whole file reaches. A renamed function, type or constant is paired with its new name
+(`renamed: old → new`) and every line that still says the old one is listed, code first,
+then comments, strings, docs and configuration; the same goes for one that was removed or
+moved and for a deleted file. A changed signature or value lists the lines that use it.
+When nothing is left over, the answer says so. It also names changed tests to run and
+other agents' witnessed edits of the same files in the last day.
 Both forms end with files often changed together with these in Git history, such as
 `docs/guide.md · changed together in 6 commits`. That is a habit read from the last 1,000
 first-parent commits, without merges or commits of more than 40 files: a hint of what
