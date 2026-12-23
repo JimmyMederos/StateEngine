@@ -153,6 +153,9 @@ pub struct Impact {
     /// Evidence gaps encountered while expanding impact (unreadable or partial
     /// defining files, or internal expansion limits).
     pub incomplete: ImpactIncomplete,
+    /// The defining file whose users cannot be followed, when nothing proven
+    /// was found: unknown, not none.
+    pub unfollowed: Option<String>,
 }
 
 /// Honest accounting of evidence gaps that prevent claiming complete impact.
@@ -224,6 +227,7 @@ pub fn impact_with_source(
         changes: Section::default(),
         deadline_reached: false,
         incomplete: ImpactIncomplete::default(),
+        unfollowed: None,
     };
     let direct = name_postings(&snapshot, &target)?;
     let expansion = expand_intra_file(&snapshot, root, &target, &direct, &budget)?;
@@ -283,6 +287,12 @@ pub fn impact_with_source(
         out.tests.more_is_floor || out.deadline_reached || out.incomplete.any();
     out.tests = section;
     finalize_callers(&snapshot, walked, &test_ids, &mut out)?;
+    let proven = |caller: &Caller| matches!(caller.via, CallerVia::Imports | CallerVia::Dependent);
+    if out.tests.items.is_empty() && !out.callers.items.iter().any(proven) {
+        out.unfollowed = super::unfollowed(&out.files);
+        out.callers.more_is_floor |= out.unfollowed.is_some();
+        out.tests.more_is_floor |= out.unfollowed.is_some();
+    }
     if on_time(&mut out) {
         records(&snapshot, &target, &budget, &mut out)?;
     } else {

@@ -41,6 +41,7 @@ pub use target::{FileRef, Resolved, SymbolRef, Target, resolve};
 
 use crate::index::{
     Result,
+    extract::imports_unknown,
     store::{ReadSnapshot, Reader},
 };
 use std::{
@@ -203,6 +204,13 @@ pub(crate) fn name_postings(
         .into_iter()
         .map(|(file, _)| file)
         .collect())
+}
+
+/// The first of `files` that others may use in a way the index cannot see.
+pub(crate) fn unfollowed<'a>(files: impl IntoIterator<Item = &'a FileRef>) -> Option<String> {
+    let mut files = files.into_iter();
+    let file = files.find(|file| imports_unknown(&file.path))?;
+    Some(file.path.clone())
 }
 
 /// The directory part of a root-relative path, empty at the root.

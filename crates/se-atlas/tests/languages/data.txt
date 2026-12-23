@@ -1,0 +1,445 @@
+@@ infra/main.tf
+# resource "ghost" "x" {}
+variable "region" {
+  default = "resource \"fake\" \"y\" {}"
+}
+resource "store_bucket" "logs" {
+  name = var.region
+}
+module "net" {
+  source = "./modules/net"
+}
+output "url" { value = store_bucket.logs.id }
+locals {
+  zone = "a"
+}
+@@ has
+2 variable region
+3 key default
+5 struct logs
+8 module net
+9 key source
+11 const url
+12 namespace locals
+13 key zone
+@@ nix/shell.nix
+{ pkgs, ... }:
+let
+  # ghost = x: x;
+  base = import ./base.nix;
+  addTool = name: "fake = x: x; ${name}";
+in {
+  packages = [ (addTool "jq") ];
+}
+@@ has
+4 key base
+5 function addTool
+7 key packages
+@@ calls addTool 7
+@@ tools/rules.bzl
+load("//lib:paths.bzl", "join")
+# def ghost(): pass
+LIMIT = 3
+def pack_files(name, srcs):
+    """def fake(): pass"""
+    return srcs
+pack_files(
+    name = "site",
+    srcs = [],
+)
+@@ has
+3 variable LIMIT
+4 function pack_files
+7 target site
+@@ calls pack_files 7
+@@ cmake/CMakeLists.txt
+# function(ghost)
+project(kiln)
+include(cmake/warnings.cmake)
+add_subdirectory(glaze)
+function(add_clay name)
+  message("function(fake)")
+endfunction()
+macro(set_heat)
+endmacro()
+add_library(kiln_core core.cpp)
+add_clay(pot)
+option(WITH_GLAZE "x" ON)
+@@ has
+2 module kiln
+5 function add_clay
+8 macro set_heat
+10 target kiln_core
+12 variable WITH_GLAZE
+@@ calls add_clay 11
+@@ meson/meson.build
+project('loom', 'c')
+# ghost = 1
+subdir('thread')
+deps = dependency('zlib')
+loom_lib = library('loom', 'loom.c')
+test('weaves', loom_lib)
+@@ has
+1 module loom
+4 variable deps
+5 target loom
+6 test weaves
+@@ tasks/justfile
+# ghost:
+out := "build"
+build target: clean
+    cargo build {{target}}
+clean:
+    rm -rf {{out}}
+@@ has
+2 variable out
+3 target build
+5 target clean
+@@ calls clean 3
+@@ proto/mail.proto
+syntax = "proto3";
+package post.mail;
+import "post/address.proto";
+// message Ghost {}
+message Parcel {
+  string label = 1;
+  oneof way { int32 road = 2; }
+}
+enum Speed { SLOW = 0; FAST = 1; }
+service Mail {
+  rpc Send(Parcel) returns (Parcel);
+}
+@@ has
+2 namespace post
+2 namespace mail
+5 struct Parcel
+6 field label
+7 struct way
+7 field road
+9 enum Speed
+9 variant SLOW
+9 variant FAST
+10 interface Mail
+11 method Send
+@@ idl/pet.thrift
+namespace py zoo.pet
+include "food.thrift"
+# struct Ghost {}
+const i32 MAX = 3
+typedef i64 Id
+enum Kind { CAT = 1, DOG }
+struct Pet {
+  1: required string name,
+  2: optional Id id
+}
+service Zoo {
+  Pet find(1: Id id)
+}
+@@ has
+1 namespace pet
+1 namespace zoo
+4 const MAX
+5 type Id
+6 enum Kind
+6 variant CAT
+6 variant DOG
+7 struct Pet
+8 field name
+9 field id
+11 interface Zoo
+12 method find
+@@ idl/seat.capnp
+@0xdbb9ad1f14bf0b36;
+# struct Ghost {}
+struct Seat {
+  row @0 :Text;
+  taken @1 :Bool;
+}
+enum Class { first @0; coach @1; }
+interface Booking { book @0 (seat :Seat) -> (ok :Bool); }
+const rows :UInt32 = 40;
+@@ has
+3 struct Seat
+4 field row
+5 field taken
+7 enum Class
+7 variant first
+7 variant coach
+8 interface Booking
+8 method book
+9 const rows
+@@ api/schema.graphql
+# type Ghost { id: ID }
+type Book implements Node {
+  title: String!
+  pages(from: Int): [Int]
+}
+enum Genre { FICTION POETRY }
+input NewBook { title: String }
+union Media = Book | Film
+scalar Date
+query FindBook { book { title } }
+fragment Parts on Book { title }
+@@ has
+2 struct Book
+3 field title
+4 field pages
+6 enum Genre
+6 variant FICTION
+6 variant POETRY
+7 struct NewBook
+7 field title
+8 type Media
+9 type Date
+10 function FindBook
+11 function Parts
+@@ db/schema.prisma
+// model Ghost { id Int }
+datasource db {
+  provider = "sqlite"
+}
+enum Role {
+  ADMIN
+  GUEST
+}
+model User {
+  id   Int  @id
+  role Role
+  @@index([role])
+}
+@@ has
+2 module db
+5 enum Role
+6 variant ADMIN
+7 variant GUEST
+9 struct User
+10 field id
+11 field role
+@@ styles/card.css
+/* .ghost { } */
+@import "reset.css";
+:root { --edge: 2px; }
+.card, .tile:hover { border: var(--edge); }
+.card .title { content: ".fake { }"; }
+#main { margin: 0; }
+@media (min-width: 1px) { .wide { margin: 0; } }
+@keyframes spin { from { top: 0; } }
+@@ has
+3 variable --edge
+4 class card
+4 class tile
+5 class title
+6 key main
+7 class wide
+8 key spin
+@@ styles/nav.scss
+// .ghost { }
+@use "theme";
+$gap: 4px;
+@mixin round($r) { border-radius: $r; }
+@function half-of($n) { @return $n / 2; }
+.nav {
+  width: half-of($gap);
+  &__item { @include round(2px); }
+  .link { color: red; }
+}
+%base { top: 0; }
+@@ has
+3 variable gap
+4 macro round
+5 function half-of
+6 class nav
+8 class nav__item
+9 class link
+11 class base
+@@ calls half-of 7
+@@ styles/form.less
+// .ghost { }
+@import "colors.less";
+@space: 4px;
+.rounded(@r) { border-radius: @r; }
+.form { .rounded(@space); .hint { color: red; } }
+@@ has
+3 variable space
+4 class rounded
+5 class form
+5 class hint
+@@ web/index.html
+<!DOCTYPE html>
+<!-- <h1 id="ghost">Ghost</h1> -->
+<html><head>
+<script src="app.js"></script>
+<script>
+function openMenu() { closeMenu(); }
+function closeMenu() {}
+</script>
+</head><body>
+<h1>Welcome <b>home</b></h1>
+<div id="menu" onclick="openMenu()">function fake() {}</div>
+<h2>News</h2>
+</body></html>
+@@ has
+6 function openMenu
+7 function closeMenu
+10 section Welcome home
+11 key menu
+12 section News
+@@ calls openMenu 11
+@@ calls closeMenu 6
+@@ ui/layout.xml
+<?xml version="1.0"?>
+<!-- <item name="ghost"/> -->
+<layout>
+  <button id="save">Save</button>
+  <item name="title" value="x"/>
+</layout>
+@@ has
+4 key save
+5 key title
+@@ conf/app.ini
+; [ghost]
+name = shop
+[server]
+port = 80
+# host = x
+host: local
+@@ has
+2 key name
+3 table server
+4 key port
+6 key host
+@@ conf/.env.example
+# GHOST=1
+API_URL=http://localhost
+export TOKEN=
+@@ has
+2 key API_URL
+3 key TOKEN
+@@ docs/paper.tex
+% \section{Ghost}
+\documentclass{article}
+\input{intro}
+\newcommand{\unit}[1]{#1}
+\section{Method}
+\label{sec:method}
+\subsection{Setup}
+\section{Results}
+@@ has
+4 macro unit
+5 section Method
+6 key sec:method
+7 section Setup
+8 section Results
+@@ net/policy.rego
+package net.policy
+import data.hosts
+# ghost { true }
+default allow = false
+allow { is_local(input.ip) }
+is_local(ip) { ip == "127.0.0.1" }
+@@ has
+1 namespace net
+1 namespace policy
+4 function allow
+6 function is_local
+@@ calls is_local 5
+@@ conf/site.jsonnet
+local lib = import 'lib.libsonnet';
+// local ghost(x) = x;
+local scaleBy(n) = n * 2;
+{
+  size: scaleBy(3),
+  note: 'local fake(x) = x',
+}
+@@ has
+1 variable lib
+3 function scaleBy
+5 key size
+6 key note
+@@ calls scaleBy 5
+@@ manifests/web.pp
+# class ghost {}
+class web::server ( $port = 80 ) {
+  include web::cache
+  file { '/etc/web': ensure => present }
+}
+define web::site ($root) { }
+node 'a' { }
+@@ has
+2 class server
+2 namespace web
+6 function site
+7 module a
+@@ m4/check.m4
+dnl AC_DEFUN([GHOST])
+AC_DEFUN([CHECK_LOOM], [
+  AC_MSG_RESULT([ok])
+])
+@@ has
+2 macro CHECK_LOOM
+@@ build/build.ninja
+# rule ghost
+include rules.ninja
+cflags = -O2
+rule cc
+  command = gcc $in
+build out.o: cc in.c
+@@ has
+3 variable cflags
+4 function cc
+6 target out.o
+@@ infra/site.bicep
+// param ghost string
+param place string = 'eu'
+var full = 'x${place}'
+resource store 'Kind/a@2020' = { name: full }
+module net './net.bicep' = { name: 'n' }
+output id string = store.id
+@@ has
+2 variable place
+3 variable full
+4 struct store
+5 module net
+6 variable id
+@@ idl/clock.wit
+package time:clock;
+// interface ghost {}
+interface now {
+  record stamp { secs: u64 }
+  read-now: func() -> stamp;
+}
+world host { import now; }
+@@ has
+1 module clock
+1 namespace time
+3 interface now
+4 struct stamp
+4 field secs
+5 method read-now
+7 interface host
+@@ api/shop.smithy
+$version: "2"
+namespace shop.api
+// structure Ghost {}
+service Store { operations: [Buy] }
+operation Buy { input: BuyInput }
+structure BuyInput { item: String }
+@@ has
+2 namespace api
+2 namespace shop
+4 interface Store
+4 field operations
+5 function Buy
+6 struct BuyInput
+6 field item
+@@ syntax/calc.g4
+grammar Calc;
+// ghost : 'x' ;
+expr : term ('+' term)* ;
+term : NUMBER ;
+NUMBER : [0-9]+ ;
+@@ has
+1 module Calc
+3 function expr
+4 function term
+5 function NUMBER
