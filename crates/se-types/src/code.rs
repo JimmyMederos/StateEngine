@@ -363,6 +363,9 @@ pub struct CodeHit {
     pub kind: Option<SymbolKind>,
     pub method: FindMethod,
     pub accuracy: Option<Accuracy>,
+    /// The function or type a matching line sits in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_name: Option<String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Reference {

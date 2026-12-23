@@ -743,7 +743,11 @@ fn assert_grouped(rendered: &str) -> TestResult {
     let lines: Vec<&str> = rendered.lines().collect();
     assert_eq!(lines.first(), Some(&"src/widget.rs"), "{rendered}");
     let entry = lines.get(1).copied().unwrap_or_default();
-    assert!(entry.starts_with("  L1"), "{rendered}");
+    assert!(entry.starts_with("  L1 definition: "), "{rendered}");
+    assert!(
+        rendered.contains("\n  L2 in caller: frobnicate()\n"),
+        "{rendered}"
+    );
     let noisy = |line: &str| line == "src/noisy.rs";
     assert_eq!(
         lines.iter().filter(|line| noisy(line)).count(),
@@ -762,7 +766,7 @@ fn assert_grouped(rendered: &str) -> TestResult {
     assert_eq!(group.len(), HITS_PER_FILE + 1, "{rendered}");
     assert_eq!(
         group.last(),
-        Some(&"  (+3 more in this file; narrow with --in src/noisy.rs)"),
+        Some(&"  +3 more here: --in src/noisy.rs"),
         "{rendered}"
     );
     for raw in ['\u{1b}', '\u{202e}', '\u{200b}'] {
@@ -840,10 +844,7 @@ fn narrowing_to_one_file_reveals_all_hits_and_rejects_unversioned_cursors() -> T
             .filter(|line| line.starts_with("  L"))
             .count();
         assert_eq!(entries, 6, "full={full}: {rendered}");
-        assert!(
-            !rendered.contains("more in this file"),
-            "full={full}: {rendered}"
-        );
+        assert!(!rendered.contains("more here"), "full={full}: {rendered}");
     }
 
     // Empty explain must not print rank_version: 0.

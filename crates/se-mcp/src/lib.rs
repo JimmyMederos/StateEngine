@@ -705,6 +705,5 @@ fn inspect(
         impact: value.impact.as_ref(),
         changes: value.changes.as_ref(),
     };
-    let shares = AtlasInspect::shares(max_bytes.saturating_sub(head.len()));
-    se_atlas::render::inspect(&head, &sections, max_bytes, shares, surface)
+    se_atlas::render::inspect(&head, &sections, max_bytes, surface)
 }

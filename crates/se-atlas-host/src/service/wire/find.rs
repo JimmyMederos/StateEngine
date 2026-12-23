@@ -16,7 +16,7 @@ use crate::service::{
 use rusqlite::{Connection, OptionalExtension};
 use se_atlas::index::{
     custody::{GuardedRead, IndexSourceRoot},
-    extract::LanguageTag,
+    extract::{LanguageTag, SymbolKind as V5Kind, display_name},
 };
 use se_atlas::search::{
     Hit, HitField, KindFilter, MAX_OFFSET, MatchKind, QueryMode, SEARCH_DEADLINE, SearchOutcome,
@@ -488,6 +488,12 @@ fn search_hit(view: &View<'_>, full: bool, hit: &Hit) -> Result<SearchHit> {
             kind: hit.symbol_kind.map(kind),
             method: method(field, matched),
             accuracy: None,
+            // An edit not yet indexed may have moved the outline's lines.
+            enclosing_name: if indexed && field == HitField::Body {
+                enclosing_name(view.conn, path, line)?
+            } else {
+                None
+            },
         }),
         reason: HitReason {
             mode,
@@ -543,6 +549,27 @@ fn symbol_key(conn: &Connection, path: &str, line: u32) -> Result<Option<[u8; 32
         })
         .map_err(|e| sqlite(&e))?;
     Ok(super::hash(blob))
+}
+
+/// The innermost function or type whose body holds `line`, not a field or
+/// enum value, and not one the line itself declares.
+pub(crate) fn enclosing_name(conn: &Connection, path: &str, line: u32) -> Result<Option<String>> {
+    let members = [V5Kind::Variant.code(), V5Kind::Field.code()];
+    conn.prepare_cached(
+        "SELECT v.tok, s.sig FROM sym s JOIN files f ON f.id = s.file
+         JOIN vocab v ON v.id = s.name
+         WHERE f.path=?1 AND s.line<?2 AND s.end_line>=?2 AND s.kind NOT IN (?3, ?4)
+         ORDER BY s.end_line - s.line, s.id DESC LIMIT 1",
+    )
+    .and_then(|mut select| {
+        let row = rusqlite::params![path, line, members[0], members[1]];
+        let name = |row: &rusqlite::Row<'_>| {
+            let (lower, sig): (String, Option<String>) = (row.get(0)?, row.get(1)?);
+            Ok(display_name(sig.as_deref(), &lower))
+        };
+        select.query_row(row, name).optional()
+    })
+    .map_err(|e| sqlite(&e))
 }
 
 /// Up to two lines either side of a hit, read live through custody.
