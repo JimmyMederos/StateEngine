@@ -8,7 +8,7 @@ mod outcome;
 mod reading;
 pub use ask::*;
 pub(crate) use outcome::*;
-pub use reading::{Reading, questions};
+pub use reading::{Reading, questions, typed};
 fn bytes() -> u32 {
     16384
 }

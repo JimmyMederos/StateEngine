@@ -47,12 +47,45 @@ pub fn read(question: &str) -> Reading {
     if let Some(pattern) = pattern(text) {
         return Reading::Regex(pattern.to_owned());
     }
+    match one_name(text) {
+        Some(name) => single(name),
+        None => several(text),
+    }
+}
+
+/// The one word of `question` that names something, exactly as typed. Some
+/// languages hold marks in a name that [`read`] tidies away, as `empty?` in
+/// Ruby and `list->string` in Scheme do, so the index is asked for it first.
+pub fn typed(question: &str) -> Option<&str> {
+    let text = question.trim();
+    let quoted = enclosed(text, '"').or_else(|| enclosed(text, '\''));
+    if quoted.is_some() {
+        return None;
+    }
+    one_name(enclosed(text, '`').unwrap_or(text))
+}
+
+/// The name `text` consists of, or asks about in words that add nothing.
+fn one_name(text: &str) -> Option<&str> {
     let mut words = text.split_whitespace();
     match (words.next(), words.next(), words.next()) {
-        (Some(one), None, _) => single(one),
-        (Some(first), Some(name), None) if declares(first, name) => single(name),
-        _ => several(text),
+        (Some(one), None, _) => return Some(one),
+        (Some(first), Some(name), None) if declares(first, name) => return Some(name),
+        _ => {}
     }
+    match asked_about(text)?.as_slice() {
+        [name] => Some(name),
+        _ => None,
+    }
+}
+
+/// The names in `text` when every other word only asks about them.
+fn asked_about(text: &str) -> Option<Vec<&str>> {
+    let names =
+        |word: &&str| code_like(word) || (joined_by(word, ":/#~.-") && !listed(ASKING, word));
+    let (names, others): (Vec<&str>, Vec<&str>) = text.split_whitespace().partition(names);
+    let only = others.iter().all(|word| listed(ASKING, word));
+    only.then_some(names)
 }
 
 /// Several bare command-line words as the questions they mean: one sentence
@@ -72,7 +105,8 @@ pub fn questions(arguments: Vec<String>) -> Vec<String> {
 /// The names in `question` when it is nothing but names, else the question.
 pub(super) fn split_names(question: &str) -> Vec<String> {
     let words: Vec<&str> = question.split_whitespace().collect();
-    if words.len() > 1 && words.iter().all(|word| code_like(word)) {
+    let named = |word: &&str| code_like(word) || joined_by(word, ":/#~.");
+    if words.len() > 1 && words.iter().all(named) {
         return words.into_iter().map(str::to_owned).collect();
     }
     vec![question.to_owned()]
@@ -89,17 +123,12 @@ fn single(word: &str) -> Reading {
 }
 
 fn several(text: &str) -> Reading {
-    let (named, others): (Vec<&str>, Vec<&str>) =
-        text.split_whitespace().partition(|word| code_like(word));
-    if others.iter().all(|word| listed(ASKING, word)) {
-        match named.as_slice() {
-            [name] => return single(name),
-            // `who calls NAME in FILE`: the name as that file declares it.
-            [name, file] if !path_like(&tidy(name)) && path_like(&tidy(file)) => {
-                return Reading::Target(format!("{}::{}", tidy(file), tidy(name)));
-            }
-            _ => {}
-        }
+    // `who calls NAME in FILE`: the name as that file declares it.
+    if let Some([name, file]) = asked_about(text).as_deref()
+        && !path_like(&tidy(name))
+        && path_like(&tidy(file))
+    {
+        return Reading::Target(format!("{}::{}", tidy(file), tidy(name)));
     }
     // A code fragment is quoted as it stands; the caller's own quotes are
     // phrases the search already understands.
@@ -195,6 +224,13 @@ fn code_like(word: &str) -> bool {
 }
 
 /// `dir/file`, `file.ext` or either with a line.
+/// Parts of a name joined by one of `marks`: the scope in `s:save`,
+/// `shop/pay` and `notes#open`, or the dash in `get-item`.
+fn joined_by(word: &str, marks: &str) -> bool {
+    let name = tidy(word);
+    let mut parts = name.split(|c| marks.contains(c));
+    name.contains(|c| marks.contains(c)) && parts.all(|part| part.starts_with(char::is_alphabetic))
+}
 fn path_like(name: &str) -> bool {
     let path = name.split_once(':').map_or(name, |(path, _)| path);
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -222,6 +258,11 @@ fn tidy(word: &str) -> String {
     let closed = word.ends_with([')', '>', '(', '<']);
     let word = if closed { &word[..end] } else { word };
     let word = word.trim_end_matches('!');
+    // `Shop.pay/2` in Elixir and Erlang counts the arguments.
+    let word = match word.split_once('/') {
+        Some((name, count)) if matches!(count.parse::<u8>(), Ok(0..100)) => name,
+        _ => word,
+    };
     if let Some((path, line)) = word.split_once("#L") {
         return located(path, line);
     }
@@ -294,12 +335,38 @@ mod tests {
             ("where is Store::open defined", "Store::open"),
             ("what does src/lib.rs do", "src/lib.rs"),
             ("list every caller of exact_host()", "exact_host"),
+            ("s:AlignText", "s:AlignText"),
+            ("who calls s:save?", "s:save"),
+            ("shop::pay", "shop::pay"),
+            ("where is shop/pay used", "shop/pay"),
+            ("who calls get-item", "get-item"),
+            ("notes#open", "notes::open"),
+            ("Shop.pay/2", "Shop.pay"),
+            ("App\\Models\\User", "App\\Models\\User"),
+            (
+                "who calls s:save in plugin/notes.vim",
+                "plugin/notes.vim::s:save",
+            ),
             (
                 "who calls exact_host in http/admission.rs?",
                 "http/admission.rs::exact_host",
             ),
         ] {
             assert_eq!(read(question), target(wanted), "{question}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_known_as_it_was_typed() {
+        for (question, name) in [
+            ("empty?", Some("empty?")),
+            ("who calls save_all! in there", Some("save_all!")),
+            ("`list->string`", Some("list->string")),
+            ("def empty?", Some("empty?")),
+            ("\"empty?\"", None),
+            ("is the cart empty?", None),
+        ] {
+            assert_eq!(typed(question), name, "{question}");
         }
     }
 
@@ -373,6 +440,8 @@ mod tests {
             split_names("exact_host Store::open"),
             ["exact_host", "Store::open"]
         );
+        assert_eq!(split_names("s:save shop/pay"), ["s:save", "shop/pay"]);
+        assert_eq!(split_names("read-only re-export"), ["read-only re-export"]);
         assert_eq!(
             split_names("open the Store::open file"),
             ["open the Store::open file"]

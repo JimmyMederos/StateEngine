@@ -12,7 +12,7 @@ use se_atlas::{
 };
 use se_core::ops::{
     AskAnswer, AskReply, AtlasAsk, AtlasAskOutput, AtlasFind, AtlasFindOutput, AtlasInspect,
-    AtlasOptions, FileList, LiveLine, LiveScan, ReadAs, Reading,
+    AtlasOptions, FileList, LiveLine, LiveScan, ReadAs, Reading, typed,
 };
 use se_types::{Detail, ProjectId, Read, SeError, code::*, details};
 use std::{
@@ -65,10 +65,10 @@ fn building(index: &IndexSummary) -> bool {
 /// One answer per question, in order.
 fn each(
     input: &AtlasAsk,
-    mut answer: impl FnMut(&Reading) -> (ReadAs, AskReply),
+    mut answer: impl FnMut(&QueryText, &Reading) -> (ReadAs, AskReply),
 ) -> AtlasAskOutput {
     let answers = input.readings().map(|(question, reading)| {
-        let (read_as, reply) = answer(&reading);
+        let (read_as, reply) = answer(question, &reading);
         AskAnswer {
             question: question.clone(),
             read_as,
@@ -84,7 +84,7 @@ fn each(
 fn looks(reading: &Reading) -> ReadAs {
     match reading {
         Reading::Target(target) if placed(target) => ReadAs::Line,
-        Reading::Target(target) if target.contains('/') => ReadAs::File,
+        Reading::Target(target) if target.contains('/') && !scoped(target) => ReadAs::File,
         Reading::Target(_) => ReadAs::Name,
         Reading::Text(_) => ReadAs::Text,
         Reading::Regex(_) => ReadAs::Regex,
@@ -99,13 +99,18 @@ fn placed(target: &str) -> bool {
         .is_some_and(|(_, line)| line.parse::<u32>().is_ok())
 }
 
+/// `shop/pay`: more likely a name in its namespace than a path.
+fn scoped(target: &str) -> bool {
+    target.split('/').count() == 2 && !target.contains('.')
+}
+
 fn refused(reading: &Reading, error: SeError) -> (ReadAs, AskReply) {
     (looks(reading), AskReply::Refused(Box::new(error.body)))
 }
 
 /// The same reply for every question, for an index that cannot be read.
 pub(super) fn unread(input: &AtlasAsk, reply: impl Fn() -> AskReply) -> AtlasAskOutput {
-    each(input, |reading| (looks(reading), reply()))
+    each(input, |_, reading| (looks(reading), reply()))
 }
 
 pub(super) fn ask(
@@ -124,7 +129,8 @@ pub(super) fn ask(
     };
     asked.homes = asked.names_in_files(input);
     let until = Instant::now() + ASK_WORK;
-    let mut output = each(input, |reading| {
+    let mut output = each(input, |question, reading| {
+        let reading = &asked.as_typed(question, reading);
         let answered = if Instant::now() < until {
             asked
                 .answer(reading)
@@ -232,10 +238,12 @@ impl Asked<'_> {
     fn names_in_files(&self, input: &AtlasAsk) -> Vec<(String, String)> {
         let targets: Vec<String> = input
             .readings()
-            .filter_map(|(_, reading)| match reading {
-                Reading::Target(target) => Some(self.relative(&target)),
-                Reading::Text(_) | Reading::Regex(_) | Reading::Words(_) => None,
-            })
+            .filter_map(
+                |(question, reading)| match self.as_typed(question, &reading) {
+                    Reading::Target(target) => Some(self.relative(&target)),
+                    Reading::Text(_) | Reading::Regex(_) | Reading::Words(_) => None,
+                },
+            )
             .collect();
         if targets.len() < 2 {
             return Vec::new();
@@ -251,6 +259,18 @@ impl Asked<'_> {
             .into_iter()
             .filter_map(|name| Some((name.clone(), (*home(name)?).clone())))
             .collect()
+    }
+
+    /// The name exactly as typed when the index knows one spelled that way.
+    fn as_typed(&self, question: &QueryText, reading: &Reading) -> Reading {
+        let tidied = match reading {
+            Reading::Target(target) => target.as_str(),
+            Reading::Text(_) | Reading::Regex(_) | Reading::Words(_) => "",
+        };
+        match typed(question.as_str()) {
+            Some(name) if name != tidied && self.declared(name) => Reading::Target(name.to_owned()),
+            _ => reading.clone(),
+        }
     }
 
     fn resolved(&self, target: &str) -> Option<Resolved> {
@@ -458,7 +478,7 @@ pub(super) fn scan(engine: &Root, input: &AtlasAsk, index: &IndexSummary) -> Atl
             return unread(input, || AskReply::Refused(body.clone()));
         }
     };
-    each(input, |reading| {
+    each(input, |_, reading| {
         scan_one(&source, reading, input.options.limit, index)
             .map(|found| (looks(reading), AskReply::Scan(Box::new(found))))
             .unwrap_or_else(|error| refused(reading, error))

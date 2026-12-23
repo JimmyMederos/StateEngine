@@ -140,6 +140,60 @@ fn a_name_and_the_file_that_declares_it_are_one_question() -> TestResult {
     Ok(())
 }
 
+/// Every language's own spelling of a name reaches the symbol, alone or in a
+/// question; a spelling nothing has is still searched for.
+#[test]
+fn a_name_with_its_scope_or_marks_is_a_name() -> TestResult {
+    let live = LiveRoot::start(
+        "ask-scopes",
+        &[
+            (
+                "plugin/notes.vim",
+                "function! s:AlignText(col)\n  return a:col\nendfunction\n\nfunction! s:save()\n  call s:AlignText(1)\nendfunction\n",
+            ),
+            (
+                "lib/cart.rb",
+                "class Cart\n  def empty?\n    @items.none?\n  end\n\n  def total\n    return 0 if empty?\n  end\nend\n",
+            ),
+            (
+                "shop.lisp",
+                "(defun shop::pay (x)\n  x)\n\n(defun shop::twice (x)\n  (shop::pay x))\n",
+            ),
+            ("text.scm", "(define (list->text items)\n  items)\n"),
+            (
+                "app/Services/User.php",
+                "<?php\nnamespace App\\Services;\n\nclass User {\n    public function load() {}\n}\n",
+            ),
+            (
+                "src/com/shop/Invoice.java",
+                "package com.shop;\n\npublic class Invoice {\n    int total() { return 0; }\n}\n",
+            ),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    for (question, shows) in [
+        ("s:AlignText", "plugin/notes.vim:1-3"),
+        ("AlignText", "plugin/notes.vim:1-3"),
+        ("who calls s:save?", "plugin/notes.vim:5-7"),
+        ("who calls s:AlignText in plugin/notes.vim", "L6 in save"),
+        ("empty?", "lib/cart.rb:2-4"),
+        ("shop::pay", "shop.lisp:1-2"),
+        ("list->text", "text.scm:1-2"),
+        ("App\\Services\\User", "app/Services/User.php:4"),
+        ("\\App\\Services\\User", "app/Services/User.php:4"),
+        ("com.shop.Invoice", "src/com/shop/Invoice.java:3"),
+    ] {
+        let found = answers(&live, input(&[question], AtlasFormat::Compact)?)?;
+        let read_as: Vec<ReadAs> = found.answers.iter().map(|one| one.read_as).collect();
+        let shown = text(&live, &[question])?;
+        assert_eq!(read_as, [ReadAs::Name], "{question}:\n{shown}");
+        assert!(shown.contains(shows), "{question} lacks {shows}:\n{shown}");
+    }
+    let shown = text(&live, &["g:AlignText"])?;
+    assert!(shown.contains("no such name"), "{shown}");
+    Ok(())
+}
+
 #[test]
 fn an_absolute_path_inside_the_project_reads_as_its_file() -> TestResult {
     let live = start("ask-absolute")?;

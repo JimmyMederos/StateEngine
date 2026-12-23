@@ -158,6 +158,16 @@ pub(crate) fn file_module_segments(path: &str) -> Vec<&str> {
     segs
 }
 
+/// Whether the language of `path` names a declaration by its folder and not
+/// by its file: `com.shop.Invoice` in Java, `App\Services\User` in PHP.
+fn folder_is_scope(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    matches!(
+        extension,
+        "go" | "java" | "kt" | "scala" | "groovy" | "php" | "cs"
+    )
+}
+
 /// Match `qualifiers` (outermost to innermost) against a symbol's path and
 /// ancestor symbols. Returns `Some(exact_case)` on match, `None` otherwise.
 pub(crate) fn qualifiers_match(
@@ -195,7 +205,7 @@ pub(crate) fn qualifiers_match(
         if norm_segment(file_segs[i]) == last_norm {
             exact &= same_case(file_segs[i], last_q);
             i
-        } else if path.ends_with(".go") && i > 0 && norm_segment(file_segs[i - 1]) == last_norm {
+        } else if folder_is_scope(path) && i > 0 && norm_segment(file_segs[i - 1]) == last_norm {
             exact &= file_segs[i - 1] == last_q;
             i - 1
         } else {
