@@ -10,11 +10,6 @@ use crate::search::{
 use rusqlite::{Connection, OptionalExtension};
 use std::{collections::HashMap, rc::Rc};
 
-/// When the files are more than one in this many, their declarations are read
-/// in one pass over the index: that costs six tenths of asking for each of
-/// all files in turn, however few are wanted.
-const DECLARED_IN_ONE_PASS: usize = 2;
-
 /// An indexed file's path and language, cached for one search.
 pub(crate) struct FileRow {
     pub path: String,
@@ -124,36 +119,17 @@ pub(crate) fn declared_lines(
     conn: &Connection,
     files: &[ScanFile],
 ) -> Result<HashMap<i64, Vec<u32>>> {
-    let line = |row: &rusqlite::Row<'_>, at: usize| {
-        row.get::<_, i64>(at)
-            .map(|line| u32::try_from(line).unwrap_or(0))
-    };
     // Not a member's line, nor one that only a macro call names: its text is
     // often a row of a long table.
-    let declares =
-        format!("COALESCE(kind, 0) NOT IN {MEMBER_KINDS} AND COALESCE(accuracy, 0) < 16");
-    let mut out: HashMap<i64, Vec<u32>> = HashMap::new();
-    let all: usize = conn
-        .prepare_cached("SELECT count(*) FROM files")?
-        .query_row([], |row| row.get::<_, i64>(0))?
-        .try_into()
-        .unwrap_or(0);
-    if files.len() > all / DECLARED_IN_ONE_PASS {
-        let mut select = conn.prepare_cached(&format!(
-            "SELECT file, line FROM sym WHERE {declares} ORDER BY file, line"
-        ))?;
-        let mut rows = select.query([])?;
-        while let Some(row) = rows.next()? {
-            out.entry(row.get(0)?).or_default().push(line(row, 1)?);
-        }
-        return Ok(out);
-    }
     let mut select = conn.prepare_cached(&format!(
-        "SELECT line FROM sym WHERE file=?1 AND {declares} ORDER BY line"
+        "SELECT line FROM sym WHERE file=?1 AND COALESCE(kind, 0) NOT IN {MEMBER_KINDS}
+         AND COALESCE(accuracy, 0) < 16 ORDER BY line"
     ))?;
+    let mut out = HashMap::with_capacity(files.len());
     for file in files {
-        let lines = select.query_map([file.id], |row| line(row, 0))?;
-        out.insert(file.id, lines.collect::<rusqlite::Result<_>>()?);
+        let lines = select.query_map([file.id], |row| row.get::<_, i64>(0))?;
+        let line = |line: rusqlite::Result<i64>| Ok(u32::try_from(line?).unwrap_or(0));
+        out.insert(file.id, lines.map(line).collect::<Result<_>>()?);
     }
     Ok(out)
 }

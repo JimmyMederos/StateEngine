@@ -13,12 +13,12 @@
 //! earlier one.
 use crate::index::Result;
 use memchr::memmem;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::{PoisonError, RwLock};
 
 /// Follows every word; no byte of any text is this one.
 const END: u8 = 0xff;
-/// Bytes of words held at most. The rows past them are asked one by one.
+/// Bytes of words held at most. The rows past them are asked in the table.
 const MOST_BYTES: usize = 64 << 20;
 /// Rows read between looks at the deadline.
 const CHUNK: i64 = 32_768;
@@ -164,10 +164,17 @@ impl List {
             if late() {
                 return Ok(None);
             }
-            held.push(self.containing(piece.as_bytes(), most));
-        }
-        if self.full && !self.rest(conn, pieces, most, late, &mut held)? {
-            return Ok(None);
+            let mut ids = self.containing(piece.as_bytes(), most);
+            if self.full {
+                // Ask the rows there was no room for.
+                let mut select = conn.prepare_cached(
+                    "SELECT id FROM vocab WHERE id > ?1 AND instr(tok, ?2) LIMIT ?3",
+                )?;
+                let room = (most - ids.len()) as i64;
+                let rest = select.query_map(params![self.last, piece, room], |row| row.get(0))?;
+                ids.extend(rest.collect::<rusqlite::Result<Vec<i64>>>()?);
+            }
+            held.push(ids);
         }
         Ok(Some(held))
     }
@@ -194,37 +201,6 @@ impl List {
             from = *next as usize;
         }
         ids
-    }
-
-    /// Ask the rows there was no room for.
-    fn rest(
-        &self,
-        conn: &Connection,
-        pieces: &[&str],
-        most: usize,
-        late: &dyn Fn() -> bool,
-        held: &mut [Vec<i64>],
-    ) -> Result<bool> {
-        let finders: Vec<_> = pieces
-            .iter()
-            .map(|piece| memmem::Finder::new(*piece))
-            .collect();
-        let mut select = conn.prepare_cached("SELECT id, tok FROM vocab WHERE id > ?1")?;
-        let mut rows = select.query([self.last])?;
-        let mut read = 0i64;
-        while let Some(row) = rows.next()? {
-            read += 1;
-            if read % CHUNK == 0 && late() {
-                return Ok(false);
-            }
-            let word = row.get_ref(1)?.as_bytes().unwrap_or_default();
-            for (finder, ids) in finders.iter().zip(held.iter_mut()) {
-                if ids.len() < most && finder.find(word).is_some() {
-                    ids.push(row.get(0)?);
-                }
-            }
-        }
-        Ok(true)
     }
 }
 
