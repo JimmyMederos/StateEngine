@@ -16,6 +16,7 @@ pub mod changes;
 pub mod cochange;
 pub mod coverage;
 mod covering;
+mod ending;
 mod go_pkg;
 mod homonyms;
 pub mod hooks;
@@ -23,10 +24,13 @@ pub mod impact;
 mod impact_history;
 mod intra;
 pub mod leftovers;
+pub(crate) mod made;
 pub mod map;
 pub mod names;
 pub mod outline;
 pub mod outlines;
+mod pick;
+mod profile;
 mod reexports;
 pub mod refs;
 pub mod target;
@@ -34,6 +38,7 @@ pub mod threads;
 pub mod touched;
 pub mod trace;
 
+pub use ending::paths_ending;
 pub use intra::{SAME_FILE_CALLERS, SameFileCallers, same_file_callers};
 pub(crate) use reexports::{
     WalkBounds, WalkStop, importers, importers_with_chains, match_qualifiers, matched_scan_names,

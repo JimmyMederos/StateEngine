@@ -11,7 +11,7 @@ use se_atlas::{
     query::{
         Resolved,
         leftovers::{Leftovers, Place, Total},
-        names::{Change, NameDelta, Texts, changed_names, gone_files},
+        names::{Change, NameDelta, Texts, gone_files},
         outlines::Outlines,
     },
 };
@@ -119,7 +119,7 @@ pub(super) fn names(
 ) -> AtlasResult<Names> {
     let deadline = Instant::now() + NAME_WORK;
     let files = gone_files(texts);
-    let (mut deltas, more) = changed_names(texts, outlines);
+    let (mut deltas, more) = engine.changed_names(texts, outlines)?;
     // A file that moved whole took its names along.
     deltas.retain(|delta| {
         let Change::Moved { path, .. } = &delta.change else {

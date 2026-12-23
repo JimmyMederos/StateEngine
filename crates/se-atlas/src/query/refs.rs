@@ -22,15 +22,14 @@ use super::{
     Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of,
     homonyms::bound_elsewhere,
     importers, match_qualifiers, matched_symbol_entries, name_postings, page_limit,
+    profile::{declaring_lines, owner_holders, scan_profile},
     symbol_importers_with_chains,
-    target::{file_symbols, resolve_in, symbol_scope, tightest_enclosing},
+    target::{file_symbols, resolve_in, tightest_enclosing},
 };
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{
-        Grammar, SymbolKind, generic::spelling, is_module_source, is_prose_or_data, same_family,
-    },
+    extract::{Grammar, SymbolKind, is_module_source, is_prose_or_data, same_family},
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{
@@ -228,11 +227,7 @@ fn refs_with_hook(
         traversal_truncated: walk_stop.truncated,
         ..Refs::default()
     };
-    let declarations: HashSet<(i64, u32)> = out
-        .definitions
-        .iter()
-        .map(|symbol| (symbol.file.id, symbol.line))
-        .collect();
+    let declarations = declaring_lines(&snapshot, &target)?;
     let ctx = ScanContext {
         root,
         default_name: &name,
@@ -409,47 +404,6 @@ fn attach_enclosing(
         }
     }
     Ok(())
-}
-
-pub(crate) fn scan_profile(
-    snapshot: &ReadSnapshot<'_>,
-    target: &TargetOf,
-) -> Result<(TargetProfile, HashSet<String>)> {
-    use SymbolKind as S;
-    let TargetOf::Symbols { symbols, .. } = target else {
-        return Ok((TargetProfile::File, HashSet::new()));
-    };
-    let (mut quals, mut has_parent) = (HashSet::new(), false);
-    for sym in symbols {
-        let (parent, scopes) = symbol_scope(snapshot, sym)?;
-        has_parent |= parent;
-        quals.extend(scopes);
-        if let Some(header) = &sym.sig {
-            let grammar = Grammar::detect(&sym.file.path);
-            quals.extend(spelling::scopes(grammar, header, &sym.name));
-        }
-    }
-    if !has_parent && symbols.iter().any(|s| s.file.path == "src/lib.rs") {
-        // With no manifest indexed, any qualifier may be the crate's name.
-        let named: bool = snapshot.connection().query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE path='Cargo.toml')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !named {
-            quals.clear();
-        }
-    }
-    let ks: Vec<S> = symbols.iter().filter_map(|s| s.kind).collect();
-    let all = |f: fn(&S) -> bool| !ks.is_empty() && ks.iter().all(f);
-    let profile = if all(|k| matches!(k, S::Function | S::Method | S::Macro)) {
-        TargetProfile::Callable(!has_parent && all(|k| *k == S::Function))
-    } else if all(|k| matches!(k, S::Struct | S::Enum | S::Interface | S::Class | S::Type)) {
-        TargetProfile::Type
-    } else {
-        TargetProfile::Value
-    };
-    Ok((profile, quals))
 }
 
 fn tally(read: &FileRead, out: &mut Refs, bytes: &mut u64) {
@@ -631,9 +585,11 @@ fn symbol_candidates(
         )
     }));
     let code_target = defining.iter().all(|file| is_module_source(&file.path));
+    let (holders, others) = split_by_owner(snapshot, target, others)?;
     out.extend(
-        others
+        holders
             .into_iter()
+            .chain(others)
             .filter(|(path, _)| !code_target || !is_prose_or_data(path))
             .map(|(path, file)| {
                 Candidate::new(
@@ -650,6 +606,43 @@ fn symbol_candidates(
         candidates: out,
         walk_stop,
     })
+}
+
+type Paths = Vec<(String, i64)>;
+
+/// Files that also name the type a member belongs to, then the rest. In a
+/// language where no enum value is used without its enum there is no rest for
+/// one; any other target is left as it is.
+fn split_by_owner(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+    files: Paths,
+) -> Result<(Paths, Paths)> {
+    let Some(holding) = owner_holders(snapshot, target)? else {
+        return Ok((files, Vec::new()));
+    };
+    let (holders, mut rest): (Paths, Paths) = files
+        .into_iter()
+        .partition(|(_, file)| holding.contains(file));
+    let alone = |symbol: &SymbolRef| {
+        symbol.kind == Some(SymbolKind::Field) || !names_enum(&symbol.file.path)
+    };
+    if !target.symbols().iter().any(alone) {
+        rest.clear();
+    }
+    Ok((holders, rest))
+}
+
+/// Whether code of the language of `path` spells an enum with its values.
+fn names_enum(path: &str) -> bool {
+    matches!(
+        Grammar::detect(path).base(),
+        Grammar::Rust
+            | Grammar::TypeScript
+            | Grammar::JavaScript
+            | Grammar::Python
+            | Grammar::CSharp
+    )
 }
 
 /// `(path, id)` of each file, in the order given.

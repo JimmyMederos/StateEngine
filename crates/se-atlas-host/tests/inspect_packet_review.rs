@@ -176,7 +176,7 @@ fn one_definition_arrives_with_its_signature_and_bounded_body() -> TestResult {
 fn several_definitions_list_once_and_text_stays_sanitized() -> TestResult {
     let mut live = start("inspect-candidates")?;
     let output = inspect(&live, inspect_input("twin", AtlasFormat::Json)?)?;
-    let Some(InspectFocus::Candidates { items, capped }) = &output.focus else {
+    let Some(InspectFocus::Candidates { items, capped, .. }) = &output.focus else {
         return Err(format!("no candidate list: {:?}", output.focus).into());
     };
     let paths: Vec<_> = items.iter().map(|item| item.path.as_str()).collect();

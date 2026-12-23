@@ -29,6 +29,7 @@ mod rank;
 mod read;
 pub(crate) mod ref_lines;
 mod ref_listed;
+pub(crate) mod ref_members;
 mod ref_scope;
 mod regex;
 mod symbols;
@@ -42,6 +43,7 @@ use crate::index::{
 };
 pub use confirm::{FileRead, LiteralLines, hit_text};
 pub use fuzzy::spellings;
+pub(crate) use fuzzy::{max_distance, osa_distance};
 pub use idea::Ideas;
 use query::Parsed;
 pub use rank::Signal;

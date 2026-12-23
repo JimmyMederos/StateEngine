@@ -2,13 +2,17 @@
 //! another changed file, or declared differently. Read from the two texts of
 //! each file alone, whatever lines the diff touched, so a rename is seen even
 //! beside an edit that makes the whole file count as changed.
-use super::outlines::Outlines;
+use super::{
+    made::{Judge, settled_symbol},
+    outlines::Outlines,
+};
 use crate::index::{
-    decode,
+    Result, decode,
     extract::{
         Extracted, Grammar, Symbol, SymbolKind, find_words, flags, is_module_source,
         tokens::split_parts,
     },
+    store::Reader,
 };
 use std::{
     borrow::Cow,
@@ -152,11 +156,37 @@ pub fn gone_files(files: &[Texts<'_>]) -> Vec<GoneFile> {
 
 /// The names that vanished or changed between the two sides, in file order,
 /// and whether more vanished than were compared.
-pub fn changed_names(files: &[Texts<'_>], outlines: &Outlines<'_>) -> (Vec<NameDelta>, bool) {
+/// A name passed to a macro call counts only when the index knows the macro
+/// to declare it: taking `Name` out of `impl_display!(Name)` removes nothing.
+pub fn changed_names(
+    reader: &Reader,
+    files: &[Texts<'_>],
+    outlines: &Outlines<'_>,
+) -> Result<(Vec<NameDelta>, bool)> {
+    let snapshot = reader.snapshot()?;
+    let mut judge = Judge::default();
+    let mut failed = None;
+    let found = changed_among(files, outlines, &mut |path, symbol| {
+        settled_symbol(&mut judge, snapshot.connection(), path, symbol).unwrap_or_else(|error| {
+            failed = Some(error);
+            None
+        })
+    });
+    failed.map_or(Ok(found), Err)
+}
+
+/// The kind a symbol of a path really has, or `None` when it declares nothing.
+type KindOf<'k> = dyn FnMut(&str, &Symbol) -> Option<SymbolKind> + 'k;
+
+fn changed_among(
+    files: &[Texts<'_>],
+    outlines: &Outlines<'_>,
+    kind_of: &mut KindOf<'_>,
+) -> (Vec<NameDelta>, bool) {
     let (mut out, mut gone, mut fresh) = (Vec::new(), Vec::new(), Vec::new());
     for file in files.iter().filter(|file| is_module_source(file.path)) {
-        let side = |text: Option<&[u8]>, outlines: &HashMap<&str, Extracted>| match text {
-            Some(text) => declared(file.path, text, outlines.get(file.path)?),
+        let mut side = |text: Option<&[u8]>, outlines: &HashMap<&str, Extracted>| match text {
+            Some(text) => declared(file.path, text, outlines.get(file.path)?, kind_of),
             // A missing side declares nothing.
             None => Some(Vec::new()),
         };
@@ -420,7 +450,12 @@ fn around(was: &str, now: &str) -> (String, String) {
 
 /// Every declaration of one side that other code can name, or `None` when the
 /// text has no reliable outline.
-fn declared<'a>(path: &'a str, bytes: &[u8], extracted: &Extracted) -> Option<Vec<Declared<'a>>> {
+fn declared<'a>(
+    path: &'a str,
+    bytes: &[u8],
+    extracted: &Extracted,
+    kind_of: &mut KindOf<'_>,
+) -> Option<Vec<Declared<'a>>> {
     let unreliable = flags::BINARY | flags::MINIFIED | flags::TRUNCATED | flags::EXTRACT_FAILED;
     if extracted.flags & unreliable != 0 {
         return None;
@@ -433,7 +468,9 @@ fn declared<'a>(path: &'a str, bytes: &[u8], extracted: &Extracted) -> Option<Ve
     for symbol in symbols {
         let place = places.entry(symbol.parent).or_default();
         *place += 1;
-        let Some(family) = family(symbol.kind) else {
+        let Some((kind, family)) =
+            kind_of(path, symbol).and_then(|kind| Some((kind, family(kind)?)))
+        else {
             continue;
         };
         if in_tests(symbols, symbol) {
@@ -447,7 +484,7 @@ fn declared<'a>(path: &'a str, bytes: &[u8], extracted: &Extracted) -> Option<Ve
         out.push(Declared {
             path,
             name: symbol.name.clone(),
-            kind: symbol.kind,
+            kind,
             family,
             line: symbol.line,
             place: *place,
@@ -573,9 +610,11 @@ fn blanked<'l>(line: &'l str, name: &str) -> Cow<'l, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::fixture::{Repo, TestResult};
 
     fn names_of(files: &[Texts<'_>]) -> Vec<NameDelta> {
-        changed_names(files, &Outlines::read(files)).0
+        let kind_of = &mut |_: &str, symbol: &Symbol| Some(symbol.kind);
+        changed_among(files, &Outlines::read(files), kind_of).0
     }
 
     fn deltas(path: &str, base: &str, current: &str) -> Vec<(String, Change)> {
@@ -594,6 +633,26 @@ mod tests {
             path: path.into(),
             line,
         }
+    }
+
+    /// `show!` only writes impls for the names it is given; `id!` makes them.
+    #[test]
+    fn a_name_taken_out_of_a_macro_call_is_removed_only_if_the_macro_made_it() -> TestResult {
+        let base = "id!(UserId, TeamId);\nshow!(UserId, TeamId, Other);\n";
+        let current = "id!(UserId, GroupId);\nshow!(UserId);\n";
+        let macros = "macro_rules! id { ($($n:ident),*) => { $(pub struct $n(String);)* } }\n\
+             macro_rules! show { ($($n:ident),*) => { $(impl Show for $n {})* } }\n";
+        let repo = Repo::build(&[("src/ids.rs", current), ("src/macros.rs", macros)])?;
+        let file = Texts {
+            path: "src/ids.rs",
+            base: Some(base.as_bytes()),
+            current: Some(current.as_bytes()),
+        };
+        let found = changed_names(&repo.reader()?, &[file], &Outlines::read(&[file]))?.0;
+        let names: Vec<(&str, SymbolKind)> =
+            found.iter().map(|d| (d.name.as_str(), d.kind)).collect();
+        assert_eq!(names, [("TeamId", SymbolKind::Struct)], "{found:?}");
+        Ok(())
     }
 
     const BASE: &str = "pub const LIMIT: usize = 25;\n\npub fn load(path: &str) -> u32 {\n    let text = read(path);\n    count(text)\n}\n\npub fn count(text: &str) -> u32 {\n    text.len() as u32\n}\n";

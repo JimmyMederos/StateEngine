@@ -2,13 +2,14 @@
 //! description may speak about: its name, owner, comment, signature, text
 //! and code.
 //!
-//! The shared lexer says which bytes are code, string text or comment. The
-//! file is read once: words that may stand for a word of the description are
-//! kept, the rest are only counted. A definition is then the kept words
-//! between its first and last line, with the comment above it.
+//! One quick pass over the file keeps the words that may stand for a word of
+//! the description. Most definitions hold too few of those to be offered and
+//! cost nothing more. For the others the shared lexer says which bytes are
+//! code, string text or comment, and every word from the comment above to the
+//! last line is counted under its part.
 use super::words::{Kinship, stem};
 use crate::index::extract::{Grammar, SymbolKind, generic::Shape, lex, tokens};
-use std::{collections::HashMap, ops::Range};
+use std::{cell::OnceCell, collections::HashMap};
 
 /// Lines of one function, and of one type, whose words are weighed.
 const FUNCTION_LINES: u32 = 400;
@@ -62,6 +63,9 @@ pub(super) struct Meaning {
 pub(super) struct Meanings {
     by_stem: HashMap<String, Vec<Meaning>>,
     starts: Vec<bool>,
+    /// First bytes, lowercase, of the stems `starts` cannot tell: those that
+    /// do not begin with three letters.
+    odd: Vec<u8>,
 }
 
 /// Letters of a stem that no ending changes.
@@ -82,6 +86,8 @@ impl Meanings {
         self.starts.resize(LETTERS.pow(START as u32), false);
         if let Some(start) = start_of(stem.as_bytes()) {
             self.starts[start] = true;
+        } else {
+            self.odd.extend(stem.bytes().next());
         }
         self.by_stem
             .entry(stem.to_owned())
@@ -91,6 +97,14 @@ impl Meanings {
 
     fn may_hold(&self, word: &str) -> bool {
         start_of(word.as_bytes()).is_none_or(|start| self.starts.get(start) == Some(&true))
+    }
+
+    /// Whether a word that begins `text`, however short, may be one of these.
+    fn may_begin(&self, text: &[u8]) -> bool {
+        start_of(text).is_some_and(|start| self.starts.get(start) == Some(&true))
+            || text
+                .first()
+                .is_some_and(|byte| self.odd.contains(&byte.to_ascii_lowercase()))
     }
 }
 
@@ -152,15 +166,16 @@ struct Layers<'t> {
 }
 
 impl<'t> Layers<'t> {
-    fn new(raw: &'t str, code: &'t str, grammar: Grammar) -> Self {
+    /// For the words from `start` on, where text of layer `last` goes on.
+    fn from(raw: &'t str, code: &'t str, grammar: Grammar, start: usize, last: Layer) -> Self {
         let mut marks = lex::comment_marks(grammar);
         marks.extend(COMMENT_MARKS);
         Self {
             raw,
             code: code.as_bytes(),
             marks,
-            end: 0,
-            last: Layer::Code,
+            end: start,
+            last,
         }
     }
 
@@ -200,21 +215,19 @@ impl<'t> Layers<'t> {
 #[derive(Clone, Copy, Debug)]
 struct Mark {
     at: usize,
-    layer: Layer,
-    /// Its place among the words of its layer.
-    order: usize,
     place: usize,
 }
 
-/// A file's words, and its lines as code alone.
+/// A file with the words of the description found in it.
 pub(super) struct Page<'t> {
     raw: &'t str,
-    code: String,
+    /// The text as code alone, once a definition needs it.
+    code: OnceCell<String>,
     lines: Vec<usize>,
-    /// Where each word starts, by layer.
-    words: [Vec<usize>; 3],
     marks: Vec<Mark>,
     path: Vec<Option<usize>>,
+    /// The description says the name of the file or of its folder in full.
+    named: bool,
     grammar: Grammar,
 }
 
@@ -239,6 +252,8 @@ pub(super) struct Parts {
     pub test: bool,
     /// A function, or a value that is one: `const save = useCallback(() => ..`.
     pub function: bool,
+    /// In a file or folder whose name the description says in full.
+    pub path_said: bool,
 }
 
 impl Parts {
@@ -259,27 +274,7 @@ impl<'t> Page<'t> {
         meanings: &Meanings,
         dictionary: &mut Dictionary,
     ) -> Self {
-        let grammar = Grammar::detect_in(path, raw);
-        let code = lex::mask_for(grammar, raw);
-        let mut layers = Layers::new(raw, &code, grammar);
-        let lines = std::iter::once(0)
-            .chain(raw.match_indices('\n').map(|(at, _)| at + 1))
-            .collect();
-        let mut words: [Vec<usize>; 3] = Default::default();
-        let mut marks = Vec::new();
-        each_word(raw, |at, word| {
-            let layer = layers.of(at, word.len());
-            let known = &mut words[layer as usize];
-            if let Some(place) = dictionary.place(word, meanings) {
-                marks.push(Mark {
-                    at,
-                    layer,
-                    order: known.len(),
-                    place,
-                });
-            }
-            known.push(at);
-        });
+        let (lines, marks) = scan(raw, meanings, dictionary);
         let name = path.rsplit('/').next().unwrap_or(path);
         let extension = name.rfind('.').map_or(0, |dot| name.len() - dot);
         let stem = path.get(..path.len() - extension).unwrap_or(path);
@@ -289,13 +284,67 @@ impl<'t> Page<'t> {
         });
         Self {
             raw,
-            code,
+            code: OnceCell::new(),
             lines,
-            words,
             marks,
             path: folders,
-            grammar,
+            named: stem
+                .rsplit('/')
+                .take(2)
+                .any(|name| says(name, meanings, dictionary)),
+            grammar: Grammar::detect_in(path, raw),
         }
+    }
+
+    fn code(&self) -> &str {
+        self.code
+            .get_or_init(|| lex::mask_for(self.grammar, self.raw))
+    }
+
+    /// Whether `definition`, its owners, its path and what stands above it
+    /// can speak of `least` of the description: `shares` is how much of it
+    /// each word is. Never says no to a definition that does.
+    pub fn may_cover(
+        &self,
+        definition: &Definition,
+        shares: &[f64],
+        least: f64,
+        meanings: &Meanings,
+        dictionary: &mut Dictionary,
+    ) -> bool {
+        let first = (definition.line as usize).saturating_sub(1);
+        let mut top = first;
+        while top > 0
+            && first - top < COMMENT_LINES
+            && !self.line_of(self.raw, top - 1).trim_start().is_empty()
+        {
+            top -= 1;
+        }
+        let mut seen = vec![false; shares.len()];
+        let mut see = |place: usize, dictionary: &Dictionary| {
+            for meaning in dictionary.meanings(place) {
+                if let Some(seen) = seen.get_mut(meaning.term) {
+                    *seen = true;
+                }
+            }
+        };
+        for text in std::iter::once(&definition.name).chain(&definition.owners) {
+            each_word(text, |_, word| {
+                if let Some(place) = dictionary.place(word, meanings) {
+                    see(place, dictionary);
+                }
+            });
+        }
+        let (start, end) = (self.start(top), self.start(definition.end as usize));
+        let from = self.marks.partition_point(|mark| mark.at < start);
+        let inside = self.marks.iter().skip(from);
+        let inside = inside.take_while(|mark| mark.at < end);
+        let path = self.path.iter().flatten().copied();
+        for place in path.chain(inside.map(|mark| mark.place)) {
+            see(place, dictionary);
+        }
+        let covered = shares.iter().zip(&seen).filter(|(_, seen)| **seen);
+        covered.map(|(share, _)| share).sum::<f64>() >= least
     }
 
     /// Where line `line` starts, counting from zero; the end past the last.
@@ -328,7 +377,7 @@ impl<'t> Page<'t> {
         let last = (definition.end as usize).min(first + HEADER_LINES);
         matches!(definition.kind, SymbolKind::Const | SymbolKind::Variable)
             && self
-                .code
+                .code()
                 .get(self.start(first)..self.start(last))
                 .is_some_and(|code| code.contains("=>") || code.contains("function"))
     }
@@ -339,7 +388,7 @@ impl<'t> Page<'t> {
         let (mut top, mut test) = (first, false);
         while top > 0 && first - top < COMMENT_LINES {
             let raw = self.line_of(self.raw, top - 1).trim_start();
-            let code = self.line_of(&self.code, top - 1).trim();
+            let code = self.line_of(self.code(), top - 1).trim();
             let attribute = code.starts_with("#[") || code.starts_with('@');
             if raw.is_empty() || !(code.is_empty() || attribute) {
                 break;
@@ -353,7 +402,7 @@ impl<'t> Page<'t> {
     /// Where the declaration on line `first` ends and its body begins.
     fn body_start(&self, first: usize, function: bool) -> usize {
         let start = self.start(first);
-        let header = self.code.get(start..self.start(first + HEADER_LINES));
+        let header = self.code().get(start..self.start(first + HEADER_LINES));
         let bytes = header.unwrap_or("").as_bytes();
         // Without braces the declaration ends with its line.
         let by_line = self
@@ -379,13 +428,7 @@ impl<'t> Page<'t> {
                 _ => {}
             }
         }
-        start + self.line_of(&self.code, first).len()
-    }
-
-    fn count(&self, layer: Layer, range: &Range<usize>) -> usize {
-        let words = &self.words[layer as usize];
-        let before = |end: usize| words.partition_point(|at| *at < end);
-        before(range.end).saturating_sub(before(range.start))
+        start + self.line_of(self.code(), first).len()
     }
 
     /// What `definition` says, each word under the part it belongs to.
@@ -401,6 +444,7 @@ impl<'t> Page<'t> {
         let mut out = Parts {
             test,
             function,
+            path_said: self.named,
             ..Parts::default()
         };
         let mut names = Vec::new();
@@ -434,49 +478,41 @@ impl<'t> Page<'t> {
             .and_then(|header| header.find(&definition.name))
             .map_or(0..0, |at| start + at..start + at + definition.name.len());
         // A Python docstring is the text a body opens with.
-        let code = &self.words[Layer::Code as usize];
-        let opening = if self.grammar == Grammar::Python {
-            let first_code = code.partition_point(|at| *at < body);
-            body..code.get(first_code).copied().unwrap_or(end).min(end)
-        } else {
-            body..body
-        };
-        for (part, layer, range) in [
-            (Part::Doc, Layer::Comment, above..start),
-            (Part::Doc, Layer::Text, opening.clone()),
-            (Part::Signature, Layer::Code, start..body),
-            (Part::Signature, Layer::Text, start..body),
-            (Part::Signature, Layer::Comment, start..body),
-            (Part::Text, Layer::Text, opening.end..end),
-            (Part::Comment, Layer::Comment, body..end),
-            (Part::Code, Layer::Code, body..end),
-        ] {
-            out.lengths[part as usize] += self.count(layer, &range);
-        }
-        if !own_name.is_empty() {
-            let signature = &mut out.lengths[Part::Signature as usize];
-            *signature = signature.saturating_sub(name_length);
-        }
+        let mut opening = self.grammar == Grammar::Python;
         let from = self.marks.partition_point(|mark| mark.at < above);
-        for mark in self.marks.iter().skip(from) {
-            if mark.at >= end {
-                break;
-            }
-            let part = match mark.layer {
-                Layer::Comment if mark.at < start => Part::Doc,
-                Layer::Code | Layer::Text if mark.at < start => continue,
-                _ if own_name.contains(&mark.at) => continue,
-                _ if mark.at < body => Part::Signature,
-                Layer::Text if opening.contains(&mark.at) => Part::Doc,
+        let mut marks = self.marks.iter().skip(from).peekable();
+        let last = if above < start {
+            Layer::Comment
+        } else {
+            Layer::Code
+        };
+        let mut layers = Layers::from(self.raw, self.code(), self.grammar, above, last);
+        let mut counts = [0usize; 3];
+        each_word(self.raw.get(above..end).unwrap_or(""), |at, word| {
+            let at = above + at;
+            let layer = layers.of(at, word.len());
+            let order = counts[layer as usize];
+            counts[layer as usize] += 1;
+            let mark = marks.next_if(|mark| mark.at == at);
+            opening &= at < body || layer != Layer::Code;
+            let part = match layer {
+                Layer::Comment if at < start => Part::Doc,
+                Layer::Code | Layer::Text if at < start => return,
+                _ if at < body => Part::Signature,
+                Layer::Text if opening => Part::Doc,
                 Layer::Text => Part::Text,
                 Layer::Comment => Part::Comment,
                 Layer::Code => Part::Code,
             };
-            out.said.push(Said {
-                part,
-                order: mark.order,
-                place: mark.place,
-            });
+            out.lengths[part as usize] += 1;
+            if let Some(Mark { place, .. }) = mark.filter(|_| !own_name.contains(&at)) {
+                let place = *place;
+                out.said.push(Said { part, order, place });
+            }
+        });
+        if !own_name.is_empty() {
+            let signature = &mut out.lengths[Part::Signature as usize];
+            *signature = signature.saturating_sub(name_length);
         }
         out
     }
@@ -487,6 +523,75 @@ fn is_function(kind: SymbolKind) -> bool {
         kind,
         SymbolKind::Function | SymbolKind::Method | SymbolKind::Test
     )
+}
+
+/// Where each line of `raw` starts, and its words that may stand for a word of
+/// the description. A run of letters is split only when one of its words may
+/// begin like one that is wanted.
+fn scan(raw: &str, meanings: &Meanings, dictionary: &mut Dictionary) -> (Vec<usize>, Vec<Mark>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Class {
+        Gap,
+        Lower,
+        Upper,
+        Digit,
+        Wide,
+    }
+    let class_of = |byte: u8| match byte {
+        b'a'..=b'z' => Class::Lower,
+        b'A'..=b'Z' => Class::Upper,
+        b'0'..=b'9' => Class::Digit,
+        128.. => Class::Wide,
+        _ => Class::Gap,
+    };
+    let classes: [Class; 256] = std::array::from_fn(|byte| class_of(byte as u8));
+    let bytes = raw.as_bytes();
+    let (mut lines, mut marks) = (vec![0], Vec::new());
+    let mut keep = |from: usize, to: usize| {
+        each_word(raw.get(from..to).unwrap_or(""), |at, word| {
+            if let Some(place) = dictionary.place(word, meanings) {
+                let at = from + at;
+                marks.push(Mark { at, place });
+            }
+        });
+    };
+    let (mut run, mut before, mut wanted) = (0, Class::Gap, false);
+    for (at, byte) in bytes.iter().enumerate() {
+        let class = classes[usize::from(*byte)];
+        if class == Class::Gap {
+            if wanted {
+                keep(run, at);
+                wanted = false;
+            }
+            if *byte == b'\n' {
+                lines.push(at + 1);
+            }
+            run = at + 1;
+        } else if !wanted && (class != before || class == Class::Upper) {
+            let rest = bytes.get(at..).unwrap_or(&[]);
+            wanted = class == Class::Wide || meanings.may_begin(rest);
+        }
+        before = class;
+    }
+    if wanted {
+        keep(run, bytes.len());
+    }
+    (lines, marks)
+}
+
+/// Whether the description says `name`, of a file or folder, in full.
+fn says(name: &str, meanings: &Meanings, dictionary: &mut Dictionary) -> bool {
+    let (mut words, mut said) = (Vec::new(), 0.0);
+    each_word(name, |_, word| {
+        if words.contains(&word) {
+            return;
+        }
+        words.push(word);
+        let place = dictionary.place(word, meanings);
+        let found = place.map_or(&[][..], |place| dictionary.meanings(place));
+        said += found.iter().map(|m| m.kinship.says()).fold(0.0, f64::max);
+    });
+    super::score::says_in_full(said, words.len())
 }
 
 /// Every word of `text` with its byte offset: identifiers are split where the
@@ -581,11 +686,43 @@ mod tests {
     }
 
     #[test]
+    fn the_quick_pass_finds_every_word_that_is_meant() {
+        let mut meanings = Meanings::default();
+        for (term, stem) in ["delet", "http", "db", "v2", "caf\u{e9}", "\u{e9}tat"]
+            .iter()
+            .enumerate()
+        {
+            let (kinship, share) = (Kinship::Own, 1.0);
+            meanings.add(
+                stem,
+                Meaning {
+                    term,
+                    kinship,
+                    share,
+                },
+            );
+        }
+        let text = "fn delete_db(HTTPServer)\n\n x2deleted toDb DBpool=caf\u{e9}Latte—\u{e9}tat \
+                    undelete\nIsHTTP deLete db";
+        let mut dictionary = Dictionary::default();
+        let (lines, marks) = scan(text, &meanings, &mut dictionary);
+        let mut known = Vec::new();
+        each_word(text, |at, word| {
+            if dictionary.place(word, &meanings).is_some() {
+                known.push(at);
+            }
+        });
+        assert_eq!(marks.iter().map(|mark| mark.at).collect::<Vec<_>>(), known);
+        assert_eq!(known.len(), 9);
+        assert_eq!(lines, [0, 25, 26, text.rfind('I').unwrap_or(0)]);
+    }
+
+    #[test]
     fn comments_and_strings_are_told_apart() {
         let layers = |path: &str, text: &str| {
             let grammar = Grammar::detect_in(path, text);
             let code = lex::mask_for(grammar, text);
-            let mut layers = Layers::new(text, &code, grammar);
+            let mut layers = Layers::from(text, &code, grammar, 0, Layer::Code);
             let mut out = String::new();
             each_word(text, |at, word| {
                 out.push(match layers.of(at, word.len()) {

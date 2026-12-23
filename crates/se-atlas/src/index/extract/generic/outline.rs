@@ -54,6 +54,7 @@ pub(crate) fn outline(spec: &Spec, text: &str, masked: &str, builder: &mut Build
         recognise(spec, &source)
     };
     special::add(spec, &source, &mut found);
+    builder.truncated |= found.len() >= MAX_SYMBOLS;
     members::add(spec, &source, &mut found);
     found.sort_by_key(|one| (one.start, std::cmp::Reverse(one.end)));
     close_sections(&source, &mut found);

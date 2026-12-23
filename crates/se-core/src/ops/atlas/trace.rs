@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 pub struct AtlasTrace {
     /// Where the calls start: a function, Type::method, type, path or path:line. Alone, lists what it calls.
     #[serde(default)]
-    pub from: Option<AtlasTarget>,
+    pub from: Option<Box<AtlasTarget>>,
     /// Where they end, in the same spellings. Alone, lists who calls it.
     #[serde(default)]
-    pub to: Option<AtlasTarget>,
+    pub to: Option<Box<AtlasTarget>>,
     /// Calls followed from one end alone, 1 to 8; default 2.
     #[serde(default)]
     pub depth: Option<u8>,
@@ -48,7 +48,7 @@ impl From<AtlasCallers> for AtlasTrace {
     fn from(input: AtlasCallers) -> Self {
         Self {
             from: None,
-            to: Some(input.target),
+            to: Some(Box::new(input.target)),
             depth: input.depth,
             options: input.options,
         }
@@ -58,7 +58,7 @@ impl From<AtlasCallers> for AtlasTrace {
 impl From<AtlasCalls> for AtlasTrace {
     fn from(input: AtlasCalls) -> Self {
         Self {
-            from: Some(input.target),
+            from: Some(Box::new(input.target)),
             to: None,
             depth: input.depth,
             options: input.options,
@@ -90,8 +90,8 @@ impl AtlasTrace {
             return Err(SeError::invalid("Atlas trace depth", "1..8"));
         }
         Ok(TraceQuery {
-            from: self.from.clone(),
-            to: self.to.clone(),
+            from: self.from.as_deref().cloned(),
+            to: self.to.as_deref().cloned(),
             depth: self.depth.unwrap_or(0),
             budget: self.options.budget(ATLAS_TRACE_PAGE)?,
         })
@@ -120,6 +120,13 @@ impl Validate for AtlasCalls {
 pub struct AtlasTraceOutput {
     #[serde(flatten)]
     pub answer: Answer<Read<Trace>>,
+}
+
+impl AtlasTraceOutput {
+    /// Whether any call was found.
+    pub fn found(&self) -> bool {
+        matches!(&self.answer.data, Read::Present { value } if facts(value).0 > 0)
+    }
 }
 
 /// Calls found, and whether some may be missing. A search for a way that

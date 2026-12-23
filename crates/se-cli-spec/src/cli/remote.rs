@@ -417,8 +417,8 @@ fn decode_atlas(path: &[String], json: bool, m: &ArgMatches) -> Result<AnyOp> {
 fn traced(input: AtlasTrace) -> RemoteAtlasQuery {
     RemoteAtlasQuery::Trace {
         options: RemoteAtlasOptions::from(&input.options),
-        from: input.from,
-        to: input.to,
+        from: input.from.map(|end| *end),
+        to: input.to.map(|end| *end),
         depth: input.depth,
     }
 }

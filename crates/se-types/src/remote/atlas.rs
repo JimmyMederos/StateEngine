@@ -58,7 +58,8 @@ pub struct RemoteAtlasOptions {
     pub root: Option<RootId>,
     #[serde(default)]
     pub cursor: Option<AtlasCursor>,
-    /// Page size; defaults: find 20, refs/impact/changes 50, trace 200, outline 300.
+    /// Page size; defaults: find 20 (8 for guesses from a description),
+    /// refs/impact/changes 50, trace 200, outline 300.
     /// Inspect applies it as every section's cap.
     #[serde(default)]
     pub limit: Option<u16>,

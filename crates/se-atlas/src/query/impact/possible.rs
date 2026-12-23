@@ -15,7 +15,8 @@ use crate::index::{
 use crate::query::{
     TargetOf,
     homonyms::bound_elsewhere,
-    refs::{decode_scan_names, scan_profile},
+    profile::{owner_holders, scan_profile},
+    refs::decode_scan_names,
     threads::{FILE_READERS, in_order},
 };
 use crate::search::{
@@ -147,9 +148,12 @@ fn within_limits(candidates: &[Candidate]) -> &[Candidate] {
 fn candidates(
     query: &PossibleQuery<'_>,
     elsewhere: &HashSet<i64>,
-    out: &Impact,
+    out: &mut Impact,
 ) -> Result<Vec<Candidate>> {
     let code_target = out.files.iter().any(|file| is_module_source(&file.path));
+    // `x.id` alone says too little of whose `id` it is: only a file that also
+    // names the type may use its member.
+    let holders = owner_holders(query.snapshot, query.target)?;
     let mut select = query
         .snapshot
         .connection()
@@ -157,6 +161,13 @@ fn candidates(
     let mut list = Vec::new();
     for &id in &query.postings.direct {
         if query.placed.contains(&id) || elsewhere.contains(&id) {
+            continue;
+        }
+        if holders
+            .as_ref()
+            .is_some_and(|holders| !holders.contains(&id))
+        {
+            out.callers.more_is_floor = true;
             continue;
         }
         let (path, bits, size) = select.query_row([id], |row| {

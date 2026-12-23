@@ -36,6 +36,10 @@ pub enum InspectFocus {
         items: Vec<InspectCandidate>,
         /// The name has more definitions than the index lists.
         capped: bool,
+        /// Fields and enum values of the name, which are no definitions to
+        /// choose from and stay out of `items`.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        members: u32,
     },
 }
 
@@ -45,8 +49,19 @@ pub enum InspectFocus {
 pub struct InspectDefinition {
     pub candidate: InspectCandidate,
     /// The first lines of the definition; `complete` is false when cut short.
+    /// A field or enum value shows the lines of its type around it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<HitBody>,
+    /// What else bears the name: fields and enum values, and for one of those
+    /// the declarations too. The first few of `also_total`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<InspectCandidate>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub also_total: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -75,10 +90,6 @@ pub struct InspectCandidate {
     /// This entry is such a block itself, listed alone for this reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apart: Option<BlockApart>,
-}
-
-fn is_zero(count: &u32) -> bool {
-    *count == 0
 }
 
 /// One `impl` block or extension of a type.

@@ -16,7 +16,8 @@ use se_atlas::{
         blocks::{Home, homes},
         cochange::{Companions, companions},
         leftovers::{Leftovers, Mentions, file_leftovers, leftovers, mentions},
-        names::NameDelta,
+        names::{NameDelta, Texts, changed_names},
+        outlines::Outlines,
     },
 };
 use se_types::{AgentId, Result};
@@ -74,6 +75,18 @@ impl Root {
                 .prepare_cached("SELECT hash FROM files WHERE path = ?1 AND hash IS NOT NULL")
                 .and_then(|mut select| select.query_row([path], |row| row.get(0)).optional())
                 .map_err(|e| sqlite(&e))
+        })
+    }
+
+    /// What a diff did to the names its files declare, and whether some of
+    /// them were not compared.
+    pub(crate) fn changed_names(
+        &self,
+        texts: &[Texts<'_>],
+        outlines: &Outlines<'_>,
+    ) -> Result<(Vec<NameDelta>, bool)> {
+        self.shared.with_reader(|reader| {
+            changed_names(reader, texts, outlines).map_err(|e| index_error(&e))
         })
     }
 

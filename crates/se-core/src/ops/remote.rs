@@ -238,8 +238,8 @@ pub fn remote_atlas_read(query: &RemoteAtlasQuery) -> Result<super::AtlasRead> {
             depth,
             options,
         } => super::AtlasRead::Trace(super::AtlasTrace {
-            from: from.clone(),
-            to: to.clone(),
+            from: from.clone().map(Box::new),
+            to: to.clone().map(Box::new),
             depth: *depth,
             options: super::AtlasOptions::from(options),
         }),
@@ -259,6 +259,7 @@ fn validate_remote_atlas_query(query: &RemoteAtlasQuery) -> Result<()> {
 
 fn validate_atlas_read(read: &super::AtlasRead) -> Result<()> {
     match read {
+        super::AtlasRead::Ask(v) => v.validate(),
         super::AtlasRead::Find(v) => v.validate(),
         super::AtlasRead::Inspect(v) => v.validate(),
         super::AtlasRead::Refs(v) => v.validate(),
