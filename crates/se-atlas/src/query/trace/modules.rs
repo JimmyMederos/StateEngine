@@ -102,10 +102,11 @@ impl Code<'_> {
                 name: name.to_owned(),
             });
         }
-        let foreign = out.is_empty()
-            && !matches!(segments[0], "crate" | "self" | "super")
-            && self.module_at(file, &segments[..1])?.is_empty();
-        if foreign {
+        if out.is_empty()
+            && let Some(head) = segments.first()
+            && !matches!(*head, "crate" | "self" | "super")
+            && self.module_at(file, &[*head])?.is_empty()
+        {
             out.push(Bound::Outside);
         }
         Ok(out)
@@ -282,7 +283,7 @@ impl Code<'_> {
         };
         let local = matches!(head, "crate" | "self" | "super")
             || head.starts_with(|c: char| c.is_uppercase());
-        Ok(!local && self.module_at(file, &path[..1])?.is_empty())
+        Ok(!local && self.module_at(file, &[head])?.is_empty())
     }
 
     fn crate_root(&mut self, file: i64) -> Result<i64> {

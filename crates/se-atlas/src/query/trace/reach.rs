@@ -3,7 +3,7 @@
 use super::{
     defs::Def,
     imports::Bound,
-    resolve::{Code, MAX_PASSES, package_of},
+    resolve::{Code, MAX_PASSES, Reached, package_of},
 };
 use crate::{
     index::{Result, extract::Grammar},
@@ -156,5 +156,51 @@ impl Code<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Put the function a header only announces in the announcement's place.
+    pub(super) fn defined(&mut self, reached: &mut Reached) -> Result<()> {
+        let before = reached.defs.len();
+        let mut out: Vec<Rc<Def>> = Vec::new();
+        for def in std::mem::take(&mut reached.defs) {
+            let def = self.definition_of(def)?;
+            if out.iter().all(|known| known.id != def.id) {
+                out.push(def);
+            }
+        }
+        reached.certain |= out.len() == 1 && before > 1;
+        reached.defs = out;
+        Ok(())
+    }
+
+    /// The one function with a body that a C or C++ declaration announces,
+    /// or the declaration itself.
+    pub(super) fn definition_of(&mut self, def: Rc<Def>) -> Result<Rc<Def>> {
+        let announces = matches!(def.grammar, Grammar::C | Grammar::Cpp) && def.function();
+        if !announces || self.has_body(&def)? {
+            return Ok(def);
+        }
+        let owner = |def: &Def| def.owner.as_ref().map(|owner| owner.name.clone());
+        let mut found = None;
+        for other in self.defs.named(&def.name)?.iter() {
+            let same = other.function()
+                && matches!(other.grammar, Grammar::C | Grammar::Cpp)
+                && owner(other) == owner(&def);
+            if same && self.has_body(other)? && found.replace(Rc::clone(other)).is_some() {
+                return Ok(def);
+            }
+        }
+        Ok(found.unwrap_or(def))
+    }
+
+    fn has_body(&mut self, def: &Def) -> Result<bool> {
+        let Some(source) = self.sources.get(def.file)? else {
+            return Ok(false);
+        };
+        let (start, end) = source.range(def.line, def.end_line);
+        Ok(source
+            .masked()
+            .get(start..end)
+            .is_some_and(|text| text.contains('{')))
     }
 }

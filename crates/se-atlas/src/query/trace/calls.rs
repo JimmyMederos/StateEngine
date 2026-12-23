@@ -3,7 +3,7 @@
 //! Both directions judge each use with the same resolver, so an edge seen
 //! from one end is the edge seen from the other.
 use super::{
-    defs::Def,
+    defs::{Def, Owner},
     names::Alias,
     resolve::Code,
     site::{Form, How, Site, may_use, uses_in, uses_of},
@@ -440,10 +440,14 @@ impl Code<'_> {
             return Ok(Rc::clone(known));
         }
         let name = def.name.to_lowercase();
+        // A generic `T::name` can call what a trait declares.
+        let of_trait = |owner: &Owner| owner.kind == SymbolKind::Interface;
+        let behind_trait = def.associated()
+            && (def.owner.as_ref().is_some_and(of_trait) || !self.overridden(def)?.is_empty());
         let tokens = match &def.owner {
             // `Type::name` is a token of its own, so a common `new` does not
             // read every file that makes anything.
-            Some(owner) if def.associated() => vec![
+            Some(owner) if def.associated() && !behind_trait => vec![
                 format!(".{}.{name}", owner.name.to_lowercase()),
                 format!(".self.{name}"),
             ],

@@ -6,9 +6,12 @@ use crate::service::{
     read::STARTING,
     root::{Dirty, Shared},
 };
-use se_atlas::query::trace::{
-    self as engine, Call, DEFAULT_DEADLINE, End, Link, Looked, Place, Role, TraceRequest, Traced,
-    Ways, Which,
+use se_atlas::query::{
+    Answer as Found,
+    trace::{
+        self as engine, Call, DEFAULT_DEADLINE, End, Link, Looked, Place, Role, TraceRequest,
+        Traced, Ways, Which,
+    },
 };
 use se_types::{
     Read, Result, SeError,
@@ -47,6 +50,24 @@ pub(crate) fn trace(
             let Some(asked) = asked else {
                 return Ok(unknown(index, "the call trace had no such end"));
             };
+            // With two ends the refusal says which one it is about.
+            if let Found::NotFound { suggestions } = &found
+                && query.from.is_some()
+                && query.to.is_some()
+                && index.negative_complete()
+            {
+                let end = match which {
+                    Which::From => "Atlas trace from",
+                    Which::To => "Atlas trace to",
+                };
+                let hint = match suggestions.is_empty() {
+                    true => String::new(),
+                    false => format!("; did you mean: {}", suggestions.join(", ")),
+                };
+                let wanted =
+                    format!("an indexed path, path:line, path::name or exact symbol name{hint}");
+                return Err(SeError::invalid(end, &wanted));
+            }
             return match nav::unresolved(index, found, asked)? {
                 Err(answer) => Ok(answer),
                 Ok(()) => Ok(unknown(index, "the target resolved to nothing")),

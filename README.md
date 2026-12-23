@@ -149,7 +149,7 @@ se doctor
 
 ## What your agent can do
 
-Managed Claude Code, Codex, and ACP sessions get StateEngine's MCP tool catalogue (up to **44 MCP tools** across **88 registered operations**, scoped by each session's grants). Owner-approved external seats get the same tools as a launched agent, scoped the same way.
+Managed Claude Code, Codex, and ACP sessions get StateEngine's MCP tool catalogue (up to **45 MCP tools** across **91 registered operations**, scoped by each session's grants). Owner-approved external seats get the same tools as a launched agent, scoped the same way.
 
 ### Map the codebase before editing (Atlas)
 
@@ -269,7 +269,7 @@ se remote watch --host build --target PROJECT_ID/AGENT_ID
 | [docs/USING.md](docs/USING.md) | Step-by-step walkthrough, status meanings, resume, adoption, Atlas, external seats, MCP arguments |
 | [docs/HARNESSES.md](docs/HARNESSES.md) | Providers, permission profiles, per-agent model overrides, ACP & custom harnesses |
 | [docs/REMOTE.md](docs/REMOTE.md) | SSH pairing, remote mail, permissions, remote launch, stop, and delegation |
-| [docs/OPS.md](docs/OPS.md) | Complete operation inventory (88 registered operations and 44 MCP tools) |
+| [docs/OPS.md](docs/OPS.md) | Complete operation inventory (91 registered operations and 45 MCP tools) |
 | [docs/IPC.md](docs/IPC.md) | Local-IPC v1 wire protocol, framing, mutual-auth handshake, and capability negotiation |
 | [docs/TRUST.md](docs/TRUST.md) | What the Owner/agent boundary enforces under one OS user, its limits, and when to isolate agents |
 

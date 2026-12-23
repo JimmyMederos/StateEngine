@@ -6,7 +6,10 @@ use super::{
     inspect::Surface,
     pages::{available, fewest_dropped},
 };
-use crate::errors::{AtlasResult, capacity};
+use crate::{
+    errors::{AtlasResult, capacity},
+    query::trace::MAX_DEPTH,
+};
 use se_types::{Read, code::*};
 use std::{collections::HashSet, fmt::Write as _};
 
@@ -64,11 +67,13 @@ struct Shown<'a> {
     surface: Surface,
 }
 
-/// The branch being written: what was already opened, and what is open now.
+/// The branch being written: what was already opened, what is open now, and
+/// the file of the line above, which the next line does not name again.
 #[derive(Default)]
-struct Branch {
+struct Branch<'a> {
     opened: HashSet<u32>,
     open: Vec<u32>,
+    above: Option<&'a str>,
 }
 
 impl<'a> Shown<'a> {
@@ -102,7 +107,7 @@ impl<'a> Shown<'a> {
                 end.declarations
             );
         }
-        let mut quiet = Vec::new();
+        let (mut quiet, mut tested) = (Vec::new(), Vec::new());
         let mut branch = Branch::default();
         branch.opened.extend(&end.places);
         for &root in &end.places {
@@ -110,16 +115,23 @@ impl<'a> Shown<'a> {
                 quiet.push(root);
                 continue;
             }
+            if callers && self.under(root, true).all(|call| self.is_test(call.from)) {
+                tested.push(root);
+                continue;
+            }
             let mut depth = 0;
             if end.places.len() > 1 {
                 let _ = writeln!(out, "{}", self.at(root));
+                branch.above = self.place(root).map(|place| place.path.as_str());
                 depth = 1;
             }
             branch.open.push(root);
             self.children(out, root, callers, depth, &mut branch);
             branch.open.pop();
         }
-        self.quiet(out, &quiet, end, callers);
+        let what = if callers { "callers" } else { "calls" };
+        self.quiet(out, &format!("no {what} found"), &quiet, end);
+        self.quiet(out, "no callers outside tests", &tested, end);
         if callers {
             self.tests(out);
         }
@@ -138,7 +150,7 @@ impl<'a> Shown<'a> {
         at: u32,
         callers: bool,
         depth: usize,
-        branch: &mut Branch,
+        branch: &mut Branch<'a>,
     ) {
         for call in self.under(at, callers) {
             let far = if callers { call.from } else { call.to };
@@ -153,7 +165,7 @@ impl<'a> Shown<'a> {
                 _ => "",
             };
             let row = if callers {
-                self.caller(call)
+                self.caller(call, branch)
             } else {
                 self.callee(call)
             };
@@ -167,20 +179,40 @@ impl<'a> Shown<'a> {
         }
     }
 
-    /// `path:line caller [entry]: code`.
-    fn caller(&self, call: &TraceCall) -> String {
+    /// `path:line caller [entry]: code`, or `L` and the line alone in the
+    /// file of the line above.
+    fn caller(&self, call: &TraceCall, branch: &mut Branch<'a>) -> String {
         let Some(from) = self.place(call.from) else {
             return String::new();
         };
+        let path = from.path.as_str();
+        let place = match branch.above.replace(path) == Some(path) {
+            true => format!("L{}", call.line),
+            false => format!("{}:{}", escape(path), call.line),
+        };
         format!(
-            "{}{}:{} {}{}{}",
+            "{}{place} {}{}{}",
             doubt(call),
-            escape(from.path.as_str()),
-            call.line,
             escape(&from.name),
-            entry(from),
+            self.entry(from, call.from),
             code(call)
         )
+    }
+
+    /// Why the function may run with no caller listed. Being exported says so
+    /// only where its callers were looked for and none was found.
+    fn entry(&self, place: &TracePlace, at: u32) -> String {
+        match &place.role {
+            None => String::new(),
+            Some(TraceRole::Main) => " [main]".to_owned(),
+            Some(TraceRole::Test) => " [test]".to_owned(),
+            Some(TraceRole::Exported) => {
+                let ends = !place.unfollowed && self.under(at, true).next().is_none();
+                if ends { " [exported]" } else { "" }.to_owned()
+            }
+            Some(TraceRole::Registered(mark)) => format!(" [{}]", escape(mark)),
+            Some(TraceRole::Implements(name)) => format!(" [implements {}]", escape(name)),
+        }
     }
 
     /// `line callee (where it is defined): code`.
@@ -213,23 +245,19 @@ impl<'a> Shown<'a> {
         }
     }
 
-    /// The end's own functions with nothing on their far side.
-    fn quiet(&self, out: &mut String, quiet: &[u32], end: &TraceEnd, callers: bool) {
-        if quiet.is_empty() {
+    /// The end's own functions with nothing on their far side to list.
+    fn quiet(&self, out: &mut String, what: &str, quiet: &[u32], end: &TraceEnd) {
+        let Some(&first) = quiet.first() else {
             return;
-        }
-        let what = if callers { "callers" } else { "calls" };
+        };
         if end.places.len() == 1 {
-            let entry = quiet.first().and_then(|at| self.place(*at)).map(entry);
-            let _ = writeln!(out, "no {what} found{}", entry.unwrap_or_default());
+            let entry = self.place(first).map(|place| self.entry(place, first));
+            let _ = writeln!(out, "{what}{}", entry.unwrap_or_default());
             return;
         }
         let names = quiet.iter().filter_map(|at| self.place(*at));
-        let _ = writeln!(
-            out,
-            "no {what} found for {}",
-            listed(names.map(|place| escape(&place.name)), quiet.len())
-        );
+        let names = names.map(|place| escape(&place.name));
+        let _ = writeln!(out, "{what} for {}", listed(names, quiet.len()));
     }
 
     /// Every test met, in one line, the nearest first.
@@ -289,6 +317,10 @@ impl<'a> Shown<'a> {
 
     fn gap(&self, out: &mut String, gap: &TraceGap) {
         self.ends(out);
+        if gap.from.places == 0 {
+            out.push_str("both ends name the same function\n");
+            return;
+        }
         out.push_str("no way found\n");
         for (looked, what, side) in [
             (gap.from, "calls followed from the first", "calls"),
@@ -326,14 +358,16 @@ impl<'a> Shown<'a> {
             };
             let _ = writeln!(out, "{cut} further calls cut to fit: {more} shows them");
         }
-        let unfollowed = value.places.iter().filter(|place| place.unfollowed).count();
-        if unfollowed > 0 && value.ways.is_none() {
-            let deeper = u32::from(value.depth) + 1;
+        let depth = u32::from(value.depth);
+        let ended = |place: &&TracePlace| place.unfollowed && place.level >= depth;
+        let ended = value.places.iter().filter(ended).count();
+        if ended > 0 && value.ways.is_none() {
             let more = match self.surface {
-                Surface::Cli => format!("--depth {deeper}"),
-                Surface::Tool => format!("depth {deeper}"),
+                _ if depth >= MAX_DEPTH => "ask about one of them".to_owned(),
+                Surface::Cli => format!("--depth {}", depth + 1),
+                Surface::Tool => format!("depth {}", depth + 1),
             };
-            let _ = writeln!(out, "{unfollowed} functions not followed further: {more}");
+            let _ = writeln!(out, "{ended} functions not followed further: {more}");
         }
         if value.unclear_uses > 0 {
             let _ = writeln!(
@@ -348,17 +382,6 @@ impl<'a> Shown<'a> {
 /// A call no declaration settles is marked before its place.
 fn doubt(call: &TraceCall) -> &'static str {
     if call.certain { "" } else { "? " }
-}
-
-fn entry(place: &TracePlace) -> String {
-    match &place.role {
-        None => String::new(),
-        Some(TraceRole::Main) => " [main]".to_owned(),
-        Some(TraceRole::Test) => " [test]".to_owned(),
-        Some(TraceRole::Exported) => " [exported]".to_owned(),
-        Some(TraceRole::Registered(mark)) => format!(" [{}]", escape(mark)),
-        Some(TraceRole::Implements(name)) => format!(" [implements {}]", escape(name)),
-    }
 }
 
 /// How the call is made when it is no plain call, then its code.

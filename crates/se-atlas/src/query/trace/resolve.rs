@@ -59,9 +59,8 @@ impl Reached {
     fn settled(mut defs: Vec<Rc<Def>>) -> Self {
         // Overload headers stand above the one that has the body.
         if defs.len() > 1 && defs.iter().all(|def| super::defs::script(def.grammar)) {
-            let last = defs.iter().rposition(|def| def.function());
-            if let Some(last) = last {
-                let kept = Rc::clone(&defs[last]);
+            let last = defs.iter().rev().find(|def| def.function());
+            if let Some(kept) = last.cloned() {
                 defs.retain(|def| def.file != kept.file || def.parent != kept.parent);
                 defs.push(kept);
             }
@@ -153,6 +152,9 @@ impl<'a> Code<'a> {
                 Receiver::Unknown => self.by_name_alone(source, site, name)?,
             },
         };
+        if matches!(source.grammar, Grammar::C | Grammar::Cpp) {
+            self.defined(&mut reached)?;
+        }
         reached.defs.retain(|def| fits(def, site));
         if let How::Call {
             arguments: Some(count),
@@ -266,19 +268,11 @@ impl<'a> Code<'a> {
 
     /// A bare name in a language whose files share names without importing.
     fn unimported(&self, source: &Source, named: &[Rc<Def>]) -> Reached {
-        let shares = matches!(
+        // These use no name they neither declare nor import.
+        if matches!(
             source.grammar,
-            Grammar::Go
-                | Grammar::C
-                | Grammar::Cpp
-                | Grammar::Java
-                | Grammar::Kotlin
-                | Grammar::CSharp
-                | Grammar::Shell
-                | Grammar::Zig
-                | Grammar::Text
-        );
-        if !shares {
+            Grammar::Rust | Grammar::TypeScript | Grammar::JavaScript | Grammar::Python
+        ) {
             return Reached::none();
         }
         let free: Vec<Rc<Def>> = named
@@ -297,7 +291,14 @@ impl<'a> Code<'a> {
         if source.grammar == Grammar::Go {
             return Reached::none();
         }
-        self.nearest(&source.path, free)
+        let package = package_of(&source.path);
+        let far = free.iter().all(|def| package_of(&def.path) != package);
+        let found = self.nearest(&source.path, free);
+        // Another package's function, with nothing here naming it.
+        Reached {
+            certain: found.certain && !far,
+            ..found
+        }
     }
 
     /// One of several unrelated declarations: the only one, or the only one
@@ -335,7 +336,7 @@ impl<'a> Code<'a> {
         if !homes.is_empty() {
             return Ok(Reached::settled(self.declared_in(&homes, name)?));
         }
-        let head = self.bound(source.id, path[0])?;
+        let head = self.bound(source.id, path.first().copied().unwrap_or(last))?;
         if *head == [Bound::Outside] {
             return Ok(Reached::none());
         }
@@ -437,8 +438,9 @@ impl<'a> Code<'a> {
     ) -> Result<Reached> {
         let named = self.defs.named(name)?;
         let types = self.types_named(owner, file)?;
-        if let Some(meant) = types.iter().find_map(|def| aliased(def)) {
-            let (file, meant) = (types[0].file, meant.to_owned());
+        let alias = types.iter().find_map(|def| Some((def.file, aliased(def)?)));
+        if let Some((file, meant)) = alias {
+            let meant = meant.to_owned();
             let (meant, file) = self.type_at(file, &meant)?;
             if meant != owner && left > 0 {
                 return self.method_within(&meant, file, name, left - 1);
@@ -720,10 +722,18 @@ fn in_scope(defs: &[Rc<Def>], scope: Option<i64>) -> Vec<Rc<Def>> {
     inside.cloned().collect()
 }
 
+/// Whether a method can call another of its type with no `self.` before it.
 fn implicit_this(grammar: Grammar) -> bool {
-    matches!(
+    !matches!(
         grammar,
-        Grammar::Java | Grammar::CSharp | Grammar::Kotlin | Grammar::Cpp
+        Grammar::Rust
+            | Grammar::TypeScript
+            | Grammar::JavaScript
+            | Grammar::Python
+            | Grammar::Go
+            | Grammar::C
+            | Grammar::Zig
+            | Grammar::Shell
     )
 }
 

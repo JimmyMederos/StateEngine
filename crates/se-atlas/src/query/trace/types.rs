@@ -392,12 +392,14 @@ impl Code<'_> {
     fn word(&mut self, source: &Rc<Source>, end: usize, fuel: u8) -> Result<Value> {
         let text = source.masked();
         let (name, start) = word_before(text, end);
-        if name.starts_with(|c: char| c.is_ascii_digit()) {
-            return Ok(Value::Outside);
-        }
         let before = trim_back(text, start);
         let head = text.get(..before).unwrap_or("");
-        if head.ends_with('.') && !head.ends_with("..") {
+        let member = head.ends_with('.') && !head.ends_with("..");
+        // A number, unless it is the field of a tuple struct: `self.0`.
+        if name.starts_with(|c: char| c.is_ascii_digit()) && !member {
+            return Ok(Value::Outside);
+        }
+        if member {
             if source.grammar == Grammar::Python
                 && let Some(whole) = dotted(text, end)
                 && let Some(file) = self.imports_of(source.id)?.and_then(|i| i.module(whole))

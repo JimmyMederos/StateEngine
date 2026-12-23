@@ -169,6 +169,34 @@ fn a_method_call_follows_the_receivers_written_type() -> TestResult {
 }
 
 #[test]
+fn a_wrapped_value_and_a_generic_bound_have_their_types_read() -> TestResult {
+    let repo = TestRepo::build(
+        "trace",
+        &[
+            CARGO,
+            (
+                "src/lib.rs",
+                "pub mod imp;\npub struct Handle(pub(crate) imp::Inner);\nimpl Handle {\n    pub fn stop(&self) { self.0.stop() }\n}\npub trait Read { fn take(n: u32) -> Self; }\npub fn value<T: Read>() -> T { T::take(1) }\n",
+            ),
+            (
+                "src/imp.rs",
+                "pub struct Inner;\nimpl Inner { pub fn stop(&self) {} }\npub struct Other;\nimpl Other { pub fn stop(&self) {} }\n",
+            ),
+        ],
+    )?;
+    assert_eq!(
+        callers(&repo, "Inner::stop", 1)?,
+        ["src/lib.rs:4 Handle::stop>Inner::stop"]
+    );
+    assert_eq!(callers(&repo, "Other::stop", 1)?, [""; 0]);
+    assert_eq!(
+        callers(&repo, "Read::take", 1)?,
+        ["src/lib.rs:7 value>Read::take"]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_call_through_a_trait_is_only_possible() -> TestResult {
     let repo = TestRepo::build(
         "trace",
@@ -349,6 +377,62 @@ fn a_typescript_caller_of_a_javascript_function_is_found() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn other_languages_follow_packages_types_and_their_own_methods() -> TestResult {
+    let repo = TestRepo::build(
+        "trace",
+        &[
+            ("go.mod", "module acme\n"),
+            (
+                "store/store.go",
+                "package store\n\ntype Store struct{}\n\nfunc Open() *Store { return &Store{} }\n\nfunc (s *Store) Save() { s.sync() }\n\nfunc (s *Store) sync() {}\n",
+            ),
+            (
+                "main.go",
+                "package main\n\nimport \"acme/store\"\n\nfunc main() {\n\ts := store.Open()\n\ts.Save()\n}\n",
+            ),
+            (
+                "java/app/Cart.java",
+                "package app;\npublic class Cart {\n    public void add() { total(); }\n    int total() { return 1; }\n}\n",
+            ),
+            (
+                "java/app/Shop.java",
+                "package app;\npublic class Shop {\n    void sell(Cart cart) { cart.add(); }\n}\n",
+            ),
+            ("c/util.h", "int twice(int n);\n"),
+            (
+                "c/util.c",
+                "#include \"util.h\"\nint twice(int n) {\n    return n * 2;\n}\n",
+            ),
+            (
+                "c/main.c",
+                "#include \"util.h\"\nint run(void) {\n    return twice(4);\n}\n",
+            ),
+        ],
+    )?;
+    assert_eq!(callers(&repo, "Open", 1)?, ["main.go:6 main>Open"]);
+    assert_eq!(
+        callers(&repo, "Store::Save", 1)?,
+        ["main.go:7 main>Store.Save"]
+    );
+    assert_eq!(
+        callers(&repo, "Store::sync", 1)?,
+        ["store/store.go:7 Store.Save>Store.sync"]
+    );
+    assert_eq!(
+        callers(&repo, "Cart::total", 2)?,
+        [
+            "java/app/Cart.java:3 Cart.add>Cart.total",
+            "java/app/Shop.java:3 Shop.sell>Cart.add",
+        ]
+    );
+    // The header only announces it: both lines ask about the one function.
+    for line in ["c/util.c:2", "c/util.h:1"] {
+        assert_eq!(callers(&repo, line, 1)?, ["c/main.c:3 run>twice"], "{line}");
+    }
+    Ok(())
+}
+
 const LADDER: &str = "pub fn top() { left(); right() }\nfn left() { goal() }\nfn right() { middle() }\nfn middle() { goal() }\npub fn goal() {}\nfn island() { shore() }\nfn shore() {}\n";
 
 #[test]
@@ -362,6 +446,19 @@ fn ways_come_shortest_first_and_differ() -> TestResult {
             vec!["top", "right", "middle", "goal"]
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn ends_that_share_a_function_look_for_ways_from_the_rest() -> TestResult {
+    let repo = TestRepo::build("trace", &[CARGO, ("src/lib.rs", LADDER)])?;
+    let within = between(&repo, "src/lib.rs", "goal")?;
+    assert_eq!(ways(&within).first(), Some(&vec!["left", "goal"]));
+    let same = between(&repo, "goal", "goal")?;
+    let Some(Ways::None { from, .. }) = &same.ways else {
+        return Err("one function is no way to itself".into());
+    };
+    assert_eq!(from.places, 0);
     Ok(())
 }
 

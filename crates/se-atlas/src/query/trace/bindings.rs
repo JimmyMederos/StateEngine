@@ -40,8 +40,13 @@ pub(super) fn binds(grammar: Grammar, text: &str, at: usize, end: usize) -> Opti
         word,
         "let" | "mut" | "const" | "var" | "val" | "ref" | "static"
     );
+    // Python writes `name: Type` anywhere, and these write `Type name`.
+    let anywhere = matches!(
+        grammar,
+        Grammar::Python | Grammar::Java | Grammar::CSharp | Grammar::Cpp | Grammar::C
+    );
     if let Some((from, to)) = typed(grammar, text, at, end)
-        && (led || matches!(last, b'(' | b',' | b'|' | b'*') || grammar == Grammar::Python)
+        && (led || anywhere || matches!(last, b'(' | b',' | b'|' | b'*'))
         && (grammar != Grammar::Rust || word.is_empty() || led)
     {
         return Some(Binding::Typed(from, to));

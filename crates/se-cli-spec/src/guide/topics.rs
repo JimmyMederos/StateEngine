@@ -274,10 +274,11 @@ a conditional update into an unconditional overwrite.
         name: "atlas",
         title: "Inspect code before editing",
         summary: "Use optional code navigation: one pre-edit inspect call and focused find.",
-        body: r#"Atlas is optional code navigation. Agents get four tools: stateengine_atlas_inspect,
-stateengine_atlas_find, stateengine_atlas_impact and stateengine_atlas_map. se atlas
+        body: r#"Atlas is optional code navigation. Agents get five tools: stateengine_atlas_inspect,
+stateengine_atlas_find, stateengine_atlas_impact, stateengine_atlas_trace and stateengine_atlas_map. se atlas
 inspect, find, impact and map are the same calls from a shell; se atlas outline, refs
-and changes page one section further. After editing, impact with diff: true (se atlas
+and changes page one section further. se atlas callers and calls list who calls a function
+and what it calls; se atlas trace FROM TO gives the call paths between two. After editing, impact with diff: true (se atlas
 impact --diff) lists the symbols you touched, the callers to check, the tests to run and
 other agents' recent edits there. Files often changed together in Git history come last:
 a habit worth a look, not callers or tests.

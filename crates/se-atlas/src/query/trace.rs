@@ -256,19 +256,23 @@ fn symbol_ends(
     for symbol in symbols {
         let def = code.defs.get(symbol.id)?;
         let block = symbol.kind == Some(SymbolKind::Impl);
-        if block || def.is_type() {
+        let holds = block || def.is_type();
+        if holds {
             for member in code.defs.members(&def)? {
                 nodes.push(code.node_of(&member));
             }
             // A type and the blocks that add to it are one declaration.
             declarations += usize::from(!block);
-        } else if def.callable() {
-            declarations += 1;
-        } else {
+        } else if !def.callable() {
             continue;
         }
         if def.callable() {
-            nodes.push(code.node_of(&def));
+            let def = code.definition_of(Rc::clone(&def))?;
+            let node = code.node_of(&def);
+            if !nodes.contains(&node) {
+                nodes.push(node);
+                declarations += usize::from(!holds);
+            }
         }
         if shown.is_empty() {
             shown = def.shown();
@@ -329,7 +333,10 @@ fn around(graph: &mut Graph<'_, '_>, way: Way, end: Ends, depth: u32) -> Result<
 
 /// The shortest ways from one end to the other.
 fn between(graph: &mut Graph<'_, '_>, from: Ends, to: Ends) -> Result<Trace> {
-    let found = graph.ways(&from.nodes, &to.nodes, MAX_WAYS)?;
+    // What both ends name is no way between them; the rest of one may be.
+    let mut apart = from.nodes.clone();
+    apart.retain(|node| !to.nodes.contains(node));
+    let found = graph.ways(&apart, &to.nodes, MAX_WAYS)?;
     let mut table = Table::default();
     let start = table.end(graph.code, &from)?;
     let stop = table.end(graph.code, &to)?;
@@ -346,7 +353,7 @@ fn between(graph: &mut Graph<'_, '_>, from: Ends, to: Ends) -> Result<Trace> {
             )),
             None => None,
         };
-        let back = graph.ways(&to.nodes, &from.nodes, 1)?;
+        let back = graph.ways(&to.nodes, &apart, 1)?;
         let reversed = match back.ways.first() {
             Some(way) => {
                 let calls = way.iter().map(|edge| table.call(graph.code, edge));
