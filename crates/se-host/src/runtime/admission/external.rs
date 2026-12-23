@@ -61,6 +61,7 @@ pub(crate) enum ExternalCall {
         project: Option<ProjectId>,
         chief_home: Option<ProjectId>,
         target: String,
+        exact_id: bool,
         approve: bool,
         reason: Option<String>,
     },
@@ -393,6 +394,7 @@ impl AdmissionContext {
                     target,
                     approve,
                     reason,
+                    exact_id,
                 } => {
                     require_owner(if approve {
                         "approval.approve"
@@ -409,6 +411,7 @@ impl AdmissionContext {
                         project,
                         chief_home,
                         target,
+                        exact_id,
                         approve,
                         reason,
                     })

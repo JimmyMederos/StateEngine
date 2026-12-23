@@ -117,12 +117,15 @@ pub enum ExternalRequest {
     /// Owner lists live pending tool-approval requests across running agents.
     ToolApprovalList { project: Option<ProjectId> },
     /// Owner approves or denies a pending tool-approval request by `apr_...` ID
-    /// or unambiguous agent name/ID.
+    /// or, unless `exact_id` is set, unambiguous agent name/ID.
     ToolApprovalDecide {
         project: Option<ProjectId>,
         target: String,
         approve: bool,
         reason: Option<String>,
+        /// Left off the wire when false, which hosts that predate it require.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact_id: bool,
     },
 }
 
@@ -162,7 +165,15 @@ impl ExternalRequest {
             }
             Self::SessionActivity { agent, .. } => validate_seat_selector(agent.as_deref()),
             Self::ToolApprovalList { .. } => Ok(()),
-            Self::ToolApprovalDecide { target, reason, .. } => {
+            Self::ToolApprovalDecide {
+                target,
+                reason,
+                exact_id,
+                ..
+            } => {
+                if *exact_id && !is_exact_approval_id(target) {
+                    return Err(not_an_exact_approval_id());
+                }
                 if target.is_empty() || target.len() > 128 || target.chars().any(char::is_control) {
                     return Err(SeError::invalid(
                         "approval target",
@@ -224,6 +235,24 @@ fn validate_seat_selector(agent: Option<&str>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Whether `target` has the one form an approval ID takes: `apr_` and 16
+/// lowercase hexadecimal digits.
+pub fn is_exact_approval_id(target: &str) -> bool {
+    target.strip_prefix("apr_").is_some_and(|digits| {
+        digits.len() == 16
+            && digits
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+pub(crate) fn not_an_exact_approval_id() -> SeError {
+    SeError::invalid(
+        "approval ID",
+        "an exact approval ID (`apr_` and 16 lowercase hex digits), because `exact_id` is set",
+    )
 }
 
 pub fn validate_claim_id(claim_id: &str) -> Result<()> {

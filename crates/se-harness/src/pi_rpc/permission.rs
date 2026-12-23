@@ -142,7 +142,7 @@ pub(super) struct PiPermission {
     pub view: PermissionView,
     policy_reason: Option<&'static str>,
     pub requested_at_us: i64,
-    /// Pointer to what the guard could not send, when it said so.
+    /// Pointer to the input or name the guard's message lacks.
     unsent: Option<&'static str>,
     /// What the Owner sees, built once when the request parks.
     owner_view: Option<ApprovalSummary>,
@@ -155,7 +155,7 @@ impl PiPermission {
             .as_ref()
             .and_then(|v| v.get("toolName"))
             .and_then(Value::as_str)
-            .filter(|v| !v.is_empty() && v.len() <= 256);
+            .filter(|v| !v.trim().is_empty() && v.len() <= 256);
         let tool_name = named.unwrap_or("unknown");
         let unverified = parsed.as_ref().is_none_or(|v| {
             v.get("oversized").and_then(Value::as_bool) == Some(true)
@@ -169,6 +169,14 @@ impl PiPermission {
                 .and_then(|v| v.get("input"))
                 .cloned()
                 .unwrap_or(Value::Null)
+        };
+        // An explicit `{}` is the whole input of a tool that takes none.
+        let unsent = if !raw_input.is_object() {
+            Some("/raw_input")
+        } else if named.is_none() {
+            Some("/name")
+        } else {
+            None
         };
         let mut tool =
             json!({"title": tool_name, "kind": pi_tool_kind(tool_name), "rawInput": raw_input});
@@ -197,13 +205,6 @@ impl PiPermission {
                 kind: "reject_once".into(),
             },
         ];
-        let unsent = if unverified {
-            Some("/raw_input")
-        } else if named.is_none() {
-            Some("/title")
-        } else {
-            None
-        };
         Self {
             ui_id,
             view: PermissionView {
@@ -309,6 +310,7 @@ impl PiPermission {
             harness_request_id: self.view.request.to_string(),
             tool: summary::tool_label(&self.tool),
             summary: self.owner_view.clone().unwrap_or_else(|| self.present()),
+            grant: se_core::ops::ApprovalGrant::ONE_CALL,
             requested_at_us: self.requested_at_us,
         }
     }

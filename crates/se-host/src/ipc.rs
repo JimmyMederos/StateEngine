@@ -91,12 +91,17 @@ pub const CAPABILITY_SESSION_ACTIVITY: &str = "session.activity";
 /// The host accepts `tool_approval_list` and `tool_approval_decide`, and its approvals
 /// carry `summary_complete` and the redacted `request`.
 pub const CAPABILITY_TOOL_APPROVALS: &str = "tool_approvals";
+/// An approval ID stands for one parked request and is never used again, a request
+/// without its own action is incomplete, approvals carry `grant`, and
+/// `tool_approval_decide` accepts `exact_id`.
+pub const CAPABILITY_TOOL_APPROVALS_BOUND: &str = "tool_approvals.bound";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
     CAPABILITY_SESSION_PUBLISH_TURN,
     CAPABILITY_SESSION_ACTIVITY,
     CAPABILITY_TOOL_APPROVALS,
+    CAPABILITY_TOOL_APPROVALS_BOUND,
 ];
 
 pub struct ClientHello {

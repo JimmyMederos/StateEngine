@@ -85,7 +85,7 @@ impl Asked<'_> {
         if !targets.is_empty() {
             full.insert("prioritized_targets".into(), Value::Array(targets));
         }
-        bound(&Value::Object(full), self.unsent, scrub.redacted)
+        bound(&Value::Object(full), self.unsent, &scrub)
     }
 }
 
@@ -103,18 +103,23 @@ fn named_folder(tool: &Value) -> Option<&str> {
 #[derive(Default)]
 struct Scrub {
     redacted: bool,
+    escaped: bool,
 }
 
 impl Scrub {
     fn text(&mut self, raw: &str) -> String {
         let clean = redact::scrub_text(raw);
         self.redacted |= clean != raw;
-        se_types::terminal::text(&clean).into_owned()
+        let shown = se_types::terminal::text(&clean);
+        self.escaped |= shown != clean;
+        shown.into_owned()
     }
 
     fn key(&mut self, raw: &str) -> String {
         let clean = self.text(raw);
-        se_types::terminal::line(&clean).into_owned()
+        let shown = se_types::terminal::line(&clean);
+        self.escaped |= shown != clean;
+        shown.into_owned()
     }
 
     /// Sort the harness's top-level fields into the typed request fields.
@@ -218,12 +223,12 @@ fn names_a_secret(fields: &Map<String, Value>) -> bool {
 
 /// Fit the request under its byte bound by shortening the longest strings and
 /// lists first, so one huge value never pushes a small one out.
-fn bound(full: &Value, unsent: Option<&'static str>, redacted: bool) -> RedactedToolRequest {
+fn bound(full: &Value, unsent: Option<&'static str>, scrub: &Scrub) -> RedactedToolRequest {
     let mut cap = usize::MAX;
     while cap >= SMALLEST_CAP {
         let mut cut = Cut::new(cap, unsent);
         let kept = cut.value(full, "", 0);
-        let request = typed(kept, cut.finish(), redacted);
+        let request = typed(kept, cut.finish(), scrub);
         if encoded_len(&request) <= MAX_REQUEST_BYTES {
             return request;
         }
@@ -245,7 +250,7 @@ fn bound(full: &Value, unsent: Option<&'static str>, redacted: bool) -> Redacted
             cut.omit(&at, Some(encoded_len(value)));
         }
     }
-    typed(Value::Object(kept), cut.finish(), redacted)
+    typed(Value::Object(kept), cut.finish(), scrub)
 }
 
 struct Cut {
@@ -352,7 +357,7 @@ fn dropped_edit_text(value: &Value) -> Option<usize> {
     usize::try_from(fields.get("bytes")?.as_u64()?).ok()
 }
 
-fn typed(kept: Value, omitted: Vec<RequestOmission>, redacted: bool) -> RedactedToolRequest {
+fn typed(kept: Value, omitted: Vec<RequestOmission>, scrub: &Scrub) -> RedactedToolRequest {
     let Value::Object(mut kept) = kept else {
         return RedactedToolRequest::default();
     };
@@ -387,7 +392,8 @@ fn typed(kept: Value, omitted: Vec<RequestOmission>, redacted: bool) -> Redacted
         raw_input: kept.remove("raw_input"),
         content: kept.remove("content"),
         metadata,
-        redacted,
+        redacted: scrub.redacted,
+        terminal_escaped: scrub.escaped,
         omitted,
     }
 }

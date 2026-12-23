@@ -7,7 +7,7 @@ use super::correlate::{SentRequest, agreed_alias, is_foreign_qualified_mcp};
 use super::failure;
 use crate::tool_capture::{
     approval_request::{ApprovalSummary, Asked},
-    summary as describe,
+    coverage, summary as describe,
 };
 pub(crate) use describe::sanitize_summary;
 pub use describe::{describe_refused_tool, describe_tool_call};
@@ -494,7 +494,7 @@ impl Permission {
                 WorkspaceCheck::OutsideOrUnverified => &self.prioritized_targets,
                 WorkspaceCheck::NotRequired | WorkspaceCheck::Contained => &[],
             },
-            unsent: None,
+            unsent: missing_action(&sent),
         }
         .describe(&self.correlated.tool)
     }
@@ -516,6 +516,14 @@ impl Permission {
             &self.prioritized_targets,
         )
     }
+}
+/// Pointer to the tool's input when nothing in the request says what the call
+/// would do: IDs, a kind, `_meta` and the harness's own labels alone do not.
+fn missing_action(tool: &Value) -> Option<&'static str> {
+    ["rawInput", "locations", "content"]
+        .iter()
+        .all(|key| tool.get(key).is_none_or(coverage::says_nothing))
+        .then_some("/raw_input")
 }
 fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {
     value

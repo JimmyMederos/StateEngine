@@ -55,6 +55,15 @@ pub(crate) fn is_empty(value: &Value) -> bool {
     }
 }
 
+/// Whether a value is empty, or holds nothing but empty values at any depth.
+pub(crate) fn says_nothing(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(says_nothing),
+        Value::Object(fields) => fields.values().all(says_nothing),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => is_empty(value),
+    }
+}
+
 fn shows_input(input: &Map<String, Value>, shown: &Shown) -> bool {
     let is_list_key = |key: &str| matches_any_norm(key, &["paths", "files"]);
     shown.input

@@ -113,18 +113,19 @@ pub(crate) async fn execute(
             project,
             chief_home,
             target,
+            exact_id,
             approve,
             reason,
         } => {
-            execute_tool_approval_decide(
-                router,
-                (project.as_ref(), chief_home.as_ref()),
-                &target,
+            let decision = crate::OwnerDecision {
+                project: project.as_ref(),
+                chief_home: chief_home.as_ref(),
+                target: &target,
+                exact_id,
                 approve,
-                reason.as_deref(),
-                deadline,
-            )
-            .await
+                reason: reason.as_deref(),
+            };
+            execute_tool_approval_decide(router, decision, deadline).await
         }
         ExternalCall::SessionActivity { lease, state } => {
             execute_session_activity(router, lease, state)
@@ -192,18 +193,14 @@ fn execute_tool_approval_list(
 
 async fn execute_tool_approval_decide(
     router: &HostedRouter,
-    scope: (Option<&se_types::ProjectId>, Option<&se_types::ProjectId>),
-    target: &str,
-    approve: bool,
-    reason: Option<&str>,
+    decision: crate::OwnerDecision<'_>,
     deadline: &Deadline,
 ) -> Result<DispatchOutput> {
     let custody = router.execution.custody.get().ok_or_else(|| {
         SeError::invalid("approval", "a live host coordinator with an approval queue")
     })?;
-    let approval = custody
-        .decide_approval(scope.0, scope.1, target, approve, reason, deadline)
-        .await?;
+    let approve = decision.approve;
+    let approval = custody.decide_approval(decision, deadline).await?;
     Ok(DispatchOutput::plain(encode(
         "se.approval-decide/v1",
         &ToolApprovalDecideOutput {

@@ -1,6 +1,6 @@
 //! The Owner's approval list: each request in one line, and in full whenever
 //! that line leaves something out.
-use se_core::ops::{PendingApprovalView, RedactedToolRequest};
+use se_core::ops::{ApprovalGrantScope, PendingApprovalView, RedactedToolRequest};
 use se_types::terminal;
 use serde_json::Value;
 use std::io::{self, Write};
@@ -43,6 +43,19 @@ pub fn pending(
                 "  This request is also incomplete. Deny it if you need to see the missing part."
             )?;
         }
+    }
+    if item.request.as_ref().is_some_and(|r| r.terminal_escaped) {
+        writeln!(
+            out,
+            "  This request held control or invisible characters. They are shown escaped, as text such as \\u{{1b}}."
+        )?;
+    }
+    match item.grant.map(|grant| grant.scope) {
+        Some(ApprovalGrantScope::Turn) => writeln!(
+            out,
+            "  Approving grants this for the rest of the agent's turn, not for one call."
+        )?,
+        Some(ApprovalGrantScope::Once) | None => {}
     }
     writeln!(out, "  Approve: {se} approve {id}  |  Deny: {se} deny {id}")
 }
