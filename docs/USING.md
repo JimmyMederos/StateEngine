@@ -147,8 +147,10 @@ printed by `se status` (or the file selected by `SE_CONFIG`), set `enabled = tru
 
 One call answers most questions: `se atlas QUESTION` in a shell, or the
 `stateengine_atlas` tool with `query`. The question can be a name (`parse_config`,
-`Store::open`), a path, `path:line`, `"exact text"`, a regex, or a few words describing
-the code, and the first line of the answer says how it was read. A name returns its
+`Store::open`), a path, `path:line`, `"exact text"`, a regex, a few words describing
+the code, or a question of calls (`who calls parse_config`, `what does main call`,
+`how does main reach parse_config`), and the first line of the answer says how it was
+read. A name returns its
 source, callers and covering tests; a name the index does not have is searched for in
 the same call; anything else returns the matching lines or definitions. Up to eight
 questions share one answer: `se atlas parse_config Store::open "retry after a timeout"`.

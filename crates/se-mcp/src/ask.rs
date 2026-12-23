@@ -73,6 +73,9 @@ fn heading(answer: &AskAnswer, several: bool) -> String {
         }
         ReadAs::UnknownName => "no such name or path; searched for it instead",
         ReadAs::UnknownScope => "no such name in that scope; searched for its last part instead",
+        ReadAs::Callers => "who calls it",
+        ReadAs::Calls => "what it calls",
+        ReadAs::CallPath => "how one reaches the other",
         ReadAs::MissingText => "no line found as written; searched for its words instead",
     };
     if !several {
@@ -107,6 +110,8 @@ fn body(
         }
         AskReply::Files(found) => files(found),
         AskReply::Scan(found) => scan(found),
+        AskReply::Trace(found) => render::trace(&found.answer, max_bytes, surface)
+            .or_else(|error| refused(&error.body))?,
         AskReply::Refused(error) => refused(error)?,
     })
 }

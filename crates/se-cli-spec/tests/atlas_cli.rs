@@ -237,6 +237,14 @@ fn a_question_needs_no_subcommand() -> Result<(), Box<dyn std::error::Error>> {
             &["se", "atlas", "--section", "refs", "parse_config"],
             &["parse_config"],
         ),
+        (
+            &["se", "atlas", "callers", "of", "parse_config"],
+            &["callers of parse_config"],
+        ),
+        (
+            &["se", "atlas", "trace", "from", "main", "to", "run"],
+            &["trace from main to run"],
+        ),
         (&["se", "atlas", "search", "retry loop"], &["retry loop"]),
         (&["se", "atlas", "search"], &["search"]),
         (&["se", "atlas", "ask", "map"], &["map"]),

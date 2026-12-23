@@ -9,7 +9,7 @@ mod outcome;
 mod reading;
 pub use ask::*;
 pub(crate) use outcome::*;
-pub use reading::{Reading, questions, typed, unscoped};
+pub use reading::{Reading, calls, questions, read, typed, unscoped};
 pub use trace::{AtlasCallers, AtlasCalls, AtlasTrace, AtlasTraceOutput};
 fn bytes() -> u32 {
     16384

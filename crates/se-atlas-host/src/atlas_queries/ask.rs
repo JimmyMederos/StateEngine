@@ -12,7 +12,8 @@ use se_atlas::{
 };
 use se_core::ops::{
     AskAnswer, AskReply, AtlasAsk, AtlasAskOutput, AtlasFind, AtlasFindOutput, AtlasInspect,
-    AtlasOptions, FileList, LiveLine, LiveScan, ReadAs, Reading, typed, unscoped,
+    AtlasOptions, AtlasTrace, AtlasTraceOutput, FileList, LiveLine, LiveScan, ReadAs, Reading,
+    calls, read, typed, unscoped,
 };
 use se_types::{Detail, ProjectId, Read, SeError, code::*, details};
 use std::{
@@ -139,9 +140,13 @@ pub(super) fn ask(
     let mut output = each(input, |question, reading| {
         let reading = &asked.as_typed(question, reading);
         let answered = if Instant::now() < until {
-            asked
-                .answer(reading)
-                .map(|found| asked.or_live(reading, found))
+            match asked.follow(question) {
+                Ok(Some(found)) => Ok(found),
+                Ok(None) => asked
+                    .answer(reading)
+                    .map(|found| asked.or_live(reading, found)),
+                Err(error) => Err(error),
+            }
         } else {
             Err(SeError::new(Detail::DeadlineExceeded(
                 details::DeadlineExceeded {
@@ -271,9 +276,11 @@ impl Asked<'_> {
     /// The spelling the index knows the name by: as typed, or with `::` for
     /// the `/` that Clojure parts a namespace with; else as it was read.
     fn as_typed(&self, question: &QueryText, reading: &Reading) -> Reading {
-        let Some(name) = typed(question.as_str()) else {
-            return reading.clone();
-        };
+        let known = typed(question.as_str()).and_then(|name| self.known(name, reading));
+        known.map_or_else(|| reading.clone(), Reading::Target)
+    }
+
+    fn known(&self, name: &str, reading: &Reading) -> Option<String> {
         let tidied = match reading {
             Reading::Target(target) => Some(target.as_str()),
             Reading::Text(_) | Reading::Regex(_) | Reading::Words(_) => None,
@@ -286,9 +293,49 @@ impl Asked<'_> {
         let path = tidied.filter(|target| target.contains('/'));
         let file = path.is_some_and(|path| matches!(self.resolved(path), Some(Resolved::File(_))));
         let mut known = spellings.into_iter().flatten().filter(|_| !file);
-        known
-            .find(|spelling| self.declared(spelling))
-            .map_or_else(|| reading.clone(), Reading::Target)
+        known.find(|spelling| self.declared(spelling))
+    }
+
+    /// Who calls a name, what one calls, or how one reaches another, when the
+    /// index knows every name the question gives. A name nothing calls is
+    /// described instead, which shows what else uses it.
+    fn follow(&self, question: &QueryText) -> AtlasResult<Option<(ReadAs, AskReply)>> {
+        if self.section.is_some() || self.options.cursor.is_some() {
+            return Ok(None);
+        }
+        let Some(asked) = calls(question.as_str()) else {
+            return Ok(None);
+        };
+        let end = |name: &String| {
+            let reading = read(name);
+            let known = self.known(name, &reading);
+            known.or_else(|| match reading {
+                Reading::Target(target) if self.declared(&target) => Some(target),
+                _ => None,
+            })
+        };
+        let (from, to) = (asked.from.as_ref().map(end), asked.to.as_ref().map(end));
+        if from == Some(None) || to == Some(None) {
+            return Ok(None);
+        }
+        let (from, to) = (from.flatten(), to.flatten());
+        let read_as = match (&from, &to) {
+            (Some(_), Some(_)) => ReadAs::CallPath,
+            (Some(_), None) => ReadAs::Calls,
+            (None, _) => ReadAs::Callers,
+        };
+        let trace = AtlasTrace {
+            from: from.as_deref().map(auto).transpose()?,
+            to: to.as_deref().map(auto).transpose()?,
+            depth: None,
+            options: self.options.clone(),
+        };
+        let answer = self.engine.trace(&trace.query()?)?;
+        let found = AtlasTraceOutput { answer };
+        if let Some(name) = to.filter(|_| read_as == ReadAs::Callers && !found.found()) {
+            return self.found(name).map(Some);
+        }
+        Ok(Some((read_as, AskReply::Trace(Box::new(found)))))
     }
 
     fn resolved(&self, target: &str) -> Option<Resolved> {

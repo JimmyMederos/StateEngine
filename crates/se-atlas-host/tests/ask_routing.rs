@@ -88,9 +88,27 @@ fn each_question_is_answered_in_the_form_it_reads_as() -> TestResult {
         ),
         (
             "who calls read_header?",
-            ReadAs::Name,
-            "L4 in first: read_header(\"a\")",
+            ReadAs::Callers,
+            "read_header(\"a\")",
         ),
+        (
+            "callers of read_header",
+            ReadAs::Callers,
+            "read_header(\"b\")",
+        ),
+        ("what does first call", ReadAs::Calls, "read_header"),
+        (
+            "how does first reach read_header",
+            ReadAs::CallPath,
+            "read_header(\"a\")",
+        ),
+        (
+            "first -> read_header",
+            ReadAs::CallPath,
+            "read_header(\"a\")",
+        ),
+        ("who calls first?", ReadAs::Name, "pub fn first()"),
+        ("from header to file", ReadAs::Description, "src/store.rs"),
         ("Store::open", ReadAs::Name, "read_header(path);"),
         ("src/uses.rs", ReadAs::File, "second"),
         ("deep/uses.rs", ReadAs::File, "bench"),
@@ -129,9 +147,9 @@ fn a_name_and_the_file_that_declares_it_are_one_question() -> TestResult {
     let elsewhere = ["read_header", "src/uses.rs"];
     assert_eq!(read_as(&elsewhere)?, [ReadAs::Name, ReadAs::File]);
     for question in [
-        "who calls read_header in src/store.rs?",
-        "who calls read_header in store.rs?",
-        "who calls read_header in src/uses.rs?",
+        "where is read_header used in src/store.rs?",
+        "where is read_header used in store.rs?",
+        "where is read_header used in src/uses.rs?",
     ] {
         assert_eq!(read_as(&[question])?, [ReadAs::Name], "{question}");
         let shown = text(&live, &[question])?;
@@ -179,7 +197,10 @@ fn a_name_with_its_scope_or_marks_is_a_name() -> TestResult {
         ("s:AlignText", "plugin/notes.vim:1-3"),
         ("AlignText", "plugin/notes.vim:1-3"),
         ("who calls s:save?", "plugin/notes.vim:5-7"),
-        ("who calls s:AlignText in plugin/notes.vim", "L6 in save"),
+        (
+            "where is s:AlignText used in plugin/notes.vim",
+            "L6 in save",
+        ),
         ("empty?", "lib/cart.rb:2-4"),
         ("shop::pay", "shop.lisp:1-2"),
         ("list->text", "text.scm:1-2"),

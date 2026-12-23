@@ -2,7 +2,8 @@
 //! what it looks like and answered in the form that fits, and several share
 //! one byte budget. A question that fails never hides the others.
 use super::{
-    AtlasFindOutput, AtlasInspectOutput, AtlasOptions, INSPECT_MIN_BYTES, inspect_exit,
+    AtlasFindOutput, AtlasInspectOutput, AtlasOptions, AtlasTraceOutput, INSPECT_MIN_BYTES,
+    inspect_exit,
     reading::{self, Reading},
 };
 use crate::ops::inputs::Validate;
@@ -177,6 +178,12 @@ pub enum ReadAs {
     UnknownScope,
     /// The quoted text is nowhere, so its words were searched for instead.
     MissingText,
+    /// Who calls the name asked about.
+    Callers,
+    /// What the name asked about calls.
+    Calls,
+    /// How one name reaches another through calls.
+    CallPath,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -188,6 +195,8 @@ pub enum AskReply {
     Files(Box<FileList>),
     /// Lines read live because the index is still being built.
     Scan(Box<LiveScan>),
+    /// Calls followed from one name, to one, or between two.
+    Trace(Box<AtlasTraceOutput>),
     /// Why this one question has no answer.
     Refused(Box<se_types::ErrorBody>),
 }
@@ -226,6 +235,7 @@ impl AskReply {
             Self::Find(v) => vec![&mut v.answer.index],
             Self::Files(v) => vec![&mut v.index],
             Self::Scan(v) => vec![&mut v.index],
+            Self::Trace(v) => vec![&mut v.answer.index],
             Self::Refused(_) => Vec::new(),
         }
     }
@@ -235,6 +245,7 @@ impl AskReply {
             Self::Inspect(v) => inspect_exit(v, required),
             Self::Find(v) => super::exit(&v.answer, required, super::find_facts),
             Self::Files(v) => u8::from(required && !v.complete) * 2,
+            Self::Trace(v) => super::exit(&v.answer, required, super::trace::facts),
             Self::Scan(v) if v.lines.is_empty() || required => 2,
             Self::Scan(_) => 0,
             Self::Refused(error) => error.class().exit_code(),

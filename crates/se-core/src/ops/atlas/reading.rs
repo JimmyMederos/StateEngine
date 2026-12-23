@@ -27,6 +27,36 @@ const ASKING: &str = "about affect affected affects all and any are be break bre
     to trait type up usage usages use used user users uses using variable was we what when where \
     which who why with work works would";
 
+/// Questions about calls. `A` is where they start and `B` where they end.
+const CALLS: &[&str] = &[
+    "who calls B",
+    "what calls B",
+    "who is calling B",
+    "what is calling B",
+    "what functions call B",
+    "which functions call B",
+    "where is B called",
+    "callers of B",
+    "who calls B in FILE",
+    "what calls B in FILE",
+    "callers of B in FILE",
+    "what does A call",
+    "what functions does A call",
+    "which functions does A call",
+    "calls from A",
+    "how does A reach B",
+    "how does A call B",
+    "how does A get to B",
+    "from A to B",
+    "calls from A to B",
+    "path from A to B",
+    "call path from A to B",
+    "A -> B",
+    "A → B",
+];
+/// Words such a question may open with.
+const OPENING: &str = "all every find give list me please show the trace";
+
 /// Words that make several bare arguments one sentence.
 const SENTENCE: &str = "a an and are at by can did do does for from how in is it its of on or \
     should that the this to was what when where which who why with";
@@ -51,6 +81,49 @@ pub fn read(question: &str) -> Reading {
         Some(name) => single(name),
         None => several(text),
     }
+}
+
+/// Where the calls a question asks about start and end, as typed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CallQuestion {
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// `question` when it asks who calls a name, what one calls, or how one
+/// reaches another. Only the index can tell whether these are names at all.
+pub fn calls(question: &str) -> Option<CallQuestion> {
+    let mut words: Vec<&str> = question
+        .split_whitespace()
+        .skip_while(|word| exact(OPENING, &word.to_lowercase()))
+        .collect();
+    // `the function NAME`
+    let last = words.len().saturating_sub(1);
+    let mut at = 0;
+    words.retain(|word| {
+        at += 1;
+        at > last || !exact("the function method", word)
+    });
+    CALLS.iter().find_map(|form| {
+        let form: Vec<&str> = form.split(' ').collect();
+        if form.len() != words.len() {
+            return None;
+        }
+        let (mut found, mut file) = (CallQuestion::default(), None);
+        for (part, word) in form.iter().zip(&words) {
+            match *part {
+                "A" => found.from = Some((*word).to_owned()),
+                "B" => found.to = Some((*word).to_owned()),
+                "FILE" => file = Some(tidy(word)),
+                part if part.eq_ignore_ascii_case(word) => {}
+                _ => return None,
+            }
+        }
+        if let (Some(file), Some(name)) = (file, &mut found.to) {
+            *name = format!("{file}::{}", tidy(name));
+        }
+        Some(found)
+    })
 }
 
 /// The one word of `question` that names something, exactly as typed. Some
@@ -361,6 +434,32 @@ mod tests {
             ),
         ] {
             assert_eq!(read(question), target(wanted), "{question}");
+        }
+    }
+
+    #[test]
+    fn questions_about_calls_name_their_ends() {
+        for (question, from, to) in [
+            ("who calls exact_host?", None, Some("exact_host?")),
+            ("list all callers of the function run", None, Some("run")),
+            ("Where is run called", None, Some("run")),
+            ("who calls run in src/a.rs?", None, Some("src/a.rs::run")),
+            ("what does Store::open call", Some("Store::open"), None),
+            ("how does main reach open", Some("main"), Some("open")),
+            ("trace from main to open", Some("main"), Some("open")),
+            ("main -> open", Some("main"), Some("open")),
+        ] {
+            let ends = calls(question).map(|asked| (asked.from, asked.to));
+            let wanted = (from.map(str::to_owned), to.map(str::to_owned));
+            assert_eq!(ends, Some(wanted), "{question}");
+        }
+        for question in [
+            "exact_host",
+            "how does the login work",
+            "who calls",
+            "move a file from one folder to another",
+        ] {
+            assert_eq!(calls(question), None, "{question}");
         }
     }
 

@@ -281,6 +281,8 @@ stateengine_atlas with query. The question can be
   exact text           se atlas '"connection refused"'
   a regex              se atlas 'TODO|FIXME'
   a description        se atlas "retry after a timeout"
+  a question of calls  se atlas "who calls parse_config", "what does main call",
+                       "how does main reach parse_config"
 Quote whatever has spaces. Several questions share one answer: se atlas parse_config
 Store::open "retry after a timeout"; as a tool, query takes an array (at most 8).
 

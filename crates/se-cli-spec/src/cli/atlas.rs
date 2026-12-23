@@ -10,6 +10,7 @@ Ask about this project's code: a name, a path, path:line, \"exact text\", a rege
   se atlas parse_config                its source, the lines that use it, its tests
   se atlas src/config.rs:120           the code at a line
   se atlas \"retry after a timeout\"     code that does this, best match first
+  se atlas \"how does main reach save\"  the calls from one function to another
   se atlas parse_config Store::open    several questions in one answer
   se atlas impact --diff               after an edit: leftovers, callers, tests
 
@@ -52,13 +53,18 @@ pub fn spell_out_question(mut args: Vec<OsString>) -> Vec<OsString> {
     let quoted = args.get(first - 1).is_some_and(|before| before == "--");
     // A habit from other tools; alone, the word is itself the question.
     let habit = args[first] == "search" || args[first] == "grep";
+    // `callers of NAME` and `trace from A to B` are questions as they stand.
+    let phrase = ["callers", "calls", "trace"]
+        .iter()
+        .any(|word| args[first] == *word)
+        && word(&args, first + 1).is_some_and(|next| args[next] == "of" || args[next] == "from");
     if quoted {
         args.insert(atlas + 1, "ask".into());
     } else if args[first] == "help" {
         args.remove(first);
     } else if habit && word(&args, first + 1).is_some() {
         args[first] = "ask".into();
-    } else if !named(&args[first]) {
+    } else if !named(&args[first]) || phrase {
         args.insert(atlas + 1, "ask".into());
     }
     args

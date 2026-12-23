@@ -127,6 +127,13 @@ pub struct AtlasTraceOutput {
     pub answer: Answer<Read<Trace>>,
 }
 
+impl AtlasTraceOutput {
+    /// Whether any call was found.
+    pub fn found(&self) -> bool {
+        matches!(&self.answer.data, Read::Present { value } if facts(value).0 > 0)
+    }
+}
+
 /// Calls found, and whether some may be missing. A search for a way that
 /// found none counts nothing, whatever else it lists.
 pub(super) fn facts(trace: &Trace) -> (usize, bool) {
