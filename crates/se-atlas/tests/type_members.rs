@@ -12,6 +12,7 @@ use se_atlas::query::{
     resolve,
     target::namesakes,
 };
+use se_atlas::search::{SearchRequest, search};
 use support::{TestRepo, TestResult};
 
 /// Each symbol as `kind Parent.name:line`, in source order.
@@ -608,6 +609,39 @@ fn a_missing_member_suggests_its_own_types() -> TestResult {
         suggestions.iter().all(|name| name.starts_with("Gate::")),
         "{suggestions:?}"
     );
+    Ok(())
+}
+
+/// One word of a description names many fields; listed as definitions they
+/// would push the declarations it describes off the page.
+#[test]
+fn a_description_lists_declarations_and_a_name_lists_its_field() -> TestResult {
+    let repo = TestRepo::build(
+        "member-search",
+        &[
+            (
+                "src/plan.rs",
+                "pub struct Plan {\n    pub deadline: u64,\n}\n",
+            ),
+            (
+                "src/clock.rs",
+                "pub fn deadline(now: u64) -> u64 {\n    now\n}\n",
+            ),
+        ],
+    )?;
+    let kinds = |query: &str| -> Result<Vec<SymbolKind>, Box<dyn std::error::Error>> {
+        let found = search(&repo.reader()?, &repo.root, &SearchRequest::new(query))?;
+        Ok(found
+            .hits
+            .iter()
+            .filter_map(|hit| hit.symbol_kind)
+            .collect())
+    };
+    assert_eq!(
+        kinds("deadline")?,
+        [SymbolKind::Function, SymbolKind::Field]
+    );
+    assert_eq!(kinds("compute the deadline")?, [SymbolKind::Function]);
     Ok(())
 }
 

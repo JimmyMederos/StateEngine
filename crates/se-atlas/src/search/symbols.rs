@@ -118,7 +118,10 @@ pub(crate) fn token_hits(
             .enumerate()
         {
             let mut symbol = symbol?;
-            if seen >= cap_usize {
+            // A member named by one word of a description is only noise beside
+            // the declarations; its line is still found by its text.
+            let whole = token.full || plan.terms < 2;
+            if seen >= cap_usize || !(whole || declares(&symbol)) {
                 truncated |= declares(&symbol);
                 break;
             }
