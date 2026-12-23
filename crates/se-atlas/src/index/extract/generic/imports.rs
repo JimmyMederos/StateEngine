@@ -6,6 +6,9 @@ use std::collections::HashSet;
 /// Import lines looked at, whatever they hold.
 const MAX_SPELLINGS: usize = 1024;
 
+/// Longest path looked for in running code.
+const MAX_PATH: usize = 512;
+
 /// Imports read from one line.
 const MAX_PER_LINE: usize = 32;
 
@@ -167,11 +170,12 @@ fn relative_paths(masked: &str, out: &mut Spellings) {
             .chars()
             .next_back()
             .is_none_or(|c| c.is_whitespace() || "([{=,:".contains(c));
-        let rest = &masked[start..];
-        let end = rest
-            .find(|c: char| c.is_whitespace() || ";,()[]{}\"'".contains(c))
-            .unwrap_or(rest.len());
-        if bounded && out.list.len() < MAX_SPELLINGS {
+        if !bounded || out.list.len() >= MAX_SPELLINGS {
+            continue;
+        }
+        let rest = crate::index::extract::char_prefix(&masked[start..], MAX_PATH);
+        let end = rest.find(|c: char| c.is_whitespace() || ";,()[]{}\"'".contains(c));
+        if let Some(end) = end.or(Some(rest.len()).filter(|len| *len < MAX_PATH)) {
             out.add(rest[..end].trim_end_matches('/'));
         }
     }

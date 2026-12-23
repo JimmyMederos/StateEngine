@@ -8,7 +8,10 @@
 //! into OR'd fragments.
 use crate::index::{
     IndexError, Result,
-    extract::{char_prefix, tokens::MAX_TOKEN_BYTES},
+    extract::{
+        char_prefix,
+        tokens::{self, MAX_TOKEN_BYTES},
+    },
 };
 use crate::search::QueryMode;
 use regex_syntax::hir::{Class, Hir, HirKind};
@@ -91,7 +94,7 @@ impl Need {
     /// The word runs of `text`, each of which lies inside one indexed token.
     pub fn runs(text: &str) -> Self {
         Self::all(
-            text.split(|c: char| !in_token(c))
+            text.split(|c: char| !tokens::is_name_char(c))
                 .filter(|run| !run.is_empty())
                 .map(|run| Self::piece(&run.to_lowercase()))
                 .collect(),
@@ -111,11 +114,6 @@ impl Need {
             }
         }
     }
-}
-
-/// Characters the tokenizer always keeps inside one token.
-fn in_token(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '$')
 }
 
 #[derive(Debug)]
@@ -158,7 +156,7 @@ fn parse_text(query: &str) -> Parsed {
             continue;
         }
         for raw in segment.split_whitespace() {
-            if raw.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            if raw.chars().all(|c| c == '_' || tokens::in_part(c)) {
                 let text = raw.to_lowercase();
                 if !words.iter().any(|word| word.text == text) {
                     words.push(Word { text });
@@ -253,7 +251,7 @@ impl Run {
         let text = String::from_utf8_lossy(&self.text).to_ascii_lowercase();
         self.text.clear();
         let long_s = std::mem::take(&mut self.long_s);
-        for run in text.split(|c: char| !(c.is_ascii() && in_token(c))) {
+        for run in text.split(|c: char| !(c.is_ascii() && tokens::is_name_char(c))) {
             if run.len() < MIN_PIECE {
                 continue;
             }

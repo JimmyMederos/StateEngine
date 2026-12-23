@@ -19,3 +19,5 @@ pub mod delegate_worktree;
 pub mod host;
 pub mod records;
 pub mod service;
+/// Ending an Atlas read whose caller left.
+pub use se_atlas::search::stop;

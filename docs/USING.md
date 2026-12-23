@@ -385,9 +385,10 @@ schema atlas.inspect --json`; without `--json` it prints only the operation name
   agent with a task and nothing waiting to begin without startup calls. `resume: true` reopens the latest saved
   provider conversation; `resume: "session-id"` selects a saved session. `force`
   explicitly consents to stopping the existing lifecycle and jobs.
-- An Atlas `target` is a plain path, `path:line` or symbol name, such as
+- An Atlas `target` is a plain path, `path:line`, symbol name or `path::name`, such as
   `"src/auth.rs"`, `"authenticate"`, or a field or enum value as `"Session.expires"`
-  and `"Role::Admin"`. The tagged forms
+  and `"Role::Admin"`. The end of a path is enough: `"auth.rs:authenticate"` is the
+  `authenticate` in the one `auth.rs` that declares it. The tagged forms
   `{"Symbol":{"Name":{"name":"authenticate"}}}` and `{"File":"src/auth.rs"}` narrow a
   symbol or force a file. Its `root` selects a registered worktree, and `regex` searches live source with a
   case-sensitive expression (`(?i)` ignores case; an expression naming `\n` matches across

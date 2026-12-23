@@ -642,6 +642,16 @@ pub fn compact(
     explain: bool,
     surface: se_atlas::render::Surface,
 ) -> se_atlas::errors::AtlasResult<Option<String>> {
+    let write = || compact_text(output, max_bytes, explain, surface);
+    se_atlas::contained::contained("this question", write, |_| ())
+}
+
+fn compact_text(
+    output: &se_core::ops::AnyOutput,
+    max_bytes: usize,
+    explain: bool,
+    surface: se_atlas::render::Surface,
+) -> se_atlas::errors::AtlasResult<Option<String>> {
     use se_atlas::render;
     use se_core::ops::AnyOutput;
     let text = match output {
@@ -666,7 +676,7 @@ pub fn compact(
         AnyOutput::AtlasCoverage(value) => render::coverage(&value.value.answer, max_bytes)?,
         AnyOutput::RemoteAtlas(value) => {
             let local = se_core::ops::remote::remote_atlas_local_output(&value.value);
-            let Some(rendered) = compact(&local, max_bytes, explain, surface)? else {
+            let Some(rendered) = compact_text(&local, max_bytes, explain, surface)? else {
                 return Ok(None);
             };
             se_types::terminal::text(&rendered).into_owned()

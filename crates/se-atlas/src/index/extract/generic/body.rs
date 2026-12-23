@@ -2,7 +2,7 @@
 //! language closes one.
 use super::{
     Form, Shape, Spec, listed,
-    source::{self, Line, MAX_HEADER, Source},
+    source::{self, Line, MAX_HEADER, MAX_HEADER_LINES, Source},
     trait_of,
 };
 
@@ -24,6 +24,12 @@ const HANGING: &str = "where then else elif except finally with in deriving end 
 /// Words that open a block somewhere in a body written without indentation.
 const OPENERS: &str = "class module def if unless while until case begin do for function try let quote struct \
     macro sub procedure loop record task package select switch";
+/// The kinds of end [`Source::end_at`] keeps.
+const END_OF_STATEMENT: usize = 0;
+const END_OF_BLOCK: usize = 1;
+const FULL_STOP: usize = 2;
+pub(super) const CLAUSE_STOP: usize = 3;
+pub(super) const ARROW: usize = 4;
 /// Header lines looked at for the word that opens a body.
 const MAX_OPENING_LINES: usize = 6;
 
@@ -83,9 +89,15 @@ fn braces(source: &Source<'_>, index: usize, from: usize) -> Extent {
     let own = indent(source, index);
     let whole = source.masked.len();
     let mut at = from;
+    // Lines it ran on into that stand no further in than its own.
+    let mut level = 0;
     while at < whole {
         match source.byte(at) {
-            b'(' | b'[' => at = source.close_of(at).unwrap_or(whole),
+            // One that never closes holds nothing.
+            b'(' | b'[' => {
+                let close = source.close_of(at).filter(|close| *close < whole);
+                at = close.unwrap_or(at);
+            }
             b'{' => {
                 let close = source.close_of(at).unwrap_or(whole);
                 // `proc name {args} {body}`: the last group is the body.
@@ -110,14 +122,14 @@ fn braces(source: &Source<'_>, index: usize, from: usize) -> Extent {
                 let line = source.line_at(at);
                 let current = &source.lines[line];
                 let next = source.next_line(line).map(|next| &source.lines[next]);
+                let within = |next: &Line| source.byte(next.body) == b'{' || next.indent > own;
                 let Some(next) = next.filter(|next| {
-                    at - from < MAX_HEADER
-                        && (source.byte(next.body) == b'{'
-                            || next.indent > own
-                            || continues(source, current, next))
+                    let runs_on = level < MAX_HEADER_LINES && continues(source, current, next);
+                    at - from < MAX_HEADER && (within(next) || runs_on)
                 }) else {
                     return Extent::statement(current.end.max(from));
                 };
+                level += usize::from(!within(next));
                 at = next.body;
                 continue;
             }
@@ -170,26 +182,25 @@ pub(super) fn indented(spec: &Spec, source: &Source<'_>, last: usize, own: usize
 /// To the `;` that ends the statement, or to a bracket that closes around it.
 fn semicolon(source: &Source<'_>, of: &Declared<'_>) -> Extent {
     let header = line_end(source, of.line);
-    let mut at = of.after;
-    while at < source.masked.len() {
-        match source.byte(at) {
-            b'(' | b'[' | b'{' => at = source.close_of(at).unwrap_or(source.masked.len()),
-            b';' => {
-                return Extent {
-                    header: header.min(at),
-                    end: at + 1,
-                };
+    let whole = source.masked.len();
+    let key = (END_OF_STATEMENT, source.holder(of.after));
+    let at = source.end_at(key, of.after, || {
+        let mut at = of.after;
+        while at < whole && !b";)]}".contains(&source.byte(at)) {
+            if b"([{".contains(&source.byte(at)) {
+                at = source.close_of(at).unwrap_or(whole);
             }
-            b')' | b']' | b'}' => break,
-            _ => {}
+            at += 1;
         }
-        at += 1;
+        at.min(whole)
+    });
+    if source.byte(at) == b';' {
+        return Extent {
+            header: header.min(at),
+            end: at + 1,
+        };
     }
-    let end = source
-        .slice(of.after, at.min(source.masked.len()))
-        .trim_end()
-        .len()
-        + of.after;
+    let end = source.slice(of.after, at).trim_end().len() + of.after;
     Extent {
         header: header.min(end),
         end,
@@ -198,12 +209,14 @@ fn semicolon(source: &Source<'_>, of: &Declared<'_>) -> Extent {
 
 fn until(source: &Source<'_>, of: &Declared<'_>, text: &str) -> Extent {
     let header = line_end(source, of.line);
-    let end = source
-        .lines
-        .iter()
-        .skip(of.line + 1)
-        .find(|line| source.slice(line.body, line.end).starts_with(text))
-        .map_or(header, |line| line.end);
+    let lines = &source.lines;
+    let key = (END_OF_BLOCK, text.as_ptr() as usize);
+    let closing = source.end_at(key, of.line + 1, || {
+        let mut below = lines.iter().skip(of.line + 1);
+        let found = below.position(|line| source.slice(line.body, line.end).starts_with(text));
+        found.map_or(lines.len(), |at| of.line + 1 + at)
+    });
+    let end = lines.get(closing).map_or(header, |line| line.end);
     Extent { header, end }
 }
 
@@ -221,13 +234,15 @@ fn parens(source: &Source<'_>, of: &Declared<'_>) -> Extent {
 fn full_stop(source: &Source<'_>, of: &Declared<'_>) -> Extent {
     let bytes = source.masked.as_bytes();
     let first = line_end(source, of.line);
-    let end = (of.after..bytes.len())
-        .find(|at| {
+    let stop = source.end_at((FULL_STOP, 0), of.after, || {
+        let stops = |at: &usize| {
             bytes[*at] == b'.'
                 && at.checked_sub(1).is_none_or(|p| bytes[p] != b'.')
                 && bytes.get(at + 1).is_none_or(u8::is_ascii_whitespace)
-        })
-        .map_or(first, |at| at + 1);
+        };
+        (of.after..bytes.len()).find(stops).unwrap_or(bytes.len())
+    });
+    let end = if stop < bytes.len() { stop + 1 } else { first };
     let header = source.slice(of.start, first);
     let header = header.find("->").or_else(|| header.find(":-"));
     Extent {

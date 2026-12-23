@@ -221,6 +221,7 @@ impl ChangeBaseline {
                 "since",
                 "a duration such as 10m, an ISO UTC time such as 2026-11-20T09:30Z, a commit SHA or 7+ hex prefix, an Atlas cursor or 13+ digit Unix milliseconds",
             )
+            .advise("Give the time first and the file with --in: `se atlas changes 1h --in PATH`.")
         };
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         if digits(text) && (13..=19).contains(&text.len()) {

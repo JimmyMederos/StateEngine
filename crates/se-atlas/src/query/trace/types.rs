@@ -3,17 +3,20 @@
 //! type a constructor or a declared return type gives. Only what is written
 //! counts. Anything else is unknown, and the caller treats it as such.
 use super::{
-    bindings::{Binding, binds},
+    bindings::Binding,
     defs::{Def, cut_short, returned, script},
     imports::Bound,
-    resolve::{Code, MAX_PASSES, last_name},
+    patterns::{MAX_ARMS, matched, opener},
+    resolve::{Code, last_name, nested},
     site::{Form, How, Site},
-    source::{Source, runs},
+    source::Source,
     text::{
-        byte_at, byte_before, generic_start, ident_byte, open_of, pieces, top_level, trim_back,
-        word_before, word_end,
+        byte_before, generic_start, ident_byte, open_of, pieces, top_level, trim_back, word_before,
+        word_end,
     },
-    written::{OUT, SAME, Value, Written, content, head, head_path, listed, mentions_self, plain},
+    written::{
+        OUT, SAME, Value, WRAPS, Written, content, head, head_path, listed, mentions_self, plain,
+    },
 };
 use crate::index::{
     Result,
@@ -29,6 +32,9 @@ pub(super) enum Receiver {
     /// The classes above the enclosing one (`super`).
     Bases,
     Module(i64),
+    /// A value of the so named type of another Rust crate, which has the
+    /// methods a trait here gives it.
+    Foreign(String),
     /// A value of a type, or a module, the index does not hold.
     Outside,
     Unknown,
@@ -39,6 +45,9 @@ pub(super) struct TypeName {
     pub name: String,
     pub file: i64,
 }
+
+/// Bytes of a function looked through for its generic parameters.
+const MAX_HEADER: usize = 2_000;
 
 impl Code<'_> {
     /// What the expression ending at `end` is.
@@ -68,6 +77,13 @@ impl Code<'_> {
         let Some(path) = head_path(&written.text) else {
             return Ok(Receiver::Unknown);
         };
+        let outside = |name: &str| match source.grammar {
+            Grammar::Rust => Receiver::Foreign(name.to_owned()),
+            _ => Receiver::Outside,
+        };
+        if self.outside_path(written.file, &path)? {
+            return Ok(outside(last_name(&path)));
+        }
         let (name, home) = self.type_at(written.file, &path)?;
         let written = Written {
             file: home,
@@ -112,20 +128,24 @@ impl Code<'_> {
                         }));
                     }
                 }
-                Bound::Outside => return Ok(Receiver::Outside),
+                Bound::Outside => return Ok(outside(&name)),
                 Bound::Module { .. } => {}
             }
         }
         let types = self.types_named(&name, written.file)?;
         let Some(first) = types.first() else {
-            let namespace = script(source.grammar)
-                && self.namespace(written.file, &name, MAX_PASSES)?.is_some();
+            // `T` stands for whatever type it is given.
+            if is_parameter(&name) {
+                return Ok(Receiver::Unknown);
+            }
+            let namespace =
+                script(source.grammar) && self.namespace(written.file, &name)?.is_some();
             return Ok(match namespace {
                 true => Receiver::Type(TypeName {
                     name,
                     file: written.file,
                 }),
-                false => Receiver::Outside,
+                false => outside(&name),
             });
         };
         if first.kind == SymbolKind::Type
@@ -145,11 +165,29 @@ impl Code<'_> {
         }))
     }
 
+    /// Whether the crate, package or module before the type in `path` is one
+    /// the index does not hold.
+    fn outside_path(&mut self, file: i64, path: &str) -> Result<bool> {
+        if let Some((above, _)) = path.rsplit_once("::") {
+            let steps: Vec<&str> = above.split("::").filter(|step| !step.is_empty()).collect();
+            let rust = Grammar::detect(&self.defs.path(file)?) == Grammar::Rust;
+            return Ok(rust
+                && self.foreign(file, &steps)?
+                && self.module_at(file, &steps)?.is_empty());
+        }
+        let Some((above, _)) = path.rsplit_once('.') else {
+            return Ok(false);
+        };
+        let first = above.split('.').next().unwrap_or(above);
+        Ok(*self.bound(file, first)? == [Bound::Outside])
+    }
+
     /// The first bound of a generic parameter of the enclosing function.
     pub(super) fn bound_of(&self, source: &Source, at: usize, name: &str) -> Option<String> {
-        let function = source.enclosing(source.line_of(at))?;
+        let function = source.enclosing(at)?;
         let (start, end) = source.range(function.line, function.end_line);
         let text = source.masked().get(start..end)?;
+        let text = text.get(..text.floor_char_boundary(MAX_HEADER))?;
         let header = text.split(['{', ';']).next()?;
         let mut from = 0;
         while let Some(found) = crate::index::extract::find_word(header.get(from..)?, name) {
@@ -175,18 +213,21 @@ impl Code<'_> {
             return Ok(Value::Unknown);
         };
         let key = (source.id, end);
-        if let Some((known, had)) = self.values.get(&key)
+        if let Some((known, had, doubt)) = self.values.get(&key)
             && *had >= left
         {
+            self.doubt |= *doubt;
             return Ok(known.clone());
         }
         if self.sources.expired() {
             return Ok(Value::Unknown);
         }
         // An expression that needs itself is not known.
-        self.values.insert(key, (Value::Unknown, left));
+        self.values.insert(key, (Value::Unknown, left, false));
+        let before = std::mem::take(&mut self.doubt);
         let value = self.value_at(source, end, left)?;
-        self.values.insert(key, (value.clone(), left));
+        self.values.insert(key, (value.clone(), left, self.doubt));
+        self.doubt |= before;
         Ok(value)
     }
 
@@ -207,7 +248,10 @@ impl Code<'_> {
         }
         let mut value = match byte_before(text, end) {
             b')' => self.called(source, end - 1, fuel)?,
-            b'}' => literal(source, end - 1),
+            b'}' => match chosen(source, end - 1) {
+                Some(end) => content(self.value(source, end, fuel)?),
+                None => literal(source, end - 1),
+            },
             b'"' | b'\'' | b'`' => Value::Outside,
             b if ident_byte(b) => self.word(source, end, fuel)?,
             _ => Value::Unknown,
@@ -249,6 +293,9 @@ impl Code<'_> {
         let member = text
             .get(..before)
             .is_some_and(|head| head.ends_with('.') && !head.ends_with(".."));
+        if !member && script(source.grammar) && matches!(name, "require" | "import") {
+            return self.loaded(source, open + 1, close);
+        }
         if member && listed(SAME, name) {
             return self.value(source, before - 1, fuel);
         }
@@ -281,7 +328,9 @@ impl Code<'_> {
             how,
         };
         let reached = self.resolve_within(source, &site, fuel)?;
-        if let Some(def) = reached.defs.first().filter(|_| reached.certain) {
+        let taken = reached.certain || reached.sole;
+        if let Some(def) = reached.defs.first().filter(|_| taken) {
+            self.doubt |= !reached.certain;
             let def = Rc::clone(def);
             let given = self.returned_by(&def)?;
             return self.filled(source, (open, close), &def, given, fuel);
@@ -289,25 +338,51 @@ impl Code<'_> {
         if !reached.defs.is_empty() {
             return Ok(Value::Unknown);
         }
-        // `Vec::new()` or `new Map()`: a constructor names its type even when
-        // no declaration of it is indexed.
-        let written = match how {
-            How::New => Some(name),
-            _ if form == Form::Path => {
-                let path = super::site::qualifiers(text, start);
-                path.last()
-                    .copied()
-                    .filter(|last| last.starts_with(|c: char| c.is_uppercase()))
-            }
-            _ => None,
+        // What another library's value or module gives is another's too.
+        if member && matches!(self.receiver(source, before - 1, fuel)?, Receiver::Outside) {
+            return Ok(Value::Outside);
+        }
+        self.constructed(source, &site, close, fuel)
+    }
+
+    /// What a call to nothing indexed gives, when it is a constructor:
+    /// `Vec::new()` and `new Map()` name their type.
+    fn constructed(
+        &mut self,
+        source: &Rc<Source>,
+        site: &Site,
+        close: usize,
+        fuel: u8,
+    ) -> Result<Value> {
+        let text = source.masked();
+        let name = text.get(site.at..site.end).unwrap_or("");
+        let path = match site.form {
+            Form::Path => super::site::qualifiers(text, site.at),
+            Form::Bare | Form::Member { .. } => Vec::new(),
         };
-        Ok(match written {
-            Some(name) => Value::Written(Written {
+        let last = path.last().copied();
+        if source.grammar == Grammar::Rust
+            && let Some(wrapper) = last.filter(|last| listed(WRAPS, last))
+        {
+            return Ok(match self.value(source, close, fuel)? {
+                // `Arc::clone(&held)` gives what it is given.
+                Value::Written(held) if name == "new" => Value::Written(Written {
+                    text: format!("{wrapper}<{}>", held.text),
+                    file: held.file,
+                }),
+                other => other,
+            });
+        }
+        let written = match site.how {
+            How::New => Some(name),
+            _ => last.filter(|last| last.starts_with(|c: char| c.is_uppercase())),
+        };
+        Ok(written.map_or(Value::Unknown, |name| {
+            Value::Written(Written {
                 text: name.to_owned(),
                 file: source.id,
-            }),
-            None => Value::Unknown,
-        })
+            })
+        }))
     }
 
     /// `given` with the callee's own generic parameter replaced by what the
@@ -433,10 +508,28 @@ impl Code<'_> {
         if name == "super" || name == "base" && source.grammar == Grammar::CSharp {
             return Ok(Value::Bases);
         }
-        if let Some(binding) = self.binding(source, start, name) {
-            return self.bound_value(source, &binding, fuel);
+        if let Some(local) = self.local(source, start, name) {
+            return self.bound_value(source, &local.binding, fuel);
         }
-        self.imported_value(source, name)
+        self.imported_value(source, start, name)
+    }
+
+    /// The module whose name stands in quotes between `from` and `to`:
+    /// `require('./name')` or `import('./name')`.
+    fn loaded(&mut self, source: &Rc<Source>, from: usize, to: usize) -> Result<Value> {
+        let quoted = source.written(from, to).trim();
+        let spelling = quoted.trim_matches(['\'', '"', '`']);
+        if spelling.len() + 2 != quoted.len() {
+            return Ok(Value::Unknown);
+        }
+        let imports = self.imports_of(source.id)?;
+        Ok(
+            match imports.and_then(|imports| imports.reached(spelling)) {
+                Some(Some(file)) => Value::Module(file),
+                Some(None) => Value::Outside,
+                None => Value::Unknown,
+            },
+        )
     }
 
     fn bound_value(&mut self, source: &Rc<Source>, binding: &Binding, fuel: u8) -> Result<Value> {
@@ -459,7 +552,7 @@ impl Code<'_> {
     }
 
     /// A name no function binds: an import, a class, or a file's constant.
-    fn imported_value(&mut self, source: &Rc<Source>, name: &str) -> Result<Value> {
+    fn imported_value(&mut self, source: &Rc<Source>, at: usize, name: &str) -> Result<Value> {
         let as_type = |name: &str, file| {
             Value::Written(Written {
                 text: name.to_owned(),
@@ -467,10 +560,13 @@ impl Code<'_> {
             })
         };
         let named = self.defs.named(name)?;
-        let here = named
-            .iter()
-            .find(|def| def.file == source.id && def.owner.is_none());
-        if let Some(def) = here {
+        let here = |def: &&Rc<Def>| def.file == source.id && def.owner.is_none();
+        let mut here: Vec<Rc<Def>> = named.iter().filter(here).cloned().collect();
+        if script(source.grammar) {
+            // A constant of another block is not this one.
+            here.retain(|def| def.is_type() || !nested(source, at, &[Rc::clone(def)]).0.is_empty());
+        }
+        if let Some(def) = here.first() {
             return if def.is_type() {
                 Ok(as_type(name, source.id))
             } else {
@@ -493,7 +589,7 @@ impl Code<'_> {
                 return Ok(Value::Module(module));
             }
             if script(source.grammar)
-                && let Some(home) = self.namespace(file, real, MAX_PASSES)?
+                && let Some(home) = self.namespace(file, real)?
             {
                 return Ok(as_type(real, home));
             }
@@ -513,83 +609,12 @@ impl Code<'_> {
         Ok(Value::Unknown)
     }
 
-    /// The module a dotted path written in `file` names: `a.b` as imported,
-    /// or a namespace and what it passes on.
-    pub(super) fn dotted_module(&mut self, file: i64, path: &str) -> Result<Option<i64>> {
-        if let Some(found) = self.imports_of(file)?.and_then(|i| i.module(path)) {
-            return Ok(Some(found));
-        }
-        let mut at = file;
-        for (index, step) in path.split('.').enumerate() {
-            let bound = self.bound(at, step)?;
-            let direct = bound.iter().find_map(|bound| match bound {
-                Bound::Module { file } => Some(*file),
-                _ => None,
-            });
-            let passed = bound.iter().find_map(|bound| match bound {
-                Bound::Name { file, name } => Some((*file, name.clone())),
-                _ => None,
-            });
-            let next = match (direct, passed) {
-                (Some(file), _) => Some(file),
-                (None, Some((file, name))) => self.submodule(file, &name)?,
-                (None, None) if index > 0 => self.submodule(at, step)?,
-                (None, None) => None,
-            };
-            let Some(next) = next else {
-                return Ok(None);
-            };
-            at = next;
-        }
-        Ok(Some(at))
-    }
-
-    pub(super) fn submodule(&mut self, package: i64, name: &str) -> Result<Option<i64>> {
-        self.submodule_within(package, name, MAX_PASSES)
-    }
-
-    fn submodule_within(&mut self, package: i64, name: &str, left: usize) -> Result<Option<i64>> {
-        let path = self.defs.path(package)?;
-        let Some(folder) = path.strip_suffix("__init__.py") else {
-            // `export * as name from`, or a namespace import passed on.
-            // What it exports under the name comes before what it imports.
-            let exported = self.imports_of(package)?;
-            let mut bound = exported.map_or(Vec::new(), |i| i.exported(name).to_vec());
-            bound.extend_from_slice(&self.bound(package, name)?);
-            for bound in bound {
-                match bound {
-                    Bound::Module { file } => return Ok(Some(file)),
-                    Bound::Name { file, name: real } if file != package && left > 0 => {
-                        return self.submodule_within(file, &real, left - 1);
-                    }
-                    _ => {}
-                }
-            }
-            let globs = self
-                .imports_of(package)?
-                .map_or(Vec::new(), |i| i.export_globs.clone());
-            for from in globs.into_iter().filter(|_| left > 0) {
-                if let Some(found) = self.submodule_within(from, name, left - 1)? {
-                    return Ok(Some(found));
-                }
-            }
-            return Ok(None);
-        };
-        for path in [
-            format!("{folder}{name}.py"),
-            format!("{folder}{name}/__init__.py"),
-        ] {
-            if let Some(file) = self.defs.file_at(&path)? {
-                return Ok(Some(file));
-            }
-        }
-        Ok(None)
-    }
-
     /// The type of a constant or static `name` declared in `file`.
     pub(super) fn constant(&mut self, file: i64, name: &str) -> Result<Value> {
         let named = self.defs.named(name)?;
-        let Some(def) = named.iter().find(|def| def.file == file) else {
+        let mut here = named.iter().filter(|def| def.file == file);
+        let outer = here.clone().find(|def| def.parent.is_none());
+        let Some(def) = outer.or_else(|| here.next()) else {
             return Ok(Value::Unknown);
         };
         let written = |text: &str| {
@@ -607,6 +632,26 @@ impl Code<'_> {
             return Ok(written(&text[..end]));
         }
         let value = after.strip_prefix('=').unwrap_or("").trim_start();
+        let loads = value.strip_prefix("await ").unwrap_or(value).trim_start();
+        if script(def.grammar)
+            && let Some((_, quoted)) = loads.split_once('(')
+            && matches!(loads.split('(').next(), Some("require" | "import"))
+            && let Some(quote) = quoted.chars().next()
+            && let Some((spelling, rest)) = quoted.get(1..).and_then(|rest| rest.split_once(quote))
+            && rest
+                .trim_start_matches(')')
+                .trim_matches([';', ' '])
+                .is_empty()
+        {
+            let imports = self.imports_of(file)?;
+            return Ok(
+                match imports.and_then(|imports| imports.reached(spelling)) {
+                    Some(Some(file)) => Value::Module(file),
+                    Some(None) => Value::Outside,
+                    None => Value::Unknown,
+                },
+            );
+        }
         let made = value.strip_prefix("new ").unwrap_or(value);
         let made_type = made.get(..word_end(made, 0)).unwrap_or("");
         let constructed = value.starts_with("new ")
@@ -618,47 +663,17 @@ impl Code<'_> {
             Value::Unknown
         })
     }
+}
 
-    /// Whether a variable, parameter or pattern of the enclosing function
-    /// gives `name` its meaning at `at`.
-    pub(super) fn is_local(&self, source: &Source, at: usize, name: &str) -> bool {
-        self.binding(source, at, name).is_some()
-    }
-
-    /// The nearest binding of `name` before `at` in the enclosing functions.
-    fn binding(&self, source: &Source, at: usize, name: &str) -> Option<Binding> {
-        let mut outer = source.enclosing(source.line_of(at))?;
-        for _ in 0..16 {
-            let Some(parent) = outer.parent.and_then(|id| source.symbol(id)) else {
-                break;
-            };
-            if !runs(parent.kind) {
-                break;
-            }
-            outer = parent;
-        }
-        if !runs(outer.kind) {
-            return None;
-        }
-        let start = source.start_of(outer.line);
-        let text = source.masked();
-        let body = text.get(start..at)?;
-        for (found, _) in body.rmatch_indices(name) {
-            let from = start + found;
-            let to = from + name.len();
-            if ident_byte(byte_before(text, from)) || ident_byte(byte_at(text, to)) {
-                continue;
-            }
-            match binds(source.grammar, text, from, to) {
-                // `let name = name(..)`: the name is not bound yet there.
-                Some(Binding::Assigned(end) | Binding::Part(_, end))
-                    if at < end && source.grammar == Grammar::Rust => {}
-                Some(binding) => return Some(binding),
-                None => {}
-            }
-        }
-        None
-    }
+/// Whether a name nothing declares is spelled as a generic parameter: `T`,
+/// `K2`, `TProps`.
+fn is_parameter(name: &str) -> bool {
+    let mut chars = name.chars();
+    let first = chars.next();
+    let rest = chars.as_str();
+    first.is_some_and(|c| c.is_ascii_uppercase())
+        && (rest.chars().all(|c| c.is_ascii_digit())
+            || first == Some('T') && rest.starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
 /// The generic parameter of `def` its returned type is, or holds.
@@ -707,6 +722,28 @@ fn part_of(whole: &Written, index: usize) -> Value {
         }),
         _ => Value::Unknown,
     }
+}
+
+/// Where the value ends that a Rust `match` closing at `close` gives the
+/// content of: `match value { Ok(name) => name, Err(..) => .. }`.
+fn chosen(source: &Source, close: usize) -> Option<usize> {
+    let text = source.masked();
+    let open = open_of(text, close).filter(|_| source.grammar == Grammar::Rust)?;
+    let end = matched(text, open + 1)?;
+    let body = text.get(open..close)?;
+    let mut arms = body.match_indices("Ok(").chain(body.match_indices("Some("));
+    let holds = arms.any(|(at, variant)| {
+        let rest = body.get(at + variant.len()..).unwrap_or("");
+        let name = rest.get(..word_end(rest, 0)).unwrap_or("");
+        let given = rest.get(name.len()..).unwrap_or("").strip_prefix(')');
+        let given = given.and_then(|rest| rest.trim_start().strip_prefix("=>"));
+        let given = given.and_then(|rest| rest.trim_start().strip_prefix(name));
+        let whole = given
+            .is_some_and(|rest| matches!(rest.trim_start().chars().next(), None | Some(',' | '}')));
+        // An arm of this `match`, not of one inside it.
+        !name.is_empty() && whole && opener(text, open + at, MAX_ARMS) == Some(open)
+    });
+    holds.then_some(end)
 }
 
 /// `Type { .. }` as a value.

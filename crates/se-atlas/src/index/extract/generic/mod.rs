@@ -12,6 +12,8 @@
 mod body;
 pub(crate) mod embed;
 mod flow;
+#[cfg(test)]
+mod growth;
 pub(crate) mod imports;
 mod learn;
 mod members;

@@ -2,23 +2,35 @@
 //! operators, sigils, long brackets and single quoted characters.
 use super::{
     BACKTICK_ESCAPE, CHAR, DOLLAR_CHAR, LISP_CHAR, LONG_BRACKETS, LexSpec, MAX_TEMPLATE_DEPTH,
-    MULTILINE, NO_ESCAPE, PERCENT_QUOTES, PERL_QUOTES, REGEX, SIGILS, Span, TRANSPOSE, TRIPLE,
-    blank, find_escaped, find_from, is_ident, regex, rust_char,
+    MULTILINE, NO_ESCAPE, PERCENT_QUOTES, PERL_QUOTES, REGEX, Reading, SIGILS, Span, TRANSPOSE,
+    TRIPLE, blank, find_escaped, find_from, is_ident, regex, rust_char,
 };
+use std::collections::HashMap;
 
 /// A here-document's end tag is at most this long.
 const MAX_TAG: usize = 64;
 
 /// Here-documents opened on the current line, whose bodies start on the next.
-#[derive(Default)]
-pub(super) struct Heredocs {
-    tags: Vec<Vec<u8>>,
+pub(super) struct Heredocs<'t> {
+    bytes: &'t [u8],
+    tags: Vec<&'t [u8]>,
+    /// Where each word that leads a line does so, read once a tag needs it.
+    leads: Option<HashMap<&'t [u8], Vec<usize>>>,
 }
 
-impl Heredocs {
+impl<'t> Heredocs<'t> {
+    pub(super) fn new(bytes: &'t [u8]) -> Self {
+        Self {
+            bytes,
+            tags: Vec::new(),
+            leads: None,
+        }
+    }
+
     /// The end of the `<<TAG` at `i`. The tag is quoted, dashed or uppercase:
     /// `list <<item` appends and `1 <<n` shifts.
-    pub(super) fn opened(&mut self, bytes: &[u8], i: usize) -> Option<usize> {
+    pub(super) fn opened(&mut self, i: usize) -> Option<usize> {
+        let bytes = self.bytes;
         let rest = bytes.get(i..)?.strip_prefix(b"<<")?;
         let mut at = i + 2 + usize::from(rest.first() == Some(&b'<'));
         let php = at == i + 3;
@@ -47,62 +59,55 @@ impl Heredocs {
             }
             at += 1;
         }
-        self.tags.push(tag.to_vec());
+        self.tags.push(tag);
         Some(at)
     }
 
     /// Where the lines holding every opened body end, given that a new line
     /// starts at `i`. A tag that never closes takes nothing.
-    pub(super) fn body_end(&mut self, bytes: &[u8], i: usize) -> Option<usize> {
+    pub(super) fn body_end(&mut self, i: usize) -> Option<usize> {
+        if self.tags.is_empty() {
+            return None;
+        }
+        let leads = self.leads.get_or_insert_with(|| line_leads(self.bytes));
         let mut end = None;
-        let mut at = i;
-        for tag in std::mem::take(&mut self.tags) {
-            let mut line = at;
-            while line < bytes.len() {
-                let next = find_from(bytes, line, b"\n").unwrap_or(bytes.len());
-                let body = bytes[line..next].trim_ascii();
-                let closes = body
-                    .strip_prefix(tag.as_slice())
-                    .is_some_and(|after| !after.first().copied().is_some_and(is_ident));
-                if closes {
-                    // The tag stays blanked; what follows it is code.
-                    let indent =
-                        bytes[line..next].len() - bytes[line..next].trim_ascii_start().len();
-                    at = line + indent + tag.len();
-                    end = Some(at);
-                    break;
-                }
-                line = next + 1;
-            }
+        for tag in self.tags.drain(..) {
+            let from = end.unwrap_or(i);
+            let close = leads.get(tag).and_then(|at| {
+                let next = at.partition_point(|at| *at < from);
+                at.get(next)
+            });
+            // The tag stays blanked; what follows it is code.
+            end = close.map(|at| at + tag.len()).or(end);
         }
         end
     }
 }
 
+/// Each word that leads a line, with the offsets it stands at.
+fn line_leads(bytes: &[u8]) -> HashMap<&[u8], Vec<usize>> {
+    let mut leads: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    let mut start = 0;
+    for line in bytes.split(|b| *b == b'\n') {
+        let body = line.trim_ascii_start();
+        let end = body.iter().position(|b| !is_ident(*b));
+        let word = &body[..end.unwrap_or(body.len())];
+        if !word.is_empty() {
+            let at = start + line.len() - body.len();
+            leads.entry(word).or_default().push(at);
+        }
+        start += line.len() + 1;
+    }
+    leads
+}
+
 /// Mask the double-quoted string at `i`, leaving the code of each
 /// interpolation visible, and return the offset after it.
-pub(super) fn interpolated(
-    bytes: &[u8],
-    out: &mut [u8],
-    i: usize,
-    spec: &LexSpec,
-    mask_strings: bool,
-) -> usize {
-    string_end(bytes, out, i, &Interpolation { spec, mask_strings }, 0)
+pub(super) fn interpolated(bytes: &[u8], out: &mut [u8], i: usize, how: &Reading<'_>) -> usize {
+    string_end(bytes, out, i, how, 0)
 }
 
-struct Interpolation<'a> {
-    spec: &'a LexSpec,
-    mask_strings: bool,
-}
-
-fn string_end(
-    bytes: &[u8],
-    out: &mut [u8],
-    i: usize,
-    how: &Interpolation<'_>,
-    depth: usize,
-) -> usize {
+fn string_end(bytes: &[u8], out: &mut [u8], i: usize, how: &Reading<'_>, depth: usize) -> usize {
     let triple = how.spec.has(TRIPLE) && bytes[i..].starts_with(b"\"\"\"");
     let close: &[u8] = if triple { b"\"\"\"" } else { b"\"" };
     let open = how.spec.interpolation.as_bytes();
@@ -148,13 +153,7 @@ fn string_end(
 
 /// The offset after the bracket closing the interpolation whose code starts
 /// at `j`; strings inside it are masked in turn.
-fn code_end(
-    bytes: &[u8],
-    out: &mut [u8],
-    mut j: usize,
-    how: &Interpolation<'_>,
-    depth: usize,
-) -> usize {
+fn code_end(bytes: &[u8], out: &mut [u8], mut j: usize, how: &Reading<'_>, depth: usize) -> usize {
     let mut nested = 0usize;
     while j < bytes.len() {
         match bytes[j] {
@@ -164,7 +163,7 @@ fn code_end(
             }
             // A pattern may hold a quote that ends nothing.
             b'/' if how.spec.has(REGEX) && bytes[..j].ends_with(b"(") => {
-                if let Some(((from, to), end)) = regex(bytes, j) {
+                if let Some(((from, to), end)) = regex(bytes, j, &how.unclosed) {
                     if how.mask_strings {
                         blank(out, from, to);
                     }

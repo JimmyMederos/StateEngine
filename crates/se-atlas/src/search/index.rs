@@ -428,7 +428,7 @@ fn plain(kind: MatchKind) -> TermHit {
 
 /// Whether `text` holds `word` spelled just so, and not inside a longer name.
 fn holds_word(text: &str, word: &str) -> bool {
-    let outside = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    let outside = |c: Option<char>| c.is_none_or(|c| c != '_' && !tokens::in_part(c));
     text.match_indices(word).any(|(at, found)| {
         let (before, rest) = text.split_at(at);
         outside(before.chars().next_back()) && outside(rest.chars().nth(found.chars().count()))

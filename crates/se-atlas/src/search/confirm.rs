@@ -12,7 +12,10 @@ use crate::index::{
     IndexError, Result,
     custody::{GuardedRead, IndexSourceRoot},
     decode,
-    extract::{Grammar, char_prefix, lex, tokens::boundary},
+    extract::{
+        Grammar, char_prefix, lex,
+        tokens::{boundary, in_part},
+    },
 };
 use crate::search::rank::TermHit;
 use grep_matcher::Matcher as _;
@@ -217,7 +220,7 @@ fn match_at(text: &[char], start: usize, needle: &[char]) -> Option<usize> {
 
 /// Whether a token may end at `previous` and another start at `current`.
 fn split_between(previous: char, current: char, next: Option<char>) -> bool {
-    !(previous.is_alphanumeric() && current.is_alphanumeric()) || boundary(previous, current, next)
+    !(in_part(previous) && in_part(current)) || boundary(previous, current, next)
 }
 
 fn lower_chars(text: &str) -> Vec<char> {

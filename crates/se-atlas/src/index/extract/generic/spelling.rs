@@ -17,9 +17,10 @@ pub(crate) fn plain(text: &str) -> Option<&str> {
 
 /// Spellings a plain word may stand for where a mark belongs to the name:
 /// `--brand` in CSS, `.text` in a linker script, `*level*` and `+max+` in
-/// Lisps.
-pub(crate) fn decorated(text: &str) -> [String; 4] {
+/// Lisps, `r#match` in Rust.
+pub(crate) fn decorated(text: &str) -> [String; 5] {
     [
+        format!("r#{text}"),
         format!("--{text}"),
         format!(".{text}"),
         format!("*{text}*"),

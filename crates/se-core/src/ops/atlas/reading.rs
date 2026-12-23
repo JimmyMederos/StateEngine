@@ -53,6 +53,7 @@ const CALLS: &[&str] = &[
     "call path from A to B",
     "A -> B",
     "A → B",
+    "A to B",
 ];
 /// Words such a question may open with.
 const OPENING: &str = "all every find give list me please show the trace";
@@ -107,6 +108,13 @@ pub fn calls(question: &str) -> Option<CallQuestion> {
     if described {
         return None;
     }
+    // So does `json to yaml`, and `HttpRequest to HttpResponse` names two types.
+    if let [from, to, end] = words.as_slice()
+        && to.eq_ignore_ascii_case("to")
+        && !(code_like(from) && code_like(end) && !(titled(from) && titled(end)))
+    {
+        return None;
+    }
     // `the function NAME`
     let last = words.len().saturating_sub(1);
     let mut at = 0;
@@ -134,6 +142,13 @@ pub fn calls(question: &str) -> Option<CallQuestion> {
         }
         Some(found)
     })
+}
+
+/// Whether the last part of `name` starts with a capital, as types do.
+fn titled(name: &str) -> bool {
+    let name = tidy(name);
+    let last = name.rsplit([':', '.']).next().unwrap_or(&name);
+    last.starts_with(char::is_uppercase)
 }
 
 /// The one word of `question` that names something, exactly as typed. Some
@@ -322,7 +337,8 @@ fn joined_by(word: &str, marks: &str) -> bool {
     let mut parts = name.split(|c| marks.contains(c));
     name.contains(|c| marks.contains(c)) && parts.all(|part| part.starts_with(char::is_alphabetic))
 }
-fn path_like(name: &str) -> bool {
+/// Whether `name` is spelled like a file: `lib.rs`, `src/bin/main`.
+pub fn path_like(name: &str) -> bool {
     let path = name.split_once(':').map_or(name, |(path, _)| path);
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let extension = file.rsplit_once('.').is_some_and(|(stem, extension)| {
@@ -459,6 +475,11 @@ mod tests {
             ("trace from main to open", Some("main"), Some("open")),
             ("main -> open", Some("main"), Some("open")),
             (
+                "Store::open to read_header",
+                Some("Store::open"),
+                Some("read_header"),
+            ),
+            (
                 "from main to load_config",
                 Some("main"),
                 Some("load_config"),
@@ -474,6 +495,9 @@ mod tests {
             "who calls",
             "move a file from one folder to another",
             "from request to response",
+            "json to yaml",
+            "main to open",
+            "HttpRequest to HttpResponse",
         ] {
             assert_eq!(calls(question), None, "{question}");
         }

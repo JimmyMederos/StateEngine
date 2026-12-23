@@ -104,7 +104,7 @@ impl schemars::JsonSchema for AtlasTarget {
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         let selector = generator.subschema_for::<TargetSelector>();
         schemars::json_schema!({"anyOf": [
-            {"type": "string", "description": "A file path, path:line or symbol name, tried in that order"},
+            {"type": "string", "description": "A path, path:line, name or path::name; the end of a path is enough"},
             selector,
         ]})
     }

@@ -26,6 +26,8 @@ pub(super) enum Value {
 const SEE_THROUGH: &str = "Box Arc Rc Pin Ref RefMut MutexGuard RwLockReadGuard RwLockWriteGuard \
     ManuallyDrop Cow Weak State Readonly Partial Required NonNullable Awaited Optional Annotated \
     Final ClassVar unique_ptr shared_ptr Zeroizing";
+/// Rust types whose `new` puts its argument inside.
+pub(super) const WRAPS: &str = "Arc Rc Box Mutex RwLock RefCell Cell";
 /// Calls that give back what they were called on.
 pub(super) const SAME: &str = "clone as_ref as_mut borrow borrow_mut to_owned by_ref iter iter_mut into_iter \
     as_deref as_deref_mut cloned copied rev skip take filter peekable await enter pin inspect \
@@ -83,7 +85,9 @@ pub(super) fn content(value: Value) -> Value {
             text,
             file: written.file,
         }),
-        // A `Result` alias, or something that already is its content.
+        // An alias that names what it holds elsewhere.
+        _ if matches!(name, "Result" | "Option") => Value::Unknown,
+        // Something that already is its content.
         _ => Value::Written(written),
     }
 }

@@ -40,6 +40,7 @@ pub(crate) mod ref_members;
 mod ref_scope;
 mod run;
 mod scan;
+pub mod stop;
 mod symbols;
 
 use crate::index::{
@@ -54,7 +55,13 @@ pub use fuzzy::spellings;
 pub(crate) use fuzzy::{max_distance, osa_distance};
 pub use idea::Ideas;
 pub use rank::Signal;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 pub const DEFAULT_LIMIT: usize = 20;
 pub const MAX_LIMIT: usize = 200;
@@ -412,17 +419,22 @@ pub fn search(
 pub struct Budget {
     /// `None` when the deadline is too far away to represent.
     until: Option<Instant>,
+    /// Set when nobody waits for the answer any more.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Budget {
     pub fn start(deadline: Duration) -> Self {
         Self {
             until: Instant::now().checked_add(deadline),
+            stop: stop::current(),
         }
     }
 
     pub fn expired(&self) -> bool {
-        self.until.is_some_and(|until| Instant::now() >= until)
+        let left = |stop: &Arc<AtomicBool>| stop.load(Ordering::Acquire);
+        self.stop.as_ref().is_some_and(left)
+            || self.until.is_some_and(|until| Instant::now() >= until)
     }
 
     /// Whether a file of `size` bytes can be read before the deadline.

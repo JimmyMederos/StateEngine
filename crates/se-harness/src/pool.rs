@@ -15,6 +15,9 @@ pub struct BlockingPool {
     runtime: Handle,
     slots: Arc<Semaphore>,
     background: Arc<Semaphore>,
+    /// Turns for reads that can keep a job for most of a second: at most half
+    /// the jobs, so the others always answer everything else.
+    long_reads: Arc<Semaphore>,
     capacity: u32,
     class_override: Option<BlockingClass>,
 }
@@ -44,6 +47,7 @@ impl BlockingPool {
             runtime,
             slots: Arc::new(Semaphore::new(capacity as usize)),
             background: Arc::new(Semaphore::new(1)),
+            long_reads: Arc::new(Semaphore::new((capacity as usize / 2).max(1))),
             capacity,
             class_override: None,
         }
@@ -58,6 +62,22 @@ impl BlockingPool {
     /// continuation jobs. A timed-out job retains its slot until it really exits.
     pub fn foreground_admission(&self) -> Arc<Semaphore> {
         Arc::clone(&self.slots)
+    }
+    /// A turn for one long read, or `None` when none came free within
+    /// `patience`. It waits without a job. The read keeps the turn until it
+    /// really ends, whether or not anyone still wants its answer.
+    pub async fn long_read(
+        &self,
+        deadline: &Deadline,
+        patience: Duration,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let turn = Arc::clone(&self.long_reads).acquire_owned();
+        match tokio::time::timeout(patience, within(deadline, turn)).await {
+            Ok(turn) => turn?
+                .map(Some)
+                .map_err(|_| pool_error("long-read admission closed")),
+            Err(_) => Ok(None),
+        }
     }
     pub async fn run<T, F>(&self, class: BlockingClass, deadline: &Deadline, work: F) -> Result<T>
     where

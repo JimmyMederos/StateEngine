@@ -2,10 +2,13 @@
 //! code (so commented-out imports never count) with literal module names read
 //! back from the source at the same offsets.
 use super::{
-    Grammar, ImportKind, ImportSpec, generic, js_ts, lex,
+    Grammar, ImportKind, ImportSpec, generic,
+    js_ts::{self, projects},
+    lex,
     manifests::{self, CargoCrate},
     paths::{crate_root, dir_of, module_dir, normalize, parent_dir},
     reexport::{self, ReexportSpec},
+    rust_mods,
 };
 use crate::index::custody::{GuardedRead, IndexSourceRoot};
 use std::collections::{HashMap, HashSet};
@@ -106,7 +109,7 @@ fn sourced(text: &str, masked: &str, words: &str, out: &mut ImportCollector) {
 
 fn collect(grammar: Grammar, text: &str, masked: &str, out: &mut ImportCollector) {
     match grammar {
-        Grammar::Rust => rust_imports(masked, out),
+        Grammar::Rust => rust_imports(text, masked, out),
         Grammar::TypeScript | Grammar::JavaScript => js_imports(text, masked, out),
         Grammar::Python => python_imports(masked, out),
         Grammar::Go => go_imports(text, masked, out),
@@ -124,7 +127,7 @@ fn collect(grammar: Grammar, text: &str, masked: &str, out: &mut ImportCollector
 /// Offsets of `word` in `text` with identifier boundaries on both sides.
 fn word_sites<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 't {
     let bytes = text.as_bytes();
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let ident = super::declared::ident_byte;
     text.match_indices(word)
         .map(|(at, _)| at)
         .filter(move |at| {
@@ -134,7 +137,7 @@ fn word_sites<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> +
         })
 }
 
-fn rust_imports(masked: &str, out: &mut ImportCollector) {
+fn rust_imports(text: &str, masked: &str, out: &mut ImportCollector) {
     let mut longest = MAX_STATEMENT;
     let mut use_spans: Vec<(usize, usize)> = Vec::new();
     for at in word_sites(masked, "use") {
@@ -168,15 +171,25 @@ fn rust_imports(masked: &str, out: &mut ImportCollector) {
             out.push(module_path(&leaf.path).to_owned(), ImportKind::Import, spec);
         }
     }
-    for at in word_sites(masked, "mod") {
-        let Some(reexport) = rust_item_prefix(&masked[..at]) else {
-            continue;
-        };
-        let rest = masked[at + 3..].trim_start();
-        let name = super::outline::ident(rest);
-        if !name.is_empty() && rest[name.len()..].trim_start().starts_with(';') {
-            out.push_plain(format!("mod {name}"), ImportKind::Module, reexport);
-        }
+    let items: Vec<rust_mods::Item<'_>> = word_sites(masked, "mod")
+        .filter_map(|at| {
+            let public = rust_item_prefix(&masked[..at])?;
+            let rest = masked[at + 3..].trim_start();
+            let name = super::rust::ident(rest);
+            let bare = rest.strip_prefix("r#").unwrap_or(rest);
+            let after = bare[super::outline::ident(bare).len()..].trim_start();
+            let open = after.starts_with('{').then(|| masked.len() - after.len());
+            let item = !name.is_empty() && (open.is_some() || after.starts_with(';'));
+            item.then_some(rust_mods::Item {
+                at,
+                name,
+                public,
+                open,
+            })
+        })
+        .collect();
+    for (spelling, reexport) in rust_mods::spellings(text, masked, &items) {
+        out.push_plain(spelling, ImportKind::Module, reexport);
     }
     for path in super::rust::inline_paths(masked, &use_spans) {
         out.push_plain(path, ImportKind::Import, false);
@@ -261,7 +274,7 @@ fn module_quote(masked: &str, start: usize, need_from: bool, longest: usize) -> 
 
 /// `from` as a whole word at `i`, not inside `fromCache` or `isfrom`.
 fn from_keyword(rest: &str, i: usize) -> bool {
-    let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$';
+    let ident = |b: &u8| super::declared::ident_byte(*b);
     let bytes = rest.as_bytes();
     rest[i..].starts_with("from")
         && !i
@@ -454,6 +467,7 @@ pub struct Resolver {
     go_modules: HashMap<String, (String, String)>,
     classes: HashMap<String, String>,
     names: generic::resolve::Names,
+    projects: projects::Projects,
 }
 
 impl Resolver {
@@ -465,36 +479,68 @@ impl Resolver {
         resolver
     }
 
-    /// Build a resolver from indexed paths and load `go.mod` / `Cargo.toml`
-    /// manifests safely through source custody.
+    /// Build a resolver from indexed paths and load the manifests and
+    /// settings files that decide imports safely through source custody.
     pub fn from_root<'a>(root: &IndexSourceRoot, paths: impl IntoIterator<Item = &'a str>) -> Self {
         let mut resolver = Self::new(paths);
         let manifests: Vec<String> = resolver
             .files
             .iter()
-            .filter(|path| manifests::is_manifest(path))
+            .filter(|path| manifests::is_manifest(path) || projects::is_settings(path))
             .cloned()
             .collect();
         for path in manifests {
             if let Ok(GuardedRead::Source(file)) = root.read_guarded_file(&path) {
-                resolver.observe_manifest(&path, &file.bytes);
+                if projects::is_settings(&path) {
+                    resolver.projects.observe(&path, &file.bytes);
+                } else {
+                    resolver.observe_manifest(&path, &file.bytes);
+                }
             }
         }
+        resolver.projects.settle();
+        resolver.follow_settings(root);
         resolver
     }
 
-    pub fn is_manifest(path: &str) -> bool {
-        manifests::is_manifest(path)
+    /// Read the settings files that others extend under names of their own;
+    /// returns true when that changed how names are resolved.
+    pub fn follow_settings(&mut self, root: &IndexSourceRoot) -> bool {
+        const MAX_ROUNDS: usize = 8;
+        let mut changed = false;
+        for _ in 0..MAX_ROUNDS {
+            let mut read = false;
+            for path in self.projects.wanted(&self.files) {
+                if let Ok(GuardedRead::Source(file)) = root.read_guarded_file(&path) {
+                    read |= self.projects.observe(&path, &file.bytes);
+                }
+            }
+            if !read {
+                break;
+            }
+            self.projects.settle();
+            changed = true;
+        }
+        changed
     }
 
-    /// Canonical digest of all Cargo and Go manifest mappings in this resolver.
+    /// Canonical digest of every manifest and settings file in this resolver.
     pub fn manifest_digest(&self) -> [u8; 32] {
-        manifests::digest(&self.manifest_crates, &self.go_modules)
+        let mut hasher = manifests::digest(&self.manifest_crates, &self.go_modules);
+        self.projects.digest(&mut hasher);
+        *hasher.finalize().as_bytes()
     }
 
-    /// Parse a `go.mod` or `Cargo.toml` file when its bytes are indexed; returns
-    /// true when the resolved workspace mapping changed.
+    /// Parse a manifest or settings file when its bytes are indexed; returns
+    /// true when that changed how names are resolved.
     pub fn observe_manifest(&mut self, path: &str, bytes: &[u8]) -> bool {
+        if projects::is_settings(path) || self.projects.extends(path) {
+            let changed = self.projects.observe(path, bytes);
+            if changed {
+                self.projects.settle();
+            }
+            return changed;
+        }
         let leaf = path.rsplit('/').next().unwrap_or(path);
         match leaf {
             "go.mod" => {
@@ -577,6 +623,9 @@ impl Resolver {
             self.crates.retain(|_, dir| format!("{dir}lib.rs") != path);
             self.manifest_crates.remove(path);
             self.go_modules.remove(path);
+            if self.projects.remove(path) {
+                self.projects.settle();
+            }
             self.classes.retain(|_, file| file != path);
         }
     }
@@ -658,13 +707,13 @@ impl Resolver {
 
     fn rust(&self, from: &str, spelling: &str, kind: ImportKind) -> Option<String> {
         if kind == ImportKind::Module {
-            let name = spelling.strip_prefix("mod ")?;
-            let dir = module_dir(from);
-            return self.first([format!("{dir}{name}.rs"), format!("{dir}{name}/mod.rs")]);
+            let mut places = rust_mods::places(from, spelling).into_iter();
+            return places.find(|place| place != from && self.contains(place));
         }
         let segments: Vec<&str> = spelling
             .split("::")
             .filter(|s| !s.is_empty() && *s != "*")
+            .map(|s| s.strip_prefix("r#").unwrap_or(s))
             .collect();
         let (base, lib_file, rest, explicit) = match *segments.first()? {
             "crate" => (crate_root(from)?, None, &segments[1..], true),
@@ -699,27 +748,13 @@ impl Resolver {
     }
 
     fn js(&self, from: &str, spelling: &str) -> Option<String> {
+        // `./worker.ts?worker&url` tells a bundler how to load the file.
+        let spelling = spelling.split('?').next().unwrap_or(spelling);
         if !spelling.starts_with('.') {
-            return None;
+            return self.projects.find(&self.files, from, spelling);
         }
         let base = normalize(&format!("{}{spelling}", dir_of(from)))?;
-        const EXTS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
-        let stem = [".js", ".jsx", ".mjs", ".cjs"]
-            .iter()
-            .find_map(|ext| base.strip_suffix(ext));
-        let mut candidates = vec![base.clone()];
-        candidates.extend(EXTS.iter().map(|ext| format!("{base}.{ext}")));
-        candidates.push(format!("{base}.d.ts"));
-        candidates.extend(EXTS.iter().map(|ext| format!("{base}/index.{ext}")));
-        if let Some(stem) = stem {
-            candidates.extend(
-                ["ts", "tsx", "mts", "cts"]
-                    .iter()
-                    .map(|ext| format!("{stem}.{ext}")),
-            );
-        }
-        candidates.extend(["vue", "svelte"].iter().map(|ext| format!("{base}.{ext}")));
-        self.first(candidates)
+        projects::script(&self.files, &base).or_else(|| self.projects.source(&self.files, &base))
     }
 
     fn python(&self, from: &str, spelling: &str) -> Option<String> {

@@ -1,5 +1,5 @@
 //! Grapt uses the same registered Atlas tools, planner, snapshot and renderer.
-use super::{EmbeddedHost, binding, store};
+use super::{super::long_read, EmbeddedHost, binding, store};
 use se_core::{
     commit::{Cx, OpStep},
     dispatch::Kernel,
@@ -87,6 +87,9 @@ impl EmbeddedHost {
         let checked = scope.clone();
         let revision = session.binding_revision;
         let now = super::super::start::now_unix_micros()? / 1000;
+        let blocking = &router.execution.blocking;
+        let turn = long_read::turn(blocking, operation.is_long_read(), &deadline).await?;
+        let (_waiting, turn) = turn.unzip();
         let output = store::read(&router, scope, &deadline, move |read| {
             binding::check(read, &checked, revision)?;
             let mut cx = Cx {
@@ -97,7 +100,7 @@ impl EmbeddedHost {
                 reason: "a native bound-session tool has no human terminal authority".into(),
             };
             match Kernel::read_only().plan(operation, &mut cx, &terminal)? {
-                OpStep::Custody(CustodyPlan::AtlasRead(request)) => {
+                OpStep::Custody(CustodyPlan::AtlasRead(request)) => long_read::run(turn, || {
                     crate::atlas_queries::owner_read(
                         &owner,
                         ticket,
@@ -106,7 +109,7 @@ impl EmbeddedHost {
                         &checked.admission,
                         now,
                     )
-                }
+                }),
                 _ => Err(invalid("the registered read-only Atlas execution plan")),
             }
         })

@@ -39,6 +39,12 @@ const NOT_MEMBERS: &[&str] = &[
     "satisfies",
 ];
 
+/// Those of them a `(` can follow.
+const NOT_CALLED: &[&str] = &[
+    "if", "for", "while", "switch", "catch", "with", "return", "await", "super", "typeof", "yield",
+    "throw", "void",
+];
+
 const PARAMETER_PROPERTY: &[&str] = &["public", "private", "protected", "readonly", "override"];
 
 /// Calls whose object argument spells out the shape of what they return.
@@ -82,13 +88,19 @@ pub(crate) fn holds_entries(header: &str, kind: SymbolKind) -> bool {
 }
 
 /// Whether `text` starts with a property's name and nothing else, so a word
-/// such as `class` or `default` is that name: `class?: string`.
+/// such as `class` or `default` is that name: `class?: string`, `delete(key)`.
 pub(crate) fn is_property(text: &str, scope: Scope) -> bool {
     let name = ident(text);
     let tail = text[name.len()..].trim_start();
     let held = scope.in_type() || scope.entries.is_some();
     let typed = tail.starts_with([':', '?']) && !tail.starts_with("::");
-    let called = scope.parent == Some(SymbolKind::Interface) && tail.starts_with('(');
+    // In a class's `static { .. }` and in an object, a statement can stand.
+    let statement = match scope.parent {
+        Some(SymbolKind::Interface) => false,
+        _ if scope.in_type() => matches!(name, "if" | "for" | "while" | "switch"),
+        _ => NOT_CALLED.contains(&name),
+    };
+    let called = !statement && tail.starts_with(['(', '<']);
     held && !name.is_empty() && (typed || (called && !matches!(name, "new" | "function")))
 }
 

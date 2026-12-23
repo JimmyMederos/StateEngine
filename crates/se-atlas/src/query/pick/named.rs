@@ -47,6 +47,9 @@ fn named_among(
     let (qualifiers, name) = parse_qualified(&joined);
     let mut found = named_as(snapshot, file, &qualifiers, name)?;
     if found.0.is_empty() && !qualifiers.is_empty() {
+        found = named_as(snapshot, file, &qualifiers, &format!("r#{name}"))?;
+    }
+    if found.0.is_empty() && !qualifiers.is_empty() {
         // `plot.growth` in R is a name in one piece.
         found = named_as(snapshot, file, &[], text)?;
     }

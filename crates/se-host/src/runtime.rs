@@ -63,6 +63,8 @@ pub use route::{
 #[cfg(feature = "listener")]
 pub(crate) mod executor;
 #[cfg(feature = "listener")]
+mod long_read;
+#[cfg(feature = "listener")]
 mod planning;
 #[cfg(feature = "listener")]
 pub(crate) mod status;

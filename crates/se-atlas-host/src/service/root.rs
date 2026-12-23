@@ -4,6 +4,7 @@ use crate::service::{
     authorship::Witnesses,
     dirty::{Change, DirtyPath, DirtySet},
     error::{index_error, poisoned, sqlite},
+    failures,
     settle::Progress,
 };
 use se_atlas::index::{
@@ -226,6 +227,44 @@ impl Shared {
         }
     }
 
+    /// Answer `question` with `read`. After a panic in it every lock, reader
+    /// and cache of this root works on.
+    pub fn contained<T>(&self, question: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        let sound = !self.poisoned();
+        se_atlas::contained::contained(question, read, |error| {
+            if sound {
+                self.recover();
+            }
+            // A detached host has no stderr to say it on.
+            failures::note(&self.spec.directory, &error.body.message());
+        })
+    }
+
+    /// Whether a lock a read takes is poisoned: by a panic of whoever writes
+    /// under it, as reads are contained and put right.
+    fn poisoned(&self) -> bool {
+        self.progress.is_poisoned()
+            || self.dirty.is_poisoned()
+            || self.witnesses.is_poisoned()
+            || self.readers.is_poisoned()
+    }
+
+    /// Put right what a read that panicked left behind. It changes nothing
+    /// under the first two locks; evidence of edits it may have half noted is
+    /// dropped, and so are the readers.
+    fn recover(&self) {
+        self.progress.clear_poison();
+        self.dirty.clear_poison();
+        if let Err(held) = self.witnesses.lock() {
+            *held.into_inner() = Witnesses::default();
+            self.witnesses.clear_poison();
+        }
+        if let Err(held) = self.readers.lock() {
+            *held.into_inner() = ReaderPool::default();
+            self.readers.clear_poison();
+        }
+    }
+
     pub fn source(&self) -> Option<Arc<IndexSourceRoot>> {
         self.source_slot().clone()
     }
@@ -292,7 +331,17 @@ impl Root {
     }
 
     pub fn summary(&self) -> Result<IndexSummary> {
-        self.shared.summary()
+        self.contained("the state of the index", || self.shared.summary())
+    }
+
+    /// Answer `question` with `read`; a panic in it is this answer's error
+    /// alone.
+    pub(crate) fn contained<T>(
+        &self,
+        question: &str,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.shared.contained(question, read)
     }
 
     /// Whether the initial build or reconcile still owns the writer.

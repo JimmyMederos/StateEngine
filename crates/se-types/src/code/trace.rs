@@ -38,8 +38,19 @@ pub struct Trace {
     /// Different names called that nothing in the index declares.
     pub outside_names: u64,
     pub files_read: u64,
+    /// Files that hold a searched name but whose calls the index cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unparsed: Option<TraceUnparsed>,
     /// Nothing was cut, unread, unclear or left unfollowed.
     pub complete: bool,
+}
+
+/// Files the index keeps no declarations of: minified, or past what is
+/// parsed.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceUnparsed {
+    pub files: u64,
+    pub first: RelativePath,
 }
 
 /// One end of the question.
@@ -49,8 +60,15 @@ pub struct TraceEnd {
     pub name: String,
     /// The functions it stands for.
     pub places: Vec<u32>,
+    /// Further ones left out to fit the answer's limits.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted: u32,
     /// Separate declarations that share the name.
     pub declarations: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]

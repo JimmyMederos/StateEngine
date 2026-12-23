@@ -88,6 +88,9 @@ impl Service {
     }
 
     fn roots(&self) -> Result<MutexGuard<'_, Vec<Registered>>> {
+        // Every step under this lock leaves the list whole, so a panic beside
+        // one worktree does not take the others away.
+        self.roots.clear_poison();
         self.roots.lock().map_err(|_| busy())
     }
 

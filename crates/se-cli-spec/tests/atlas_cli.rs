@@ -304,3 +304,31 @@ fn the_three_trace_commands_name_their_ends() -> Result<(), Box<dyn std::error::
     }
     Ok(())
 }
+
+/// Protects: a file and a name in it reach every command as typed, and a trace
+/// with one end says which command takes one.
+#[test]
+fn a_file_and_name_is_a_target_and_one_end_is_no_trace() -> Result<(), Box<dyn std::error::Error>> {
+    let AnyOp::AtlasOutline(outline) = decode(&["se", "atlas", "outline", "store.rs:open"])? else {
+        return Err("not an outline".into());
+    };
+    assert_eq!(serde_json::to_value(outline)?["path"], "store.rs:open");
+    for command in ["inspect", "refs", "impact", "callers", "calls"] {
+        let op = decode(&["se", "atlas", command, "store.rs:open"])?;
+        let input = &serde_json::to_value(op)?["input"];
+        assert_eq!(input["target"]["Auto"], "store.rs:open", "{command}");
+    }
+    let matches = se_cli_spec::cli_command().try_get_matches_from([
+        "se",
+        "atlas",
+        "trace",
+        "store.rs:open",
+    ])?;
+    let Err(error) = se_cli_spec::from_matches(&matches) else {
+        return Err("a trace with one end was accepted".into());
+    };
+    let next = error.body.remedy(&se_types::RenderCx::default())?.text;
+    assert!(next.contains("se atlas callers NAME"), "{next}");
+    assert!(next.contains("se atlas calls NAME"), "{next}");
+    Ok(())
+}

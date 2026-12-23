@@ -8,10 +8,11 @@ use super::{
     resolve::Code,
     site::{Form, How, Site, may_use, uses_in, uses_of},
     source::{Source, runs},
+    text::pieces,
 };
 use crate::index::{
     Result,
-    extract::{Grammar, SymbolKind, is_prose_or_data, same_family},
+    extract::{Grammar, SymbolKind, flags, is_prose_or_data, same_family, tokens::MAX_TOKEN_BYTES},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -21,7 +22,9 @@ use std::{
 /// A name with more equally likely declarations than this says nothing.
 pub(super) const MAX_CHOICES: usize = 6;
 /// Renames of renames followed.
-const MAX_RENAMES: usize = 2;
+const MAX_RENAMES: usize = 8;
+/// The longest piece the index keeps of a word.
+const LONGEST: usize = 2 * MAX_TOKEN_BYTES;
 /// Files counted when the cheaper end of a search is chosen.
 const MAX_WEIGHED: usize = 1_000;
 
@@ -145,16 +148,17 @@ impl Code<'_> {
             self.note_followed(&def.path);
             let above = self.overridden(&def)?;
             let holders = self.holders(&def)?;
-            let entry = sought.entry(def.name.clone()).or_default();
+            let name = self.spelled(&def)?;
+            let entry = sought.entry(name.clone()).or_default();
             entry.targets.insert(id);
             entry.free |= def.owner.is_none();
             entry.members |= def.owner.is_some();
             entry.files.extend(holders.iter());
-            for up in above {
-                entry.above.entry(up).or_default().push(id);
+            for up in above.iter() {
+                entry.above.entry(*up).or_default().push(id);
             }
             let named = self.default_names(&def)?;
-            aliases.extend(named.into_iter().map(|alias| (def.name.clone(), alias)));
+            aliases.extend(named.into_iter().map(|alias| (name.clone(), alias)));
         }
         let mut waiting: Vec<(String, i64)> = Vec::new();
         for (name, sought) in &sought {
@@ -167,9 +171,10 @@ impl Code<'_> {
             for (name, file) in &waiting {
                 files.entry(*file).or_default().push(name.clone());
             }
+            let budget = self.sources.budget();
             let used = |grammar: Grammar, text: &str, name: &str| {
                 sought.get(name).is_some_and(|sought| {
-                    may_use(grammar, text, name, |site| {
+                    may_use(grammar, text, name, budget, |site| {
                         could_mean(grammar, site, sought)
                     })
                 })
@@ -225,7 +230,7 @@ impl Code<'_> {
             let mut files = vec![alias.file];
             if alias.passed_on && !self.sources.expired() {
                 let path = self.defs.path(alias.file)?;
-                files.extend(self.holding(&[alias.name.to_lowercase()], &path)?);
+                files.extend(self.holding(&[token_of(&alias.name)], &path)?);
             }
             let entry = sought.entry(alias.name.clone()).or_default();
             entry.stands_for(&meant);
@@ -273,7 +278,8 @@ impl Code<'_> {
         edges: &mut Edges,
         unclear: &mut Unclear,
     ) -> Result<()> {
-        for site in uses_of(source, name) {
+        let budget = self.sources.budget();
+        for site in uses_of(source, name, budget) {
             if !could_mean(source.grammar, &site, sought) {
                 continue;
             }
@@ -310,7 +316,7 @@ impl Code<'_> {
     fn caller_at(&self, source: &Source, site: &Site) -> (Node, u32) {
         let line = source.line_of(site.at);
         let node = source
-            .enclosing(line)
+            .enclosing(site.at)
             .map_or(Node::File(source.id), |symbol| Node::Symbol(symbol.id));
         (node, line)
     }
@@ -330,16 +336,14 @@ impl Code<'_> {
         let Some(source) = self.sources.get(file)? else {
             return Ok(Vec::new());
         };
+        let budget = self.sources.budget();
         let mut unknown: HashSet<&str> = HashSet::new();
         for (first, last) in bodies {
-            for site in uses_in(&source, source.range(first, last)) {
-                if self.sources.expired() {
-                    return Ok(edges.into_vec());
-                }
+            for site in uses_in(&source, source.range(first, last), budget) {
                 let name = source.masked().get(site.at..site.end).unwrap_or("");
                 let line = source.line_of(site.at);
                 // A nested function's calls are its own.
-                let inside = source.enclosing(line).map(|symbol| symbol.id);
+                let inside = source.enclosing(site.at).map(|symbol| symbol.id);
                 let own = match node {
                     Node::File(_) => inside.is_none(),
                     Node::Symbol(id) => {
@@ -379,8 +383,8 @@ impl Code<'_> {
                 for def in &reached.defs {
                     let to = self.node_of(def);
                     edges.add(edge(to, reached.certain));
-                    for below in self.implementers(def)? {
-                        edges.add(edge(Node::Symbol(below.id), false));
+                    for below in self.implementers(def)?.iter() {
+                        edges.add(edge(Node::Symbol(*below), false));
                     }
                 }
             }
@@ -404,57 +408,96 @@ impl Code<'_> {
 
     /// Functions that run when an interface's or trait's `def` is called on
     /// one of its implementers. Few enough to name, or none.
-    fn implementers(&mut self, def: &Def) -> Result<Vec<Rc<Def>>> {
-        let Some(owner) = def.owner.as_ref() else {
-            return Ok(Vec::new());
-        };
-        if owner.kind != SymbolKind::Interface {
-            return Ok(Vec::new());
+    fn implementers(&mut self, def: &Def) -> Result<Rc<[i64]>> {
+        let interface = |owner: &Owner| owner.kind == SymbolKind::Interface;
+        if !def.owner.as_ref().is_some_and(interface) {
+            return Ok(Rc::from([]));
+        }
+        if let Some(known) = self.implementers.get(&def.id) {
+            return Ok(Rc::clone(known));
         }
         let named = self.defs.named(&def.name)?;
         let mut out = Vec::new();
-        for other in named.iter() {
-            if other.id != def.id && self.overridden(other)?.contains(&def.id) {
-                out.push(Rc::clone(other));
+        for other in named.iter().filter(|other| other.id != def.id) {
+            if out.len() >= MAX_CHOICES || self.sources.expired() {
+                break;
+            }
+            if self.overridden(other)?.contains(&def.id) {
+                out.push(other.id);
             }
         }
-        out.truncate(MAX_CHOICES);
+        let out: Rc<[i64]> = out.into();
+        self.implementers.insert(def.id, Rc::clone(&out));
         Ok(out)
     }
 
     /// The declarations of the same name that `def` stands in for: its
     /// trait's, or a base class's.
-    fn overridden(&mut self, def: &Def) -> Result<Vec<i64>> {
-        let Some(owner) = def.owner.as_ref() else {
+    fn overridden(&mut self, def: &Def) -> Result<Rc<[i64]>> {
+        if let Some(known) = self.overridden.get(&def.id) {
+            return Ok(Rc::clone(known));
+        }
+        let found: Rc<[i64]> = self.stands_in_for(def)?.into();
+        if !self.sources.expired() {
+            self.overridden.insert(def.id, Rc::clone(&found));
+        }
+        Ok(found)
+    }
+
+    fn stands_in_for(&mut self, def: &Def) -> Result<Vec<i64>> {
+        let Some(owner) = def.owner.as_ref().filter(|_| !constructor(def)) else {
             return Ok(Vec::new());
         };
-        if constructor(def) {
-            return Ok(Vec::new());
-        }
         let named = self.defs.named(&def.name)?;
         if named.len() < 2 {
             return Ok(Vec::new());
         }
-        if def.grammar == Grammar::Rust {
-            let Some(above) = owner.implements() else {
-                return Ok(Vec::new());
-            };
-            return Ok(named
-                .iter()
-                .filter(|other| {
-                    other.owner.as_ref().is_some_and(|other| {
-                        other.kind == SymbolKind::Interface && other.name == above
-                    })
-                })
-                .map(|other| other.id)
-                .collect());
-        }
-        let Some(parent) = def.parent else {
-            return Ok(Vec::new());
+        let of_interface = |other: &Def, name: Option<&str>| {
+            let owner = other.owner.as_ref();
+            owner.is_some_and(|owner| {
+                owner.kind == SymbolKind::Interface && name.is_none_or(|name| owner.name == name)
+            })
         };
-        let class = self.defs.get(parent)?;
-        let above = self.inherited_by(&class, &def.name)?;
-        Ok(above.into_iter().filter(|id| *id != def.id).collect())
+        let above = match def.grammar {
+            Grammar::Rust => match owner.implements() {
+                Some(name) => Some(name),
+                None => return Ok(Vec::new()),
+            },
+            // A Go type names no interface it satisfies: any that asks for
+            // such a method could be one.
+            Grammar::Go if owner.kind != SymbolKind::Interface => None,
+            _ => {
+                let Some(parent) = def.parent else {
+                    return Ok(Vec::new());
+                };
+                let class = self.defs.get(parent)?;
+                let above = self.inherited_by(&class, &def.name)?;
+                return Ok(above.into_iter().filter(|id| *id != def.id).collect());
+            }
+        };
+        let likewise = |other: &Def| match def.grammar {
+            Grammar::Go => other.grammar == Grammar::Go && same_count(def, other),
+            _ => true,
+        };
+        let above = named
+            .iter()
+            .filter(|other| of_interface(other, above) && likewise(other));
+        Ok(above.map(|other| other.id).collect())
+    }
+
+    /// The name of `def` as its uses spell it. The index keeps a very long
+    /// one in lower case only.
+    fn spelled(&mut self, def: &Def) -> Result<String> {
+        if !def.folded() {
+            return Ok(def.name.clone());
+        }
+        let source = self.sources.get(def.file)?;
+        let written = source.and_then(|source| {
+            let line = source.line(def.line);
+            let at = line.to_ascii_lowercase().find(&def.name)?;
+            line.get(at..at + def.name.len()).map(str::to_owned)
+        });
+        Ok(written.unwrap_or_else(|| def.name.clone()))
     }
 
     /// Files that hold the name of `def` where a call to it could be.
@@ -462,7 +505,7 @@ impl Code<'_> {
         if let Some(known) = self.holders.get(&def.id) {
             return Ok(Rc::clone(known));
         }
-        let name = def.name.to_lowercase();
+        let name = token_of(&def.name);
         // A generic `T::name` can call what a trait declares.
         let of_trait = |owner: &Owner| owner.kind == SymbolKind::Interface;
         let behind_trait = def.associated()
@@ -482,6 +525,8 @@ impl Code<'_> {
     }
 
     /// Code files of the language family of `path` that hold any of `tokens`.
+    /// One the index keeps no declarations or imports of is noted instead:
+    /// what it calls cannot be told.
     fn holding(&mut self, tokens: &[String], path: &str) -> Result<Vec<i64>> {
         let mut out = Vec::new();
         for token in tokens {
@@ -493,12 +538,34 @@ impl Code<'_> {
                     return Ok(out);
                 }
                 let held = self.defs.path(file)?;
-                if same_family(&held, path) && !is_prose_or_data(&held) {
-                    out.push(file);
+                if !same_family(&held, path) || is_prose_or_data(&held) {
+                    continue;
                 }
+                if self.defs.flags(file)? & (flags::MINIFIED | flags::EXTRACT_FAILED) != 0 {
+                    self.unparsed.insert(held);
+                    continue;
+                }
+                out.push(file);
             }
         }
         Ok(out)
+    }
+}
+
+/// The word the index lists files under for `name`. It keeps one longer than
+/// [`LONGEST`] in pieces.
+fn token_of(name: &str) -> String {
+    let mut word = name.to_lowercase();
+    word.truncate(word.ceil_char_boundary(LONGEST));
+    word
+}
+
+/// Whether two functions declare as many parameters, as far as is known.
+fn same_count(one: &Def, other: &Def) -> bool {
+    let count = |def: &Def| def.parameters().map(|list| pieces(list).len());
+    match (count(one), count(other)) {
+        (Some(one), Some(other)) => one == other,
+        _ => true,
     }
 }
 
