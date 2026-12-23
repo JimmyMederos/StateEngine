@@ -9,13 +9,13 @@
 //! declaration and some type's field or enum value is the declaration. When
 //! nothing matches, up to three close spellings come back: the named type's
 //! own members first, then the typo-tolerant matcher's.
-mod named;
-mod suggest;
+pub(crate) use super::pick::symbols_named;
+pub use super::pick::{Namesakes, namesakes};
 
-pub(crate) use named::symbols_named;
-pub use named::{Namesakes, namesakes};
-
-use super::TargetOf;
+use super::{
+    TargetOf,
+    pick::{named_in_file, path_suggestions, symbol_suggestions},
+};
 use crate::index::{
     Result,
     extract::{
@@ -26,10 +26,8 @@ use crate::index::{
     policy,
     store::{ReadSnapshot, Reader},
 };
-use named::named_in_file;
 use rusqlite::{OptionalExtension, Row, params};
 use std::collections::{BTreeSet, HashSet};
-use suggest::{path_suggestions, symbol_suggestions};
 
 /// Close spellings offered for a target that matched nothing.
 pub const MAX_SUGGESTIONS: usize = 3;
@@ -39,7 +37,7 @@ pub const MAX_DEFINITIONS: usize = 64;
 pub const MAX_SCANNED_DEFINITIONS: usize = 4_096;
 /// The codes of kinds that share a name with a declaration without being one:
 /// members, and the headings, keys and items of documents and data files.
-const LESSER_KINDS: &str = "(14, 16, 17, 21, 22)";
+pub(super) const LESSER_KINDS: &str = "(14, 16, 17, 21, 22)";
 /// The codes of [`SymbolKind::is_member`] kinds, as a SQL list.
 pub(crate) const MEMBER_KINDS: &str = "(21, 22)";
 
@@ -304,11 +302,12 @@ pub(crate) fn file_by_path(snapshot: &ReadSnapshot<'_>, path: &str) -> Result<Op
 }
 
 /// `s.*` then the file columns, joined with the symbol's vocab name.
-const SYMBOL_SELECT: &str = "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line,
+pub(super) const SYMBOL_SELECT: &str =
+    "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line,
     f.id, f.path, f.key, f.lang, f.flags, f.hash
     FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file";
 
-fn symbol_row(row: &Row<'_>) -> rusqlite::Result<SymbolRef> {
+pub(super) fn symbol_row(row: &Row<'_>) -> rusqlite::Result<SymbolRef> {
     let lower: String = row.get(2)?;
     let sig: Option<String> = row.get(3)?;
     Ok(SymbolRef {
@@ -403,7 +402,7 @@ fn enclosing(snapshot: &ReadSnapshot<'_>, file: &FileRef, line: u32) -> Result<O
 }
 
 /// Give each member the declaration it stands in.
-fn attach_owners(snapshot: &ReadSnapshot<'_>, symbols: &mut [SymbolRef]) -> Result<()> {
+pub(super) fn attach_owners(snapshot: &ReadSnapshot<'_>, symbols: &mut [SymbolRef]) -> Result<()> {
     let mut select = snapshot.connection().prepare_cached(
         "SELECT v.tok, p.sig, p.line, p.end_line FROM sym s JOIN sym p ON p.id = s.parent
          JOIN vocab v ON v.id = p.name WHERE s.id=?1",

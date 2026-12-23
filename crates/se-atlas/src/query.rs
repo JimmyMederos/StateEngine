@@ -23,6 +23,7 @@ mod intra;
 pub(crate) mod made;
 pub mod map;
 pub mod outline;
+mod pick;
 mod reexports;
 pub mod refs;
 pub mod target;
