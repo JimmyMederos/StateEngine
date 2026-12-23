@@ -476,130 +476,179 @@ fn shutdown_ready_coordinator(
     })
 }
 
-#[test]
-fn symlink_codex_takeover_probes_once_without_reprobing_after_stop() -> Check {
-    let mut fixture = setup_live_codex_fixture()?;
-    let (link, probes, server) = write_counting_codex_symlink(&fixture.f.home, 1)?;
-    fixture.cfg.providers.codex.command = Some(link.display().to_string());
-    let plan = plan_force_launch(&fixture.f, &fixture.cfg, "takeover-symlink-once")?;
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let (host, listener, coordinator) = build_ready_coordinator(
-        &rt,
-        &fixture.f,
-        &fixture.cfg,
-        fixture.binding,
-        fixture.source,
-        fixture.pin,
-        coordinator_options()?,
-    )?;
-
-    let deadline = Deadline::new(Duration::from_secs(25), Arc::new(AtomicBool::new(false)))?;
-    // Successor enters ensure_codex_server (which exits 1 on our fake binary),
-    // proving takeover progressed past qualification without running a second
-    // `--version` probe after retiring the original session.
-    let _outcome = rt.block_on(coordinator.launch(plan, fixture.f.owner_project(), &deadline));
-
-    let probe_lines = fs::read_to_string(&probes).unwrap_or_default();
-    let probe_count = probe_lines.lines().count();
-    let server_started = fs::read_to_string(&server).unwrap_or_default();
-    let metadata_gone = !fixture.metadata.try_exists()?;
-
-    shutdown_ready_coordinator(&rt, host, listener, coordinator)?;
-
+fn run_with_private_codex_home(test_name: &str, body: impl FnOnce() -> Check) -> Check {
+    const CHILD_ENV: &str = "SE_TAKEOVER_BUDGET_CODEX_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return body();
+    }
+    let codex_home = std::env::temp_dir().join(format!(
+        "se-takeover-codex-{}-{}-{test_name}",
+        std::process::id(),
+        serial(),
+    ));
+    fs::create_dir_all(&codex_home)?;
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o700))?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test_name, "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .env("CODEX_HOME", &codex_home)
+        .output();
+    let cleanup = fs::remove_dir_all(&codex_home);
+    let output = output?;
+    cleanup?;
     require(
-        metadata_gone,
-        "original live session should have been retired after positive preflight qualification",
-    )?;
-    require(
-        server_started.contains("server"),
+        output.status.success(),
         format!(
-            "successor should have reached Codex server startup; server.log={server_started:?}"
-        ),
-    )?;
-    require(
-        probe_count == 1,
-        format!(
-            "expected exactly 1 version probe across takeover, saw {probe_count}: {probe_lines:?}"
+            "isolated CODEX_HOME child `{test_name}` failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         ),
     )
 }
 
 #[test]
+fn symlink_codex_takeover_probes_once_without_reprobing_after_stop() -> Check {
+    run_with_private_codex_home(
+        "symlink_codex_takeover_probes_once_without_reprobing_after_stop",
+        || {
+            let mut fixture = setup_live_codex_fixture()?;
+            let (link, probes, server) = write_counting_codex_symlink(&fixture.f.home, 1)?;
+            fixture.cfg.providers.codex.command = Some(link.display().to_string());
+            let plan = plan_force_launch(&fixture.f, &fixture.cfg, "takeover-symlink-once")?;
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            let (host, listener, coordinator) = build_ready_coordinator(
+                &rt,
+                &fixture.f,
+                &fixture.cfg,
+                fixture.binding,
+                fixture.source,
+                fixture.pin,
+                coordinator_options()?,
+            )?;
+
+            let deadline =
+                Deadline::new(Duration::from_secs(25), Arc::new(AtomicBool::new(false)))?;
+            // Successor enters ensure_codex_server (which exits 1 on our fake binary),
+            // proving takeover progressed past qualification without running a second
+            // `--version` probe after retiring the original session.
+            let outcome =
+                rt.block_on(coordinator.launch(plan, fixture.f.owner_project(), &deadline));
+
+            let probe_lines = fs::read_to_string(&probes).unwrap_or_default();
+            let probe_count = probe_lines.lines().count();
+            let server_started = fs::read_to_string(&server).unwrap_or_default();
+            let metadata_gone = !fixture.metadata.try_exists()?;
+
+            shutdown_ready_coordinator(&rt, host, listener, coordinator)?;
+
+            require(
+                metadata_gone,
+                format!(
+                    "original live session should have been retired after positive preflight qualification; outcome={outcome:?}"
+                ),
+            )?;
+            require(
+                server_started.contains("server"),
+                format!(
+                    "successor should have reached Codex server startup; server.log={server_started:?}; outcome={outcome:?}"
+                ),
+            )?;
+            require(
+                probe_count == 1,
+                format!(
+                    "expected exactly 1 version probe across takeover, saw {probe_count}: {probe_lines:?}; outcome={outcome:?}"
+                ),
+            )
+        },
+    )
+}
+
+#[test]
 fn native_elf_symlink_takeover_reuses_cached_alias_image_and_probes_once() -> Check {
-    let mut fixture = setup_live_codex_fixture()?;
-    let (link, probes, server) = compile_counting_codex_elf_symlink(&fixture.f.home)?;
-    fixture.cfg.providers.codex.command = Some(link.display().to_string());
-    let idle = seed_idle_codex_agent(&fixture.f)?;
-    let plan_warm =
-        plan_launch_for_agent(&fixture.f, &idle, &fixture.cfg, "takeover-elf-warm", false)?;
-    let plan_takeover = plan_force_launch(&fixture.f, &fixture.cfg, "takeover-elf-second")?;
+    run_with_private_codex_home(
+        "native_elf_symlink_takeover_reuses_cached_alias_image_and_probes_once",
+        || {
+            let mut fixture = setup_live_codex_fixture()?;
+            let (link, probes, server) = compile_counting_codex_elf_symlink(&fixture.f.home)?;
+            fixture.cfg.providers.codex.command = Some(link.display().to_string());
+            let idle = seed_idle_codex_agent(&fixture.f)?;
+            let plan_warm =
+                plan_launch_for_agent(&fixture.f, &idle, &fixture.cfg, "takeover-elf-warm", false)?;
+            let plan_takeover = plan_force_launch(&fixture.f, &fixture.cfg, "takeover-elf-second")?;
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let (host, listener, coordinator) = build_ready_coordinator(
-        &rt,
-        &fixture.f,
-        &fixture.cfg,
-        fixture.binding,
-        fixture.source,
-        fixture.pin,
-        coordinator_options()?,
-    )?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            let (host, listener, coordinator) = build_ready_coordinator(
+                &rt,
+                &fixture.f,
+                &fixture.cfg,
+                fixture.binding,
+                fixture.source,
+                fixture.pin,
+                coordinator_options()?,
+            )?;
 
-    // Warm pass on the idle agent: probes link + canonical ELF target (caching
-    // the target's ExecutableStamp in CodexHarness).
-    let warm_deadline = Deadline::new(Duration::from_secs(25), Arc::new(AtomicBool::new(false)))?;
-    let _warm =
-        rt.block_on(coordinator.launch(plan_warm, fixture.f.owner_project(), &warm_deadline));
-    let warm_probes = fs::read_to_string(&probes).unwrap_or_default();
-    require(
-        warm_probes.lines().count() == 2,
-        format!(
-            "cold symlink-to-ELF launch should probe link + canonical image, got: {warm_probes:?}"
-        ),
-    )?;
+            // Warm pass on the idle agent: probes link + canonical ELF target (caching
+            // the target's ExecutableStamp in CodexHarness).
+            let warm_deadline =
+                Deadline::new(Duration::from_secs(25), Arc::new(AtomicBool::new(false)))?;
+            let warm = rt.block_on(coordinator.launch(
+                plan_warm,
+                fixture.f.owner_project(),
+                &warm_deadline,
+            ));
+            let warm_probes = fs::read_to_string(&probes).unwrap_or_default();
+            require(
+                warm_probes.lines().count() == 2,
+                format!(
+                    "cold symlink-to-ELF launch should probe link + canonical image, got: {warm_probes:?}; warm={warm:?}"
+                ),
+            )?;
 
-    // Clear logs and run takeover on the live agent: preflight probes the symlink
-    // once, alias_parent hits the cached target ExecutableStamp, and successor
-    // startup reuses preflight with 0 post-stop probes.
-    fs::write(&probes, "")?;
-    fs::write(&server, "")?;
-    let takeover_deadline =
-        Deadline::new(Duration::from_secs(25), Arc::new(AtomicBool::new(false)))?;
-    let _second = rt.block_on(coordinator.launch(
-        plan_takeover,
-        fixture.f.owner_project(),
-        &takeover_deadline,
-    ));
+            // Clear logs and run takeover on the live agent: preflight probes the symlink
+            // once, alias_parent hits the cached target ExecutableStamp, and successor
+            // startup reuses preflight with 0 post-stop probes.
+            fs::write(&probes, "")?;
+            fs::write(&server, "")?;
+            let takeover_deadline =
+                Deadline::new(Duration::from_secs(25), Arc::new(AtomicBool::new(false)))?;
+            let second = rt.block_on(coordinator.launch(
+                plan_takeover,
+                fixture.f.owner_project(),
+                &takeover_deadline,
+            ));
 
-    let second_probes = fs::read_to_string(&probes).unwrap_or_default();
-    let second_count = second_probes.lines().count();
-    let server_started = fs::read_to_string(&server).unwrap_or_default();
-    let metadata_gone = !fixture.metadata.try_exists()?;
+            let second_probes = fs::read_to_string(&probes).unwrap_or_default();
+            let second_count = second_probes.lines().count();
+            let server_started = fs::read_to_string(&server).unwrap_or_default();
+            let metadata_gone = !fixture.metadata.try_exists()?;
 
-    shutdown_ready_coordinator(&rt, host, listener, coordinator)?;
+            shutdown_ready_coordinator(&rt, host, listener, coordinator)?;
 
-    require(
-        metadata_gone,
-        "live session should have been retired during takeover",
-    )?;
-    require(
-        server_started.contains("server"),
-        format!(
-            "successor should have reached Codex server startup; server.log={server_started:?}"
-        ),
-    )?;
-    require(
-        second_count == 1,
-        format!(
-            "expected exactly 1 version probe on warm symlink-to-ELF takeover, saw {second_count}: {second_probes:?}"
-        ),
+            require(
+                metadata_gone,
+                format!("live session should have been retired during takeover; second={second:?}"),
+            )?;
+            require(
+                server_started.contains("server"),
+                format!(
+                    "successor should have reached Codex server startup; server.log={server_started:?}; second={second:?}"
+                ),
+            )?;
+            require(
+                second_count == 1,
+                format!(
+                    "expected exactly 1 version probe on warm symlink-to-ELF takeover, saw {second_count}: {second_probes:?}; second={second:?}"
+                ),
+            )
+        },
     )
 }
 
