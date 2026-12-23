@@ -5,9 +5,8 @@
 //! - Open background tools survive autonomous flushes and errored prompts so
 //!   late `tool_call_update` frames during a subsequent prompt succeed cleanly
 //!   without fabricating `cancelled`, while unknown IDs still fail closed.
-//! - Autonomous updates wake the owner once on arrival (idle capture visibility)
-//!   and 1 MiB autonomous messages with JSON-expanding characters split cleanly
-//!   inside `Body::MAX_BYTES`.
+//! - Idle autonomous updates wake the owner once on arrival (idle capture
+//!   visibility).
 #![cfg(feature = "listener")]
 
 use se_config::config_policy::Approval;

@@ -1,31 +1,92 @@
 //! Resume history comparison for ACP `session/load`.
 //!
-//! Preserves segment boundaries between consecutive same-role messages (e.g.
-//! assistant text chunks separated by tool calls) so providers that insert or
-//! drop whitespace or normalize CRLF/LF on replay still match honestly while
-//! any altered, truncated, or invented conversation text is refused.
+//! Models expected conversation history as distinct user exchanges rather than
+//! merging consecutive prompts across recorded errors, so rolled-back failed
+//! prompts, retained errored prompts, divergent prompt echoes, partial replies,
+//! and post-answer autonomous segments all match honestly while any lost
+//! successful exchange or forged conversation text is refused.
 use super::CapturedMessage;
+use std::{borrow::Cow, collections::HashSet};
 
-pub(crate) struct ExpectedTurn {
-    pub role: String,
-    pub segments: Vec<String>,
-    /// Optional trailing assistant segments recorded from autonomous post-answer
-    /// updates or aborted prompt streams that the provider may either replay
-    /// after `segments` or omit on `session/load`.
-    pub optional_assistant_tail: Vec<String>,
-    /// True when this user exchange ended in a recorded `session/prompt` error,
-    /// so the provider may either have retained or rolled back this exchange.
-    pub errored: bool,
-    /// Exact untruncated echoed prompt recorded alongside an echo divergence
-    /// note, accepted in addition to the original user input on replay.
-    pub alternate_user: Option<String>,
+#[derive(Debug, Clone)]
+pub(crate) struct ExpectedHistory {
+    /// Committed assistant text recorded before any user prompt.
+    leading_assistant: Vec<String>,
+    /// Autonomous assistant text recorded before any user prompt.
+    leading_autonomous: Vec<String>,
+    /// Distinct user exchanges in chronological order (never merged across
+    /// consecutive prompts).
+    exchanges: Vec<ExpectedExchange>,
 }
 
-impl ExpectedTurn {
-    fn is_optional_only(&self) -> bool {
-        self.role == "assistant"
-            && self.segments.is_empty()
-            && !self.optional_assistant_tail.is_empty()
+#[derive(Debug, Clone)]
+struct ExpectedExchange {
+    user: String,
+    /// Exact untruncated echoed prompt recorded alongside an echo divergence
+    /// note, accepted in addition to `user` strictly for this exchange.
+    alternate_user: Option<String>,
+    /// True when this exchange ended in a recorded `session/prompt` error, so
+    /// the provider may have retained or rolled back its user and partial text.
+    errored: bool,
+    /// Committed assistant segments for a non-errored exchange (empty if `errored`).
+    assistant_required: Vec<String>,
+    /// Partial assistant segments captured before `prompt_error`; kept as a
+    /// prefix or omitted independently of `autonomous_after`.
+    assistant_partial: Vec<String>,
+    /// Autonomous assistant text segments recorded after this exchange; each
+    /// segment may be replayed or omitted in order.
+    autonomous_after: Vec<String>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SanitizeMode {
+    None,
+    Text,
+    Line,
+}
+
+enum StepKind<'a> {
+    User {
+        primary: &'a str,
+        alternate: Option<&'a str>,
+    },
+    Assistant {
+        text: &'a str,
+        sanitize: bool,
+    },
+}
+
+struct Step<'a> {
+    kind: StepKind<'a>,
+    skip_to: Option<usize>,
+}
+
+impl<'a> Step<'a> {
+    fn role(&self) -> &'static str {
+        match self.kind {
+            StepKind::User { .. } => "user",
+            StepKind::Assistant { .. } => "assistant",
+        }
+    }
+
+    fn candidates(&self) -> [Option<(&'a str, SanitizeMode)>; 2] {
+        match self.kind {
+            StepKind::User { primary, alternate } => [
+                Some((primary, SanitizeMode::None)),
+                alternate.map(|alt| (alt, SanitizeMode::Line)),
+            ],
+            StepKind::Assistant { text, sanitize } => [
+                Some((
+                    text,
+                    if sanitize {
+                        SanitizeMode::Text
+                    } else {
+                        SanitizeMode::None
+                    },
+                )),
+                None,
+            ],
+        }
     }
 }
 
@@ -45,148 +106,316 @@ pub(crate) fn append(messages: &mut Vec<CapturedMessage>, role: &str, text: &str
     }
 }
 
-pub(crate) fn normalize_expected(messages: Vec<CapturedMessage>) -> Vec<ExpectedTurn> {
-    let mut result: Vec<ExpectedTurn> = Vec::new();
+pub(crate) fn normalize_expected(messages: Vec<CapturedMessage>) -> ExpectedHistory {
+    let mut history = ExpectedHistory {
+        leading_assistant: Vec::new(),
+        leading_autonomous: Vec::new(),
+        exchanges: Vec::new(),
+    };
     for message in messages {
         match message.role.as_str() {
             "prompt_error" => {
-                if let Some(user_idx) = result.iter().rposition(|t| t.role == "user") {
-                    result[user_idx].errored = true;
-                    for turn in &mut result[user_idx + 1..] {
-                        if turn.role == "assistant" && !turn.segments.is_empty() {
-                            let mut moved = std::mem::take(&mut turn.segments);
-                            moved.append(&mut turn.optional_assistant_tail);
-                            turn.optional_assistant_tail = moved;
-                        }
+                if let Some(ex) = history.exchanges.last_mut() {
+                    ex.errored = true;
+                    if !ex.assistant_required.is_empty() {
+                        let mut moved = std::mem::take(&mut ex.assistant_required);
+                        moved.append(&mut ex.assistant_partial);
+                        ex.assistant_partial = moved;
                     }
                 }
-                continue;
             }
             "echo_alternate" => {
                 let normalized = normalize_newlines(&message.text);
                 let trimmed = normalized.trim();
                 if !trimmed.is_empty()
-                    && let Some(user) = result.iter_mut().rev().find(|t| t.role == "user")
+                    && let Some(ex) = history.exchanges.last_mut()
                 {
-                    user.alternate_user = Some(trimmed.to_owned());
+                    ex.alternate_user = Some(trimmed.to_owned());
                 }
-                continue;
             }
             "autonomous" => {
                 let normalized = normalize_newlines(&message.text);
                 let trimmed = normalized.trim();
-                if trimmed.is_empty() {
-                    continue;
+                if !trimmed.is_empty() {
+                    if let Some(ex) = history.exchanges.last_mut() {
+                        ex.autonomous_after.push(trimmed.to_owned());
+                    } else {
+                        history.leading_autonomous.push(trimmed.to_owned());
+                    }
                 }
-                if let Some(last) = result.last_mut()
-                    && last.role == "assistant"
-                {
-                    last.optional_assistant_tail.push(trimmed.to_owned());
-                } else {
-                    result.push(ExpectedTurn {
-                        role: "assistant".into(),
-                        segments: Vec::new(),
-                        optional_assistant_tail: vec![trimmed.to_owned()],
-                        errored: false,
+            }
+            "user" => {
+                let normalized = normalize_newlines(&message.text);
+                let trimmed = normalized.trim();
+                if !trimmed.is_empty() {
+                    history.exchanges.push(ExpectedExchange {
+                        user: trimmed.to_owned(),
                         alternate_user: None,
+                        errored: false,
+                        assistant_required: Vec::new(),
+                        assistant_partial: Vec::new(),
+                        autonomous_after: Vec::new(),
                     });
                 }
-                continue;
+            }
+            "assistant" => {
+                let normalized = normalize_newlines(&message.text);
+                let trimmed = normalized.trim();
+                if !trimmed.is_empty() {
+                    if let Some(ex) = history.exchanges.last_mut() {
+                        if ex.errored {
+                            ex.assistant_partial.push(trimmed.to_owned());
+                        } else {
+                            ex.assistant_required.push(trimmed.to_owned());
+                        }
+                    } else {
+                        history.leading_assistant.push(trimmed.to_owned());
+                    }
+                }
             }
             _ => {}
         }
-        let normalized = normalize_newlines(&message.text);
-        let trimmed = normalized.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(last) = result.last_mut()
-            && last.role == message.role
-        {
-            last.segments.push(trimmed.to_owned());
-        } else {
-            result.push(ExpectedTurn {
-                role: message.role,
-                segments: vec![trimmed.to_owned()],
-                optional_assistant_tail: Vec::new(),
-                errored: false,
-                alternate_user: None,
-            });
-        }
     }
-    result
+    history
 }
 
-/// A loaded conversation must end with the latest captured exchange: the last
-/// user message and every reply after it, in order and with nothing after it.
-/// Roles must match exactly; line endings are normalized (`\r\n`/`\r` -> `\n`)
-/// and consecutive committed segments of the same role (such as assistant text
-/// split across tool calls) may be separated by arbitrary whitespace in the
-/// provider's replay. Trailing autonomous updates recorded after the last
-/// prompt are accepted whether replayed or omitted, and a trailing errored
-/// prompt may either appear in replay or have been rolled back by the provider.
-pub(crate) fn same_history(expected: &[ExpectedTurn], replay: &[CapturedMessage]) -> bool {
+/// A loaded conversation must end with the last non-errored captured exchange
+/// (if one exists) plus any valid retained subset of subsequent errored
+/// exchanges and autonomous updates, with nothing invented after it. Roles must
+/// match exactly; line endings are normalized (`\r\n`/`\r` -> `\n`), and
+/// consecutive segments of the same role may be separated by arbitrary
+/// whitespace in the provider's replay.
+pub(crate) fn same_history(expected: &ExpectedHistory, replay: &[CapturedMessage]) -> bool {
     let replay = collapse_replay(replay);
-    same_history_collapsed(expected, &replay)
-}
+    let Some(anchor_idx) = expected.exchanges.iter().rposition(|ex| !ex.errored) else {
+        return match_without_anchor(expected, &replay);
+    };
 
-fn same_history_collapsed(expected: &[ExpectedTurn], replay: &[CapturedMessage]) -> bool {
-    let latest = expected.iter().rposition(|message| message.role == "user");
-    // Nothing the user said was captured, so the replay must not invent any.
-    if latest.is_none() && replay.iter().any(|message| message.role == "user") {
-        return false;
-    }
-    let tail = &expected[latest.unwrap_or(0)..];
-    if matches_tail(tail, replay) {
-        return true;
-    }
-    // If the latest exchange ended in a recorded prompt error, the provider may
-    // have rolled it back rather than persisting it; verify the prior exchange.
-    if let Some(idx) = latest
-        && expected[idx].errored
-    {
-        return same_history_collapsed(&expected[..idx], replay);
-    }
-    false
-}
-
-fn matches_tail(tail: &[ExpectedTurn], replay: &[CapturedMessage]) -> bool {
-    if matches_exact_tail(tail, replay) {
-        return true;
-    }
-    // A trailing assistant turn that consists solely of optional autonomous or
-    // aborted-stream segments may be omitted completely by the provider.
-    if tail.last().is_some_and(ExpectedTurn::is_optional_only) {
-        return matches_tail(&tail[..tail.len() - 1], replay);
-    }
-    false
-}
-
-fn matches_exact_tail(tail: &[ExpectedTurn], replay: &[CapturedMessage]) -> bool {
-    replay.len() >= tail.len()
-        && replay[replay.len() - tail.len()..]
-            .iter()
-            .zip(tail)
-            .all(|(seen, wanted)| matches_turn(seen, wanted))
-}
-
-fn matches_turn(seen: &CapturedMessage, wanted: &ExpectedTurn) -> bool {
-    if seen.role != wanted.role {
-        return false;
-    }
-    if matches_segments_with_optional(
-        &seen.text,
-        &wanted.segments,
-        &wanted.optional_assistant_tail,
+    // Fast path: replay ends cleanly at the anchor exchange (and any trailing
+    // errored exchanges or autonomous segments after it).
+    if match_suffix_from_user(
+        &compile_exchanges(&expected.exchanges[anchor_idx..]),
+        &replay,
     ) {
         return true;
     }
-    if wanted.role == "user"
-        && let Some(alt) = wanted.alternate_user.as_deref()
+
+    // Fallback: preceding exchanges that emitted no required assistant text
+    // (such as an errored user prompt or a tool-only turn) may have fused into
+    // the same collapsed `"user"` message immediately before the anchor prompt.
+    let mut first_start = anchor_idx;
+    while first_start > 0
+        && expected.exchanges[first_start - 1]
+            .assistant_required
+            .is_empty()
     {
-        return se_types::terminal::line(&seen.text).trim() == alt;
+        first_start -= 1;
+    }
+    for start in (first_start..anchor_idx).rev() {
+        // An errored exchange is already optional inside any earlier window, so
+        // only compile boundaries at `first_start` or right after a non-errored
+        // tool-only turn.
+        if start > first_start && expected.exchanges[start - 1].errored {
+            continue;
+        }
+        if match_suffix_from_user(&compile_exchanges(&expected.exchanges[start..]), &replay) {
+            return true;
+        }
     }
     false
+}
+
+fn match_without_anchor(expected: &ExpectedHistory, replay: &[CapturedMessage]) -> bool {
+    if expected.exchanges.is_empty()
+        && expected.leading_assistant.is_empty()
+        && expected.leading_autonomous.is_empty()
+    {
+        return !replay.iter().any(|m| m.role == "user");
+    }
+    if expected.exchanges.is_empty() && replay.iter().any(|m| m.role == "user") {
+        return false;
+    }
+    let mut steps = Vec::new();
+    for seg in &expected.leading_assistant {
+        steps.push(Step {
+            kind: StepKind::Assistant {
+                text: seg.as_str(),
+                sanitize: false,
+            },
+            skip_to: None,
+        });
+    }
+    for seg in &expected.leading_autonomous {
+        let next = steps.len() + 1;
+        steps.push(Step {
+            kind: StepKind::Assistant {
+                text: seg.as_str(),
+                sanitize: true,
+            },
+            skip_to: Some(next),
+        });
+    }
+    push_exchange_steps(&mut steps, &expected.exchanges);
+    matches_from(&steps, replay, 0)
+}
+
+fn match_suffix_from_user(steps: &[Step<'_>], replay: &[CapturedMessage]) -> bool {
+    for msg_idx in (0..replay.len()).rev() {
+        if replay[msg_idx].role == "user" && matches_from(steps, replay, msg_idx) {
+            return true;
+        }
+    }
+    false
+}
+
+fn compile_exchanges<'a>(exchanges: &'a [ExpectedExchange]) -> Vec<Step<'a>> {
+    let mut steps = Vec::new();
+    push_exchange_steps(&mut steps, exchanges);
+    steps
+}
+
+fn push_exchange_steps<'a>(steps: &mut Vec<Step<'a>>, exchanges: &'a [ExpectedExchange]) {
+    for ex in exchanges {
+        if ex.errored {
+            let after_core = steps.len() + 1 + ex.assistant_partial.len();
+            steps.push(Step {
+                kind: StepKind::User {
+                    primary: ex.user.as_str(),
+                    alternate: ex.alternate_user.as_deref(),
+                },
+                skip_to: Some(after_core),
+            });
+            for seg in &ex.assistant_partial {
+                steps.push(Step {
+                    kind: StepKind::Assistant {
+                        text: seg.as_str(),
+                        sanitize: false,
+                    },
+                    skip_to: Some(after_core),
+                });
+            }
+        } else {
+            steps.push(Step {
+                kind: StepKind::User {
+                    primary: ex.user.as_str(),
+                    alternate: ex.alternate_user.as_deref(),
+                },
+                skip_to: None,
+            });
+            for seg in &ex.assistant_required {
+                steps.push(Step {
+                    kind: StepKind::Assistant {
+                        text: seg.as_str(),
+                        sanitize: false,
+                    },
+                    skip_to: None,
+                });
+            }
+        }
+        for seg in &ex.autonomous_after {
+            let next = steps.len() + 1;
+            steps.push(Step {
+                kind: StepKind::Assistant {
+                    text: seg.as_str(),
+                    sanitize: true,
+                },
+                skip_to: Some(next),
+            });
+        }
+    }
+}
+
+fn matches_from(steps: &[Step<'_>], replay: &[CapturedMessage], start_msg: usize) -> bool {
+    let mut stack = Vec::with_capacity(steps.len().saturating_add(1));
+    let mut visited = HashSet::new();
+    let initial = (0usize, start_msg, 0usize);
+    visited.insert(initial);
+    stack.push(initial);
+
+    while let Some((step_idx, msg_idx, byte_off)) = stack.pop() {
+        if step_idx == steps.len() {
+            if msg_idx == replay.len() && byte_off == 0 {
+                return true;
+            }
+            continue;
+        }
+        let Some(step) = steps.get(step_idx) else {
+            continue;
+        };
+        if let Some(skip_to) = step.skip_to {
+            let next = (skip_to, msg_idx, byte_off);
+            if visited.insert(next) {
+                stack.push(next);
+            }
+        }
+        let Some(msg) = replay.get(msg_idx) else {
+            continue;
+        };
+        if msg.role != step.role() {
+            continue;
+        }
+        let start_off = if byte_off == 0 {
+            skip_ws_offset(&msg.text, 0)
+        } else {
+            byte_off
+        };
+        let Some(rest) = msg.text.get(start_off..) else {
+            continue;
+        };
+        for (target, mode) in step.candidates().into_iter().flatten() {
+            if let Some(after) = strip_sanitized_prefix(rest, target, mode) {
+                let consumed = rest.len() - after.len();
+                let (next_msg, next_off) = advance_cursor(replay, msg_idx, start_off + consumed);
+                let next = (step_idx + 1, next_msg, next_off);
+                if visited.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn skip_ws_offset(text: &str, byte_off: usize) -> usize {
+    let Some(tail) = text.get(byte_off..) else {
+        return text.len();
+    };
+    text.len() - tail.trim_start().len()
+}
+
+fn advance_cursor(replay: &[CapturedMessage], msg_idx: usize, new_off: usize) -> (usize, usize) {
+    let Some(msg) = replay.get(msg_idx) else {
+        return (replay.len(), 0);
+    };
+    let next_off = skip_ws_offset(&msg.text, new_off);
+    if next_off >= msg.text.len() {
+        (msg_idx + 1, 0)
+    } else {
+        (msg_idx, next_off)
+    }
+}
+
+fn strip_sanitized_prefix<'a>(rest: &'a str, target: &str, mode: SanitizeMode) -> Option<&'a str> {
+    if let Some(after) = rest.strip_prefix(target) {
+        return Some(after);
+    }
+    if mode == SanitizeMode::None {
+        return None;
+    }
+    let mut rem = target;
+    for (idx, ch) in rest.char_indices() {
+        if rem.is_empty() {
+            return rest.get(idx..);
+        }
+        let slice = rest.get(idx..idx + ch.len_utf8())?;
+        let escaped = match mode {
+            SanitizeMode::None => Cow::Borrowed(slice),
+            SanitizeMode::Text => se_types::terminal::text(slice),
+            SanitizeMode::Line => se_types::terminal::line(slice),
+        };
+        rem = rem.strip_prefix(escaped.as_ref())?;
+    }
+    rem.is_empty().then_some("")
 }
 
 fn collapse_replay(replay: &[CapturedMessage]) -> Vec<CapturedMessage> {
@@ -229,41 +458,6 @@ fn normalize_newlines(text: &str) -> String {
     out
 }
 
-fn matches_segments_with_optional(seen: &str, required: &[String], optional: &[String]) -> bool {
-    let mut rest = seen.trim();
-    for segment in required {
-        rest = rest.trim_start();
-        let Some(after) = rest.strip_prefix(segment.as_str()) else {
-            return false;
-        };
-        rest = after;
-    }
-    if rest.trim().is_empty() {
-        return !required.is_empty();
-    }
-    if optional.is_empty() {
-        return false;
-    }
-    matches_optional_prefix(rest, optional)
-        || matches_optional_prefix(&se_types::terminal::text(rest), optional)
-}
-
-fn matches_optional_prefix(mut rest: &str, optional: &[String]) -> bool {
-    let mut matched_any = false;
-    for segment in optional {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            return matched_any;
-        }
-        let Some(after) = rest.strip_prefix(segment.as_str()) else {
-            return false;
-        };
-        matched_any = true;
-        rest = after;
-    }
-    matched_any && rest.trim().is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,113 +468,192 @@ mod tests {
             text: text.into(),
         }
     }
+    fn u(text: &str) -> CapturedMessage {
+        msg("user", text)
+    }
+    fn a(text: &str) -> CapturedMessage {
+        msg("assistant", text)
+    }
+    fn auto(text: &str) -> CapturedMessage {
+        msg("autonomous", text)
+    }
+    fn err() -> CapturedMessage {
+        msg("prompt_error", "")
+    }
+    fn echo(text: &str) -> CapturedMessage {
+        msg("echo_alternate", text)
+    }
 
     #[test]
     fn trailing_autonomous_text_matches_replayed_or_omitted_but_refuses_forged() {
-        let expected = normalize_expected(vec![
-            msg("user", "Build project"),
-            msg("assistant", "Initial answer"),
-            msg("autonomous", "Background build finished"),
-        ]);
-        assert!(same_history(
-            &expected,
-            &[
-                msg("user", "Build project"),
-                msg("assistant", "Initial answer"),
-                msg("assistant", "Background build finished"),
-            ]
-        ));
-        assert!(same_history(
-            &expected,
-            &[
-                msg("user", "Build project"),
-                msg("assistant", "Initial answer\nBackground build finished"),
-            ]
-        ));
-        assert!(same_history(
-            &expected,
-            &[
-                msg("user", "Build project"),
-                msg("assistant", "Initial answer"),
-            ]
-        ));
-        assert!(!same_history(
-            &expected,
-            &[
-                msg("user", "Build project"),
-                msg("assistant", "Initial answer"),
-                msg("assistant", "Invented text"),
-            ]
-        ));
+        let exp = normalize_expected(vec![u("Build"), a("Init"), auto("Bg done")]);
+        assert!(same_history(&exp, &[u("Build"), a("Init"), a("Bg done")]));
+        assert!(same_history(&exp, &[u("Build"), a("Init\nBg done")]));
+        assert!(same_history(&exp, &[u("Build"), a("Init")]));
+        assert!(!same_history(&exp, &[u("Build"), a("Init"), a("Invented")]));
     }
 
     #[test]
     fn errored_turn_accepts_kept_partial_omitted_partial_or_rolled_back_history() {
-        let expected = normalize_expected(vec![
-            msg("user", "First"),
-            msg("assistant", "Done"),
-            msg("user", "Second"),
-            msg("assistant", "Partial stream"),
-            msg("prompt_error", ""),
+        let exp = normalize_expected(vec![
+            u("First"),
+            a("Done"),
+            u("Second"),
+            a("Partial stream"),
+            err(),
         ]);
-        // Provider kept full errored turn + partial stream
         assert!(same_history(
-            &expected,
-            &[
-                msg("user", "First"),
-                msg("assistant", "Done"),
-                msg("user", "Second"),
-                msg("assistant", "Partial stream"),
-            ]
+            &exp,
+            &[u("First"), a("Done"), u("Second"), a("Partial stream")]
         ));
-        // Provider kept errored prompt but dropped partial stream
-        assert!(same_history(
-            &expected,
-            &[
-                msg("user", "First"),
-                msg("assistant", "Done"),
-                msg("user", "Second"),
-            ]
-        ));
-        // Provider rolled back errored prompt entirely
-        assert!(same_history(
-            &expected,
-            &[msg("user", "First"), msg("assistant", "Done")]
-        ));
-        // Forged replay still refused
+        assert!(same_history(&exp, &[u("First"), a("Done"), u("Second")]));
+        assert!(same_history(&exp, &[u("First"), a("Done")]));
         assert!(!same_history(
-            &expected,
-            &[
-                msg("user", "First"),
-                msg("assistant", "Done"),
-                msg("user", "Second"),
-                msg("assistant", "Forged"),
-            ]
+            &exp,
+            &[u("First"), a("Done"), u("Second"), a("Forged")]
         ));
-        assert!(!same_history(
-            &expected,
-            &[msg("user", "First"), msg("assistant", "Corrupted")]
-        ));
+        assert!(!same_history(&exp, &[u("First"), a("Corrupted")]));
     }
 
     #[test]
     fn divergent_echo_alternate_matches_exact_echo_or_original() {
-        let expected = normalize_expected(vec![
-            msg("user", "Fix bug"),
-            msg("echo_alternate", "Fix bug [expanded]"),
-            msg("assistant", "Fixed"),
+        let exp = normalize_expected(vec![u("Fix bug"), echo("Fix bug [expanded]"), a("Fixed")]);
+        assert!(same_history(&exp, &[u("Fix bug"), a("Fixed")]));
+        assert!(same_history(&exp, &[u("Fix bug [expanded]"), a("Fixed")]));
+        assert!(!same_history(&exp, &[u("Different"), a("Fixed")]));
+    }
+
+    #[test]
+    fn errored_prompt_before_successful_prompt_accepts_rollback_or_keep_and_refuses_loss() {
+        let exp = normalize_expected(vec![u("u1"), a("a1"), u("u2"), err(), u("u3"), a("a3")]);
+        // Rolled back failed u2
+        assert!(same_history(&exp, &[u("u1"), a("a1"), u("u3"), a("a3")]));
+        // Kept failed u2 with no assistant output (fused with u3)
+        assert!(same_history(
+            &exp,
+            &[u("u1"), a("a1"), u("u2"), u("u3"), a("a3")]
+        ));
+        assert!(same_history(
+            &exp,
+            &[u("u1"), a("a1"), u("u2\nu3"), a("a3")]
+        ));
+        // Lost successful u3/a3 -> refuse
+        assert!(!same_history(&exp, &[u("u1"), a("a1")]));
+        // Forged prefix before u3 -> refuse
+        assert!(!same_history(
+            &exp,
+            &[u("u1"), a("a1"), u("forged\nu3"), a("a3")]
+        ));
+    }
+
+    #[test]
+    fn first_prompt_errored_followed_by_successful_prompt_refuses_empty_replay() {
+        let exp = normalize_expected(vec![u("u1"), err(), u("u2"), a("a2")]);
+        assert!(!same_history(&exp, &[]));
+        assert!(!same_history(&exp, &[u("u1")]));
+        assert!(same_history(&exp, &[u("u2"), a("a2")]));
+        assert!(same_history(&exp, &[u("u1"), u("u2"), a("a2")]));
+    }
+
+    #[test]
+    fn two_consecutive_errored_prompts_allow_any_kept_subset_and_refuse_forged() {
+        let exp = normalize_expected(vec![u("u1"), a("a1"), u("u2"), err(), u("u3"), err()]);
+        assert!(same_history(&exp, &[u("u1"), a("a1")]));
+        assert!(same_history(&exp, &[u("u1"), a("a1"), u("u2")]));
+        assert!(same_history(&exp, &[u("u1"), a("a1"), u("u3")]));
+        assert!(same_history(&exp, &[u("u1"), a("a1"), u("u2"), u("u3")]));
+        assert!(!same_history(&exp, &[u("u1"), a("a1"), u("forged")]));
+    }
+
+    #[test]
+    fn errored_prompt_before_divergent_echo_matches_each_prompt_independently() {
+        let exp = normalize_expected(vec![
+            u("u1"),
+            a("a1"),
+            u("u2"),
+            err(),
+            u("u3"),
+            echo("u3 [expanded]"),
+            a("a3"),
         ]);
         assert!(same_history(
-            &expected,
-            &[msg("user", "Fix bug"), msg("assistant", "Fixed")]
+            &exp,
+            &[u("u1"), a("a1"), u("u3 [expanded]"), a("a3")]
         ));
+        assert!(same_history(&exp, &[u("u1"), a("a1"), u("u3"), a("a3")]));
         assert!(same_history(
-            &expected,
-            &[msg("user", "Fix bug [expanded]"), msg("assistant", "Fixed")]
+            &exp,
+            &[u("u1"), a("a1"), u("u2\nu3 [expanded]"), a("a3")]
         ));
         assert!(!same_history(
-            &expected,
-            &[msg("user", "Different prompt"), msg("assistant", "Fixed")]
+            &exp,
+            &[u("u1"), a("a1"), u("u2\nforged"), a("a3")]
+        ));
+    }
+
+    #[test]
+    fn rolled_back_error_followed_by_autonomous_text_accepts_replayed_or_omitted() {
+        let exp = normalize_expected(vec![u("u1"), a("a1"), u("u2"), err(), auto("bg1")]);
+        assert!(same_history(&exp, &[u("u1"), a("a1"), a("bg1")]));
+        assert!(same_history(&exp, &[u("u1"), a("a1")]));
+        assert!(same_history(&exp, &[u("u1"), a("a1"), u("u2"), a("bg1")]));
+        assert!(!same_history(&exp, &[u("u1"), a("a1"), a("forged")]));
+    }
+
+    #[test]
+    fn errored_partial_reply_followed_by_autonomous_text_allows_dropping_partial_only() {
+        let exp = normalize_expected(vec![u("u1"), a("a1"), u("u2"), a("p2"), err(), auto("bg1")]);
+        // Kept u2, dropped p2, replayed bg1
+        assert!(same_history(&exp, &[u("u1"), a("a1"), u("u2"), a("bg1")]));
+        // Rolled back u2+p2, replayed bg1
+        assert!(same_history(&exp, &[u("u1"), a("a1"), a("bg1")]));
+        // Kept all
+        assert!(same_history(
+            &exp,
+            &[u("u1"), a("a1"), u("u2"), a("p2\nbg1")]
+        ));
+        // Kept u2+p2, omitted bg1
+        assert!(same_history(&exp, &[u("u1"), a("a1"), u("u2"), a("p2")]));
+        // Forged assistant after u2 -> refuse
+        assert!(!same_history(
+            &exp,
+            &[u("u1"), a("a1"), u("u2"), a("forged")]
+        ));
+        // Rolled back u2 cannot keep orphan partial p2 -> refuse
+        assert!(!same_history(&exp, &[u("u1"), a("a1"), a("p2")]));
+    }
+
+    #[test]
+    fn no_anchor_chunked_autonomous_and_many_errors_stay_honest_and_fast() {
+        let only_err = normalize_expected(vec![u("u1"), err()]);
+        assert!(same_history(&only_err, &[]));
+        assert!(same_history(&only_err, &[u("u1")]));
+        assert!(!same_history(&only_err, &[u("forged")]));
+        assert!(!same_history(&only_err, &[a("forged")]));
+
+        let leading_auto = normalize_expected(vec![auto("hello"), auto("world")]);
+        assert!(same_history(&leading_auto, &[]));
+        assert!(same_history(&leading_auto, &[a("helloworld")]));
+        assert!(same_history(&leading_auto, &[a("hello\nworld")]));
+        assert!(!same_history(&leading_auto, &[u("invented")]));
+        assert!(!same_history(&leading_auto, &[a("forged")]));
+
+        let multiline_echo = normalize_expected(vec![u("u1"), echo("line1\\nline2"), a("ok")]);
+        assert!(same_history(&multiline_echo, &[u("line1\nline2"), a("ok")]));
+
+        let mut many = vec![u("anchor"), a("done")];
+        for _ in 0..30 {
+            many.push(u("dup"));
+            many.push(err());
+        }
+        let exp = normalize_expected(many);
+        assert!(!same_history(
+            &exp,
+            &[u("anchor"), a("done"), u(&"dup ".repeat(31))]
+        ));
+        assert!(same_history(
+            &exp,
+            &[u("anchor"), a("done"), u(&"dup ".repeat(15))]
         ));
     }
 }

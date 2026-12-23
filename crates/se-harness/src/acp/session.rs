@@ -21,7 +21,7 @@ use super::{
     wire::PromptErrorState,
 };
 use crate::CallContext;
-use replay::{ExpectedTurn, append, normalize_expected, same_history};
+use replay::{ExpectedHistory, append, normalize_expected, same_history};
 use se_types::{ErrorBody, Result, SeError};
 use serde_json::{Value, json};
 pub use setup::{OpenAuth, OpenRequest};
@@ -89,7 +89,7 @@ enum OpenPhase {
     Idle,
     Opening {
         provisional_conversation: Option<String>,
-        loading: Option<Vec<ExpectedTurn>>,
+        loading: Option<ExpectedHistory>,
         auth_retry_allowed: bool,
     },
     Established {

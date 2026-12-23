@@ -7,10 +7,14 @@
 //!    late `tool_call_update completed` arrives during the next prompt -> succeeds
 //!    without fatal error and without fabricating `cancelled`.
 //! 4. 1 MiB autonomous message with JSON-expanding newlines/quotes -> captured
-//!    cleanly through `Binding::items` / host capture and `se stop` settles.
+//!    cleanly through `Binding::items` / host capture, reassembles to the exact
+//!    1 MiB payload, and `se stop` settles.
 //! 5. Resume (`session/load` replay) after trailing autonomous text -> succeeds
 //!    both when the agent replays the autonomous text and when it omits it,
 //!    while forged trailing assistant text is still refused.
+//! 6. Resume after a 429 prompt error followed by a successful prompt (with or
+//!    without divergent echo) -> succeeds when the provider rolls back the
+//!    errored prompt, and refuses when the provider drops the subsequent turn.
 #![cfg(target_os = "linux")]
 
 #[path = "../../test-support/home_reaper.rs"]
@@ -326,6 +330,35 @@ for raw in sys.stdin:
                 emit_text(reply)
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
                 emit_text(auto)
+        elif scenario in ("resume-err-rollback", "resume-err-dropped", "resume-err-echo"):
+            if loaded:
+                emit_text("Resumed after error ok")
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            elif prompt_num == 1:
+                save_hist([["user", text], ["assistant", "reply-1"]])
+                emit_text("reply-1")
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            elif prompt_num == 2:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": 429, "message": "Rate limit exceeded"}})
+            else:
+                hist = load_hist()
+                if scenario == "resume-err-rollback":
+                    hist.extend([["user", text], ["assistant", "reply-3"]])
+                    save_hist(hist)
+                elif scenario == "resume-err-echo":
+                    echoed = "u3-rephrased [expanded]"
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": echoed}},
+                        },
+                    })
+                    hist.extend([["user", echoed], ["assistant", "reply-3"]])
+                    save_hist(hist)
+                emit_text("reply-3")
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
 "#;
@@ -665,31 +698,60 @@ fn one_mib_autonomous_message_with_newlines_captures_and_stop_settles() -> Check
         &repo,
         &["launch", "worker", "--detach", "--task", "boot"],
     )?;
-    wait_until(
+    let expected_payload = "\n\"".repeat(524_288);
+    let (chunk_count, reassembled) = wait_until(
         Duration::from_secs(20),
-        "1 MiB autonomous chunks captured while idle",
+        "full 1 MiB autonomous payload captured while idle",
         || {
             let mut cursor: Option<String> = None;
-            let mut auto_chunks = 0usize;
-            for _ in 0..16 {
+            let mut parts: Vec<(u64, String)> = Vec::new();
+            for _ in 0..64 {
                 let mut args = vec!["history", "--agent", "worker", "--all", "--limit", "50"];
                 if let Some(c) = cursor.as_deref() {
                     args.push("--cursor");
                     args.push(c);
                 }
                 let page = run_se_json(&home, &repo, &args).ok()?;
-                auto_chunks += page.to_string().matches("acp-autonomous-update").count();
-                if auto_chunks >= 2 {
-                    return Some(());
+                for item in page["items"].as_array()? {
+                    let meta = &item["payload"]["metadata"];
+                    if meta["kind"].as_str() == Some("acp-autonomous-update")
+                        && let Some(msg) = meta["message"].as_str()
+                    {
+                        let seq = meta["position"]["offset"].as_u64().unwrap_or(0);
+                        parts.push((seq, msg.to_owned()));
+                    }
                 }
                 cursor = page["next"].as_str().map(str::to_owned);
                 if cursor.is_none() {
                     break;
                 }
             }
-            None
+            parts.sort_by_key(|(seq, _)| *seq);
+            let mut joined = String::with_capacity(expected_payload.len());
+            for (idx, (_, msg)) in parts.iter().enumerate() {
+                let stripped = if idx == 0 {
+                    msg.strip_prefix("Agent went on by itself: ")?
+                } else {
+                    msg.strip_prefix("Agent went on by itself (continued): ")?
+                };
+                joined.push_str(stripped);
+            }
+            (joined.len() >= expected_payload.len()).then_some((parts.len(), joined))
         },
     )?;
+    assert!(
+        chunk_count >= 2,
+        "1 MiB payload must split into multiple bounded chunks, got {chunk_count}"
+    );
+    assert_eq!(
+        reassembled.len(),
+        expected_payload.len(),
+        "reassembled autonomous payload byte length mismatch"
+    );
+    assert_eq!(
+        reassembled, expected_payload,
+        "reassembled autonomous chunks must reproduce the exact 1 MiB payload"
+    );
 
     // `se stop` must settle cleanly with zero Body::MAX_BYTES capture overflow.
     let _ = run_se_json(&home, &repo, &["stop", "worker"])?;
@@ -787,6 +849,90 @@ fn resume_after_trailing_autonomous_text_accepts_replayed_or_omitted_and_refuses
     assert!(
         !ok,
         "forged replay must be refused:\nstdout={out}\nstderr={err}"
+    );
+    let combined = format!("{out}\n{err}");
+    assert!(
+        combined.contains("Loaded history differs from committed text"),
+        "expected replay mismatch refusal, got:\n{combined}"
+    );
+    Ok(())
+}
+
+#[test]
+fn resume_after_prompt_error_accepts_rollback_and_echo_and_refuses_dropped_turn() -> Check {
+    let root = TempRoot::new("resume-err")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    let fake = root.path().join("fake-acp.py");
+    init_git_repo(&repo)?;
+    write_fake_acp(&fake)?;
+    let _guard = arm_host_guard(&home, &repo)?;
+    let _ = run_se_json(
+        &home,
+        &repo,
+        &[
+            "init",
+            "--repo",
+            repo.to_str().ok_or("utf8")?,
+            "--preset",
+            "default",
+        ],
+    )?;
+
+    for (agent, scenario) in [
+        ("rollback", "resume-err-rollback"),
+        ("dropped", "resume-err-dropped"),
+        ("echoed", "resume-err-echo"),
+    ] {
+        setup_agent(
+            &home,
+            &repo,
+            &fake,
+            agent,
+            scenario,
+            &root.path().join(format!("{agent}.json")),
+        )?;
+        let _ = run_se_json(&home, &repo, &["launch", agent, "--detach", "--task", "u1"])?;
+        wait_until(Duration::from_secs(15), "prompt 1 reply captured", || {
+            history_contains(&home, &repo, agent, "reply-1").then_some(())
+        })?;
+        let _ = run_se_json(&home, &repo, &["msg", "send", agent, "u2-gets-429"])?;
+        wait_until(Duration::from_secs(15), "prompt 2 429 captured", || {
+            history_contains(&home, &repo, agent, "acp-prompt-error").then_some(())
+        })?;
+        let _ = run_se_json(&home, &repo, &["msg", "send", agent, "u3-succeeds"])?;
+        wait_until(Duration::from_secs(15), "prompt 3 reply captured", || {
+            let text = history_json(&home, &repo, agent)?.to_string();
+            let echo_ok = agent != "echoed" || text.contains("acp-echo-divergence");
+            (text.contains("reply-3") && echo_ok).then_some(())
+        })?;
+        let _ = run_se_json(&home, &repo, &["stop", agent])?;
+    }
+
+    // Rolled-back failed u2 (plain and divergent echo on u3) both resume cleanly.
+    for agent in ["rollback", "echoed"] {
+        let _ = run_se_json(
+            &home,
+            &repo,
+            &["launch", agent, "--resume", "--detach", "--task", "post"],
+        )?;
+        wait_until(Duration::from_secs(15), "resumed reply captured", || {
+            history_contains(&home, &repo, agent, "Resumed after error ok").then_some(())
+        })?;
+        let _ = run_se_json(&home, &repo, &["stop", agent])?;
+    }
+
+    // Provider dropping successful u3/a3 and replaying only u1/a1 must be refused.
+    let (ok, out, err) = run_se(
+        &home,
+        &repo,
+        &[
+            "launch", "dropped", "--resume", "--detach", "--task", "post",
+        ],
+    )?;
+    assert!(
+        !ok,
+        "dropped successful turn after error must be refused:\nstdout={out}\nstderr={err}"
     );
     let combined = format!("{out}\n{err}");
     assert!(
