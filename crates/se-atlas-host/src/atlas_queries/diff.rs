@@ -66,15 +66,21 @@ pub(super) fn impact(
     let all: Vec<String> = listed.iter().map(|path| path.as_str().to_owned()).collect();
     let scope = touched::scope(engine, &changed, listed)?;
     let index = engine.summary()?;
-    let (merged, paths, more) =
+    let (mut merged, paths, more) =
         collect_impact(scope.files, initial_more, index, IMPACT_WORK, |target| {
             engine.impact(&diff.query(target.clone()), records)
         })?;
+    if let Read::Present { value } = &mut merged.data {
+        let changed = all.iter().map(String::as_str).collect();
+        scope.names.reach(value, &changed)?;
+    }
     let read = |path: &RelativePath| paths.contains(path);
     let mut diff = DiffScope {
         base: diff.base.clone(),
         symbols: scope.symbols,
-        removed: scope.removed,
+        removed: scope.names.removed(),
+        more_names: scope.names.more,
+        names: scope.names.found,
         changed_tests: scope.tests,
         edits: Vec::new(),
         paths: Vec::new(),
@@ -83,6 +89,7 @@ pub(super) fn impact(
     // Past the deadline a path was not walked, so nothing in it was either.
     diff.symbols.retain(|symbol| read(&symbol.path));
     diff.removed.retain(|gone| read(&gone.path));
+    diff.names.retain(|name| read(&name.path));
     diff.edits = recent_edits(engine, viewer, &paths, &merged)?;
     diff.paths = paths;
     let mut co_changed = beside::companions(

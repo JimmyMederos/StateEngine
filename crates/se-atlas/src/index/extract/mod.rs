@@ -1,9 +1,9 @@
 //! Pure-Rust extraction: one shared lexical and delimiter-depth scanner feeds
 //! per-language outline rules, dual tokenization and import discovery.
 //!
-//! Extraction never fails a file: binary, minified and oversized inputs keep
-//! their path and leading tokens with an explicit flag, and a panic in any rule
-//! is contained to that file and reported as `EXTRACT_FAILED`.
+//! Extraction never fails a file: every word of a text file is listed whatever
+//! its shape, data keeps its path, whatever is left out sets a flag, and a
+//! panic in any rule costs that file its outline, reported as `EXTRACT_FAILED`.
 mod c_family;
 pub mod covers;
 pub(crate) mod declared;
@@ -20,35 +20,48 @@ pub(crate) mod reexport;
 mod rust;
 pub mod tokens;
 
+use crate::index::decode;
 pub use declared::display_name;
 pub use generic::ImportSupport;
 pub use outline::{Accuracy, Symbol, SymbolKind, find_word};
 pub(crate) use outline::{find_words, parents_first};
-use std::{borrow::Cow, collections::HashMap, fmt};
+use std::{borrow::Cow, collections::HashMap, fmt, panic::AssertUnwindSafe};
 
-/// File flag bits stored in `files.flags`.
+/// File flag bits stored in `files.flags`. Every word of a file with none of
+/// `BINARY`, `TRUNCATED`, `LONG_TOKENS` and `LINK` is in the vocabulary.
 pub mod flags {
     pub const BINARY: u32 = 1;
+    /// Too dense to outline, by its long lines or by more keys than anyone
+    /// would read a list of: words are listed, declarations are not.
     pub const MINIFIED: u32 = 1 << 1;
+    /// Text, words, symbols or imports past a cap were left out.
     pub const TRUNCATED: u32 = 1 << 2;
     pub const TEST: u32 = 1 << 3;
     pub const GENERATED: u32 = 1 << 4;
     pub const EXTRACT_FAILED: u32 = 1 << 5;
     /// The file carries inline unit tests (a Rust `#[cfg(..)]` naming `test`).
     pub const INLINE_TESTS: u32 = 1 << 6;
+    /// The file holds more long words (over 128 bytes) than are listed.
+    pub const LONG_TOKENS: u32 = 1 << 7;
+    /// A link: known by its own path, never followed.
+    pub const LINK: u32 = 1 << 8;
 }
 
 /// Raised whenever extraction changes its output, so stored indexes rebuild.
 pub const EXTRACTOR_VERSION: i64 = 11;
-const BINARY_SNIFF: usize = 8 * 1024;
 const MAX_LINE: usize = 4 * 1024;
-const MAX_TOKENIZE_BYTES: usize = 1 << 20;
-const MAX_UNIQUE_TOKENS: usize = 65_536;
+/// Distinct words one file may list, about 100 MB of memory while it is read.
+const MAX_UNIQUE_TOKENS: usize = 1 << 20;
 const MINIFIED_AVERAGE_LINE: usize = 300;
 const MINIFIED_MIN_BYTES: usize = 8 * 1024;
-const MINIFIED_PREFIX: usize = 64 * 1024;
 /// Symbols beyond this many per file are dropped and the file is truncated.
-pub const MAX_SYMBOLS: usize = 20_000;
+/// Generated bindings reach tens of thousands.
+pub const MAX_SYMBOLS: usize = 100_000;
+/// A data file with more keys than this gets no outline at all.
+const MAX_KEYS: usize = 20_000;
+/// Brackets inside brackets past anything written or generated. Following
+/// them takes the square of their depth, so such a file gets no outline.
+const MAX_NESTING: usize = 2_000;
 
 /// An open, lowercase language name. Known names select outline rules; any
 /// other well-formed name is kept and indexed as text.
@@ -410,8 +423,22 @@ pub fn file_key(path: &str) -> [u8; 16] {
 /// leading bytes of a larger file. A panic anywhere in extraction is
 /// contained: the file keeps its path tokens and is flagged `EXTRACT_FAILED`.
 pub fn extract(path: &str, bytes: &[u8], prefix_only: bool) -> Extracted {
-    std::panic::catch_unwind(|| extract_guarded(path, bytes, prefix_only))
-        .unwrap_or_else(|_| failed(path, bytes))
+    std::panic::catch_unwind(|| extract_guarded(path, bytes, prefix_only)).unwrap_or_else(|_| {
+        // Which words were listed is unknown, so none may be ruled out.
+        let flags = flags::EXTRACT_FAILED | flags::TRUNCATED;
+        shell(Grammar::detect(path), bytes, flags, path_words(path))
+    })
+}
+
+/// A link's entry: its own path, and nothing of what it points at.
+pub(crate) fn link(path: &str) -> Extracted {
+    shell(Grammar::Text, &[], flags::LINK, path_words(path))
+}
+
+fn path_words(path: &str) -> HashMap<String, u32> {
+    let mut counts = HashMap::new();
+    tokens::tokenize(path, &mut counts);
+    counts
 }
 
 fn shell(grammar: Grammar, bytes: &[u8], flags: u32, counts: HashMap<String, u32>) -> Extracted {
@@ -426,51 +453,44 @@ fn shell(grammar: Grammar, bytes: &[u8], flags: u32, counts: HashMap<String, u32
     }
 }
 
-fn failed(path: &str, bytes: &[u8]) -> Extracted {
-    let mut counts = HashMap::new();
-    tokens::tokenize(path, &mut counts);
-    shell(Grammar::detect(path), bytes, flags::EXTRACT_FAILED, counts)
-}
-
 fn extract_guarded(path: &str, bytes: &[u8], prefix_only: bool) -> Extracted {
     let grammar = Grammar::detect(path);
-    let mut counts = HashMap::new();
-    tokens::tokenize(path, &mut counts);
-    if bytes[..bytes.len().min(BINARY_SNIFF)].contains(&0) {
+    let mut counts = path_words(path);
+    let Some(text) = decode::text(bytes) else {
         return shell(grammar, bytes, flags::BINARY, counts);
+    };
+    let missed = tokens::tokenize_bounded(&text, &mut counts, MAX_UNIQUE_TOKENS);
+    let mut flags = 0;
+    if missed.long {
+        flags |= flags::LONG_TOKENS;
     }
-    let body = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes);
-    let text = String::from_utf8_lossy(body);
+    if prefix_only || missed.distinct {
+        flags |= flags::TRUNCATED;
+    }
     let grammar = generic::by_text(path, grammar, &text);
     if minified(&text) {
-        tokens::tokenize(char_prefix(&text, MINIFIED_PREFIX), &mut counts);
-        return shell(grammar, bytes, flags::TRUNCATED | flags::MINIFIED, counts);
+        return shell(grammar, bytes, flags | flags::MINIFIED, counts);
     }
     if lock_file(path) {
         // Generated dependency pins: searchable, but an outline is noise.
-        tokens::tokenize(&text, &mut counts);
-        return shell(grammar, bytes, flags::GENERATED, counts);
+        return shell(grammar, bytes, flags | flags::GENERATED, counts);
     }
-    if prefix_only {
-        tokens::tokenize(char_prefix(&text, MINIFIED_PREFIX), &mut counts);
-        return shell(grammar, bytes, flags::TRUNCATED, counts);
-    }
-    match std::panic::catch_unwind(|| extract_text(path, &text, grammar)) {
-        Ok(full) => {
-            for (token, tf) in full.tokens {
-                *counts.entry(token).or_insert(0) += tf;
-            }
-            let mut out = shell(grammar, bytes, full.flags, counts);
-            out.symbols = full.symbols;
-            out.imports = full.imports;
+    // The words stand whatever becomes of the outline.
+    let outlined = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        outline_text(path, &text, grammar, &mut counts)
+    }));
+    match outlined {
+        Ok(found) => {
+            let mut out = shell(grammar, bytes, flags | found.flags, counts);
+            out.symbols = found.symbols;
+            out.imports = found.imports;
             out
         }
-        Err(_) => shell(grammar, bytes, flags::EXTRACT_FAILED, counts),
+        Err(_) => shell(grammar, bytes, flags | flags::EXTRACT_FAILED, counts),
     }
 }
 
-struct FullText {
-    tokens: HashMap<String, u32>,
+struct Outlined {
     flags: u32,
     symbols: Vec<Symbol>,
     imports: Vec<ImportSpec>,
@@ -631,33 +651,60 @@ fn record_qualified_member_tokens(
     }
 }
 
-fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
-    let mut tokens = HashMap::new();
-    let mut tokens_truncated = text.len() > MAX_TOKENIZE_BYTES;
-    let body = if tokens_truncated {
-        char_prefix(text, MAX_TOKENIZE_BYTES)
-    } else {
-        text
-    };
-    if tokens::tokenize_bounded(body, &mut tokens, MAX_UNIQUE_TOKENS) {
-        tokens_truncated = true;
-    }
+fn nested_past(masked: &str, limit: usize) -> bool {
+    let mut depth = 0usize;
+    masked.bytes().any(|byte| {
+        match byte {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth > limit
+    })
+}
+
+/// The declarations and imports of one file, adding to `tokens` the joined
+/// names only its grammar can tell.
+fn outline_text(
+    path: &str,
+    text: &str,
+    grammar: Grammar,
+    tokens: &mut HashMap<String, u32>,
+) -> Outlined {
     let masked = lex::mask_for(grammar, text);
-    record_qualified_member_tokens(grammar.base(), &masked, &mut tokens);
+    record_qualified_member_tokens(grammar.base(), &masked, tokens);
     if let Some(spec) = grammar.base().listed() {
         generic::punctuated_names(spec, &masked, |name| {
             if !tokens.contains_key(&name.to_lowercase()) {
-                insert_synthetic_token(&mut tokens, name.to_owned());
+                insert_synthetic_token(tokens, name.to_owned());
             }
         });
     }
+    let words_only = || Outlined {
+        flags: self::flags::MINIFIED,
+        symbols: Vec::new(),
+        imports: Vec::new(),
+    };
+    let prose = matches!(grammar, Grammar::Markdown | Grammar::Text);
+    if !prose && nested_past(&masked, MAX_NESTING) {
+        return words_only();
+    }
     let (mut symbols, truncated) = generic::embed::outline(grammar, path_stem(path), text)
         .unwrap_or_else(|| outline::outline(grammar.base(), text, &masked));
+    let keys = matches!(
+        grammar,
+        Grammar::Json | Grammar::Yaml | Grammar::Toml | Grammar::Sql | Grammar::Markdown
+    ) || grammar
+        .listed()
+        .is_some_and(|spec| spec.role == generic::Role::Data);
+    if keys && symbols.len() > MAX_KEYS {
+        return words_only();
+    }
     outline::assign_keys(path, &mut symbols);
     let (imports, imports_truncated) = imports::extract_imports(grammar, text, &masked);
     for imp in &imports {
         if imp.reexport_spec.dynamic_default {
-            insert_synthetic_token(&mut tokens, format!(".={}", imp.spelling));
+            insert_synthetic_token(tokens, format!(".={}", imp.spelling));
         }
     }
     for symbol in &symbols {
@@ -666,14 +713,13 @@ fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
         }
     }
     let mut flags = covers::test_flags(path, &masked);
-    if truncated || imports_truncated || tokens_truncated {
+    if truncated || imports_truncated || tokens.len() >= MAX_UNIQUE_TOKENS {
         flags |= self::flags::TRUNCATED;
     }
     if generated(path, text) {
         flags |= self::flags::GENERATED;
     }
-    FullText {
-        tokens,
+    Outlined {
         flags,
         symbols,
         imports,

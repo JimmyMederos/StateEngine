@@ -1,7 +1,7 @@
 //! The reading and paging layer the index-backed searches share: cached file
 //! rows, choosing which candidate files to read, confirming their lines
 //! through custody, and paging the ranked hits.
-use crate::index::{Result, custody::IndexSourceRoot};
+use crate::index::{Result, custody::IndexSourceRoot, extract::flags};
 use crate::search::{
     Budget, HitField, HitSource, MAX_CONFIRM_FILES, Scope, SearchOutcome, SearchRequest, confirm,
     keeps,
@@ -17,6 +17,8 @@ use std::{
 pub(crate) struct FileRow {
     pub path: String,
     lang: String,
+    /// A link: its path is all there is to search.
+    link: bool,
 }
 
 pub(crate) struct FileRows<'c> {
@@ -38,11 +40,12 @@ impl<'c> FileRows<'c> {
         }
         let row = self
             .conn
-            .prepare_cached("SELECT path, lang FROM files WHERE id=?1")?
-            .query_row([id], |row| {
+            .prepare_cached("SELECT path, lang, coalesce(flags, 0) & ?2 FROM files WHERE id=?1")?
+            .query_row([id, i64::from(flags::LINK)], |row| {
                 Ok(FileRow {
                     path: row.get(0)?,
                     lang: row.get(1)?,
+                    link: row.get(2)?,
                 })
             })
             .optional()?
@@ -119,6 +122,9 @@ impl Reads<'_> {
     ) -> Result<()> {
         let mut searcher = confirm::searcher();
         for (index, (file, row)) in chosen.iter().enumerate() {
+            if row.link {
+                continue;
+            }
             if self.budget.expired() {
                 outcome.deadline_reached = true;
                 outcome.files_unread += chosen.len() - index;

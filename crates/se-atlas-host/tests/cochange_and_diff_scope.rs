@@ -490,13 +490,18 @@ fn a_ten_file_diff_answers_at_the_smallest_budget_with_callers_before_companions
             for line in [
                 "diff against HEAD: 10 changed files",
                 "touched symbols: ",
-                "removed or renamed: ",
                 "whole files: ",
                 "changed tests to run: ",
                 "recent edits by others: ",
             ] {
                 assert!(text.lines().any(|text| text.starts_with(line)), "{text}");
             }
+            // The rename has its own block, or is counted where none fits.
+            assert!(
+                text.contains("\nrenamed: lost_yyy")
+                    || text.contains("[1 more changed name not shown; "),
+                "{text}"
+            );
             assert!(
                 kept == every || !text.contains("changed together"),
                 "{text}"
@@ -559,7 +564,7 @@ fn whole_file_and_removed_symbol_fallback_render_as_neutral_dependents() -> Test
     assert!(!whole_text.contains("indirect dependents:"), "{whole_text}");
 
     // Rename `gamma` -> `gamma_v2` while `realcaller.ts` still calls `gamma`:
-    // diff falls back to whole-file target and must render under `dependents:`.
+    // its lines are listed as leftovers, never as an indirect dependent.
     live.repo.write(
         "src/w.ts",
         "export function gamma_v2() { return 1; }\nexport function keep() { return 2; }\n",
@@ -571,7 +576,12 @@ fn whole_file_and_removed_symbol_fallback_render_as_neutral_dependents() -> Test
     assert_eq!(diff_val.dependents[0].relation, None, "{diff_val:?}");
     let diff_text = compact(&diff_out, 4096, false, Surface::Cli)?.ok_or("no text")?;
     assert!(
-        diff_text.contains("dependents:\nsrc/realcaller.ts\n"),
+        diff_text.contains(concat!(
+            "renamed: gamma → gamma_v2 (src/w.ts:1)\n",
+            "still used in 2 lines in 1 file\n",
+            "src/realcaller.ts\n",
+            "  L1 import { gamma } from './w';\n",
+        )),
         "{diff_text}"
     );
     assert!(!diff_text.contains("indirect dependents:"), "{diff_text}");

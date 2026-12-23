@@ -4,10 +4,11 @@ use crate::service::{
     authorship,
     dirty::{Change, DirtyPath},
     ignores, reconcile,
-    settle::Phase,
+    settle::{Listing, NAMED, Phase},
 };
 use se_atlas::index::{
     IndexError,
+    custody::FULL_READ_LIMIT,
     extract::{flags, imports::Resolver},
 };
 use std::time::{Duration, Instant};
@@ -32,15 +33,18 @@ impl Engine<'_> {
             return Ok(());
         }
         let discovery = self.discover_watched(rules_changed)?;
-        let delta = reconcile::changed(&self.store, &self.source, &discovery.files)?;
-        if delta.changed.len() + delta.gone.len() > 2_000.max(discovery.files.len() / 2) {
+        let delta = reconcile::changed(&self.store, &self.source, &discovery)?;
+        let listed = discovery.files.len() + discovery.links.len();
+        if delta.changed.len() + delta.gone.len() > 2_000.max(listed / 2) {
             return self.cold(Some(discovery));
         }
         self.resolver =
             Resolver::from_root(&self.source, discovery.files.iter().map(String::as_str));
         self.unnamed_failed = 0;
         self.failed.retain(|path, op| {
-            *op == FailedOp::Index && discovery.files.binary_search(path).is_ok()
+            *op == FailedOp::Index
+                && (discovery.files.binary_search(path).is_ok()
+                    || discovery.links.binary_search(path).is_ok())
         });
         self.failed
             .extend(delta.failed.into_iter().map(|path| (path, FailedOp::Index)));
@@ -53,12 +57,7 @@ impl Engine<'_> {
         self.source.check()?;
         // The listing is authoritative once its delta is written; recording it
         // earlier would count the delta's new files twice.
-        self.record_discovery(
-            discovery.complete,
-            discovery.files.len(),
-            u64::from(discovery.unreadable_dirs) + u64::from(discovery.refused_dirs),
-            u64::from(discovery.oversized_ignore_files),
-        );
+        self.record_discovery(Listing::of(&discovery));
         Ok(())
     }
 
@@ -138,12 +137,16 @@ impl Engine<'_> {
                 return;
             }
         }
-        let (paths, overflowed, token) = (
+        if self.reconcile_failure.is_none() && !self.pace.due(&dirty) {
+            return;
+        }
+        let (mut paths, overflowed, token) = (
             dirty.snapshot(),
             dirty.overflowed(),
             dirty.begin_reconcile(),
         );
         drop(dirty);
+        paths.retain(|path| self.pace.may_write(path));
         if let Ok(mut progress) = self.shared.progress() {
             progress.batch_running = true;
         }
@@ -263,6 +266,8 @@ pub(super) struct StoreCounts {
     truncated_files: u64,
     resolved_refs: u64,
     name_only_refs: u64,
+    extract_failed_names: Vec<String>,
+    truncated_names: Vec<String>,
 }
 
 impl StoreCounts {
@@ -272,6 +277,8 @@ impl StoreCounts {
         progress.counts.truncated_files = self.truncated_files;
         progress.counts.resolved_references = self.resolved_refs;
         progress.counts.name_only_references = self.name_only_refs;
+        progress.named.extract_failed = self.extract_failed_names;
+        progress.named.truncated = self.truncated_names;
         progress.generation = Some(self.generation);
     }
 }
@@ -284,7 +291,30 @@ pub(super) fn read_store_counts(
         let value = conn.query_row(sql, params, |row| row.get::<_, i64>(0))?;
         u64::try_from(value).map_err(|_| IndexError::Corrupt("negative store count"))
     };
+    let named = |flag: u32| -> se_atlas::index::Result<Vec<(String, i64)>> {
+        let mut select = conn.prepare_cached(
+            "SELECT path, coalesce(size, 0) FROM files WHERE flags & ?1 != 0 ORDER BY path LIMIT ?2",
+        )?;
+        let rows = select.query_map([i64::from(flag), NAMED as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let over = |(path, size): (String, i64)| {
+        let past_the_read = u64::try_from(size).is_ok_and(|size| size > FULL_READ_LIMIT);
+        let what = if past_the_read {
+            format!("only its first {} MiB are read", FULL_READ_LIMIT >> 20)
+        } else {
+            "more words, declarations or imports than are kept".to_owned()
+        };
+        format!("{path} ({what})")
+    };
     Ok(StoreCounts {
+        extract_failed_names: named(flags::EXTRACT_FAILED)?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
+        truncated_names: named(flags::TRUNCATED)?.into_iter().map(over).collect(),
         indexed: count("SELECT count(*) FROM files", &[])?,
         generation: count("SELECT generation FROM meta WHERE singleton=1", &[])?,
         extract_failed: count(
@@ -292,8 +322,8 @@ pub(super) fn read_store_counts(
             &[i64::from(flags::EXTRACT_FAILED)],
         )?,
         truncated_files: count(
-            "SELECT count(*) FROM files WHERE flags & ?1 != 0 AND flags & ?2 = 0",
-            &[i64::from(flags::TRUNCATED), i64::from(flags::MINIFIED)],
+            "SELECT count(*) FROM files WHERE flags & ?1 != 0",
+            &[i64::from(flags::TRUNCATED)],
         )?,
         resolved_refs: count(
             "SELECT count(*) FROM imp WHERE target_file IS NOT NULL",
@@ -385,7 +415,7 @@ mod tests {
                 "secret.ts
 {}
 ",
-                "#".repeat(70_000)
+                "#".repeat(se_atlas::index::rules::MAX_RULE_BYTES)
             ),
         )?;
         engine
@@ -462,7 +492,11 @@ mod tests {
         engine
             .store
             .index_path(&engine.source, &mut engine.resolver, "a.rs")?;
-        engine.record_discovery(true, 1, 0, 0);
+        engine.record_discovery(Listing {
+            complete: true,
+            files: 1,
+            ..Listing::default()
+        });
         engine.refresh();
         {
             let mut progress = shared.progress()?;

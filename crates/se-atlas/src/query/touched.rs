@@ -2,19 +2,14 @@
 //! same extractor outlines both, so a symbol is the same one on either side
 //! exactly when its stable key is. When a changed line belongs to no symbol
 //! the answer is the whole file: narrowing must never hide what an edit reaches.
-use super::target::file_by_path;
 use crate::index::{
-    Result,
+    decode,
     extract::{
         Grammar, Symbol, SymbolKind, covers::is_test_path, extract, flags, generic,
-        is_module_source, lex, tokens::MAX_TOKEN_BYTES,
+        is_module_source, lex,
     },
-    store::Reader,
 };
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashSet},
-};
+use std::collections::{BTreeMap, HashSet};
 
 /// Symbols of one file an edit may touch and still be read one by one.
 pub const MAX_TOUCHED: usize = 12;
@@ -115,22 +110,6 @@ pub fn touched(edit: &Edit<'_>) -> Option<Touched> {
     Some(found)
 }
 
-/// Whether an indexed file other than `path` holds `name` anywhere in its
-/// text. A name the index does not keep as one token counts as held.
-pub fn named_elsewhere(reader: &Reader, name: &str, path: &str) -> Result<bool> {
-    let whole = !name.is_empty() && name.len() <= MAX_TOKEN_BYTES;
-    if !whole || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Ok(true);
-    }
-    let snapshot = reader.snapshot()?;
-    let Some(token) = snapshot.token_id(&name.to_lowercase())? else {
-        return Ok(false);
-    };
-    let own = file_by_path(&snapshot, path)?.map(|file| file.id);
-    let holders = snapshot.read_postings(token)?;
-    Ok(holders.iter().any(|(file, _)| Some(*file) != own))
-}
-
 /// Every line of `runs` that a text of `count` lines has.
 fn lines(runs: &[(u32, u32)], count: usize) -> impl Iterator<Item = u32> + '_ {
     let last = u32::try_from(count).unwrap_or(u32::MAX);
@@ -173,7 +152,7 @@ impl Side {
         if extracted.flags & unreliable != 0 {
             return None;
         }
-        let text: Cow<'_, str> = String::from_utf8_lossy(bytes);
+        let text = decode::text(bytes)?;
         let lines = classify(Grammar::detect_in(path, &text), &text);
         let owners = owners(&extracted.symbols, lines.len());
         Some(Self {
@@ -323,10 +302,7 @@ fn classify(grammar: Grammar, text: &str) -> Vec<Line> {
     text.split('\n')
         .zip(code.split('\n').zip(bare.split('\n')))
         .map(|(raw, (code, bare))| {
-            let listed = grammar.base().listed();
-            let import = open > 0
-                || imports(grammar.base(), code.trim())
-                || listed.is_some_and(|spec| generic::imports::is_import(spec, raw, bare));
+            let import = open > 0 || imports(grammar, raw, bare);
             let code = code.trim();
             if import {
                 open = bare.bytes().fold(open, |open, byte| match byte {
@@ -350,10 +326,12 @@ fn classify(grammar: Grammar, text: &str) -> Vec<Line> {
         .collect()
 }
 
-/// Whether a line starts an import that stays private to its file. A C
-/// `#include` and a Rust `pub use` reach the files that use this one.
-fn imports(grammar: Grammar, code: &str) -> bool {
-    let words: &[&str] = match grammar {
+/// Whether a line, as written and masked, starts an import that stays private
+/// to its file. A C `#include` and a Rust `pub use` reach the files that use
+/// this one.
+pub(super) fn imports(grammar: Grammar, raw: &str, bare: &str) -> bool {
+    let words: &[&str] = match grammar.base() {
+        Grammar::Listed(spec) => return generic::imports::is_import(spec, raw, bare),
         Grammar::Rust => &["use "],
         Grammar::TypeScript | Grammar::JavaScript => &["import ", "import{"],
         Grammar::Python => &["import ", "from "],
@@ -361,6 +339,7 @@ fn imports(grammar: Grammar, code: &str) -> bool {
         Grammar::CSharp => &["using "],
         _ => &[],
     };
+    let code = bare.trim();
     words.iter().any(|word| code.starts_with(word))
 }
 

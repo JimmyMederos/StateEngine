@@ -1,25 +1,41 @@
-//! Streaming no-follow discovery. Directories are enumerated through retained
-//! handles; `.gitignore` and `.atlasignore` are read through the same guarded
-//! custody as source files, and the `ignore` crate only matches names.
+//! No-follow discovery. Directories are enumerated through retained handles;
+//! ignore files and Git's own list are read through the same guarded custody
+//! as source files, and [`rules`](crate::index::rules) decides which names
+//! belong in the index. Whatever is left out is named, with the reason.
+//!
+//! Listing waits on the disk, so once a tree shows more than a few folders
+//! several threads list side by side. What they find is merged and sorted:
+//! the outcome never depends on their timing.
 use crate::index::{
     IndexError, Result,
-    custody::{self, GuardedRead, IndexSourceRoot},
+    custody::{self, IndexSourceRoot},
     policy,
+    rules::{self, Level, Neighbours, Verdict, Why},
 };
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use se_proc::{NativeRootDirectory, NativeSourceEntry, NativeSourceKind};
-use std::{io, path::Path, time::Instant};
+use se_proc::{NativeSourceEntry, NativeSourceKind};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    io,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Instant,
+};
 
+/// Threads listing one tree, and the waiting folders that call for them.
+const LISTERS: usize = 16;
+const PARALLEL_FROM: usize = 16;
 const MAX_DEPTH: usize = 128;
-const MAX_DIRECTORIES: u32 = 65_536;
-const MAX_IGNORE_BYTES: usize = 64 * 1024;
-const IGNORE_FILES: [&str; 2] = [".gitignore", ".atlasignore"];
+const MAX_DIRECTORIES: usize = 262_144;
+/// Names kept per reason; the counts always cover every one.
+pub const MAX_NAMED: usize = 2_000;
 
-/// Caller-supplied discovery bounds and patterns.
+/// Caller-supplied discovery bounds.
 #[derive(Clone, Debug)]
 pub struct WalkOptions {
-    /// Gitignore-syntax patterns applied below every ignore file.
-    pub global_patterns: Vec<String>,
     /// Discovery stops, incomplete, once this many files are found.
     pub max_files: usize,
     /// Discovery stops, incomplete, once this instant has passed.
@@ -29,11 +45,19 @@ pub struct WalkOptions {
 impl Default for WalkOptions {
     fn default() -> Self {
         Self {
-            global_patterns: Vec::new(),
-            max_files: 200_000,
+            max_files: 1_000_000,
             deadline: None,
         }
     }
+}
+
+/// The names one reason left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Skipped {
+    pub total: u32,
+    /// Root-relative, folders ending in `/`: the first [`MAX_NAMED`] in
+    /// order. A name that is not UTF-8 is shown with replacement characters.
+    pub names: BTreeSet<String>,
 }
 
 /// Everything discovery saw. Skips are counted by reason, never folded
@@ -42,51 +66,81 @@ impl Default for WalkOptions {
 pub struct Discovery {
     /// Root-relative slash-separated file paths, sorted.
     pub files: Vec<String>,
-    /// Root-relative directories entered, empty ones included, in walk order.
+    /// Links, sorted: findable by name, never followed.
+    pub links: Vec<String>,
+    /// Root-relative directories entered, empty ones included, sorted.
     pub directories: Vec<String>,
-    pub denied: u32,
-    pub ignored: u32,
-    pub links: u32,
-    /// Names that are not portable UTF-8 path components (see the custody
-    /// rule), such as a Windows device name.
-    pub unnameable: u32,
+    pub skipped: BTreeMap<Why, Skipped>,
     /// Ignore-file lines the matcher could not compile, skipped like Git does.
     pub invalid_ignore_lines: u32,
     /// Ignore files that could not be read through custody (a link, a
     /// device, no permission); their rules were not applied.
     pub unreadable_ignore_files: u32,
-    /// Ignore files exceeding 64 KiB; their governed subtrees fail closed with
-    /// partial coverage while unaffected subtrees continue.
+    /// Ignore files past the size bound. Below one only tracked files are
+    /// certain to be wanted, so the rest is left out and coverage is partial.
     pub oversized_ignore_files: u32,
-    /// Directories that disappeared or were replaced between listing and
-    /// entering them, or while they were listed.
-    pub vanished_dirs: u32,
-    /// Directories the walker had no permission to list.
-    pub unreadable_dirs: u32,
-    /// Directories custody refused to enter, such as one swapped for a link,
-    /// and directories nested past the depth bound; each is skipped with
-    /// everything below it while the rest of the tree is still walked.
-    pub refused_dirs: u32,
-    /// False when a bound stopped the walk or any directory was skipped.
+    /// Folders where a worktree starts (empty for the root itself), sorted.
+    pub repositories: Vec<String>,
+    /// Those whose list of
+    /// tracked files could not be read, and why.
+    pub untold: Vec<(String, &'static str)>,
+    /// False when a bound stopped the walk or any directory was skipped
+    /// without being asked to.
     pub complete: bool,
 }
 
-struct Frame<'a> {
-    path: String,
-    cursor: NativeRootDirectory<'a>,
-    pending: std::vec::IntoIter<NativeSourceEntry>,
-    rules: Vec<Gitignore>,
+impl Discovery {
+    /// How many names `why` left out.
+    pub fn count(&self, why: Why) -> u32 {
+        self.skipped.get(&why).map_or(0, |skipped| skipped.total)
+    }
+
+    /// Whether folders were left out that belong here.
+    pub fn lost_folders(&self) -> bool {
+        let lost = [Why::Vanished, Why::Unreadable, Why::TooDeep];
+        lost.iter().any(|why| self.count(*why) > 0)
+    }
+
+    fn skip(&mut self, why: Why, path: &str, directory: bool) {
+        let skipped = self.skipped.entry(why).or_default();
+        skipped.total = skipped.total.saturating_add(1);
+        let end = if directory { "/" } else { "" };
+        skipped.names.insert(format!("{path}{end}"));
+        if skipped.names.len() > MAX_NAMED {
+            skipped.names.pop_last();
+        }
+    }
+
+    /// Take in what another thread found.
+    fn absorb(&mut self, other: Self) {
+        self.files.extend(other.files);
+        self.links.extend(other.links);
+        self.directories.extend(other.directories);
+        for (why, more) in other.skipped {
+            let skipped = self.skipped.entry(why).or_default();
+            skipped.total = skipped.total.saturating_add(more.total);
+            skipped.names.extend(more.names);
+            while skipped.names.len() > MAX_NAMED {
+                skipped.names.pop_last();
+            }
+        }
+        self.invalid_ignore_lines += other.invalid_ignore_lines;
+        self.unreadable_ignore_files += other.unreadable_ignore_files;
+        self.oversized_ignore_files += other.oversized_ignore_files;
+        self.repositories.extend(other.repositories);
+        self.untold.extend(other.untold);
+    }
+
+    fn settle(&mut self) {
+        self.files.sort_unstable();
+        self.links.sort_unstable();
+        self.directories.sort_unstable();
+        self.repositories.sort_unstable();
+        self.untold.sort_unstable();
+    }
 }
 
-enum FrameOpen<'a> {
-    Opened(Box<Frame<'a>>),
-    Vanished,
-    /// Directory holds an oversized (>64 KiB) ignore file; fail closed for its
-    /// subtree so ignored files below it are never exposed.
-    OversizedIgnore,
-}
-
-/// Walk the registered root depth-first without following any link.
+/// Walk the registered root without following any link.
 pub fn discover(root: &IndexSourceRoot, options: &WalkOptions) -> Result<Discovery> {
     discover_for_watch(root, options).map_err(|failure| failure.error)
 }
@@ -102,250 +156,331 @@ pub fn discover_for_watch(
     root: &IndexSourceRoot,
     options: &WalkOptions,
 ) -> std::result::Result<Discovery, DiscoveryFailure> {
+    let walk = Walk {
+        root,
+        options,
+        files: AtomicUsize::new(0),
+        directories: AtomicUsize::new(1),
+        queue: Mutex::default(),
+        changed: Condvar::new(),
+    };
     let mut out = Discovery::default();
-    if let Err(error) = walk(root, options, &mut out) {
-        return Err(DiscoveryFailure {
+    let ended = walk.run(&mut out);
+    out.settle();
+    match ended {
+        Ok(whole) => {
+            out.complete = whole && out.oversized_ignore_files == 0 && !out.lost_folders();
+            Ok(out)
+        }
+        Err(error) => Err(DiscoveryFailure {
             error,
             directories: out.directories,
-        });
+        }),
     }
-    out.files.sort_unstable();
-    Ok(out)
 }
 
-fn walk(root: &IndexSourceRoot, options: &WalkOptions, out: &mut Discovery) -> Result<()> {
-    let physical = root.physical_root();
-    let global = build_rules(physical, options.global_patterns.iter().map(String::as_str))?;
-    out.invalid_ignore_lines += global.1;
-    let top = match open_frame(root, String::new(), out)? {
-        FrameOpen::Opened(frame) => *frame,
-        FrameOpen::Vanished => {
-            let gone = io::Error::new(io::ErrorKind::NotFound, "the source root is gone");
-            return Err(gone.into());
+/// An entered folder and the ones above it, kept while any below it wait.
+struct Folder {
+    level: Level,
+    above: Option<Arc<Folder>>,
+    depth: usize,
+    /// Files in it that tell which tool writes the folders beside them.
+    manifests: Vec<String>,
+}
+
+impl Folder {
+    /// The levels from the root down to this one.
+    fn levels(&self) -> Vec<&Level> {
+        let mut levels = vec![&self.level];
+        let mut at = self;
+        while let Some(above) = at.above.as_deref() {
+            levels.push(&above.level);
+            at = above;
         }
-        FrameOpen::OversizedIgnore => {
-            out.complete = false;
-            return Ok(());
-        }
-    };
-    let mut stack = vec![top];
-    let mut directories = 1u32;
-    let mut skipped = false;
-    while let Some(frame) = stack.last_mut() {
-        if options
-            .deadline
-            .is_some_and(|until| Instant::now() >= until)
-        {
-            return Ok(());
-        }
-        let entry = match next_entry(frame) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => {
-                stack.pop();
-                continue;
+        levels.reverse();
+        levels
+    }
+}
+
+/// A folder waiting to be entered.
+struct Waiting {
+    path: String,
+    verdict: Verdict,
+    above: Option<Arc<Folder>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: Vec<Waiting>,
+    /// Threads inside a folder, which may still find more.
+    busy: usize,
+    /// A bound was reached or the walk failed: nothing more is entered.
+    stopped: bool,
+    failure: Option<IndexError>,
+}
+
+struct Walk<'a> {
+    root: &'a IndexSourceRoot,
+    options: &'a WalkOptions,
+    files: AtomicUsize,
+    directories: AtomicUsize,
+    queue: Mutex<Queue>,
+    changed: Condvar,
+}
+
+impl Walk<'_> {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Enter every folder. False when a bound ended the walk early.
+    fn run(&self, out: &mut Discovery) -> Result<bool> {
+        self.queue().waiting.push(Waiting {
+            path: String::new(),
+            verdict: Verdict::Keep,
+            above: None,
+        });
+        self.list(out, PARALLEL_FROM);
+        if !self.queue().waiting.is_empty() {
+            let found = thread::scope(|scope| {
+                let listers: Vec<_> = (1..LISTERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut found = Discovery::default();
+                            self.list(&mut found, usize::MAX);
+                            found
+                        })
+                    })
+                    .collect();
+                self.list(out, usize::MAX);
+                listers
+                    .into_iter()
+                    .map(thread::ScopedJoinHandle::join)
+                    .collect::<Vec<_>>()
+            });
+            for found in found {
+                let died = || IndexError::Io(io::Error::other("a source walk thread failed"));
+                out.absorb(found.map_err(|_| died())?);
             }
-            // The root itself is exempt: losing it is never a skip.
-            Err(error) if stack.len() > 1 => {
-                skip(root, out, &error)?;
-                skipped = true;
-                stack.pop();
-                continue;
+        }
+        let mut queue = self.queue();
+        match queue.failure.take() {
+            Some(error) => Err(error),
+            None => Ok(!queue.stopped),
+        }
+    }
+
+    /// Enter waiting folders until none is left and no thread may add one, or
+    /// until `enough` wait at once.
+    fn list(&self, out: &mut Discovery, enough: usize) {
+        while let Some(next) = self.next(enough) {
+            let entered = self.enter(next, out);
+            let mut queue = self.queue();
+            queue.busy -= 1;
+            match entered {
+                Ok(Some(below)) => queue.waiting.extend(below),
+                Ok(None) => queue.stopped = true,
+                Err(error) => {
+                    queue.stopped = true;
+                    queue.failure.get_or_insert(error);
+                }
             }
-            Err(error) => return Err(error.into()),
-        };
-        let Some(path) = child_path(&frame.path, &entry, out) else {
-            continue;
-        };
-        let directory = entry.kind == NativeSourceKind::Directory;
-        if denied(&path, directory) {
-            out.denied += 1;
-            continue;
+            drop(queue);
+            self.changed.notify_all();
         }
-        if ignored(physical, &path, directory, &global.0, &stack) {
-            out.ignored += 1;
-            continue;
-        }
-        if !directory {
-            out.files.push(path);
-            if out.files.len() >= options.max_files {
-                return Ok(());
+    }
+
+    fn next(&self, enough: usize) -> Option<Waiting> {
+        let mut queue = self.queue();
+        loop {
+            if queue.stopped || queue.waiting.len() >= enough {
+                return None;
             }
-            continue;
-        }
-        if stack.len() >= MAX_DEPTH {
-            out.refused_dirs += 1;
-            skipped = true;
-            continue;
-        }
-        directories += 1;
-        if directories > MAX_DIRECTORIES {
-            return Ok(());
-        }
-        match open_frame(root, path, out) {
-            Ok(FrameOpen::Opened(frame)) => stack.push(*frame),
-            Ok(FrameOpen::OversizedIgnore) => {
-                skipped = true;
+            if let Some(next) = queue.waiting.pop() {
+                queue.busy += 1;
+                return Some(next);
             }
-            Ok(FrameOpen::Vanished) => {
-                out.vanished_dirs += 1;
-                skipped = true;
+            if queue.busy == 0 {
+                return None;
             }
-            Err(IndexError::Io(error)) => {
-                skip(root, out, &error)?;
-                skipped = true;
+            queue = self
+                .changed
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn expired(&self) -> bool {
+        let deadline = self.options.deadline;
+        deadline.is_some_and(|until| Instant::now() >= until)
+    }
+
+    /// List one folder, returning the folders in it to enter next, or `None`
+    /// once a bound is reached. Only the root's own loss is an error.
+    fn enter(&self, next: Waiting, out: &mut Discovery) -> Result<Option<Vec<Waiting>>> {
+        if self.expired() {
+            return Ok(None);
+        }
+        let path = next.path.clone();
+        let (folder, entries) = match self.open(next, out) {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return Ok(Some(Vec::new())),
+            Err(IndexError::Io(error)) if !path.is_empty() => {
+                // Custody's verdict that a folder changed carries no portable
+                // kind, so the root is checked again: a changed root is still
+                // an error, never a skip.
+                self.root.check()?;
+                let gone = error.kind() == io::ErrorKind::NotFound || custody::refusal(&error);
+                let why = if gone { Why::Vanished } else { Why::Unreadable };
+                out.skip(why, &path, true);
+                return Ok(Some(Vec::new()));
             }
             Err(error) => return Err(error),
+        };
+        let folder = Arc::new(folder);
+        let levels = folder.levels();
+        let mut below = Vec::new();
+        for entry in entries {
+            let Some((path, verdict)) = self.admit(&levels, &entry.name, entry.kind, out) else {
+                continue;
+            };
+            match entry.kind {
+                NativeSourceKind::Link => out.links.push(path),
+                NativeSourceKind::Directory if folder.depth >= MAX_DEPTH => {
+                    out.skip(Why::TooDeep, &path, true);
+                }
+                NativeSourceKind::Directory => {
+                    if self.directories.fetch_add(1, Ordering::Relaxed) >= MAX_DIRECTORIES {
+                        return Ok(None);
+                    }
+                    below.push(Waiting {
+                        path,
+                        verdict,
+                        above: Some(folder.clone()),
+                    });
+                }
+                NativeSourceKind::File | NativeSourceKind::Other => {
+                    out.files.push(path);
+                    if self.files.fetch_add(1, Ordering::Relaxed) + 1 >= self.options.max_files {
+                        return Ok(None);
+                    }
+                }
+            }
         }
+        Ok(Some(below))
     }
-    out.complete = !skipped && out.oversized_ignore_files == 0;
-    Ok(())
-}
 
-/// Count a directory that could not be entered or listed. Custody's verdict
-/// that a directory changed carries no portable kind, so the root is checked
-/// again: a changed root is still an error, never a skip.
-fn skip(root: &IndexSourceRoot, out: &mut Discovery, error: &io::Error) -> Result<()> {
-    root.check()?;
-    if error.kind() == io::ErrorKind::NotFound {
-        out.vanished_dirs += 1;
-    } else if custody::refusal(error) {
-        out.refused_dirs += 1;
-    } else {
-        out.unreadable_dirs += 1;
-    }
-    Ok(())
-}
-
-fn denied(path: &str, directory: bool) -> bool {
-    if directory {
-        policy::directory_denied(path)
-    } else {
-        policy::file_denied(path)
-    }
-}
-
-fn next_entry(frame: &mut Frame<'_>) -> io::Result<Option<NativeSourceEntry>> {
-    if let Some(entry) = frame.pending.next() {
-        return Ok(Some(entry));
-    }
-    let batch = frame.cursor.next_batch()?;
-    if batch.is_empty() {
-        return Ok(None);
-    }
-    frame.pending = batch.into_iter();
-    Ok(frame.pending.next())
-}
-
-fn child_path(parent: &str, entry: &NativeSourceEntry, out: &mut Discovery) -> Option<String> {
-    if matches!(entry.kind, NativeSourceKind::Link | NativeSourceKind::Other) {
-        out.links += 1;
-        return None;
-    }
-    let Some(name) = entry.name.to_str() else {
-        out.unnameable += 1;
-        return None;
-    };
-    if !custody::portable_name(name) {
-        out.unnameable += 1;
-        return None;
-    }
-    Some(if parent.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{parent}/{name}")
-    })
-}
-
-fn ignored(
-    physical: &Path,
-    path: &str,
-    directory: bool,
-    global: &Gitignore,
-    stack: &[Frame<'_>],
-) -> bool {
-    let absolute = physical.join(path);
-    let mut ignored = global.matched(&absolute, directory).is_ignore();
-    for rules in stack.iter().flat_map(|frame| frame.rules.iter()) {
-        let matched = rules.matched(&absolute, directory);
-        if matched.is_ignore() {
-            ignored = true;
-        } else if matched.is_whitelist() {
-            ignored = false;
-        }
-    }
-    ignored
-}
-
-/// Open one directory and load its ignore files. Fails closed if any ignore
-/// file in this directory exceeds `MAX_IGNORE_BYTES`, keeping the directory in
-/// `out.directories` so the watcher still observes repairs to the rule file.
-fn open_frame<'a>(
-    root: &'a IndexSourceRoot,
-    path: String,
-    out: &mut Discovery,
-) -> Result<FrameOpen<'a>> {
-    let Some(cursor) = root.native().open_directory(&path)? else {
-        return Ok(FrameOpen::Vanished);
-    };
-    if !path.is_empty() {
-        out.directories.push(path.clone());
-    }
-    let base = root.physical_root().join(&path);
-    let mut rules = Vec::new();
-    let mut oversized = false;
-    for name in IGNORE_FILES {
-        let relative = if path.is_empty() {
-            name.to_owned()
+    /// The path of one listed name and what to do with it, or `None` once it
+    /// is recorded as left out.
+    fn admit(
+        &self,
+        levels: &[&Level],
+        name: &OsStr,
+        kind: NativeSourceKind,
+        out: &mut Discovery,
+    ) -> Option<(String, Verdict)> {
+        let parent = levels.last().map_or("", |level| level.path());
+        let directory = kind == NativeSourceKind::Directory;
+        let join = |name: &str| {
+            if parent.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{parent}/{name}")
+            }
+        };
+        let Some(portable) = name.to_str().filter(|name| custody::portable_name(name)) else {
+            out.skip(Why::Unnameable, &join(&name.to_string_lossy()), directory);
+            return None;
+        };
+        let path = join(portable);
+        let denied = if directory {
+            policy::directory_denied(&path)
         } else {
-            format!("{path}/{name}")
+            policy::file_denied(&path)
         };
-        let file = match root.read_guarded_file(&relative) {
-            Ok(GuardedRead::Source(file)) => file,
-            Ok(GuardedRead::Absent | GuardedRead::Denied) => continue,
-            Ok(GuardedRead::Refused) => {
-                out.unreadable_ignore_files += 1;
-                continue;
+        let verdict = rules::judge(self.root, levels, &path, directory);
+        let why = if denied {
+            match verdict {
+                Verdict::Skip(_) => Why::PrivateIgnored,
+                _ => Why::Private,
             }
-            Err(_) => {
-                // A changed root is an error; anything else about this one
-                // file (no permission, edited mid-read) skips its rules.
-                root.check()?;
-                out.unreadable_ignore_files += 1;
-                continue;
+        } else {
+            match verdict {
+                Verdict::Skip(why) => why,
+                _ if kind == NativeSourceKind::Other => Why::Special,
+                verdict => return Some((path, verdict)),
             }
         };
-        if file.prefix_only || file.bytes.len() > MAX_IGNORE_BYTES {
-            out.oversized_ignore_files += 1;
-            out.unreadable_ignore_files += 1;
-            oversized = true;
-            continue;
+        // The repository's own folder is not part of what it holds.
+        if portable != ".git" {
+            out.skip(why, &path, directory);
         }
-        let text = String::from_utf8_lossy(&file.bytes);
-        let (built, invalid) = build_rules(&base, text.lines())?;
-        out.invalid_ignore_lines += invalid;
-        rules.push(built);
+        None
     }
-    if oversized {
-        return Ok(FrameOpen::OversizedIgnore);
-    }
-    Ok(FrameOpen::Opened(Box::new(Frame {
-        path,
-        cursor,
-        pending: Vec::new().into_iter(),
-        rules,
-    })))
-}
 
-fn build_rules<'l>(base: &Path, lines: impl Iterator<Item = &'l str>) -> Result<(Gitignore, u32)> {
-    let mut builder = GitignoreBuilder::new(base);
-    let mut invalid = 0;
-    for line in lines {
-        if builder.add_line(None, line).is_err() {
-            invalid += 1;
+    /// List one folder and read its rules. `None` once it is recorded as
+    /// skipped. A folder whose rules could not be read whole stays in
+    /// `out.directories`, so the watcher still sees them repaired.
+    fn open(
+        &self,
+        next: Waiting,
+        out: &mut Discovery,
+    ) -> Result<Option<(Folder, Vec<NativeSourceEntry>)>> {
+        let path = next.path;
+        let Some(mut cursor) = self.root.native().open_directory(&path)? else {
+            let gone = io::Error::new(io::ErrorKind::NotFound, "the folder is gone");
+            return Err(gone.into());
+        };
+        let mut entries = Vec::new();
+        loop {
+            let batch = cursor.next_batch()?;
+            if batch.is_empty() {
+                break;
+            }
+            entries.extend(batch);
         }
+        let above = next.above;
+        let levels = above.as_ref().map_or_else(Vec::new, |above| above.levels());
+        let near = Neighbours {
+            inside: &|name| entries.iter().any(|entry| entry.name == name),
+            beside: &|name| {
+                let above = above.as_ref();
+                above.is_some_and(|above| above.manifests.iter().any(|held| held == name))
+            },
+        };
+        let (level, notes) = Level::open(self.root, &levels, &path, next.verdict, &near)?;
+        out.invalid_ignore_lines += notes.invalid_lines;
+        out.unreadable_ignore_files += notes.unreadable;
+        out.oversized_ignore_files += notes.oversized;
+        let level = match level {
+            Ok(level) => level,
+            Err(why) => {
+                out.skip(why, &path, true);
+                return Ok(None);
+            }
+        };
+        if let Some(found) = level.repository() {
+            out.repositories.push(path.clone());
+            if let Err(reason) = found.tracked {
+                out.untold.push((path.clone(), reason));
+            }
+        }
+        if !path.is_empty() {
+            out.directories.push(path);
+        }
+        let manifests = entries
+            .iter()
+            .filter_map(|entry| entry.name.to_str())
+            .filter(|name| rules::is_manifest(name))
+            .map(str::to_owned)
+            .collect();
+        let depth = above.as_ref().map_or(1, |above| above.depth + 1);
+        let folder = Folder {
+            level,
+            above: above.clone(),
+            depth,
+            manifests,
+        };
+        Ok(Some((folder, entries)))
     }
-    let built = builder
-        .build()
-        .map_err(|error| IndexError::IgnoreRule(error.to_string()))?;
-    Ok((built, invalid))
 }

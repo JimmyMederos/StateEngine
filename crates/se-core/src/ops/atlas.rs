@@ -1,5 +1,5 @@
 //! Bounded query inputs shared by the CLI, MCP and native host read port.
-use super::inputs::Validate;
+use super::{AtlasCoverage, inputs::Validate};
 use schemars::JsonSchema;
 use se_types::{Page, Read, Result, SeError, code::*};
 use serde::{Deserialize, Serialize};
@@ -532,10 +532,6 @@ impl AtlasInspect {
     pub fn definition_room(max: usize) -> usize {
         (max / 4).min(DEFINITION_MAX)
     }
-    /// The byte share each section renders into, in output order.
-    pub fn shares(max: usize) -> [usize; 4] {
-        [OUTLINE.0, REFS.0, IMPACT.0, CHANGES.0].map(|share| max / 16 * share as usize)
-    }
     /// The smallest text budget any surface renders a compact answer into,
     /// or `None` for JSON, which the query budget bounds.
     pub fn compact_max(&self) -> Option<usize> {
@@ -629,6 +625,7 @@ pub enum AtlasRead {
     Changes(AtlasChanges),
     Outline(AtlasOutline),
     Map(AtlasMap),
+    Coverage(AtlasCoverage),
 }
 impl AtlasRead {
     pub fn options(&self) -> &AtlasOptions {
@@ -640,6 +637,7 @@ impl AtlasRead {
             Self::Changes(v) => &v.options,
             Self::Outline(v) => &v.options,
             Self::Map(v) => &v.options,
+            Self::Coverage(v) => &v.options,
         }
     }
 }
@@ -686,6 +684,7 @@ impl super::AnyOp {
             Self::AtlasChanges(v) => Some(v.options.clone()),
             Self::AtlasOutline(v) => Some(v.options.clone()),
             Self::AtlasMap(v) => Some(v.options.clone()),
+            Self::AtlasCoverage(v) => Some(v.options.clone()),
             Self::RemoteAtlas(v) => Some(AtlasOptions::from(v.request.query.options())),
             _ => None,
         }
@@ -701,9 +700,15 @@ impl super::AnyOutput {
             Self::AtlasFind(v) => exit(&v.value.answer, require_complete, find_facts),
             Self::AtlasRefs(v) => exit(&v.value.answer, require_complete, page_facts),
             Self::AtlasChanges(v) => exit(&v.value.answer, require_complete, page_facts),
-            Self::AtlasImpact(v) => exit(&v.value.answer, require_complete, impact_facts),
+            Self::AtlasImpact(v) => impact_exit(&v.value, require_complete),
             Self::AtlasOutline(v) => exit(&v.value.answer, require_complete, outline_facts),
             Self::AtlasMap(v) => exit(&v.value.answer, require_complete, map_facts),
+            Self::AtlasCoverage(v) => exit(&v.value.answer, require_complete, |found| {
+                (
+                    usize::try_from(found.indexed).unwrap_or(usize::MAX),
+                    !found.full,
+                )
+            }),
             Self::AtlasInspect(v) => inspect_exit(&v.value, require_complete),
             Self::RemoteAtlas(v) => super::remote::remote_atlas_exit(&v.value, require_complete),
             _ => return None,
@@ -726,6 +731,14 @@ pub(super) fn map_facts(map: &RepoMap) -> (usize, bool) {
 /// target has one defining file to read them from, or are the one section
 /// asked for.
 pub(super) fn inspect_exit(v: &AtlasInspectOutput, required: bool) -> u8 {
+    // Definitions to choose from are the answer when nothing else came.
+    if let (Some(InspectFocus::Candidates { capped, .. }), None, None) =
+        (&v.focus, &v.refs, &v.impact)
+    {
+        let index = v.outline.as_ref().map(|answer| &answer.index);
+        let whole = !capped && index.is_some_and(IndexSummary::negative_complete);
+        return if required && !whole { 2 } else { 0 };
+    }
     let only = v.sections() == 1;
     let mut codes = Vec::new();
     codes.extend(v.refs.as_ref().map(|a| exit(a, required, page_facts)));
@@ -750,6 +763,17 @@ pub(super) fn inspect_exit(v: &AtlasInspectOutput, required: bool) -> u8 {
     } else {
         0
     }
+}
+/// A diff also answers with the names it changed, and leaves a gap where not
+/// every file that may use one was read.
+pub(super) fn impact_exit(v: &AtlasImpactOutput, required: bool) -> u8 {
+    let names = v.diff.iter().flat_map(|diff| &diff.names);
+    let unread = v.diff.as_ref().is_some_and(|diff| diff.more_names)
+        || names.clone().any(|name| !name.complete);
+    exit(&v.answer, required, |impact| {
+        let (hits, gap) = impact_facts(impact);
+        (hits + names.clone().count(), gap || unread)
+    })
 }
 /// One page with no cursor: rows trimmed to the byte budget, or changed paths
 /// a diff left unread (past its cap or deadline, or unreadable), are a gap.
