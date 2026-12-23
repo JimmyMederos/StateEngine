@@ -370,6 +370,10 @@ mod tests {
         assert!(qualifiers_match(&["reader"], "a.rs", &["crate::queryreader".into()]).is_none());
         assert!(qualifiers_match(&["store"], "src/store/mod.rs", &[]).is_some());
         assert!(qualifiers_match(&["store"], "src/store.rs", &["reader".into()]).is_none());
+        let invoice = "src/com/shop/Invoice.java";
+        assert!(qualifiers_match(&["com", "shop"], invoice, &[]).is_some());
+        assert!(qualifiers_match(&["com", "bank"], invoice, &[]).is_none());
+        assert!(qualifiers_match(&["shop"], "src/shop/invoice.rs", &[]).is_none());
     }
 
     #[test]

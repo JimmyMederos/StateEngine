@@ -27,6 +27,7 @@ const WITHOUT_SESSION: &[&str] = &[
     "message.send",
     "working_state.get",
     "working_state.set",
+    "atlas.ask",
     "atlas.find",
     "atlas.inspect",
     "atlas.refs",

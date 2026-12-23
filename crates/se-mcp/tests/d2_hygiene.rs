@@ -1,7 +1,9 @@
 use se_core::ops::AnyOp;
 use se_mcp::{
     McpBackend, McpReply, dispatch,
-    prompt::{ManagedStartupHeader, StartupAssignmentScope, StartupAssignments, StartupCount},
+    prompt::{
+        ManagedStartupHeader, StartupAssignmentScope, StartupAssignments, StartupCount, StartupNote,
+    },
 };
 use se_types::{AgentId, ProjectId, Result, SeError, Secret};
 use serde_json::{Value, json};
@@ -56,6 +58,7 @@ fn managed_startup_header_sanitizes_seat_and_project_labels() -> Check {
             project_total: 0,
             complete: true,
         },
+        saved_note: StartupNote::None,
         chief: false,
     };
     let rendered = header.render();
