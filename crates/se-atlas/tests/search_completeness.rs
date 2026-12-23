@@ -341,6 +341,25 @@ fn a_line_with_every_word_is_found_in_any_file() -> TestResult {
 }
 
 #[test]
+fn a_hit_deep_in_a_long_line_shows_its_match() -> TestResult {
+    let text = |fill: &str| format!("{}\n", fill.repeat(9_000));
+    let words = text("word ") + &"word ".repeat(9_000) + "deep_needle(42)" + &text(" tail");
+    let repo = TestRepo::build("long-hit", &[("notes.txt", &words)])?;
+    let quoted = request("\"deep_needle(42)\"");
+    let across = regex(r"deep_\w+\(\d+\)( tail)+\n");
+    for query in [request("deep_needle"), quoted, regex(r"deep_\w+\("), across] {
+        let outcome = run(&repo, &query)?;
+        let [hit] = outcome.hits.as_slice() else {
+            return Err(format!("{}: {outcome:?}", query.query).into());
+        };
+        assert_eq!((hit.line, hit.column), (2, 45_000), "{}", query.query);
+        assert!(hit.text.contains("word deep_needle(42) tail"), "{hit:?}");
+        assert!(hit.text.starts_with('…') && hit.text.ends_with('…'));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_line_of_data_never_leads_but_is_still_found() -> TestResult {
     let data = format!(
         "{{\"a\":\"{}\",\"b\":\"receipt ready remove\"}}\n",

@@ -469,6 +469,11 @@ fn search_hit(view: &View<'_>, full: bool, hit: &Hit) -> Result<SearchHit> {
         None
     };
     let lines = (line > 0).then_some((line, line));
+    let mut pointer = pointer(path, lines, hash, freshness)?;
+    if let Some(span) = &mut pointer.span {
+        // Where the match starts; how long it is, nobody asked.
+        (span.start.byte_column, span.end.byte_column) = (hit.column, hit.column);
+    }
     let mode = mode_of(matched);
     let body = if full && line > 0 {
         body(view.source, path, line)
@@ -477,7 +482,7 @@ fn search_hit(view: &View<'_>, full: bool, hit: &Hit) -> Result<SearchHit> {
     };
     Ok(SearchHit {
         target: HitTarget::Code(CodeHit {
-            pointer: pointer(path, lines, hash, freshness)?,
+            pointer,
             symbol: symbol.map(SymbolId),
             name: hit.text.clone(),
             kind: hit.symbol_kind.map(kind),

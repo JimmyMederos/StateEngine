@@ -115,6 +115,8 @@ pub(crate) struct Candidate {
     pub exact_case: bool,
     pub comment_line: bool,
     pub length: Length,
+    /// The byte of its line where the first match starts, once known.
+    pub at: Option<usize>,
 }
 
 impl Candidate {
@@ -131,6 +133,7 @@ impl Candidate {
             exact_case: false,
             comment_line: false,
             length: Length::Readable,
+            at: None,
         }
     }
 
@@ -215,6 +218,7 @@ impl Candidate {
         self.exact_case |= other.exact_case;
         self.comment_line &= self.field == HitField::Body;
         self.length = self.length.min(other.length);
+        self.at = self.at.or(other.at);
     }
 }
 
@@ -327,6 +331,7 @@ pub(crate) fn to_hit(candidate: Candidate, source: HitSource) -> Hit {
         terms: candidate.terms.len(),
         path: candidate.path,
         line: candidate.line,
+        column: u32::try_from(candidate.at.unwrap_or(0)).unwrap_or(u32::MAX),
         field: candidate.field,
         symbol_kind: candidate.symbol_kind,
         text: candidate.text,

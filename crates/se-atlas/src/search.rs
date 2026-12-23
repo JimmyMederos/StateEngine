@@ -225,6 +225,9 @@ pub struct Hit {
     pub path: String,
     /// 1-based; 0 when the hit is the file's path.
     pub line: u32,
+    /// The byte of the line where the first match starts, from 0; also 0 for
+    /// a hit that no line was read for.
+    pub column: u32,
     pub field: HitField,
     pub symbol_kind: Option<SymbolKind>,
     /// The line, the declaration header, or the path. For a guess, the

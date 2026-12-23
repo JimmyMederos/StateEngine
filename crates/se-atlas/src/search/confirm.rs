@@ -1,7 +1,7 @@
 //! Finding the lines of a file that answer a query.
 //!
 //! A grep matcher finds lines holding any pattern; each such line is then
-//! checked pattern by pattern with [`LineText::contains`], which requires the
+//! checked pattern by pattern with [`LineText::find`], which requires the
 //! match to start and end where the tokenizer would split an identifier, so
 //! `id` matches `user_id` and `userId` but not `valid`. A regex is its own
 //! whole test. The masked readers below serve reference and caller queries.
@@ -11,6 +11,7 @@ use crate::index::{
     extract::{Grammar, char_prefix, lex, tokens::boundary},
 };
 use crate::search::rank::TermHit;
+use grep_matcher::Matcher as _;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, sinks::Lossy};
 use std::{
@@ -22,6 +23,10 @@ use std::{
 const LINES_PER_FILE: usize = 200;
 /// Bytes of a line kept as hit text.
 pub(crate) const TEXT_BYTES: usize = 240;
+/// Marks a side where a long line is cut.
+const CUT: &str = "…";
+/// Bytes of a long line shown before its match.
+const BYTES_BEFORE: usize = 80;
 /// Compiled size of one query's patterns, and of each thread's match cache.
 const REGEX_SIZE_LIMIT: usize = 8 << 20;
 const REGEX_CACHE_LIMIT: usize = 2 << 20;
@@ -94,10 +99,11 @@ impl<'t> LineText<'t> {
         }
     }
 
-    /// Whether `pattern` occurs case-insensitively with token-split edges.
-    pub fn contains(&self, pattern: &Pattern) -> bool {
+    /// The byte where `pattern` first occurs, ignoring case, with token-split
+    /// edges.
+    pub fn find(&self, pattern: &Pattern) -> Option<usize> {
         if pattern.text.is_empty() {
-            return false;
+            return None;
         }
         let lower = self.lower.get_or_init(|| {
             // The Kelvin sign and the dotted capital I.
@@ -106,12 +112,12 @@ impl<'t> LineText<'t> {
                 .then(|| self.line.to_ascii_lowercase())
         });
         match lower {
-            Some(lower) if pattern.chars.is_empty() => self.contains_ascii(lower, &pattern.text),
-            _ => self.contains_wide(pattern),
+            Some(lower) if pattern.chars.is_empty() => self.find_ascii(lower, &pattern.text),
+            _ => self.find_wide(pattern),
         }
     }
 
-    fn contains_ascii(&self, lower: &str, needle: &str) -> bool {
+    fn find_ascii(&self, lower: &str, needle: &str) -> Option<usize> {
         let first = needle.split(' ').next().unwrap_or_default();
         let mut from = 0usize;
         while let Some(rest) = lower.get(from..)
@@ -120,12 +126,12 @@ impl<'t> LineText<'t> {
             let start = from + at;
             let ends = rest.get(at..).and_then(|found| spans(found, needle));
             if ends.is_some_and(|len| self.splits(start) && self.splits(start + len)) {
-                return true;
+                return Some(start);
             }
             // A plain needle starts with one byte.
             from = start + 1;
         }
-        false
+        None
     }
 
     /// Whether the tokenizer would split the line at byte `at`.
@@ -140,7 +146,7 @@ impl<'t> LineText<'t> {
         }
     }
 
-    fn contains_wide(&self, pattern: &Pattern) -> bool {
+    fn find_wide(&self, pattern: &Pattern) -> Option<usize> {
         let (original, lower) = self
             .wide
             .get_or_init(|| (self.line.chars().collect(), lower_chars(self.line)));
@@ -157,9 +163,10 @@ impl<'t> LineText<'t> {
             }
             _ => true,
         };
-        (0..lower.len()).any(|start| {
+        let start = (0..lower.len()).find(|&start| {
             match_at(lower, start, needle).is_some_and(|end| splits(start) && splits(end))
-        })
+        })?;
+        self.line.char_indices().nth(start).map(|(at, _)| at)
     }
 }
 
@@ -274,25 +281,29 @@ fn limited() -> RegexMatcherBuilder {
 
 impl Lines {
     pub fn searcher(&self) -> Searcher {
-        SearcherBuilder::new()
-            .line_number(true)
-            .multi_line(self.across)
-            .build()
+        SearcherBuilder::new().line_number(true).build()
+    }
+
+    /// The byte of `line` where the expression first matches.
+    pub fn position(&self, line: &str) -> Option<usize> {
+        let found = self.matcher.find(line.as_bytes()).ok()?;
+        found.map(|found| found.start())
     }
 
     /// Offer every matching line of `text` to `on_line` as `(line number,
-    /// text)`. A match across lines is offered at its first line.
+    /// text, byte where it matches)`, the last only when it is known already.
+    /// A match across lines is offered at its first line.
     pub fn each(
         &self,
         searcher: &mut Searcher,
         text: &[u8],
-        on_line: impl FnMut(u32, &str),
+        on_line: impl FnMut(u32, &str, Option<usize>),
     ) -> io::Result<()> {
         let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
         let folded = (self.plain_ends && text.contains(&b'\r')).then(|| plain_ends(text));
         let text = folded.as_deref().unwrap_or(text);
         if self.across {
-            self.each_across(searcher, text, on_line)
+            self.each_across(text, on_line)
         } else {
             self.each_within(searcher, text, on_line)
         }
@@ -302,10 +313,11 @@ impl Lines {
         &self,
         searcher: &mut Searcher,
         text: &[u8],
-        mut on_line: impl FnMut(u32, &str),
+        mut on_line: impl FnMut(u32, &str, Option<usize>),
     ) -> io::Result<()> {
         let sink = Lossy(|number, line: &str| {
-            on_line(line_number(number), line.trim_end_matches(['\r', '\n']));
+            let line = line.trim_end_matches(['\r', '\n']);
+            on_line(line_number(number), line, None);
             Ok(true)
         });
         searcher.search_slice(&self.matcher, text, sink)
@@ -313,32 +325,31 @@ impl Lines {
 
     fn each_across(
         &self,
-        searcher: &mut Searcher,
         text: &[u8],
-        mut on_line: impl FnMut(u32, &str),
+        mut on_line: impl FnMut(u32, &str, Option<usize>),
     ) -> io::Result<()> {
         let (mut rest, mut before) = (text, 0u64);
-        while !rest.is_empty() {
-            let mut found = None;
-            let sink = Lossy(|number, lines: &str| {
-                let first = lines.split('\n').next().unwrap_or_default();
-                let first = first.trim_end_matches('\r');
-                on_line(line_number(before + number), first);
-                found = Some(number);
-                Ok(false)
-            });
-            searcher.search_slice(&self.matcher, rest, sink)?;
-            let Some(number) = found else {
-                break;
-            };
+        while !rest.is_empty()
+            && let Some(found) = self.matcher.find(rest).map_err(io::Error::other)?
+        {
+            let (head, tail) = rest.split_at_checked(found.start()).unwrap_or((rest, &[]));
+            let ends = |bytes: &[u8]| bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
+            let start = head
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |at| at + 1);
+            let end = tail.iter().position(|byte| *byte == b'\n');
+            let end = end.map_or(rest.len(), |at| head.len() + at);
+            before += ends(head) + 1;
+            let line = String::from_utf8_lossy(rest.get(start..end).unwrap_or_default());
+            let at = String::from_utf8_lossy(rest.get(start..head.len()).unwrap_or_default());
+            on_line(
+                line_number(before),
+                line.trim_end_matches('\r'),
+                Some(at.len()),
+            );
             // Go on after the line just offered.
-            let lines = usize::try_from(number).unwrap_or(usize::MAX);
-            let mut ends = rest.iter().enumerate().filter(|(_, byte)| **byte == b'\n');
-            let Some((end, _)) = ends.nth(lines.saturating_sub(1)) else {
-                break;
-            };
             rest = rest.get(end + 1..).unwrap_or_default();
-            before += number;
         }
         Ok(())
     }
@@ -459,9 +470,27 @@ pub(crate) fn masked_code(path: &str, bytes: &[u8]) -> Option<String> {
     Some(lex::mask_for(Grammar::detect(path), &raw))
 }
 
-/// The trimmed text of a line as shown in a hit.
-pub fn hit_text(line: &str) -> String {
-    char_prefix(line.trim(), TEXT_BYTES).to_owned()
+/// The trimmed text of a line as shown in a hit. Of a long line, the part
+/// around byte `at`, where it matches, with `…` where it is cut.
+pub fn hit_text(line: &str, at: usize) -> String {
+    let text = line.trim();
+    if text.len() <= TEXT_BYTES {
+        return text.to_owned();
+    }
+    let at = at.saturating_sub(line.len() - line.trim_start().len());
+    let room = TEXT_BYTES - 2 * CUT.len();
+    let last = text.len().saturating_sub(room);
+    let from = text.ceil_char_boundary(at.saturating_sub(BYTES_BEFORE).min(last));
+    // Too close to the start to be worth a cut.
+    let from = if from <= CUT.len() { 0 } else { from };
+    let shown = char_prefix(text.get(from..).unwrap_or_default(), room);
+    let open = if from > 0 { CUT } else { "" };
+    let close = if from + shown.len() < text.len() {
+        CUT
+    } else {
+        ""
+    };
+    format!("{open}{shown}{close}")
 }
 
 #[cfg(test)]
@@ -482,18 +511,47 @@ mod tests {
     fn matches_need_identifier_split_edges() {
         let id = pattern("id");
         for line in ["let user_id = 1;", "userId", "ID", "fn id()", "x.id"] {
-            assert!(LineText::new(line).contains(&id), "{line}");
+            assert!(LineText::new(line).find(&id).is_some(), "{line}");
         }
         for line in ["valid", "idx", "IDs", "userid"] {
-            assert!(!LineText::new(line).contains(&id), "{line}");
+            assert!(!LineText::new(line).find(&id).is_some(), "{line}");
         }
         let run = pattern("self.conn.run");
-        assert!(LineText::new("    Self.conn.runQuery()").contains(&run));
-        assert!(!LineText::new("self.conn.running").contains(&run));
+        assert!(
+            LineText::new("    Self.conn.runQuery()")
+                .find(&run)
+                .is_some()
+        );
+        assert!(!LineText::new("self.conn.running").find(&run).is_some());
         let phrase = pattern("open the door");
-        assert!(LineText::new("// Open   the\tdoor now").contains(&phrase));
-        assert!(!LineText::new("open thedoor").contains(&phrase));
+        assert!(
+            LineText::new("// Open   the\tdoor now")
+                .find(&phrase)
+                .is_some()
+        );
+        assert!(!LineText::new("open thedoor").find(&phrase).is_some());
         let arrow = pattern("->");
-        assert!(LineText::new("fn f() -> u8").contains(&arrow));
+        assert!(LineText::new("fn f() -> u8").find(&arrow).is_some());
+    }
+
+    #[test]
+    fn a_long_line_is_shown_around_its_match() {
+        let line = format!("  {}needle{}", "é ".repeat(300), " after".repeat(100));
+        let at = line.find("needle").unwrap_or_default();
+        let shown = hit_text(&line, at);
+        assert!(shown.starts_with('…') && shown.ends_with('…'), "{shown}");
+        assert!(
+            shown.contains("needle after") && shown.len() <= TEXT_BYTES,
+            "{shown}"
+        );
+        // Near an end, only the other side is cut.
+        let shown = hit_text(&line, 2);
+        assert!(shown.starts_with("é é") && shown.ends_with('…'), "{shown}");
+        let shown = hit_text(&line, line.len() - 5);
+        assert!(
+            shown.starts_with('…') && shown.ends_with("after after"),
+            "{shown}"
+        );
+        assert_eq!(hit_text("\tshort needle \n", 7), "short needle");
     }
 }

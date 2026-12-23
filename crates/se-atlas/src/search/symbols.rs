@@ -254,6 +254,7 @@ pub(crate) fn guesses(
             out.push(Hit {
                 path: row.path.clone(),
                 line,
+                column: 0,
                 field,
                 symbol_kind,
                 text: token.text.clone(),

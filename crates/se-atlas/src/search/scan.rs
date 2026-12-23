@@ -344,7 +344,7 @@ impl Scan<'_> {
         searcher: &mut Searcher,
         found: &mut Found<'_, '_>,
     ) -> io::Result<bool> {
-        let on_line = |line: u32, text: &str| found.line(line, text);
+        let on_line = |line: u32, text: &str, at: Option<usize>| found.line(line, text, at);
         if !source.prefix_only {
             self.lines.each(searcher, &source.bytes, on_line)?;
             return Ok(true);
@@ -400,7 +400,7 @@ impl<'a, 's> Found<'a, 's> {
         }
     }
 
-    fn line(&mut self, line: u32, text: &str) {
+    fn line(&mut self, line: u32, text: &str, at: Option<usize>) {
         let field = if self.declared.binary_search(&line).is_ok() {
             HitField::Signature
         } else {
@@ -411,9 +411,11 @@ impl<'a, 's> Found<'a, 's> {
         };
         self.any = true;
         let path = &self.file.path;
+        let lines = self.scan.lines;
         let complete = |mut hit: Candidate| {
             hit.path.clone_from(path);
-            hit.text = hit_text(text);
+            hit.at = at.or(hit.at).or_else(|| lines.position(text));
+            hit.text = hit_text(text, hit.at.unwrap_or(0));
             hit
         };
         if let Some(held) = &mut self.held {

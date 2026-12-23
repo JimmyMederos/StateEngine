@@ -294,7 +294,8 @@ impl Plan {
     pub fn match_text(&self, text: &str, candidate: &mut Candidate) {
         let text = LineText::new(text);
         for pattern in &self.patterns {
-            if text.contains(pattern) {
+            if let Some(at) = text.find(pattern) {
+                candidate.at = Some(candidate.at.map_or(at, |first| first.min(at)));
                 self.apply(candidate, pattern.covers, pattern.hit);
                 candidate.full_compact |= pattern.full;
             }
@@ -325,6 +326,7 @@ impl Plan {
         let mut candidate = Candidate::new(file, path, 0, HitField::Path, self.terms);
         self.match_text(path, &mut candidate);
         candidate.text = path.to_owned();
+        candidate.at = None;
         self.satisfied(&candidate).then_some(candidate)
     }
 
@@ -366,6 +368,7 @@ impl Plan {
                 continue;
             }
             self.match_text(&symbol.sig, &mut hit);
+            hit.at = None;
             if self.satisfied(&hit) {
                 hit.symbol_kind = Some(symbol.kind);
                 hit.exact_case = self

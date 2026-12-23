@@ -152,7 +152,14 @@ pub(crate) fn scan_ref_file(
             let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
                 return false;
             };
-            emit(line, hit_text(raw), k);
+            // Masked code keeps every byte where it was.
+            let names = spec.names.iter();
+            let at = names.filter_map(|&(name, case_exact, _)| {
+                find_words(code, name, case_exact)
+                    .first()
+                    .map(|(at, _)| *at)
+            });
+            emit(line, hit_text(raw, at.min().unwrap_or(0)), k);
             true
         },
     )
