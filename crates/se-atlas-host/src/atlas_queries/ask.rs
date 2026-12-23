@@ -508,8 +508,11 @@ impl Asked<'_> {
     }
 
     fn run(&self, input: &AtlasFind) -> AtlasResult<AtlasFindOutput> {
+        let mut query = input.query()?;
+        // The rows cap above is not a page size the caller asked for.
+        query.guesses = self.options.limit.is_none().then_some(ATLAS_GUESS_PAGE);
         Ok(AtlasFindOutput {
-            answer: self.engine.find(&input.query()?, self.records)?,
+            answer: self.engine.find(&query, self.records)?,
         })
     }
 }

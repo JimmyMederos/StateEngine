@@ -384,3 +384,32 @@ fn only_a_cut_answer_names_the_impact_section() -> TestResult {
     assert!(cut.contains("--section impact"), "{cut}");
     Ok(())
 }
+
+/// Protects: a description asked as a question gets the same short page of
+/// guesses as find gives, unless the call names a page size.
+#[test]
+fn a_description_gets_as_few_guesses_as_find_gives() -> TestResult {
+    let shop = |n: usize| {
+        format!(
+            "pub struct Shop{n};\n\nimpl Shop{n} {{\n    /// Work out the discount a loyal customer gets on an order.\n    pub fn price{n}(&self) -> u32 {{\n        {n}\n    }}\n}}\n"
+        )
+    };
+    let shops: Vec<(String, String)> = (1..=14)
+        .map(|n| (format!("src/shop{n}.rs"), shop(n)))
+        .collect();
+    let files: Vec<(&str, &str)> = shops
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let live = LiveRoot::start("ask-guesses", &files)?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let asked = "discount for a loyal customer order";
+    let shown = text(&live, &[asked])?;
+    assert_eq!(shown.matches(" · guess: ").count(), 8, "{shown}");
+    let mut named = input(&[asked], AtlasFormat::Compact)?;
+    named.options.limit = Some(12);
+    let shown = compact(&run(&live, named)?, 16384 - 256, false, Surface::Cli)?;
+    let shown = shown.ok_or("no compact text")?;
+    assert_eq!(shown.matches(" · guess: ").count(), 12, "{shown}");
+    Ok(())
+}
