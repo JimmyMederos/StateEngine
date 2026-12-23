@@ -266,13 +266,6 @@ pub(crate) struct ImpactWalk {
     found: Found<se_atlas::query::impact::Impact>,
 }
 
-impl ImpactWalk {
-    /// Whether its time ended before it was done.
-    pub(crate) fn is_cut(&self) -> bool {
-        matches!(&self.found, Found::Found(found) if found.deadline_reached)
-    }
-}
-
 pub(crate) fn walk_impact(shared: &Shared, query: &ImpactQuery) -> Result<ImpactWalk> {
     let (index, dirty) = shared.snapshot()?;
     let request = ImpactRequest {

@@ -69,20 +69,13 @@ pub(super) fn impact(
     let scope = touched::scope(engine, &changed, listed)?;
     let index = engine.summary()?;
     let query = |target: &AtlasTarget| diff.query(target.clone());
-    let begun = Instant::now();
     let (mut merged, paths, more) = collect_impact(
         scope.files,
         initial_more,
         index,
         IMPACT_WORK,
         |target| engine.walk_impact(&query(target)),
-        |target, mut walk| {
-            // On a busy machine the walks beside it may have taken its time.
-            if walk.is_cut() && begun.elapsed() < IMPACT_WORK {
-                walk = engine.walk_impact(&query(target))?;
-            }
-            engine.impact_of(walk, &query(target), records)
-        },
+        |target, walk| engine.impact_of(walk, &query(target), records),
     )?;
     if let Read::Present { value } = &mut merged.data {
         let changed = all.iter().map(String::as_str).collect();
