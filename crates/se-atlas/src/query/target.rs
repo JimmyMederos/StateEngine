@@ -5,23 +5,31 @@
 //! `path:line` for the innermost symbol spanning that line (the file itself
 //! when none does), then `path::name` for the definitions of a name in one
 //! file, then an exact symbol name (case-insensitive, optionally
-//! qualified as `Parent::name` or `Parent.name`). When nothing matches, up
-//! to three close spellings come back from the typo-tolerant matcher.
-use super::dir_of;
+//! qualified as `Parent::name` or `Parent.name`). A name that is both a
+//! declaration and some type's field or enum value is the declaration. When
+//! nothing matches, up to three close spellings come back: the named type's
+//! own members first, then the typo-tolerant matcher's.
+mod named;
+mod suggest;
+
+pub(crate) use named::symbols_named;
+pub use named::{Namesakes, namesakes};
+
+use super::TargetOf;
 use crate::index::{
     Result,
     extract::{
         SymbolKind,
-        declared::{
-            file_module_segments, norm_segment, parse_qualified, qualifiers_match,
-            split_symbol_segments,
-        },
+        declared::{file_module_segments, norm_segment, split_symbol_segments},
         display_name,
     },
     policy,
     store::{ReadSnapshot, Reader},
 };
+use named::named_in_file;
 use rusqlite::{OptionalExtension, Row, params};
+use std::collections::{BTreeSet, HashSet};
+use suggest::{path_suggestions, symbol_suggestions};
 
 /// Close spellings offered for a target that matched nothing.
 pub const MAX_SUGGESTIONS: usize = 3;
@@ -29,6 +37,11 @@ pub const MAX_SUGGESTIONS: usize = 3;
 pub const MAX_DEFINITIONS: usize = 64;
 /// Definitions of one name judged for an exact spelling.
 pub const MAX_SCANNED_DEFINITIONS: usize = 4_096;
+/// The codes of kinds that share a name with a declaration without being one:
+/// members, and the headings, keys and items of documents and data files.
+const LESSER_KINDS: &str = "(14, 16, 17, 21, 22)";
+/// The codes of [`SymbolKind::is_member`] kinds, as a SQL list.
+pub(crate) const MEMBER_KINDS: &str = "(21, 22)";
 
 /// What the caller asked about.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +87,23 @@ pub struct SymbolRef {
     /// The indexed content hash of the file revision this symbol's lines and
     /// signature describe, read in the same snapshot as they were.
     pub revision: [u8; 32],
+    /// The type a field or enum value belongs to; `None` for anything else.
+    pub owner: Option<Owner>,
+}
+
+impl SymbolRef {
+    /// Whether this is a field or an enum value rather than a declaration.
+    pub fn is_member(&self) -> bool {
+        self.kind.is_some_and(SymbolKind::is_member)
+    }
+}
+
+/// The declaration a member stands in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub name: String,
+    pub line: u32,
+    pub end_line: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,7 +199,21 @@ fn auto(snapshot: &ReadSnapshot<'_>, text: &str) -> Result<Resolved> {
     // Judged before `./` is stripped, so `./credentials` stays a path.
     let path_like = text.contains(['/', '\\', '.']);
     if path_like && policy::file_denied(&path) {
-        return Ok(Resolved::Refused { path });
+        // `Envelope.key` is a field, though a file could be named so.
+        let (symbols, capped) = if text.contains(['/', '\\']) {
+            (Vec::new(), false)
+        } else {
+            symbols_named(snapshot, text)?
+        };
+        let mut held = !symbols.is_empty();
+        for symbol in &symbols {
+            held &= symbol_scope(snapshot, symbol)?.0;
+        }
+        return Ok(if held {
+            Resolved::Symbols { symbols, capped }
+        } else {
+            Resolved::Refused { path }
+        });
     }
     if let Some(file) = file_by_path(snapshot, &path)? {
         return Ok(Resolved::File(file));
@@ -279,6 +323,7 @@ fn symbol_row(row: &Row<'_>) -> rusqlite::Result<SymbolRef> {
         file: file_row(row, 7)?,
         sig,
         revision: row.get(12)?,
+        owner: None,
     })
 }
 
@@ -293,13 +338,15 @@ pub(crate) struct FileSymbol {
     pub end_line: u32,
 }
 
-/// Load every symbol with a known span in `file_id`.
+/// Load every declaration with a known span in `file_id`. Fields and enum
+/// values enclose nothing, so the type around them does.
 pub(crate) fn file_symbols(snapshot: &ReadSnapshot<'_>, file_id: i64) -> Result<Vec<FileSymbol>> {
-    let mut select = snapshot.connection().prepare_cached(
+    let mut select = snapshot.connection().prepare_cached(&format!(
         "SELECT s.id, s.parent, s.key, v.tok, s.sig, s.line, s.end_line
          FROM sym s JOIN vocab v ON v.id = s.name
-         WHERE s.file=?1 AND s.line IS NOT NULL AND s.end_line IS NOT NULL",
-    )?;
+         WHERE s.file=?1 AND s.line IS NOT NULL AND s.end_line IS NOT NULL
+           AND COALESCE(s.kind, 0) NOT IN {MEMBER_KINDS}"
+    ))?;
     let rows = select.query_map([file_id], |row| {
         let lower: String = row.get(3)?;
         let sig: Option<String> = row.get(4)?;
@@ -333,121 +380,75 @@ pub(crate) fn tightest_enclosing(symbols: &[FileSymbol], site_line: u32) -> Opti
 }
 
 /// The innermost symbol spanning `line` in `file`: the shortest span, and
-/// of equal spans the one with no child spanning the line.
+/// of equal spans the one with no child spanning the line. A type written on
+/// one line with its members is the type.
 fn enclosing(snapshot: &ReadSnapshot<'_>, file: &FileRef, line: u32) -> Result<Option<SymbolRef>> {
     let sql = format!(
         "{SYMBOL_SELECT} WHERE s.file=?1 AND s.line<=?2 AND s.end_line>=?2
-         ORDER BY (s.end_line - s.line),
+         ORDER BY s.kind IN {MEMBER_KINDS} AND EXISTS(
+             SELECT 1 FROM sym p WHERE p.id=s.parent AND p.line=s.line),
+           (s.end_line - s.line),
            EXISTS(SELECT 1 FROM sym c WHERE c.file=?1 AND c.line<=?2 AND c.end_line>=?2
-             AND c.parent=s.id),
+             AND c.parent=s.id AND c.line>s.line),
            s.id DESC LIMIT 1"
     );
-    Ok(snapshot
+    let found = snapshot
         .connection()
         .prepare_cached(&sql)?
         .query_row(params![file.id, line], symbol_row)
-        .optional()?)
+        .optional()?;
+    let mut found: Vec<SymbolRef> = found.into_iter().collect();
+    attach_owners(snapshot, &mut found)?;
+    Ok(found.pop())
 }
 
-/// Every definition of a name, by path then line, up to [`MAX_DEFINITIONS`];
-/// the flag says more exist. Qualified names (`module::symbol`, `Type::method`,
-/// `pkg.mod.Class.method`) narrow by parent-symbol chain and file/module path.
-pub(crate) fn symbols_named(
-    snapshot: &ReadSnapshot<'_>,
-    text: &str,
-) -> Result<(Vec<SymbolRef>, bool)> {
-    named_among(snapshot, None, text)
-}
-
-/// The definitions of a name in one file.
-fn named_in_file(
-    snapshot: &ReadSnapshot<'_>,
-    file: &FileRef,
-    text: &str,
-) -> Result<(Vec<SymbolRef>, bool)> {
-    named_among(snapshot, Some(file.id), text)
-}
-
-fn named_among(
-    snapshot: &ReadSnapshot<'_>,
-    file: Option<i64>,
-    text: &str,
-) -> Result<(Vec<SymbolRef>, bool)> {
-    let (qualifiers, name) = parse_qualified(text);
-    let Some(token) = (!name.is_empty())
-        .then(|| snapshot.token_id(&name.to_lowercase()))
-        .transpose()?
-        .flatten()
-    else {
-        return Ok((Vec::new(), false));
-    };
-    let scan = MAX_SCANNED_DEFINITIONS as i64 + 1;
-    let (mut exact_both, mut exact_name, mut any, mut scanned) =
-        (Vec::new(), Vec::new(), Vec::new(), 0usize);
-    let sql = if qualifiers.is_empty() {
-        "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line, f.id, f.path, f.key, f.lang, f.flags, f.hash, s.parent FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file WHERE s.name=?1 AND (?3 IS NULL OR s.file=?3) ORDER BY f.path, s.line, s.id LIMIT ?2".to_owned()
-    } else {
-        "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line,
-            f.id, f.path, f.key, f.lang, f.flags, f.hash, s.parent
-            FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file
-            LEFT JOIN sym p ON p.id = s.parent LEFT JOIN vocab vp ON vp.id = p.name
-            WHERE s.name=?1 AND (
-              (s.parent IS NOT NULL AND (vp.tok = ?2
-                OR (length(vp.tok) >= length(?2) + 2 AND substr(vp.tok, -length(?2) - 2) = '::' || ?2)
-                OR (length(vp.tok) >= length(?2) + 1 AND substr(vp.tok, -length(?2) - 1) = '.' || ?2)))
-              OR (s.parent IS NULL AND (?3 = '' OR instr(lower(replace(f.path, '-', '_')), ?3) > 0))
-            ) AND (?5 IS NULL OR s.file=?5) ORDER BY f.path, s.line, s.id LIMIT ?4"
-            .to_owned()
-    };
-    let mut select = snapshot.connection().prepare_cached(&sql)?;
-    let mut rows = if qualifiers.is_empty() {
-        select.query(params![token, scan, file])?
-    } else {
-        let last = qualifiers.last().copied().unwrap_or("");
-        let last_norm = norm_segment(last);
-        let needle = if last.eq_ignore_ascii_case("crate") || !last_norm.is_ascii() {
-            ""
-        } else {
-            last_norm.as_str()
-        };
-        select.query(params![token, last.to_lowercase(), needle, scan, file])?
-    };
-    while let Some(row) = rows.next()? {
-        let (symbol, parent) = (symbol_row(row)?, row.get::<_, Option<i64>>(13)?);
-        scanned += 1;
-        if scanned > MAX_SCANNED_DEFINITIONS
-            || exact_both.len() > MAX_DEFINITIONS
-            || (qualifiers.is_empty() && exact_name.len() > MAX_DEFINITIONS)
-        {
-            break;
+/// Give each member the declaration it stands in.
+fn attach_owners(snapshot: &ReadSnapshot<'_>, symbols: &mut [SymbolRef]) -> Result<()> {
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT v.tok, p.sig, p.line, p.end_line FROM sym s JOIN sym p ON p.id = s.parent
+         JOIN vocab v ON v.id = p.name WHERE s.id=?1",
+    )?;
+    for symbol in symbols {
+        if !symbol.is_member() || symbol.owner.is_some() {
+            continue;
         }
-        let qual_exact = if qualifiers.is_empty() {
-            false
-        } else {
-            let ancestors = ancestor_names(snapshot, parent)?;
-            let Some(exact) = qualifiers_match(&qualifiers, &symbol.file.path, &ancestors) else {
-                continue;
-            };
-            exact
-        };
-        if symbol.name == name && qual_exact {
-            exact_both.push(symbol);
-        } else if symbol.name == name && exact_name.len() <= MAX_DEFINITIONS {
-            exact_name.push(symbol);
-        } else if any.len() <= MAX_DEFINITIONS {
-            any.push(symbol);
+        symbol.owner = select
+            .query_row([symbol.id], |row| {
+                let sig: Option<String> = row.get(1)?;
+                Ok(Owner {
+                    name: display_name(sig.as_deref(), &row.get::<_, String>(0)?),
+                    line: row.get::<_, Option<u32>>(2)?.unwrap_or(0),
+                    end_line: row.get::<_, Option<u32>>(3)?.unwrap_or(0),
+                })
+            })
+            .optional()?;
+    }
+    Ok(())
+}
+
+/// The files naming a type that holds one of the target's fields or enum
+/// values; `None` for any other target.
+pub(crate) fn owner_holders(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+) -> Result<Option<HashSet<i64>>> {
+    let symbols = target.symbols();
+    if symbols.is_empty() || !symbols.iter().all(SymbolRef::is_member) {
+        return Ok(None);
+    }
+    let owners: BTreeSet<String> = symbols
+        .iter()
+        .filter_map(|symbol| symbol.owner.as_ref())
+        .map(|owner| owner.name.to_lowercase())
+        .collect();
+    let mut holding = HashSet::new();
+    for owner in owners {
+        if let Some(token) = snapshot.token_id(&owner)? {
+            let postings = snapshot.read_postings(token)?;
+            holding.extend(postings.into_iter().map(|(file, _)| file));
         }
     }
-    let mut found = if !exact_both.is_empty() {
-        exact_both
-    } else if !exact_name.is_empty() {
-        exact_name
-    } else {
-        any
-    };
-    let capped = found.len() > MAX_DEFINITIONS || scanned > MAX_SCANNED_DEFINITIONS;
-    found.truncate(MAX_DEFINITIONS);
-    Ok((found, capped))
+    Ok(Some(holding))
 }
 
 /// Walk up a symbol's parent chain (outermost first), bounded against cycles.
@@ -499,89 +500,4 @@ pub(crate) fn symbol_scope(
         out.extend(split_symbol_segments(&anc).into_iter().map(norm_segment));
     }
     Ok((parent.is_some(), out))
-}
-
-/// Names of indexed symbols close to `text`, best first.
-fn symbol_suggestions(snapshot: &ReadSnapshot<'_>, text: &str) -> Result<Vec<String>> {
-    let (qualifiers, name) = parse_qualified(text);
-    let lower = name.to_lowercase();
-    if lower.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out: Vec<String> = Vec::new();
-    if !qualifiers.is_empty() {
-        for sym in symbols_named(snapshot, name)?.0 {
-            if out.len() >= MAX_SUGGESTIONS {
-                break;
-            }
-            if let Some(scope) = symbol_scope(snapshot, &sym)?.1.last() {
-                let shown = format!("{scope}::{}", sym.name);
-                if !out.contains(&shown) {
-                    out.push(shown);
-                }
-            }
-        }
-    }
-    let mut sig = snapshot
-        .connection()
-        .prepare_cached("SELECT sig FROM sym WHERE name=?1 ORDER BY id LIMIT 1")?;
-    for (id, text) in crate::search::spellings(snapshot, &lower)? {
-        if out.len() >= MAX_SUGGESTIONS {
-            break;
-        }
-        let Some(signature) = sig
-            .query_row([id], |r| r.get::<_, Option<String>>(0))
-            .optional()?
-        else {
-            continue;
-        };
-        let shown = display_name(signature.as_deref(), &text);
-        if !out.contains(&shown) {
-            out.push(shown);
-        }
-    }
-    Ok(out)
-}
-
-/// Indexed paths with the same file name, or in the same directory.
-fn path_suggestions(snapshot: &ReadSnapshot<'_>, path: &str) -> Result<Vec<String>> {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if name.is_empty() {
-        return Ok(Vec::new());
-    }
-    let conn = snapshot.connection();
-    let mut out = Vec::new();
-    let mut by_name = conn.prepare_cached(
-        "SELECT path FROM files WHERE path=?1 OR path LIKE '%/' || ?2 ESCAPE '\\'
-         ORDER BY length(path), path LIMIT ?3",
-    )?;
-    let escaped = escape_like(name);
-    let rows = by_name.query_map(params![name, escaped, MAX_SUGGESTIONS as i64], |row| {
-        row.get(0)
-    })?;
-    for row in rows {
-        out.push(row?);
-    }
-    let dir = dir_of(path);
-    if out.is_empty() && !dir.is_empty() {
-        let mut in_dir = conn.prepare_cached(
-            "SELECT path FROM files WHERE path > ?1 AND path < ?2 ORDER BY path LIMIT ?3",
-        )?;
-        let (low, high) = (format!("{dir}/"), format!("{dir}0"));
-        for row in in_dir.query_map(params![low, high, MAX_SUGGESTIONS as i64], |row| row.get(0))? {
-            out.push(row?);
-        }
-    }
-    Ok(out)
-}
-
-fn escape_like(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }

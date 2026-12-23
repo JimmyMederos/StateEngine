@@ -2,7 +2,7 @@
 use crate::index::{
     Result,
     custody::SourceFile,
-    extract::{Extracted, Symbol, covers::Cover, file_key, parents_first},
+    extract::{Extracted, Symbol, covers::Cover, file_key, parents_first, rust::macros::CallArg},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -103,6 +103,12 @@ pub(crate) fn export_code(symbol: &Symbol) -> i64 {
     i64::from(symbol.named_export) | (i64::from(symbol.default_export) << 1)
 }
 
+/// The value stored in `sym.accuracy`: the file's own `accuracy`, or which
+/// macro argument names a symbol only a macro call declares.
+pub(crate) fn accuracy_code(symbol: &Symbol, accuracy: i64) -> i64 {
+    symbol.made.map_or(accuracy, CallArg::code)
+}
+
 pub(crate) fn insert_symbol(
     insert: &mut rusqlite::Statement<'_>,
     symbol: &Symbol,
@@ -119,7 +125,7 @@ pub(crate) fn insert_symbol(
         symbol.kind.code(),
         symbol.line,
         symbol.end_line,
-        accuracy,
+        accuracy_code(symbol, accuracy),
         export_code(symbol),
         symbol.sig,
         symbol.sig_hash,

@@ -62,7 +62,9 @@ pub(crate) fn expand_intra_file(
     let Some(root) = root else {
         return Ok(empty(ImpactIncomplete::default(), false));
     };
-    if target.symbols().is_empty() {
+    // A bare word is no use of a field or an enum value, so following the
+    // functions that hold one would follow every local of the same name.
+    if target.symbols().iter().all(SymbolRef::is_member) {
         return Ok(empty(ImpactIncomplete::default(), false));
     }
     let mut by_file: HashMap<i64, (&str, Vec<&SymbolRef>)> = HashMap::new();

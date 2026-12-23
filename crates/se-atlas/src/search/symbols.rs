@@ -10,7 +10,10 @@ use crate::index::{
     },
     store::ReadSnapshot,
 };
-use crate::query::target::ancestor_names;
+use crate::query::{
+    made::{Judge, settled},
+    target::ancestor_names,
+};
 use crate::search::{
     Hit, HitField, HitSource, MatchKind, Scope,
     confirm::Covers,
@@ -28,18 +31,19 @@ use std::{
 /// Symbol rows read per matched token.
 const SYMBOLS_PER_TOKEN: i64 = 512;
 const SCOPED_SYMBOLS_PER_TOKEN: i64 = 8_192;
-const BY_NAME: &str =
-    "SELECT file, line, kind, sig FROM sym WHERE name=?1 ORDER BY file, line LIMIT ?2";
+/// Fields and enum values come last, so they never use up the row cap.
+const BY_NAME: &str = "SELECT file, line, kind, sig, accuracy FROM sym WHERE name=?1
+ ORDER BY kind IN (21, 22), file, line LIMIT ?2";
 /// Definitions named `?1` whose parent matches `?2` (exact or trailing `::` / `.`
 /// segment), or top-level definitions whose path matches module name `?3` (empty
 /// when non-ASCII so Rust's Unicode check decides).
-const BY_NAME_IN_CONTEXT: &str = "SELECT s.file, s.line, s.kind, s.sig, s.parent, f.path
+const BY_NAME_IN_CONTEXT: &str = "SELECT s.file, s.line, s.kind, s.sig, s.accuracy, s.parent, f.path
  FROM sym s JOIN files f ON f.id = s.file LEFT JOIN sym p ON p.id = s.parent LEFT JOIN vocab v ON v.id = p.name
  WHERE s.name=?1 AND (v.tok = ?2
    OR (length(v.tok) >= length(?2) + 2 AND substr(v.tok, -length(?2) - 2) = '::' || ?2)
    OR (length(v.tok) >= length(?2) + 1 AND substr(v.tok, -length(?2) - 1) = '.' || ?2)
    OR (s.parent IS NULL AND (?3 = '' OR instr(lower(replace(f.path, '-', '_')), ?3) > 0)))
- ORDER BY s.file, s.line LIMIT ?4";
+ ORDER BY s.kind IN (21, 22), s.file, s.line LIMIT ?4";
 
 /// The limit applies before the scope filter, so a filtered search reads
 /// further to find definitions inside its scope.
@@ -51,15 +55,41 @@ fn limit(scope: &Scope) -> i64 {
     }
 }
 
-/// One `sym` row: file, line, kind code and declaration header.
-type SymbolRow = (i64, i64, i64, Option<String>);
+/// One `sym` row: file, line, kind code, declaration header and accuracy.
+type SymbolRow = (i64, i64, i64, Option<String>, Option<i64>);
 
 fn symbol_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRow> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+/// Whether leaving a row out past the cap loses a definition. A field's or
+/// enum value's line is still found by its text.
+fn declares(symbol: &SymbolRow) -> bool {
+    !SymbolKind::from_code(symbol.2).is_some_and(SymbolKind::is_member)
+}
+
+/// Give a name passed to a macro the kind the macro gives it; false for one
+/// the macro only uses.
+fn settle(
+    judge: &mut Judge,
+    conn: &Connection,
+    path: &str,
+    symbol: &mut SymbolRow,
+) -> Result<bool> {
+    let row = (symbol.2, symbol.3.as_deref(), symbol.4);
+    let kind = settled(judge, conn, path, row)?;
+    symbol.2 = kind.unwrap_or(symbol.2);
+    Ok(kind.is_some())
 }
 
 fn candidate(plan: &Plan, row: &FileRow, symbol: SymbolRow, file: i64) -> Candidate {
-    let (_, line, kind, sig) = symbol;
+    let (_, line, kind, sig, _) = symbol;
     let line = u32::try_from(line).unwrap_or(0);
     let mut candidate = Candidate::new(file, &row.path, line, HitField::Symbol, plan.terms);
     candidate.symbol_kind = SymbolKind::from_code(kind);
@@ -80,21 +110,25 @@ pub(crate) fn token_hits(
     let mut truncated = false;
     let cap = limit(scope);
     let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
+    let mut judge = Judge::default();
     let mut select = conn.prepare_cached(BY_NAME)?;
     for token in &plan.symbol_tokens {
         for (seen, symbol) in select
             .query_map(rusqlite::params![token.id, cap + 1], symbol_row)?
             .enumerate()
         {
-            let symbol = symbol?;
+            let mut symbol = symbol?;
             if seen >= cap_usize {
-                truncated = true;
+                truncated |= declares(&symbol);
                 break;
             }
             let file = symbol.0;
             let Some(row) = rows.admitted(file, scope)? else {
                 continue;
             };
+            if !settle(&mut judge, conn, &row.path, &mut symbol)? {
+                continue;
+            }
             let mut candidate = candidate(plan, &row, symbol, file);
             candidate.exact_case = plan
                 .query_exact_word
@@ -127,6 +161,7 @@ pub(crate) fn literal_hits(
     let mut by_name = conn.prepare_cached(BY_NAME)?;
     let mut in_context = conn.prepare_cached(BY_NAME_IN_CONTEXT)?;
     let mut by_place: HashMap<(i64, i64), Candidate> = HashMap::new();
+    let mut judge = Judge::default();
     let mut truncated = false;
     let cap = limit(scope);
     let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
@@ -147,7 +182,7 @@ pub(crate) fn literal_hits(
             {
                 let symbol = symbol?;
                 if seen >= cap_usize {
-                    truncated = true;
+                    truncated |= declares(&symbol);
                     break;
                 }
                 found.push(symbol);
@@ -171,14 +206,14 @@ pub(crate) fn literal_hits(
                 in_context.query_map(rusqlite::params![id, last, path_needle, cap + 1], |row| {
                     Ok((
                         symbol_row(row)?,
-                        row.get::<_, Option<i64>>(4)?,
-                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, String>(6)?,
                     ))
                 })?;
             for (seen, symbol) in named.enumerate() {
                 let (symbol, parent_id, path) = symbol?;
                 if seen >= cap_usize {
-                    truncated = true;
+                    truncated |= declares(&symbol);
                     break;
                 }
                 let ancestors = ancestor_names(snapshot, parent_id)?;
@@ -187,7 +222,7 @@ pub(crate) fn literal_hits(
                 }
             }
         }
-        for symbol in found {
+        for mut symbol in found {
             let place = (symbol.0, symbol.1);
             if let Some(known) = by_place.get_mut(&place) {
                 known.record(term, pattern.hit);
@@ -196,6 +231,9 @@ pub(crate) fn literal_hits(
             let Some(row) = rows.admitted(symbol.0, scope)? else {
                 continue;
             };
+            if !settle(&mut judge, conn, &row.path, &mut symbol)? {
+                continue;
+            }
             let mut candidate = candidate(plan, &row, symbol, place.0);
             plan.match_text(&candidate.text.clone(), &mut candidate);
             candidate.record(term, pattern.hit);
@@ -224,7 +262,8 @@ pub(crate) fn guesses(
     let mut out: Vec<Hit> = Vec::new();
     let mut seen = HashSet::new();
     let mut symbols = snapshot.connection().prepare_cached(
-        "SELECT file, line, kind FROM sym WHERE name=?1 ORDER BY file, line LIMIT 16",
+        "SELECT file, line, kind FROM sym WHERE name=?1
+         ORDER BY kind IN (21, 22), file, line LIMIT 16",
     )?;
     for token in &plan.near {
         if out.len() == 3 || !seen.insert(token.id) {

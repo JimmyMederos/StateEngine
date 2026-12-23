@@ -79,7 +79,7 @@ impl<'a> TestCollector<'a> {
         let target_is_method = target
             .symbols()
             .iter()
-            .any(|s| s.kind == Some(SymbolKind::Method));
+            .any(|s| s.is_member() || s.kind == Some(SymbolKind::Method));
         let mut postings_cache = HashMap::new();
         if let Some(name) = symbol_name {
             postings_cache.insert(name.to_lowercase(), postings.direct.clone());

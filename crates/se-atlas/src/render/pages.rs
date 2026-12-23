@@ -430,10 +430,11 @@ pub fn outline(
     ));
     for symbol in &value.symbols {
         output.push_str(&format!(
-            "{} {:?} {}\n",
+            "{} {:?} {}{}\n",
             location(&value.file.path, Some(symbol.span)),
             symbol.kind,
-            escape(&symbol.name)
+            escape(&symbol.name),
+            members::inline(symbol)
         ));
     }
     for hit in &value.records {

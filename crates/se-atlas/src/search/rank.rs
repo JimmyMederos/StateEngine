@@ -225,7 +225,10 @@ impl Candidates {
             .into_values()
             .filter(|candidate| keep(candidate))
             .map(|candidate| {
-                let signal = Signal::of(&candidate.path, candidate.field == HitField::Symbol);
+                // A field or an enum value never outranks a declaration.
+                let member = candidate.symbol_kind.is_some_and(SymbolKind::is_member);
+                let definition = candidate.field == HitField::Symbol && !member;
+                let signal = Signal::of(&candidate.path, definition);
                 let key = (
                     Reverse(candidate.matched()),
                     candidate.typos(),

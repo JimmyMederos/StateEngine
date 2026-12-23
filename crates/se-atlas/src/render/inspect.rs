@@ -62,9 +62,12 @@ pub fn focus(focus: Option<&InspectFocus>, room: usize) -> String {
                 return output;
             }
             output.push_str(&head);
+            let also = members::namesakes(definition, (room - output.len()) / 2);
             if let Some(body) = &definition.body {
+                let room = room - also.len();
                 body_lines(&mut output, body, definition.candidate.lines.1, room);
             }
+            output.push_str(&also);
         }
         Some(InspectFocus::Candidates { items, capped }) => {
             output.push_str(&format!(
@@ -91,7 +94,7 @@ pub fn focus(focus: Option<&InspectFocus>, room: usize) -> String {
 }
 
 /// `Kind path:first-last · signature`, on one sanitized line.
-fn candidate(item: &InspectCandidate) -> String {
+pub(super) fn candidate(item: &InspectCandidate) -> String {
     let (first, last) = item.lines;
     let mut line = match item.kind {
         Some(kind) => format!("{kind:?} "),

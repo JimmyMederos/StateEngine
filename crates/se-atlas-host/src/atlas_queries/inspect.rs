@@ -2,6 +2,7 @@
 //! recent edits. Outline and recent edits read the one file that defines the
 //! target; without exactly one, they say why and the definition block lists
 //! the candidates instead. A `section` call answers that section alone.
+use super::members;
 use crate::service::{
     RecordCheck, Root,
     wire::{file_id, kind, size, span, unknown},
@@ -176,16 +177,24 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
             _ => None,
         };
         let mut lines = BODY_LINES;
+        let shown = InspectCandidate {
+            lines: members::shown_lines(symbol),
+            ..candidate.clone()
+        };
+        let (mut also, also_total) = members::also(engine, symbols);
         loop {
             let body = source
                 .as_ref()
-                .and_then(|source| body(source, &candidate, room, lines));
+                .and_then(|source| body(source, &shown, room, lines));
             let focus = InspectFocus::Definition(Box::new(InspectDefinition {
                 candidate: candidate.clone(),
                 body,
+                also: also.clone(),
+                also_total,
             }));
-            // Fewer lines until the JSON fits; without its body it must.
-            if !json || lines == 0 || size(&focus) <= room {
+            // Fewer lines until the JSON fits, then fewer namesakes; without
+            // either it must.
+            if !json || size(&focus) <= room || (lines == 0 && also.pop().is_none()) {
                 return Some(focus);
             }
             lines /= 2;
@@ -197,6 +206,10 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
         .filter_map(candidate)
         .collect();
     let mut capped = *capped || symbols.len() > CANDIDATES;
+    let (also, also_total) = members::also(engine, symbols);
+    let left = CANDIDATES.saturating_sub(items.len());
+    capped |= also_total as usize > also.len().min(left);
+    items.extend(also.into_iter().take(left));
     loop {
         let focus = InspectFocus::Candidates {
             items: items.clone(),
@@ -226,14 +239,14 @@ fn primary(symbols: &[SymbolRef]) -> Option<&SymbolRef> {
     named.next().is_none().then_some(one)
 }
 
-fn candidate(symbol: &SymbolRef) -> Option<InspectCandidate> {
+pub(super) fn candidate(symbol: &SymbolRef) -> Option<InspectCandidate> {
     let first = symbol.line.max(1);
     Some(InspectCandidate {
         name: symbol.name.clone(),
         kind: symbol.kind.map(kind),
         path: RelativePath::new(symbol.file.path.clone()).ok()?,
         lines: (first, symbol.end_line.max(first)),
-        sig: symbol.sig.as_deref().map(|sig| {
+        sig: members::signature(symbol).map(|sig| {
             let end = sig.floor_char_boundary(SIG_BYTES);
             sig[..end].to_owned()
         }),

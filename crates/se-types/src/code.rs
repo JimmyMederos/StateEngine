@@ -536,6 +536,15 @@ pub struct OutlineSymbol {
     pub name: String,
     pub kind: SymbolKind,
     pub span: Span,
+    /// Its fields or enum values, which have no entry of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<MemberNames>,
+}
+/// The first fields or enum values of a type, and how many it has.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemberNames {
+    pub names: Vec<String>,
+    pub total: u32,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Outline {

@@ -27,6 +27,7 @@ mod query;
 mod rank;
 mod read;
 pub(crate) mod ref_lines;
+pub(crate) mod ref_members;
 mod ref_scope;
 mod regex;
 mod symbols;
@@ -40,6 +41,7 @@ use crate::index::{
 };
 pub use confirm::{FileRead, LiteralLines, hit_text};
 pub use fuzzy::spellings;
+pub(crate) use fuzzy::{max_distance, osa_distance};
 use query::Parsed;
 pub use rank::Signal;
 use rusqlite::OptionalExtension;

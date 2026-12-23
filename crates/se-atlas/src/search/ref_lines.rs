@@ -1,6 +1,7 @@
 //! Lexical-aware reference line scanning and classification for `query::refs`.
 use super::{
     confirm::{FileRead, hit_text, read_masked_lines_with},
+    ref_members::{Member, scan_member_file},
     ref_scope::{
         FileContext, ImplTracker, LineTail, ParamScope, build_file_context, dot_receiver_before,
         prev_ident, single_arrow_param,
@@ -25,6 +26,8 @@ pub(crate) enum TargetProfile {
     Callable(bool),
     Type,
     Value,
+    /// A field or an enum value, which a bare word does not name.
+    Member(Member),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +66,9 @@ pub(crate) fn scan_ref_file(
     spec: &RefScanSpec<'_>,
     mut emit: impl FnMut(u32, String, K),
 ) -> FileRead {
+    if let TargetProfile::Member(member) = spec.profile {
+        return scan_member_file(root, path, file_id, member, spec, emit);
+    }
     let mut imp_block = None;
     let mut line_tail = LineTail::default();
     let mut impl_tracker = ImplTracker::default();
@@ -331,7 +337,7 @@ fn symbol_line(
     best
 }
 
-fn import_state(line: &str, block: &mut Option<(K, i32)>) -> Option<K> {
+pub(super) fn import_state(line: &str, block: &mut Option<(K, i32)>) -> Option<K> {
     let t = line.trim_start();
     let d: i32 = t
         .bytes()
@@ -426,7 +432,8 @@ fn classify_use(site: &UseSite<'_>, env: &LineEnv<'_>, spec: &RefScanSpec<'_>) -
                 || site.after.starts_with(['<', '{']);
             Some(if ty { K::TypeUse } else { K::ValueUse })
         }
-        TargetProfile::Value | TargetProfile::File => {
+        // A member's lines are read by `ref_members`.
+        TargetProfile::Value | TargetProfile::File | TargetProfile::Member(_) => {
             (!(site.shadowed && env.name_only)).then_some(K::ValueUse)
         }
     }
@@ -457,7 +464,7 @@ fn bad_qual(
     !expected.contains(&norm_segment(q))
 }
 
-fn pick(cur: Option<K>, next: K) -> Option<K> {
+pub(super) fn pick(cur: Option<K>, next: K) -> Option<K> {
     let ord = [K::ValueUse, K::TypeUse, K::Call, K::Import, K::Export];
     let r = |k| ord.iter().position(|x| *x == k);
     Some(cur.filter(|&p| r(p) >= r(next)).unwrap_or(next))

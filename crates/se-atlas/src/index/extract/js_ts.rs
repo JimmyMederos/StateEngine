@@ -1,9 +1,10 @@
 //! JavaScript and TypeScript outline rules: functions, classes and members,
 //! interfaces, type aliases, enums, namespaces, and arrow functions bound to
 //! `const`/`let`/`var`.
+pub(super) mod members;
 pub(super) mod type_args;
 
-use super::outline::{Decl, Scope, SymbolKind, ident, keyword, skip_group};
+use super::outline::{Decl, Scope, SymbolKind, find_word, ident, keyword, skip_group};
 use super::reexport::ReexportSpec;
 
 const MODIFIERS: &[&str] = &[
@@ -21,13 +22,11 @@ const MODIFIERS: &[&str] = &[
     "accessor",
 ];
 
-const NOT_MEMBERS: &[&str] = &[
-    "if", "for", "while", "switch", "catch", "return", "function", "new", "await", "typeof",
-    "with", "do", "else", "try", "super", "this",
-];
-
 pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
     let text = strip_decorators(header);
+    if members::is_property(text, scope) {
+        return members::member(text, scope);
+    }
     let exported = keyword(text, "export").is_some() && scope.top_level;
     let mut default_export = false;
     let mut rest = text;
@@ -48,7 +47,8 @@ pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
             let name = ident(after.trim_start().trim_start_matches('*').trim_start());
             Decl::new(or_default(name), SymbolKind::Function, exported)
         }
-        "class" => {
+        // `class="..."` is a markup attribute.
+        "class" if !after.trim_start().starts_with('=') => {
             let name = ident(after.trim_start());
             let name = if matches!(name, "extends" | "implements") {
                 ""
@@ -59,11 +59,14 @@ pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
         }
         "interface" => named(SymbolKind::Interface),
         "enum" => named(SymbolKind::Enum),
-        "namespace" | "module" => named(SymbolKind::Namespace),
+        "namespace" | "module" if !after.starts_with('.') => named(SymbolKind::Namespace),
         "type" if after.contains('=') => named(SymbolKind::Type),
-        "const" | "let" | "var" => binding(word, after, scope, exported),
-        _ if scope.in_type() => member(rest),
-        _ => None,
+        "const" | "let" | "var" => binding(header, word, scope, exported),
+        "" if default_export && !scope.statement => {
+            Decl::new("default", SymbolKind::Const, exported)
+        }
+        _ if scope.top_level => members::assigned_member(rest),
+        _ => members::member(rest, scope),
     }?;
     if default_export {
         decl.default_export = true;
@@ -123,23 +126,37 @@ fn or_default(name: &str) -> &str {
     if name.is_empty() { "default" } else { name }
 }
 
-fn binding(word: &str, after: &str, scope: Scope, exported: bool) -> Option<Decl> {
-    let after = after.trim_start();
+fn binding(header: &str, word: &str, scope: Scope, exported: bool) -> Option<Decl> {
+    // The keyword is the first whole word spelled so: only modifiers and
+    // decorators stand before it.
+    let start = find_word(header, word)? + word.len();
+    let after = header[start..].trim_start();
     if let Some(rest) = keyword(after, "enum") {
         return Decl::new(ident(rest.trim_start()), SymbolKind::Enum, exported);
     }
-    let name = ident(after);
-    let function = assigned(after).is_some_and(function_value);
-    let kind = if function {
-        SymbolKind::Function
-    } else if !scope.top_level {
-        return None;
-    } else if word == "const" {
+    let outer = scope.outer();
+    let plain = if word == "const" {
         SymbolKind::Const
     } else {
         SymbolKind::Variable
     };
-    Decl::new(name, kind, exported)
+    if after.starts_with(['{', '[']) {
+        return outer
+            .then(|| members::unpacked(header, after, plain, exported))
+            .flatten();
+    }
+    let kind = match assigned(after) {
+        Some(value) if function_value(value) => SymbolKind::Function,
+        Some(value) if outer && keyword(value, "class").is_some() => SymbolKind::Class,
+        _ if outer => plain,
+        _ => return None,
+    };
+    let more = if outer {
+        members::listed(header, after, plain)
+    } else {
+        Vec::new()
+    };
+    Decl::new(ident(after), kind, exported).map(|decl| decl.with_parts(more))
 }
 
 /// The value after a binding's own `=`: the first outside brackets that is
@@ -182,34 +199,6 @@ fn function_value(value: &str) -> bool {
     }
     .trim_start();
     rest.starts_with("=>") || (rest.starts_with(':') && rest.contains("=>"))
-}
-
-fn member(rest: &str) -> Option<Decl> {
-    let rest = rest.trim_start();
-    let (word, after) = split_word(rest);
-    let candidate = if matches!(word, "get" | "set") && !ident(after.trim_start()).is_empty() {
-        after.trim_start()
-    } else {
-        rest
-    };
-    let name = ident(candidate.trim_start_matches(['*', '#']));
-    if name.is_empty() || NOT_MEMBERS.contains(&name) {
-        return None;
-    }
-    let tail = candidate.trim_start_matches(['*', '#'])[name.len()..]
-        .trim_start()
-        .trim_start_matches(['?', '!'])
-        .trim_start();
-    let tail = if tail.starts_with('<') {
-        type_args::skip(tail).trim_start()
-    } else {
-        tail
-    };
-    let method = tail.starts_with('(')
-        || (tail.starts_with(['=', ':']) && assigned(tail).is_some_and(function_value));
-    method
-        .then(|| Decl::new(name, SymbolKind::Method, false))
-        .flatten()
 }
 
 fn strip_decorators(mut text: &str) -> &str {

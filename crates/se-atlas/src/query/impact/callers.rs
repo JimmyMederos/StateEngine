@@ -94,7 +94,7 @@ impl<'a> CallerWalk<'a> {
         let is_member = target
             .symbols()
             .iter()
-            .any(|sym| matches!(sym.kind, Some(SymbolKind::Method)));
+            .any(|sym| sym.is_member() || sym.kind == Some(SymbolKind::Method));
         let declarations = target
             .symbols()
             .iter()
@@ -605,6 +605,8 @@ impl CallerWalk<'_> {
             .filter(|file| !self.settled.contains(file))
             .map(|file| (CallerVia::Possible, *file))
             .collect();
+        // A bare word is no mention of a field or an enum value.
+        let mentions = mentions && !matches!(self.profile, TargetProfile::Member(_));
         if mentions && !out.deadline_reached && !self.walk_capped && !self.reexport_truncated {
             let listed: HashSet<i64> = possible.callers.iter().copied().collect();
             let mut rest: Vec<i64> = self

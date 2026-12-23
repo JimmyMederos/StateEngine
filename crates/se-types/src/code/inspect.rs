@@ -45,8 +45,19 @@ pub enum InspectFocus {
 pub struct InspectDefinition {
     pub candidate: InspectCandidate,
     /// The first lines of the definition; `complete` is false when cut short.
+    /// A field or enum value shows the lines of its type around it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<HitBody>,
+    /// What else bears the name: fields and enum values, and for one of those
+    /// the declarations too. The first few of `also_total`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<InspectCandidate>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub also_total: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]

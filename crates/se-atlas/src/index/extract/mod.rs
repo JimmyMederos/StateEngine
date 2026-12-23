@@ -10,19 +10,23 @@ pub(crate) mod declared;
 pub(crate) mod go;
 pub mod imports;
 pub(crate) mod js_ts;
+mod kind;
 pub(crate) mod lex;
 mod manifests;
 mod markup;
+mod members;
 mod outline;
 mod python;
 pub(crate) mod reexport;
-mod rust;
+pub(crate) mod rust;
+mod symbols;
 pub mod tokens;
 
 pub use declared::display_name;
-pub use outline::{Accuracy, Symbol, SymbolKind, find_word};
-pub(crate) use outline::{find_words, parents_first};
+pub use kind::{Accuracy, SymbolKind};
 use std::{borrow::Cow, collections::HashMap, fmt};
+pub use symbols::{Symbol, find_word};
+pub(crate) use symbols::{find_words, parents_first};
 
 /// File flag bits stored in `files.flags`.
 pub mod flags {
@@ -47,6 +51,9 @@ const MINIFIED_MIN_BYTES: usize = 8 * 1024;
 const MINIFIED_PREFIX: usize = 64 * 1024;
 /// Symbols beyond this many per file are dropped and the file is truncated.
 pub const MAX_SYMBOLS: usize = 20_000;
+/// Enum values and fields kept per file, counted apart from the declarations
+/// that hold them so neither ever takes the other's room.
+pub const MAX_MEMBERS: usize = 20_000;
 
 /// An open, lowercase language name. Known names select outline rules; any
 /// other well-formed name is kept and indexed as text.
@@ -512,7 +519,7 @@ fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
     let masked = lex::mask_for(grammar, text);
     record_qualified_member_tokens(grammar, &masked, &mut tokens);
     let (mut symbols, truncated) = outline::outline(grammar, text, &masked);
-    outline::assign_keys(path, &mut symbols);
+    symbols::assign_keys(path, &mut symbols);
     let (imports, imports_truncated) = imports::extract_imports(grammar, text, &masked);
     for imp in &imports {
         if imp.reexport_spec.dynamic_default {
@@ -520,9 +527,13 @@ fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
         }
     }
     for symbol in &symbols {
-        if !symbol.name.is_empty() {
-            *tokens.entry(symbol.name.to_lowercase()).or_insert(0) += 1;
+        if symbol.name.is_empty() {
+            continue;
         }
+        // A declaration weighs more than a mention; a member needs only to be
+        // findable where the file's own words were cut short.
+        let known = tokens.entry(symbol.name.to_lowercase()).or_insert(0);
+        *known += u32::from(!symbol.kind.is_member() || *known == 0);
     }
     let mut flags = covers::test_flags(path, &masked);
     if truncated || imports_truncated || tokens_truncated {

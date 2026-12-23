@@ -23,17 +23,22 @@ use super::{
     homonyms::bound_elsewhere,
     importers, match_qualifiers, matched_symbol_entries, name_postings, page_limit,
     symbol_importers_with_chains,
-    target::{file_symbols, resolve_in, symbol_scope, tightest_enclosing},
+    target::{file_symbols, owner_holders, resolve_in, symbol_scope, tightest_enclosing},
 };
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{SymbolKind, is_module_source, is_prose_or_data},
+    extract::{
+        SymbolKind,
+        declared::{norm_segment, split_symbol_segments},
+        is_module_source, is_prose_or_data,
+    },
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{
     Budget, DEFAULT_DEADLINE, FileRead,
     ref_lines::{MemberFilter, RefScanSpec, TargetProfile, scan_ref_file},
+    ref_members::Member,
 };
 use se_types::code::ReferenceKind;
 use std::{
@@ -410,6 +415,24 @@ pub(crate) fn scan_profile(
     let TargetOf::Symbols { symbols, .. } = target else {
         return Ok((TargetProfile::File, HashSet::new()));
     };
+    if let Some(first) = symbols
+        .first()
+        .filter(|_| symbols.iter().all(SymbolRef::is_member))
+    {
+        // Only its type makes a name this member; a module never does.
+        let owners = symbols
+            .iter()
+            .filter_map(|symbol| symbol.owner.as_ref())
+            .flat_map(|owner| split_symbol_segments(&owner.name))
+            .map(norm_segment)
+            .collect();
+        let member = if first.kind == Some(S::Variant) {
+            Member::Variant
+        } else {
+            Member::Field
+        };
+        return Ok((TargetProfile::Member(member), owners));
+    }
     let (mut quals, mut has_parent) = (HashSet::new(), false);
     for sym in symbols {
         let (parent, scopes) = symbol_scope(snapshot, sym)?;
@@ -616,9 +639,11 @@ fn symbol_candidates(
         )
     }));
     let code_target = defining.iter().all(|file| is_module_source(&file.path));
+    let (holders, others) = split_by_owner(snapshot, target, others)?;
     out.extend(
-        others
+        holders
             .into_iter()
+            .chain(others)
             .filter(|(path, _)| !code_target || !is_prose_or_data(path))
             .map(|(path, file)| {
                 Candidate::new(
@@ -635,6 +660,29 @@ fn symbol_candidates(
         candidates: out,
         walk_stop,
     })
+}
+
+type Paths = Vec<(String, i64)>;
+
+/// Files that also name the type a member belongs to, then the rest. An enum
+/// value is never used without its enum, so for one there is no rest; any
+/// other target is left as it is.
+fn split_by_owner(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+    files: Paths,
+) -> Result<(Paths, Paths)> {
+    let Some(holding) = owner_holders(snapshot, target)? else {
+        return Ok((files, Vec::new()));
+    };
+    let (holders, mut rest): (Paths, Paths) = files
+        .into_iter()
+        .partition(|(_, file)| holding.contains(file));
+    let field = |symbol: &SymbolRef| symbol.kind == Some(SymbolKind::Field);
+    if !target.symbols().iter().any(field) {
+        rest.clear();
+    }
+    Ok((holders, rest))
 }
 
 /// `(path, id)` of each file, in the order given.

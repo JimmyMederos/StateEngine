@@ -21,6 +21,8 @@ mod diff;
 #[cfg(feature = "listener")]
 mod inspect;
 #[cfg(feature = "listener")]
+mod members;
+#[cfg(feature = "listener")]
 mod touched;
 
 /// One presentation path for CLI and MCP. JSON remains the typed wire family.

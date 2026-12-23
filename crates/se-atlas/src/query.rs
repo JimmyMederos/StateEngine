@@ -20,6 +20,7 @@ pub mod hooks;
 pub mod impact;
 mod impact_history;
 mod intra;
+pub(crate) mod made;
 pub mod map;
 pub mod outline;
 mod reexports;

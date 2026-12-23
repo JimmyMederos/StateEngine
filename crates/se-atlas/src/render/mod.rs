@@ -2,6 +2,7 @@
 //! controls, BiDi and invisible characters through the shared sanitizer.
 mod diff;
 mod inspect;
+mod members;
 mod pages;
 mod pointer;
 use crate::errors::{AtlasResult, capacity};

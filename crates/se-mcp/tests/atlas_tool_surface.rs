@@ -138,6 +138,7 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
             name: format!("declaration_number_{line}"),
             kind: SymbolKind::Function,
             span: span(line),
+            members: None,
         })
         .collect();
     let outline = Outline {
