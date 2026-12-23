@@ -6,6 +6,7 @@ use super::{
     bindings::Binding,
     defs::{Def, cut_short, returned, script},
     imports::Bound,
+    patterns::matched,
     resolve::{Code, last_name, nested},
     site::{Form, How, Site},
     source::Source,
@@ -13,7 +14,9 @@ use super::{
         byte_before, generic_start, ident_byte, open_of, pieces, top_level, trim_back, word_before,
         word_end,
     },
-    written::{OUT, SAME, Value, Written, content, head, head_path, listed, mentions_self, plain},
+    written::{
+        OUT, SAME, Value, WRAPS, Written, content, head, head_path, listed, mentions_self, plain,
+    },
 };
 use crate::index::{
     Result,
@@ -245,7 +248,10 @@ impl Code<'_> {
         }
         let mut value = match byte_before(text, end) {
             b')' => self.called(source, end - 1, fuel)?,
-            b'}' => literal(source, end - 1),
+            b'}' => match chosen(source, end - 1) {
+                Some(end) => content(self.value(source, end, fuel)?),
+                None => literal(source, end - 1),
+            },
             b'"' | b'\'' | b'`' => Value::Outside,
             b if ident_byte(b) => self.word(source, end, fuel)?,
             _ => Value::Unknown,
@@ -342,9 +348,21 @@ impl Code<'_> {
             How::New => Some(name),
             _ if form == Form::Path => {
                 let path = super::site::qualifiers(text, start);
-                path.last()
-                    .copied()
-                    .filter(|last| last.starts_with(|c: char| c.is_uppercase()))
+                let last = path.last().copied();
+                if source.grammar == Grammar::Rust
+                    && let Some(wrapper) = last.filter(|last| listed(WRAPS, last))
+                {
+                    let held = self.value(source, close, fuel)?;
+                    return Ok(match held {
+                        // `Arc::clone(&held)` gives what it is given.
+                        Value::Written(held) if name == "new" => Value::Written(Written {
+                            text: format!("{wrapper}<{}>", held.text),
+                            file: held.file,
+                        }),
+                        other => other,
+                    });
+                }
+                last.filter(|last| last.starts_with(|c: char| c.is_uppercase()))
             }
             _ => None,
         };
@@ -775,6 +793,28 @@ fn part_of(whole: &Written, index: usize) -> Value {
         }),
         _ => Value::Unknown,
     }
+}
+
+/// Where the value ends that a Rust `match` closing at `close` gives the
+/// content of: `match value { Ok(name) => name, Err(..) => .. }`.
+fn chosen(source: &Source, close: usize) -> Option<usize> {
+    let text = source.masked();
+    let open = open_of(text, close).filter(|_| source.grammar == Grammar::Rust)?;
+    let end = matched(text, open + 1)?;
+    let body = text.get(open..close)?;
+    let holds = ["Ok(", "Some("].into_iter().any(|variant| {
+        body.split_once(variant).is_some_and(|(_, rest)| {
+            let name = rest.get(..word_end(rest, 0)).unwrap_or("");
+            let given = rest.get(name.len()..).unwrap_or("").strip_prefix(')');
+            let given = given.and_then(|rest| rest.trim_start().strip_prefix("=>"));
+            let given = given.map_or("", str::trim_start);
+            !name.is_empty()
+                && given.strip_prefix(name).is_some_and(|rest| {
+                    rest.trim_start().starts_with([',', '}']) || rest.is_empty()
+                })
+        })
+    });
+    holds.then_some(end)
 }
 
 /// `Type { .. }` as a value.

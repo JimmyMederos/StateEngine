@@ -236,7 +236,12 @@ fn part(grammar: Grammar, text: &str, at: usize) -> Option<Binding> {
             if !matches!(word, "let" | "const" | "var") {
                 return None;
             }
-            (open + 1, close_of(text, open)?)
+            let close = close_of(text, open)?;
+            // Past it stands the value: `let (a, b) = name()`.
+            if close < at {
+                return None;
+            }
+            (open + 1, close)
         }
         Grammar::Go => {
             let end = text.get(at..)?.find(":=")? + at;

@@ -127,6 +127,7 @@ pub fn within() -> u8 { if let Some((a, save)) = pick() { return save(1); } 0 }
 pub fn valued() -> u8 { let a = if let Some((b, save)) = pick() { save(1) } else { 0 }; a }
 pub fn named() -> u8 { let Kept { save } = save(1); 0 } // hit
 pub fn typed() -> u8 { let (a, save): (u8, u8) = save(1); a } // hit
+pub fn paired() -> u8 { let (a, b) = save(1); a } // hit
 pub fn walked() -> u8 { for (a, save) in save(1) { drop(a); } 0 } // hit
 pub fn looped(v: Vec<F>) -> u8 { for save in v { save(1); } 0 }
 pub fn past(v: Vec<F>) -> u8 { for save in v { drop(1); } save(1) } // hit
@@ -374,6 +375,14 @@ fn a_shared_module_passes_no_private_names_on() -> TestResult {
                 "tests/shared/mod.rs",
                 "use super::*;\npub fn help() { kernel(); }\nfn kept() {}\n",
             ),
+            (
+                "src/main.rs",
+                "mod inner;\nuse std::fmt::*;\nuse inner::*;\nfn hidden() {}\nfn main() { step(); }\n",
+            ),
+            (
+                "src/inner.rs",
+                "use crate::*;\npub fn step() { hidden(); }\n",
+            ),
         ],
     )?;
     let callers = |of: &str| -> Outcome<Vec<String>> { Ok(listed(&asked(&repo, None, Some(of))?)) };
@@ -392,5 +401,105 @@ fn a_shared_module_passes_no_private_names_on() -> TestResult {
         ]
     );
     assert_eq!(callers("help")?, ["tests/two.rs:5 uses_two>help"]);
+    assert_eq!(callers("hidden")?, ["src/inner.rs:2 step>hidden"]);
+    Ok(())
+}
+
+/// A value wrapped by a constructor of the standard library, or bound beside
+/// others, keeps its type.
+#[test]
+fn a_wrapped_rust_value_keeps_its_type() -> TestResult {
+    let repo = TestRepo::build(
+        "trace-wrapped",
+        &[(
+            "src/lib.rs",
+            r"use std::sync::{Arc, Mutex};
+#[derive(Clone)]
+/// Holds the rows, and says so at a length that leaves no place in the stored
+/// header for the name of what it describes.
+pub struct RowStore { rows: Mutex<Part> }
+pub struct Part { size: u8 }
+impl RowStore { pub fn load(&self) -> u8 { 1 } pub fn make() -> Self { todo!() } }
+impl Part { pub fn grow(&self) {} }
+pub fn shared() { let store = Arc::new(RowStore { rows: make() }); store.load(); }
+pub fn locked() { let part = Mutex::new(Part { size: 1 }); part.lock().unwrap().grow(); }
+pub fn by_path() -> RowStore { RowStore::make() }
+pub fn beside(store: &RowStore) { let (a, b) = store.load(); store.load(); }
+pub fn chosen(part: &Mutex<Part>) { let got = match part.lock() { Ok(got) => got, Err(e) => e.into_inner() }; got.grow(); }
+pub fn again(store: &Arc<RowStore>) { let store = Arc::clone(store); store.load(); }
+pub fn given(part: &Part) -> Result<(), Mutex<u8>> { part.grow(); let part = 1; Ok(()) }
+",
+        )],
+    )?;
+    let callers = |of: &str| -> Outcome<Vec<String>> { Ok(listed(&asked(&repo, None, Some(of))?)) };
+    assert_eq!(
+        callers("load")?,
+        [
+            "src/lib.rs:12 beside>RowStore::load",
+            "src/lib.rs:14 again>RowStore::load",
+            "src/lib.rs:9 shared>RowStore::load",
+        ]
+    );
+    assert_eq!(
+        callers("grow")?,
+        [
+            "src/lib.rs:10 locked>Part::grow",
+            "src/lib.rs:13 chosen>Part::grow",
+            "src/lib.rs:15 given>Part::grow",
+        ]
+    );
+    assert_eq!(callers("make")?, ["src/lib.rs:11 by_path>RowStore::make"]);
+    Ok(())
+}
+
+/// A generic parameter stands for any type, so the one method of the name is
+/// offered instead of nothing.
+#[test]
+fn a_value_of_a_generic_type_may_have_the_method() -> TestResult {
+    let repo = TestRepo::build(
+        "trace-generic-value",
+        &[(
+            "src/lib.rs",
+            r"pub enum Read<T> { Present { value: T }, Absent }
+pub struct Page { size: u8 }
+impl Page { pub fn window(&self) -> u8 { 1 } }
+pub fn show(read: &Read<Page>) { match read { Read::Present { value } => { value.window(); } Read::Absent => {} } }
+",
+        )],
+    )?;
+    assert_eq!(
+        listed(&asked(&repo, None, Some("window"))?),
+        ["?src/lib.rs:4 show>Page::window"]
+    );
+    Ok(())
+}
+
+/// A script file can export all it exports once more, under one name.
+#[test]
+fn a_module_that_exports_itself_is_followed() -> TestResult {
+    let repo = TestRepo::build(
+        "trace-self-export",
+        &[
+            (
+                "web/tools/index.ts",
+                "export * as Tools from '.'\nexport function start() { return 1 }\n",
+            ),
+            (
+                "web/log.ts",
+                "export * as Log from './log'\nexport function write() { return 1 }\n",
+            ),
+            (
+                "web/use.ts",
+                r"import { Tools } from './tools'
+import { Log } from './log'
+export function run() { Log.write(); return Tools.start() }
+",
+            ),
+        ],
+    )?;
+    for (of, wanted) in [("start", "run>start"), ("write", "run>write")] {
+        let wanted = format!("web/use.ts:3 {wanted}");
+        assert_eq!(listed(&asked(&repo, None, Some(of))?), [wanted]);
+    }
     Ok(())
 }

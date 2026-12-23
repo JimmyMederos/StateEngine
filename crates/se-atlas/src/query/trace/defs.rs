@@ -362,6 +362,9 @@ impl<'a> Defs<'a> {
                 if !same || place {
                     continue;
                 }
+                if def.folded() {
+                    name.clone_into(&mut def.name);
+                }
                 let stored = (def.kind.code(), Some(def.sig.as_str()), accuracy);
                 let conn = self.snapshot.connection();
                 let made = settled(&mut self.judge, conn, &def.path, stored)?;

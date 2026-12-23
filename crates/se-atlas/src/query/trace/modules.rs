@@ -19,7 +19,7 @@ pub(super) struct Glob {
     pub file: i64,
     /// Whoever brings in the other file's names gets these too.
     pub public: bool,
-    /// It holds the other file as a module, which sees what it keeps private.
+    /// It holds the other file, which then sees what it keeps private.
     pub above: bool,
 }
 
@@ -77,9 +77,10 @@ impl Code<'_> {
         let mut out: Vec<Glob> = whole.collect();
         for glob in imports.glob_uses() {
             let steps = split(&glob.path);
-            let above = steps.iter().all(|step| *step == "super");
+            let near = matches!(steps.first(), Some(&("super" | "crate")));
             for found in self.module_at(file, &steps)? {
                 if found != file {
+                    let above = near && self.holds(found, file)?;
                     let known = out.iter_mut().find(|known| known.file == found);
                     let next = Glob {
                         file: found,
@@ -249,6 +250,23 @@ impl Code<'_> {
         let found: Rc<[i64]> = found.into();
         self.modules.parents.insert(file, Rc::clone(&found));
         Ok(found)
+    }
+
+    /// Whether `file` is a module somewhere below `above`.
+    fn holds(&mut self, above: i64, file: i64) -> Result<bool> {
+        let mut seen = HashSet::from([file]);
+        let mut open = vec![file];
+        while let Some(at) = open.pop().filter(|_| !self.sources.expired()) {
+            for &parent in self.parents_of(at)?.iter() {
+                if parent == above {
+                    return Ok(true);
+                }
+                if seen.insert(parent) {
+                    open.push(parent);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the first word of `path` is a crate or module the index does

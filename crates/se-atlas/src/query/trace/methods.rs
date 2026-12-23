@@ -71,7 +71,8 @@ impl Code<'_> {
         }
         let homes: HashSet<i64> = types.iter().map(|def| def.id).collect();
         // An import may have renamed it.
-        let real = types.first().map_or(owner, |def| def.name.as_str());
+        let renamed = types.first().filter(|def| !def.folded());
+        let real = renamed.map_or(owner, |def| def.name.as_str());
         let own: Vec<Rc<Def>> = named
             .iter()
             .filter(|def| def.owner.as_ref().is_some_and(|o| o.name == real))

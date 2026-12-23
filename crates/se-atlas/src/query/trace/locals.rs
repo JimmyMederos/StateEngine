@@ -135,7 +135,7 @@ fn given(text: &str, at: usize, end: usize) -> usize {
             let rest = rest
                 .get(..rest.floor_char_boundary(MAX_HEADER))
                 .unwrap_or("");
-            next += ["=", ";", ","]
+            next += ["=", ";", ",", ")", "|", "{", "}"]
                 .iter()
                 .filter_map(|stop| top_level(rest, stop))
                 .min()

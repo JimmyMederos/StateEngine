@@ -83,7 +83,7 @@ impl Imports {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if script(source.grammar) {
             // The index links no file to itself, as one that names its own
-            // exports does (`export * as Log from "./log"`).
+            // exports does (`export * as Log from "./log"`, or from ".").
             for edge in edges.iter_mut().filter(|edge| edge.file.is_none()) {
                 edge.file = names_itself(&source.path, &edge.spelling).then_some(source.id);
             }
@@ -305,7 +305,11 @@ impl Imports {
 
 /// Whether `spelling` in the script at `path` leads back to it.
 fn names_itself(path: &str, spelling: &str) -> bool {
-    let Some(beside) = spelling.strip_prefix("./") else {
+    let beside = match spelling {
+        "." | "./" => Some("index"),
+        _ => spelling.strip_prefix("./"),
+    };
+    let Some(beside) = beside else {
         return false;
     };
     let beside = beside.strip_suffix(".js").unwrap_or(beside);
