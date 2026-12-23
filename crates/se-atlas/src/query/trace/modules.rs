@@ -338,30 +338,6 @@ pub(super) fn inline_depth(source: &Source, at: usize) -> usize {
     source.inline_modules(source.line_of(at)).len()
 }
 
-/// The files `#[path = ".."]` attributes above `mod name;` point at: one, or
-/// one per platform.
-fn mounted(source: &Source, lines: &[u32]) -> Vec<String> {
-    const MAX_ABOVE: u32 = 12;
-    let mut out = Vec::new();
-    for &line in lines {
-        for above in (line.saturating_sub(MAX_ABOVE)..line).rev() {
-            if above == 0 {
-                break;
-            }
-            let written = source.line(above).trim();
-            if let Some(path) = path_value(written) {
-                out.push(joined(dir_of(&source.path), path));
-                break;
-            }
-            // Another item ends this one's attributes.
-            if written.ends_with([';', '}']) || written.is_empty() {
-                break;
-            }
-        }
-    }
-    out
-}
-
 /// The lines each `mod name;` or `mod name {` stands on.
 fn declaring(source: &Source) -> HashMap<&str, Vec<u32>> {
     let text = source.masked();
@@ -378,42 +354,51 @@ fn declaring(source: &Source) -> HashMap<&str, Vec<u32>> {
     out
 }
 
-/// Where `mod name;` inside inline modules keeps its file: in a folder named
-/// for each of them.
-fn nested(source: &Source, name: &str, lines: &[u32]) -> Vec<String> {
+/// The files `mod name;` on `line` may keep its code in, as the compiler
+/// looks for them: in a folder named for each inline module around it, unless
+/// a `#[path = ".."]` says otherwise.
+fn homes(source: &Source, name: &str, line: u32) -> Vec<String> {
     let path: &str = &source.path;
-    let own = match path.rsplit('/').next() {
-        Some("lib.rs" | "main.rs" | "mod.rs") => dir_of(path),
-        _ => path.strip_suffix(".rs").unwrap_or(path),
+    let beside = dir_of(path);
+    // The root of a crate, and every file right under these folders is one.
+    let folder = beside.rsplit('/').next();
+    let root = matches!(folder, Some("tests" | "benches" | "examples" | "bin"))
+        || matches!(
+            path.rsplit('/').next(),
+            Some("lib.rs" | "main.rs" | "mod.rs")
+        );
+    let mut home = match root {
+        true => beside.to_owned(),
+        false => path.strip_suffix(".rs").unwrap_or(path).to_owned(),
     };
-    let mut out = Vec::new();
-    for &line in lines {
-        let around = source.inline_modules(line);
-        if !around.is_empty() {
-            let folder = joined(own, &around.join("/"));
-            out.push(joined(&folder, &format!("{name}.rs")));
-            out.push(joined(&folder, &format!("{name}/mod.rs")));
-        }
+    let around = source.inline_modules(line);
+    for (name, line) in &around {
+        home = joined(&home, path_above(source, *line).unwrap_or(name));
     }
-    out
+    match path_above(source, line) {
+        Some(path) if around.is_empty() => vec![joined(beside, path)],
+        Some(path) => vec![joined(&home, path)],
+        None => vec![
+            joined(&home, &format!("{name}.rs")),
+            joined(&home, &format!("{name}/mod.rs")),
+        ],
+    }
 }
 
-/// Where a crate root keeps module `name`. A file right under `tests`,
-/// `benches`, `examples` or `src/bin` is a crate of its own, so its modules
-/// are its neighbours.
-fn beside(path: &str, name: &str) -> Vec<String> {
-    let folder = dir_of(path);
-    let root = matches!(
-        folder.rsplit('/').next(),
-        Some("tests" | "benches" | "examples" | "bin")
-    );
-    match root {
-        true => vec![
-            format!("{folder}/{name}.rs"),
-            format!("{folder}/{name}/mod.rs"),
-        ],
-        false => Vec::new(),
+/// What a `#[path = ".."]` among the attributes above `line` says.
+fn path_above(source: &Source, line: u32) -> Option<&str> {
+    const MAX_ABOVE: u32 = 12;
+    for above in (line.saturating_sub(MAX_ABOVE).max(1)..line).rev() {
+        let written = source.line(above).trim();
+        if let Some(path) = path_value(written) {
+            return Some(path);
+        }
+        // Another item ends this one's attributes.
+        if written.ends_with([';', '}', '{']) || written.is_empty() {
+            break;
+        }
     }
+    None
 }
 
 /// `x` of `#[path = "x"]`, alone or inside a `cfg_attr`.
@@ -453,23 +438,19 @@ pub(super) fn declared(
     for (name, file) in placed {
         let files = out.entry(name.clone()).or_default();
         files.extend(file);
-        if file.is_some() {
-            continue;
-        }
         let lines = lines.get_or_insert_with(|| declaring(source));
         let lines = lines.get(name.as_str()).map_or(&[][..], Vec::as_slice);
-        let mut paths = mounted(source, lines);
-        if paths.is_empty() {
-            paths = beside(&source.path, &name);
-            paths.extend(nested(source, &name, lines));
+        // The index keeps one row for a name several inline modules declare.
+        if file.is_some() && lines.len() < 2 {
+            continue;
         }
-        for path in paths {
+        for path in lines.iter().flat_map(|line| homes(source, &name, *line)) {
             let found: Option<i64> = snapshot
                 .connection()
                 .prepare_cached("SELECT id FROM files WHERE path=?1")?
                 .query_row([path], |row| row.get(0))
                 .optional()?;
-            files.extend(found);
+            files.extend(found.filter(|found| !files.contains(found)));
         }
     }
     Ok(out)

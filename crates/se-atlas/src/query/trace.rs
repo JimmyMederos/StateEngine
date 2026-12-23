@@ -354,9 +354,20 @@ fn around(graph: &mut Graph<'_, '_>, way: Way, end: Ends, depth: u32) -> Result<
 /// The shortest ways from one end to the other.
 fn between(graph: &mut Graph<'_, '_>, from: Ends, to: Ends) -> Result<Trace> {
     // What both ends name is no way between them; the rest of one may be.
-    let mut apart = from.nodes.clone();
-    apart.retain(|node| !to.nodes.contains(node));
-    let found = graph.ways(&apart, &to.nodes, MAX_WAYS)?;
+    let without = |nodes: &[Node], others: &[Node]| -> Vec<Node> {
+        let apart = nodes.iter().filter(|node| !others.contains(node));
+        apart.copied().collect()
+    };
+    let mut apart = without(&from.nodes, &to.nodes);
+    let mut goal = to.nodes.clone();
+    if apart.is_empty() {
+        // A method and its own type: the way is to the rest of the type.
+        goal = without(&to.nodes, &from.nodes);
+        if !goal.is_empty() {
+            apart.clone_from(&from.nodes);
+        }
+    }
+    let found = graph.ways(&apart, &goal, MAX_WAYS)?;
     let mut table = Table::default();
     let start = table.end(graph.code, &from)?;
     let stop = table.end(graph.code, &to)?;
@@ -373,7 +384,7 @@ fn between(graph: &mut Graph<'_, '_>, from: Ends, to: Ends) -> Result<Trace> {
             )),
             None => None,
         };
-        let back = graph.ways(&to.nodes, &apart, 1)?;
+        let back = graph.ways(&goal, &apart, 1)?;
         let reversed = match back.ways.first() {
             Some(way) => {
                 let calls = way.iter().map(|edge| table.call(graph.code, edge));

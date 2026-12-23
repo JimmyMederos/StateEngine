@@ -441,24 +441,33 @@ fn patterns_lent_names_and_modules_in_inline_modules_are_followed() -> TestResul
             CARGO,
             (
                 "src/lib.rs",
-                "pub mod ops;\npub mod wire {\n    pub mod kit;\n}\nuse ops::{Op, Read, Write};\nuse wire::kit::pack;\nfn run(op: Op) {\n    match op {\n        Op::Read(op) => op.id(),\n        Op::Write { to, .. } => to.id(),\n    }\n}\nfn find() -> Option<Write> { None }\nfn arm() {\n    match find() {\n        Some(it) => it.id(),\n        None => pack(),\n    }\n}\nfn lend() {\n    let mut it = Read;\n    touch(&mut it, 1);\n    it.id()\n}\nfn touch(_: &mut Read, _: u8) {}\n",
+                "pub mod ops;\npub mod wire {\n    pub mod kit;\n    pub(crate) mod plan;\n    pub(crate) use plan::draw;\n}\n#[path = \".\"]\npub mod home {\n    pub(crate) mod plan;\n    pub(crate) use plan::build;\n}\nuse ops::{Op, Read, Write};\nuse wire::kit::pack;\nfn run(op: Op) {\n    match op {\n        Op::Read(op) => op.id(),\n        Op::Write { to, .. } => to.id(),\n    }\n}\nfn find() -> Option<Write> { None }\nfn arm() {\n    match find() {\n        Some(it) => it.id(),\n        None => pack(),\n    }\n}\nfn lend() {\n    let mut it = Read;\n    touch(&mut it, 1);\n    it.id()\n}\nfn touch(_: &mut Read, _: u8) {}\n",
             ),
             (
                 "src/ops.rs",
                 "pub struct Read;\nimpl Read {\n    pub fn id(&self) {}\n}\npub struct Write;\nimpl Write {\n    pub fn id(&self) {}\n}\npub enum Op {\n    Read(Read),\n    Write { to: Write, at: u8 },\n}\n",
             ),
-            ("src/wire/kit.rs", "pub fn pack() {}\n"),
+            (
+                "src/wire/kit.rs",
+                "pub fn pack() {\n    crate::wire::draw();\n    crate::home::build()\n}\n",
+            ),
+            ("src/wire/plan.rs", "pub fn draw() {}\n"),
+            ("src/plan.rs", "pub fn build() {}\n"),
         ],
     )?;
     assert_eq!(
         callers(&repo, "Read::id", 1)?,
-        ["src/lib.rs:23 lend>Read::id", "src/lib.rs:9 run>Read::id"]
+        ["src/lib.rs:16 run>Read::id", "src/lib.rs:30 lend>Read::id"]
     );
     assert_eq!(
         callers(&repo, "Write::id", 1)?,
-        ["src/lib.rs:10 run>Write::id", "src/lib.rs:16 arm>Write::id"]
+        ["src/lib.rs:17 run>Write::id", "src/lib.rs:23 arm>Write::id"]
     );
-    assert_eq!(callers(&repo, "pack", 1)?, ["src/lib.rs:17 arm>pack"]);
+    assert_eq!(callers(&repo, "pack", 1)?, ["src/lib.rs:24 arm>pack"]);
+    // Two inline modules each keep a file of the same name.
+    let kit = |line: u8, name: &str| format!("src/wire/kit.rs:{line} pack>{name}");
+    assert_eq!(callers(&repo, "draw", 1)?, [kit(2, "draw")]);
+    assert_eq!(callers(&repo, "build", 1)?, [kit(3, "build")]);
     Ok(())
 }
 
@@ -507,6 +516,11 @@ fn ways_come_shortest_first_and_differ() -> TestResult {
 
 #[test]
 fn ends_that_share_a_function_look_for_ways_from_the_rest() -> TestResult {
+    let own =
+        "struct Job;\nimpl Job {\n    fn start(&self) { self.run() }\n    fn run(&self) {}\n}\n";
+    let own = TestRepo::build("trace", &[CARGO, ("src/lib.rs", own)])?;
+    let inside = between(&own, "Job::start", "Job")?;
+    assert_eq!(ways(&inside), [vec!["Job::start", "Job::run"]]);
     let repo = TestRepo::build("trace", &[CARGO, ("src/lib.rs", LADDER)])?;
     let within = between(&repo, "src/lib.rs", "goal")?;
     assert_eq!(ways(&within).first(), Some(&vec!["left", "goal"]));
