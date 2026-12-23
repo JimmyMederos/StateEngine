@@ -1,7 +1,10 @@
 //! Rows of the index a search reads: files by id, all files in scope, and
 //! the lines declaring symbols.
-use crate::index::Result;
-use crate::search::{Scope, scan::ScanFile};
+use crate::index::{Result, extract::flags};
+use crate::search::{
+    Scope,
+    scan::{Content, ScanFile},
+};
 use rusqlite::{Connection, OptionalExtension};
 use std::{collections::HashMap, rc::Rc};
 
@@ -13,6 +16,19 @@ const DECLARED_BY_FILE: usize = 256;
 pub(crate) struct FileRow {
     pub path: String,
     lang: String,
+    pub content: Content,
+}
+
+/// What a row's flags say of the file's content.
+fn content(flags: Option<u32>) -> Content {
+    let flags = flags.unwrap_or(0);
+    if flags & flags::LINK != 0 {
+        Content::Link
+    } else if flags & flags::BINARY != 0 {
+        Content::Data
+    } else {
+        Content::Text
+    }
 }
 
 pub(crate) struct FileRows<'c> {
@@ -34,11 +50,12 @@ impl<'c> FileRows<'c> {
         }
         let row = self
             .conn
-            .prepare_cached("SELECT path, lang FROM files WHERE id=?1")?
+            .prepare_cached("SELECT path, lang, flags FROM files WHERE id=?1")?
             .query_row([id], |row| {
                 Ok(FileRow {
                     path: row.get(0)?,
                     lang: row.get(1)?,
+                    content: content(row.get(2)?),
                 })
             })
             .optional()?
@@ -56,7 +73,8 @@ impl<'c> FileRows<'c> {
 
 /// Every indexed file in `scope`, in path order.
 pub(crate) fn all_files(conn: &Connection, scope: &Scope) -> Result<Vec<ScanFile>> {
-    let mut select = conn.prepare_cached("SELECT id, path, lang FROM files ORDER BY path")?;
+    let mut select =
+        conn.prepare_cached("SELECT id, path, lang, flags FROM files ORDER BY path")?;
     let mut rows = select.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -66,6 +84,7 @@ pub(crate) fn all_files(conn: &Connection, scope: &Scope) -> Result<Vec<ScanFile
                 id: row.get(0)?,
                 path: path.to_owned(),
                 live: false,
+                content: content(row.get(3)?),
             });
         }
     }

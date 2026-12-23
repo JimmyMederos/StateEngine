@@ -16,11 +16,12 @@ use crate::service::{
 use rusqlite::{Connection, OptionalExtension};
 use se_atlas::index::{
     custody::{GuardedRead, IndexSourceRoot},
+    decode,
     extract::{LanguageTag, SymbolKind as V5Kind, display_name},
 };
 use se_atlas::search::{
     Hit, HitField, KindFilter, MAX_OFFSET, MatchKind, QueryMode, SEARCH_DEADLINE, SearchOutcome,
-    SearchRequest,
+    SearchRequest, hit_text,
 };
 use se_types::code::AtlasText as _;
 use se_types::{
@@ -32,7 +33,7 @@ use se_types::{
         SnapshotFreshness, SymbolId, TextSearchStats,
     },
 };
-use std::{collections::BTreeSet, time::Duration};
+use std::{borrow::Cow, collections::BTreeSet, time::Duration};
 
 /// Ranking version reported with every v5 hit.
 pub const RANK_VERSION: u32 = 6;
@@ -196,7 +197,6 @@ fn request(query: &FindQuery, offset: usize) -> SearchRequest {
     request.limit = usize::from(query.budget.max_results);
     request.max_bytes = se_atlas::search::MAX_MAX_BYTES;
     request.deadline = deadline(query.budget.work);
-    request.walk = crate::service::engine::walk_options();
     request
 }
 
@@ -476,7 +476,7 @@ fn search_hit(view: &View<'_>, full: bool, hit: &Hit) -> Result<SearchHit> {
     }
     let mode = mode_of(matched);
     let body = if full && line > 0 {
-        body(view.source, path, line)
+        body(view.source, path, line, hit.column)
     } else {
         None
     };
@@ -530,7 +530,7 @@ fn method(field: HitField, matched: MatchKind) -> FindMethod {
 
 fn indexed_hash(conn: &Connection, path: &str) -> Result<Option<[u8; 32]>> {
     let blob: Option<Vec<u8>> = conn
-        .prepare_cached("SELECT hash FROM files WHERE path=?1")
+        .prepare_cached("SELECT hash FROM files WHERE path=?1 AND hash IS NOT NULL")
         .and_then(|mut select| select.query_row([path], |row| row.get(0)).optional())
         .map_err(|e| sqlite(&e))?;
     Ok(super::hash(blob))
@@ -573,17 +573,25 @@ pub(crate) fn enclosing_name(conn: &Connection, path: &str, line: u32) -> Result
 }
 
 /// Up to two lines either side of a hit, read live through custody.
-fn body(source: &IndexSourceRoot, path: &str, line: u32) -> Option<HitBody> {
+fn body(source: &IndexSourceRoot, path: &str, line: u32, column: u32) -> Option<HitBody> {
+    /// Bytes past which a line shows only the part around its match.
+    const LONG_LINE: usize = 2_000;
     let Ok(GuardedRead::Source(file)) = source.read_guarded_file(path) else {
         return None;
     };
-    let text = String::from_utf8_lossy(&file.bytes);
+    let text = decode::text(&file.bytes)?;
     let first = line.saturating_sub(2).max(1);
-    let lines: Vec<&str> = text
-        .lines()
-        .skip(first as usize - 1)
-        .take(5)
-        .map(|line| line.trim_start_matches('\u{feff}'))
+    let mut whole = !file.prefix_only;
+    let lines: Vec<Cow<'_, str>> = (first..)
+        .zip(text.lines().skip(first as usize - 1).take(5))
+        .map(|(number, text)| {
+            if text.len() <= LONG_LINE {
+                return text.into();
+            }
+            whole = false;
+            let at = if number == line { column } else { 0 };
+            hit_text(text, at as usize).into()
+        })
         .collect();
     let last = first + lines.len().saturating_sub(1) as u32;
     let excerpt = lines.join("\n");
@@ -595,7 +603,7 @@ fn body(source: &IndexSourceRoot, path: &str, line: u32) -> Option<HitBody> {
         content_hash: None,
         matches_index: None,
     };
-    HitBody::new(origin, excerpt, !file.prefix_only).ok()
+    HitBody::new(origin, excerpt, whole).ok()
 }
 
 fn now_ns() -> i128 {

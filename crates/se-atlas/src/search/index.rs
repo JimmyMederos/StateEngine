@@ -3,6 +3,7 @@
 //! term to be in it.
 use crate::index::{
     Result,
+    custody::SourceFile,
     extract::{
         self,
         declared::{parse_qualified, qualifiers_match},
@@ -138,6 +139,24 @@ impl Plan {
         Some(plan)
     }
 
+    /// The same single term, found in the middle of longer words too, for when
+    /// it stands nowhere as a word of its own.
+    pub fn anywhere(&self, words: &[Word], literals: &[Literal]) -> Self {
+        let mut plan = self.clone();
+        let literal = literals.iter().map(|literal| literal.text.as_str());
+        for text in words.iter().map(|word| word.text.as_str()).chain(literal) {
+            plan.patterns.retain(|pattern| pattern.text != text);
+            plan.pattern(text, Covers::Term(0), plain(MatchKind::Partial));
+        }
+        for pattern in &mut plan.patterns {
+            pattern.inside = pattern.hit.kind == MatchKind::Partial;
+        }
+        if literals.is_empty() {
+            plan.needs = vec![plan.spellings(0)];
+        }
+        plan
+    }
+
     /// Add the literals after the words, then what every term needs.
     fn finish(&mut self, literals: &[Literal], idf: impl Fn(usize) -> u16) {
         for term in 0..self.words {
@@ -162,7 +181,7 @@ impl Plan {
             Covers::Term(covered) => covered == term,
             Covers::Words => true,
         });
-        Need::one_of(covering.map(|p| Need::Piece(p.text.clone())).collect())
+        Need::one_of(covering.map(|p| Need::piece(&p.text)).collect())
     }
 
     fn word(
@@ -337,9 +356,9 @@ impl Plan {
         literals: &[Literal],
         file: i64,
         path: &str,
-        bytes: &[u8],
+        source: &SourceFile,
     ) -> Vec<Candidate> {
-        let symbols = extract::extract(path, bytes, false).symbols;
+        let symbols = extract::extract(path, &source.bytes, source.prefix_only).symbols;
         let enclosing = |symbol: &extract::Symbol| {
             let outward = std::iter::successors(symbol.parent, |&at| symbols.get(at)?.parent);
             let mut names: Vec<String> = outward

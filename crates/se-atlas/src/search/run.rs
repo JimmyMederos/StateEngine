@@ -19,11 +19,11 @@ use crate::search::{
     confirm::Covers,
     index::Plan,
     live::{self, Progress},
-    narrow::{self, Absent, Files, Tokens},
+    narrow::{self, Files, Tokens},
     query::{Literal, Parsed, Word},
     rank::{self, Candidates},
     read::{self, FileRows, tf_points},
-    scan::{Best, Scan, ScanFile},
+    scan::{Best, Content, Scan, ScanFile},
     symbols,
 };
 use std::collections::{HashMap, HashSet};
@@ -54,8 +54,8 @@ pub(crate) fn run(
     }
 }
 
-/// Search for words and literals: as spelled first, and by close spellings
-/// only when nothing is spelled so.
+/// Search for words and literals: as spelled first, then, for a single one
+/// spelled so nowhere, by close spellings and inside longer words.
 pub(crate) fn text(
     snapshot: &ReadSnapshot<'_>,
     root: &IndexSourceRoot,
@@ -72,13 +72,14 @@ pub(crate) fn text(
     };
     let search =
         |plan: &Plan| Search::new(snapshot, root, request, budget, plan, literals).run(progress);
-    if let Some(spelled) = plan.as_spelled() {
-        let outcome = search(&spelled)?;
-        if outcome.matches > 0 || outcome.deadline_reached {
-            return Ok(outcome);
-        }
+    let spelled = plan.as_spelled();
+    let outcome = search(spelled.as_ref().unwrap_or(&plan))?;
+    // Without close spellings, a word no file may hold is nowhere at all.
+    let settled = spelled.is_none() && (outcome.candidate_files == 0 || plan.terms != 1);
+    if settled || outcome.matches > 0 || outcome.deadline_reached || progress == Progress::Cold {
+        return Ok(outcome);
     }
-    search(&plan)
+    search(&plan.anywhere(words, literals))
 }
 
 /// The state one search builds up.
@@ -147,6 +148,11 @@ impl<'a, 's> Search<'a, 's> {
                     id: known.unwrap_or(i64::MIN + fresh),
                     path: path.clone(),
                     live: true,
+                    content: if self.root.is_link(path)? {
+                        Content::Link
+                    } else {
+                        Content::Text
+                    },
                 });
             }
         }
@@ -206,19 +212,26 @@ impl<'a, 's> Search<'a, 's> {
             }
             tiers.splice(0..0, self.one_tier(changed.to_vec()));
         }
-        self.outcome.candidate_files += tiers.iter().map(|tier| tier.files.len()).sum::<usize>();
         if matches!(self.request.kind, KindFilter::All | KindFilter::Path) && !self.plan.regex {
             for file in tiers.iter().flat_map(|tier| &tier.files) {
                 if let Some(hit) = self.plan.path_hit(file.id, &file.path)
-                    && (!file.live || self.exists(&file.path)?)
+                    && (!file.live || file.content == Content::Link || self.exists(&file.path)?)
                 {
                     self.found.add(hit);
                 }
             }
         }
         if self.request.kind == KindFilter::Path {
-            tiers.clear();
+            self.outcome.candidate_files = count(&tiers);
+            return Ok(Vec::new());
         }
+        for tier in &mut tiers {
+            tier.files.retain(|file| {
+                self.outcome.files_binary += usize::from(file.content == Content::Data);
+                file.content == Content::Text
+            });
+        }
+        self.outcome.candidate_files += count(&tiers);
         Ok(tiers)
     }
 
@@ -266,15 +279,12 @@ impl<'a, 's> Search<'a, 's> {
         let needs = &self.plan.needs;
         let Some(tokens) = Tokens::find(self.snapshot, needs.iter(), self.budget)? else {
             self.outcome.deadline_reached = true;
-            self.outcome.files_unread = read::all_files(conn, &self.scope)?.len();
+            let mut files = read::all_files(conn, &self.scope)?;
+            files.retain(|file| file.content == Content::Text);
+            self.outcome.files_unread = files.len();
             return Ok(Vec::new());
         };
-        let absent = if self.plan.regex {
-            Absent::Unproven
-        } else {
-            Absent::Nothing
-        };
-        let files = Files::new(self.snapshot, tokens, absent);
+        let files = Files::new(self.snapshot, tokens);
         let Some(mut held) = self.held(&files)? else {
             self.scanned(if self.plan.regex {
                 ScanReason::NoLiteralAnchor
@@ -294,7 +304,9 @@ impl<'a, 's> Search<'a, 's> {
             let Some(row) = self.rows.admitted(id, &self.scope)? else {
                 continue;
             };
-            if self.several() && held.terms < self.plan.terms {
+            // Data and links cost no reading, only a look at their names.
+            let read = row.content == Content::Text;
+            if read && self.several() && held.terms < self.plan.terms {
                 partial += 1;
                 if partial > PARTIAL_FILES {
                     self.outcome.files_beyond_best += 1;
@@ -305,6 +317,7 @@ impl<'a, 's> Search<'a, 's> {
                 id,
                 path: row.path.clone(),
                 live: false,
+                content: row.content,
             };
             match tiers.last_mut() {
                 Some(tier) if tier.terms == held.terms => tier.files.push(file),
@@ -404,7 +417,7 @@ impl<'a, 's> Search<'a, 's> {
             plan.judge(file.id, line, field, text)
         };
         let declarations =
-            |file: &ScanFile, bytes: &[u8]| plan.declarations(literals, file.id, &file.path, bytes);
+            |file: &ScanFile, source: &_| plan.declarations(literals, file.id, &file.path, source);
         let wanted = self.request.kind != KindFilter::Text && !plan.regex;
         for (at, tier) in tiers.iter().enumerate() {
             let left = || {
@@ -470,6 +483,10 @@ impl<'a, 's> Search<'a, 's> {
         }
         Ok(self.outcome)
     }
+}
+
+fn count(tiers: &[Tier]) -> usize {
+    tiers.iter().map(|tier| tier.files.len()).sum()
 }
 
 /// What one file may hold of the query, compared best first.

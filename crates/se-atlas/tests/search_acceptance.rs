@@ -471,8 +471,7 @@ fn regex_anchors_reach_untrigrammed_and_case_folded_tokens() -> TestResult {
     assert!(index.reader.token_id(&digest)?.is_some());
     assert!(index.reader.token_id(&long_run)?.is_some());
 
-    // The digest's own pieces are digits or hex letters and never narrow;
-    // its label does, and the 64-byte token is confirmed by the expression.
+    // The label narrows, and the 64-byte token is confirmed by the expression.
     let outcome = index.find(&regex("sha256:[0-9a-f]{64}"))?;
     assert_eq!(outcome.source, HitSource::Index, "{outcome:?}");
     assert_eq!(
@@ -485,10 +484,11 @@ fn regex_anchors_reach_untrigrammed_and_case_folded_tokens() -> TestResult {
         "{}",
         describe(&outcome.hits)
     );
-    // Alone, the digest's pieces anchor nothing, so the tree is scanned.
+    // Hex digits from the middle of the digest narrow to the token around them.
     let outcome = index.find(&regex("cafe1234[0-9a-f]{4}"))?;
-    assert_eq!(outcome.scan_reason, Some(ScanReason::NoLiteralAnchor));
-    assert!(outcome.hits.iter().any(|hit| hit.path == "src/digest.rs"));
+    assert_eq!(outcome.source, HitSource::Index, "{outcome:?}");
+    let paths: Vec<&str> = outcome.hits.iter().map(|hit| hit.path.as_str()).collect();
+    assert_eq!(paths, ["src/digest.rs"]);
 
     // The piece narrows through the short token's trigrams; the long run
     // holding it is not trigrammed and must still be a candidate.
@@ -515,8 +515,8 @@ fn regex_anchors_reach_untrigrammed_and_case_folded_tokens() -> TestResult {
     let outcome = index.find(&regex("mixedCaseMarker"))?;
     assert!(outcome.hits.is_empty(), "{}", describe(&outcome.hits));
 
-    // `deadbeefcafe` is hex letters alone and sits inside a run longer than
-    // the token cap: it must not narrow to the one short token holding it.
+    // `deadbeefcafe` also sits inside a run longer than the token cap: it must
+    // not narrow to the one short token holding it.
     let outcome = index.find(&regex("deadbeefcafe"))?;
     let paths: Vec<&str> = outcome.hits.iter().map(|hit| hit.path.as_str()).collect();
     assert!(
@@ -781,10 +781,17 @@ fn policy_denied_files_never_reach_the_index_or_a_scan() -> TestResult {
     );
     assert_no_leak(&outcome, "operator scan");
 
-    let outcome = index.find(&regex("custodysecret.*"))?;
-    assert_eq!(outcome.source, HitSource::LiveScan);
-    assert!(outcome.hits.is_empty(), "{}", describe(&outcome.hits));
-    assert_no_leak(&outcome, "regex scan");
+    // The index proves the word absent; the second expression narrows nothing,
+    // so every file the policy allows is read for it.
+    for (pattern, source) in [
+        ("custodysecret.*", HitSource::Index),
+        ("cu.to.ys.cr.tt.k.n", HitSource::LiveScan),
+    ] {
+        let outcome = index.find(&regex(pattern))?;
+        assert_eq!(outcome.source, source, "{pattern}");
+        assert!(outcome.hits.is_empty(), "{}", describe(&outcome.hits));
+        assert_no_leak(&outcome, pattern);
+    }
 
     // A cold index scans the same tree under the same policy.
     let state = TempDir::new("policy-cold")?;

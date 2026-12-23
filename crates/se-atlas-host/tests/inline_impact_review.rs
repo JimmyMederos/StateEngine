@@ -3,6 +3,7 @@
 
 mod support;
 
+use se_atlas::index::custody::FULL_READ_LIMIT;
 use se_types::code::{
     Accuracy, AtlasTarget, AtlasText as _, CoverageReason, ImpactQuery, QueryBudget, QueryText,
     RefsQuery,
@@ -465,16 +466,25 @@ fn wire_refs_surfaces_nine_hop_reexport_truncation() -> TestResult {
 
 #[test]
 fn oversized_multiline_source_file_reports_partial_with_source_bytes_limit() -> TestResult {
+    // A megabyte of source is read whole and leaves nothing partial.
     let mut large = String::with_capacity(1_150_000);
     for i in 0..38_000 {
         large.push_str(&format!("export const item_{i:05} = {i};\n"));
     }
     assert!(large.len() > 1 << 20);
+    let mut whole = LiveRoot::start("large-multiline-whole", &[("src/large.ts", &large)])?;
+    let summary = wait_current(whole.root()?, SETTLE_TIMEOUT)?;
+    assert_eq!(summary.coverage.partial_files, 0);
+    whole.stop(STOP_TIMEOUT)?;
+
+    let line = "// the same words on every line of a very long comment\n";
+    let lines = usize::try_from(FULL_READ_LIMIT)? / line.len() + 1;
+    let huge = format!("export const first = 1;\n{}", line.repeat(lines));
     let mut live = LiveRoot::start(
         "oversized-multiline-partial",
         &[
             ("src/small.ts", "export const ok = 1;\n"),
-            ("src/large.ts", large.as_str()),
+            ("src/large.ts", huge.as_str()),
         ],
     )?;
     let root = live.root()?;
@@ -493,10 +503,11 @@ fn oversized_multiline_source_file_reports_partial_with_source_bytes_limit() -> 
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    assert!(matches!(
-        summary.state,
-        se_types::code::IndexState::Partial { .. }
-    ));
+    let se_types::code::IndexState::Partial { error } = &summary.state else {
+        return Err(format!("expected Partial, got {summary:?}").into());
+    };
+    let named = "src/large.ts (only its first 32 MiB are read)";
+    assert!(error.message().contains(named), "{}", error.message());
     assert!(summary.coverage.partial_files >= 1);
     live.stop(STOP_TIMEOUT)
 }

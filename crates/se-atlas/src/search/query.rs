@@ -6,7 +6,10 @@
 //! quoted is a literal: the index narrows the files by the literal's word
 //! runs, then each candidate line must contain it. A literal is never split
 //! into OR'd fragments.
-use crate::index::{IndexError, Result};
+use crate::index::{
+    IndexError, Result,
+    extract::{char_prefix, tokens::MAX_TOKEN_BYTES},
+};
 use crate::search::QueryMode;
 use regex_syntax::hir::{Class, Hir, HirKind};
 
@@ -79,12 +82,18 @@ impl Need {
         Self::OneOf(kept)
     }
 
+    /// A lowercase run of one token. The vocabulary lists a longer word in overlapping
+    /// pieces, so only so much of it is sure to lie inside one.
+    pub fn piece(run: &str) -> Self {
+        Self::Piece(char_prefix(run, MAX_TOKEN_BYTES).to_owned())
+    }
+
     /// The word runs of `text`, each of which lies inside one indexed token.
     pub fn runs(text: &str) -> Self {
         Self::all(
             text.split(|c: char| !in_token(c))
                 .filter(|run| !run.is_empty())
-                .map(|run| Self::Piece(run.to_lowercase()))
+                .map(|run| Self::piece(&run.to_lowercase()))
                 .collect(),
         )
     }
@@ -180,9 +189,7 @@ impl Literal {
 /// A literal is cut into runs of ASCII letters, digits, `_` and `$`; each run
 /// lies inside one token, which the index stores in lowercase. A
 /// case-insensitive letter (`(?i)r`) counts as its lowercase spelling. Runs
-/// under [`MIN_PIECE`] bytes narrow too little to look up, and a run of hex
-/// digits alone never narrows: it may lie inside a hash longer than the
-/// longest indexed token.
+/// under [`MIN_PIECE`] bytes narrow too little to look up.
 fn regex_need(pattern: &str) -> Result<Need> {
     let hir = regex_syntax::ParserBuilder::new()
         .build()
@@ -195,7 +202,7 @@ fn regex_need(pattern: &str) -> Result<Need> {
 const MIN_PIECE: usize = 3;
 /// The one letter whose case folding leaves ASCII without lowercasing back:
 /// `(?i)s` also matches it.
-pub(crate) const LONG_S: &str = "\u{17f}";
+const LONG_S: &str = "\u{17f}";
 
 fn need_of(hir: &Hir) -> Need {
     let mut run = Run::default();
@@ -247,10 +254,10 @@ impl Run {
         self.text.clear();
         let long_s = std::mem::take(&mut self.long_s);
         for run in text.split(|c: char| !(c.is_ascii() && in_token(c))) {
-            if run.len() < MIN_PIECE || run.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if run.len() < MIN_PIECE {
                 continue;
             }
-            let piece = Need::Piece(run.to_owned());
+            let piece = Need::piece(run);
             self.needs.push(if long_s && run.contains('s') {
                 Need::one_of(vec![piece, Need::Piece(LONG_S.to_owned())])
             } else {
@@ -323,8 +330,8 @@ mod tests {
             // Case-insensitive letters fold; `s` may also be the long s.
             (r"(?i)reader", piece("reader")),
             (r"(?i)session", one(&["session", "\u{17f}"])),
-            // Hex digits alone may lie in a hash too long to index.
-            (r"cafe1234[0-9a-f]{4}", Need::Any),
+            // A hash too long for one token is listed in pieces.
+            (r"cafe1234[0-9a-f]{4}", piece("cafe1234")),
             (r"\w+->\w+", Need::Any),
         ] {
             assert_eq!(regex_need(pattern)?, need, "{pattern}");

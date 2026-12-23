@@ -212,6 +212,23 @@ impl Root {
         }))
     }
 
+    /// The index held to a fresh count of this root's files.
+    pub fn repo_coverage(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<Option<se_types::code::RepoCoverage>> {
+        let Some(source) = self.shared.source() else {
+            return Ok(None);
+        };
+        let (index, dirty) = self.shared.snapshot()?;
+        let current = map_is_current(&index, &dirty);
+        self.shared.with_reader(|reader| {
+            se_atlas::query::coverage::coverage(reader, &source, current, deadline)
+                .map(Some)
+                .map_err(|e| index_error(&e))
+        })
+    }
+
     /// A unique definition of `name`, with its importers from SQL and its
     /// same-file callers from the one defining file, read through custody.
     pub fn hook_symbol(&self, name: &str, hook: &HookRead) -> Result<Option<HookSymbol>> {

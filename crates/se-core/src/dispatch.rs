@@ -217,6 +217,7 @@ impl Kernel {
             AnyOp::AtlasChanges(input) => plan_atlas_read(crate::ops::AtlasRead::Changes(input)),
             AnyOp::AtlasOutline(input) => plan_atlas_read(crate::ops::AtlasRead::Outline(input)),
             AnyOp::AtlasMap(input) => plan_atlas_read(crate::ops::AtlasRead::Map(input)),
+            AnyOp::AtlasCoverage(input) => plan_atlas_read(crate::ops::AtlasRead::Coverage(input)),
             AnyOp::ClientWatch(_)
             | AnyOp::RemotePrepareSend(_)
             | AnyOp::RemoteList(_)
@@ -234,9 +235,7 @@ impl Kernel {
             AnyOp::AgentLaunch(input) => plan_agent_launch(self, input, cx),
             AnyOp::AgentStop(input) => plan_agent_stop(input, cx),
             AnyOp::AgentWake(input) => plan_agent_wake(input, cx),
-            AnyOp::DelegateStart(i) => {
-                crate::ops::delegate::step_start(self, i, self.configuration.as_ref(), cx)
-            }
+            AnyOp::DelegateStart(i) => crate::ops::delegate::step_start(self, i, configuration, cx),
             AnyOp::DelegateCancel(i) => crate::ops::delegate::step_cancel(i, cx),
             AnyOp::ProjectRemove(input) => plan_project_remove(input, cx),
             AnyOp::AgentShow(input) => plan_agent_show(input, cx),

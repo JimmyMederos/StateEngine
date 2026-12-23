@@ -3,7 +3,7 @@
 mod support;
 
 use se_atlas::search::{
-    HitField, KindFilter, QueryMode, ScanReason, SearchOutcome, SearchRequest, search,
+    HitField, KindFilter, MatchKind, QueryMode, ScanReason, SearchOutcome, SearchRequest, search,
 };
 use std::{collections::BTreeSet, time::Duration};
 use support::{TestRepo, TestResult};
@@ -258,39 +258,117 @@ fn words_past_the_indexed_part_of_a_file_are_found() -> TestResult {
     Ok(())
 }
 
-/// `src/blob.rs` holds `Kx14Zq` only inside a 200-byte token, which the
-/// vocabulary leaves out; `src/plain.rs` holds it as a word.
-fn long_token() -> se_atlas::index::Result<TestRepo> {
-    let (before, after) = ("q".repeat(120), "W".repeat(74));
-    let blob = format!("const DATA: &str = \"{before}Kx14Zq{after}\";\n");
+#[test]
+fn a_word_inside_a_long_token_is_found() -> TestResult {
+    // Every tenth byte tells where it is, so no part of the blob repeats.
+    let blob: String = (0..9_000).map(|n| format!("q{n:05}_wxy")).collect();
+    let (near, far) = (&blob[300..310], &blob[89_900..89_910]);
+    // Longer than any one piece the vocabulary keeps of a long word.
+    let wide = &blob[1_003..1_403];
     let files = [
-        ("src/blob.rs", blob.as_str()),
-        ("src/plain.rs", "fn a() {\n    b(Kx14Zq);\n}\n"),
-        ("src/other.rs", "fn c() {}\n"),
+        ("src/blob.rs", format!("const DATA: &str = \"{blob}\";\n")),
+        ("src/plain.rs", format!("fn a() {{\n    b({near});\n}}\n")),
+        ("src/other.rs", "fn c() {}\n".to_owned()),
     ];
-    TestRepo::build("long-token", &files)
-}
-
-fn found_inside_the_long_token(repo: &TestRepo) -> TestResult {
-    let outcome = run(repo, &regex("Kx14Zq"))?;
-    let both = [("src/blob.rs".into(), 1), ("src/plain.rs".into(), 2)];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let repo = TestRepo::build("long-token", &files)?;
+    let blob_only = [("src/blob.rs".to_owned(), 1)];
+    for query in [
+        regex(far),
+        regex(wide),
+        regex(&format!("(?i){}", &wide[3..])),
+        request(wide),
+        request(&blob),
+        request(&format!("\"{blob}\"")),
+    ] {
+        let outcome = run(&repo, &query)?;
+        let asked: String = query.query.chars().take(40).collect();
+        assert_eq!(places(&outcome), blob_only, "{asked}");
+        assert!(!outcome.matches_at_least(), "{outcome:?}");
+    }
+    // The piece is a token of one file and lies inside one of another.
+    let both = [
+        ("src/blob.rs".to_owned(), 1),
+        ("src/plain.rs".to_owned(), 2),
+    ];
+    let outcome = run(&repo, &regex(near))?;
     assert_eq!(BTreeSet::from_iter(places(&outcome)), both.into());
-    assert!(!outcome.matches_at_least(), "{outcome:?}");
+    // Absent text is answered as absent, not as unread.
+    let outcome = run(&repo, &regex("q99999_wxy"))?;
+    assert_eq!((outcome.matches, outcome.matches_at_least()), (0, false));
     Ok(())
 }
 
 #[test]
-fn a_file_flagged_for_a_long_token_is_always_read() -> TestResult {
-    let repo = long_token()?;
-    let flag = "UPDATE files SET flags = flags | 128 WHERE path = 'src/blob.rs'";
-    assert_eq!(repo.store.connection().execute(flag, [])?, 1);
-    found_inside_the_long_token(&repo)
+fn a_word_only_inside_longer_words_is_found_there() -> TestResult {
+    let glued = format!("{}zz_long_token", "q".repeat(200));
+    let text = format!("fn a() {{\n    {glued}();\n    notjoinme(1);\n}}\n");
+    let files = [
+        ("src/a.rs", text.as_str()),
+        ("src/b.rs", "fn joiner() {}\n"),
+    ];
+    let repo = TestRepo::build("inside", &files)?;
+    for (query, line) in [("zz_long_token", 2), ("\"joinme(1\"", 3)] {
+        let outcome = run(&repo, &request(query))?;
+        assert_eq!(places(&outcome), [("src/a.rs".to_owned(), line)], "{query}");
+        assert_eq!(outcome.hits[0].match_kind, MatchKind::Partial);
+        assert!(!outcome.matches_at_least(), "{outcome:?}");
+    }
+    // A word that stands on its own somewhere is found only as a word.
+    let outcome = run(&repo, &request("joiner"))?;
+    assert_eq!(places(&outcome), [("src/b.rs".to_owned(), 1)]);
+    // Nothing holds this one.
+    let outcome = run(&repo, &request("zz_long_tokenish_x"))?;
+    assert_eq!((outcome.matches, outcome.matches_at_least()), (0, false));
+    Ok(())
 }
 
 #[test]
-#[ignore = "extraction does not flag files with a token over the length cap yet"]
-fn a_word_inside_a_long_token_is_found() -> TestResult {
-    found_inside_the_long_token(&long_token()?)
+fn a_file_flagged_as_partly_listed_is_always_read() -> TestResult {
+    let text = "fn a() {\n    hidden_word();\n}\n";
+    let repo = TestRepo::build(
+        "flagged",
+        &[("src/a.rs", text), ("src/b.rs", "fn b() {}\n")],
+    )?;
+    let conn = repo.store.connection();
+    // As if the word had been left out of the vocabulary.
+    conn.execute_batch(
+        "UPDATE vocab SET tok = 'gone_' || id, compact = 'gone' || id WHERE tok LIKE '%hidden%';
+         UPDATE files SET flags = flags | 128 WHERE path = 'src/a.rs';",
+    )?;
+    for mut query in [request("hidden_word"), regex(r"hidden_\w+\(")] {
+        query.kind = KindFilter::Text;
+        assert_eq!(places(&run(&repo, &query)?), [("src/a.rs".to_owned(), 2)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn links_and_data_are_found_by_name_and_never_read() -> TestResult {
+    let repo = TestRepo::build_bytes(
+        "names-only",
+        &[
+            ("src/a.rs", b"fn widget() {}\n".as_slice()),
+            ("assets/widget.bin", b"\x7fELF\0\0\0widget\0\0"),
+            ("notes.txt", b"\xff\xfew\0i\0d\0g\0e\0t\0"),
+        ],
+    )?;
+    let mut query = request("widget");
+    let found: BTreeSet<_> = places(&run(&repo, &query)?).into_iter().collect();
+    let all = [("src/a.rs", 1), ("assets/widget.bin", 0), ("notes.txt", 1)];
+    assert_eq!(
+        found,
+        all.map(|(path, line)| (path.to_owned(), line)).into()
+    );
+    query = regex(".");
+    let outcome = run(&repo, &query)?;
+    assert_eq!(
+        (outcome.files_read, outcome.files_binary),
+        (2, 1),
+        "{outcome:?}"
+    );
+    assert!(!outcome.matches_at_least());
+    Ok(())
 }
 
 #[test]

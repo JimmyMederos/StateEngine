@@ -11,6 +11,7 @@ use se_atlas::{
     errors::AtlasResult,
     index::{
         custody::{GuardedRead, IndexSourceRoot},
+        decode,
         extract::{SymbolKind as V5Kind, covers::is_test_path},
     },
     query::{Resolved, SymbolRef},
@@ -337,7 +338,7 @@ fn live(source: &IndexSourceRoot, symbol: &SymbolRef) -> Option<Live> {
         return None;
     };
     (*blake3::hash(&file.bytes).as_bytes() == symbol.revision).then(|| Live {
-        text: String::from_utf8_lossy(&file.bytes).into_owned(),
+        text: decode::text(&file.bytes).unwrap_or_default().into_owned(),
         revision: symbol.revision,
         prefix_only: file.prefix_only,
     })
@@ -352,7 +353,6 @@ fn body(file: &Live, at: &InspectCandidate, room: usize, lines: u32) -> Option<H
     let mut excerpt = String::new();
     let (mut shown, mut cut) = (0, false);
     for line in text.lines().skip(first as usize - 1).take(wanted as usize) {
-        let line = line.trim_start_matches('\u{feff}');
         let left = room.saturating_sub(excerpt.len() + 1);
         if line.len() > left {
             cut = true;

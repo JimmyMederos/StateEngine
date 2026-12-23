@@ -9,7 +9,10 @@
 //! Every byte comes through [`IndexSourceRoot`] custody. A group of sibling
 //! files shares verified directory handles; when a directory changed while
 //! the group was read, its files are read again one by one.
-use crate::index::custody::{GuardedOpen, GuardedRead, IndexSourceRoot, SourceFile};
+use crate::index::{
+    custody::{GuardedRead, IndexSourceRoot, SourceFile},
+    decode,
+};
 use crate::search::{
     Budget, HitField, SearchOutcome,
     confirm::{Lines, hit_text},
@@ -18,7 +21,7 @@ use crate::search::{
 use grep_searcher::Searcher;
 use std::{
     collections::HashMap,
-    io::{self, Read},
+    io,
     num::NonZeroUsize,
     sync::{
         Mutex, OnceLock, PoisonError,
@@ -33,10 +36,12 @@ const GROUP: usize = 16;
 const MAX_HELPERS: usize = 7;
 /// Files that keep one more thread busy.
 const FILES_PER_THREAD: usize = 12;
-/// Bytes searched of a file custody does not hand over whole.
-const LARGE_FILE_LIMIT: u64 = 32 << 20;
-/// Leading bytes whose NULs make a file binary, as for indexing.
-const BINARY_SNIFF: usize = 8 * 1024;
+/// Files above this size are held one at a time in the whole process, so
+/// memory stays bounded however many of them there are.
+const LARGE_FILE: u64 = 4 << 20;
+
+/// Whose turn it is to hold a large file.
+static LARGE: Mutex<()> = Mutex::new(());
 
 /// One file to read.
 #[derive(Clone, Debug)]
@@ -46,12 +51,23 @@ pub(crate) struct ScanFile {
     /// The index does not hold it as it is now, so its declarations are read
     /// from the file too.
     pub live: bool,
+    pub content: Content,
+}
+
+/// What of a file can match besides its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Content {
+    Text,
+    /// Nothing: it is not text.
+    Data,
+    /// Nothing: a link is never followed.
+    Link,
 }
 
 /// The hit one line makes, without its path and text, or nothing.
 pub(crate) type Judge<'a> = dyn Fn(&ScanFile, u32, HitField, &str) -> Option<Candidate> + Sync + 'a;
 /// The declarations a live file makes hits of, from its whole text.
-pub(crate) type Declarations<'a> = dyn Fn(&ScanFile, &[u8]) -> Vec<Candidate> + Sync + 'a;
+pub(crate) type Declarations<'a> = dyn Fn(&ScanFile, &SourceFile) -> Vec<Candidate> + Sync + 'a;
 
 /// What a scan looks for and what is known before it.
 pub(crate) struct Scan<'a> {
@@ -149,7 +165,7 @@ impl Best {
 #[derive(Clone, Copy, Debug, Default)]
 struct Tally {
     read: usize,
-    /// Of those read, files past [`LARGE_FILE_LIMIT`].
+    /// Of those read, files longer than custody hands over.
     partly: usize,
     binary: usize,
     absent: usize,
@@ -278,7 +294,10 @@ impl Scan<'_> {
             if self.expired(late) {
                 break;
             }
-            let read = reads.read(&file.path)?;
+            // The lock guards no data that a panic could tear.
+            let turn = || LARGE.lock().unwrap_or_else(PoisonError::into_inner);
+            let hold = |size| (size > LARGE_FILE).then(turn);
+            let (read, _held) = reads.read_holding(&file.path, hold)?;
             self.file(file, read, searcher, &mut part);
         }
         reads.finish()?;
@@ -291,8 +310,8 @@ impl Scan<'_> {
             if self.expired(late) {
                 break;
             }
-            match self.root.read_guarded_file(&file.path) {
-                Ok(read) => self.file(file, read, searcher, &mut part),
+            match self.together(std::slice::from_ref(file), searcher, late) {
+                Ok(read) => part.merge(read),
                 Err(_) => part.tally.failed += 1,
             }
         }
@@ -319,56 +338,23 @@ impl Scan<'_> {
                 return;
             }
         };
-        if binary(&source.bytes) {
+        let Some(text) = decode::text(&source.bytes) else {
             part.tally.binary += 1;
             return;
-        }
+        };
         let mut found = Found::new(self, file, &mut part.best);
-        let read = self.lines_of(file, &source, searcher, &mut found);
-        found.finish(&source.bytes);
+        let read = self.lines.each(searcher, &text, |line, text, at| {
+            found.line(line, text, at);
+        });
+        found.finish(&source);
         match read {
-            Ok(whole) => {
+            Ok(()) => {
                 part.tally.read += 1;
-                part.tally.partly += usize::from(!whole);
+                part.tally.partly += usize::from(source.prefix_only);
             }
             Err(_) => part.tally.failed += 1,
         }
     }
-
-    /// Offer the matching lines of `file` to `found`; false when only its
-    /// first [`LARGE_FILE_LIMIT`] bytes were searched.
-    fn lines_of(
-        &self,
-        file: &ScanFile,
-        source: &SourceFile,
-        searcher: &mut Searcher,
-        found: &mut Found<'_, '_>,
-    ) -> io::Result<bool> {
-        let on_line = |line: u32, text: &str, at: Option<usize>| found.line(line, text, at);
-        if !source.prefix_only {
-            self.lines.each(searcher, &source.bytes, on_line)?;
-            return Ok(true);
-        }
-        let GuardedOpen::File(mut open) = self.root.open_guarded_file(&file.path)? else {
-            return Err(io::Error::other("the file was replaced while it was read"));
-        };
-        let whole = open.opened_revision().size <= LARGE_FILE_LIMIT;
-        // One at a time in the whole process, so memory stays bounded however
-        // many large files there are. The lock guards no data to tear.
-        static LARGE: Mutex<()> = Mutex::new(());
-        let _turn = LARGE.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut text = Vec::new();
-        (&mut open).take(LARGE_FILE_LIMIT).read_to_end(&mut text)?;
-        self.lines.each(searcher, &text, on_line)?;
-        Ok(whole)
-    }
-}
-
-/// Whether indexing would call these bytes binary. UTF-16 with a byte order
-/// mark is text: the searcher decodes it.
-fn binary(bytes: &[u8]) -> bool {
-    let utf16 = bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff");
-    !utf16 && bytes[..bytes.len().min(BINARY_SNIFF)].contains(&0)
 }
 
 /// The hits of one file on their way into the best ones.
@@ -430,12 +416,12 @@ impl<'a, 's> Found<'a, 's> {
     }
 
     /// Add the declarations of a live file, then count the file.
-    fn finish(self, bytes: &[u8]) {
+    fn finish(self, source: &SourceFile) {
         if !self.any {
             return;
         }
         if let (Some(mut held), Some(declarations)) = (self.held, self.scan.declarations) {
-            for declaration in declarations(self.file, bytes) {
+            for declaration in declarations(self.file, source) {
                 held.add(declaration);
             }
             held.retain(|hit| self.scan.text || hit.field == HitField::Symbol);

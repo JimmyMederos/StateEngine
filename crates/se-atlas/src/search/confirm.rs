@@ -1,23 +1,24 @@
 //! Finding the lines of a file that answer a query.
 //!
-//! A grep matcher finds lines holding any pattern; each such line is then
-//! checked pattern by pattern with [`LineText::find`], which requires the
+//! Files are read only through custody, so the private-file policy and the
+//! no-follow rule apply to every byte read, and as the same text the index
+//! was built from. A grep matcher finds lines holding any pattern; each such
+//! line is then checked pattern by pattern with [`LineText::find`], which
+//! requires the
 //! match to start and end where the tokenizer would split an identifier, so
 //! `id` matches `user_id` and `userId` but not `valid`. A regex is its own
 //! whole test. The masked readers below serve reference and caller queries.
 use crate::index::{
     IndexError, Result,
-    custody::{FULL_READ_LIMIT, GuardedOpen, IndexSourceRoot},
+    custody::{GuardedRead, IndexSourceRoot},
+    decode,
     extract::{Grammar, char_prefix, lex, tokens::boundary},
 };
 use crate::search::rank::TermHit;
 use grep_matcher::Matcher as _;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, sinks::Lossy};
-use std::{
-    cell::OnceCell,
-    io::{self, Read},
-};
+use std::{cell::OnceCell, io};
 
 /// Lines kept per file by [`read_masked_lines`].
 const LINES_PER_FILE: usize = 200;
@@ -51,6 +52,8 @@ pub(crate) struct Pattern {
     pub hit: TermHit,
     /// The spelling equals the whole query once separators are removed.
     pub full: bool,
+    /// The spelling counts in the middle of a longer word too.
+    pub inside: bool,
 }
 
 impl Pattern {
@@ -66,6 +69,7 @@ impl Pattern {
             covers,
             hit,
             full,
+            inside: false,
         }
     }
 
@@ -100,7 +104,7 @@ impl<'t> LineText<'t> {
     }
 
     /// The byte where `pattern` first occurs, ignoring case, with token-split
-    /// edges.
+    /// edges unless it counts inside a word.
     pub fn find(&self, pattern: &Pattern) -> Option<usize> {
         if pattern.text.is_empty() {
             return None;
@@ -112,12 +116,13 @@ impl<'t> LineText<'t> {
                 .then(|| self.line.to_ascii_lowercase())
         });
         match lower {
-            Some(lower) if pattern.chars.is_empty() => self.find_ascii(lower, &pattern.text),
+            Some(lower) if pattern.chars.is_empty() => self.find_ascii(lower, pattern),
             _ => self.find_wide(pattern),
         }
     }
 
-    fn find_ascii(&self, lower: &str, needle: &str) -> Option<usize> {
+    fn find_ascii(&self, lower: &str, pattern: &Pattern) -> Option<usize> {
+        let needle = pattern.text.as_str();
         let first = needle.split(' ').next().unwrap_or_default();
         let mut from = 0usize;
         while let Some(rest) = lower.get(from..)
@@ -125,7 +130,8 @@ impl<'t> LineText<'t> {
         {
             let start = from + at;
             let ends = rest.get(at..).and_then(|found| spans(found, needle));
-            if ends.is_some_and(|len| self.splits(start) && self.splits(start + len)) {
+            let splits = |len| self.splits(start) && self.splits(start + len);
+            if ends.is_some_and(|len| pattern.inside || splits(len)) {
                 return Some(start);
             }
             // A plain needle starts with one byte.
@@ -164,7 +170,8 @@ impl<'t> LineText<'t> {
             _ => true,
         };
         let start = (0..lower.len()).find(|&start| {
-            match_at(lower, start, needle).is_some_and(|end| splits(start) && splits(end))
+            match_at(lower, start, needle)
+                .is_some_and(|end| pattern.inside || splits(start) && splits(end))
         })?;
         self.line.char_indices().nth(start).map(|(at, _)| at)
     }
@@ -290,16 +297,16 @@ impl Lines {
         found.map(|found| found.start())
     }
 
-    /// Offer every matching line of `text` to `on_line` as `(line number,
+    /// Offer every matching line of decoded `text` to `on_line` as `(line number,
     /// text, byte where it matches)`, the last only when it is known already.
     /// A match across lines is offered at its first line.
     pub fn each(
         &self,
         searcher: &mut Searcher,
-        text: &[u8],
+        text: &str,
         on_line: impl FnMut(u32, &str, Option<usize>),
     ) -> io::Result<()> {
-        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+        let text = text.as_bytes();
         let folded = (self.plain_ends && text.contains(&b'\r')).then(|| plain_ends(text));
         let text = folded.as_deref().unwrap_or(text);
         if self.across {
@@ -384,6 +391,16 @@ pub enum FileRead {
     Failed,
 }
 
+/// One file's bytes up to the read limit, and whether it goes on past them.
+fn body(root: &IndexSourceRoot, path: &str) -> std::result::Result<(Vec<u8>, bool), FileRead> {
+    match root.read_guarded_file(path) {
+        Ok(GuardedRead::Source(file)) => Ok((file.bytes, file.prefix_only)),
+        Ok(GuardedRead::Absent) => Err(FileRead::Absent),
+        Ok(GuardedRead::Denied | GuardedRead::Refused) => Err(FileRead::Refused),
+        Err(_) => Err(FileRead::Failed),
+    }
+}
+
 /// Read `path` through custody and feed `(grammar, line, raw, code, comments_only)`
 /// to `on_line`, stopping after [`LINES_PER_FILE`] kept lines.
 pub(crate) fn read_masked_lines(
@@ -408,26 +425,18 @@ pub(crate) fn read_masked_lines_with<T>(
     setup: impl FnOnce(Grammar, &str, &str) -> T,
     mut on_line: impl FnMut(&T, usize, Grammar, u32, &str, &str, Option<&str>) -> bool,
 ) -> FileRead {
-    let mut file = match root.open_guarded_file(path) {
-        Ok(GuardedOpen::File(f)) => f,
-        Ok(GuardedOpen::Absent) => return FileRead::Absent,
-        Ok(GuardedOpen::Denied | GuardedOpen::Refused) => return FileRead::Refused,
-        Err(_) => return FileRead::Failed,
+    let (buf, mut partial) = match body(root, path) {
+        Ok(body) => body,
+        Err(ended) => return ended,
     };
-    let (size, mut buf) = (file.opened_revision().size, Vec::new());
-    if (&mut file)
-        .take(FULL_READ_LIMIT)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return FileRead::Failed;
-    }
-    let (bytes, mut partial) = (buf.len() as u64, size > FULL_READ_LIMIT);
-    if buf[..buf.len().min(8 * 1024)].contains(&0) {
-        return FileRead::Done { bytes, partial };
-    }
-    let lossy = String::from_utf8_lossy(&buf);
-    let raw = lossy.strip_prefix('\u{feff}').unwrap_or(&lossy);
+    let bytes = buf.len() as u64;
+    let Some(text) = decode::text(&buf) else {
+        return FileRead::Done {
+            bytes,
+            partial: false,
+        };
+    };
+    let raw: &str = &text;
     let (grammar, mut kept) = (Grammar::detect(path), 0usize);
     let masked = lex::mask_for(grammar, raw);
     let ctx = setup(grammar, raw, &masked);
@@ -463,10 +472,7 @@ pub(crate) fn read_masked_lines_with<T>(
 /// Source `bytes` of `path` with comments and strings masked, line for line,
 /// or `None` when they look binary.
 pub(crate) fn masked_code(path: &str, bytes: &[u8]) -> Option<String> {
-    if bytes[..bytes.len().min(8 * 1024)].contains(&0) {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
+    let raw = decode::text(bytes)?;
     Some(lex::mask_for(Grammar::detect(path), &raw))
 }
 

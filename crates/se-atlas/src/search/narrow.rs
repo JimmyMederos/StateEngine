@@ -10,24 +10,14 @@
 //! The answer is always a superset of the files that match, never a guess:
 //! a file whose words the index holds only in part is always in it.
 use crate::index::{Result, extract::flags, store::ReadSnapshot};
-use crate::search::{
-    Budget,
-    query::{LONG_S, Need},
-};
+use crate::search::{Budget, query::Need};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
-/// Flags of a file whose words the index holds only in part. Such a file may
-/// match any query, so every search reads it.
-const INCOMPLETE_WORDS: u32 = flags::TRUNCATED | flags::EXTRACT_FAILED | LONG_TOKENS;
-/// The file holds a token over the length cap, which the vocabulary leaves
-/// out. Extraction does not record this yet.
-const LONG_TOKENS: u32 = 1 << 7;
-/// Whether a piece no token holds proves that no other file holds it. Not
-/// before extraction records [`LONG_TOKENS`]: until then the piece may sit in
-/// a token left out of the vocabulary, so a regex literal found nowhere means
-/// reading all.
-const ABSENT_PROVES_NONE: bool = false;
+/// Flags of a file whose words the vocabulary holds only in part. Such a file
+/// may match any query, so every search reads it; in any other file, a piece
+/// no token holds is not there.
+const INCOMPLETE_WORDS: u32 = flags::TRUNCATED | flags::LONG_TOKENS;
 /// A piece in more tokens than this narrows nothing worth its lookups.
 const MAX_PIECE_TOKENS: usize = 8_192;
 /// Pieces intersected for one literal, fewest tokens first.
@@ -121,30 +111,15 @@ fn holds(token: &[u8], piece: &[u8]) -> bool {
     (0..=room).any(|at| token[at] == first && token[at + 1..].starts_with(rest))
 }
 
-/// How the files that may match a text word differ from a regex literal: a
-/// word found nowhere is answered by the index alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Absent {
-    /// The index is the answer.
-    Nothing,
-    /// The files are read to be sure.
-    Unproven,
-}
-
 /// Reads the files of tokens, each token once per query.
 pub(crate) struct Files<'s, 'r> {
     snapshot: &'s ReadSnapshot<'r>,
     tokens: Tokens,
-    absent: Absent,
 }
 
 impl<'s, 'r> Files<'s, 'r> {
-    pub fn new(snapshot: &'s ReadSnapshot<'r>, tokens: Tokens, absent: Absent) -> Self {
-        Self {
-            snapshot,
-            tokens,
-            absent,
-        }
+    pub fn new(snapshot: &'s ReadSnapshot<'r>, tokens: Tokens) -> Self {
+        Self { snapshot, tokens }
     }
 
     /// The files that may meet `need`.
@@ -198,10 +173,7 @@ impl<'s, 'r> Files<'s, 'r> {
 
     fn piece(&self, piece: &str) -> Result<Holders> {
         let ids = self.tokens.of(piece);
-        // Almost no source holds a long s, and `(?i)` asks for one at every
-        // `s`: reading all files for it would undo all narrowing.
-        let unproven = self.absent == Absent::Unproven && !ABSENT_PROVES_NONE && piece != LONG_S;
-        if ids.len() > MAX_PIECE_TOKENS || (ids.is_empty() && unproven) {
+        if ids.len() > MAX_PIECE_TOKENS {
             return Ok(None);
         }
         Ok(Some(self.snapshot.files_of_any(ids)?))

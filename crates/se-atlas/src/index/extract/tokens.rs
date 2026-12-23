@@ -5,8 +5,12 @@
 //! for partial and typo matches.
 use std::collections::HashMap;
 
-/// Longer whole tokens (hashes, base64) are not indexed.
+/// Longer words (joined hashes, base64) are stored as overlapping pieces, so
+/// any run of up to this many bytes inside one still lies whole in a stored
+/// token.
 pub const MAX_TOKEN_BYTES: usize = 128;
+/// Pieces of long words one file may add: half a megabyte of them.
+const MAX_LONG_PIECES: usize = 4_096;
 /// Identifier tokens up to this length enter the trigram index.
 pub const MAX_GRAM_TOKEN: usize = 48;
 /// Tokens up to this length are listed in `short` instead of `gram`.
@@ -17,13 +21,24 @@ pub fn tokenize(text: &str, counts: &mut HashMap<String, u32>) {
     let _ = tokenize_bounded(text, counts, usize::MAX);
 }
 
-/// Add tokens of `text` to `counts`, stopping and returning `true` if adding
-/// a new distinct token would exceed `max_unique`.
+/// What a word list had no room for. Neither set means every word is in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Missed {
+    /// Distinct words past the cap; the text after the first is not listed.
+    pub distinct: bool,
+    /// Long words past [`MAX_LONG_PIECES`].
+    pub long: bool,
+}
+
+/// Add tokens of `text` to `counts`, stopping once a new distinct token
+/// would exceed `max_unique`.
 pub(crate) fn tokenize_bounded(
     text: &str,
     counts: &mut HashMap<String, u32>,
     max_unique: usize,
-) -> bool {
+) -> Missed {
+    let mut missed = Missed::default();
+    let mut long_pieces = 0;
     let mut i = 0;
     while i < text.len() {
         let Some(width) = word_width(text, i) else {
@@ -31,10 +46,43 @@ pub(crate) fn tokenize_bounded(
             continue;
         };
         let end = token_end(text, i + width);
-        if add_token(&text[i..end], counts, max_unique) {
-            return true;
+        let raw = &text[i..end];
+        missed.distinct = add_token(raw, counts, max_unique)
+            || (raw.len() > MAX_TOKEN_BYTES
+                && add_long(raw, counts, max_unique, &mut long_pieces, &mut missed.long));
+        if missed.distinct {
+            return missed;
         }
         i = end;
+    }
+    missed
+}
+
+/// Store a long word as pieces of twice [`MAX_TOKEN_BYTES`], each starting
+/// half a piece after the last. True when a distinct-token cap stopped it.
+fn add_long(
+    raw: &str,
+    counts: &mut HashMap<String, u32>,
+    max_unique: usize,
+    pieces: &mut usize,
+    left_out: &mut bool,
+) -> bool {
+    let word = raw.to_lowercase();
+    for start in (0..word.len()).step_by(MAX_TOKEN_BYTES) {
+        if start > 0 && start + MAX_TOKEN_BYTES >= word.len() {
+            // The piece before already reaches the end.
+            break;
+        }
+        if *pieces >= MAX_LONG_PIECES {
+            *left_out = true;
+            break;
+        }
+        *pieces += 1;
+        let from = word.floor_char_boundary(start);
+        let to = word.ceil_char_boundary(start + 2 * MAX_TOKEN_BYTES);
+        if bump(counts, word[from..to].to_owned(), max_unique) {
+            return true;
+        }
     }
     false
 }
@@ -101,9 +149,8 @@ pub fn boundary(previous: char, current: char, next: Option<char>) -> bool {
     camel || acronym_end || digit
 }
 
-/// Count a token and its identifier parts. A whole token over the byte cap
-/// is not stored, but its parts that fit still are, so a long joined name
-/// stays findable by its pieces.
+/// Count a token and its identifier parts. A whole token over the byte cap is
+/// left to [`add_long`]; its parts that fit are counted here all the same.
 fn add_token(raw: &str, counts: &mut HashMap<String, u32>, max_unique: usize) -> bool {
     let whole = (raw.len() <= MAX_TOKEN_BYTES).then(|| raw.to_lowercase());
     // A long hex run is a hash or id: its digit/letter splits are noise.

@@ -9,7 +9,10 @@ use crate::index::{
     extract::LanguageTag,
     walk::{self, WalkOptions},
 };
-use crate::search::{Budget, Scope, scan::ScanFile};
+use crate::search::{
+    Budget, Scope,
+    scan::{Content, ScanFile},
+};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashMap;
 
@@ -65,15 +68,24 @@ pub(crate) fn tree(
         .flatten()
         .min();
     let discovery = walk::discover(root, &options)?;
+    let found = discovery
+        .files
+        .into_iter()
+        .map(|path| (path, Content::Text));
+    let links = discovery
+        .links
+        .into_iter()
+        .map(|path| (path, Content::Link));
     let files = (1i64..)
-        .zip(discovery.files)
-        .filter(|(_, path)| scope.admits(path, LanguageTag::detect(path).as_str()))
-        .map(|(at, path)| {
+        .zip(found.chain(links))
+        .filter(|(_, (path, _))| scope.admits(path, LanguageTag::detect(path).as_str()))
+        .map(|(at, (path, content))| {
             let known = indexed.get(&path).copied();
             ScanFile {
                 id: known.unwrap_or(-at),
                 path,
                 live: known.is_none(),
+                content,
             }
         })
         .collect();
