@@ -330,3 +330,113 @@ fn a_data_file_keeps_two_lines_around_the_name_and_counts_the_rest() -> TestResu
     );
     Ok(())
 }
+
+#[test]
+fn a_stale_use_is_told_from_a_rivals_line_by_line() -> TestResult {
+    // `renamed`: the re-export already says the new name, or still the old.
+    for renamed in [true, false] {
+        let export = if renamed {
+            "remove_session"
+        } else {
+            "delete_session"
+        };
+        let lib = format!(
+            "mod cleanup;\nmod context;\nmod life;\nmod port;\nmod screen;\npub use life::{export};\n"
+        );
+        let repo = TestRepo::build(
+            "leftovers-re-export",
+            &[
+                ("Cargo.toml", "[package]\nname = \"example\"\n"),
+                ("src/lib.rs", &lib),
+                ("src/life.rs", "pub fn remove_session() -> bool { true }\n"),
+                (
+                    "src/cleanup.rs",
+                    "pub fn sweep() -> bool {\n    crate::delete_session()\n}\n",
+                ),
+                // Another function of the name, in a file that calls the lost
+                // one too.
+                (
+                    "src/context.rs",
+                    "pub fn delete_session() {\n    crate::delete_session();\n}\npub fn all() {\n    delete_session();\n}\n",
+                ),
+                (
+                    "src/screen.rs",
+                    "use crate::{context::delete_session, life};\npub fn go() {\n    delete_session();\n    life::delete_session();\n    crate::sweep();\n}\n",
+                ),
+                (
+                    "src/port.rs",
+                    "pub fn run(port: &Port) {\n    crate::context::delete_session();\n    port.delete_session();\n    Port::delete_session(port);\n}\n",
+                ),
+            ],
+        )?;
+        let lost = removed("src/life.rs", "delete_session", SymbolKind::Function, None);
+        let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+        let mut expected = vec![
+            ("src/cleanup.rs", 2, Place::Code),
+            ("src/context.rs", 2, Place::Code),
+        ];
+        if !renamed {
+            expected.push(("src/lib.rs", 6, Place::Code));
+        }
+        expected.push(("src/screen.rs", 4, Place::Code));
+        assert_eq!(places(&found), expected, "{renamed}: {found:?}");
+        assert_eq!(
+            (found.others.lines, found.others.files),
+            (7, 3),
+            "{found:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_index_file_that_says_the_new_name_leaves_its_old_importers_stale() -> TestResult {
+    let repo = TestRepo::build(
+        "leftovers-index-ts",
+        &[
+            ("app/package.json", "{\"name\": \"@example/app\"}\n"),
+            (
+                "app/view/index.ts",
+                "export { FreshView } from \"./view\"\n",
+            ),
+            (
+                "app/view/view.tsx",
+                "export function FreshView() { return null }\n",
+            ),
+            ("web/package.json", "{\"name\": \"@example/web\"}\n"),
+            (
+                "web/page.tsx",
+                "export function NewView() { return null }\n",
+            ),
+            (
+                "app/one.tsx",
+                "import { NewView } from \"./view\"\nexport const One = () => <NewView />\n",
+            ),
+            (
+                "web/two.tsx",
+                "import { NewView } from \"./page\"\nexport const Two = () => <NewView />\n",
+            ),
+            // Known by its package alone, then one that is not here.
+            (
+                "web/three.tsx",
+                "import { NewView } from \"@example/app/view\"\nexport const Three = () => <NewView />\n",
+            ),
+            (
+                "web/four.tsx",
+                "import { NewView } from \"elsewhere\"\nexport const Four = () => <NewView />\n",
+            ),
+        ],
+    )?;
+    let lost = removed("app/view/view.tsx", "NewView", SymbolKind::Function, None);
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let expected = ["app/one.tsx", "web/three.tsx"]
+        .map(|path| [(path, 1, Place::Code), (path, 2, Place::Code)])
+        .concat();
+    assert_eq!(places(&found), expected, "{found:?}");
+    assert_eq!(
+        (found.others.lines, found.others.files),
+        (5, 3),
+        "{found:?}"
+    );
+    Ok(())
+}
