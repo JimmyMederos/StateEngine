@@ -6,6 +6,8 @@ use crate::{
     atlas_records::AtlasRecordReader,
     delegate_worktree::{agent, own_root},
 };
+#[cfg(feature = "listener")]
+use se_atlas::contained::contained;
 use se_atlas::errors::AtlasResult;
 #[cfg(feature = "listener")]
 use se_store::Scope;
@@ -16,6 +18,8 @@ use se_types::{SeError, code::*};
 
 #[cfg(feature = "listener")]
 mod ask;
+#[cfg(feature = "listener")]
+mod asked;
 #[cfg(feature = "listener")]
 mod beside;
 #[cfg(feature = "listener")]
@@ -104,7 +108,7 @@ pub(crate) fn readable(summary: &IndexSummary) -> bool {
 }
 
 /// Execute inside the existing admitted core read phase. No read lease or
-/// borrowed handle survives the call.
+/// borrowed handle survives the call, and a panic in it is only its error.
 #[cfg(feature = "listener")]
 pub fn owner_read<R: Snapshot>(
     owner: &crate::atlas_runtime::read_port::AtlasOwnerPort,
@@ -113,6 +117,18 @@ pub fn owner_read<R: Snapshot>(
     read: &mut R,
     admission: &Admission,
     _now_unix_ms: i64,
+) -> AtlasResult<se_core::ops::AnyOutput> {
+    let answer = || answer_admitted(owner, ticket, request, read, admission);
+    contained(&asked::asked(request), answer, |_| ())
+}
+
+#[cfg(feature = "listener")]
+fn answer_admitted<R: Snapshot>(
+    owner: &crate::atlas_runtime::read_port::AtlasOwnerPort,
+    ticket: Option<crate::atlas_runtime::record_fence::RecordFeedTicket>,
+    request: &se_core::ops::AtlasRead,
+    read: &mut R,
+    admission: &Admission,
 ) -> AtlasResult<se_core::ops::AnyOutput> {
     let Scope::Project(project) = &admission.scope else {
         return Err(SeError::invalid(
@@ -139,10 +155,10 @@ pub fn owner_read<R: Snapshot>(
         if let se_core::ops::AtlasRead::Ask(input) = request
             && let Ok(engine) = owner.engine(project, root)
         {
-            return within_budget(
-                request.options(),
-                ask::scan(&engine, input, &summary).into(),
-            );
+            let scanned = engine.contained(&asked::asked(request), || {
+                Ok(ask::scan(&engine, input, &summary).into())
+            })?;
+            return within_budget(request.options(), scanned);
         }
         return within_budget(request.options(), unavailable(request, summary));
     }
@@ -180,6 +196,17 @@ impl crate::service::RecordCheck for RemoteRecords {
 /// Never triggers hooks, writes, or local project record reads.
 #[cfg(feature = "listener")]
 pub fn remote_owner_read(
+    owner: &crate::atlas_runtime::read_port::AtlasOwnerPort,
+    request: &se_core::ops::AtlasRead,
+    roots: &[se_store::Root],
+    admission: &Admission,
+) -> AtlasResult<se_core::ops::AnyOutput> {
+    let answer = || answer_remote(owner, request, roots, admission);
+    contained(&asked::asked(request), answer, |_| ())
+}
+
+#[cfg(feature = "listener")]
+fn answer_remote(
     owner: &crate::atlas_runtime::read_port::AtlasOwnerPort,
     request: &se_core::ops::AtlasRead,
     roots: &[se_store::Root],
@@ -257,6 +284,18 @@ fn within_budget(
 /// Answer one admitted Atlas read from `engine` for `viewer`.
 #[cfg(feature = "listener")]
 pub fn execute(
+    engine: &crate::service::Root,
+    request: &se_core::ops::AtlasRead,
+    records: &dyn crate::service::RecordCheck,
+    viewer: &AtlasPrincipal,
+) -> AtlasResult<se_core::ops::AnyOutput> {
+    engine.contained(&asked::asked(request), || {
+        answer(engine, request, records, viewer)
+    })
+}
+
+#[cfg(feature = "listener")]
+fn answer(
     engine: &crate::service::Root,
     request: &se_core::ops::AtlasRead,
     records: &dyn crate::service::RecordCheck,

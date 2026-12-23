@@ -140,13 +140,15 @@ pub(super) fn ask(
     let mut output = each(input, |question, reading| {
         let reading = &asked.as_typed(question, reading);
         let answered = if Instant::now() < until {
-            match asked.follow(question) {
+            // One question that fails leaves the others their answers.
+            let named = super::asked::shown("ask", question.as_str());
+            engine.contained(&named, || match asked.follow(question) {
                 Ok(Some(found)) => Ok(found),
                 Ok(None) => asked
                     .answer(reading)
                     .map(|found| asked.or_live(reading, found)),
                 Err(error) => Err(error),
-            }
+            })
         } else {
             Err(SeError::new(Detail::DeadlineExceeded(
                 details::DeadlineExceeded {

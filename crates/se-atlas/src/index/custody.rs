@@ -11,6 +11,7 @@ use se_proc::{
     NativeFileRevision, NativeRootFile, NativeSourceKind, NativeSourceRoot, NativeSourceScan,
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -25,6 +26,27 @@ pub const FULL_READ_LIMIT: u64 = 32 << 20;
 pub const BINARY_READ_LIMIT: usize = 64 * 1024;
 /// Repositories nested in one root whose tracked lists are kept.
 const MAX_REPOSITORIES: usize = 256;
+
+thread_local! {
+    static OPENED: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Note which file this thread reads, so a failure can say it.
+fn note_opened(path: &str) {
+    OPENED.with_borrow_mut(|opened| {
+        opened.clear();
+        opened.push_str(path);
+    });
+}
+
+pub(crate) fn forget_opened() {
+    note_opened("");
+}
+
+/// The file this thread opened last since [`forget_opened`].
+pub(crate) fn last_opened() -> Option<String> {
+    OPENED.with_borrow(|opened| (!opened.is_empty()).then(|| opened.clone()))
+}
 
 /// A registered physical source root. Construct it once per index and share it
 /// across worker threads; each thread opens its own [`GuardedReads`].
@@ -181,6 +203,7 @@ impl IndexSourceRoot {
 
     /// Open one file for streaming after the policy and alias checks.
     pub fn open_guarded_file(&self, path: &str) -> io::Result<GuardedOpen<'_>> {
+        note_opened(path);
         if policy::file_denied(path) {
             return Ok(GuardedOpen::Denied);
         }
@@ -226,6 +249,7 @@ impl GuardedReads<'_> {
         path: &str,
         hold: impl FnOnce(u64) -> Option<T>,
     ) -> io::Result<(GuardedRead, Option<T>)> {
+        note_opened(path);
         if policy::file_denied(path) {
             return Ok((GuardedRead::Denied, None));
         }

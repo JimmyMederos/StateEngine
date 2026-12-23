@@ -7,11 +7,23 @@ use crate::atlas_runtime::{
 };
 use crate::delegate_worktree::{agent, own_root};
 use crate::service::wire::records::exceeded;
+use se_atlas::contained::contained;
 use se_store::{Actor, Admission, Scope, SqliteSnapshot};
 use se_types::{Read, Result, SeError, code::*};
 use std::time::{Duration, Instant};
 
 pub(crate) fn source(
+    owner: &AtlasOwnerPort,
+    ticket: Option<RecordFeedTicket>,
+    read: &mut SqliteSnapshot,
+    admission: &Admission,
+    root: Viewed,
+) -> Result<ResumeCode> {
+    let answer = || read_source(owner, ticket, read, admission, root);
+    contained("the code context of a session", answer, |_| ())
+}
+
+fn read_source(
     owner: &AtlasOwnerPort,
     ticket: Option<RecordFeedTicket>,
     read: &mut SqliteSnapshot,
@@ -64,12 +76,14 @@ pub(crate) fn source(
         }
     };
     let engine = owner.engine(project, Some(&index.root))?;
-    let mut output = engine.resume(&ResumeRequest {
+    let request = ResumeRequest {
         viewer: viewer.clone(),
         saved_cursor,
         cursor_revision,
         recently_edited_symbols: Vec::new(),
-    })?;
+    };
+    let mut output =
+        engine.contained("the code context of a session", || engine.resume(&request))?;
     if output.index.epoch.as_ref() != Some(epoch) {
         return Err(SeError::invalid(
             "Atlas continuity epoch",
@@ -179,7 +193,7 @@ fn read_map(
         Ok(summary) if crate::atlas_queries::readable(&summary) => {
             match port
                 .engine(project, Some(&summary.root))
-                .and_then(|engine| engine.repo_map(deadline))
+                .and_then(|engine| engine.contained("map", || engine.repo_map(deadline)))
             {
                 Ok(Some(map)) => (Some(map), None),
                 Ok(None) => (None, Some("over its map time budget".into())),
