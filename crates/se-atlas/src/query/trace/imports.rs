@@ -1,0 +1,315 @@
+//! What each name in one file is bound to by that file's imports. The index
+//! says which file every module spelling reaches; Rust and Python statements
+//! are read again from the source for the exact name each binds, which the
+//! index keeps only as "something from there".
+use super::{
+    defs::script,
+    modules::{declared, inline_depth},
+    source::Source,
+    text::pieces,
+};
+use crate::index::{
+    Result,
+    extract::{
+        Grammar, ImportKind,
+        reexport::{ReexportSpec, expand_rust_tree, normalize_rust_tree},
+    },
+    store::ReadSnapshot,
+};
+use std::collections::HashMap;
+
+/// What an imported name stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Bound {
+    /// `name` as `file` declares or passes on.
+    Name { file: i64, name: String },
+    /// The default export of `file`.
+    Default { file: i64 },
+    /// The module `file` itself, whose names follow a qualifier.
+    Module { file: i64 },
+    /// Something the index does not hold, such as a library.
+    Outside,
+}
+
+/// One file's import table.
+#[derive(Debug, Default)]
+pub(super) struct Imports {
+    /// Local name to what it is bound to.
+    names: HashMap<String, Vec<Bound>>,
+    /// Files whose every name is in scope here.
+    pub globs: Vec<i64>,
+    /// Names this file passes on under its own name (`export { a } from`).
+    exports: HashMap<String, Vec<Bound>>,
+    pub export_globs: Vec<i64>,
+    /// Rust: local name to the paths `use` gives it, and glob paths.
+    uses: HashMap<String, Vec<String>>,
+    glob_uses: Vec<String>,
+    /// Rust: the files of each `mod` declared here.
+    pub(super) mods: HashMap<String, Vec<i64>>,
+    /// Module spelling as written to the file it reaches.
+    spelled: HashMap<String, Option<i64>>,
+}
+
+struct Edge {
+    spelling: String,
+    file: Option<i64>,
+    kind: Option<ImportKind>,
+    reexport: bool,
+    names: Option<String>,
+}
+
+impl Imports {
+    /// `packaged` places a script's import the index did not.
+    pub fn read(
+        snapshot: &ReadSnapshot<'_>,
+        source: &Source,
+        mut packaged: impl FnMut(&str) -> Result<Option<i64>>,
+    ) -> Result<Self> {
+        let mut select = snapshot.connection().prepare_cached(
+            "SELECT spelling, target_file, kind, reexport, reexport_names FROM imp WHERE file=?1",
+        )?;
+        let mut edges = select
+            .query_map([source.id], |row| {
+                Ok(Edge {
+                    spelling: row.get(0)?,
+                    file: row.get(1)?,
+                    kind: row
+                        .get::<_, Option<i64>>(2)?
+                        .and_then(ImportKind::from_code),
+                    reexport: row.get(3)?,
+                    names: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if script(source.grammar) {
+            for edge in edges.iter_mut().filter(|edge| edge.file.is_none()) {
+                edge.file = packaged(&edge.spelling)?;
+            }
+        }
+        let mut out = Self::default();
+        for edge in &edges {
+            out.spelled.insert(edge.spelling.clone(), edge.file);
+        }
+        match source.grammar {
+            Grammar::Rust => out.rust(snapshot, source, &edges)?,
+            Grammar::Python => out.python(source),
+            grammar if script(grammar) => out.script(&edges),
+            Grammar::C | Grammar::Cpp => out.globs.extend(edges.iter().filter_map(|e| e.file)),
+            _ => out.packages(&edges),
+        }
+        Ok(out)
+    }
+
+    /// What `name` is bound to, empty when no import names it.
+    pub fn bound(&self, name: &str) -> &[Bound] {
+        self.names.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// What this file passes on as `name`.
+    pub fn exported(&self, name: &str) -> &[Bound] {
+        self.exports.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The paths a `use` here gives the name.
+    pub fn uses(&self, name: &str) -> &[String] {
+        self.uses.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn glob_uses(&self) -> &[String] {
+        &self.glob_uses
+    }
+
+    /// The files of the module declared here as `name`.
+    pub fn modules(&self, name: &str) -> &[i64] {
+        self.mods.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The file a module path written here reaches.
+    pub fn module(&self, spelling: &str) -> Option<i64> {
+        self.spelled.get(spelling).copied().flatten()
+    }
+
+    fn bind(&mut self, local: &str, bound: Bound) {
+        let known = self.names.entry(local.to_owned()).or_default();
+        if !known.contains(&bound) {
+            known.push(bound);
+        }
+    }
+
+    /// Rust paths are kept as written; [`super::modules`] follows them when
+    /// a name is looked up.
+    fn rust(&mut self, snapshot: &ReadSnapshot<'_>, source: &Source, edges: &[Edge]) -> Result<()> {
+        for (at, statement) in source.imports() {
+            let Some((_, tree)) = statement.split_once("use ") else {
+                continue;
+            };
+            let tree = normalize_rust_tree(tree.trim_end().trim_end_matches(';'));
+            let (mut leaves, mut truncated) = (Vec::new(), false);
+            expand_rust_tree("", &tree, 0, &mut leaves, &mut truncated);
+            let inline = inline_depth(source, at);
+            for leaf in leaves {
+                let path = outward(&leaf.path, inline);
+                let (module, item) = path.rsplit_once("::").unwrap_or(("", &path));
+                if item == "*" {
+                    self.glob_uses.push(module.to_owned());
+                    continue;
+                }
+                let local = leaf.alias.as_deref().unwrap_or(item).to_owned();
+                let known = self.uses.entry(local).or_default();
+                if !known.contains(&path) {
+                    known.push(path);
+                }
+            }
+        }
+        let placed = edges.iter().filter_map(|edge| {
+            let name = edge.spelling.strip_prefix("mod ")?;
+            (edge.kind == Some(ImportKind::Module)).then(|| (name.to_owned(), edge.file))
+        });
+        self.mods = declared(snapshot, source, placed)?;
+        Ok(())
+    }
+
+    fn python(&mut self, source: &Source) {
+        for (_, statement) in source.imports() {
+            let statement = statement.replace(['\\', '\n', '\r', '\t'], " ");
+            let statement = statement.trim();
+            if let Some(modules) = statement.strip_prefix("import ") {
+                for item in pieces(modules) {
+                    let (module, alias) = renamed(item);
+                    let local = alias.unwrap_or_else(|| module.split('.').next().unwrap_or(module));
+                    // `import a.b` binds `a`; `a.b` is looked up whole.
+                    let reached = if alias.is_some() { module } else { local };
+                    let file = self.module(reached);
+                    self.bind(
+                        local,
+                        file.map_or(Bound::Outside, |file| Bound::Module { file }),
+                    );
+                }
+            } else if let Some((module, names)) = statement
+                .strip_prefix("from ")
+                .and_then(|rest| rest.split_once(" import "))
+            {
+                self.python_names(module.trim(), names);
+            }
+        }
+    }
+
+    fn python_names(&mut self, module: &str, names: &str) {
+        let names = names.trim().trim_matches(['(', ')']);
+        let relative = module.trim_start_matches('.').is_empty();
+        for item in pieces(names) {
+            let (name, alias) = renamed(item);
+            let local = alias.unwrap_or(name);
+            if name == "*" {
+                self.globs.extend(self.module(module));
+            } else if relative {
+                // `from . import name`: a module beside this one, or a name
+                // of the package itself.
+                let package = self.module(module);
+                let bound = match (self.module(&format!("{module}{name}")), package) {
+                    (Some(file), _) => Bound::Module { file },
+                    (None, Some(file)) => Bound::Name {
+                        file,
+                        name: name.to_owned(),
+                    },
+                    (None, None) => Bound::Outside,
+                };
+                self.bind(local, bound);
+            } else {
+                let name = name.to_owned();
+                let bound = self
+                    .module(module)
+                    .map_or(Bound::Outside, |file| Bound::Name { file, name });
+                self.bind(local, bound);
+            }
+        }
+    }
+
+    fn script(&mut self, edges: &[Edge]) {
+        for edge in edges {
+            let spec = ReexportSpec::decode(edge.reexport, edge.names.as_deref());
+            let bound = |to: fn(i64) -> Bound| edge.file.map_or(Bound::Outside, to);
+            let named = |name: &str| {
+                edge.file.map_or(Bound::Outside, |file| match name {
+                    "default" => Bound::Default { file },
+                    _ => Bound::Name {
+                        file,
+                        name: name.to_owned(),
+                    },
+                })
+            };
+            for (name, local) in &spec.import_aliases {
+                self.bind(local, named(name));
+            }
+            for local in &spec.import_defaults {
+                self.bind(local, bound(|file| Bound::Default { file }));
+            }
+            for local in &spec.import_namespaces {
+                self.bind(local, bound(|file| Bound::Module { file }));
+            }
+            if spec.import_wildcard && !edge.reexport {
+                self.globs.extend(edge.file);
+            }
+            for (name, exported) in &spec.bindings {
+                let known = self.exports.entry(exported.clone()).or_default();
+                known.push(named(name));
+            }
+            for namespace in &spec.namespaces {
+                let known = self.exports.entry(namespace.clone()).or_default();
+                known.push(bound(|file| Bound::Module { file }));
+            }
+            if spec.wildcard {
+                self.export_globs.extend(edge.file);
+            }
+        }
+    }
+
+    /// Languages that import a class or package by its last segment.
+    fn packages(&mut self, edges: &[Edge]) {
+        for edge in edges {
+            let spec = ReexportSpec::decode(edge.reexport, edge.names.as_deref());
+            let last = edge
+                .spelling
+                .trim_end_matches(".*")
+                .rsplit(['.', '/'])
+                .next()
+                .unwrap_or(&edge.spelling)
+                .to_owned();
+            let Some(file) = edge.file else {
+                self.bind(&last, Bound::Outside);
+                continue;
+            };
+            for local in &spec.import_namespaces {
+                self.bind(local, Bound::Module { file });
+            }
+            self.bind(&last, Bound::Module { file });
+            let name = last.clone();
+            self.bind(&last, Bound::Name { file, name });
+        }
+    }
+}
+
+/// A path written inside inline modules as the file's top level would write
+/// it: each `super` that only leaves an inline module is dropped.
+fn outward(path: &str, inline: usize) -> String {
+    let mut path = path;
+    for _ in 0..inline {
+        match path.strip_prefix("super::") {
+            Some(rest) => path = rest,
+            None => break,
+        }
+    }
+    if path == "*" {
+        "self::*".to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+/// `name as alias`, or the name alone.
+fn renamed(item: &str) -> (&str, Option<&str>) {
+    match item.split_once(" as ") {
+        Some((name, alias)) => (name.trim(), Some(alias.trim())),
+        None => (item.trim(), None),
+    }
+}

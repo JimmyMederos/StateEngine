@@ -27,7 +27,9 @@ fn every_atlas_option_has_help_and_paging_and_explain_say_what_they_do()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = se_cli_spec::cli_command();
     let atlas = cli.find_subcommand_mut("atlas").ok_or("no atlas group")?;
-    for name in ["find", "inspect", "refs", "impact", "changes", "outline"] {
+    for name in [
+        "find", "inspect", "refs", "impact", "changes", "outline", "trace", "callers", "calls",
+    ] {
         let command = atlas.find_subcommand_mut(name).ok_or(name)?;
         for arg in command.get_arguments() {
             let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
@@ -266,4 +268,31 @@ fn subcommands_and_bare_help_keep_their_meaning() {
         let given: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
         assert_eq!(se_cli_spec::spell_out_question(given.clone()), given);
     }
+}
+
+#[test]
+fn the_three_trace_commands_name_their_ends() -> Result<(), Box<dyn std::error::Error>> {
+    let AnyOp::AtlasTrace(way) = decode(&["se", "atlas", "trace", "main", "Store::open"])? else {
+        panic!("not a trace")
+    };
+    assert!(way.from.is_some() && way.to.is_some() && way.depth.is_none());
+    let AnyOp::AtlasCallers(callers) =
+        decode(&["se", "atlas", "callers", "Store::open", "--depth", "3"])?
+    else {
+        panic!("not callers")
+    };
+    assert_eq!(callers.depth, Some(3));
+    let AnyOp::AtlasCalls(calls) = decode(&["se", "atlas", "calls", "src/main.rs:4"])? else {
+        panic!("not calls")
+    };
+    assert_eq!(calls.depth, None);
+    for refused in [
+        &["se", "atlas", "trace", "main"][..],
+        &["se", "atlas", "callers", "main", "--depth", "9"],
+        &["se", "atlas", "callers", "main", "--cursor", "abc"],
+        &["se", "atlas", "calls"],
+    ] {
+        assert!(decode(refused).is_err(), "{refused:?} was accepted");
+    }
+    Ok(())
 }

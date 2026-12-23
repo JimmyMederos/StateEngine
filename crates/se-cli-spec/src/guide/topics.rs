@@ -301,9 +301,10 @@ Clients that call MCP tools from code use tools.<server>.stateengine_atlas({quer
 The server is named stateengine, or stateengine_ and 8 hex digits in a session that
 StateEngine launched. The shell form is the same everywhere.
 
-The single-purpose forms remain: se atlas inspect, find, refs, impact, changes, outline
-and map; as tools, stateengine_atlas_inspect, stateengine_atlas_find,
-stateengine_atlas_impact and stateengine_atlas_map.
+The single-purpose forms remain: se atlas inspect, find, refs, impact, trace, callers,
+calls, changes, outline and map; as tools, stateengine_atlas_inspect,
+stateengine_atlas_find, stateengine_atlas_impact, stateengine_atlas_trace and
+stateengine_atlas_map.
 A query requires an installed, enabled controller; status reports unavailable,
 disabled, absent or updating rather than pretending results are empty.
 Everything Git tracks is indexed, and every file it would not ignore; se atlas coverage

@@ -168,6 +168,7 @@ pub(super) fn row(site: &Reference) -> Row<'_> {
             },
             import: None,
         },
+        more: 0,
     }
 }
 /// Which definition a row reaches, when the target names several.

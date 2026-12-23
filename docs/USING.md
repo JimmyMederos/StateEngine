@@ -156,14 +156,16 @@ A question that cannot be answered says why in its place and never hides the oth
 While the index is still being built, answers come from a live scan of the files and
 say so. A shell removes the outer quotes, so exact text is written `'"exact text"'`.
 
-Four more tools serve one purpose each. `stateengine_atlas_inspect` takes one target before an
+Five more tools serve one purpose each. `stateengine_atlas_inspect` takes one target before an
 edit and returns, in one call, the definition with its signature and first lines,
 callers and other references, dependents within two hops with possible covering
 tests and linked records, and the changes Atlas indexed in that file in the last
 seven days, with the agent and age of each edit StateEngine witnessed. A file target lists its declarations; a
 symbol shows its source, the lines that use it with the function each stands in, and the
 tests that name it. Everything further off is one count that names the `section` to ask
-for it. A name with several definitions lists them to choose from, likeliest first.
+for it. A name with several definitions lists them to choose from, likeliest first. A type
+is one definition however many Rust `impl` blocks or Swift extensions add to it: they are
+listed under it by path and line.
 Each section keeps its own coverage; refs and recent changes continue with a cursor.
 `stateengine_atlas_find` locates symbols, paths and live source text by query. Several
 plain words that name nothing (`auto approve file removal`) are read as a description:
@@ -180,7 +182,9 @@ does not list the callers of its neighbours; a change outside every symbol lists
 whole file reaches. A renamed function, type or constant is paired with its new name
 (`renamed: old → new`) and every line that still says the old one is listed, code first,
 then comments, strings, docs and configuration; the same goes for one that was removed or
-moved and for a deleted file. A changed signature or value lists the lines that use it.
+moved and for a deleted file. A data file such as generated JSON shows two such lines and
+counts the rest. A changed signature or value lists the lines that use it and counts those
+that only import it, name it in comments or data, or mean something else by the same name.
 When nothing is left over, the answer says so. It also names changed tests to run and
 other agents' witnessed edits of the same files in the last day.
 Both forms end with files often changed together with these in Git history, such as
@@ -189,7 +193,16 @@ first-parent commits, without merges or commits of more than 40 files: a hint of
 to look at next, never a caller or a test. A repository that lands work through merge
 commits, or renames a file, has less of it.
 `stateengine_atlas_map` returns a short digest of the repository: its largest areas and
-the files most others import. From a shell, `se atlas inspect TARGET`,
+the files most others import. `stateengine_atlas_trace` follows calls: with `from` and `to`,
+the shortest call paths from one function to the other, each step with its `path:line` and
+code; with only `to`, who calls it and who calls them, with entry points marked and tests in
+one line; with only `from`, what it calls and where each is defined. A step marked `?` is
+possible, not proven: several declarations share the name, or a trait or base class stands
+between. When there is no path it says how far it looked. From a shell these are
+`se atlas trace FROM TO`, `se atlas callers NAME --depth N` and `se atlas calls NAME`.
+In a language or kind of file whose imports Atlas does not follow, the answer says it
+cannot tell instead of "none" and is never marked complete.
+From a shell, `se atlas inspect TARGET`,
 `se atlas find QUERY`, `se atlas impact` and `se atlas map` are the same calls. `se atlas find`, `refs` and `changes` page further with `--cursor`;
 `se atlas outline` and `se atlas impact` answer in one page, and
 `se atlas impact --diff [BASE]` combines what the working tree changed against BASE

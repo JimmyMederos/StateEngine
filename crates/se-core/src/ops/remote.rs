@@ -252,6 +252,7 @@ fn validate_atlas_read(read: &super::AtlasRead) -> Result<()> {
         super::AtlasRead::Map(v) => v.validate(),
         super::AtlasRead::Coverage(v) => v.validate(),
         super::AtlasRead::Changes(v) => v.validate(),
+        super::AtlasRead::Trace(v) => v.validate(),
     }
 }
 

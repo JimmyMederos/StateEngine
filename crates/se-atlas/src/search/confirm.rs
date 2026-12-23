@@ -23,6 +23,10 @@ const LINES_PER_FILE: usize = 200;
 const SCANNED_LINES_PER_FILE: usize = 20_000;
 /// Bytes of a line kept as hit text.
 pub(crate) const TEXT_BYTES: usize = 240;
+/// Marks a side where a long line is cut.
+const CUT: &str = "…";
+/// Bytes of a long line shown before its match.
+const BYTES_BEFORE: usize = 80;
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 /// What a pattern stands for in the query.
@@ -340,9 +344,27 @@ pub(crate) fn masked_code(path: &str, bytes: &[u8]) -> Option<String> {
     Some(lex::mask_for(Grammar::detect_in(path, &raw), &raw))
 }
 
-/// The trimmed text of a line as shown in a hit.
-pub fn hit_text(line: &str) -> String {
-    char_prefix(line.trim(), TEXT_BYTES).to_owned()
+/// The trimmed text of a line as shown in a hit. Of a long line, the part
+/// around byte `at`, where it matches, with `…` where it is cut.
+pub fn hit_text(line: &str, at: usize) -> String {
+    let text = line.trim();
+    if text.len() <= TEXT_BYTES {
+        return text.to_owned();
+    }
+    let at = at.saturating_sub(line.len() - line.trim_start().len());
+    let room = TEXT_BYTES - 2 * CUT.len();
+    let last = text.len().saturating_sub(room);
+    let from = text.ceil_char_boundary(at.saturating_sub(BYTES_BEFORE).min(last));
+    // Too close to the start to be worth a cut.
+    let from = if from <= CUT.len() { 0 } else { from };
+    let shown = char_prefix(text.get(from..).unwrap_or_default(), room);
+    let open = if from > 0 { CUT } else { "" };
+    let close = if from + shown.len() < text.len() {
+        CUT
+    } else {
+        ""
+    };
+    format!("{open}{shown}{close}")
 }
 
 #[cfg(test)]
@@ -376,5 +398,26 @@ mod tests {
         assert!(!LineText::new("open thedoor").contains(&phrase));
         let arrow = pattern("->");
         assert!(LineText::new("fn f() -> u8").contains(&arrow));
+    }
+
+    #[test]
+    fn a_long_line_is_shown_around_its_match() {
+        let line = format!("  {}needle{}", "é ".repeat(300), " after".repeat(100));
+        let at = line.find("needle").unwrap_or_default();
+        let shown = hit_text(&line, at);
+        assert!(shown.starts_with('…') && shown.ends_with('…'), "{shown}");
+        assert!(
+            shown.contains("needle after") && shown.len() <= TEXT_BYTES,
+            "{shown}"
+        );
+        // Near an end, only the other side is cut.
+        let shown = hit_text(&line, 2);
+        assert!(shown.starts_with("é é") && shown.ends_with('…'), "{shown}");
+        let shown = hit_text(&line, line.len() - 5);
+        assert!(
+            shown.starts_with('…') && shown.ends_with("after after"),
+            "{shown}"
+        );
+        assert_eq!(hit_text("\tshort needle \n", 7), "short needle");
     }
 }

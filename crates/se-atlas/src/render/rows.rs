@@ -1,8 +1,9 @@
 //! Lines of code under one header per file: the path is said once, the
 //! function around a line once per run of lines in it, and what no longer
-//! fits still keeps its line numbers.
+//! fits still keeps its line numbers. A data file shows a couple of lines and
+//! counts the rest, which say the same.
 use super::{escape, pointer::freshness};
-use crate::query::leftovers::declares;
+use crate::query::leftovers::{DATA_ROWS, data, declares};
 use se_types::code::*;
 use std::fmt::Write as _;
 
@@ -18,6 +19,8 @@ pub(super) struct Row<'a> {
     pub text: &'a str,
     /// What the path's header adds, the same for every row of the file.
     pub note: Note<'a>,
+    /// Further lines of the file already counted instead of kept.
+    pub more: u32,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -68,13 +71,22 @@ impl Note<'_> {
 pub(super) struct Listed {
     /// Rows shown with their code.
     pub shown: usize,
-    /// Rows after those named by file and line number only.
+    /// Rows after those named by file and line number only, or for a data
+    /// file counted under it.
     pub placed: usize,
+    /// Lines counted under their file that never were rows.
+    pub more: usize,
 }
 
 impl Listed {
+    /// Rows accounted for.
     pub fn total(self) -> usize {
         self.shown + self.placed
+    }
+
+    /// Lines accounted for.
+    pub fn lines(self) -> usize {
+        self.total() + self.more
     }
 }
 
@@ -120,8 +132,11 @@ pub(super) fn list(out: &mut String, rows: &[Row<'_>], limits: Limits) -> Listed
         let Some(first) = file.first().filter(|_| left > 0) else {
             break;
         };
+        let is_data = data(first.path);
         // One more line of code is no longer than saying where it is.
-        let most = if file.len() <= limits.per_file.saturating_add(1) {
+        let most = if is_data {
+            left.min(limits.per_file).min(DATA_ROWS)
+        } else if file.len() <= limits.per_file.saturating_add(1) {
             left
         } else {
             left.min(limits.per_file)
@@ -146,13 +161,21 @@ pub(super) fn list(out: &mut String, rows: &[Row<'_>], limits: Limits) -> Listed
         out.push_str(&text);
         listed.shown += shown;
         let rest = file.get(shown..).unwrap_or_default();
-        if !rest.is_empty() {
-            let also = format!("  also {}\n", numbers(rest));
+        let more = file.iter().map(|row| row.more as usize).sum::<usize>();
+        if !rest.is_empty() || more > 0 {
+            let also = if is_data {
+                let hidden = rest.len() + more;
+                let s = if hidden == 1 { "" } else { "s" };
+                format!("  +{hidden} more line{s} in this file\n")
+            } else {
+                format!("  also {}\n", numbers(rest))
+            };
             if out.len() + also.len() > limit {
                 break;
             }
             out.push_str(&also);
             listed.placed += rest.len();
+            listed.more += more;
         }
     }
     let limit = out.len().saturating_add(limits.places);
@@ -162,12 +185,23 @@ pub(super) fn list(out: &mut String, rows: &[Row<'_>], limits: Limits) -> Listed
         .chunk_by(|a, b| a.path == b.path)
     {
         let Some(first) = file.first() else { continue };
-        let text = format!("{} {}\n", escape(first.path), numbers(file));
+        let more = file.iter().map(|row| row.more as usize).sum::<usize>();
+        let hidden = match file.get(DATA_ROWS..) {
+            Some(rest) if data(first.path) => rest.len(),
+            Some(_) | None => 0,
+        };
+        let named = file.get(..file.len() - hidden).unwrap_or_default();
+        let mut text = format!("{} {}", escape(first.path), numbers(named));
+        if hidden + more > 0 {
+            let _ = write!(text, ", +{} more", hidden + more);
+        }
+        text.push('\n');
         if out.len() + text.len() > limit {
             break;
         }
         out.push_str(&text);
         listed.placed += file.len();
+        listed.more += more;
     }
     listed
 }
@@ -206,4 +240,41 @@ pub(super) fn count(lines: u64, files: u64, at_least: bool) -> String {
     let more = if at_least { "+" } else { "" };
     let s = |n: u64| if n == 1 { "" } else { "s" };
     format!("{lines}{more} line{} in {files} file{}", s(lines), s(files))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_data_file_shows_two_lines_and_counts_the_rest_while_code_lists_all() {
+        let row = |path, line| Row {
+            path,
+            line: Some(line),
+            within: None,
+            tag: "",
+            text: "host",
+            note: Note::default(),
+            more: 0,
+        };
+        let code = (1..6).map(|line| row("src/a.rs", line));
+        let rows: Vec<_> = code.chain((1..6).map(|n| row("a.json", n))).collect();
+        let mut out = String::new();
+        let listed = list(&mut out, &rows, Limits::ALL);
+        assert_eq!((listed.total(), listed.lines()), (10, 10));
+        let said = concat!(
+            "src/a.rs\n  L1 host\n  L2 host\n  L3 host\n  L4 host\n  L5 host\n",
+            "a.json\n  L1 host\n  L2 host\n  +3 more lines in this file\n",
+        );
+        assert_eq!(out, said);
+
+        // With no room for code, the places kept follow the same rule.
+        let mut out = String::new();
+        let places = Limits {
+            room: 0,
+            ..Limits::ALL
+        };
+        assert_eq!(list(&mut out, &rows, places).lines(), 10);
+        assert_eq!(out, "src/a.rs L1, L2, L3, L4, L5\na.json L1, L2, +3 more\n");
+    }
 }

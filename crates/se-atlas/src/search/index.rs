@@ -456,7 +456,7 @@ fn confirm_lines(
                     .iter()
                     .any(|p| t.starts_with(p))
                     || t == "*");
-            candidate.text = confirm::hit_text(text);
+            candidate.text = confirm::hit_text(text, 0);
             candidate
         })
     };

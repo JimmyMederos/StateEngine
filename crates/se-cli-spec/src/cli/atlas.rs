@@ -181,6 +181,42 @@ fn targeted(c: Command) -> Command {
                 .conflicts_with_all(["file", "line"]),
         )
 }
+const TRACED: &str = "A function, Type::method, type, path or path:line";
+fn traced(c: Command, about: &'static str) -> Command {
+    targeted(c)
+        .about(about)
+        .arg(value("depth").help("Calls to follow, 1..8 (default 2)"))
+}
+/// How many calls to follow, when given.
+fn hops(m: &ArgMatches) -> Result<Option<u8>> {
+    let hops = text(m, "depth").map(|s| s.parse());
+    hops.transpose()
+        .map_err(|_| SeError::invalid("depth", "1..8"))
+}
+/// One end of a trace: a path, `path:line` or a name.
+fn end(m: &ArgMatches, id: &str) -> Result<Option<AtlasTarget>> {
+    Ok(Some(AtlasTarget::Auto(QueryText::new(required(m, id)?)?)))
+}
+fn decode_trace(name: &str, m: &ArgMatches, options: AtlasOptions) -> Result<AnyOp> {
+    Ok(match name {
+        "atlas.trace" => AnyOp::AtlasTrace(AtlasTrace {
+            from: end(m, "from")?,
+            to: end(m, "to")?,
+            depth: None,
+            options,
+        }),
+        "atlas.callers" => AnyOp::AtlasCallers(AtlasCallers {
+            target: target(m)?,
+            depth: hops(m)?,
+            options,
+        }),
+        _ => AnyOp::AtlasCalls(AtlasCalls {
+            target: target(m)?,
+            depth: hops(m)?,
+            options,
+        }),
+    })
+}
 pub(super) fn command(name: &str, c: Command) -> Command {
     command_for(name, c, false)
 }
@@ -307,6 +343,12 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
                 "Show declarations and project records linked to this file"
             })
             .arg(positional("path", 1, true).help("Registered relative path of the file")),
+        "atlas.trace" => c
+            .about("Show the shortest call paths from one function to another")
+            .arg(positional("from", 1, true).help(TRACED))
+            .arg(positional("to", 2, true).help("Where the calls should end, spelled the same ways")),
+        "atlas.callers" => traced(c, "Show who calls a function and who calls them, with entry points and tests"),
+        "atlas.calls" => traced(c, "Show what a function calls and where each is defined"),
         _ => c,
     }
 }
@@ -549,6 +591,7 @@ pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -
             path: RelativePath::new(required(m, "path")?)?,
             options,
         }),
+        "atlas.trace" | "atlas.callers" | "atlas.calls" => decode_trace(name, m, options)?,
         _ => return Err(unknown(name)),
     };
     op.validate()?;
