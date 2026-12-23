@@ -5,6 +5,7 @@
 //! `export { A, X as Y, default as Z } from './m'`), and namespace bindings
 //! (`export * as ns from './m'`) without lossy collapse when combined on one
 //! import spelling.
+use super::declared::ident_byte;
 
 /// Whether an edge carries an unaliased Go package import (`import "pkg/path"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -373,7 +374,7 @@ fn strip_leading_as(text: &str) -> Option<&str> {
 
 fn starts_with_word(text: &str, word: &str) -> bool {
     text.strip_prefix(word)
-        .is_some_and(|rest| !rest.as_bytes().first().copied().is_some_and(is_ident_byte))
+        .is_some_and(|rest| !rest.as_bytes().first().copied().is_some_and(ident_byte))
 }
 
 fn last_from_keyword(text: &str) -> Option<usize> {
@@ -381,7 +382,7 @@ fn last_from_keyword(text: &str) -> Option<usize> {
     text.rmatch_indices("from").map(|(at, _)| at).find(|&at| {
         let before = at.checked_sub(1).map(|p| bytes[p]);
         let after = bytes.get(at + 4).copied();
-        !before.is_some_and(is_ident_byte) && !after.is_some_and(is_ident_byte)
+        !before.is_some_and(ident_byte) && !after.is_some_and(ident_byte)
     })
 }
 
@@ -398,12 +399,8 @@ fn split_as_keyword(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
 fn is_js_ident(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(is_ident_byte)
+    !text.is_empty() && text.bytes().all(ident_byte)
 }
 
 /// Parse one Rust `pub use` expanded leaf into a [`ReexportSpec`].

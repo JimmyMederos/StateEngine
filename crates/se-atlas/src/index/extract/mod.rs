@@ -628,6 +628,11 @@ fn record_qualified_member_tokens(
     {
         insert_synthetic_token(tokens, format!(".@{pkg}"));
     }
+    if grammar == Grammar::Rust {
+        for name in rust::raw_names(masked) {
+            insert_synthetic_token(tokens, name.to_owned());
+        }
+    }
     let allow_dollar = matches!(grammar, Grammar::JavaScript | Grammar::TypeScript);
     let mut pos = 0usize;
     while pos < masked.len() {

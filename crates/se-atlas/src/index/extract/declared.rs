@@ -26,7 +26,7 @@ pub fn display_name(sig: Option<&str>, lower: &str) -> String {
     let Some(sig) = sig else {
         return lower.to_owned();
     };
-    let folded = sig.to_ascii_lowercase();
+    let folded = fold(sig);
     let simple = !lower.is_empty() && lower.bytes().all(ident_byte);
     let at = simple
         .then(|| declared_at(sig, &folded, lower))
@@ -36,7 +36,24 @@ pub fn display_name(sig: Option<&str>, lower: &str) -> String {
         .map_or_else(|| lower.to_owned(), str::to_owned)
 }
 
-fn ident_byte(b: u8) -> bool {
+/// `text` in lower case with every byte where it was: the rare letter whose
+/// small form is longer or shorter stays as it is.
+pub(crate) fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let small = |c: char| {
+        let mut lower = c.to_lowercase();
+        let first = lower
+            .next()
+            .filter(|first| first.len_utf8() == c.len_utf8());
+        first.filter(|_| lower.next().is_none()).unwrap_or(c)
+    };
+    text.chars().map(small).collect()
+}
+
+/// Whether `b` belongs to a name; a letter outside ASCII is all such bytes.
+pub(super) fn ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 

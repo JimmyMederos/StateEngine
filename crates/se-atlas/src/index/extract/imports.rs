@@ -124,7 +124,7 @@ fn collect(grammar: Grammar, text: &str, masked: &str, out: &mut ImportCollector
 /// Offsets of `word` in `text` with identifier boundaries on both sides.
 fn word_sites<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 't {
     let bytes = text.as_bytes();
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let ident = super::declared::ident_byte;
     text.match_indices(word)
         .map(|(at, _)| at)
         .filter(move |at| {
@@ -173,7 +173,7 @@ fn rust_imports(masked: &str, out: &mut ImportCollector) {
             continue;
         };
         let rest = masked[at + 3..].trim_start();
-        let name = super::outline::ident(rest);
+        let name = super::rust::ident(rest);
         if !name.is_empty() && rest[name.len()..].trim_start().starts_with(';') {
             out.push_plain(format!("mod {name}"), ImportKind::Module, reexport);
         }
@@ -261,7 +261,7 @@ fn module_quote(masked: &str, start: usize, need_from: bool, longest: usize) -> 
 
 /// `from` as a whole word at `i`, not inside `fromCache` or `isfrom`.
 fn from_keyword(rest: &str, i: usize) -> bool {
-    let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$';
+    let ident = |b: &u8| super::declared::ident_byte(*b);
     let bytes = rest.as_bytes();
     rest[i..].starts_with("from")
         && !i
@@ -659,12 +659,15 @@ impl Resolver {
     fn rust(&self, from: &str, spelling: &str, kind: ImportKind) -> Option<String> {
         if kind == ImportKind::Module {
             let name = spelling.strip_prefix("mod ")?;
+            // `mod r#type;` is kept in `type.rs`.
+            let name = name.strip_prefix("r#").unwrap_or(name);
             let dir = module_dir(from);
             return self.first([format!("{dir}{name}.rs"), format!("{dir}{name}/mod.rs")]);
         }
         let segments: Vec<&str> = spelling
             .split("::")
             .filter(|s| !s.is_empty() && *s != "*")
+            .map(|s| s.strip_prefix("r#").unwrap_or(s))
             .collect();
         let (base, lib_file, rest, explicit) = match *segments.first()? {
             "crate" => (crate_root(from)?, None, &segments[1..], true),

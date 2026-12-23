@@ -1,6 +1,38 @@
 //! Rust outline rules: items, `impl` blocks named by their self type, trait
 //! and impl methods, and bodyless `mod`, `struct`, `type`, `const` items.
-use super::outline::{Decl, Scope, SymbolKind, ident, skip_group};
+use super::outline::{self, Decl, Scope, SymbolKind, skip_group};
+
+/// Words that name something only as `r#word`.
+const RESERVED: &str = "as break const continue else enum extern false fn for if impl in let loop match mod \
+    move mut pub ref return static struct trait true type unsafe use where while async await dyn abstract \
+    become box do final gen macro override priv try typeof unsized virtual yield";
+
+/// The name that leads `text`. A raw one keeps its `r#` where the bare word
+/// is a keyword, so a search for its uses is not a search for every `match`;
+/// `r#start` and `start` are one name.
+pub(super) fn ident(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("r#") else {
+        return outline::ident(text);
+    };
+    let name = outline::ident(rest);
+    if RESERVED.split_ascii_whitespace().any(|word| word == name) {
+        text.get(..2 + name.len()).unwrap_or(name)
+    } else {
+        name
+    }
+}
+
+/// Each keyword used as a name, spelled `r#match`.
+pub(super) fn raw_names(masked: &str) -> impl Iterator<Item = &str> {
+    let raw = masked.match_indices("r#").map(|(at, _)| at);
+    raw.filter(|at| !masked[..*at].ends_with(is_name))
+        .filter_map(|at| masked.get(at..).map(ident))
+        .filter(|name| name.starts_with("r#"))
+}
+
+fn is_name(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
 
 pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
     let rest = strip_attributes(header);
@@ -151,7 +183,14 @@ fn top_level_for(text: &str) -> Option<usize> {
 /// statements, skipping stdlib roots, PascalCase types, and primitive prefixes.
 pub(crate) fn inline_paths(masked: &str, use_spans: &[(usize, usize)]) -> Vec<String> {
     let bytes = masked.as_bytes();
-    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    // The end of a path segment at `at`, `r#type` being one too.
+    let segment_end = |at: usize| {
+        let raw = bytes[at..].starts_with(b"r#") && bytes.get(at + 2).copied().is_some_and(is_id);
+        let rest = &bytes[at + if raw { 2 } else { 0 }..];
+        let end = rest.iter().position(|b| !is_id(*b));
+        end.map_or(bytes.len(), |end| bytes.len() - rest.len() + end)
+    };
     let mut out = Vec::new();
     let mut i = 0;
     let mut span_idx = 0;
@@ -166,15 +205,13 @@ pub(crate) fn inline_paths(masked: &str, use_spans: &[(usize, usize)]) -> Vec<St
             i = end;
             continue;
         }
-        if !bytes[i].is_ascii_alphabetic() && bytes[i] != b'_' {
+        if !is_id(bytes[i]) || bytes[i].is_ascii_digit() {
             i += 1;
             continue;
         }
         let start = i;
         let prev = start.checked_sub(1).map(|p| bytes[p]);
-        while i < bytes.len() && is_id(bytes[i]) {
-            i += 1;
-        }
+        i = segment_end(i);
         if prev.is_some_and(|b| b == b'.' || b == b':' || b == b'\'' || is_id(b)) {
             continue;
         }
@@ -183,11 +220,8 @@ pub(crate) fn inline_paths(masked: &str, use_spans: &[(usize, usize)]) -> Vec<St
         }
         let mut segments = vec![&masked[start..i]];
         while bytes[i..].starts_with(b"::") {
-            let mut j = i + 2;
-            let seg_start = j;
-            while j < bytes.len() && is_id(bytes[j]) {
-                j += 1;
-            }
+            let seg_start = i + 2;
+            let j = segment_end(seg_start);
             if j == seg_start {
                 break;
             }

@@ -1,8 +1,10 @@
 //! Dual tokenization. Whole tokens keep internal name punctuation
 //! (`app-server`, `crate::cache::connection`, `0xc0000142`, `1.2.3`) so
-//! punctuated searches hit the index; their identifier parts (split on `_`,
-//! `-`, `.`, `::`, camelCase and digit transitions) are indexed beside them
-//! for partial and typo matches.
+//! punctuated searches hit the index; the names a joiner stands between and
+//! their identifier parts (split on `_`, camelCase and digit transitions) are
+//! indexed beside them. Which joiners belong to a name differs by language
+//! (`app-server` in CSS, `n-headerLen()` in Go), so both readings are kept and
+//! the search that confirms a hit in the source decides.
 use std::collections::HashMap;
 
 /// Longer words (joined hashes, base64) are stored as overlapping pieces, so
@@ -124,7 +126,7 @@ pub fn trigrams(token: &str) -> impl Iterator<Item = u32> + '_ {
 /// letter/digit transitions. Slices of the original spelling.
 pub fn split_parts(token: &str) -> Vec<&str> {
     let mut parts = Vec::new();
-    for piece in token.split(|c: char| !c.is_alphanumeric()) {
+    for piece in token.split(|c: char| !(c.is_alphanumeric() || rides(c))) {
         let mut start = 0;
         let chars: Vec<(usize, char)> = piece.char_indices().collect();
         for k in 1..chars.len() {
@@ -164,14 +166,8 @@ fn add_token(raw: &str, counts: &mut HashMap<String, u32>, max_unique: usize) ->
             return true;
         }
     }
-    // A path segment (`bar_baz` in `foo::bar_baz`, `QueryReader` in
-    // `crate::QueryReader::new`) is a name in its own right; a segment that
-    // is a single part was already counted above.
-    for segment in raw.split("::").filter(|_| raw.contains("::")) {
-        if segment.len() <= MAX_TOKEN_BYTES
-            && split_parts(segment).len() > 1
-            && bump(counts, segment.to_lowercase(), max_unique)
-        {
+    for name in joined_names(raw) {
+        if name.len() <= MAX_TOKEN_BYTES && bump(counts, name.to_lowercase(), max_unique) {
             return true;
         }
     }
@@ -179,6 +175,29 @@ fn add_token(raw: &str, counts: &mut HashMap<String, u32>, max_unique: usize) ->
         return bump(counts, whole, max_unique);
     }
     false
+}
+
+/// The names inside a joined word that [`split_parts`] does not already give
+/// whole: `bar_baz` in `foo::bar_baz`, `headerLen` in `n-headerLen`, `pair1`
+/// in the Rust field `pair1.0` and `build_dir` in `$build_dir`.
+fn joined_names(raw: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    if !raw.contains(['-', '$', ':', '.']) {
+        return names;
+    }
+    let apart = |name: &str, within: &str| {
+        let whole = |part: &&str| part.len() == name.len();
+        !name.is_empty() && name.len() < within.len() && !split_parts(name).iter().any(whole)
+    };
+    for path in raw.split("::") {
+        names.extend(Some(path).filter(|path| apart(path, raw)));
+        for name in path.split(['-', '.']) {
+            names.extend(Some(name).filter(|name| apart(name, path)));
+            let bare = name.split('$');
+            names.extend(bare.filter(|bare| apart(bare, name)));
+        }
+    }
+    names
 }
 
 fn bump(counts: &mut HashMap<String, u32>, token: String, max_unique: usize) -> bool {
@@ -199,7 +218,17 @@ fn word_width(text: &str, i: usize) -> Option<usize> {
         return (b.is_ascii_alphanumeric() || b == b'_' || b == b'$').then_some(1);
     }
     let c = text[i..].chars().next()?;
-    c.is_alphanumeric().then(|| c.len_utf8())
+    is_name_char(c).then(|| c.len_utf8())
+}
+
+/// Whether `c` belongs to a word: a letter, a digit, `_`, `$` or a mark that
+/// rides on the letter before it, as in Hindi or a decomposed `e\u{301}`.
+pub(crate) fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$') || rides(c)
+}
+
+fn rides(c: char) -> bool {
+    !c.is_ascii() && regex_syntax::try_is_word_character(c).unwrap_or(false)
 }
 
 /// Extend a token over word characters and over the joiners that keep a

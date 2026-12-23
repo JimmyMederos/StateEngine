@@ -7,7 +7,10 @@
 //! languages, at a completed line) it may name a bodyless declaration.
 //! Headers are capped at 32 lines (128 in TypeScript, whose type lists run
 //! long) and 4 KiB.
-use super::{Grammar, MAX_SYMBOLS, c_family, generic, go, js_ts, lex, markup, python, rust};
+use super::{
+    Grammar, MAX_SYMBOLS, c_family, generic, go, js_ts, lex, markup, python, rust,
+    tokens::is_name_char,
+};
 use std::collections::HashMap;
 
 /// What a symbol declares; stored as `sym.kind`.
@@ -466,7 +469,7 @@ pub fn find_word(text: &str, word: &str) -> Option<usize> {
     if word.is_empty() {
         return None;
     }
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let ident = super::declared::ident_byte;
     let bytes = text.as_bytes();
     text.match_indices(word).map(|(at, _)| at).find(|at| {
         let before = at.checked_sub(1).map(|p| bytes[p]);
@@ -484,16 +487,15 @@ pub(crate) fn find_words(text: &str, word: &str, case_exact: bool) -> Vec<(usize
     let (hay, needle) = if case_exact {
         (text, word)
     } else {
-        lower_t = text.to_ascii_lowercase();
-        lower_w = word.to_ascii_lowercase();
+        lower_t = super::declared::fold(text);
+        lower_w = super::declared::fold(word);
         (lower_t.as_str(), lower_w.as_str())
     };
-    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     hay.match_indices(needle)
         .filter_map(|(start, _)| {
             let end = start + needle.len();
-            let left = start == 0 || !text[..start].chars().next_back().is_some_and(is_id);
-            let right = end == text.len() || !text[end..].chars().next().is_some_and(is_id);
+            let left = start == 0 || !text[..start].chars().next_back().is_some_and(is_name_char);
+            let right = end == text.len() || !text[end..].chars().next().is_some_and(is_name_char);
             (left && right).then_some((start, end))
         })
         .collect()
@@ -756,7 +758,7 @@ fn is_postfix_end(bytes: &[u8], type_lists: bool) -> bool {
             !prev.is_ascii_whitespace() && !b",([{=+-*/%|&.<>:?!^~;".contains(prev)
         }
         [.., prev, b'!'] if type_lists => {
-            prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'$' | b')' | b']')
+            super::declared::ident_byte(*prev) || matches!(prev, b')' | b']')
         }
         _ => false,
     }
@@ -766,7 +768,7 @@ fn is_postfix_end(bytes: &[u8], type_lists: bool) -> bool {
 pub(crate) fn ident(text: &str) -> &str {
     let end = text
         .char_indices()
-        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_' || *c == '$'))
+        .find(|(_, c)| !is_name_char(*c))
         .map_or(text.len(), |(at, _)| at);
     &text[..end]
 }
@@ -776,10 +778,7 @@ pub(crate) fn ident(text: &str) -> &str {
 /// `enumerable`).
 pub(crate) fn keyword<'t>(text: &'t str, word: &str) -> Option<&'t str> {
     let rest = text.strip_prefix(word)?;
-    let continues = rest
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    let continues = rest.chars().next().is_some_and(is_name_char);
     (!continues).then_some(rest)
 }
 
