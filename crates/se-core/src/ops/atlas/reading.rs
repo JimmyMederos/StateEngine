@@ -65,6 +65,14 @@ pub fn typed(question: &str) -> Option<&str> {
     one_name(enclosed(text, '`').unwrap_or(text))
 }
 
+/// The last part of a name written with a scope: `pay` in `shop::pay`. A path
+/// has none.
+pub fn unscoped(name: &str) -> Option<&str> {
+    let marks = [':', '/', '#', '~', '.'];
+    let scoped = !path_like(name) && joined_by(name, ":/#~.");
+    scoped.then(|| name.rsplit(marks).next()).flatten()
+}
+
 /// The name `text` consists of, or asks about in words that add nothing.
 fn one_name(text: &str) -> Option<&str> {
     let mut words = text.split_whitespace();
@@ -227,7 +235,7 @@ fn code_like(word: &str) -> bool {
 /// Parts of a name joined by one of `marks`: the scope in `s:save`,
 /// `shop/pay` and `notes#open`, or the dash in `get-item`.
 fn joined_by(word: &str, marks: &str) -> bool {
-    let name = tidy(word);
+    let name = tidy(word).replace("::", ":");
     let mut parts = name.split(|c| marks.contains(c));
     name.contains(|c| marks.contains(c)) && parts.all(|part| part.starts_with(char::is_alphabetic))
 }
@@ -368,6 +376,14 @@ mod tests {
         ] {
             assert_eq!(typed(question), name, "{question}");
         }
+    }
+
+    #[test]
+    fn a_scoped_name_has_a_last_part_and_a_path_has_none() {
+        assert_eq!(unscoped("shop.core/pay!"), Some("pay!"));
+        assert_eq!(unscoped("std::fs::rename"), Some("rename"));
+        assert_eq!(unscoped("rename"), None);
+        assert_eq!(unscoped("src/store.rs"), None);
     }
 
     #[test]

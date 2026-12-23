@@ -12,7 +12,7 @@ use se_atlas::{
 };
 use se_core::ops::{
     AskAnswer, AskReply, AtlasAsk, AtlasAskOutput, AtlasFind, AtlasFindOutput, AtlasInspect,
-    AtlasOptions, FileList, LiveLine, LiveScan, ReadAs, Reading, typed,
+    AtlasOptions, FileList, LiveLine, LiveScan, ReadAs, Reading, typed, unscoped,
 };
 use se_types::{Detail, ProjectId, Read, SeError, code::*, details};
 use std::{
@@ -102,6 +102,13 @@ fn placed(target: &str) -> bool {
 /// `shop/pay`: more likely a name in its namespace than a path.
 fn scoped(target: &str) -> bool {
     target.split('/').count() == 2 && !target.contains('.')
+}
+
+/// `shop.core/pay` as `shop.core::pay`.
+fn in_namespace(target: &str) -> Option<String> {
+    let (scope, name) = target.split_once('/')?;
+    let plain = !scope.is_empty() && !name.is_empty() && !name.contains(['/', '.', ':']);
+    plain.then(|| format!("{scope}::{name}"))
 }
 
 fn refused(reading: &Reading, error: SeError) -> (ReadAs, AskReply) {
@@ -261,16 +268,27 @@ impl Asked<'_> {
             .collect()
     }
 
-    /// The name exactly as typed when the index knows one spelled that way.
+    /// The spelling the index knows the name by: as typed, or with `::` for
+    /// the `/` that Clojure parts a namespace with; else as it was read.
     fn as_typed(&self, question: &QueryText, reading: &Reading) -> Reading {
-        let tidied = match reading {
-            Reading::Target(target) => target.as_str(),
-            Reading::Text(_) | Reading::Regex(_) | Reading::Words(_) => "",
+        let Some(name) = typed(question.as_str()) else {
+            return reading.clone();
         };
-        match typed(question.as_str()) {
-            Some(name) if name != tidied && self.declared(name) => Reading::Target(name.to_owned()),
-            _ => reading.clone(),
-        }
+        let tidied = match reading {
+            Reading::Target(target) => Some(target.as_str()),
+            Reading::Text(_) | Reading::Regex(_) | Reading::Words(_) => None,
+        };
+        let spellings = [
+            (tidied != Some(name)).then(|| name.to_owned()),
+            in_namespace(name),
+            tidied.and_then(in_namespace),
+        ];
+        let path = tidied.filter(|target| target.contains('/'));
+        let file = path.is_some_and(|path| matches!(self.resolved(path), Some(Resolved::File(_))));
+        let mut known = spellings.into_iter().flatten().filter(|_| !file);
+        known
+            .find(|spelling| self.declared(spelling))
+            .map_or_else(|| reading.clone(), Reading::Target)
     }
 
     fn resolved(&self, target: &str) -> Option<Resolved> {
@@ -337,7 +355,19 @@ impl Asked<'_> {
         } else {
             ReadAs::UnknownName
         };
-        Ok((read_as, self.find(&target, None, false)?.into_reply()))
+        let found = self.find(&target, None, false);
+        // A cursor belongs to whichever of the two searches gave it.
+        let missed = match &found {
+            Ok(found) => !found.found(),
+            Err(_) => self.options.cursor.is_some(),
+        };
+        if let Some(name) = unscoped(&target).filter(|_| missed && read_as == ReadAs::UnknownName)
+            && let Ok(near) = self.find(name, None, false)
+            && near.found()
+        {
+            return Ok((ReadAs::UnknownScope, near.into_reply()));
+        }
+        Ok((read_as, found?.into_reply()))
     }
 
     /// `text` without the project folder in front, when it is an absolute

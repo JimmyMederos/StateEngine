@@ -165,6 +165,10 @@ fn a_name_with_its_scope_or_marks_is_a_name() -> TestResult {
                 "<?php\nnamespace App\\Services;\n\nclass User {\n    public function load() {}\n}\n",
             ),
             (
+                "src/shop/core.clj",
+                "(ns shop.core)\n(defn pay! [x] x)\n(defn run [] (pay! 1))\n",
+            ),
+            (
                 "src/com/shop/Invoice.java",
                 "package com.shop;\n\npublic class Invoice {\n    int total() { return 0; }\n}\n",
             ),
@@ -182,6 +186,8 @@ fn a_name_with_its_scope_or_marks_is_a_name() -> TestResult {
         ("App\\Services\\User", "app/Services/User.php:4"),
         ("\\App\\Services\\User", "app/Services/User.php:4"),
         ("com.shop.Invoice", "src/com/shop/Invoice.java:3"),
+        ("shop.core/pay!", "src/shop/core.clj:2"),
+        ("core/pay!", "src/shop/core.clj:2"),
     ] {
         let found = answers(&live, input(&[question], AtlasFormat::Compact)?)?;
         let read_as: Vec<ReadAs> = found.answers.iter().map(|one| one.read_as).collect();
@@ -189,8 +195,12 @@ fn a_name_with_its_scope_or_marks_is_a_name() -> TestResult {
         assert_eq!(read_as, [ReadAs::Name], "{question}:\n{shown}");
         assert!(shown.contains(shows), "{question} lacks {shows}:\n{shown}");
     }
+    // The wrong scope is said to be wrong, and what is there is shown.
     let shown = text(&live, &["g:AlignText"])?;
-    assert!(shown.contains("no such name"), "{shown}");
+    assert!(shown.contains("no such name in that scope"), "{shown}");
+    assert!(shown.contains("s:AlignText"), "{shown}");
+    let shown = text(&live, &["qqz::wwkkxx"])?;
+    assert!(shown.contains("no such name, path or text"), "{shown}");
     Ok(())
 }
 

@@ -72,6 +72,7 @@ fn heading(answer: &AskAnswer, several: bool) -> String {
             "no such name, path or text"
         }
         ReadAs::UnknownName => "no such name or path; searched for it instead",
+        ReadAs::UnknownScope => "no such name in that scope; searched for its last part instead",
         ReadAs::MissingText => "no line found as written; searched for its words instead",
     };
     if !several {

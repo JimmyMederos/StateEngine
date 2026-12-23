@@ -172,6 +172,9 @@ pub enum ReadAs {
     /// It looks like a name or path the index does not have, so it was
     /// searched for instead.
     UnknownName,
+    /// A name nothing declares or mentions in the scope it was given, so its
+    /// last part was searched for.
+    UnknownScope,
     /// The quoted text is nowhere, so its words were searched for instead.
     MissingText,
 }
