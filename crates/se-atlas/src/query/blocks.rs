@@ -285,23 +285,29 @@ impl Finder<'_> {
         if let Some(known) = self.packages.borrow().get(home) {
             return Ok(known.clone());
         }
-        let mut select = self
-            .snapshot
-            .connection()
-            .prepare_cached("SELECT 1 FROM files WHERE path=?1")?;
-        let mut dir = home;
-        'up: while !dir.is_empty() {
-            for manifest in MANIFESTS {
-                if select.exists([format!("{dir}/{manifest}")])? {
-                    break 'up;
-                }
-            }
-            dir = dir_of(dir);
-        }
+        let dir = package_of(self.snapshot, path)?;
         let mut packages = self.packages.borrow_mut();
-        packages.insert(home.to_owned(), dir.to_owned());
-        Ok(dir.to_owned())
+        packages.insert(home.to_owned(), dir.clone());
+        Ok(dir)
     }
+}
+
+/// The nearest folder above `path` that holds a package's manifest, empty for
+/// the repository's own.
+pub(super) fn package_of(snapshot: &ReadSnapshot<'_>, path: &str) -> Result<String> {
+    let mut select = snapshot
+        .connection()
+        .prepare_cached("SELECT 1 FROM files WHERE path=?1")?;
+    let mut dir = dir_of(path);
+    while !dir.is_empty() {
+        for manifest in MANIFESTS {
+            if select.exists([format!("{dir}/{manifest}")])? {
+                return Ok(dir.to_owned());
+            }
+        }
+        dir = dir_of(dir);
+    }
+    Ok(String::new())
 }
 
 fn only<'a>(types: &[(usize, &'a SymbolRef)], keep: impl Fn(&SymbolRef) -> bool) -> Types<'a> {
