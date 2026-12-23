@@ -210,7 +210,7 @@ const SIGNS: &[Sign] = &[
         "cls",
         &["\\ProvidesClass", "\\LoadClass", "\\NeedsTeXFormat"],
         &[],
-        "text",
+        "latex",
     ),
     (
         "cls",
@@ -226,7 +226,7 @@ const SIGNS: &[Sign] = &[
         "c",
     ),
     ("inc", &["procedure ", "begin\n"], &[], "pascal"),
-    ("inc", &[""], &[], "code"),
+    ("inc", &[""], &[], "assembly"),
     (
         "pp",
         &["=>", "\nclass ", "\nnode ", "\ninclude ", "\ndefine "],
@@ -240,6 +240,7 @@ const SIGNS: &[Sign] = &[
         "text",
     ),
     ("config", &["="], &["<"], "ini"),
+    ("s", &[""], &[], "assembly"),
     (
         "sc",
         &["\\", "SynthDef"],
@@ -248,6 +249,12 @@ const SIGNS: &[Sign] = &[
     ),
     ("props", &["="], &["<"], "ini"),
     ("theme", &["{"], &["\n["], "text"),
+    (
+        "as",
+        &["\n    mov", "\n\tmov", "SECTION"],
+        &["class ", "function "],
+        "assembly",
+    ),
     ("html", &["{%"], &["<script"], "jinja"),
 ];
 

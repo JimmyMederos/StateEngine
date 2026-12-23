@@ -50,6 +50,8 @@ pub(crate) mod feature {
     pub const LISP_CHAR: u32 = 1 << 16;
     /// Erlang's `$x` character.
     pub const DOLLAR_CHAR: u32 = 1 << 17;
+    /// A comment marker behind a backslash is text (TeX `\%`).
+    pub const ESCAPED_MARKER: u32 = 1 << 18;
     /// A backtick, not a backslash, escapes inside strings (PowerShell).
     pub const BACKTICK_ESCAPE: u32 = 1 << 19;
     /// `'` is a transpose after a value and opens a string elsewhere.
@@ -407,6 +409,9 @@ fn leading_comment_end(bytes: &[u8], i: usize, spec: &LexSpec) -> Option<usize> 
 
 fn comment_end(bytes: &[u8], i: usize, spec: &LexSpec) -> Option<usize> {
     let rest = &bytes[i..];
+    if spec.has(ESCAPED_MARKER) && i > 0 && bytes[i - 1] == b'\\' {
+        return None;
+    }
     for (open, close) in spec.blocks {
         if rest.starts_with(open.as_bytes()) {
             let nested = spec.has(NESTED);

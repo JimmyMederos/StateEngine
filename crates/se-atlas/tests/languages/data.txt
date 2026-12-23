@@ -48,7 +48,9 @@ pack_files(
     srcs = [],
 )
 @@ has
+3 variable LIMIT
 4 function pack_files
+7 target site
 @@ calls pack_files 7
 @@ cmake/CMakeLists.txt
 # function(ghost)
@@ -310,6 +312,11 @@ export TOKEN=
 \subsection{Setup}
 \section{Results}
 @@ has
+4 macro unit
+5 section Method
+6 key sec:method
+7 section Setup
+8 section Results
 @@ net/policy.rego
 package net.policy
 import data.hosts

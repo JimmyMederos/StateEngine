@@ -1,4 +1,4 @@
-//! Hardware description and device description.
+//! Hardware description, assembly and device description.
 use super::{
     C_LIKE, DASHES, LexSpec, Role, Shape, Spec, SymbolKind::*, def, ends, feature::*, none, one,
     trait_of::*, with,
@@ -69,6 +69,23 @@ pub(super) static ROWS: &[Spec] = &[
         imports: &["use @. ;"],
         roots: "src hdl rtl",
         traits: FOLDS_CASE | TYPED_ENDS,
+        ..Spec::NONE
+    },
+    Spec {
+        tag: "assembly",
+        ext: "s asm nasm yasm masm a51 inc68 65s sx",
+        lex: LexSpec {
+            line: &["//", ";", "#"],
+            start: &["@", "*"],
+            blocks: &[("/*", "*/")],
+            quotes: b"\"",
+            features: HASH_AFTER_SPACE,
+            ..LexSpec::PLAIN
+        },
+        name_chars: ".$@?",
+        shape: Shape::Section,
+        traits: LABELS | FOLDS_CASE | BARE_CALLS,
+        imports: &["#include|%include|.include|include @\"", "#include @<"],
         ..Spec::NONE
     },
     Spec {

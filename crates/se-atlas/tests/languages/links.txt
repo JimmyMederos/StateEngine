@@ -95,7 +95,7 @@ import Hero from '../src/ui/Hero.astro'
 {% extends "layout.jinja" %}
 @@ views/list.ejs -> views/head.ejs
 <%- include('head') %>
-@@ paper/main.tex ->
+@@ paper/main.tex -> paper/intro.tex
 \input{intro}
 @@ tools/Backup.psm1 -> tools/Paths.ps1
 . "$PSScriptRoot/Paths.ps1"

@@ -50,9 +50,15 @@ trimName s =
     "fake x = x"
 @@ has
 1 module View
-4 class Msg
-6 variable save
-@@ calls trimName
+1 namespace Main
+4 enum Msg
+4 variant Open
+4 variant Close
+5 struct Model
+6 function save
+7 function view
+10 function trimName
+@@ calls trimName 9
 @@ src/Data/Shape.purs
 module Data.Shape where
 import Prelude

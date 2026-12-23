@@ -50,6 +50,26 @@ pub(super) static ROWS: &[Spec] = &[
         ..Spec::NONE
     },
     Spec {
+        tag: "elm",
+        ext: "elm",
+        lex: LexSpec {
+            features: NESTED | CHAR | TRIPLE,
+            ..BRACED_COMMENTS
+        },
+        shape: Shape::Indent,
+        forms: &[
+            one("~port|effect module @.", Module),
+            one("port @ :", Function),
+            def("type alias @A", Struct),
+            def("type @A", Type),
+            none("import"),
+        ],
+        imports: &["import @."],
+        roots: "src",
+        traits: EQUATIONS | SUM_TYPES | BARE_CALLS,
+        ..Spec::NONE
+    },
+    Spec {
         tag: "ocaml",
         ext: "ml mli mll mly eliom ocamlinit",
         run: "ocaml",

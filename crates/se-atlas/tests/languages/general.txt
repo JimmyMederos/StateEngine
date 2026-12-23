@@ -111,8 +111,11 @@ static int knotCount(int n) {
 4 class Kite
 5 field tail
 7 impl Kite
-@@ calls reelIn
-@@ calls knotCount
+8 method flyWithSpeed
+13 method reelIn
+16 function knotCount
+@@ calls reelIn 10
+@@ calls knotCount 11
 @@ source/tree.d
 module forest.tree;
 import forest.leaf;

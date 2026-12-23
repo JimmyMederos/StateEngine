@@ -187,7 +187,7 @@ impl Lookup<'_> {
         }
         spec.names
             .split(' ')
-            .chain(["CMakeLists.txt"])
+            .chain(["CMakeLists.txt", "BUILD.bazel", "BUILD"])
             .filter(|name| {
                 !name.is_empty() && !spec.index.is_empty() && spec_of(name) == Some(spec)
             })

@@ -119,9 +119,9 @@ pub(super) static ROWS: &[Spec] = &[
         forms: &[
             none("@interface|@protocol|@class ... ;"),
             none("#pragma"),
-            part("@interface @", Class),
-            part("@implementation @", Impl),
-            part("@protocol @", Interface),
+            with("@interface @", Class, Shape::Until("@end")),
+            with("@implementation @", Impl, Shape::Until("@end")),
+            with("@protocol @", Interface, Shape::Until("@end")),
             one("@property ... @ ;", Field),
             one("@property ... @ <eol>", Field),
             def(
@@ -138,7 +138,7 @@ pub(super) static ROWS: &[Spec] = &[
         ],
         imports: &["#import|#include @\"", "#import|#include @<", "@import @."],
         roots: "include src Sources",
-        traits: ENUM_BODY,
+        traits: SELECTOR_METHODS | TYPED_FUNCTIONS | ENUM_BODY,
         family: "cpp",
         ..Spec::NONE
     },

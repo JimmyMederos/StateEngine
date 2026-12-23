@@ -26,6 +26,7 @@ const OPENERS: &str = "class module def if unless while until case begin do for 
     macro sub procedure loop record task package select switch";
 /// The kinds of end [`Source::end_at`] keeps.
 const END_OF_STATEMENT: usize = 0;
+const END_OF_BLOCK: usize = 1;
 const FULL_STOP: usize = 2;
 pub(super) const CLAUSE_STOP: usize = 3;
 pub(super) const ARROW: usize = 4;
@@ -67,6 +68,7 @@ pub(super) fn extent(spec: &Spec, source: &Source<'_>, of: &Declared<'_>) -> Ext
         Shape::Parens => parens(source, of),
         Shape::Dot => full_stop(source, of),
         Shape::Semicolon => semicolon(source, of),
+        Shape::Until(text) => until(source, of, text),
         Shape::Line | Shape::Section => {
             Extent::statement(line_end(source, source.statement_end(of.line)))
         }
@@ -203,6 +205,19 @@ fn semicolon(source: &Source<'_>, of: &Declared<'_>) -> Extent {
         header: header.min(end),
         end,
     }
+}
+
+fn until(source: &Source<'_>, of: &Declared<'_>, text: &str) -> Extent {
+    let header = line_end(source, of.line);
+    let lines = &source.lines;
+    let key = (END_OF_BLOCK, text.as_ptr() as usize);
+    let closing = source.end_at(key, of.line + 1, || {
+        let mut below = lines.iter().skip(of.line + 1);
+        let found = below.position(|line| source.slice(line.body, line.end).starts_with(text));
+        found.map_or(lines.len(), |at| of.line + 1 + at)
+    });
+    let end = lines.get(closing).map_or(header, |line| line.end);
+    Extent { header, end }
 }
 
 fn parens(source: &Source<'_>, of: &Declared<'_>) -> Extent {

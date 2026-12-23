@@ -60,6 +60,21 @@ pub(super) static ROWS: &[Spec] = &[
         ..Spec::NONE
     },
     Spec {
+        tag: "starlark",
+        ext: "bzl bazel star starlark sky bxl build",
+        names: "build workspace build.bazel workspace.bazel module.bazel tiltfile buck targets",
+        lex: LexSpec {
+            features: HASH_AFTER_SPACE | TRIPLE,
+            ..HASH
+        },
+        shape: Shape::Indent,
+        forms: &[def("def @ (", Function), one("@ =", Variable)],
+        imports: &["load ( @\""],
+        index: "build",
+        traits: NAMED_CALLS,
+        ..Spec::NONE
+    },
+    Spec {
         tag: "cmake",
         ext: "cmake",
         names: "cmakelists.txt",

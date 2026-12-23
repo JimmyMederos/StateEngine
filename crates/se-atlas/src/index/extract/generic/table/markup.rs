@@ -1,6 +1,7 @@
 //! Styles, markup, settings, and files that carry other languages.
 use super::{
-    C_LIKE, Grammar, LexSpec, Role, Shape, Spec, SymbolKind::*, def, none, one, trait_of::*,
+    C_LIKE, Grammar, LexSpec, Role, Shape, Spec, SymbolKind::*, def, feature::*, none, one,
+    trait_of::*,
 };
 
 const ANGLED: LexSpec = LexSpec {
@@ -231,10 +232,25 @@ pub(super) static ROWS: &[Spec] = &[
         role: Role::Data,
         ..Spec::NONE
     },
+    Spec {
+        tag: "latex",
+        ext: "tex sty cls ltx dtx latex",
+        lex: LexSpec {
+            line: &["%"],
+            features: ESCAPED_MARKER,
+            ..LexSpec::PLAIN
+        },
+        imports: &[
+            "... \\input|\\include|\\subfile|\\subfileinclude|\\usepackage|\\RequirePackage ~[] { @/",
+        ],
+        traits: TEX,
+        role: Role::Data,
+        ..Spec::NONE
+    },
     // Code the general reader would misread: found by text alone.
     Spec {
         tag: "plain",
-        ext: "ac m4 am nsi nsh kconfig spec asn1 asn tla ll s asm nasm yasm masm pest peg pegjs g4 lark ebnf bnf abnf lalrpop",
+        ext: "ac m4 am nsi nsh kconfig spec asn1 asn tla ll pest peg pegjs g4 lark ebnf bnf abnf lalrpop",
         names: "kconfig",
         ..Spec::NONE
     },

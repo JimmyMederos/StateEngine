@@ -157,7 +157,11 @@ start:
 wipe_ram:
     bx lr
 @@ has
-@@ calls wipe_ram
+3 const STACK
+4 macro save_all
+8 function start
+14 function wipe_ram
+@@ calls wipe_ram 10
 @@ boot/entry.asm
 ; ghost:
 %include "gdt.inc"
@@ -170,7 +174,10 @@ entry:
 load_disk:
     ret
 @@ has
-@@ calls load_disk
+3 const SIZE
+6 function entry
+9 function load_disk
+@@ calls load_disk 7
 @@ boards/lamp.dts
 /dts-v1/;
 #include "soc.dtsi"

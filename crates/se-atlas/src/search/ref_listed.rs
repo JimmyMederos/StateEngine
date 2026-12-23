@@ -203,6 +203,13 @@ impl Mention<'_> {
             // In a Lisp `name (other)` passes `name` along.
             return !self.spec.is(trait_of::BARE_CALLS) || !self.spaced || self.commands(member);
         }
+        // `[painter draw:x]` and `[painter draw]`.
+        if self.spec.is(trait_of::SELECTOR_METHODS) {
+            let sent = self.before.ends_with([']', ')']) || !self.glued && !self.before.is_empty();
+            return after.starts_with([':', ']'])
+                && sent
+                && !self.before.ends_with(['@', ',', '=']);
+        }
         // A recipe runs the ones listed after its colon.
         if self.spec.tag == "just" && self.before.contains(':') {
             return true;
