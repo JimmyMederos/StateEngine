@@ -297,6 +297,11 @@ fn symbol_line(
         if !matches_member_filter(&env, before, start) {
             continue;
         }
+        // `re-run-job` is one name in a shell script, and `--run-job` none.
+        let dashed = code[..start].ends_with('-') || code[end..].starts_with('-');
+        if env.grammar == Grammar::Shell && dashed {
+            continue;
+        }
         if let Some(kind) = env.imp {
             if !bad_qual(
                 code,

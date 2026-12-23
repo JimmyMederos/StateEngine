@@ -6,6 +6,8 @@ use super::{
     members::{Part, Place},
     outline::skip_group,
     rust::macros::{self, CallArg},
+    stretches::Stretches,
+    tokens::is_name_char,
 };
 use std::collections::HashMap;
 
@@ -103,6 +105,7 @@ pub(crate) struct Builder<'t> {
     raw: &'t str,
     masked: &'t str,
     pub lines: Lines,
+    stretches: Stretches<'t>,
     pub symbols: Vec<Symbol>,
     owners: Vec<(usize, String)>,
     members: usize,
@@ -115,6 +118,7 @@ impl<'t> Builder<'t> {
             raw,
             masked,
             lines: Lines::new(masked),
+            stretches: Stretches::new(raw),
             symbols: Vec::new(),
             owners: Vec::new(),
             members: 0,
@@ -198,9 +202,8 @@ impl<'t> Builder<'t> {
 
     /// The signature shown for the header spanning `header`, and its hash.
     fn signature(&self, header: (usize, usize)) -> (String, i64) {
-        let collapsed = collapse(self.raw.get(header.0..header.1).unwrap_or(""));
-        let shown = super::char_prefix(display_signature(&collapsed), 120).to_owned();
-        (shown, hash64(collapsed.as_bytes()))
+        let shown = signature(self.raw.get(header.0..header.1).unwrap_or(""));
+        (shown, self.stretches.hash(header.0, header.1))
     }
 
     /// Record what a macro call declares, whose raw arguments `args` start at
@@ -310,8 +313,7 @@ impl<'t> Builder<'t> {
         symbol.end_line = end_line.max(symbol.line);
         // A member's signature is its whole text, and its type's body holds it.
         if !symbol.kind.is_member() {
-            let body = self.raw.get(start..end).unwrap_or("");
-            symbol.body_hash = hash64(collapse(body).as_bytes());
+            symbol.body_hash = self.stretches.hash(start, end);
         }
     }
 
@@ -408,6 +410,25 @@ pub(crate) fn hash64(bytes: &[u8]) -> i64 {
     i64::from_le_bytes(head)
 }
 
+/// Bytes shown of a header.
+const MAX_SIGNATURE: usize = 120;
+
+/// What is shown of `header`. A long one is read whole only when what leads
+/// it hides the declaration.
+fn signature(header: &str) -> String {
+    let shown = |text: &str| {
+        let text = collapse(text);
+        super::char_prefix(display_signature(&text), MAX_SIGNATURE).to_owned()
+    };
+    let start = super::char_prefix(header, 32 * MAX_SIGNATURE);
+    let sig = shown(start);
+    let hidden = sig.len() < MAX_SIGNATURE - 3 || sig.starts_with(['#', '[', '@']);
+    if start.len() < header.len() && hidden {
+        return shown(header);
+    }
+    sig
+}
+
 /// The header without leading attributes, annotations or decorators, which
 /// still count toward `sig_hash`.
 fn display_signature(collapsed: &str) -> &str {
@@ -461,7 +482,7 @@ pub fn find_word(text: &str, word: &str) -> Option<usize> {
     if word.is_empty() {
         return None;
     }
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let ident = super::declared::ident_byte;
     let bytes = text.as_bytes();
     text.match_indices(word).map(|(at, _)| at).find(|at| {
         let before = at.checked_sub(1).map(|p| bytes[p]);
@@ -479,16 +500,15 @@ pub(crate) fn find_words(text: &str, word: &str, case_exact: bool) -> Vec<(usize
     let (hay, needle) = if case_exact {
         (text, word)
     } else {
-        lower_t = text.to_ascii_lowercase();
-        lower_w = word.to_ascii_lowercase();
+        lower_t = super::declared::fold(text);
+        lower_w = super::declared::fold(word);
         (lower_t.as_str(), lower_w.as_str())
     };
-    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     hay.match_indices(needle)
         .filter_map(|(start, _)| {
             let end = start + needle.len();
-            let left = start == 0 || !text[..start].chars().next_back().is_some_and(is_id);
-            let right = end == text.len() || !text[end..].chars().next().is_some_and(is_id);
+            let left = start == 0 || !text[..start].chars().next_back().is_some_and(is_name_char);
+            let right = end == text.len() || !text[end..].chars().next().is_some_and(is_name_char);
             (left && right).then_some((start, end))
         })
         .collect()

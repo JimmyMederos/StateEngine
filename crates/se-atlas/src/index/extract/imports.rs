@@ -127,7 +127,7 @@ fn collect(grammar: Grammar, text: &str, masked: &str, out: &mut ImportCollector
 /// Offsets of `word` in `text` with identifier boundaries on both sides.
 fn word_sites<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 't {
     let bytes = text.as_bytes();
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let ident = super::declared::ident_byte;
     text.match_indices(word)
         .map(|(at, _)| at)
         .filter(move |at| {
@@ -175,8 +175,9 @@ fn rust_imports(text: &str, masked: &str, out: &mut ImportCollector) {
         .filter_map(|at| {
             let public = rust_item_prefix(&masked[..at])?;
             let rest = masked[at + 3..].trim_start();
-            let name = super::outline::ident(rest);
-            let after = rest[name.len()..].trim_start();
+            let name = super::rust::ident(rest);
+            let bare = rest.strip_prefix("r#").unwrap_or(rest);
+            let after = bare[super::outline::ident(bare).len()..].trim_start();
             let open = after.starts_with('{').then(|| masked.len() - after.len());
             let item = !name.is_empty() && (open.is_some() || after.starts_with(';'));
             item.then_some(rust_mods::Item {
@@ -273,7 +274,7 @@ fn module_quote(masked: &str, start: usize, need_from: bool, longest: usize) -> 
 
 /// `from` as a whole word at `i`, not inside `fromCache` or `isfrom`.
 fn from_keyword(rest: &str, i: usize) -> bool {
-    let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$';
+    let ident = |b: &u8| super::declared::ident_byte(*b);
     let bytes = rest.as_bytes();
     rest[i..].starts_with("from")
         && !i
@@ -712,6 +713,7 @@ impl Resolver {
         let segments: Vec<&str> = spelling
             .split("::")
             .filter(|s| !s.is_empty() && *s != "*")
+            .map(|s| s.strip_prefix("r#").unwrap_or(s))
             .collect();
         let (base, lib_file, rest, explicit) = match *segments.first()? {
             "crate" => (crate_root(from)?, None, &segments[1..], true),

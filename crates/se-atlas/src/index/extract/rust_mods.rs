@@ -41,7 +41,7 @@ pub(super) fn spellings(text: &str, masked: &str, items: &[Item<'_>]) -> Vec<(St
         if item.open.is_some() {
             let folder = match paths.first() {
                 Some(path) if always => path.replace('\\', "/"),
-                _ => item.name.to_owned(),
+                _ => bare(item.name).to_owned(),
             };
             around.push((folder, depth));
             continue;
@@ -129,6 +129,11 @@ fn path_value<'t>(text: &'t str, attribute: &str, start: usize) -> Option<&'t st
     None
 }
 
+/// `mod r#type;` is kept in `type.rs`.
+fn bare(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
 /// The name a `mod` spelling declares.
 pub(crate) fn declared_name(spelling: &str) -> Option<&str> {
     spelling.strip_prefix("mod ")?.split(' ').next()
@@ -148,7 +153,10 @@ pub(super) fn places(from: &str, spelling: &str) -> Vec<String> {
     let beside = dir_of(from);
     let files = match file {
         Some(file) => vec![file.to_owned()],
-        None => vec![format!("{name}.rs"), format!("{name}/mod.rs")],
+        None => {
+            let name = bare(name);
+            vec![format!("{name}.rs"), format!("{name}/mod.rs")]
+        }
     };
     let mut bases = vec![module_dir(from), beside.to_owned()];
     if file.is_some() && folder.is_none() {
