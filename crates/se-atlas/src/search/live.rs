@@ -6,7 +6,6 @@
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::LanguageTag,
     walk::{self, WalkOptions},
 };
 use crate::search::{
@@ -78,7 +77,7 @@ pub(crate) fn tree(
         .map(|path| (path, Content::Link));
     let files = (1i64..)
         .zip(found.chain(links))
-        .filter(|(_, (path, _))| scope.admits(path, LanguageTag::detect(path).as_str()))
+        .filter(|(_, (path, _))| scope.may_admit(path))
         .map(|(at, (path, content))| {
             let known = indexed.get(&path).copied();
             ScanFile {

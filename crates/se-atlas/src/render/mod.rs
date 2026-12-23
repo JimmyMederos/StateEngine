@@ -109,6 +109,13 @@ fn none(complete: bool) -> &'static str {
         "no matches (incomplete; retry shortly or narrow the query)\n"
     }
 }
+const UNFOLLOWED: &str = "Atlas does not follow what uses this kind of file";
+/// Whether an answer about uses is empty because of the kind of file it is
+/// about, which reading more or asking again cannot change.
+fn unfollowed(index: &IndexSummary) -> bool {
+    let reasons = &index.coverage.reasons;
+    reasons.contains(&CoverageReason::UnresolvedImport)
+}
 /// One plain line: index state, file count, and any gap a reader should weigh.
 fn footer(index: &IndexSummary) -> String {
     let state = match &index.state {

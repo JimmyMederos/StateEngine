@@ -437,7 +437,7 @@ pub(crate) fn read_masked_lines_with<T>(
         };
     };
     let raw: &str = &text;
-    let (grammar, mut kept) = (Grammar::detect(path), 0usize);
+    let (grammar, mut kept) = (Grammar::detect_in(path, raw), 0usize);
     let masked = lex::mask_for(grammar, raw);
     let ctx = setup(grammar, raw, &masked);
     let comments = keep_strings.then(|| lex::mask_comments_for(grammar, raw));
@@ -473,7 +473,7 @@ pub(crate) fn read_masked_lines_with<T>(
 /// or `None` when they look binary.
 pub(crate) fn masked_code(path: &str, bytes: &[u8]) -> Option<String> {
     let raw = decode::text(bytes)?;
-    Some(lex::mask_for(Grammar::detect(path), &raw))
+    Some(lex::mask_for(Grammar::detect_in(path, &raw), &raw))
 }
 
 /// The trimmed text of a line as shown in a hit. Of a long line, the part

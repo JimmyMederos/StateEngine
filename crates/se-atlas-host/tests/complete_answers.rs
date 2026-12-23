@@ -5,7 +5,7 @@ mod support;
 
 use se_types::{
     Read,
-    code::{AtlasCursor, AtlasTarget, IndexState, QueryText, RefsQuery, SearchKind},
+    code::{AtlasCursor, AtlasTarget, HitTarget, IndexState, QueryText, RefsQuery, SearchKind},
 };
 use std::time::{Duration, Instant};
 use support::{
@@ -144,5 +144,38 @@ fn the_last_page_admits_files_that_no_page_reads() -> TestResult {
     query.query = QueryText::new("beta")?;
     let value = present(root.find(&query, &DenyAllRecords)?.data)?;
     assert!(value.page.window().complete(), "{value:?}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn a_whole_body_shows_the_matching_part_of_a_long_line() -> TestResult {
+    let line = format!(
+        "const T={{{}deep_needle:1,{}}};",
+        "aa:1,".repeat(8_000),
+        "bb:2,".repeat(8_000)
+    );
+    let at = line
+        .find("deep_needle")
+        .ok_or("the line lacks its needle")?;
+    let mut live = LiveRoot::start(
+        "long-body",
+        &[("src/packed.js", &format!("a();\n{line}\n"))],
+    )?;
+    let root = live.root()?;
+    wait_current(root, SETTLE_TIMEOUT)?;
+    let mut query = find_query(SearchKind::Text, "deep_needle", budget(5, 65_536)?, None)?;
+    query.full = true;
+    let found = present(root.find(&query, &DenyAllRecords)?.data)?;
+    let hit = found.page.items().first().ok_or("no hit")?;
+    let body = hit.body.as_ref().ok_or("the body was left out")?;
+    assert!(body.text.starts_with("a();\n"), "{}", body.text);
+    assert!(body.text.contains("deep_needle:1"), "{}", body.text);
+    // A part of the line is not the whole of it.
+    assert!(!body.complete && body.text.len() < 2_000, "{}", body.text);
+    let HitTarget::Code(code) = &hit.target else {
+        return Err("not a code hit".into());
+    };
+    let span = code.pointer.span.as_ref().ok_or("no place")?;
+    assert_eq!(span.start.byte_column as usize, at);
     live.stop(STOP_TIMEOUT)
 }

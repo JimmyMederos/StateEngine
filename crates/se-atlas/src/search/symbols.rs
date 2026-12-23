@@ -7,6 +7,7 @@ use crate::index::{
         SymbolKind,
         declared::{norm_segment, parse_qualified, qualifiers_match},
         display_name,
+        generic::spelling,
     },
     store::ReadSnapshot,
 };
@@ -109,6 +110,30 @@ pub(crate) fn token_hits(
     Ok((files, truncated))
 }
 
+/// Definitions another spelling of `text` names: `brand` for `--brand`, or
+/// `s:save` and `shop::pay` for what is declared with that scope.
+fn respelled(snapshot: &ReadSnapshot<'_>, text: &str, cap: i64) -> Result<Vec<SymbolRow>> {
+    let mut by_name = snapshot.connection().prepare_cached(BY_NAME)?;
+    let mut named = |name: &str| -> Result<Vec<SymbolRow>> {
+        let Some(id) = snapshot.token_id(name)? else {
+            return Ok(Vec::new());
+        };
+        let rows = by_name.query_map(rusqlite::params![id, cap], symbol_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let mut found = Vec::new();
+    for name in spelling::decorated(text) {
+        found.extend(named(&name)?);
+    }
+    if found.is_empty()
+        && let Some(name) = spelling::plain(text)
+    {
+        found = named(name)?;
+        found.retain(|symbol| spelling::declares(symbol.3.as_deref().unwrap_or_default(), text));
+    }
+    Ok(found)
+}
+
 /// Symbol definitions a literal names: the literal as one name, or a
 /// qualified name whose last segment is the symbol and whose qualifier ends
 /// in its parent's name. Only that last qualifier segment is compared; for a
@@ -186,6 +211,9 @@ pub(crate) fn literal_hits(
                     found.push(symbol);
                 }
             }
+        }
+        if found.is_empty() {
+            found = respelled(snapshot, &literal.text, cap)?;
         }
         for symbol in found {
             let place = (symbol.0, symbol.1);

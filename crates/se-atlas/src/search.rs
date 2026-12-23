@@ -34,6 +34,7 @@ mod query;
 mod rank;
 mod read;
 pub(crate) mod ref_lines;
+mod ref_listed;
 mod ref_scope;
 mod run;
 mod scan;
@@ -408,13 +409,35 @@ impl Scope {
     }
 
     pub fn admits(&self, path: &str, lang: &str) -> bool {
-        let in_path = self.prefixes.is_empty()
+        self.within(path) && self.speaks(lang)
+    }
+
+    /// Whether `path` may be in scope, before its text says which language
+    /// it holds.
+    pub fn may_admit(&self, path: &str) -> bool {
+        self.admits(path, LanguageTag::detect(path).as_str())
+            || self.open(path) && self.within(path)
+    }
+
+    /// Whether only the text of `path` tells if its language is asked for.
+    pub fn open(&self, path: &str) -> bool {
+        !self.languages.is_empty() && LanguageTag::open(path)
+    }
+
+    /// Whether a file [`Self::may_admit`] let through is in scope.
+    pub fn admits_text(&self, path: &str, text: &str) -> bool {
+        !self.open(path) || self.speaks(LanguageTag::detect_in(path, text).as_str())
+    }
+
+    fn within(&self, path: &str) -> bool {
+        self.prefixes.is_empty()
             || self.prefixes.iter().any(|prefix| {
                 path.strip_prefix(prefix.as_str())
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            });
-        let in_language =
-            self.languages.is_empty() || self.languages.iter().any(|tag| tag.as_str() == lang);
-        in_path && in_language
+            })
+    }
+
+    fn speaks(&self, lang: &str) -> bool {
+        self.languages.is_empty() || self.languages.iter().any(|tag| tag.as_str() == lang)
     }
 }

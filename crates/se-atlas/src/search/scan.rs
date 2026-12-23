@@ -14,7 +14,7 @@ use crate::index::{
     decode,
 };
 use crate::search::{
-    Budget, HitField, SearchOutcome,
+    Budget, HitField, Scope, SearchOutcome,
     confirm::{Lines, hit_text},
     rank::{Candidate, Candidates, Length, Order, Signal},
 };
@@ -72,6 +72,7 @@ pub(crate) type Declarations<'a> = dyn Fn(&ScanFile, &SourceFile) -> Vec<Candida
 /// What a scan looks for and what is known before it.
 pub(crate) struct Scan<'a> {
     pub root: &'a IndexSourceRoot,
+    pub scope: &'a Scope,
     pub lines: &'a Lines,
     pub budget: &'a Budget,
     pub judge: &'a Judge<'a>,
@@ -342,6 +343,10 @@ impl Scan<'_> {
             part.tally.binary += 1;
             return;
         };
+        if !self.scope.admits_text(&file.path, &text) {
+            part.tally.read += 1;
+            return;
+        }
         let mut found = Found::new(self, file, &mut part.best);
         let read = self.lines.each(searcher, &text, |line, text, at| {
             found.line(line, text, at);

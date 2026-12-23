@@ -9,7 +9,8 @@
 //! of lines matching more words than the files left could.
 use crate::index::{
     Result,
-    custody::{GuardedOpen, IndexSourceRoot},
+    custody::{GuardedOpen, GuardedRead, IndexSourceRoot},
+    decode,
     extract::LanguageTag,
     store::ReadSnapshot,
 };
@@ -141,7 +142,7 @@ impl<'a, 's> Search<'a, 's> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for (path, fresh) in self.request.changed.iter().zip(1i64..) {
-            if self.scope.admits(path, LanguageTag::detect(path).as_str()) && seen.insert(path) {
+            if self.scope.may_admit(path) && seen.insert(path) {
                 let known = read::id_of(self.snapshot.connection(), path)?;
                 out.push(ScanFile {
                     // Below any id a tree walk gives.
@@ -215,7 +216,7 @@ impl<'a, 's> Search<'a, 's> {
         if matches!(self.request.kind, KindFilter::All | KindFilter::Path) && !self.plan.regex {
             for file in tiers.iter().flat_map(|tier| &tier.files) {
                 if let Some(hit) = self.plan.path_hit(file.id, &file.path)
-                    && (!file.live || file.content == Content::Link || self.exists(&file.path)?)
+                    && self.stands(file)?
                 {
                     self.found.add(hit);
                 }
@@ -235,11 +236,23 @@ impl<'a, 's> Search<'a, 's> {
         Ok(tiers)
     }
 
-    fn exists(&self, path: &str) -> Result<bool> {
-        Ok(matches!(
-            self.root.open_guarded_file(path)?,
-            GuardedOpen::File(_)
-        ))
+    /// Whether `file` is there and in a language asked for, looked at only
+    /// when the index does not say.
+    fn stands(&self, file: &ScanFile) -> Result<bool> {
+        let path = file.path.as_str();
+        if self.scope.open(path) {
+            let named = || self.scope.admits(path, LanguageTag::detect(path).as_str());
+            return Ok(match self.root.read_guarded_file(path)? {
+                GuardedRead::Source(source) => decode::text(&source.bytes)
+                    .map_or_else(named, |text| self.scope.admits_text(path, &text)),
+                _ => file.content == Content::Link && named(),
+            });
+        }
+        if !file.live || file.content == Content::Link {
+            return Ok(true);
+        }
+        let open = self.root.open_guarded_file(path)?;
+        Ok(matches!(open, GuardedOpen::File(_)))
     }
 
     fn tree_files(&mut self, progress: Progress) -> Result<Vec<Tier>> {
@@ -438,6 +451,7 @@ impl<'a, 's> Search<'a, 's> {
             let declared = read::declared_lines(self.snapshot.connection(), &tier.files)?;
             let scan = Scan {
                 root: self.root,
+                scope: &self.scope,
                 lines: &lines,
                 budget: self.budget,
                 judge: &judge,

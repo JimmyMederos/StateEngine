@@ -7,6 +7,7 @@
 mod c_family;
 pub mod covers;
 pub(crate) mod declared;
+pub(crate) mod generic;
 pub(crate) mod go;
 pub mod imports;
 pub(crate) mod js_ts;
@@ -14,6 +15,7 @@ pub(crate) mod lex;
 mod manifests;
 mod markup;
 mod outline;
+mod paths;
 mod python;
 pub(crate) mod reexport;
 mod rust;
@@ -21,6 +23,7 @@ pub mod tokens;
 
 use crate::index::decode;
 pub use declared::display_name;
+pub use generic::ImportSupport;
 pub use outline::{Accuracy, Symbol, SymbolKind, find_word};
 pub(crate) use outline::{find_words, parents_first};
 use std::{borrow::Cow, collections::HashMap, fmt, panic::AssertUnwindSafe};
@@ -79,6 +82,17 @@ impl LanguageTag {
         valid.then(|| Self(Cow::Owned(tag.to_ascii_lowercase())))
     }
 
+    /// The tag a person's name for a language means: `js`, `C++` and `elisp`
+    /// are `javascript`, `cpp` and `emacs-lisp`. `code` is every language read
+    /// by its shape alone. `None` for a name no file would ever carry.
+    pub fn named(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "text" => Some(Self::TEXT),
+            "code" => Some(Self(Cow::Borrowed("code"))),
+            name => generic::named(name).map(|grammar| Self(Cow::Borrowed(grammar.tag()))),
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -86,6 +100,16 @@ impl LanguageTag {
     /// The language a root-relative path most likely holds.
     pub fn detect(path: &str) -> Self {
         Self(Cow::Borrowed(Grammar::detect(path).tag()))
+    }
+
+    /// The language of a file whose text is at hand, as the index says it.
+    pub(crate) fn detect_in(path: &str, text: &str) -> Self {
+        Self(Cow::Borrowed(Grammar::detect_in(path, text).tag()))
+    }
+
+    /// Whether the text may name another language than the path suggests.
+    pub(crate) fn open(path: &str) -> bool {
+        generic::open(path, Grammar::detect(path))
     }
 }
 
@@ -99,40 +123,82 @@ impl fmt::Display for LanguageTag {
 /// other through module imports, so a same-directory file can use a name
 /// without importing it. Prose, data and build files never qualify.
 pub fn is_module_source(path: &str) -> bool {
-    matches!(
-        Grammar::detect(path),
+    match Grammar::detect(path) {
         Grammar::Rust
-            | Grammar::TypeScript
-            | Grammar::JavaScript
-            | Grammar::Python
-            | Grammar::Go
-            | Grammar::C
-            | Grammar::Cpp
-            | Grammar::Java
-            | Grammar::Kotlin
-            | Grammar::CSharp
-            | Grammar::Zig
-    )
+        | Grammar::TypeScript
+        | Grammar::JavaScript
+        | Grammar::Python
+        | Grammar::Go
+        | Grammar::C
+        | Grammar::Cpp
+        | Grammar::Java
+        | Grammar::Kotlin
+        | Grammar::CSharp
+        | Grammar::Zig => true,
+        Grammar::Listed(spec) => spec.role == generic::Role::Code,
+        Grammar::Text => !generic::is_prose_name(path),
+        _ => false,
+    }
 }
 
 /// True when the path holds prose or structured data rather than executable
-/// source code.
+/// source code. An ending nobody listed says neither: its text decides.
 pub(crate) fn is_prose_or_data(path: &str) -> bool {
-    matches!(
-        Grammar::detect(path),
-        Grammar::Markdown | Grammar::Text | Grammar::Json | Grammar::Toml | Grammar::Yaml
-    )
+    match Grammar::detect(path) {
+        Grammar::Markdown | Grammar::Json | Grammar::Toml | Grammar::Yaml => true,
+        Grammar::Listed(spec) => spec.role == generic::Role::Data,
+        Grammar::Text => generic::is_prose_name(path),
+        _ => false,
+    }
 }
 
 /// Whether two files are written in languages that call each other by name.
 pub(crate) fn same_family(a: &str, b: &str) -> bool {
-    let family = |path: &str| match Grammar::detect(path) {
-        Grammar::JavaScript => Grammar::TypeScript,
-        Grammar::C => Grammar::Cpp,
-        Grammar::Kotlin => Grammar::Java,
-        other => other,
+    Grammar::detect(a).family() == Grammar::detect(b).family()
+}
+
+/// How far the imports of `path` can be followed, so an answer can tell
+/// "nothing imports it" from "cannot tell".
+pub fn import_support(path: &str) -> ImportSupport {
+    match Grammar::detect(path) {
+        Grammar::Rust
+        | Grammar::TypeScript
+        | Grammar::JavaScript
+        | Grammar::Python
+        | Grammar::Go
+        | Grammar::C
+        | Grammar::Cpp
+        | Grammar::Java
+        | Grammar::Kotlin
+        | Grammar::Zig => ImportSupport::Understood,
+        Grammar::CSharp | Grammar::Shell | Grammar::Makefile => ImportSupport::Generic,
+        Grammar::Listed(spec) => match spec.like {
+            Some(_) => ImportSupport::Understood,
+            None if spec.imports.is_empty() && spec.inner.is_empty() => {
+                ImportSupport::NotUnderstood
+            }
+            None => ImportSupport::Generic,
+        },
+        Grammar::Markdown
+        | Grammar::Toml
+        | Grammar::Yaml
+        | Grammar::Json
+        | Grammar::Sql
+        | Grammar::Dockerfile => ImportSupport::NotUnderstood,
+        Grammar::Text if generic::is_prose_name(path) => ImportSupport::NotUnderstood,
+        Grammar::Text => ImportSupport::Generic,
+    }
+}
+
+/// Whether other files may use `path` in a way nothing here can see. No code
+/// imports prose or a package's manifest, so nothing is missed there.
+pub(crate) fn imports_unknown(path: &str) -> bool {
+    let alone = match Grammar::detect(path) {
+        Grammar::Markdown => true,
+        Grammar::Text => generic::is_prose_name(path),
+        _ => manifests::is_manifest(path),
     };
-    family(a) == family(b)
+    !alone && import_support(path) == ImportSupport::NotUnderstood
 }
 
 /// Outline rules selected for one file.
@@ -157,19 +223,91 @@ pub(crate) enum Grammar {
     Sql,
     Makefile,
     Dockerfile,
+    /// A language described by a row of `generic::table`, or guessed.
+    Listed(&'static generic::Spec),
     Text,
 }
 
+/// Endings that say a file is a sample of what the name before them is.
+const SAMPLES: &str = "in example sample dist template orig bak default flow";
+
 impl Grammar {
+    /// The language a path alone suggests.
     pub(crate) fn detect(path: &str) -> Self {
         let name = path.rsplit('/').next().unwrap_or(path);
         if let Some(grammar) = Self::by_name(name) {
             return grammar;
         }
-        let Some((_, ext)) = name.rsplit_once('.') else {
+        let Some((stem, ext)) = name.rsplit_once('.') else {
             return Self::Text;
         };
-        Self::by_extension(&ext.to_ascii_lowercase())
+        let ext = ext.to_ascii_lowercase();
+        if generic::listed(SAMPLES, &ext) && stem.contains('.') {
+            return Self::detect(stem);
+        }
+        Self::by_extension(&ext)
+    }
+
+    /// The language of a file whose text is at hand: the path decides unless
+    /// its ending is shared or unknown.
+    pub(crate) fn detect_in(path: &str, text: &str) -> Self {
+        generic::by_text(path, Self::detect(path), text)
+    }
+
+    /// The built-in language whose rules read this file's code: itself,
+    /// unless a row says it is written like another or carries one.
+    pub(crate) fn base(self) -> Self {
+        let Self::Listed(spec) = self else {
+            return self;
+        };
+        spec.like
+            .or_else(|| generic::by_tag(spec.inner).map(Self::Listed))
+            .unwrap_or(self)
+    }
+
+    /// The row describing this language, when it has one.
+    pub(crate) fn listed(self) -> Option<&'static generic::Spec> {
+        match self {
+            Self::Listed(spec) => Some(spec),
+            _ => None,
+        }
+    }
+
+    /// The name shared by languages that call each other by name.
+    fn family(self) -> &'static str {
+        match self {
+            Self::JavaScript => Self::TypeScript.tag(),
+            Self::C => Self::Cpp.tag(),
+            Self::Kotlin => Self::Java.tag(),
+            Self::Listed(spec) => spec.family(),
+            other => other.tag(),
+        }
+    }
+
+    /// The built-in language with this tag.
+    fn built_in(tag: &str) -> Option<Self> {
+        const ALL: [Grammar; 19] = [
+            Grammar::Rust,
+            Grammar::TypeScript,
+            Grammar::JavaScript,
+            Grammar::Python,
+            Grammar::Go,
+            Grammar::C,
+            Grammar::Cpp,
+            Grammar::Java,
+            Grammar::CSharp,
+            Grammar::Kotlin,
+            Grammar::Zig,
+            Grammar::Shell,
+            Grammar::Markdown,
+            Grammar::Toml,
+            Grammar::Yaml,
+            Grammar::Json,
+            Grammar::Sql,
+            Grammar::Makefile,
+            Grammar::Dockerfile,
+        ];
+        ALL.into_iter().find(|grammar| grammar.tag() == tag)
     }
 
     fn by_name(name: &str) -> Option<Self> {
@@ -180,31 +318,46 @@ impl Grammar {
         if lower == "dockerfile" || lower.starts_with("dockerfile.") {
             return Some(Self::Dockerfile);
         }
-        (lower == "cargo.lock").then_some(Self::Toml)
+        let built_in = match lower.as_str() {
+            "cargo.lock" | "pipfile" => Self::Toml,
+            "kbuild" => Self::Makefile,
+            "containerfile" => Self::Dockerfile,
+            ".bashrc" | ".bash_profile" | ".bash_aliases" | ".zshrc" | ".zshenv" | ".zprofile"
+            | ".profile" | ".envrc" | "pkgbuild" => Self::Shell,
+            ".clang-format" | ".clang-tidy" => Self::Yaml,
+            ".babelrc" | ".eslintrc" | ".prettierrc" | ".swcrc" => Self::Json,
+            "sconstruct" | "sconscript" | "wscript" => Self::Python,
+            _ => return generic::by_name(&lower).map(Self::Listed),
+        };
+        Some(built_in)
     }
 
     fn by_extension(ext: &str) -> Self {
         match ext {
             "rs" => Self::Rust,
             "ts" | "tsx" | "mts" | "cts" => Self::TypeScript,
-            "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
-            "py" | "pyi" => Self::Python,
+            "js" | "jsx" | "mjs" | "cjs" | "es6" | "jsm" => Self::JavaScript,
+            "py" | "pyi" | "pyw" | "pyx" | "pxd" | "pxi" | "gyp" | "gypi" => Self::Python,
             "go" => Self::Go,
             "c" | "h" => Self::C,
-            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" => Self::Cpp,
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "c++" | "h++" | "inl" | "tpp"
+            | "tcc" | "txx" | "ixx" | "cppm" | "ino" | "pde" => Self::Cpp,
             "java" => Self::Java,
-            "cs" => Self::CSharp,
+            "cs" | "csx" => Self::CSharp,
             "kt" | "kts" => Self::Kotlin,
             "zig" => Self::Zig,
-            "sh" | "bash" | "zsh" | "ksh" => Self::Shell,
+            "sh" | "bash" | "zsh" | "ksh" | "ash" | "dash" | "bats" | "ebuild" | "eclass" => {
+                Self::Shell
+            }
             "md" | "markdown" => Self::Markdown,
             "toml" => Self::Toml,
             "yaml" | "yml" => Self::Yaml,
             "json" | "jsonc" => Self::Json,
-            "sql" => Self::Sql,
-            "mk" => Self::Makefile,
+            "sql" | "psql" | "pgsql" | "ddl" | "dml" | "plsql" | "pls" | "pks" | "pkb" | "tsql"
+            | "mysql" | "hql" | "cql" | "bteq" => Self::Sql,
+            "mk" | "mak" => Self::Makefile,
             "dockerfile" => Self::Dockerfile,
-            _ => Self::Text,
+            _ => generic::by_extension(ext).map_or(Self::Text, Self::Listed),
         }
     }
 
@@ -229,6 +382,7 @@ impl Grammar {
             Self::Sql => "sql",
             Self::Makefile => "makefile",
             Self::Dockerfile => "dockerfile",
+            Self::Listed(spec) => spec.tag,
             Self::Text => "text",
         }
     }
@@ -335,6 +489,7 @@ fn extract_guarded(path: &str, bytes: &[u8], prefix_only: bool) -> Extracted {
     if prefix_only || missed.distinct {
         flags |= flags::TRUNCATED;
     }
+    let grammar = generic::by_text(path, grammar, &text);
     if minified(&text) {
         return shell(grammar, bytes, flags | flags::MINIFIED, counts);
     }
@@ -539,7 +694,14 @@ fn outline_text(
     tokens: &mut HashMap<String, u32>,
 ) -> Outlined {
     let masked = lex::mask_for(grammar, text);
-    record_qualified_member_tokens(grammar, &masked, tokens);
+    record_qualified_member_tokens(grammar.base(), &masked, tokens);
+    if let Some(spec) = grammar.base().listed() {
+        generic::punctuated_names(spec, &masked, |name| {
+            if !tokens.contains_key(&name.to_lowercase()) {
+                insert_synthetic_token(tokens, name.to_owned());
+            }
+        });
+    }
     let words_only = || Outlined {
         flags: self::flags::MINIFIED,
         symbols: Vec::new(),
@@ -549,11 +711,14 @@ fn outline_text(
     if !prose && nested_past(&masked, MAX_NESTING) {
         return words_only();
     }
-    let (mut symbols, truncated) = outline::outline(grammar, text, &masked);
+    let (mut symbols, truncated) = generic::embed::outline(grammar, path_stem(path), text)
+        .unwrap_or_else(|| outline::outline(grammar.base(), text, &masked));
     let keys = matches!(
         grammar,
         Grammar::Json | Grammar::Yaml | Grammar::Toml | Grammar::Sql | Grammar::Markdown
-    );
+    ) || grammar
+        .listed()
+        .is_some_and(|spec| spec.role == generic::Role::Data);
     if keys && symbols.len() > MAX_KEYS {
         return words_only();
     }
@@ -581,6 +746,12 @@ fn outline_text(
         symbols,
         imports,
     }
+}
+
+/// The file's name without its folder and ending.
+fn path_stem(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.split('.').next().unwrap_or(name)
 }
 
 fn minified(text: &str) -> bool {

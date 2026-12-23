@@ -2,11 +2,15 @@
 //! exactly what it left out and why.
 mod support;
 
+use se_atlas::index::{
+    extract::LanguageTag,
+    store::{Reader, Store, StoreIdentity},
+};
 use se_atlas::search::{
     HitField, KindFilter, MatchKind, QueryMode, ScanReason, SearchOutcome, SearchRequest, search,
 };
 use std::{collections::BTreeSet, time::Duration};
-use support::{TestRepo, TestResult};
+use support::{TempDir, TestRepo, TestResult};
 
 type Files = Vec<(String, String)>;
 
@@ -459,5 +463,27 @@ fn a_line_of_data_never_leads_but_is_still_found() -> TestResult {
     assert_eq!(found.last(), Some(&("data/a.json".to_owned(), 1)));
     query.query = "k2".into();
     assert_eq!(places(&run(&repo, &query)?), [("src/b.rs".to_owned(), 1)]);
+    Ok(())
+}
+
+#[test]
+fn a_language_filter_reads_the_text_of_files_the_index_does_not_hold() -> TestResult {
+    let ruby = "#!/usr/bin/env ruby\ndef shared_name\nend\n";
+    let repo = TestRepo::build("live-language", &[("src/a.rs", "fn shared_name() {}\n")])?;
+    // Its name says nothing of the language; only the first line does.
+    repo.repo.write("bin/shared_name", ruby)?;
+    let state = TempDir::new("live-language-cold")?;
+    let cold = state.join("atlas.db");
+    let _cold = Store::open(&cold, &StoreIdentity::default())?;
+    let mut query = request("shared_name");
+    query.changed = vec!["bin/shared_name".into()];
+    for db in [&repo.db, &cold] {
+        for (language, path) in [("ruby", "bin/shared_name"), ("rust", "src/a.rs")] {
+            query.languages = LanguageTag::named(language).into_iter().collect();
+            let outcome = search(&Reader::open(db)?, &repo.root, &query)?;
+            let found: BTreeSet<_> = outcome.hits.iter().map(|hit| hit.path.as_str()).collect();
+            assert_eq!(found, [path].into(), "{language}: {outcome:?}");
+        }
+    }
     Ok(())
 }

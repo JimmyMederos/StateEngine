@@ -3,6 +3,7 @@
 //! Parsing stays bounded, dependency-free, and panic-free: only the `module`
 //! directive from `go.mod` and `[package]` / `[lib]` names & library path from
 //! `Cargo.toml` are read.
+use super::paths::{dir_of, normalize};
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
@@ -235,22 +236,4 @@ fn parse_toml_string(value: &str) -> Option<String> {
         }
     }
     Some(out)
-}
-
-fn dir_of(path: &str) -> &str {
-    path.rfind('/').map_or("", |at| &path[..=at])
-}
-
-fn normalize(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            part => parts.push(part),
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
 }
