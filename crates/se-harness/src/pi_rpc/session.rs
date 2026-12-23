@@ -161,15 +161,15 @@ impl Session {
             last_event_at: transport.last_event_at,
             live_stderr_issue: transport.live_stderr_issue,
             current_mode: state.current_mode.clone(),
-            permissions: retained
-                .map(|a| {
-                    a.permissions
-                        .values()
-                        .map(super::permission::PendingPermission::view)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            permissions: retained.map_or_else(Vec::new, |a| {
+                a.permissions
+                    .values()
+                    .map(super::permission::PendingPermission::view)
+                    .collect()
+            }),
             completed: state.completed.iter().map(|c| c.request).collect(),
+            autonomous_pending: false,
+            last_prompt_error: None,
             provisional_text: retained.map(|a| a.turn.preview()),
             failure: state.effective_failure().cloned().or(transport.failure),
             processed: state.processed,
@@ -227,17 +227,13 @@ impl Session {
             }
         };
         let parsed = parse_state_open(&state_data, req.previous.as_ref().map(|(id, _)| *id))?;
-        let (session_id, raw_session_file, context_window, mut thinking) = (
-            parsed.session_id,
-            parsed.session_file,
-            parsed.context_window,
-            parsed.thinking,
-        );
+        let (session_id, context_window, mut thinking) =
+            (parsed.session_id, parsed.context_window, parsed.thinking);
         let sessions_dir = self.sessions_dir.clone();
         let transcript_path = wait_until(
             deadline,
             tokio::task::spawn_blocking(move || {
-                validate_session_file_blocking(&sessions_dir, raw_session_file.as_deref())
+                validate_session_file_blocking(&sessions_dir, parsed.session_file.as_deref())
             }),
             "Pi session",
             "session file validation timed out",

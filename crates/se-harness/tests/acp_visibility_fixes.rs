@@ -389,14 +389,20 @@ async fn quota_rpc_error_and_stderr_failures_surface_immediately() -> Check {
         "id": req,
         "error": {"code": -32603, "message": "RESOURCE_EXHAUSTED: quota exceeded"}
     }))?;
-    f.wait_for(|obs| obs.failure.is_some()).await?;
-    let failure = f.session.observe()?.failure.ok_or("missing failure")?;
+    f.wait_for(|obs| obs.last_prompt_error.is_some()).await?;
+    let obs = f.session.observe()?;
     assert!(
-        failure
+        obs.failure.is_none(),
+        "single prompt error must keep session alive"
+    );
+    let pe = obs.last_prompt_error.ok_or("missing prompt error")?;
+    assert_eq!(pe.category, "usage-limit");
+    assert!(
+        pe.error
             .message()
             .contains("usage, quota, or rate limit reached")
     );
-    assert_eq!(classify_error_body(&failure), FailureCategory::UsageLimit);
+    assert_eq!(classify_error_body(&pe.error), FailureCategory::UsageLimit);
     f.stop().await?;
 
     // 2. Empty end_turn after stderr 429/quota fails instead of silently going idle.
@@ -627,13 +633,17 @@ async fn cancelled_opaque_rpc_and_recovered_stderr_behave_honestly() -> Check {
     f2.wait_for(|obs| obs.live_stderr_issue == Some(FailureCategory::UsageLimit))
         .await?;
     f2.emit(json!({"jsonrpc": "2.0", "id": req2, "error": {"code": -32603, "message": "Internal error"}}))?;
-    f2.wait_for(|obs| obs.failure.is_some()).await?;
-    let failure2 = f2
-        .session
-        .observe()?
-        .failure
-        .ok_or("missing upgraded failure")?;
-    assert_eq!(classify_error_body(&failure2), FailureCategory::UsageLimit);
+    f2.wait_for(|obs| obs.last_prompt_error.is_some()).await?;
+    let obs2 = f2.session.observe()?;
+    assert!(
+        obs2.failure.is_none(),
+        "single prompt error must keep session alive"
+    );
+    let pe2 = obs2
+        .last_prompt_error
+        .ok_or("missing upgraded prompt error")?;
+    assert_eq!(pe2.category, "usage-limit");
+    assert_eq!(classify_error_body(&pe2.error), FailureCategory::UsageLimit);
     f2.stop().await?;
 
     // 3. Recovery clears stale stderr: harmless later stderr and a later empty cancel do NOT fail.

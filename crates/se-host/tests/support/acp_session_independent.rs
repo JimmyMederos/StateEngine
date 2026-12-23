@@ -482,8 +482,8 @@ async fn session_cancellation_refuses_late_permissions_and_resets_for_next_turn(
 #[tokio::test]
 async fn session_foreign_or_invalid_updates_keep_the_original_input_uncertain() -> Check {
     for variant in [
-        "foreign",
-        "partial-echo",
+        "empty-session-id",
+        "oversized-session-id",
         "unfinished-tool",
         "unsupported",
         "mode-change",
@@ -491,8 +491,8 @@ async fn session_foreign_or_invalid_updates_keep_the_original_input_uncertain() 
         let mut f = Fixture::ready(PermissionPolicy::Refuse).await?;
         let id = f.prompt("original").await?;
         match variant {
-            "foreign" => f.emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":chunk("agent_message_chunk", "foreign")}}))?,
-            "partial-echo" => f.update(chunk("user_message_chunk", "original"))?,
+            "empty-session-id" => f.emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"","update":chunk("agent_message_chunk", "foreign")}}))?,
+            "oversized-session-id" => f.emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"x".repeat(513),"update":chunk("agent_message_chunk", "foreign")}}))?,
             "unfinished-tool" => f.update(json!({"sessionUpdate":"tool_call","toolCallId":"tool","status":"in_progress"}))?,
             "mode-change" => f.update(json!({"sessionUpdate":"current_mode_update","currentModeId":"unsafe"}))?,
             // Non-text typed blocks (e.g. image) are skipped gracefully; a

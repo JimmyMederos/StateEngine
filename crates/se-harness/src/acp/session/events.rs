@@ -88,14 +88,7 @@ impl Session {
                     }
                     Err(refusal) => {
                         self.connection
-                            .answer(
-                                id,
-                                Err((refusal.code, refusal.message)),
-                                CallContext::new(
-                                    self.connection.generation(),
-                                    std::time::Duration::from_secs(10),
-                                ),
-                            )
+                            .answer(id, Err((refusal.code, refusal.message)), self.reply_cx())
                             .await
                     }
                 }
@@ -104,6 +97,12 @@ impl Session {
         }
     }
     /// Admits a client call that names the established conversation exactly.
+    fn reply_cx(&self) -> CallContext {
+        CallContext::new(
+            self.connection.generation(),
+            std::time::Duration::from_secs(10),
+        )
+    }
     fn admit(
         &self,
         params: &Value,
@@ -132,10 +131,7 @@ impl Session {
             .call(method, params)
             .await
             .map_err(|refusal| (refusal.code, refusal.message));
-        let cx = CallContext::new(
-            self.connection.generation(),
-            std::time::Duration::from_secs(10),
-        );
+        let cx = self.reply_cx();
         let sent = self.connection.answer(id, outcome, cx).await;
         if let Err(error) = sent
             && !self.closing.load(Ordering::Acquire)
@@ -151,7 +147,8 @@ impl Session {
                 id,
                 method,
                 outcome,
-            } => self.response(id, method, outcome),
+                error_meta,
+            } => self.response(id, method, outcome, error_meta),
             Message::Request { id, method, params } => {
                 if method != "session/request_permission" {
                     return self
@@ -262,15 +259,13 @@ impl Session {
                     .and_then(Value::as_str);
                 let mut response = permission.select(option)?;
                 if let Some(reason) = reason {
-                    let reason = permission.describe_refusal(reason);
-                    if let Some(active) = state.active.as_mut() {
-                        if let Some(tool) = tool {
-                            active.refused_tool(tool)?;
-                        }
-                        active.record_refusal(reason.clone())?;
-                    }
-                    response["_meta"] = json!({"stateengine.dev/refusal_reason": &reason});
-                    state.permission_refusal = Some(PermissionRefusal { request, reason });
+                    record_permission_refusal(
+                        &mut state,
+                        request,
+                        tool,
+                        permission.describe_refusal(reason),
+                        &mut response,
+                    )?;
                 }
                 let automatic = (permission.id.clone(), response);
                 state.permissions.insert(request, permission);
@@ -280,14 +275,7 @@ impl Session {
         self.signal();
         if let Some((request, (id, response))) = immediate {
             self.connection
-                .respond(
-                    id,
-                    response,
-                    CallContext::new(
-                        self.connection.generation(),
-                        std::time::Duration::from_secs(10),
-                    ),
-                )
+                .respond(id, response, self.reply_cx())
                 .await?;
             self.lock()?.permissions.remove(&request);
             self.signal();
@@ -311,11 +299,22 @@ impl Session {
         {
             *provisional_conversation = Some(id.into());
         }
-        session_matches(&state, &params)?;
         let update = params
             .get("update")
             .ok_or_else(|| failure("ACP update", "update absent"))?;
-        match update.get("sessionUpdate").and_then(Value::as_str) {
+        if let Some(parent) = state.open.conversation()
+            && id != parent
+        {
+            // Helper/sub-session updates never touch parent mode/config/usage state.
+            return if let Some(active) = state.active.as_mut() {
+                active.record_helper_update(id, update)
+            } else {
+                state.ensure_autonomous()?.record_helper_update(id, update)
+            };
+        }
+        session_matches(&state, &params)?;
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        match kind {
             Some("current_mode_update") => update_mode(&mut state, update)?,
             Some("config_option_update") => {
                 let _ = update_config_options(&mut state, update, ModeOptionPolicy::Enforce, true)?;
@@ -341,11 +340,14 @@ impl Session {
                     active.update(update)?;
                 }
             }
-        } else if update
-            .get("sessionUpdate")
-            .and_then(Value::as_str)
-            .is_none_or(carries_content)
-        {
+        } else if state.open.conversation().is_some() {
+            let Some(kind) = kind else {
+                return Err(failure("ACP update", "variant is absent"));
+            };
+            if carries_content(kind) && kind != "agent_thought_chunk" {
+                state.ensure_autonomous()?.update_autonomous(update)?;
+            }
+        } else if kind.is_none_or(carries_content) {
             return Err(failure(
                 "ACP updates",
                 "conversation content outside an owned prompt or replay",
@@ -353,7 +355,13 @@ impl Session {
         }
         Ok(())
     }
-    fn response(&self, id: u64, method: &str, outcome: Result<Value>) -> Result<()> {
+    fn response(
+        &self,
+        id: u64,
+        method: &str,
+        outcome: Result<Value>,
+        error_meta: Option<crate::acp::wire::RpcErrorMeta>,
+    ) -> Result<()> {
         if matches!(method, "session/new" | "session/load")
             && let Err(ref err) = outcome
             && crate::acp::wire::is_auth_required_error(err)
@@ -367,12 +375,11 @@ impl Session {
                 }
             ) {
                 state.open = OpenPhase::Idle;
-                state.current_mode = None;
+                super::setup::reset_open_negotiation(
+                    &mut state,
+                    ManualPermissionsPolicy::Unconstrained,
+                );
                 state.available_modes = None;
-                state.mode_mirror = None;
-                state.duplicate_mode_option = false;
-                state.manual_approval = ManualApprovalSlot::Absent;
-                state.manual_permissions = ManualPermissionsPolicy::Unconstrained;
                 state.thought_level = SelectOptionSlot::Absent;
                 state.model_option = SelectOptionSlot::Absent;
                 state.selected_model = None;
@@ -390,17 +397,27 @@ impl Session {
             return Ok(());
         }
         if method == "session/prompt"
-            && let Err(mut err) = outcome
+            && let Err(err) = outcome
         {
-            if crate::acp::wire::is_auth_failure(&err)
-                && let Some(text) = self.lock()?.auth_remedy
-            {
-                err.body = err.body.with_remedy(se_types::Remedy {
-                    text: text.into(),
-                    command: Some(se_types::Cmd::Manual),
-                });
+            let mut state = self.lock()?;
+            ready(&state)?;
+            let turn = state
+                .active
+                .as_ref()
+                .ok_or_else(|| failure("ACP completion", "original offered input absent"))?;
+            if turn.request.is_some_and(|request| request != id) {
+                return Err(failure("ACP completion", "original request differs"));
             }
-            return Err(err);
+            let record = PromptErrorState::from_rpc(
+                id,
+                turn.input_key.clone(),
+                err,
+                state.auth_remedy,
+                error_meta,
+            );
+            state.retire_prompt_error(record);
+            self.connection.clear_live_stderr();
+            return Ok(());
         }
         let result = outcome?;
         let mut state = self.lock()?;
@@ -732,17 +749,13 @@ impl Session {
                 active.record_approval(detail)?;
             }
             if let Some(reason) = denial_reason {
-                if let Some(active) = state.active.as_mut() {
-                    if let Some(tool) = tool_call_id.as_deref() {
-                        active.refused_tool(tool)?;
-                    }
-                    active.record_refusal(reason.clone())?;
-                }
-                response["_meta"] = json!({"stateengine.dev/refusal_reason": &reason});
-                state.permission_refusal = Some(PermissionRefusal {
-                    request: req_num,
+                record_permission_refusal(
+                    &mut state,
+                    req_num,
+                    tool_call_id.as_deref(),
                     reason,
-                });
+                    &mut response,
+                )?;
             }
             (rpc_id, response)
         };
@@ -771,4 +784,22 @@ fn ensure_permission_slot(state: &State, id: &Value) -> Result<()> {
             "no active prompt, duplicate request or permission bound exceeded",
         )
     })
+}
+
+fn record_permission_refusal(
+    state: &mut State,
+    request: u64,
+    tool: Option<&str>,
+    reason: String,
+    response: &mut Value,
+) -> Result<()> {
+    if let Some(active) = state.active.as_mut() {
+        if let Some(tool) = tool {
+            active.refused_tool(tool)?;
+        }
+        active.record_refusal(reason.clone())?;
+    }
+    response["_meta"] = json!({"stateengine.dev/refusal_reason": &reason});
+    state.permission_refusal = Some(PermissionRefusal { request, reason });
+    Ok(())
 }

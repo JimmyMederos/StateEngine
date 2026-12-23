@@ -155,6 +155,19 @@ fn spawn_open(
     }))
 }
 
+async fn wait_for_prompt_error(session: &Session) -> Check<se_types::ErrorBody> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut rx = session.subscribe();
+    loop {
+        let obs = session.observe()?;
+        if let Some(pe) = obs.last_prompt_error {
+            assert!(obs.failure.is_none(), "prompt error must not kill session");
+            return Ok(pe.error);
+        }
+        tokio::time::timeout_at(deadline, rx.changed()).await??;
+    }
+}
+
 async fn wait_for_failure(session: &Session) -> Check<se_types::ErrorBody> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut rx = session.subscribe();
@@ -293,7 +306,7 @@ async fn devin_resume_resets_bypass_and_prompt_32000_attaches_login_remedy() -> 
         "error": {"code": -32000, "message": "Please log in to use Devin. Use `/login` to authenticate again."}
     }))?;
     offer.await??;
-    let fail = wait_for_failure(&s1).await?;
+    let fail = wait_for_prompt_error(&s1).await?;
     assert!(
         fail.message()
             .contains("authentication or sign-in required"),
@@ -338,7 +351,7 @@ async fn devin_non_auth_prompt_error_omits_login_remedy() -> Check {
         "error": {"code": -32603, "message": "internal model failure"}
     }))?;
     offer2.await??;
-    let fail2 = wait_for_failure(&s2).await?;
+    let fail2 = wait_for_prompt_error(&s2).await?;
     let remedy2 = fail2.remedy(&se_types::RenderCx::default())?;
     assert!(
         !remedy2.text.contains("devin auth login"),
@@ -376,7 +389,7 @@ async fn devin_quota_32000_prompt_error_preserves_usage_limit_remedy() -> Check 
         "error": {"code": -32000, "message": "Quota exceeded for today"}
     }))?;
     offer.await??;
-    let fail = wait_for_failure(&s).await?;
+    let fail = wait_for_prompt_error(&s).await?;
     assert!(
         fail.message().contains("usage, quota, or rate limit"),
         "expected UsageLimit summary, got: {}",

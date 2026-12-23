@@ -11,10 +11,79 @@ pub(super) const MAX_FRAME: usize = 1024 * 1024;
 pub(super) const MAX_INBOUND_FRAME: usize = 8 * 1024 * 1024 + 64 * 1024;
 /// A buffer a large frame grew is released, so an idle session keeps little.
 const MAX_RETAINED_BUFFER: usize = 64 * 1024;
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RpcErrorMeta {
+    pub category: crate::harness::failure_class::FailureCategory,
+    pub retry_after_secs: Option<u64>,
+    pub reset_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PromptErrorState {
+    pub request: u64,
+    pub input_key: String,
+    pub category: String,
+    pub retry_after_secs: Option<u64>,
+    pub reset_at: Option<String>,
+    pub error: se_types::ErrorBody,
+}
+
+impl PromptErrorState {
+    pub(crate) fn from_rpc(
+        request: u64,
+        input_key: String,
+        mut err: se_types::SeError,
+        auth_remedy: Option<&'static str>,
+        meta: Option<RpcErrorMeta>,
+    ) -> Self {
+        if is_auth_failure(&err)
+            && let Some(text) = auth_remedy
+        {
+            err.body = err.body.with_remedy(se_types::Remedy {
+                text: text.into(),
+                command: Some(se_types::Cmd::Manual),
+            });
+        }
+        let meta = meta.unwrap_or_default();
+        let cat = if matches!(
+            meta.category,
+            crate::harness::failure_class::FailureCategory::General
+                | crate::harness::failure_class::FailureCategory::ProtocolError
+        ) {
+            crate::harness::failure_class::classify_error_body(&err.body)
+        } else {
+            meta.category
+        };
+        Self {
+            request,
+            input_key,
+            category: cat.activity_label().to_owned(),
+            retry_after_secs: meta.retry_after_secs,
+            reset_at: meta.reset_at,
+            error: err.body,
+        }
+    }
+
+    pub fn diagnostic_summary(&self) -> String {
+        let remedy = self
+            .error
+            .remedy(&se_types::RenderCx::default())
+            .ok()
+            .filter(|r| !r.text.is_empty())
+            .map(|r| format!(" — {}", r.text))
+            .unwrap_or_default();
+        format!(
+            "{}{remedy}",
+            se_types::terminal::line(&self.error.message())
+        )
+    }
+}
+
 pub(super) enum Envelope {
     Response {
         id: u64,
         outcome: Result<Value>,
+        error_meta: Option<RpcErrorMeta>,
     },
     Request {
         id: Value,
@@ -138,14 +207,15 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
         .get("id")
         .and_then(Value::as_u64)
         .ok_or_else(|| failure("ACP response", "original numeric request identity required"))?;
-    let outcome = match (object.get("result"), error) {
-        (Some(result), None) => Ok(result.clone()),
+    let (outcome, error_meta) = match (object.get("result"), error) {
+        (Some(result), None) => (Ok(result.clone()), None),
         (None, Some(error)) => {
             let code = error
                 .get("code")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| failure("ACP response", "error code absent"))?;
-            Err(protocol_error(code, error))
+            let (err, meta) = protocol_error(code, error);
+            (Err(err), Some(meta))
         }
         _ => {
             return Err(failure(
@@ -154,7 +224,11 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
             ));
         }
     };
-    Ok(Envelope::Response { id, outcome })
+    Ok(Envelope::Response {
+        id,
+        outcome,
+        error_meta,
+    })
 }
 
 pub(super) const AUTH_REQUIRED_CODE: i64 = -32000;
@@ -178,9 +252,12 @@ pub(super) fn is_protocol_error(err: &se_types::SeError, code: i64) -> bool {
         .contains(&format!("agent returned protocol error {code};"))
 }
 
-fn protocol_error(code: i64, error: &Value) -> se_types::SeError {
+const MAX_RETRY_AFTER_SECS: u64 = 30 * 86_400;
+
+fn protocol_error(code: i64, error: &Value) -> (se_types::SeError, RpcErrorMeta) {
     // An agent can echo credentials from a rejected MCP request in its
-    // message/data. Classify into a fixed category; never copy raw text.
+    // message/data. Classify into a fixed category and extract only validated
+    // numeric/timestamp limit timing; never copy raw text.
     let mut category = crate::harness::failure_class::classify_rpc_error(
         code,
         error.get("message").and_then(Value::as_str),
@@ -191,18 +268,300 @@ fn protocol_error(code: i64, error: &Value) -> se_types::SeError {
     {
         category = crate::harness::failure_class::FailureCategory::Authentication;
     }
+    let (retry_after_secs, reset_at) = extract_limit_timing(error);
+    let timing = format_timing_note(retry_after_secs, reset_at.as_deref());
     let summary = category.summary();
     let mut err = failure(
         "ACP operation",
         format!(
-            "{summary} (agent returned protocol error {code}; original request is not replayed)"
+            "{summary}{timing} (agent returned protocol error {code}; original request is not replayed)"
         ),
     );
     err.body = err.body.with_remedy(se_types::Remedy {
         text: category.next_step("ACP"),
         command: Some(se_types::Cmd::Manual),
     });
-    err
+    (
+        err,
+        RpcErrorMeta {
+            category,
+            retry_after_secs,
+            reset_at,
+        },
+    )
+}
+
+pub(crate) fn format_timing_note(retry_after_secs: Option<u64>, reset_at: Option<&str>) -> String {
+    match (retry_after_secs, reset_at) {
+        (Some(s), Some(r)) => format!(" (retry after {s}s; resets at {r})"),
+        (Some(s), None) => format!(" (retry after {s}s)"),
+        (None, Some(r)) => format!(" (resets at {r})"),
+        (None, None) => String::new(),
+    }
+}
+
+fn extract_limit_timing(error: &Value) -> (Option<u64>, Option<String>) {
+    let data = error.get("data");
+    let (mut retry, mut reset) = (None, None);
+    for map in [data, data.and_then(|d| d.get("error"))]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+    {
+        for (k, v) in map {
+            if retry.is_none() {
+                retry = match k.as_str() {
+                    "retry_after"
+                    | "retryAfter"
+                    | "retry_after_seconds"
+                    | "retryAfterSeconds"
+                    | "retry-after"
+                    | "retry_after_s" => parse_dur(v, false),
+                    "retry_after_ms" | "retryAfterMs" | "retryAfterMillis" => parse_dur(v, true),
+                    _ => None,
+                };
+            }
+            if reset.is_none()
+                && matches!(
+                    k.as_str(),
+                    "reset_at"
+                        | "resetAt"
+                        | "resets_at"
+                        | "resetsAt"
+                        | "retry_at"
+                        | "retryAt"
+                        | "rate_limit_reset"
+                )
+            {
+                reset = parse_reset(v);
+            }
+        }
+    }
+    if retry.is_none() {
+        retry = [error.get("message"), data.and_then(|d| d.get("message"))]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(parse_retry_from_message);
+    }
+    (retry, reset)
+}
+
+fn parse_dur(v: &Value, is_ms: bool) -> Option<u64> {
+    let raw = if let Some(n) = v.as_u64() {
+        n
+    } else if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+        f.ceil() as u64
+    } else {
+        let s = v.as_str()?.trim();
+        if let Some(ms) = s.strip_suffix("ms") {
+            return ms
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|n| n.div_ceil(1000).min(MAX_RETRY_AFTER_SECS));
+        }
+        s.strip_suffix('s')
+            .unwrap_or(s)
+            .trim()
+            .parse::<u64>()
+            .ok()?
+    };
+    Some((if is_ms { raw.div_ceil(1000) } else { raw }).min(MAX_RETRY_AFTER_SECS))
+}
+
+fn parse_reset(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str().map(str::trim) {
+        return is_valid_rfc3339(s).then(|| s.to_owned());
+    }
+    let n = v.as_u64()?;
+    let micros = match n {
+        1_577_836_800..=4_102_444_800 => i64::try_from(n.checked_mul(1_000_000)?).ok()?,
+        1_577_836_800_000..=4_102_444_800_000 => i64::try_from(n.checked_mul(1_000)?).ok()?,
+        _ => return None,
+    };
+    se_types::format_timestamp(micros).ok()
+}
+
+fn is_valid_rfc3339(s: &str) -> bool {
+    let b = s.as_bytes();
+    if !(20..=35).contains(&b.len()) || !b.is_ascii() {
+        return false;
+    }
+    let tpl = b"DDDD-DD-DDTDD:DD:DD";
+    if !b[..19].iter().zip(tpl).all(|(&c, &t)| match t {
+        b'D' => c.is_ascii_digit(),
+        b'T' => matches!(c, b'T' | b't'),
+        x => c == x,
+    }) {
+        return false;
+    }
+    let ok = [
+        (5, 1, 12),
+        (8, 1, 31),
+        (11, 0, 23),
+        (14, 0, 59),
+        (17, 0, 60),
+    ]
+    .iter()
+    .all(|&(i, lo, hi)| {
+        s.get(i..i + 2)
+            .and_then(|p| p.parse::<u8>().ok())
+            .is_some_and(|v| (lo..=hi).contains(&v))
+    });
+    if !ok {
+        return false;
+    }
+    let mut i = 19;
+    if b.get(i) == Some(&b'.') {
+        let start = i + 1;
+        i = start + b[start..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if i == start || i - start > 9 {
+            return false;
+        }
+    }
+    matches!(b.get(i..), Some([b'Z' | b'z']))
+        || matches!(b.get(i..), Some([b'+' | b'-', h1, h2, b':', m1, m2]) if [h1, h2, m1, m2].iter().all(|c| c.is_ascii_digit()))
+}
+
+fn parse_retry_from_message(text: &str) -> Option<u64> {
+    let mut end = text.len().min(512);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lower = text[..end].to_ascii_lowercase();
+    for pat in [
+        "retry after ",
+        "retry-after:",
+        "retry-after ",
+        "retry_after=",
+        "retry_after:",
+        "retry in ",
+        "try again in ",
+        "wait ",
+    ] {
+        let Some(pos) = lower.find(pat) else { continue };
+        let rest = lower[pos + pat.len()..].trim_start();
+        let n_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let Ok(n) = rest[..n_len].parse::<u64>() else {
+            continue;
+        };
+        let u = rest[n_len..].trim_start();
+        let secs = if u.starts_with("ms") || u.starts_with("millis") {
+            n.div_ceil(1000)
+        } else if u.starts_with("min")
+            || u.strip_prefix('m')
+                .is_some_and(|r| r.is_empty() || !r.as_bytes()[0].is_ascii_alphabetic())
+        {
+            n.saturating_mul(60)
+        } else {
+            n
+        };
+        return Some(secs.min(MAX_RETRY_AFTER_SECS));
+    }
+    None
+}
+
+pub(super) fn format_helper_note(
+    helper_id: &str,
+    kind: &str,
+    update: &Value,
+    max: usize,
+) -> String {
+    let head = format!(
+        "[helper:{}] {}",
+        se_types::terminal::line(helper_id),
+        se_types::terminal::line(kind)
+    );
+    let detail = match kind {
+        "agent_message_chunk" | "user_message_chunk" | "agent_thought_chunk" => update
+            .pointer("/content/text")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        "tool_call" | "tool_call_update" => {
+            let id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+            let label = update
+                .get("title")
+                .or_else(|| update.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Some(
+                format!("tool={id} status={status} {label}")
+                    .trim()
+                    .to_owned(),
+            )
+        }
+        _ => serde_json::to_string(update).ok(),
+    };
+    let raw = match detail.filter(|d| !d.is_empty()) {
+        Some(d) => format!("{head}: {d}"),
+        None => head,
+    };
+    se_types::terminal::preview_line(&raw, max, "...")
+}
+
+#[derive(Default)]
+pub(super) enum EchoState {
+    #[default]
+    None,
+    Matching(usize),
+    Diverged {
+        preview: String,
+        total: usize,
+    },
+}
+impl EchoState {
+    pub(super) fn observe(&mut self, input: &str, chunk: &str) {
+        let prefix = match self {
+            Self::None if input.starts_with(chunk) => return *self = Self::Matching(chunk.len()),
+            Self::Matching(m) if input.get(*m..).is_some_and(|r| r.starts_with(chunk)) => {
+                return *m += chunk.len();
+            }
+            Self::Diverged { preview, total } => {
+                *total = total.saturating_add(chunk.len());
+                if preview.len() < 1024 {
+                    *preview =
+                        se_types::terminal::preview_line(&format!("{preview}{chunk}"), 1024, "...");
+                }
+                return;
+            }
+            Self::Matching(m) => input.get(..*m).unwrap_or_default(),
+            Self::None => "",
+        };
+        *self = Self::Diverged {
+            preview: se_types::terminal::preview_line(&format!("{prefix}{chunk}"), 1024, "..."),
+            total: prefix.len().saturating_add(chunk.len()),
+        };
+    }
+    pub(super) fn divergence_note(&self, input: &str) -> Option<super::turn::TurnNote> {
+        let text = match self {
+            Self::None => return None,
+            Self::Matching(n) if *n == input.len() => return None,
+            Self::Matching(n) => format!(
+                "Agent echoed a partial prompt ({n} of {} bytes); original input preserved: {}",
+                input.len(),
+                se_types::terminal::preview_line(input.get(..*n).unwrap_or_default(), 1024, "...")
+            ),
+            Self::Diverged { preview, total } => format!(
+                "Agent echoed a modified prompt ({total} bytes); original input preserved: {preview}"
+            ),
+        };
+        Some(super::turn::TurnNote {
+            kind: super::turn::TurnNoteKind::EchoDivergence,
+            text,
+        })
+    }
+    pub(super) fn snapshot(&self, input: &str) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::Matching(n) => input.get(..*n).unwrap_or_default().to_owned(),
+            Self::Diverged { preview, .. } => preview.clone(),
+        }
+    }
 }
 
 #[cfg(test)]

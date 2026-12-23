@@ -17,6 +17,7 @@ use super::{
     },
     turn::{ActiveProgress, CapturedMessage, CompletedTurn, Turn, text},
     valid_id,
+    wire::PromptErrorState,
 };
 use crate::CallContext;
 use replay::{ExpectedTurn, append, normalize_expected, same_history};
@@ -24,7 +25,7 @@ use se_types::{ErrorBody, Result, SeError};
 use serde_json::{Value, json};
 pub use setup::{OpenAuth, OpenRequest};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -61,6 +62,8 @@ pub struct Observation {
     pub current_mode: Option<String>,
     pub permissions: Vec<PermissionView>,
     pub completed: Vec<u64>,
+    pub autonomous_pending: bool,
+    pub last_prompt_error: Option<PromptErrorState>,
     pub provisional_text: Option<super::turn::ProvisionalText>,
     pub failure: Option<ErrorBody>,
     pub processed: u64,
@@ -152,7 +155,11 @@ struct State {
     replay: Vec<CapturedMessage>,
     replay_bytes: usize,
     active: Option<Turn>,
+    autonomous: Option<Turn>,
+    next_autonomous: u64,
     completed: Vec<CompletedTurn>,
+    last_prompt_error: Option<PromptErrorState>,
+    prompt_errors: VecDeque<PromptErrorState>,
     used_keys: BTreeSet<String>,
     permissions: BTreeMap<u64, Permission>,
     next_permission: u64,
@@ -162,79 +169,38 @@ struct State {
     failure: Option<ErrorBody>,
 }
 impl State {
-    fn is_hermes_agent(&self) -> bool {
-        self.auth_methods.iter().any(|id| id == "hermes-setup")
-            || self.agent_name.as_deref().is_some_and(|name| {
-                name.eq_ignore_ascii_case("hermes") || name.eq_ignore_ascii_case("hermes-acp")
-            })
-    }
-    fn is_copilot_agent(&self) -> bool {
-        match self.configured_manual {
-            Some(ManualApprovalKind::CopilotAllowAll) => true,
-            Some(_) => false,
-            None => {
-                self.auth_methods.iter().any(|id| id == "copilot-login")
-                    || self
-                        .agent_name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("copilot"))
-            }
+    fn ensure_autonomous(&mut self) -> Result<&mut Turn> {
+        if self.autonomous.is_none() {
+            self.next_autonomous = self
+                .next_autonomous
+                .checked_add(1)
+                .ok_or_else(|| failure("ACP capture", "autonomous turn space exhausted"))?;
+            self.autonomous = Some(Turn::new_autonomous(self.next_autonomous));
         }
+        self.autonomous
+            .as_mut()
+            .ok_or_else(|| failure("ACP capture", "autonomous turn absent"))
     }
-    fn is_cline_agent(&self) -> bool {
-        match self.configured_manual {
-            Some(ManualApprovalKind::ClineAutoApprove) => true,
-            Some(_) => false,
-            None => {
-                self.auth_methods
-                    .iter()
-                    .any(|id| id == "cline" || id == "cline-pass")
-                    || self
-                        .agent_name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("cline"))
-            }
+    pub(super) fn retire_prompt_error(&mut self, record: PromptErrorState) {
+        self.active = None;
+        self.permissions.retain(|_, p| p.view.response_uncertain);
+        self.cancelling = Cancellation::None;
+        self.phase_started = Some(std::time::Instant::now());
+        self.last_prompt_error = Some(record.clone());
+        if self.prompt_errors.len() >= 16 {
+            let _ = self.prompt_errors.pop_front();
         }
+        self.prompt_errors.push_back(record);
     }
-    fn is_amp_agent(&self) -> bool {
-        match self.configured_manual {
-            Some(ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly) => true,
-            Some(_) => false,
-            None => self
-                .agent_name
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case("amp-acp")),
+    fn flush_autonomous_into_completed(&mut self) -> Option<u64> {
+        let turn = self.autonomous.take()?;
+        if !turn.has_items() {
+            return None;
         }
-    }
-    fn server_match_mode(&self) -> crate::acp::permission::ServerMatchMode {
-        if self.is_copilot_agent() {
-            crate::acp::permission::ServerMatchMode::CopilotOpeningOnly
-        } else if self.configured_antigravity && self.configured_manual.is_none() {
-            crate::acp::permission::ServerMatchMode::AntigravityDispatcherSuffix
-        } else {
-            crate::acp::permission::ServerMatchMode::Exact
-        }
-    }
-    fn manual_approval_kind(&self) -> Option<ManualApprovalKind> {
-        let detected = if let Some(kind) = self.configured_manual {
-            Some(kind)
-        } else if self.is_copilot_agent() {
-            Some(ManualApprovalKind::CopilotAllowAll)
-        } else if self.is_cline_agent() {
-            Some(ManualApprovalKind::ClineAutoApprove)
-        } else if self.is_amp_agent() {
-            Some(ManualApprovalKind::AmpLocalDefault)
-        } else {
-            None
-        };
-        match (self.allow_permission_bypass, detected) {
-            (
-                true,
-                Some(ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly),
-            ) => Some(ManualApprovalKind::AmpLocalOnly),
-            (true, _) => None,
-            (false, kind) => kind,
-        }
+        let completed = turn.seal_autonomous();
+        let id = completed.request;
+        self.completed.push(completed);
+        Some(id)
     }
 }
 impl Session {
@@ -310,23 +276,20 @@ impl Session {
         ready(&state)?;
         Ok(state.auth_methods.clone())
     }
-    pub fn mark_configured_copilot(&self) -> Result<()> {
+    fn set_configured_manual(&self, kind: ManualApprovalKind) -> Result<()> {
         let mut state = self.lock()?;
         ready(&state)?;
-        state.configured_manual = Some(ManualApprovalKind::CopilotAllowAll);
+        state.configured_manual = Some(kind);
         Ok(())
+    }
+    pub fn mark_configured_copilot(&self) -> Result<()> {
+        self.set_configured_manual(ManualApprovalKind::CopilotAllowAll)
     }
     pub fn mark_configured_cline(&self) -> Result<()> {
-        let mut state = self.lock()?;
-        ready(&state)?;
-        state.configured_manual = Some(ManualApprovalKind::ClineAutoApprove);
-        Ok(())
+        self.set_configured_manual(ManualApprovalKind::ClineAutoApprove)
     }
     pub fn mark_configured_amp(&self) -> Result<()> {
-        let mut state = self.lock()?;
-        ready(&state)?;
-        state.configured_manual = Some(ManualApprovalKind::AmpLocalDefault);
-        Ok(())
+        self.set_configured_manual(ManualApprovalKind::AmpLocalDefault)
     }
     pub fn mark_configured_antigravity(&self) -> Result<()> {
         let mut state = self.lock()?;
@@ -344,17 +307,10 @@ impl Session {
 
     /// The latest `usage_update`, without copying the rest of the observation.
     pub fn context(&self) -> Result<Option<crate::harness::context_usage::ContextUsage>> {
-        Ok(self
-            .state
-            .lock()
-            .map_err(|_| failure("ACP session", "poisoned state"))?
-            .context)
+        Ok(self.lock()?.context)
     }
     pub fn observe(&self) -> Result<Observation> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| failure("ACP session", "poisoned state"))?;
+        let state = self.lock()?;
         let transport = self.connection.diagnostics()?;
         Ok(Observation {
             policy_notice: self.policy.notice(),
@@ -370,6 +326,8 @@ impl Session {
             current_mode: state.current_mode.clone(),
             permissions: state.permissions.values().map(|v| v.view.clone()).collect(),
             completed: state.completed.iter().map(|v| v.request).collect(),
+            autonomous_pending: state.autonomous.as_ref().is_some_and(Turn::has_items),
+            last_prompt_error: state.last_prompt_error.clone(),
             provisional_text: state.active.as_ref().map(Turn::preview),
             failure: state.failure.clone().or(transport.failure),
             processed: state.processed,
@@ -377,9 +335,13 @@ impl Session {
     }
     pub async fn initialize(&self, cx: CallContext) -> Result<()> {
         let until = super::connection::until(&cx)?;
-        let _input = tokio::time::timeout_at(until, self.input.lock())
-            .await
-            .map_err(|_| failure("ACP input queue", "original admission deadline expired"))?;
+        let _input = self
+            .lock_input(
+                until,
+                "ACP input queue",
+                "original admission deadline expired",
+            )
+            .await?;
         {
             let mut state = self.lock()?;
             ready(&state)?;
@@ -428,10 +390,8 @@ impl Session {
         cx: CallContext,
     ) -> std::result::Result<u64, OfferFailure> {
         let until = super::connection::until(&cx)?;
-        let _input = tokio::time::timeout_at(until, self.input.lock())
-            .await
-            .map_err(|_| failure("ACP input queue", "The admission wait expired before writing. Inspect status, let the current input settle, then retry this retained offer."))?;
-        let (id, prior_phase) = {
+        let _input = self.lock_input(until, "ACP input queue", "The admission wait expired before writing. Inspect status, let the current input settle, then retry this retained offer.").await?;
+        let (id, prior_phase, flushed) = {
             let mut state = self.lock()?;
             ready(&state)?;
             if state.active.is_some()
@@ -459,14 +419,19 @@ impl Session {
                 .map(str::to_owned)
                 .ok_or_else(|| failure("ACP input", "No loaded conversation exists. Launch the agent and wait for readiness before offering this input."))?;
             let turn = Turn::new(key.clone(), text.clone())?;
+            let flushed = state.flush_autonomous_into_completed().is_some();
             let prior_phase = state.phase_started;
             state.used_keys.insert(key.clone());
             state.active = Some(turn);
             state.phase_started = Some(std::time::Instant::now());
             state.permission_refusal = None;
+            state.last_prompt_error = None;
             state.cancelling = Cancellation::None;
-            (id, prior_phase)
+            (id, prior_phase, flushed)
         };
+        if flushed {
+            self.notify_owner();
+        }
         self.signal();
         // Publish intent before stdio; only a witnessed zero-byte outcome can
         // release it. Dropped caller waits leave that intent intact.
@@ -514,9 +479,9 @@ impl Session {
     }
     pub async fn cancel(&self, cx: CallContext) -> Result<()> {
         let until = super::connection::until(&cx)?;
-        let _input = tokio::time::timeout_at(until, self.input.lock())
-            .await
-            .map_err(|_| failure("ACP cancellation", "input queue remains owned"))?;
+        let _input = self
+            .lock_input(until, "ACP cancellation", "input queue remains owned")
+            .await?;
         let (conversation, requests) = {
             let mut state = self.lock()?;
             if state.active.is_none() {
@@ -584,12 +549,30 @@ impl Session {
             .and_then(|turn| turn.active_progress(from_order)))
     }
     pub fn completed(&self, request: u64) -> Result<CompletedTurn> {
-        self.lock()?
-            .completed
+        let state = self.lock()?;
+        if let Some(turn) = state.completed.iter().find(|v| v.request == request) {
+            return Ok(turn.clone());
+        }
+        if let Some(err) = state.prompt_errors.iter().find(|e| e.request == request) {
+            return Err(SeError::from(err.error.clone()));
+        }
+        Err(failure("ACP capture", "original completed turn is absent"))
+    }
+    pub fn prompt_error(&self, request: u64) -> Result<Option<PromptErrorState>> {
+        Ok(self
+            .lock()?
+            .prompt_errors
             .iter()
-            .find(|v| v.request == request)
-            .cloned()
-            .ok_or_else(|| failure("ACP capture", "original completed turn is absent"))
+            .find(|e| e.request == request)
+            .cloned())
+    }
+    pub fn flush_autonomous(&self) -> Result<Option<u64>> {
+        let flushed = self.lock()?.flush_autonomous_into_completed();
+        if flushed.is_some() {
+            self.notify_owner();
+            self.signal();
+        }
+        Ok(flushed)
     }
     /// Called after outside canonical readback, never merely after a write.
     pub fn acknowledge(&self, request: u64) -> Result<()> {
@@ -636,6 +619,7 @@ impl Session {
             let observation = self.connection.diagnostics()?;
             if observation.stdout_terminal {
                 self.synchronize(until).await?;
+                self.flush_autonomous()?;
                 if !observation.stdout_complete {
                     let incomplete = "stdout did not reach a complete protocol EOF";
                     return self.fail(failure("ACP capture", incomplete).body);
@@ -706,6 +690,7 @@ impl Session {
     ) -> Result<()> {
         self.connection.close(remaining(&cx, until)?).await?;
         self.synchronize(until).await?;
+        self.flush_autonomous()?;
         self.closing.store(true, Ordering::Release);
         self.signal();
         let mut pump = tokio::time::timeout_at(until, self.pump.lock())
@@ -732,6 +717,16 @@ impl Session {
                 .map_err(|_| failure("ACP updates", "queued updates remain unprocessed"))?
                 .map_err(|_| failure("ACP updates", "observer closed"))?;
         }
+    }
+    async fn lock_input(
+        &self,
+        until: tokio::time::Instant,
+        subject: &str,
+        msg: &str,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::time::timeout_at(until, self.input.lock())
+            .await
+            .map_err(|_| failure(subject, msg))
     }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>> {
         self.state

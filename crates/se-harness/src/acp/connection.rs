@@ -41,6 +41,7 @@ pub enum Message {
         id: u64,
         method: &'static str,
         outcome: Result<Value>,
+        error_meta: Option<wire::RpcErrorMeta>,
     },
 }
 struct Pending {
@@ -161,10 +162,7 @@ impl Connection {
         let bytes = request_frame(id, method, params)?;
         let (reply, response) = oneshot::channel();
         {
-            let mut pending = self
-                .pending
-                .lock()
-                .map_err(|_| failure("ACP requests", "poisoned state"))?;
+            let mut pending = self.pending_lock()?;
             if pending.len() >= 64 {
                 return Err(failure(
                     "ACP requests",
@@ -177,10 +175,7 @@ impl Connection {
         }
         if let Err(offer_error) = self.send_tracked(bytes, until).await {
             if offer_error.completed_bytes == Some(0) {
-                self.pending
-                    .lock()
-                    .map_err(|_| failure("ACP requests", "poisoned state"))?
-                    .remove(&id);
+                self.pending_lock()?.remove(&id);
             }
             return Err(offer_error);
         }
@@ -241,14 +236,14 @@ impl Connection {
         .await
     }
 
+    fn pending_lock(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<u64, Pending>>> {
+        self.pending
+            .lock()
+            .map_err(|_| failure("ACP requests", "poisoned state"))
+    }
     fn fail(&self, error: ErrorBody) -> Result<()> {
         self.transport.record_failure(error.clone())?;
-        let pending = std::mem::take(
-            &mut *self
-                .pending
-                .lock()
-                .map_err(|_| failure("ACP requests", "poisoned state"))?,
-        );
+        let pending = std::mem::take(&mut *self.pending_lock()?);
         for (_, pending) in pending {
             let _ = pending.reply.send(Err(SeError::from(error.clone())));
         }
@@ -285,12 +280,7 @@ impl Connection {
                     return Err(SeError::from(error));
                 }
                 self.transport.mark_stdout_complete()?;
-                if !self
-                    .pending
-                    .lock()
-                    .map_err(|_| failure("ACP requests", "poisoned state"))?
-                    .is_empty()
-                {
+                if !self.pending_lock()?.is_empty() {
                     self.transport.mark_unsettled_eof();
                     if let Some(category) = self.transport.stderr_failure_category() {
                         let mut err = failure(
@@ -327,19 +317,21 @@ impl Connection {
                 )
         );
         let event = match frame {
-            Envelope::Response { id, mut outcome } => {
-                let original = self
-                    .pending
-                    .lock()
-                    .map_err(|_| failure("ACP requests", "poisoned state"))?
-                    .remove(&id)
-                    .ok_or_else(|| {
-                        failure("ACP response", "unknown or duplicate request identity")
-                    })?;
+            Envelope::Response {
+                id,
+                mut outcome,
+                mut error_meta,
+            } => {
+                let original = self.pending_lock()?.remove(&id).ok_or_else(|| {
+                    failure("ACP response", "unknown or duplicate request identity")
+                })?;
                 if let Err(err) = &outcome
-                    && let Some(upgraded) = self.upgrade_error_from_stderr(err)
+                    && let Some((upgraded, cat)) = self.upgrade_error_from_stderr(err)
                 {
                     outcome = Err(upgraded);
+                    if let Some(meta) = error_meta.as_mut() {
+                        meta.category = cat;
+                    }
                 }
                 let copied = match &outcome {
                     Ok(value) => Ok(value.clone()),
@@ -350,6 +342,7 @@ impl Connection {
                     id,
                     method: original.method,
                     outcome,
+                    error_meta,
                 }
             }
             Envelope::Request { id, method, params } => Message::Request { id, method, params },
@@ -377,7 +370,10 @@ impl Connection {
         Ok(())
     }
 
-    fn upgrade_error_from_stderr(&self, err: &SeError) -> Option<SeError> {
+    fn upgrade_error_from_stderr(
+        &self,
+        err: &SeError,
+    ) -> Option<(SeError, crate::harness::failure_class::FailureCategory)> {
         use crate::harness::failure_class::{FailureCategory, classify_error_body};
         if !wire::is_protocol_error(err, -32603)
             || !matches!(
@@ -399,7 +395,7 @@ impl Connection {
             text: category.next_step("ACP"),
             command: Some(se_types::Cmd::Manual),
         });
-        Some(upgraded)
+        Some((upgraded, category))
     }
 
     /// Close provider stdin after accepted writes settle; native stop retains

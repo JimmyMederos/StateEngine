@@ -54,6 +54,8 @@ impl Binding {
             "cancelling"
         } else if observed.active_input.is_some() {
             "working"
+        } else if let Some(pe) = observed.last_prompt_error.as_ref() {
+            pe.category.as_str()
         } else {
             "idle"
         };
@@ -72,6 +74,17 @@ impl Binding {
             .map(|cat| se_core::ops::AcpStderrWarning {
                 category: cat.activity_label().into(),
                 summary: format!("{} — {}", cat.summary(), cat.next_step("ACP")),
+            })
+            .or_else(|| {
+                observed
+                    .failure
+                    .is_none()
+                    .then_some(observed.last_prompt_error.as_ref())
+                    .flatten()
+                    .map(|pe| se_core::ops::AcpStderrWarning {
+                        category: pe.category.clone(),
+                        summary: pe.diagnostic_summary(),
+                    })
             });
         Ok(se_core::ops::AcpRuntimeView {
             activity: activity.into(),

@@ -470,3 +470,85 @@ pub(super) fn apply_open_modes(state: &mut State, result: &Value) -> Result<()> 
     };
     Ok(())
 }
+
+impl State {
+    pub(super) fn matches_agent(&self, auth: &[&str], names: &[&str]) -> bool {
+        self.auth_methods
+            .iter()
+            .any(|id| auth.contains(&id.as_str()))
+            || self
+                .agent_name
+                .as_deref()
+                .is_some_and(|n| names.iter().any(|want| n.eq_ignore_ascii_case(want)))
+    }
+    pub(super) fn matches_manual(
+        &self,
+        is_kind: impl Fn(ManualApprovalKind) -> bool,
+        auth: &[&str],
+        names: &[&str],
+    ) -> bool {
+        match self.configured_manual {
+            Some(k) => is_kind(k),
+            None => self.matches_agent(auth, names),
+        }
+    }
+    fn is_hermes_agent(&self) -> bool {
+        self.matches_agent(&["hermes-setup"], &["hermes", "hermes-acp"])
+    }
+    pub(super) fn is_copilot_agent(&self) -> bool {
+        self.matches_manual(
+            |k| k == ManualApprovalKind::CopilotAllowAll,
+            &["copilot-login"],
+            &["copilot"],
+        )
+    }
+    pub(super) fn is_cline_agent(&self) -> bool {
+        self.matches_manual(
+            |k| k == ManualApprovalKind::ClineAutoApprove,
+            &["cline", "cline-pass"],
+            &["cline"],
+        )
+    }
+    pub(super) fn is_amp_agent(&self) -> bool {
+        self.matches_manual(
+            |k| {
+                matches!(
+                    k,
+                    ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly
+                )
+            },
+            &[],
+            &["amp-acp"],
+        )
+    }
+    pub(super) fn server_match_mode(&self) -> crate::acp::permission::ServerMatchMode {
+        if self.is_copilot_agent() {
+            crate::acp::permission::ServerMatchMode::CopilotOpeningOnly
+        } else if self.configured_antigravity && self.configured_manual.is_none() {
+            crate::acp::permission::ServerMatchMode::AntigravityDispatcherSuffix
+        } else {
+            crate::acp::permission::ServerMatchMode::Exact
+        }
+    }
+    pub(super) fn manual_approval_kind(&self) -> Option<ManualApprovalKind> {
+        let detected = if let Some(kind) = self.configured_manual {
+            Some(kind)
+        } else if self.is_copilot_agent() {
+            Some(ManualApprovalKind::CopilotAllowAll)
+        } else if self.is_cline_agent() {
+            Some(ManualApprovalKind::ClineAutoApprove)
+        } else if self.is_amp_agent() {
+            Some(ManualApprovalKind::AmpLocalDefault)
+        } else {
+            None
+        };
+        match (self.allow_permission_bypass, detected) {
+            (
+                true,
+                Some(ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly),
+            ) => Some(ManualApprovalKind::AmpLocalOnly),
+            (true, _) => None,
+            (false, kind) => kind,
+        }
+    }
+}
