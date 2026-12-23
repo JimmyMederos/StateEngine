@@ -2,6 +2,7 @@
 //! function around a line once per run of lines in it, and what no longer
 //! fits still keeps its line numbers.
 use super::{escape, pointer::freshness};
+use crate::query::leftovers::declares;
 use se_types::code::*;
 use std::fmt::Write as _;
 
@@ -37,10 +38,7 @@ impl<'a> Row<'a> {
                 let before = self.text.get(..at).unwrap_or_default();
                 let after = self.text.get(at + name.len()..).unwrap_or_default();
                 let word = |c: char| c.is_alphanumeric() || c == '_';
-                let declared = before.ends_with(' ') && {
-                    let word = before.split_whitespace().next_back().unwrap_or_default();
-                    DECLARES.contains(&word)
-                };
+                let declared = declares(before, after.trim_start());
                 let assigned = before.trim().is_empty()
                     && after.trim_start().starts_with([':', '='])
                     && !after.trim_start().starts_with("==");
@@ -49,22 +47,6 @@ impl<'a> Row<'a> {
         })
     }
 }
-
-/// Words that a declared name follows.
-const DECLARES: [&str; 12] = [
-    "fn",
-    "def",
-    "function",
-    "func",
-    "fun",
-    "class",
-    "struct",
-    "enum",
-    "interface",
-    "trait",
-    "const",
-    "static",
-];
 
 impl Note<'_> {
     fn text(self) -> String {

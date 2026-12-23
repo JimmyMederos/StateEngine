@@ -86,7 +86,10 @@ fn after_edit(live: &LiveRoot) -> Outcome<(DiffScope, String)> {
         let viewer = AtlasPrincipal::Guest;
         Ok(execute(live.root()?, &read, &DenyAllRecords, &viewer)?)
     };
-    let AnyOutput::AtlasImpact(found) = ask("json")? else {
+    let output = ask("json")?;
+    // A changed name is an answer, whatever else the diff reaches.
+    assert_eq!(output.atlas_exit(false), Some(0), "{output:?}");
+    let AnyOutput::AtlasImpact(found) = output else {
         return Err("not an impact answer".into());
     };
     let scope = found.value.diff.ok_or("no diff scope")?;
@@ -148,7 +151,7 @@ fn a_rename_lists_every_leftover_until_none_is_left() -> TestResult {
     let (scope, text) = after_edit(&live)?;
     let name = only(&scope)?;
     assert!(name.uses.is_empty() && name.complete, "{name:?}");
-    let said = "renamed, no uses of the old name left: exact_host → host_matches\n";
+    let said = "renamed, no uses of the old name left: exact_host → host_matches (src/guard.rs)\n";
     assert!(text.contains(said), "{text}");
     live.stop(STOP_TIMEOUT)
 }

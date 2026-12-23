@@ -4,7 +4,8 @@
 use super::{
     AtlasResult, Surface, footer,
     names::names,
-    pages::{View, age, fit_view, impact_page, impact_rows},
+    pages::{age, fit_view, impact_page, impact_rows},
+    reach::View,
 };
 use crate::index::store::now_unix_ms;
 use se_types::{Read, code::*, terminal::preview_line};
@@ -41,14 +42,14 @@ fn head_room(max: usize, scope: &DiffScope) -> usize {
 }
 
 /// What the diff changed, then each name it changed with its remaining uses.
-fn head(scope: &DiffScope, base: Option<String>, max: usize) -> String {
+fn head(scope: &DiffScope, base: Option<String>, max: usize, surface: Surface) -> String {
     let (room, counts) = if scope.names.is_empty() {
         (max, max)
     } else {
         (max / 4, max / 2)
     };
     let mut out = diff_scope(scope, base, room, counts);
-    let names = names(scope, max.saturating_sub(out.len()));
+    let names = names(scope, max.saturating_sub(out.len()), surface);
     out.push_str(&names);
     out
 }
@@ -57,10 +58,10 @@ fn head(scope: &DiffScope, base: Option<String>, max: usize) -> String {
 /// listed under a changed name are not listed again.
 fn view(scope: &DiffScope) -> View<'_> {
     let uses = scope.names.iter().flat_map(|name| &name.uses);
+    let code = uses.filter(|one| one.place == UsePlace::Code);
     View {
         targeted: !scope.paths.is_empty() && scope.changed_tests.is_empty(),
-        brief: true,
-        listed: uses.map(|one| one.path.as_str()).collect(),
+        listed: code.map(|one| one.path.as_str()).collect(),
     }
 }
 
@@ -79,11 +80,11 @@ pub fn fit_report(
     let taken = diff.map_or(0, |scope| {
         // The CLI's hint is the longer spelling, so this fits either surface.
         let base = worktree_base(answer, scope, Surface::Cli);
-        head(scope, base, head_room(max, scope)).len()
+        head(scope, base, head_room(max, scope), Surface::Cli).len()
     });
     let found = rows(answer);
-    let view = diff.map_or_else(View::target, view);
-    fit_view(answer, max.saturating_sub(taken), &view);
+    let view = diff.map(view);
+    fit_view(answer, max.saturating_sub(taken), view.as_ref());
     if rows(answer) < found
         && let Some(co_changed) = co_changed
     {
@@ -100,12 +101,12 @@ pub fn impact_report(
     max: usize,
     surface: Surface,
 ) -> AtlasResult<String> {
-    let view = beside.diff.map_or_else(View::target, view);
-    let mut body = impact_page(answer, max, surface, &view)?;
+    let view = beside.diff.map(view);
+    let mut body = impact_page(answer, max, surface, view.as_ref())?;
     let room = max.saturating_sub(body.len());
     let head = beside.diff.map_or_else(String::new, |scope| {
         let base = worktree_base(answer, scope, surface);
-        head(scope, base, room.min(head_room(max, scope)))
+        head(scope, base, room.min(head_room(max, scope)), surface)
     });
     if let Some(found) = beside.co_changed {
         let section = co_changed(found, room.saturating_sub(head.len()));

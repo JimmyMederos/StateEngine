@@ -2,6 +2,7 @@
 //! it, then the tests that only reach it, and one count for everything
 //! further off. A file listed by its lines is never listed again by name.
 use super::pages::{SAME_NAME, available, covered, record, row, whole};
+use super::reach::{NEAR, Tests, hops};
 use super::rows::{Limits, Row, count, list};
 use super::*;
 use crate::index::extract::covers::is_test_path;
@@ -29,11 +30,6 @@ const LOOSE_USES: Limits = Limits {
 };
 /// Files listed by name alone in one block.
 const FILES: usize = 8;
-/// Tests that only reach the target through other code: enough to run when
-/// none names it, a hint when some do.
-const FAR_TESTS: usize = 4;
-/// Steps from the target past which a file is a guess.
-const NEAR: usize = 1;
 
 /// The parts of an inspect answer this block reads.
 pub(super) struct Uses<'a> {
@@ -216,18 +212,23 @@ impl<'a> Lines<'a> {
         seen: &BTreeSet<&str>,
         shrink: u32,
     ) {
-        let hops = |test: &Dependent| test.hops.len() + test.file_hops.len();
-        let path = |test: &Dependent| escape(test.pointer.path.as_str());
-        let (inline, others): (Vec<_>, Vec<_>) =
-            impact.tests.iter().partition(|test| hops(test) == 0);
-        let others: Vec<_> = others
-            .into_iter()
-            .filter(|test| !seen.contains(test.pointer.path.as_str()))
-            .collect();
-        let (near, far): (Vec<_>, Vec<_>) = others
-            .into_iter()
-            .partition(|test| !self.all && hops(test) <= NEAR && !test.has_name_only_hop());
-        if self.tests.is_empty() && inline.is_empty() && near.is_empty() && far.is_empty() {
+        let mut tests = Tests::default();
+        for test in &impact.tests {
+            if hops(test) == 0 {
+                tests.inline.push(test);
+            } else if !seen.contains(test.pointer.path.as_str()) {
+                // Every line that uses the target was read, and this file
+                // has none.
+                let near = !self.all && hops(test) <= NEAR && !test.has_name_only_hop();
+                let list = if near {
+                    &mut tests.near
+                } else {
+                    &mut tests.far
+                };
+                list.push(test);
+            }
+        }
+        if self.tests.is_empty() && tests.is_empty() {
             out.push_str(if covered(answer, impact) {
                 "# tests: none reach this target\n"
             } else {
@@ -236,33 +237,13 @@ impl<'a> Lines<'a> {
             return;
         }
         out.push_str("# tests\n");
-        for test in inline {
-            out.push_str(&format!("{} (inline tests)\n", path(test)));
-        }
+        tests.inline(out);
         let listed = list(out, &self.tests, TEST_USES.shrunk(shrink));
         let rest = self.tests.len() - listed.total();
         if rest > 0 {
             out.push_str(&format!("  +{rest} more test lines\n"));
         }
-        for test in near.iter().take(FILES) {
-            out.push_str(&format!("{}\n", path(test)));
-        }
-        let hidden = near.len().saturating_sub(FILES);
-        let named = !self.tests.is_empty() || !near.is_empty();
-        let shown = if named { 0 } else { FAR_TESTS.min(far.len()) };
-        if shown > 0 {
-            out.push_str("only through other code:\n");
-            for test in far.iter().take(shown) {
-                out.push_str(&format!("{}\n", path(test)));
-            }
-        }
-        let far = far.len() - shown;
-        if hidden + far > 0 {
-            out.push_str(&format!(
-                "  +{} more test files reach it through other code\n",
-                hidden + far
-            ));
-        }
+        tests.others(out, !self.tests.is_empty());
     }
 }
 

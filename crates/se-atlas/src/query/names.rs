@@ -3,7 +3,7 @@
 //! each file alone, whatever lines the diff touched, so a rename is seen even
 //! beside an edit that makes the whole file count as changed.
 use crate::index::extract::{
-    Symbol, SymbolKind, extract, find_words, flags, is_module_source, tokens::split_parts,
+    Grammar, Symbol, SymbolKind, extract, find_words, flags, is_module_source, tokens::split_parts,
 };
 use std::{
     borrow::Cow,
@@ -43,6 +43,8 @@ pub struct NameDelta {
     pub kind: SymbolKind,
     /// The type or impl that held it.
     pub container: Option<String>,
+    /// Its header lets no code outside its own module name it.
+    pub private: bool,
     pub change: Change,
 }
 
@@ -89,6 +91,7 @@ struct Declared<'a> {
     kind: SymbolKind,
     family: Family,
     container: Option<String>,
+    private: bool,
     line: u32,
     /// Its place among the declarations of its container.
     place: usize,
@@ -214,6 +217,7 @@ fn delta(one: &Declared<'_>, change: Change) -> NameDelta {
         name: one.name.clone(),
         kind: one.kind,
         container: one.container.clone(),
+        private: one.private,
         change,
     }
 }
@@ -433,6 +437,7 @@ fn declared<'a>(path: &'a str, bytes: Option<&[u8]>) -> Option<Vec<Declared<'a>>
         let first = (symbol.line as usize).saturating_sub(1);
         let last = (symbol.end_line as usize).min(lines.len());
         let own = lines.get(first..last).unwrap_or_default();
+        let header = header(own);
         out.push(Declared {
             path,
             name: symbol.name.clone(),
@@ -440,7 +445,8 @@ fn declared<'a>(path: &'a str, bytes: Option<&[u8]>) -> Option<Vec<Declared<'a>>
             family,
             line: symbol.line,
             place: *place,
-            header: header(own),
+            private: container.is_none() && private(path, &text, symbol, &header),
+            header,
             sig: symbol.sig.clone(),
             sig_hash: symbol.sig_hash,
             lines: masked(own, &symbol.name, container.as_deref()),
@@ -448,6 +454,38 @@ fn declared<'a>(path: &'a str, bytes: Option<&[u8]>) -> Option<Vec<Declared<'a>>
         });
     }
     Some(out)
+}
+
+/// Whether a declaration that stands on its own is closed to other modules:
+/// in Rust without `pub`, in a JavaScript module without an `export` of it.
+/// Where a language does not say so on the declaration, it is open.
+fn private(path: &str, text: &str, symbol: &Symbol, header: &str) -> bool {
+    let free = matches!(
+        symbol.kind,
+        SymbolKind::Function
+            | SymbolKind::Const
+            | SymbolKind::Variable
+            | SymbolKind::Struct
+            | SymbolKind::Enum
+            | SymbolKind::Type
+            | SymbolKind::Interface
+            | SymbolKind::Class
+    );
+    if !free || visible(header).0 {
+        return false;
+    }
+    match Grammar::detect(path) {
+        Grammar::Rust => true,
+        Grammar::JavaScript | Grammar::TypeScript if !path.ends_with(".d.ts") => {
+            let exports = |line: &str| line.contains("export");
+            text.lines()
+                .any(|line| exports(line) || line.starts_with("import "))
+                && !text
+                    .lines()
+                    .any(|line| exports(line) && !find_words(line, &symbol.name, true).is_empty())
+        }
+        _ => false,
+    }
 }
 
 /// The nearest enclosing type or impl, by name. Modules hold names without

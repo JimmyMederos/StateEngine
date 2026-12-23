@@ -1,8 +1,8 @@
 //! Compact graph/history pages retain coverage and continuation labels.
+use super::reach::{View, reach};
 use super::rows::{Limits, Note, Row, list};
 use super::*;
 use se_types::Page;
-use std::collections::BTreeSet;
 
 /// The longest agent name shown with a change, in bytes.
 const MAX_AUTHOR: usize = 64;
@@ -139,8 +139,8 @@ pub(super) fn whole<T>(page: &Page<T>) -> bool {
     page.window().exit_code(false) == 0
 }
 
-const IMPORTS: [&str; 7] = [
-    "import ", "from ", "use ", "pub use ", "export ", "#include", "pub(",
+const IMPORTS: [&str; 8] = [
+    "import ", "from ", "use ", "pub ", "mod ", "export ", "#include", "pub(",
 ];
 
 pub(super) fn row(site: &Reference) -> Row<'_> {
@@ -173,44 +173,14 @@ fn of(definition: Option<&RelativePath>) -> String {
     })
 }
 pub fn impact(answer: &Answer<Read<Impact>>, max: usize, surface: Surface) -> AtlasResult<String> {
-    impact_page(answer, max, surface, &View::target())
+    impact_page(answer, max, surface, None)
 }
-/// How an impact page is read.
-pub(super) struct View<'a> {
-    /// False when a diff changed nothing, so no target was walked, or changed
-    /// a test itself, so an empty test list would read as untested.
-    pub targeted: bool,
-    /// Only what calls the change itself is listed; the rest is counted.
-    pub brief: bool,
-    /// Files already listed with their lines.
-    pub listed: BTreeSet<&'a str>,
-}
-impl View<'_> {
-    /// One target's whole page.
-    pub fn target() -> Self {
-        Self {
-            targeted: true,
-            brief: false,
-            listed: BTreeSet::new(),
-        }
-    }
-    /// Whether a dependent is counted instead of listed: it is connected only
-    /// through other code, which an unfinished edit does not break.
-    fn counts(&self, dependent: &Dependent) -> bool {
-        let far = dependent.hops.len() + dependent.file_hops.len() > 1;
-        self.brief
-            && match dependent_relation(dependent) {
-                Some(DependentRelation::Caller) => false,
-                Some(DependentRelation::PossibleCaller) | None => far,
-                Some(DependentRelation::Indirect) => true,
-            }
-    }
-}
+/// One target's whole page, or with `view` what a diff reaches.
 pub(super) fn impact_page(
     answer: &Answer<Read<Impact>>,
     max: usize,
     surface: Surface,
-    view: &View<'_>,
+    view: Option<&View<'_>>,
 ) -> AtlasResult<String> {
     let fit = Fit { max, surface };
     let mut output = String::new();
@@ -221,6 +191,32 @@ pub(super) fn impact_page(
             return finish(output, &answer.index, true, None, fit);
         }
     };
+    output.push_str(&match view {
+        Some(view) => reach(answer, value, view, surface),
+        None => target_reach(answer, value),
+    });
+    if value.omitted_frontier > 0 {
+        let floor = if value.frontier_count_complete {
+            ""
+        } else {
+            " or more"
+        };
+        output.push_str(&format!(
+            "[{}{floor} files past the list limit]\n",
+            value.omitted_frontier
+        ));
+    }
+    finish(
+        output,
+        &answer.index,
+        value.complete,
+        value.next.as_ref(),
+        fit,
+    )
+}
+/// Everything one target reaches, each with the way it is reached.
+fn target_reach(answer: &Answer<Read<Impact>>, value: &Impact) -> String {
+    let mut output = String::new();
     for (heading, wanted) in [
         ("callers:", Some(DependentRelation::Caller)),
         ("dependents:", None),
@@ -232,10 +228,7 @@ pub(super) fn impact_page(
     ] {
         let mut headed = false;
         for dependent in &value.dependents {
-            if dependent_relation(dependent) != wanted
-                || view.counts(dependent)
-                || view.listed.contains(dependent.pointer.path.as_str())
-            {
+            if dependent_relation(dependent) != wanted {
                 continue;
             }
             if !headed {
@@ -261,42 +254,17 @@ pub(super) fn impact_page(
         output.push_str(&record(hit));
         output.push('\n');
     }
-    let listed = |row: &&Dependent| view.listed.contains(row.pointer.path.as_str());
-    let far = value.dependents.iter().filter(|row| !listed(row));
-    let far = far.filter(|row| view.counts(row)).count();
-    if far > 0 {
-        output.push_str(&format!(
-            "[{far} more files depend on this only through other code]\n"
-        ));
-    }
-    if value.omitted_frontier > 0 {
-        let floor = if value.frontier_count_complete {
-            ""
-        } else {
-            " or more"
-        };
-        output.push_str(&format!(
-            "[{}{floor} files not listed]\n",
-            value.omitted_frontier
-        ));
-    }
     // A complete walk that reached no test says so: checked and empty is a
     // fact, distinct from a walk cut short, which stays marked partial.
-    if view.targeted && value.tests.is_empty() && covered(answer, value) {
+    if value.tests.is_empty() && covered(answer, value) {
         output.push_str("tests: none reach this target\n");
     }
-    finish(
-        output,
-        &answer.index,
-        value.complete,
-        value.next.as_ref(),
-        fit,
-    )
+    output
 }
 /// Classify a dependent row: checked symbol relations keep their variant,
 /// while unchecked whole-file dependents stay `None` unless a hop is
 /// name-only.
-fn dependent_relation(dependent: &Dependent) -> Option<DependentRelation> {
+pub(super) fn dependent_relation(dependent: &Dependent) -> Option<DependentRelation> {
     dependent.relation.or_else(|| {
         dependent
             .has_name_only_hop()
@@ -357,10 +325,10 @@ pub(super) fn covered(answer: &Answer<Read<Impact>>, value: &Impact) -> bool {
 /// Fitted for the CLI, whose hints are the longer spelling, so it fits
 /// either surface.
 pub fn fit_impact(answer: &mut Answer<Read<Impact>>, max: usize) {
-    fit_view(answer, max, &View::target());
+    fit_view(answer, max, None);
 }
 /// [`fit_impact`] for a page read as `view`.
-pub(super) fn fit_view(answer: &mut Answer<Read<Impact>>, max: usize, view: &View<'_>) {
+pub(super) fn fit_view(answer: &mut Answer<Read<Impact>>, max: usize, view: Option<&View<'_>>) {
     let Read::Present { value } = &answer.data else {
         return;
     };

@@ -4,6 +4,7 @@
 use super::diff::path_name;
 use super::rows::{Limits, Note, Row, count, list};
 use super::*;
+use crate::index::extract::covers::is_test_path;
 use std::fmt::Write as _;
 
 /// Longest signature or value shown on one line, and longest name.
@@ -18,7 +19,7 @@ const TAIL: usize = 96;
 
 /// The blocks that fit in `max` bytes, unfinished work first, and how many
 /// changed names they leave out.
-pub(super) fn names(scope: &DiffScope, max: usize) -> String {
+pub(super) fn names(scope: &DiffScope, max: usize, surface: Surface) -> String {
     let mut out = String::new();
     let (open, done): (Vec<_>, Vec<_>) = scope.names.iter().partition(|name| unfinished(name));
     let (lost, same): (Vec<&ChangedName>, Vec<&ChangedName>) =
@@ -32,24 +33,36 @@ pub(super) fn names(scope: &DiffScope, max: usize) -> String {
             Some(_) | None => hidden += 1,
         }
     }
+    // A test nobody names again is no news.
+    let done: Vec<_> = done
+        .into_iter()
+        .filter(|name| !is_test_path(name.path.as_str()))
+        .collect();
     for (what, items) in finished(&done) {
         let line = format!("{what}: {}\n", items.join(", "));
         if out.len() + line.len() <= room {
             out.push_str(&line);
         } else {
-            hidden += items.len();
+            hidden += done.iter().filter(|name| end(name) == what).count();
         }
     }
-    if hidden > 0 || scope.more_names {
-        let floor = if scope.more_names { "+" } else { "" };
-        let line = match (hidden, floor) {
-            (0, _) => "[not every changed name was checked; diff fewer files]\n".to_owned(),
-            (1, "") => "[1 more changed name not shown; diff fewer files]\n".to_owned(),
-            _ => format!("[{hidden}{floor} more changed names not shown; diff fewer files]\n"),
+    let mut notes = String::new();
+    if hidden > 0 {
+        let ask = match surface {
+            Surface::Cli => "--budget",
+            Surface::Tool => "byte_budget",
         };
-        if out.len() + line.len() <= max {
-            out.push_str(&line);
-        }
+        let s = if hidden == 1 { "" } else { "s" };
+        let _ = writeln!(
+            notes,
+            "[{hidden} more changed name{s} not shown; raise {ask}]"
+        );
+    }
+    if scope.more_names {
+        notes.push_str("[more names changed than could be checked]\n");
+    }
+    if out.len() + notes.len() <= max {
+        out.push_str(&notes);
     }
     out
 }
@@ -66,33 +79,46 @@ fn unfinished(name: &ChangedName) -> bool {
     name.code.lines + name.text.lines > 0 || !name.complete
 }
 
-/// Names with nothing left over, by what happened to them.
+/// Names with nothing left over, by what happened to them and in which file.
 fn finished(done: &[&ChangedName]) -> Vec<(&'static str, Vec<String>)> {
-    let mut kinds: [(&'static str, Vec<String>); 4] = [
-        ("renamed, no uses of the old name left", Vec::new()),
-        ("removed, no uses left", Vec::new()),
-        ("moved, every import follows", Vec::new()),
-        ("changed, not used anywhere else", Vec::new()),
-    ];
-    for name in done {
-        let old = title(name);
-        let other = others(name).map_or_else(String::new, |text| format!(" ({text})"));
-        let (at, text) = match &name.change {
-            NameChange::Renamed { to, .. } => (0, format!("{old} → {}{other}", short(to))),
-            NameChange::Removed => (1, format!("{old} ({}){other}", path_name(&name.path))),
-            NameChange::Moved { path, line } => (2, format!("{old} → {}:{line}", path_name(path))),
-            NameChange::Redeclared { line, .. } => {
-                (3, format!("{old} ({}:{line})", path_name(&name.path)))
-            }
-        };
-        if let Some((_, items)) = kinds.get_mut(at) {
-            items.push(text);
+    let mut kinds: Vec<(&'static str, Vec<String>)> = Vec::new();
+    for file in done.chunk_by(|a, b| a.path == b.path && end(a) == end(b)) {
+        let Some(first) = file.first() else { continue };
+        let names: Vec<String> = file.iter().map(|name| outcome(name)).collect();
+        let text = format!("{} ({})", names.join(", "), path_name(&first.path));
+        match kinds.iter_mut().find(|(known, _)| *known == end(first)) {
+            Some((_, files)) => files.push(text),
+            None => kinds.push((end(first), vec![text])),
         }
     }
     kinds
-        .into_iter()
-        .filter(|(_, items)| !items.is_empty())
-        .collect()
+}
+
+fn end(name: &ChangedName) -> &'static str {
+    match name.change {
+        NameChange::Renamed { .. } => "renamed, no uses of the old name left",
+        NameChange::Removed => "removed, no uses left",
+        NameChange::Moved { .. } => "moved, every import follows",
+        NameChange::Redeclared { .. } => "changed, not used anywhere else",
+    }
+}
+
+/// `old`, with what it became and what else is called the same.
+fn outcome(name: &ChangedName) -> String {
+    let mut out = title(name);
+    match &name.change {
+        NameChange::Renamed { to, .. } => {
+            let _ = write!(out, " → {}", short(to));
+        }
+        NameChange::Moved { path, line } => {
+            let _ = write!(out, " → {}:{line}", path_name(path));
+        }
+        NameChange::Removed | NameChange::Redeclared { .. } => {}
+    }
+    if let Some(others) = others(name) {
+        let _ = write!(out, " [{others}]");
+    }
+    out
 }
 
 fn short(name: &str) -> String {

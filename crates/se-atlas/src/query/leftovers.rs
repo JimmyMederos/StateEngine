@@ -235,6 +235,7 @@ impl<'a> Judge<'a> {
         let own = |path: &str| path == delta.path || Some(path) == moved;
         // Values and fields are always told apart by the type before them.
         let confusable = !delta.kind.is_member()
+            && !delta.private
             && same
                 .iter()
                 .any(|symbol| !own(&symbol.file.path) && symbol.kind != Some(SymbolKind::Test));
@@ -272,10 +273,11 @@ impl<'a> Judge<'a> {
         // Prose and configuration import nothing, so they are never told
         // apart by what they import.
         let foreign = is_module_source(path)
-            && self
-                .bound
-                .as_ref()
-                .is_some_and(|bound| !bound.contains(&file));
+            && match &self.bound {
+                _ if self.delta.private => !self.within(path),
+                Some(bound) => !bound.contains(&file),
+                None => false,
+            };
         let (uses, others) = each_line(path, bytes, &self.delta.name, |place, spot, line| {
             !foreign
                 && self.means(place, line.of(place), spot)
@@ -285,6 +287,20 @@ impl<'a> Judge<'a> {
         });
         // A moved name is still right wherever it is not imported.
         (uses, if self.module.is_none() { others } else { 0 })
+    }
+
+    /// Whether `path` is in the module that declared the name, which in Rust
+    /// goes on in the files below it.
+    fn within(&self, path: &str) -> bool {
+        let own = self.delta.path.as_str();
+        let below = own.strip_suffix(".rs").map(|stem| {
+            let root = ["mod", "lib", "main"].iter().find_map(|root| {
+                let dir = stem.strip_suffix(root)?;
+                (dir.is_empty() || dir.ends_with('/')).then_some(dir)
+            });
+            root.map_or_else(|| format!("{stem}/"), str::to_owned)
+        });
+        path == own || below.is_some_and(|below| path.starts_with(&below))
     }
 
     /// Whether the word at `spot` can be the lost name rather than another
@@ -306,12 +322,12 @@ impl<'a> Judge<'a> {
                 || after.starts_with(['(', '`'])
                 || after.starts_with("::");
         }
-        if declares(before) {
+        if declares(before, after) {
             return false;
         }
         match self.delta.kind {
             // Rust calls a method on something and a function on nothing.
-            SymbolKind::Method if self.rust => member || scoped,
+            SymbolKind::Method if self.rust => scoped || member && after.starts_with(['(', ':']),
             SymbolKind::Function if self.rust => !member,
             // What stands on its own is no attribute of an object.
             _ if self.delta.container.is_none() => {
@@ -342,29 +358,16 @@ impl<'a> Judge<'a> {
     }
 }
 
-/// Whether the code before a name declares it anew: the lost declaration is
-/// gone, so this is another one. An import's `type` declares nothing.
-fn declares(before: &str) -> bool {
-    const WORDS: [&str; 16] = [
-        "fn",
-        "def",
-        "function",
-        "func",
-        "fun",
-        "class",
-        "struct",
-        "enum",
-        "interface",
-        "trait",
-        "type",
-        "const",
-        "static",
-        "let",
-        "var",
-        "val",
-    ];
+/// Whether the code before a name declares it. For a lost name that is another
+/// declaration, as its own is gone. An import's `type` declares nothing, and
+/// `let Name { .. }` takes a value apart.
+pub(crate) fn declares(before: &str, after: &str) -> bool {
+    const WORDS: &str = "fn def mod function func fun class struct enum interface trait type \
+                         const static let var val";
     let word = before.split_whitespace().next_back().unwrap_or_default();
-    WORDS.contains(&word) && !before.contains(['{', ',', '='])
+    let pattern = ["let", "var", "val", "const"].contains(&word)
+        && (after.starts_with(['{', '(']) || after.starts_with("::"));
+    WORDS.split(' ').any(|known| known == word) && !pattern && !before.contains(['{', ',', '='])
 }
 
 /// One line as written, without comments, and without comments and strings.
@@ -487,7 +490,7 @@ impl<'a> NamedFile<'a> {
             let before = text.get(..start).unwrap_or_default();
             let after = text.get(end..).unwrap_or_default();
             let quoted = place == Place::String
-                && before.ends_with(['/', '"', '\''])
+                && before.ends_with('/')
                 && after.starts_with(['"', '\'', '.', '/']);
             let coded = place == Place::Code
                 && (after.starts_with("::")
@@ -496,7 +499,14 @@ impl<'a> NamedFile<'a> {
             (quoted || coded)
                 && (!self.shared || near || !find_words(text, folder, true).is_empty())
         });
-        for one in imports {
+        for mut one in imports {
+            let says = |word| !find_words(&one.text, word, true).is_empty();
+            if ["import", "from", "require", "export"]
+                .into_iter()
+                .any(says)
+            {
+                one.place = Place::Code;
+            }
             if !uses.iter().any(|known| known.line == one.line) {
                 uses.push(one);
             }

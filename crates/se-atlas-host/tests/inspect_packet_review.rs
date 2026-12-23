@@ -516,7 +516,11 @@ fn impact_of_a_diff_combines_changed_files_and_refuses_a_second_target() -> Test
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
     let output = run(&live, AtlasRead::Impact(impact_of(None, Some("HEAD"))?))?;
     let rendered = compact(&output, 16384 - 256, false, Surface::Cli)?.ok_or("no text")?;
-    assert!(rendered.contains("tests/covers.rs · "), "{rendered}");
+    assert!(
+        rendered.contains("\nchanged tests to run: tests/covers.rs\n"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("\ntests/covers.rs\n"), "{rendered}");
     assert!(!rendered.contains("tests: none"), "{rendered}");
 
     let both = impact_of(Some("shared"), Some("HEAD"))?;
@@ -702,6 +706,48 @@ fn one_impl_at_its_path_line_is_the_definition() -> TestResult {
         return Err(format!("one impl became a list: {:?}", output.focus).into());
     };
     assert_eq!(definition.candidate.lines.0, 3, "{definition:?}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn choices_put_the_used_definition_first_and_say_what_holds_each() -> TestResult {
+    let mut live = LiveRoot::start(
+        "inspect-choices",
+        &[
+            ("src/a_plan.rs", "pub fn decide() -> u8 { 1 }\n"),
+            (
+                "src/gate.rs",
+                "pub struct Gate;\nimpl Gate {\n    pub fn decide(&self) -> u8 { 2 }\n}\n",
+            ),
+            ("src/z_rule.rs", "pub fn decide() -> u8 { 3 }\n"),
+            (
+                "src/user.rs",
+                "use crate::z_rule::decide;\npub fn go() -> u8 { decide() }\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod a_plan;\nmod gate;\nmod user;\nmod z_rule;\n",
+            ),
+            ("tests/fake.rs", "fn decide() -> u8 { 4 }\n"),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let input = inspect_input("decide", AtlasFormat::Compact)?;
+    let output = run(&live, AtlasRead::Inspect(input))?;
+    // The list is a whole answer: nothing about any one of them was asked.
+    assert_eq!(output.atlas_exit(true), Some(0), "{output:?}");
+    let rendered = text(output, Surface::Cli)?;
+    let rows: Vec<&str> = rendered.lines().skip(1).take(4).collect();
+    let starts = [
+        "src/z_rule.rs:1: pub fn decide() -> u8 · 1 use",
+        "src/a_plan.rs:1: pub fn decide() -> u8",
+        "src/gate.rs:3 in Gate: pub fn decide(&self) -> u8",
+        "tests/fake.rs:1: fn decide() -> u8",
+    ];
+    for (row, start) in rows.iter().zip(starts) {
+        assert!(row.starts_with(start), "{row:?}: {rendered}");
+    }
+    assert!(!rendered.contains("# "), "{rendered}");
     live.stop(STOP_TIMEOUT)
 }
 

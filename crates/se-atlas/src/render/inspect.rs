@@ -168,8 +168,13 @@ fn choices(items: &[InspectCandidate], capped: bool, room: usize) -> String {
     }
     let hidden = items.len() - shown;
     if hidden > 0 || capped {
+        let count = match (hidden, capped) {
+            (0, _) => "more".to_owned(),
+            (_, true) => format!("{hidden} or more"),
+            (_, false) => format!("{hidden} more"),
+        };
         output.push_str(&format!(
-            "[{hidden}{more} more definitions not listed; add the file or type: path::name]\n"
+            "[{count} definitions not listed; add the file or type: path::name]\n"
         ));
     }
     output
@@ -261,11 +266,11 @@ fn packet(head: &str, sections: &InspectSections<'_>, surface: Surface, shrink: 
         match (available(&answer.data), sections.definition) {
             (Ok(value), Some(at)) => also.extend(neighbours(value, at, surface)),
             (Ok(value), None) if choosing => {
+                let cut = !value.complete || value.next.is_some();
+                let floor = if cut { "+" } else { "" };
                 let ask = section(InspectSection::Outline, surface);
-                also.push(format!(
-                    "all are in {} ({ask})",
-                    escape(value.file.path.as_str())
-                ));
+                let count = value.symbols.len();
+                also.push(format!("{count}{floor} declarations in their file ({ask})"));
             }
             // A file target: its declarations are what it is about.
             (Ok(value), None) => {
@@ -301,6 +306,10 @@ fn packet(head: &str, sections: &InspectSections<'_>, surface: Surface, shrink: 
             output.push_str(&text);
         }
         also.extend(more);
+    }
+    if choosing {
+        let ask = section(InspectSection::Refs, surface);
+        also.push(format!("lines that use any of them ({ask})"));
     }
     if let Some(answer) = sections.changes {
         match available(&answer.data) {

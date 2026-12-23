@@ -701,7 +701,7 @@ impl super::AnyOutput {
             Self::AtlasFind(v) => exit(&v.value.answer, require_complete, find_facts),
             Self::AtlasRefs(v) => exit(&v.value.answer, require_complete, page_facts),
             Self::AtlasChanges(v) => exit(&v.value.answer, require_complete, page_facts),
-            Self::AtlasImpact(v) => exit(&v.value.answer, require_complete, impact_facts),
+            Self::AtlasImpact(v) => impact_exit(&v.value, require_complete),
             Self::AtlasOutline(v) => exit(&v.value.answer, require_complete, outline_facts),
             Self::AtlasMap(v) => exit(&v.value.answer, require_complete, map_facts),
             Self::AtlasInspect(v) => inspect_exit(&v.value, require_complete),
@@ -758,6 +758,17 @@ pub(super) fn inspect_exit(v: &AtlasInspectOutput, required: bool) -> u8 {
     } else {
         0
     }
+}
+/// A diff also answers with the names it changed, and leaves a gap where not
+/// every file that may use one was read.
+pub(super) fn impact_exit(v: &AtlasImpactOutput, required: bool) -> u8 {
+    let names = v.diff.iter().flat_map(|diff| &diff.names);
+    let unread = v.diff.as_ref().is_some_and(|diff| diff.more_names)
+        || names.clone().any(|name| !name.complete);
+    exit(&v.answer, required, |impact| {
+        let (hits, gap) = impact_facts(impact);
+        (hits + names.clone().count(), gap || unread)
+    })
 }
 /// One page with no cursor: rows trimmed to the byte budget, or changed paths
 /// a diff left unread (past its cap or deadline, or unreadable), are a gap.

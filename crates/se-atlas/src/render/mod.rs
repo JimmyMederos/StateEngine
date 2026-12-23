@@ -6,6 +6,7 @@ mod inspect;
 mod names;
 mod pages;
 mod pointer;
+mod reach;
 mod rows;
 mod uses;
 use crate::errors::{AtlasResult, capacity};

@@ -22,6 +22,7 @@ fn removed(path: &str, name: &str, kind: SymbolKind, container: Option<&str>) ->
         name: name.into(),
         kind,
         container: container.map(str::to_owned),
+        private: false,
         change: Change::Removed,
     }
 }
@@ -161,6 +162,34 @@ fn an_attribute_or_another_declaration_is_not_the_lost_function() -> TestResult 
     let lines: Vec<u32> = found.uses.iter().map(|one| one.line).collect();
     assert_eq!(lines, [5], "{found:?}");
     assert_eq!(found.others.lines, 2, "{found:?}");
+    Ok(())
+}
+
+#[test]
+fn a_private_function_is_sought_only_in_its_own_module() -> TestResult {
+    let call = "pub fn go() -> bool { ready() }\n";
+    let repo = TestRepo::build(
+        "leftovers-private",
+        &[
+            ("src/gate.rs", call),
+            (
+                "src/gate/inner.rs",
+                "use super::*;\nfn check() { ready(); }\n",
+            ),
+            ("src/other.rs", call),
+        ],
+    )?;
+    let lost = NameDelta {
+        private: true,
+        ..removed("src/gate.rs", "ready", SymbolKind::Function, None)
+    };
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let lines = [
+        ("src/gate.rs", 1, Place::Code),
+        ("src/gate/inner.rs", 2, Place::Code),
+    ];
+    assert_eq!(places(&found), lines, "{found:?}");
+    assert_eq!(found.others.lines, 1, "{found:?}");
     Ok(())
 }
 

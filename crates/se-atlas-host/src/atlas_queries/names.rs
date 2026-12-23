@@ -1,7 +1,10 @@
 //! What a diff renamed, moved, removed or declared differently, and every
 //! line that still uses it: the edit's unfinished work, read from the files
 //! as they are now.
-use crate::service::{Root, wire::kind};
+use crate::service::{
+    Root,
+    wire::{kind, size},
+};
 use se_atlas::{
     errors::AtlasResult,
     index::extract::{SymbolKind as V5Kind, covers::is_test_path},
@@ -21,8 +24,9 @@ use std::{
 const NAME_WORK: Duration = Duration::from_millis(1_500);
 /// Uses of one redeclared name listed.
 const MAX_USES: usize = 200;
-/// Uses listed for all names together, so an answer fits one reply.
-const MAX_LISTED: usize = 600;
+/// JSON bytes of all names together, so an answer still fits one remote
+/// reply beside what the diff reaches.
+const MAX_BYTES: usize = 64 * 1024;
 
 /// The changed names, and whether some were left unchecked.
 #[derive(Default)]
@@ -162,17 +166,13 @@ pub(super) fn names(engine: &Root, texts: &[Texts<'_>]) -> AtlasResult<Names> {
     }
     // Every name keeps some; the totals count what is not listed.
     let mut most = MAX_USES;
-    while most > 1 && listed(&out.found, most) > MAX_LISTED {
+    while most > 1 && size(&out.found) > MAX_BYTES {
         most /= 2;
-    }
-    for name in &mut out.found {
-        name.uses.truncate(most);
+        for name in &mut out.found {
+            name.uses.truncate(most);
+        }
     }
     Ok(out)
-}
-
-fn listed(names: &[ChangedName], most: usize) -> usize {
-    names.iter().map(|name| name.uses.len().min(most)).sum()
 }
 
 fn wire_change(change: &Change) -> AtlasResult<NameChange> {

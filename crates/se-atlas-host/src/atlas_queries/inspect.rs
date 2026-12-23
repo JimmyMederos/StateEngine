@@ -229,7 +229,9 @@ fn choices(engine: &Root, symbols: &[SymbolRef], input: &AtlasInspect) -> Vec<In
             // Not knowing its container leaves the choice as it was.
             item.container = engine.enclosing(&symbol.file.path, item.lines.0).ok()?;
             item.uses = uses.get(&symbol.file.path).copied();
-            let member = symbol.kind.is_some_and(V5Kind::is_member);
+            let member = symbol
+                .kind
+                .is_some_and(|kind| kind.is_member() || matches!(kind, V5Kind::Key | V5Kind::Item));
             let used = item.uses.map_or(0, |uses| uses.lines);
             let rank = (is_test_path(&symbol.file.path), member, u32::MAX - used);
             Some((rank, item))
