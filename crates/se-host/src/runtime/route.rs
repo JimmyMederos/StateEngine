@@ -675,17 +675,9 @@ fn prepare_route(
     {
         input.deadline = Some(admitted_at + se_core::ops::atlas_hook::HOOK_HOST_BUDGET);
     }
-    let needs_external_reconcile = matches!(
-        &admitted.input,
-        HostedInput::Operation(
-            se_core::ops::AnyOp::ProjectStatus(_) | se_core::ops::AnyOp::AgentShow(_)
-        )
-    ) && super::start::now_unix_micros()
-        .ok()
-        .is_some_and(|now_us| planner.has_reconcilable_external(now_us));
     // Long polls, host-composed operations and pinned-source capture retain
     // their specialized fresh checks. None may carry this finite pin across awaits.
-    let deferred = needs_external_reconcile
+    let deferred = planner.defers(&admitted)
         || hook.is_some()
         || crate::harness_setup::live::needs_reload(&admitted.input, &admitted.admission)
         || admitted.selections.as_ref().is_some_and(|s| s.mail_follow)

@@ -188,6 +188,60 @@ fn a_new_signature_or_value_lists_what_uses_it_and_a_new_body_does_not() -> Test
 }
 
 #[test]
+fn a_new_signature_counts_the_imports_prose_and_namesakes_it_leaves_out() -> TestResult {
+    let mut live = live("diff-names-unlisted")?;
+    let seat = concat!(
+        "pub struct Seat;\n",
+        "impl Seat {\n",
+        "    pub fn exact_host(&self) -> bool { true }\n",
+        "    pub fn sits(&self) -> bool { self.exact_host() }\n",
+        "}\n",
+    );
+    live.repo.write("src/seat.rs", seat)?;
+    live.repo.write(
+        "src/lib.rs",
+        "pub mod guard;\npub mod seat;\npub mod user;\n",
+    )?;
+    let rows = "  {\"function\": \"guard::exact_host\"},\n".repeat(4);
+    live.repo
+        .write("inventory.json", &format!("[\n{rows}  {{}}\n]\n"))?;
+    git(live.repo.path(), &["add", "-A"])?;
+    git(live.repo.path(), &["commit", "-q", "-m", "more"])?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let guard = GUARD.replace("port: u16)", "port: u16, strict: bool)");
+    live.repo.write("src/guard.rs", &guard)?;
+    let (scope, text) = after_edit(&live)?;
+    let name = only(&scope)?;
+    assert_eq!(lines(name), [("src/user.rs", 4, UsePlace::Code)]);
+    let totals = [name.code, name.imports, name.text, name.others];
+    let totals = totals.map(|total| (total.lines, total.files));
+    // Every line that says the name but its own declaration is in one of them.
+    assert_eq!(totals, [(1, 1), (1, 1), (5, 2), (2, 1)], "{name:?}");
+    let said = concat!(
+        "  [not listed: 1 line in 1 file importing it",
+        " · 5 lines in 2 files naming it in comments, strings, docs or data",
+        " · 2 lines in 1 file with the same name, not tied to this one]\n",
+    );
+    assert!(text.contains(said), "{text}");
+
+    // The same data once the name is gone: two lines, and a true total.
+    let guard = GUARD.replace("exact_host", "host_matches");
+    live.repo.write("src/guard.rs", &guard)?;
+    let (_, text) = after_edit(&live)?;
+    let said = concat!(
+        "still named in comments, strings, docs or config in 5 lines in 2 files\n",
+        "docs/guide.md\n",
+        "  L1 `exact_host` compares the Host header.\n",
+        "inventory.json\n",
+        "  L2 {\"function\": \"guard::exact_host\"},\n",
+        "  L3 {\"function\": \"guard::exact_host\"},\n",
+        "  +2 more lines in this file\n",
+    );
+    assert!(text.contains(said), "{text}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
 fn a_removed_function_and_a_deleted_file_say_what_still_needs_them() -> TestResult {
     let mut live = live("diff-names-removed")?;
     let at = GUARD.find("pub fn unused_helper").ok_or("no helper")?;
@@ -256,5 +310,53 @@ fn a_small_budget_drops_uses_but_keeps_their_count() -> TestResult {
         text.contains("more lines not shown") || text.contains("L81"),
         "{text}"
     );
+    live.stop(STOP_TIMEOUT)
+}
+
+/// Enum values and fields, which the index holds as members of their type.
+#[test]
+fn renamed_enum_values_and_fields_list_what_still_says_the_old_name() -> TestResult {
+    let repo = TempDir::new("diff-members-repo")?;
+    let kinds = concat!(
+        "pub enum Reason {\n    Partial,\n    RetentionGap,\n    Limit = 3,\n}\n\n",
+        "pub struct Page {\n    pub omitted_rows: u32,\n    pub total: u32,\n}\n",
+    );
+    let user = concat!(
+        "use crate::kinds::{Page, Reason};\n\n",
+        "pub fn gap(reason: &Reason) -> bool {\n    matches!(reason, Reason::RetentionGap)\n}\n\n",
+        "pub fn left(page: &Page) -> u32 {\n    page.total - page.omitted_rows\n}\n",
+    );
+    for (path, text) in [
+        ("Cargo.toml", "[package]\nname = \"example\"\n"),
+        ("src/lib.rs", "pub mod kinds;\npub mod user;\n"),
+        ("src/kinds.rs", kinds),
+        ("src/user.rs", user),
+    ] {
+        repo.write(path, text)?;
+    }
+    git(repo.path(), &["init", "-q"])?;
+    git(repo.path(), &["add", "-A"])?;
+    git(repo.path(), &["commit", "-q", "-m", "base"])?;
+    let mut live = LiveRoot::start_in(repo, TempDir::new("diff-members-state")?)?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let edited = kinds
+        .replace("RetentionGap", "HistoryGap")
+        .replace("omitted_rows", "left_out")
+        .replace("Limit = 3", "Limit = 4");
+    live.repo.write("src/kinds.rs", &edited)?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let (scope, text) = after_edit(&live)?;
+    let used = |old: &str| -> Vec<(&str, u32)> {
+        let names = scope.names.iter().filter(|name| name.name.ends_with(old));
+        names
+            .flat_map(|name| &name.uses)
+            .map(|one| (one.path.as_str(), one.line))
+            .collect()
+    };
+    assert_eq!(used("RetentionGap"), [("src/user.rs", 4)], "{text}");
+    assert_eq!(used("omitted_rows"), [("src/user.rs", 8)], "{text}");
+    assert!(text.contains("RetentionGap → "), "{text}");
+    assert!(text.contains("omitted_rows → "), "{text}");
+    assert!(text.contains("Limit"), "{text}");
     live.stop(STOP_TIMEOUT)
 }

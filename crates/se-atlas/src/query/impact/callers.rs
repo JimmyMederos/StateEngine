@@ -15,8 +15,9 @@ use crate::query::{
         possible::{Possible, PossibleQuery, possible_users},
     },
     match_qualifiers, matched_symbol_entries,
+    profile::{declaring_lines, scan_profile},
     reexports::{SymbolMatch, collect_direct_importers},
-    refs::{decode_scan_names, scan_profile},
+    refs::decode_scan_names,
     symbol_importers_with_chains,
     target::FileRef,
 };
@@ -94,12 +95,8 @@ impl<'a> CallerWalk<'a> {
         let is_member = target
             .symbols()
             .iter()
-            .any(|sym| matches!(sym.kind, Some(SymbolKind::Method)));
-        let declarations = target
-            .symbols()
-            .iter()
-            .map(|sym| (sym.file.id, sym.line))
-            .collect();
+            .any(|sym| sym.is_member() || sym.kind == Some(SymbolKind::Method));
+        let declarations = declaring_lines(snapshot, target)?;
         let path_cache = defining.iter().map(|f| (f.id, f.path.clone())).collect();
         Ok(Self {
             snapshot,
@@ -605,6 +602,8 @@ impl CallerWalk<'_> {
             .filter(|file| !self.settled.contains(file))
             .map(|file| (CallerVia::Possible, *file))
             .collect();
+        // A bare word is no mention of a field or an enum value.
+        let mentions = mentions && !matches!(self.profile, TargetProfile::Member(_));
         if mentions && !out.deadline_reached && !self.walk_capped && !self.reexport_truncated {
             let listed: HashSet<i64> = possible.callers.iter().copied().collect();
             let mut rest: Vec<i64> = self

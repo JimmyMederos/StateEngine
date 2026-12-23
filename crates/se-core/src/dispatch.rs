@@ -202,20 +202,23 @@ impl Kernel {
         cx: &mut Cx<'_, R>,
         terminal: &crate::admission::HumanTerminal,
     ) -> Result<PlanStep> {
-        use crate::{ops::AnyOp, ports::CustodyPlan};
+        use crate::{ops::AnyOp, ops::delegate::step_start, ports::CustodyPlan};
         if let Some(output) = crate::ops::metadata_output(&op)? {
             return Ok(OpStep::Complete(output));
         }
         op.validate()?;
-        let configuration = self.configuration.as_ref();
-        crate::admission::admit_call(&op, cx.admission, terminal, configuration)?;
+        crate::admission::admit_call(&op, cx.admission, terminal, self.configuration.as_ref())?;
         match op {
+            AnyOp::AtlasAsk(input) => plan_atlas_read(crate::ops::AtlasRead::Ask(input)),
             AnyOp::AtlasFind(input) => plan_atlas_read(crate::ops::AtlasRead::Find(input)),
             AnyOp::AtlasInspect(input) => plan_atlas_read(crate::ops::AtlasRead::Inspect(input)),
             AnyOp::AtlasRefs(input) => plan_atlas_read(crate::ops::AtlasRead::Refs(input)),
             AnyOp::AtlasImpact(input) => plan_atlas_read(crate::ops::AtlasRead::Impact(input)),
             AnyOp::AtlasChanges(input) => plan_atlas_read(crate::ops::AtlasRead::Changes(input)),
             AnyOp::AtlasOutline(input) => plan_atlas_read(crate::ops::AtlasRead::Outline(input)),
+            AnyOp::AtlasTrace(input) => plan_atlas_trace(input),
+            AnyOp::AtlasCallers(input) => plan_atlas_trace(input.into()),
+            AnyOp::AtlasCalls(input) => plan_atlas_trace(input.into()),
             AnyOp::AtlasMap(input) => plan_atlas_read(crate::ops::AtlasRead::Map(input)),
             AnyOp::AtlasCoverage(input) => plan_atlas_read(crate::ops::AtlasRead::Coverage(input)),
             AnyOp::ClientWatch(_)
@@ -227,15 +230,13 @@ impl Kernel {
             | AnyOp::RemoteStop(_) => Err(remote_refused()),
             AnyOp::RemoteDelegate(_) | AnyOp::RemoteAtlas(_) => Err(remote_refused()),
             AnyOp::Resume(input) => plan_resume(self, input, cx),
-            AnyOp::HandoffExport(input) => complete_step(
-                crate::ops::continuity::handoff::export_at_home(input, self.command_home(), cx),
-            ),
+            AnyOp::HandoffExport(input) => plan_handoff_export(self, input, cx),
             AnyOp::SessionContext(input) => plan_session_context(self, input, cx),
             AnyOp::AgentList(input) => plan_agent_list(input, cx),
             AnyOp::AgentLaunch(input) => plan_agent_launch(self, input, cx),
             AnyOp::AgentStop(input) => plan_agent_stop(input, cx),
             AnyOp::AgentWake(input) => plan_agent_wake(input, cx),
-            AnyOp::DelegateStart(i) => crate::ops::delegate::step_start(self, i, configuration, cx),
+            AnyOp::DelegateStart(i) => step_start(self, i, self.configuration.as_ref(), cx),
             AnyOp::DelegateCancel(i) => crate::ops::delegate::step_cancel(i, cx),
             AnyOp::ProjectRemove(input) => plan_project_remove(input, cx),
             AnyOp::AgentShow(input) => plan_agent_show(input, cx),

@@ -13,12 +13,16 @@ impl AnyOp {
             #[cfg(feature = "import")]
             Self::ImportNode(_) => None,
             Self::AtlasAugment(_)
+            | Self::AtlasAsk(_)
             | Self::AtlasFind(_)
             | Self::AtlasInspect(_)
             | Self::AtlasRefs(_)
             | Self::AtlasImpact(_)
             | Self::AtlasChanges(_)
             | Self::AtlasOutline(_)
+            | Self::AtlasTrace(_)
+            | Self::AtlasCallers(_)
+            | Self::AtlasCalls(_)
             | Self::AtlasMap(_)
             | Self::AtlasCoverage(_)
             | Self::ClientWatch(_)

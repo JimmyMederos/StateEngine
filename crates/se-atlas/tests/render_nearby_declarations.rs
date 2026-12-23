@@ -24,6 +24,7 @@ fn symbol(line: u32, end: u32) -> OutlineSymbol {
             start_byte: 0,
             end_byte: 0,
         },
+        members: None,
     }
 }
 
@@ -64,6 +65,9 @@ fn packet(value: Outline, lines: (u32, u32), surface: Surface) -> Outcome<String
         sig: None,
         container: None,
         uses: None,
+        blocks: Vec::new(),
+        more_blocks: 0,
+        apart: None,
     };
     let answer = Answer {
         index: index.clone(),

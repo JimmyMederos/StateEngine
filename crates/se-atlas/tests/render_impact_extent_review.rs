@@ -374,6 +374,9 @@ fn busy_diff(files: usize, base: &str, stem: &str) -> Made<DiffScope> {
             sig: None,
             container: None,
             uses: None,
+            blocks: Vec::new(),
+            more_blocks: 0,
+            apart: None,
         });
         scope.removed.push(RemovedSymbol {
             path: path.clone(),

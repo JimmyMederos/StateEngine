@@ -2,6 +2,7 @@
 use super::{
     confirm::{FileRead, hit_text, read_masked_lines_with},
     ref_listed::line_use,
+    ref_members::{Member, scan_member_file},
     ref_scope::{
         FileContext, ImplTracker, LineTail, ParamScope, build_file_context, dot_receiver_before,
         prev_ident, single_arrow_param,
@@ -26,6 +27,8 @@ pub(crate) enum TargetProfile {
     Callable(bool),
     Type,
     Value,
+    /// A field or an enum value, which a bare word does not name.
+    Member(Member),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +60,20 @@ struct LocalEntry {
 }
 
 pub(crate) fn scan_ref_file(
+    root: &IndexSourceRoot,
+    path: &str,
+    file_id: i64,
+    name_only: bool,
+    spec: &RefScanSpec<'_>,
+    emit: impl FnMut(u32, String, K),
+) -> FileRead {
+    match spec.profile {
+        TargetProfile::Member(member) => scan_member_file(root, path, file_id, member, spec, emit),
+        _ => scan_declared_file(root, path, file_id, name_only, spec, emit),
+    }
+}
+
+fn scan_declared_file(
     root: &IndexSourceRoot,
     path: &str,
     file_id: i64,
@@ -161,10 +178,22 @@ pub(crate) fn scan_ref_file(
             let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
                 return false;
             };
-            emit(line, hit_text(raw), k);
+            emit(line, hit_text(raw, first_spot(spec, code)), k);
             true
         },
     )
+}
+
+/// Where the first of the names stands in a line. Masked code keeps every
+/// byte where it was, so the place holds for the raw line too.
+pub(super) fn first_spot(spec: &RefScanSpec<'_>, code: &str) -> usize {
+    let names = spec.names.iter();
+    let spots = names.filter_map(|&(name, case_exact, _)| {
+        find_words(code, name, case_exact)
+            .first()
+            .map(|(at, _)| *at)
+    });
+    spots.min().unwrap_or(0)
 }
 
 pub(super) struct LineEnv<'a> {
@@ -340,7 +369,7 @@ fn symbol_line(
     best
 }
 
-fn import_state(line: &str, block: &mut Option<(K, i32)>) -> Option<K> {
+pub(super) fn import_state(line: &str, block: &mut Option<(K, i32)>) -> Option<K> {
     let t = line.trim_start();
     let d: i32 = t
         .bytes()
@@ -450,7 +479,8 @@ fn classify_use(site: &UseSite<'_>, env: &LineEnv<'_>, spec: &RefScanSpec<'_>) -
                 || site.after.starts_with(['<', '{']);
             Some(if ty { K::TypeUse } else { K::ValueUse })
         }
-        TargetProfile::Value | TargetProfile::File => {
+        // A member's lines are read by `ref_members`.
+        TargetProfile::Value | TargetProfile::File | TargetProfile::Member(_) => {
             (!(site.shadowed && env.name_only)).then_some(K::ValueUse)
         }
     }

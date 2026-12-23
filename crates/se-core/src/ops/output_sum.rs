@@ -82,12 +82,14 @@ macro_rules! output_types {
 }
 output_types! {
 AtlasAugment => AtlasAugment, AtlasHookOutput;
+AtlasAsk => AtlasAsk, AtlasAskOutput;
 AtlasFind => AtlasFind, AtlasFindOutput;
 AtlasInspect => AtlasInspect, AtlasInspectOutput;
 AtlasRefs => AtlasRefs, AtlasRefsOutput;
 AtlasImpact => AtlasImpact, AtlasImpactOutput;
 AtlasChanges => AtlasChanges, AtlasChangesOutput;
 AtlasOutline => AtlasOutline, AtlasOutlineOutput;
+AtlasTrace => AtlasTrace, AtlasTraceOutput;
 AtlasMap => AtlasMap, AtlasMapOutput;
 AtlasCoverage => AtlasCoverage, AtlasCoverageOutput;
 RemotePrepareSend => RemotePrepareSendCall, RemoteSendPreparation;

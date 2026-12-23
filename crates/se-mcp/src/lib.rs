@@ -7,6 +7,7 @@ use se_types::{Result, SeError, Secret};
 use serde_json::{Value, json};
 use std::{future::Future, sync::Arc};
 mod arguments;
+mod ask;
 mod atlas;
 pub mod client;
 mod mark_budget;
@@ -323,10 +324,9 @@ fn initialize(
             se_types::terminal::line(&error.to_string())
         ))
     });
-    let prompt = crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity);
     let prompt = match unbound_note {
-        Some(note) => format!("{note}\n\n{prompt}"),
-        None => prompt,
+        Some(note) => crate::prompt::unbound_prompt(note, atlas_enabled),
+        None => crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity),
     };
     json!({
         "protocolVersion": version,
@@ -645,6 +645,7 @@ pub fn compact(
     use se_atlas::render;
     use se_core::ops::AnyOutput;
     let text = match output {
+        AnyOutput::AtlasAsk(value) => ask::text(&value.value, max_bytes, explain, surface)?,
         AnyOutput::AtlasFind(value) => {
             render::search(&value.value.answer, max_bytes, explain, surface)?
         }
@@ -660,6 +661,7 @@ pub fn compact(
         }
         AnyOutput::AtlasChanges(value) => render::changes(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasOutline(value) => render::outline(&value.value.answer, max_bytes, surface)?,
+        AnyOutput::AtlasTrace(value) => render::trace(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasMap(value) => render::map(&value.value.answer, max_bytes)?,
         AnyOutput::AtlasCoverage(value) => render::coverage(&value.value.answer, max_bytes)?,
         AnyOutput::RemoteAtlas(value) => {

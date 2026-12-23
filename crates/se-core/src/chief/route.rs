@@ -40,12 +40,16 @@ impl AnyOp {
             #[cfg(feature = "import")]
             ImportNode(_) => None,
             AtlasAugment(_)
+            | AtlasAsk(_)
             | AtlasFind(_)
             | AtlasInspect(_)
             | AtlasRefs(_)
             | AtlasImpact(_)
             | AtlasChanges(_)
             | AtlasOutline(_)
+            | AtlasTrace(_)
+            | AtlasCallers(_)
+            | AtlasCalls(_)
             | AtlasMap(_)
             | AtlasCoverage(_)
             | ClientWatch(_)

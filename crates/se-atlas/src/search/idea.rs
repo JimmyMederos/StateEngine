@@ -25,6 +25,7 @@ use crate::index::{
     extract::{SymbolKind, display_name},
     store::ReadSnapshot,
 };
+use crate::query::made::{Judge, settled};
 use crate::search::{
     Budget, Hit, HitField, HitSource, KindFilter, MAX_LIMIT, MAX_MAX_BYTES, MatchKind, PageEnd,
     Scope, SearchOutcome, SearchRequest, index,
@@ -337,25 +338,43 @@ fn meanings(terms: &[Term]) -> Meanings {
     out
 }
 
-/// What the index holds of a file, by line.
-fn rows(snapshot: &ReadSnapshot<'_>, file: i64) -> Result<Vec<Row>> {
+/// What the index holds of a file, by line. A name passed to a macro is a
+/// definition only if the macro makes it one, and has no kind otherwise.
+fn rows(snapshot: &ReadSnapshot<'_>, file: &Choice, judge: &mut Judge) -> Result<Vec<Row>> {
     let mut select = snapshot.connection().prepare_cached(
-        "SELECT s.id, s.parent, s.kind, s.line, coalesce(s.end_line, s.line), v.tok, s.sig
+        "SELECT s.id, s.parent, s.kind, s.line, coalesce(s.end_line, s.line), v.tok, s.sig,
+                s.accuracy
          FROM sym s JOIN vocab v ON v.id = s.name WHERE s.file=?1 ORDER BY s.line, s.id",
     )?;
-    let rows = select
-        .query_map([file], |row| {
-            Ok(Row {
+    let stored = select
+        .query_map([file.id], |row| {
+            let kind: i64 = row.get(2)?;
+            let accuracy: Option<i64> = row.get(7)?;
+            let found = Row {
                 id: row.get(0)?,
                 parent: row.get(1)?,
-                kind: SymbolKind::from_code(row.get(2)?),
+                kind: SymbolKind::from_code(kind),
                 line: u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
                 end: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
                 lower: row.get(5)?,
                 header: row.get(6)?,
-            })
+            };
+            Ok((found, kind, accuracy))
         })?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<rusqlite::Result<Vec<(Row, i64, Option<i64>)>>>()?;
+    let mut rows = Vec::with_capacity(stored.len());
+    for (mut row, kind, accuracy) in stored {
+        // The words of the call stand for a header it does not have.
+        let words = row.header.as_deref().unwrap_or(&row.lower);
+        let made = settled(
+            judge,
+            snapshot.connection(),
+            &file.path,
+            (kind, Some(words), accuracy),
+        )?;
+        row.kind = made.and_then(SymbolKind::from_code);
+        rows.push(row);
+    }
     Ok(rows)
 }
 
@@ -469,6 +488,7 @@ impl Task<'_> {
         outcome: &mut SearchOutcome,
     ) -> Result<()> {
         let mut allowance = Allowance::default();
+        let mut judge = Judge::default();
         for file in files {
             if allowance.spent() {
                 break;
@@ -480,7 +500,7 @@ impl Task<'_> {
             if !allowance.fits(&file) {
                 continue;
             }
-            let rows = rows(snapshot, file.id)?;
+            let rows = rows(snapshot, &file, &mut judge)?;
             let answer = |row: &Row| row.kind.is_some_and(|kind| answers(kind, file.headings));
             if !rows.iter().any(answer) {
                 continue;

@@ -1,16 +1,14 @@
 //! The values of an enum and the alternatives of a sum type.
 use super::{Spec, outline::Found, source::Source, trait_of};
-use crate::index::extract::{MAX_SYMBOLS, SymbolKind};
-
-/// Values listed for one type.
-const MAX_VALUES: usize = 1024;
+use crate::index::extract::{MAX_MEMBERS, SymbolKind};
 
 pub(super) fn add(spec: &Spec, source: &Source<'_>, found: &mut Vec<Found>) {
     let mut added = Vec::new();
     for at in 0..found.len() {
         let Some(one) = found.get(at) else { break };
         let before = added.len();
-        if added.len() + found.len() >= MAX_SYMBOLS {
+        // One past the cap, so that the builder reports the file as cut.
+        if added.len() > MAX_MEMBERS {
             break;
         }
         match one.kind {
@@ -65,7 +63,6 @@ fn values(spec: &Spec, source: &Source<'_>, one: &Found, added: &mut Vec<Found>)
         .lines()
         .filter_map(|line| line.trim_start().strip_prefix("case "));
     let mut any = false;
-    let first = added.len();
     for list in cased {
         any = true;
         for item in split_top(list, b",") {
@@ -104,10 +101,7 @@ fn values(spec: &Spec, source: &Source<'_>, one: &Found, added: &mut Vec<Found>)
             continue;
         }
         let value = rest.is_empty() || rest.starts_with(['=', '(', ':', '{', '@', '[', '}']);
-        if value
-            && added.len() - first < MAX_VALUES
-            && !super::listed("option reserved extensions end", name)
-        {
+        if value && !super::listed("option reserved extensions end", name) {
             push(source, name, added);
         }
     }
@@ -179,7 +173,7 @@ fn alternatives(spec: &Spec, source: &Source<'_>, one: &Found, added: &mut Vec<F
         || text.starts_with("data")
         || text.starts_with("newtype");
     if sum {
-        for name in names.into_iter().take(MAX_VALUES) {
+        for name in names {
             push(source, name, added);
         }
     }

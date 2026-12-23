@@ -274,3 +274,172 @@ fn a_leftover_is_found_whatever_the_encoding_or_when_the_word_list_was_cut() -> 
     );
     Ok(())
 }
+
+#[test]
+fn a_data_file_keeps_two_lines_around_the_name_and_counts_the_rest() -> TestResult {
+    let row = |n: usize| {
+        let before = "x".repeat(300);
+        format!(
+            "  {{\"note\": \"{before}\", \"function\": \"guard::exact_host\", \"line\": {n}}},\n"
+        )
+    };
+    let inventory = format!("[\n{}  {{}}\n]\n", (0..5).map(row).collect::<String>());
+    let calls = "    guard::exact_host();\n".repeat(5);
+    let user = format!("use crate::guard;\npub fn go() {{\n{calls}}}\n");
+    let repo = TestRepo::build(
+        "leftovers-data",
+        &[
+            ("src/lib.rs", "pub mod guard;\npub mod user;\n"),
+            ("src/guard.rs", "pub fn host_matches() {}\n"),
+            ("src/user.rs", &user),
+            ("inventory.json", &inventory),
+            ("table.csv", "exact_host,1\nexact_host,2\nexact_host,3\n"),
+            (
+                "guard.ini",
+                "[guard]\na = exact_host\nb = exact_host\nc = exact_host\n",
+            ),
+            // Styles call nothing either, but every line was written by hand.
+            (
+                "look.scss",
+                ".a { @include exact_host; }\n.b { @include exact_host; }\n.c { @include exact_host; }\n",
+            ),
+        ],
+    )?;
+    let lost = removed("src/guard.rs", "exact_host", SymbolKind::Function, None);
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let of = |path: &str| -> Vec<(u32, u32)> {
+        let uses = found.uses.iter().filter(|one| one.path == path);
+        uses.map(|one| (one.line, one.more_in_file)).collect()
+    };
+    // Every line of code is work; one line of data shows what the rest say.
+    assert_eq!(
+        of("src/user.rs"),
+        (3..8).map(|n| (n, 0)).collect::<Vec<_>>()
+    );
+    assert_eq!(of("inventory.json"), [(2, 0), (3, 3)]);
+    assert_eq!(of("table.csv"), [(1, 0), (2, 1)]);
+    assert_eq!(of("guard.ini"), [(2, 0), (3, 1)]);
+    assert_eq!(of("look.scss"), [(1, 0), (2, 0), (3, 0)]);
+    assert_eq!((found.code.lines, found.code.files), (5, 1));
+    assert_eq!((found.text.lines, found.text.files), (14, 4));
+    let long = found.uses.iter().find(|one| one.path == "inventory.json");
+    let text = &long.ok_or("no data line")?.text;
+    assert!(
+        text.len() <= 240 && text.contains("\"guard::exact_host\", \"line\": 0"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stale_use_is_told_from_a_rivals_line_by_line() -> TestResult {
+    // `renamed`: the re-export already says the new name, or still the old.
+    for renamed in [true, false] {
+        let export = if renamed {
+            "remove_session"
+        } else {
+            "delete_session"
+        };
+        let lib = format!(
+            "//! See [`delete_session`].\nmod cleanup;\nmod context;\nmod life;\nmod port;\nmod screen;\npub use life::{export};\npub fn close() {{\n    crate::delete_session();\n}}\n"
+        );
+        let repo = TestRepo::build(
+            "leftovers-re-export",
+            &[
+                ("Cargo.toml", "[package]\nname = \"example\"\n"),
+                ("src/lib.rs", &lib),
+                ("src/life.rs", "pub fn remove_session() -> bool { true }\n"),
+                (
+                    "src/cleanup.rs",
+                    "pub fn sweep() -> bool {\n    crate::delete_session()\n}\n",
+                ),
+                // Another function of the name, in a file that calls the lost
+                // one too.
+                (
+                    "src/context.rs",
+                    "pub fn delete_session() {\n    crate::delete_session();\n}\npub fn all() {\n    delete_session();\n}\n",
+                ),
+                (
+                    "src/screen.rs",
+                    "use crate::{context::delete_session, life};\npub fn go() {\n    delete_session();\n    life::delete_session();\n    crate::sweep();\n}\n",
+                ),
+                (
+                    "src/port.rs",
+                    "pub fn run(port: &Port) {\n    crate::context::delete_session();\n    port.delete_session();\n    Port::delete_session(port);\n}\n",
+                ),
+            ],
+        )?;
+        let lost = removed("src/life.rs", "delete_session", SymbolKind::Function, None);
+        let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+        let mut expected = vec![
+            ("src/cleanup.rs", 2, Place::Code),
+            ("src/context.rs", 2, Place::Code),
+        ];
+        // A file that only says the name, or calls it, gives it to no one.
+        if !renamed {
+            expected.push(("src/lib.rs", 7, Place::Code));
+        }
+        expected.push(("src/lib.rs", 9, Place::Code));
+        expected.push(("src/screen.rs", 4, Place::Code));
+        expected.push(("src/lib.rs", 1, Place::Comment));
+        assert_eq!(places(&found), expected, "{renamed}: {found:?}");
+        assert_eq!(
+            (found.others.lines, found.others.files),
+            (7, 3),
+            "{found:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_index_file_that_says_the_new_name_leaves_its_old_importers_stale() -> TestResult {
+    let repo = TestRepo::build(
+        "leftovers-index-ts",
+        &[
+            ("app/package.json", "{\"name\": \"@example/app\"}\n"),
+            (
+                "app/view/index.ts",
+                "export { FreshView } from \"./view\"\n",
+            ),
+            (
+                "app/view/view.tsx",
+                "export function FreshView() { return null }\n",
+            ),
+            ("web/package.json", "{\"name\": \"@example/web\"}\n"),
+            (
+                "web/page.tsx",
+                "export function NewView() { return null }\n",
+            ),
+            (
+                "app/one.tsx",
+                "import { NewView } from \"./view\"\nexport const One = () => <NewView />\n",
+            ),
+            (
+                "web/two.tsx",
+                "import { NewView } from \"./page\"\nexport const Two = () => <NewView />\n",
+            ),
+            // Known by its package alone, then one that is not here.
+            (
+                "web/three.tsx",
+                "import { NewView } from \"@example/app/view\"\nexport const Three = () => <NewView />\n",
+            ),
+            (
+                "web/four.tsx",
+                "import { NewView } from \"elsewhere\"\nexport const Four = () => <NewView />\n",
+            ),
+        ],
+    )?;
+    let lost = removed("app/view/view.tsx", "NewView", SymbolKind::Function, None);
+    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let expected = ["app/one.tsx", "web/three.tsx"]
+        .map(|path| [(path, 1, Place::Code), (path, 2, Place::Code)])
+        .concat();
+    assert_eq!(places(&found), expected, "{found:?}");
+    assert_eq!(
+        (found.others.lines, found.others.files),
+        (5, 3),
+        "{found:?}"
+    );
+    Ok(())
+}

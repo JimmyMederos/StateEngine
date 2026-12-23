@@ -142,6 +142,7 @@ mod tests {
             "export class Hono<\n  E extends Env = {},\n  S extends Schema = {},\n  BasePath extends string = '/'\n> {\n  routes: RouterRoute[] = []\n  get(path: string) {\n    return path\n  }\n  route<P extends string, O extends { a: string } = {}>(path: P) {\n    return path\n  }\n}\nexport function next() {}\n",
             &[
                 ("Hono", 1, 13),
+                ("routes", 6, 6),
                 ("get", 7, 9),
                 ("route", 10, 12),
                 ("next", 14, 14),
@@ -149,7 +150,7 @@ mod tests {
         );
         expect(
             "export class Context<\n  // oxlint-disable-next-line\n  E extends Env = any,\n  P extends string = any,\n  I extends Input = {},\n> {\n  #raw: HonoRequest<P, I['out']> | undefined\n  json() {\n    return 1\n  }\n}\n",
-            &[("Context", 1, 11), ("json", 8, 10)],
+            &[("Context", 1, 11), ("raw", 7, 7), ("json", 8, 10)],
         );
         expect(
             "export class HonoRequest<P extends string = '/', I extends Input['out'] = {}> {\n  param(key: string) {\n    return key\n  }\n}\n",
@@ -169,7 +170,7 @@ mod tests {
         );
         expect(
             "export type Pick2<\n  T extends { id: string } = {\n    id: string\n  }\n> = {\n  picked: T\n}\ntype Next = {}\n",
-            &[("Pick2", 1, 7), ("Next", 8, 8)],
+            &[("Pick2", 1, 7), ("picked", 6, 6), ("Next", 8, 8)],
         );
         expect(
             "export async function load<T extends { id: string } = {}>(\n  at: T\n): Promise<{ ok: T }> {\n  return { ok: at }\n}\nexport const pick = <T extends { a: 1 } = {}>(t: T) => {\n  return t\n}\nconst map: Map<string, { n: number }> = new Map()\n",
@@ -213,6 +214,8 @@ mod tests {
                 ("splitPathRe", 1, 1),
                 ("splitByStarRe", 2, 2),
                 ("LinearRouter", 3, 12),
+                ("name", 4, 4),
+                ("routes", 5, 5),
                 ("add", 6, 8),
                 ("match", 9, 11),
             ],

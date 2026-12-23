@@ -100,7 +100,7 @@ impl Matching {
         candidate.text = if field == HitField::Path {
             text.to_owned()
         } else {
-            confirm::hit_text(text)
+            confirm::hit_text(text, 0)
         };
         Some(candidate)
     }

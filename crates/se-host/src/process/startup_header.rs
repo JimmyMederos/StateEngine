@@ -11,7 +11,7 @@ use se_core::ops::{
     assignment::{AssignmentState, classify_open_record},
 };
 use se_mcp::prompt::{
-    ManagedStartupHeader, StartupAssignmentScope, StartupAssignments, StartupCount,
+    ManagedStartupHeader, StartupAssignmentScope, StartupAssignments, StartupCount, StartupNote,
     StartupReadFault,
 };
 use se_store::{Actor, EventBody, ProjectionRecord, ReadBudget, Snapshot, StoreErrorCode};
@@ -51,10 +51,11 @@ impl super::LaunchCoordinator {
             }
             Err(err) => Err(err),
         };
-        let (unread_mail, assignments) = counts.unwrap_or_else(|err| {
-            let fault = classify_se_error(&err);
-            (StartupCount::Fault(fault), StartupAssignments::Fault(fault))
-        });
+        let LiveCounts {
+            unread_mail,
+            saved_note,
+            assignments,
+        } = counts.unwrap_or_else(|err| LiveCounts::fault(classify_se_error(&err)));
         let header = ManagedStartupHeader {
             seat_name: plan.agent.name.clone(),
             agent_id: plan.agent.id.clone(),
@@ -62,6 +63,7 @@ impl super::LaunchCoordinator {
             project_id: plan.project.id.clone(),
             unread_mail,
             assignments,
+            saved_note,
             chief: plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome,
         };
         se_mcp::prompt::initial_input_with_header(&header, plan.input.task.as_deref())
@@ -91,17 +93,41 @@ fn classify_se_error(err: &SeError) -> StartupReadFault {
     }
 }
 
+/// What waits for a seat, as one snapshot read it.
+struct LiveCounts {
+    unread_mail: StartupCount,
+    saved_note: StartupNote,
+    assignments: StartupAssignments,
+}
+
+impl LiveCounts {
+    fn fault(fault: StartupReadFault) -> Self {
+        Self {
+            unread_mail: StartupCount::Fault(fault),
+            saved_note: StartupNote::Fault(fault),
+            assignments: StartupAssignments::Fault(fault),
+        }
+    }
+}
+
 fn read_live_counts<R: Snapshot>(
     read: &mut R,
     agent_id: &AgentId,
     timeout: Duration,
-) -> (StartupCount, StartupAssignments) {
-    let unread_mail = match read.resume_head(Actor::Agent(agent_id.clone())) {
-        Ok(Read::Present { value }) => StartupCount::Exact(value.unread),
-        Ok(Read::Absent { .. }) => StartupCount::Fault(StartupReadFault::Absent),
-        Ok(Read::Unknown { .. }) => StartupCount::Fault(StartupReadFault::Unknown),
-        Ok(Read::Unreadable { .. }) => StartupCount::Fault(StartupReadFault::Unreadable),
-        Err(err) => StartupCount::Fault(classify_store_error(err.code)),
+) -> LiveCounts {
+    let head = match read.resume_head(Actor::Agent(agent_id.clone())) {
+        Ok(Read::Present { value }) => Ok(value),
+        Ok(Read::Absent { .. }) => Err(StartupReadFault::Absent),
+        Ok(Read::Unknown { .. }) => Err(StartupReadFault::Unknown),
+        Ok(Read::Unreadable { .. }) => Err(StartupReadFault::Unreadable),
+        Err(err) => Err(classify_store_error(err.code)),
+    };
+    let (unread_mail, saved_note) = match head {
+        Ok(head) if head.working_state.is_some() => {
+            (StartupCount::Exact(head.unread), StartupNote::Saved)
+        }
+        Ok(head) => (StartupCount::Exact(head.unread), StartupNote::None),
+        Err(fault) => (StartupCount::Fault(fault), StartupNote::Fault(fault)),
     };
     let scope = match read.project_captain() {
         Ok(Read::Present { value }) => match &value.current.body {
@@ -134,7 +160,11 @@ fn read_live_counts<R: Snapshot>(
             }
         }
     };
-    (unread_mail, assignments)
+    LiveCounts {
+        unread_mail,
+        saved_note,
+        assignments,
+    }
 }
 
 fn summarize_assignments(

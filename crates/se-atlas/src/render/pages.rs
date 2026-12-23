@@ -168,6 +168,7 @@ pub(super) fn row(site: &Reference) -> Row<'_> {
             },
             import: None,
         },
+        more: 0,
     }
 }
 /// Which definition a row reaches, when the target names several.
@@ -505,10 +506,11 @@ pub(super) fn declarations(value: &Outline, most: usize) -> String {
     output.push('\n');
     for symbol in value.symbols.iter().take(most) {
         output.push_str(&format!(
-            "  L{} {:?} {}\n",
+            "  L{} {:?} {}{}\n",
             extent(symbol.span),
             symbol.kind,
-            escape(&symbol.name)
+            escape(&symbol.name),
+            members::inline(symbol)
         ));
     }
     output

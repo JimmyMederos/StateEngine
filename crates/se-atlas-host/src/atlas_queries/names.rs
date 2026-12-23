@@ -11,17 +11,19 @@ use se_atlas::{
     query::{
         Resolved,
         leftovers::{Leftovers, Place, Total},
-        names::{Change, NameDelta, Texts, changed_names, gone_files},
+        names::{Change, NameDelta, Texts, gone_files},
     },
 };
 use se_types::{Read, code::*};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
 /// How long looking for uses may take, all names together.
 const NAME_WORK: Duration = Duration::from_millis(1_500);
+/// How long counting the lines one redeclared name leaves out may take.
+const COUNT_WORK: Duration = Duration::from_millis(300);
 /// Uses of one redeclared name listed.
 const MAX_USES: usize = 200;
 /// JSON bytes of all names together, so an answer still fits one remote
@@ -112,7 +114,7 @@ fn is_lost(name: &ChangedName) -> bool {
 pub(super) fn names(engine: &Root, texts: &[Texts<'_>]) -> AtlasResult<Names> {
     let deadline = Instant::now() + NAME_WORK;
     let files = gone_files(texts);
-    let (mut deltas, more) = changed_names(texts);
+    let (mut deltas, more) = engine.changed_names(texts)?;
     // A file that moved whole took its names along.
     deltas.retain(|delta| {
         let Change::Moved { path, .. } = &delta.change else {
@@ -195,12 +197,15 @@ fn wire_change(change: &Change) -> AtlasResult<NameChange> {
     })
 }
 
-/// The uses of a name `path` lost; the caller names it.
-fn named(path: &str, found: Leftovers) -> AtlasResult<ChangedName> {
-    let total = |total: Total| UseTotal {
+fn total(total: Total) -> UseTotal {
+    UseTotal {
         lines: total.lines,
         files: total.files,
-    };
+    }
+}
+
+/// The uses of a name `path` lost; the caller names it.
+fn named(path: &str, found: Leftovers) -> AtlasResult<ChangedName> {
     let uses = found.uses.into_iter().map(|one| {
         Ok(NameUse {
             path: RelativePath::new(one.path)?,
@@ -214,6 +219,7 @@ fn named(path: &str, found: Leftovers) -> AtlasResult<ChangedName> {
                 Place::Docs => UsePlace::Docs,
                 Place::Config => UsePlace::Config,
             },
+            more_in_file: one.more_in_file,
         })
     });
     Ok(ChangedName {
@@ -226,13 +232,15 @@ fn named(path: &str, found: Leftovers) -> AtlasResult<ChangedName> {
         code: total(found.code),
         text: total(found.text),
         others: total(found.others),
+        imports: UseTotal::default(),
+        counts_cut: false,
         complete: found.complete,
     })
 }
 
 /// The lines that use a declaration whose signature or value changed: its
 /// verified callers, and those told by name alone when no other declaration
-/// has the name.
+/// has the name. Every other line that says the name is counted by what it is.
 fn users(
     engine: &Root,
     delta: &NameDelta,
@@ -262,12 +270,7 @@ fn users(
                 byte_column: 0,
             },
         }),
-        kinds: vec![
-            ReferenceKind::Call,
-            ReferenceKind::Export,
-            ReferenceKind::TypeUse,
-            ReferenceKind::ValueUse,
-        ],
+        kinds: Vec::new(),
         include_name_only: true,
         next: None,
         budget: QueryBudget {
@@ -277,7 +280,9 @@ fn users(
         },
     };
     let mut found = named(&delta.path, Leftovers::default())?;
-    let (mut code, mut others) = (BTreeSet::new(), BTreeSet::new());
+    // By file, the lines that use it and all known to mean it.
+    let (mut code, mut imported) = (BTreeSet::new(), BTreeSet::new());
+    let mut known: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     loop {
         let page = match engine.refs(&query)?.data {
             Read::Present { value } => value,
@@ -289,8 +294,15 @@ fn users(
             };
             let (path, line) = (&site.site.path, site.site.span.map_or(0, |s| s.start.line));
             if site.accuracy == Accuracy::NameOnly && !alone {
-                found.others.lines += 1;
-                others.insert(path.as_str().to_owned());
+                continue;
+            }
+            let lines = known.entry(path.as_str().to_owned()).or_default();
+            if !lines.insert(line) {
+                continue;
+            }
+            if site.kind == ReferenceKind::Import {
+                found.imports.lines += 1;
+                imported.insert(path.as_str().to_owned());
                 continue;
             }
             found.code.lines += 1;
@@ -302,6 +314,7 @@ fn users(
                     text: site.spelling.clone(),
                     enclosing: site.enclosing_name.clone(),
                     place: UsePlace::Code,
+                    more_in_file: 0,
                 });
             }
         }
@@ -316,6 +329,11 @@ fn users(
         };
     }
     found.code.files = u32::try_from(code.len()).unwrap_or(u32::MAX);
-    found.others.files = u32::try_from(others.len()).unwrap_or(u32::MAX);
+    found.imports.files = u32::try_from(imported.len()).unwrap_or(u32::MAX);
+    let deadline = deadline.min(Instant::now() + COUNT_WORK);
+    let rest = engine.mentions(delta, line, &known, deadline)?;
+    found.text = total(rest.text);
+    found.others = total(rest.others);
+    found.counts_cut = !rest.complete;
     Ok(found)
 }

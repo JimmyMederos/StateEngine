@@ -1,36 +1,74 @@
 //! Rust outline rules: items, `impl` blocks named by their self type, trait
-//! and impl methods, and bodyless `mod`, `struct`, `type`, `const` items.
+//! and impl methods, bodyless `mod`, `struct`, `type`, `const` items, enum
+//! values and struct fields.
+pub(crate) mod macros;
+
 use super::outline::{Decl, Scope, SymbolKind, ident, skip_group};
 
 pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
     let rest = strip_attributes(header);
-    let (exported, rest) = visibility(rest);
-    let rest = qualifiers(rest);
+    let (exported, visible) = visibility(rest);
+    let rest = qualifiers(visible);
     let (keyword, after) = split_word(rest);
-    let name = ident(after.trim_start());
-    let kind = match keyword {
-        "fn" if scope.in_type() => SymbolKind::Method,
+    let after = after.trim_start();
+    let (name, kind) = match keyword {
+        "fn" if scope.in_type() => (ident(after), SymbolKind::Method),
+        "impl" if !scope.statement => (impl_name(after), SymbolKind::Impl),
+        "enum" | "trait" if scope.statement => return None,
+        "macro_rules!" => (ident(after), SymbolKind::Macro),
+        // `static ref NAME`, as lazily built statics are written.
+        "static" => {
+            let after = ["ref ", "mut "]
+                .into_iter()
+                .find_map(|word| after.strip_prefix(word))
+                .map_or(after, str::trim_start);
+            (ident(after), SymbolKind::Variable)
+        }
+        _ => match (item_kind(keyword), scope.entries) {
+            (Some(kind), _) => (ident(after), kind),
+            (None, Some(entry)) => return member(visible, entry, scope, exported),
+            (None, None) => return None,
+        },
+    };
+    // `$name` in a macro's rules stands for no name of its own.
+    if name == "_" || name.contains('$') {
+        return None;
+    }
+    Decl::new(name, kind, exported && kind != SymbolKind::Impl)
+}
+
+/// The kind an item keyword declares.
+fn item_kind(keyword: &str) -> Option<SymbolKind> {
+    Some(match keyword {
         "fn" => SymbolKind::Function,
         "struct" | "union" => SymbolKind::Struct,
-        "enum" if !scope.statement => SymbolKind::Enum,
-        "trait" if !scope.statement => SymbolKind::Interface,
+        "enum" => SymbolKind::Enum,
+        "trait" => SymbolKind::Interface,
         "mod" => SymbolKind::Module,
         "type" => SymbolKind::Type,
         "const" => SymbolKind::Const,
         "static" => SymbolKind::Variable,
-        "macro_rules!" => SymbolKind::Macro,
-        "impl" if !scope.statement => {
-            return Decl::new(impl_name(after), SymbolKind::Impl, false);
-        }
         _ => return None,
-    };
-    if name == "_" {
-        return None;
-    }
-    Decl::new(name, kind, exported)
+    })
 }
 
-fn strip_attributes(mut text: &str) -> &str {
+/// A value of the enclosing enum (`Name`, `Name(..)`, `Name { .. }`,
+/// `Name = 1`) or a field of the enclosing struct (`name: Type`).
+fn member(text: &str, entry: SymbolKind, scope: Scope, exported: bool) -> Option<Decl> {
+    let text = text.strip_prefix("r#").unwrap_or(text);
+    let name = ident(text);
+    let tail = text[name.len()..].trim_start();
+    let fits = match entry {
+        SymbolKind::Variant => tail.is_empty() || tail.starts_with(['(', '=']),
+        _ => scope.statement && tail.starts_with(':') && !tail.starts_with("::"),
+    };
+    let named = !name.contains('$') && !name.starts_with(|c: char| c.is_ascii_digit());
+    (fits && named)
+        .then(|| Decl::new(name, entry, exported))
+        .flatten()
+}
+
+pub(super) fn strip_attributes(mut text: &str) -> &str {
     loop {
         text = text.trim_start();
         let Some(rest) = text.strip_prefix('#') else {
@@ -51,7 +89,7 @@ fn visibility(text: &str) -> (bool, &str) {
     };
     let trimmed = rest.trim_start();
     if trimmed.starts_with('(') {
-        return (false, skip_group(trimmed, b'(', b')'));
+        return (false, skip_group(trimmed, b'(', b')').trim_start());
     }
     if rest.starts_with(char::is_whitespace) {
         return (true, trimmed);
@@ -102,6 +140,12 @@ fn split_word(text: &str) -> (&str, &str) {
 /// The self type of an `impl` header: `impl<T> Trait for path::Type<T>` names
 /// `Type`.
 fn impl_name(after: &str) -> &str {
+    let path = impl_path(after);
+    ident(path.rsplit("::").next().unwrap_or(path))
+}
+
+/// The self type of what follows `impl`, with the modules written before it.
+pub(crate) fn impl_path(after: &str) -> &str {
     let mut rest = after.trim_start();
     if rest.starts_with('<') {
         rest = skip_group(rest, b'<', b'>').trim_start();
@@ -115,8 +159,7 @@ fn impl_name(after: &str) -> &str {
     let path_end = target
         .find(|c: char| c == '<' || c.is_whitespace() || c == '{')
         .unwrap_or(target.len());
-    let path = &target[..path_end];
-    ident(path.rsplit("::").next().unwrap_or(path))
+    &target[..path_end]
 }
 
 fn top_level_for(text: &str) -> Option<usize> {

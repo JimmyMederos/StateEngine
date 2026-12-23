@@ -66,7 +66,7 @@ pub(crate) fn search(
     let judge = |file: i64, path: &str, line: u32, field: HitField, text: &str| {
         let mut candidate = Candidate::new(file, path, line, field, 1);
         candidate.record(0, hit);
-        candidate.text = confirm::hit_text(text);
+        candidate.text = confirm::hit_text(text, 0);
         Some(candidate)
     };
     let reads = Reads {

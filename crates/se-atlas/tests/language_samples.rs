@@ -100,6 +100,13 @@ fn every_language_lists_exactly_what_its_sample_defines() {
             .iter()
             .map(|one| format!("{} {} {}", one.line, one.kind.name(), one.name))
             .collect();
+        let mut places = BTreeSet::new();
+        for one in &found.symbols {
+            if !places.insert((one.line, &one.name, one.parent)) {
+                let (path, line, name) = (sample.path, one.line, &one.name);
+                wrong.push(format!("{path}: lists {name} on line {line} twice"));
+            }
+        }
         let missing: Vec<&&str> = sample
             .defines
             .iter()
@@ -270,5 +277,30 @@ fn a_component_is_tested_by_what_imports_it_not_by_a_shared_local_name() -> Test
         let covering: Vec<&str> = found.tests.items.iter().map(|t| t.path.as_str()).collect();
         assert_eq!((callers, covering), (users, tests), "{file}");
     }
+    Ok(())
+}
+
+#[test]
+fn users_of_a_file_are_read_past_blank_lines() -> TestResult {
+    let repo = TestRepo::build(
+        "blank-lines",
+        &[
+            ("lib/store.rb", "def save\n  1\nend\n"),
+            (
+                "lib/user.rb",
+                "# Uses it.\n\nrequire_relative 'store'\n\nsave\n",
+            ),
+        ],
+    )?;
+    let request = RefsRequest::new(Target::Auto("lib/store.rb".into()));
+    let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
+        return Err("the file must resolve".into());
+    };
+    let lines: Vec<(&str, u32)> = found
+        .groups
+        .iter()
+        .flat_map(|group| group.lines.iter().map(|at| (group.path.as_str(), at.line)))
+        .collect();
+    assert_eq!(lines, [("lib/user.rb", 3)]);
     Ok(())
 }

@@ -6,9 +6,14 @@ use crate::service::{
     error::index_error,
     reconcile,
     root::Root,
-    wire::{find, history, nav, outline},
+    wire::{find, history, nav, outline, trace},
 };
-use se_atlas::query::{Answer as Found, Resolved, Target, hooks::hooks, outline::OutlineRequest};
+use se_atlas::query::{
+    Answer as Found, Resolved, SymbolRef, Target,
+    hooks::hooks,
+    outline::OutlineRequest,
+    target::{Namesakes, namesakes},
+};
 use se_types::code::AtlasText as _;
 use se_types::{
     AgentId, EventId, Page, Read, Result,
@@ -16,7 +21,7 @@ use se_types::{
         Answer, AtlasActor, AtlasPrincipal, AtlasTarget, ChangesQuery, CodeChange, CoverageReason,
         FindQuery, Impact, ImpactQuery, IndexState, Outline, OutlineQuery, QueryText, RecordHit,
         RecordPointer, ReferenceHit, RefsQuery, RelativePath, RepoHub, RepoMap, ResumeCode,
-        ResumeRequest, SearchResults,
+        ResumeRequest, SearchResults, Trace, TraceQuery,
     },
 };
 use std::time::Instant;
@@ -131,6 +136,12 @@ impl Root {
         nav::impact(&self.shared, &index, &dirty, query, records)
     }
 
+    /// Who calls a function, what it calls, or how one reaches another.
+    pub fn trace(&self, query: &TraceQuery) -> Result<Answer<Read<Trace>>> {
+        let (index, dirty) = self.shared.snapshot()?;
+        trace::trace(&self.shared, &index, &dirty, query)
+    }
+
     pub fn outline(
         &self,
         query: &OutlineQuery,
@@ -181,6 +192,20 @@ impl Root {
         let target = nav::target(target)?;
         self.shared.with_reader(|reader| {
             se_atlas::query::resolve(reader, &target).map_err(|e| index_error(&e))
+        })
+    }
+
+    /// What else bears the name of resolved `symbols`.
+    pub fn namesakes(&self, symbols: &[SymbolRef]) -> Result<Namesakes> {
+        self.shared
+            .with_reader(|reader| namesakes(reader, symbols).map_err(|e| index_error(&e)))
+    }
+
+    /// Indexed paths ending in `ending`, and whether there are more.
+    #[cfg(feature = "listener")]
+    pub fn paths_ending(&self, ending: &str, limit: usize) -> Result<(Vec<String>, bool)> {
+        self.shared.with_reader(|reader| {
+            se_atlas::query::paths_ending(reader, ending, limit).map_err(|e| index_error(&e))
         })
     }
 
