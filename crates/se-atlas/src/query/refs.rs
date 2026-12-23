@@ -28,7 +28,7 @@ use super::{
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{SymbolKind, is_module_source, is_prose_or_data},
+    extract::{SymbolKind, is_module_source, is_prose_or_data, same_family},
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{
@@ -603,9 +603,11 @@ fn symbol_candidates(
             candidate
         })
         .collect();
-    let (siblings, others): (Vec<_>, Vec<_>) = rest
-        .into_iter()
-        .partition(|(path, _)| dirs.contains(dir_of(path)) && is_module_source(path));
+    let (siblings, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(path, _)| {
+        dirs.contains(dir_of(path))
+            && is_module_source(path)
+            && defining.iter().any(|file| same_family(&file.path, path))
+    });
     out.extend(siblings.into_iter().map(|(path, file)| {
         Candidate::new(
             file,

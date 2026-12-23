@@ -4,8 +4,8 @@
 //! Building an offer never advances anything: core commits the cursor only
 //! when the consumer acknowledges delivery.
 use super::{
-    Examined, PageFacts, answer, checked, cursor, envelope, find::admits, page, pointer, records,
-    size, unknown,
+    Examined, PageFacts, answer, check_scope, checked, cursor, envelope, find::admits, page,
+    pointer, records, size, unknown,
 };
 use crate::service::{
     authorship,
@@ -78,7 +78,7 @@ pub(crate) fn changes(
     query: &ChangesQuery,
     viewer: &AtlasPrincipal,
 ) -> Result<Answer<Read<Page<CodeChange>>>> {
-    query.scope.validate()?;
+    check_scope(&query.scope)?;
     let (since, found) = shared.with_reader(|reader| read_changes(reader, index, query, viewer))?;
     let found = match found {
         ChangesAnswer::Found(found) => found,

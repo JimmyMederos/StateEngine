@@ -223,7 +223,7 @@ pub(super) static ROWS: &[Spec] = &[
     Spec {
         tag: "ini",
         ext: "ini properties cfg conf cnf prefs env service socket timer mount path target slice desktop inf reg \
-            editorconfig gitconfig gitmodules npmrc flake8 pylintrc url theme",
+            editorconfig gitconfig gitmodules npmrc flake8 pylintrc url theme pri prf prl qdocconf",
         names: ".env .editorconfig .gitconfig .gitmodules .npmrc .yarnrc .flake8 .pylintrc .coveragerc .hgrc config",
         lex: LexSpec {
             start: &["#", ";", "!"],

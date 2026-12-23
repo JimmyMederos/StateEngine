@@ -18,6 +18,7 @@ mod members;
 mod outline;
 mod pattern;
 pub(super) mod resolve;
+mod sniff;
 mod source;
 mod special;
 mod table;
@@ -25,6 +26,7 @@ pub(super) mod tests_of;
 
 pub(crate) use outline::declares;
 pub(super) use outline::outline;
+pub(super) use sniff::named;
 pub(crate) use source::first_word;
 
 use super::{Grammar, SymbolKind, lex::LexSpec};
@@ -285,7 +287,7 @@ struct Lookup {
     tags: HashMap<&'static str, &'static Spec>,
 }
 
-/// The first row naming an extension owns it; [`learn::settle`] looks at the
+/// The first row naming an extension owns it; [`sniff::settle`] looks at the
 /// text when several languages share one.
 static LOOKUP: LazyLock<Lookup> = LazyLock::new(|| {
     let mut found = Lookup {
@@ -312,7 +314,8 @@ static LOOKUP: LazyLock<Lookup> = LazyLock::new(|| {
 /// Endings and names of files that hold prose or records, never code.
 const PROSE: &str = "txt text rst adoc asciidoc org textile wiki log out csv tsv psv dat po pot srt vtt eml mbox \
     ics vcf bib ris diff patch rej sum sha256 sha512 sha1 md5 asc pem crt cer key pub sig lst man 1 2 3 4 5 6 7 8 \
-    stderr stdout snap ndjson jsonl geojson map har dic aff ftl strings xliff lock license rtf";
+    stderr stdout snap ndjson jsonl geojson map har dic aff ftl strings xliff lock license rtf svg \
+    pod ps eps afm xpm xbm page dtd ent pc la";
 const PROSE_NAMES: &str = "license licence copying copyright readme changelog changes history news authors \
     contributors credits notice todo install thanks maintainers version codeowners owners patents unlicense";
 
@@ -346,12 +349,12 @@ pub(super) fn is_prose_name(path: &str) -> bool {
 pub(super) fn by_text(path: &str, known: Grammar, text: &str) -> Grammar {
     let grammar = match known {
         Grammar::Text if is_prose_name(path) => return known,
-        Grammar::Text => learn::declared(text)
+        Grammar::Text => sniff::declared(text)
             .or_else(|| learn::learned(text).map(Grammar::Listed))
             .unwrap_or(known),
         other => other,
     };
-    learn::settle(path, grammar, text)
+    sniff::settle(path, grammar, text)
 }
 
 /// Feed `each` name that holds a character the tokenizer splits at, such as

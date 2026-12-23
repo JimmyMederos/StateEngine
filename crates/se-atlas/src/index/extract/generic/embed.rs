@@ -6,7 +6,7 @@
 //! it as if it stood alone, and every offset and line number is the file's.
 //! The markup around the parts is kept only where it uses code: component
 //! tags, bound attributes and `{expressions}`.
-use super::{Grammar, Spec, by_tag, learn, trait_of};
+use super::{Grammar, Spec, by_tag, sniff, trait_of};
 use crate::index::extract::{
     Symbol, SymbolKind, lex, markup,
     outline::{self, Builder, Decl},
@@ -130,32 +130,38 @@ pub(crate) fn outline(
     let spec = carrier(grammar)?;
     let mut symbols: Vec<Symbol> = Vec::new();
     let mut truncated = false;
-    let mut add = |mut found: Vec<Symbol>, cut: bool| {
+    let mut add = |mut found: Vec<Symbol>, cut: bool, under: Option<usize>| {
         let base = symbols.len();
         for symbol in &mut found {
-            symbol.parent = symbol.parent.map(|parent| parent + base);
+            symbol.parent = symbol.parent.map(|parent| parent + base).or(under);
         }
         symbols.append(&mut found);
         truncated |= cut;
     };
-    if matches!(spec.tag, "vue" | "svelte" | "astro") {
-        add(component(path_stem, text), false);
-    }
+    let named = matches!(spec.tag, "vue" | "svelte" | "astro").then(|| component(path_stem, text));
+    // A style rule belongs to its component: a class `.count` is no rival
+    // of the `count` its script imports.
+    let styles = named.as_ref().filter(|one| !one.is_empty()).map(|_| 0);
+    add(named.unwrap_or_default(), false, None);
     if spec.is(trait_of::ELEMENTS) {
         let masked = lex::mask_with(text, &spec.lex, true);
         let mut builder = Builder::new(text, &masked);
         super::outline(spec, text, &masked, &mut builder);
-        add(builder.symbols, builder.truncated);
+        add(builder.symbols, builder.truncated, None);
     }
     if spec.tag == "mdx" {
         let mut builder = Builder::new(text, text);
         markup::outline(Grammar::Markdown, text, text, &mut builder);
-        add(builder.symbols, builder.truncated);
+        add(builder.symbols, builder.truncated, None);
     }
     for layer in layers(grammar, text).iter().filter(|layer| layer.declares) {
         let masked = lex::mask_for(layer.grammar, &layer.text);
         let (found, cut) = outline::outline(layer.grammar, &layer.text, &masked);
-        add(found, cut);
+        let css = layer
+            .grammar
+            .listed()
+            .is_some_and(|spec| spec.family() == "css");
+        add(found, cut, styles.filter(|_| css));
     }
     symbols.truncate(crate::index::extract::MAX_SYMBOLS);
     Some((symbols, truncated))
@@ -193,7 +199,7 @@ impl Parts {
             }
             "astro" => {
                 let from = parts.front_matter(text);
-                parts.markup(&hidden(text, (0, from)), Style::BRACES);
+                parts.markup(&hidden(text, &[(0, from)]), Style::BRACES);
             }
             "svelte" => parts.markup(text, Style::BRACES),
             "vue" => parts.markup(text, Style::BOUND),
@@ -243,7 +249,7 @@ impl Parts {
     /// `import` and `export` statements of an MDX page, each up to a blank
     /// line; returns the text with them and its code samples hidden.
     fn module_lines(&mut self, text: &str) -> String {
-        let mut body = text.to_owned();
+        let mut hide = Vec::new();
         let (mut at, mut fence, mut module) = (0, false, false);
         for line in text.split_inclusive('\n') {
             let span = (at, at + line.len());
@@ -251,21 +257,21 @@ impl Parts {
             let marks = line.trim_start();
             if marks.starts_with("```") || marks.starts_with("~~~") {
                 fence = !fence;
-                body = hidden(&body, span);
+                hide.push(span);
                 continue;
             }
             if fence {
-                body = hidden(&body, span);
+                hide.push(span);
                 continue;
             }
             module = !line.trim().is_empty()
                 && (module || line.starts_with("import ") || line.starts_with("export "));
             if module {
                 self.declaring.push((Grammar::TypeScript, span));
-                body = hidden(&body, span);
+                hide.push(span);
             }
         }
-        body
+        hidden(text, &hide)
     }
 
     fn markup(&mut self, text: &str, style: Style) {
@@ -278,14 +284,17 @@ impl Parts {
     }
 }
 
-/// `text` with one span blank.
-fn hidden(text: &str, span: Span) -> String {
-    let mut out = text.to_owned();
-    if let Some(part) = text.get(span.0..span.1) {
-        let blank = blanked(part);
-        out.replace_range(span.0..span.1, &blank);
+/// `text` with each of `spans` blank.
+fn hidden(text: &str, spans: &[Span]) -> String {
+    let mut out = text.as_bytes().to_vec();
+    for &(from, to) in spans {
+        for byte in out.get_mut(from..to).into_iter().flatten() {
+            if !matches!(byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Where markup writes expressions.
@@ -531,8 +540,8 @@ fn notebook(text: &str) -> Option<Layer> {
                     Some("source") if code => {
                         unescape(value, &mut out[at + 1..end.min(bytes.len())])
                     }
-                    Some("language") if language.is_none() => language = learn::named(value),
-                    Some("name") if kernel.is_none() => kernel = learn::named(value),
+                    Some("language") if language.is_none() => language = sniff::named(value),
+                    Some("name") if kernel.is_none() => kernel = sniff::named(value),
                     _ => {}
                 }
                 at = end + 1;

@@ -229,7 +229,7 @@ impl JsonSchema for RemoteAtlasQuery {
                 "kinds": { "type": "array", "items": { "type": "string" }, "description": "refs: reference kinds filter." },
                 "include_name_only": { "type": "boolean", "description": "refs/impact: include unresolved name-only matches." },
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "find/changes: relative path prefixes (max 32)." },
-                "languages": { "type": "array", "items": { "type": "string" }, "description": "find/changes: language filters." },
+                "languages": { "type": "array", "items": { "type": "string" }, "description": "find/changes: languages to keep, by name (rust, ruby, c++)." },
                 "mode": { "type": "string", "enum": ["exact", "literal", "phrase", "broad", "related"], "description": "find: search mode." },
                 "order": { "type": "string", "enum": ["relevance", "recency"], "description": "find: reserved ranking order." },
                 "full": { "type": "boolean", "description": "find: include surrounding code lines (max 12 KiB)." },

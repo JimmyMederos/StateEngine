@@ -37,7 +37,7 @@ pub(super) fn is_word(spec: &Spec, pattern: &str, name: &str) -> bool {
 /// Statement words that may lead a line holding `name(...)`.
 const STATEMENTS: &str = "if else elif for foreach while until do switch case match when catch try return throw \
     raise yield await new delete goto assert defer with using lock package import export include require \
-    echo print and or not in is as super this self emit revert typedef";
+    echo print and or not in is as super this self emit revert typedef my our local set val var let use open source load";
 
 /// Whether `name` is a word the language keeps for itself. Names that a few
 /// languages reserve and most do not (`with`, `from`) stay usable where the

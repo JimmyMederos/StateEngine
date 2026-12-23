@@ -68,6 +68,17 @@ impl LanguageTag {
         valid.then(|| Self(Cow::Owned(tag.to_ascii_lowercase())))
     }
 
+    /// The tag a person's name for a language means: `js`, `C++` and `elisp`
+    /// are `javascript`, `cpp` and `emacs-lisp`. `code` is every language read
+    /// by its shape alone. `None` for a name no file would ever carry.
+    pub fn named(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "text" => Some(Self::TEXT),
+            "code" => Some(Self(Cow::Borrowed("code"))),
+            name => generic::named(name).map(|grammar| Self(Cow::Borrowed(grammar.tag()))),
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -183,7 +194,7 @@ pub(crate) enum Grammar {
 }
 
 /// Endings that say a file is a sample of what the name before them is.
-const SAMPLES: &str = "in example sample dist template orig bak default";
+const SAMPLES: &str = "in example sample dist template orig bak default flow";
 
 impl Grammar {
     /// The language a path alone suggests.
@@ -274,6 +285,7 @@ impl Grammar {
         }
         let built_in = match lower.as_str() {
             "cargo.lock" | "pipfile" => Self::Toml,
+            "kbuild" => Self::Makefile,
             "containerfile" => Self::Dockerfile,
             ".bashrc" | ".bash_profile" | ".bash_aliases" | ".zshrc" | ".zshenv" | ".zprofile"
             | ".profile" | ".envrc" | "pkgbuild" => Self::Shell,

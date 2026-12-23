@@ -350,7 +350,7 @@ pub(super) static ROWS: &[Spec] = &[
     },
     Spec {
         tag: "fortran",
-        ext: "f90 f95 f03 f08 f18 f for f77 ftn fpp",
+        ext: "f90 f95 f03 f08 f18 f for f77 ftn fpp pyf",
         lex: LexSpec {
             line: &["!"],
             start: &["|c", "|*"],
