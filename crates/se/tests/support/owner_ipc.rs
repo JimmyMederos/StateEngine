@@ -162,6 +162,8 @@ for raw in sys.stdin:
 }
 
 /// An authenticated connection of the Owner's own, to the host that runs now.
+/// Like every connection here it is a cold one: a fresh home's host reads this
+/// whole test executable before it answers the first greeting.
 pub(crate) fn owner_connection(
     home: &Path,
 ) -> se_types::Result<(BlockingConnection, EndpointRecord, ClientOptions)> {
@@ -187,7 +189,8 @@ pub(crate) fn connect(
     };
     let reply_limit = NonZeroU32::new(DEFAULT_REPLY_BYTES)
         .ok_or_else(|| se_types::SeError::invalid("reply_limit", "non-zero"))?;
-    let conn = BlockingIpcClient::connect_authenticated(&endpoint, credential, reply_limit, &opts)?;
+    let conn =
+        BlockingIpcClient::connect_cold_authenticated(&endpoint, credential, reply_limit, &opts)?;
     Ok((conn, endpoint, opts))
 }
 
@@ -267,7 +270,7 @@ pub(crate) fn open_external_seat_on_home(
         cancelled: Arc::new(AtomicBool::new(false)),
     };
     let reply_limit = NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or("reply limit")?;
-    let mut witness = BlockingIpcClient::connect_authenticated(
+    let mut witness = BlockingIpcClient::connect_cold_authenticated(
         &endpoint,
         ClientCredential::ExternalClaim(Box::new(ExternalClaimBootstrap {
             project: Some(project.clone()),
