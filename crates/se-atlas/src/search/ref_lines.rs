@@ -54,6 +54,15 @@ pub(crate) struct RefScanSpec<'a> {
     pub kinds: &'a [K],
 }
 
+impl RefScanSpec<'_> {
+    /// Whether a line declares the target, or like `package com.app.notes`
+    /// the place of its own file.
+    pub fn declares(&self, place: (i64, u32), code: &str) -> bool {
+        let package = self.profile != TargetProfile::File;
+        self.declarations.contains(&place) || package && code.trim_start().starts_with("package ")
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LocalEntry {
     depth: i32,
@@ -120,7 +129,7 @@ fn scan_declared_file(
                 }
                 None => import_state(code, &mut imp_block),
             };
-            let kind = if spec.declarations.contains(&(file_id, line)) {
+            let kind = if spec.declares((file_id, line), code) {
                 None
             } else if is_file {
                 let has = |s: &str| {

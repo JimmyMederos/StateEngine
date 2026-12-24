@@ -86,7 +86,9 @@ impl Code<'_> {
         let mut parents = 0;
         for glob in globs.iter().filter(|glob| inside || glob.public) {
             // A module that several files hold means each one's own.
-            if !out.is_empty() && !(glob.above && parents > 0) {
+            // In Python the last of them has it, which is not known here.
+            let rivals = Grammar::detect(&self.defs.path(file)?) == Grammar::Python;
+            if !out.is_empty() && !rivals && !(glob.above && parents > 0) {
                 break;
             }
             let found = self.passed_within(glob.file, name, left - 1, glob.above)?;

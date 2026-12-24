@@ -4,6 +4,7 @@ use super::{
     resolve::last_name,
     text::{pieces, top_level, word_end},
 };
+use crate::index::extract::Grammar;
 
 /// A type as some file spells it.
 #[derive(Clone, Debug)]
@@ -140,12 +141,8 @@ pub(super) fn head(text: &str) -> Option<String> {
 pub(super) fn head_path(text: &str) -> Option<String> {
     let mut text = plain(text).to_owned();
     for _ in 0..6 {
-        let union = pieces_of_union(&text);
-        let present = union
-            .iter()
-            .map(|part| part.trim())
-            .find(|part| !matches!(*part, "" | "null" | "undefined" | "None" | "void"))?;
-        let present = plain(present);
+        let union = present(&text);
+        let present = plain(union.first()?);
         let end = present
             .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':' | '.' | '$')))
             .unwrap_or(present.len());
@@ -168,15 +165,30 @@ pub(super) fn head_path(text: &str) -> Option<String> {
     None
 }
 
-fn pieces_of_union(text: &str) -> Vec<String> {
+/// The parts of a union that are a value: `A` and `B` in `A | B | null`.
+pub(super) fn present(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(at) = top_level(rest, "|") {
-        out.push(rest[..at].to_owned());
+        out.push(rest[..at].trim().to_owned());
         rest = &rest[at + 1..];
     }
-    out.push(rest.to_owned());
+    out.push(rest.trim().to_owned());
+    out.retain(|part| !listed(NOTHING, part) && !part.is_empty());
     out
+}
+
+/// What stands for no value.
+pub(super) const NOTHING: &str = "null undefined None void";
+
+/// Whether an untyped `value` is one of two: `given or Default()`.
+pub(super) fn either(grammar: Grammar, value: &str) -> bool {
+    let marks: &[&str] = match grammar {
+        Grammar::Python => &[" or ", " if "],
+        Grammar::TypeScript | Grammar::JavaScript => &["||", "??", "? "],
+        _ => &[],
+    };
+    marks.iter().any(|mark| top_level(value, mark).is_some())
 }
 
 #[cfg(test)]

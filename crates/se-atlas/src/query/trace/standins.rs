@@ -57,12 +57,19 @@ impl Code<'_> {
             // such a method could be one.
             Grammar::Go if owner.kind != SymbolKind::Interface => None,
             _ => {
-                let Some(parent) = def.parent else {
-                    return Ok(Vec::new());
-                };
-                let class = self.defs.get(parent)?;
-                let above = self.inherited_by(&class, &def.name)?;
-                return Ok(above.into_iter().filter(|id| *id != def.id).collect());
+                let (mut above, mut next) = (vec![def.id], def.parent);
+                // What it overrides may override another in turn.
+                while let Some(parent) = next {
+                    let class = self.defs.get(parent)?;
+                    let mut up = self.inherited_by(&class, &def.name)?;
+                    up.retain(|id| !above.contains(id));
+                    next = match up.first() {
+                        Some(id) => self.defs.get(*id)?.parent,
+                        None => None,
+                    };
+                    above.extend(up);
+                }
+                return Ok(above.split_off(1));
             }
         };
         let likewise = |other: &Def| match def.grammar {

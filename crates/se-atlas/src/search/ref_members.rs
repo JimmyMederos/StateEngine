@@ -62,7 +62,7 @@ pub(super) fn scan_member_file(
                 None => import_state(code, &mut import_block),
             };
             let mut best = None;
-            if !spec.declarations.contains(&(file_id, line)) {
+            if !spec.declares((file_id, line), code) {
                 for (start, end) in names.iter().flat_map(|(name, exact)| match listed {
                     Some(row) => {
                         let exact = *exact && !row.is(trait_of::FOLDS_CASE);
