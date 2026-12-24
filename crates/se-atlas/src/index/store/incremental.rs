@@ -142,6 +142,7 @@ impl Store {
         let path = record.path.clone();
         let path = path.as_str();
         let tx = self.connection_mut().transaction()?;
+        resolver.settle_imports(path, &mut record.extracted.imports);
         record.targets = resolve_targets(&tx, resolver, &record)?;
         let previous = file_hash(&tx, path)?;
         let file = write::upsert_file(&tx, None, &record)?;

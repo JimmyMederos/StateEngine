@@ -727,7 +727,9 @@ fn paths(
 /// its crate, written with `_` for `-`.
 pub(crate) fn import_name(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let stem = name.split('.').next().unwrap_or(name);
+    // `.eslintrc.js` has a name too.
+    let stem = name.trim_start_matches('.').split('.').next();
+    let stem = stem.unwrap_or(name);
     if matches!(stem, "mod" | "lib" | "index" | "__init__" | "main") {
         let mut dir = dir_of(path);
         let rust = name.ends_with(".rs");

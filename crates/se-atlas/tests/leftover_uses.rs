@@ -224,11 +224,32 @@ fn a_search_cut_by_its_deadline_or_an_unreadable_file_is_incomplete() -> TestRes
     let lost = removed("a.py", "lost_name", SymbolKind::Const, None);
     let late = left(&repo, &lost, Instant::now())?;
     assert!(late.uses.is_empty() && !late.complete, "{late:?}");
-    // A template may say `<lost-name/>`.
+    // `[Lost]` in C#, and a template may say `<lost-name/>`.
+    let attribute = removed("Lost.cs", "LostAttribute", SymbolKind::Class, None);
+    assert!(!left(&repo, &attribute, soon())?.complete);
     let component = removed("LostName.vue", "LostName", SymbolKind::Class, None);
     assert!(!left(&repo, &component, soon())?.complete);
     let plain = removed("LostName.vue", "lostName", SymbolKind::Function, None);
     assert!(left(&repo, &plain, soon())?.complete);
+    Ok(())
+}
+
+/// Kotlin, Dart and shells write the value of `title` in a text as `$title`.
+#[test]
+fn a_lost_name_in_a_text_is_never_said_to_be_gone() -> TestResult {
+    let files = [
+        ("a.kt", "val other = 1\n"),
+        (
+            "b.kt",
+            "fun header() = \"Now$title!\"\nfun no() = \"$titles\"\n",
+        ),
+    ];
+    let repo = TestRepo::build("leftovers-dollar", &files)?;
+    let lost = removed("a.kt", "title", SymbolKind::Const, None);
+    let found = left(&repo, &lost, soon())?;
+    let near: Vec<u32> = found.near.iter().map(|one| one.line).collect();
+    assert!(found.uses.is_empty(), "{found:?}");
+    assert_eq!((found.others.lines, near), (1, vec![1]));
     Ok(())
 }
 

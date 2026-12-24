@@ -44,6 +44,7 @@ pub(crate) struct Said {
 }
 
 /// Where what is asked about stands, which is no use of it.
+#[derive(Clone, Copy)]
 enum Home<'a> {
     Lines(&'a [Rc<Def>]),
     /// A file, by its path and what it goes by.
@@ -72,9 +73,14 @@ fn calls(line: &str, name: &str) -> bool {
     of.ends_with('.') && !of.contains(char::is_whitespace)
 }
 
-/// How a template may write the Vue component `name` of the file at `path`:
-/// `SideNav` as `side-nav`.
-pub(crate) fn vue_tag(path: &str, name: &str) -> Option<String> {
+/// How else `name`, declared in the file at `path`, may be written: a Vue
+/// component `SideNav` as the tag `side-nav`, and the C# class
+/// `AuditedAttribute` as `[Audited]`.
+pub(crate) fn other_name(path: &str, name: &str) -> Option<String> {
+    if path.ends_with(".cs") {
+        let short = name.strip_suffix("Attribute");
+        return short.filter(|short| !short.is_empty()).map(str::to_owned);
+    }
     let stem = path.strip_suffix(".vue")?;
     let own = stem.rsplit('/').next() == Some(name);
     let mut tag = String::new();
@@ -102,11 +108,7 @@ impl Code<'_> {
             let def = self.defs.get(id)?;
             // A Ruby setter `name=` is used as `name = value`.
             let name = self.spelled(&def)?.trim_end_matches('=').to_owned();
-            // `[Audited]` uses the C# class `AuditedAttribute`.
-            let short = name.strip_suffix("Attribute");
-            let short = short.filter(|_| def.grammar == Grammar::CSharp);
-            names.extend(short.map(str::to_owned));
-            names.extend(vue_tag(&def.path, &name));
+            names.extend(other_name(&def.path, &name));
             names.insert(name);
             defs.push(def);
         }
@@ -123,20 +125,31 @@ impl Code<'_> {
         budget: &Budget,
     ) -> Result<Said> {
         let goes_by = import_name(&file.path);
-        let declared = file_symbols(self.snapshot, file.id)?.into_iter();
-        let declared = declared.filter(|one| one.parent.is_none());
-        let declared = declared.map(|one| one.name);
-        let mut names: BTreeSet<String> = declared
-            .filter(|name| !EVERYWHERE.contains(&name.as_str()))
-            .collect();
-        let more = names.len() > NAMES;
-        names = names.into_iter().take(NAMES).collect();
-        names.extend(vue_tag(&file.path, &goes_by));
-        names.insert(goes_by.clone());
         let home = Home::File(&file.path, &goes_by);
-        let mut said = self.standing(root, &names, home, told, budget)?;
-        said.count.cut |= more;
-        Ok(said)
+        let declared = file_symbols(self.snapshot, file.id)?;
+        // Methods that C# and Ruby add to another type are all that is said
+        // of some files, but too common to look for at once.
+        for members in [false, true] {
+            let declared = declared
+                .iter()
+                .filter(|one| members || one.parent.is_none());
+            let mut names: BTreeSet<String> = declared
+                .map(|one| one.name.clone())
+                .filter(|name| !EVERYWHERE.contains(&name.as_str()))
+                .collect();
+            let more = names.len() > NAMES;
+            names = names.into_iter().take(NAMES).collect();
+            names.extend(other_name(&file.path, &goes_by));
+            // Rails and Sass leave the `_` of a partial out.
+            names.insert(goes_by.trim_start_matches('_').to_owned());
+            names.insert(goes_by.clone());
+            let mut said = self.standing(root, &names, home, told, budget)?;
+            said.count.cut |= more;
+            if members || said.count.left > 0 || said.count.cut {
+                return Ok(said);
+            }
+        }
+        Ok(Said::default())
     }
 
     /// The lines that say one of `names`, but for those already `told` and

@@ -444,11 +444,14 @@ impl<'a> Defs<'a> {
         if let Some((path, flags)) = self.paths.get(&file) {
             return Ok((Rc::clone(path), *flags));
         }
+        // An index being built links to files it does not hold yet.
         let (path, flags): (String, Option<u32>) = self
             .snapshot
             .connection()
             .prepare_cached("SELECT path, flags FROM files WHERE id=?1")?
-            .query_row([file], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            .query_row([file], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+            .unwrap_or_default();
         let found: (Rc<str>, u32) = (Rc::from(path), flags.unwrap_or(0));
         self.paths.insert(file, (Rc::clone(&found.0), found.1));
         Ok(found)

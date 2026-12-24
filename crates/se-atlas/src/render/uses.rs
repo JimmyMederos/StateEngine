@@ -219,7 +219,7 @@ impl<'a> Lines<'a> {
                 (None, None, true) => {
                     format!("# cannot tell who uses it{place}: not every use was listed\n")
                 }
-                (None, None, false) => format!("# no uses found{place}\n"),
+                (None, None, false) => format!("# no uses found{place}{UNSEEN}\n"),
             });
             let listed = list(out, &self.loose, OTHER_LINES.shrunk(shrink));
             let more = found.next().is_some() && !self.loose.is_empty();

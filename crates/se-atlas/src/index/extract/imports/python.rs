@@ -42,24 +42,13 @@ pub(super) fn imports(masked: &str, out: &mut ImportCollector) {
     }
 }
 
-/// The name `from spelling import name` takes the module at `path` by, unless
-/// `spelling` names that file itself.
-pub(crate) fn submodule<'p>(path: &'p str, spelling: &str) -> Option<&'p str> {
-    let module = path.strip_suffix(".py")?;
-    let module = module.strip_suffix("/__init__").unwrap_or(module);
-    let (package, name) = module.rsplit_once('/')?;
-    let spelled = spelling.trim_start_matches('.').replace('.', "/");
-    let above = package.strip_suffix(&spelled)?;
-    (spelled.is_empty() || above.is_empty() || above.ends_with('/')).then_some(name)
-}
-
 /// `name as local`; without the second it is known by its own.
 fn name_as(item: &str) -> (&str, &str) {
     let (name, local) = item.split_once(" as ").unwrap_or((item, item));
     (name.trim(), local.trim())
 }
 
-fn module_as(local: &str) -> ReexportSpec {
+pub(super) fn module_as(local: &str) -> ReexportSpec {
     ReexportSpec {
         import_namespaces: vec![local.to_owned()],
         ..ReexportSpec::default()

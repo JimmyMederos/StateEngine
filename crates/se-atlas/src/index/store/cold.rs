@@ -346,6 +346,7 @@ impl<'a> Work<'a> {
             targets.dedup();
             targets
         };
+        (self.resolver).settle_imports(path, &mut record.extracted.imports);
         record.targets = record.extracted.imports.iter().map(resolve).collect();
         let words = record.extracted.tokens.len();
         let room = (words > LONG_LIST).then(|| self.words.hold(words as u64));
