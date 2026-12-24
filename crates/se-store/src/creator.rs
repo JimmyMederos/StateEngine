@@ -3,7 +3,7 @@
 //! agents), a creator's current can-create grant plus the immutable direct
 //! created_by relation (lifecycle only), or a temporary creator over its own
 //! temporary helpers while its tree's root still authorizes delegation.
-use crate::{codec, error::*, identity::*, *};
+use crate::{captain::Tenure, codec, error::*, identity::*, *};
 use rusqlite::{Connection, OptionalExtension};
 use se_types::AgentId;
 
@@ -40,15 +40,13 @@ pub(crate) fn require(
     let creator_key = key(c, "agent", creator.as_str(), scope, false)?;
     // An identity this project has no record of holds no authority here; it
     // is never read as an unretired agent.
-    let Some((creator_retired, temporary)) = crate::captain::agent_flags(c, project, &creator_key)?
+    let Some((creator_retired, tenure)) = crate::captain::agent_flags(c, project, &creator_key)?
     else {
         return Err(refused(
             "the acting agent is not registered in this project",
             "Ask the project Owner to run this from their own terminal.".into(),
         ));
     };
-    // A retired captain is not the captain: it keeps only what a direct
-    // creator holding its grant may do.
     let captain = control != Control::Retire
         && crate::captain::active(c, project, scope)? == Some(Actor::Agent(creator.clone()));
     let target_flags = crate::captain::agent_flags(c, project, target)?;
@@ -63,33 +61,36 @@ pub(crate) fn require(
             target_flags,
         );
     }
-    if temporary {
-        return temporary_creator(
-            c,
-            (project, scope),
-            &creator_key,
-            creator_retired,
-            target,
-            target_flags,
-        );
+    if creator_retired {
+        return Err(refused(
+            "a retired agent controls no other agent",
+            "Ask the project Owner to run this from their own terminal.".into(),
+        ));
+    }
+    if tenure == Tenure::Helper {
+        return temporary_creator(c, (project, scope), &creator_key, target, target_flags);
     }
     if captain {
         // Temporary agents stay with their creator or the Owner: a captain
         // stop or cancel would otherwise end or retire another creator's work.
         match target_flags {
-            Some((_, false)) | None => return created_by(c, project, target).map(|_| ()),
-            Some((_, true)) if created_by(c, project, target)?.as_ref() != Some(&creator_key) => {
+            Some((_, Tenure::Saved)) | None => {
+                return created_by(c, project, target).map(|_| ());
+            }
+            Some((_, Tenure::IdleExternal | Tenure::Helper))
+                if created_by(c, project, target)?.as_ref() != Some(&creator_key) =>
+            {
                 return Err(refused(
                     "the project captain controls saved agents; this temporary agent belongs to its creator",
                     "Ask the project Owner or the temporary agent's creator to run this.".into(),
                 ));
             }
-            Some((_, true)) => {}
+            Some((_, Tenure::IdleExternal | Tenure::Helper)) => {}
         }
     }
-    // Suggest captaincy only where it would authorize this: an unretired
-    // agent controlling a saved, unretired agent.
-    let captain_would_control = !creator_retired && matches!(target_flags, Some((false, false)));
+    // Suggest captaincy only where it would authorize this: control of a
+    // saved, unretired agent.
+    let captain_would_control = matches!(target_flags, Some((false, Tenure::Saved)));
     let hint = match control == Control::Lifecycle && !captain && captain_would_control {
         true => format!(
             ", or ask the Owner to run `se captain set {creator}` so this agent controls every saved agent in this project"
@@ -122,7 +123,7 @@ pub(crate) fn require(
     }
 }
 
-/// A temporary agent launches, stops, wakes, cancels and retires only the
+/// A temporary helper launches, stops, wakes, cancels and retires only the
 /// temporary helpers it created itself, never a saved seat or another
 /// creator's helper, and only while every agent above it is unretired and the
 /// tree's root (the Owner, or a saved agent holding its current create grant)
@@ -131,17 +132,10 @@ fn temporary_creator(
     c: &Connection,
     (project, scope): (&[u8], &[u8]),
     creator: &[u8],
-    retired: bool,
     target: &[u8],
-    target_flags: Option<(bool, bool)>,
+    target_flags: Option<(bool, Tenure)>,
 ) -> StoreResult<()> {
-    if retired {
-        return Err(refused(
-            "a retired temporary agent controls no other agent",
-            "Ask the project Owner to run this from their own terminal.".into(),
-        ));
-    }
-    if !matches!(target_flags, Some((_, true)))
+    if !matches!(target_flags, Some((_, Tenure::Helper)))
         || created_by(c, project, target)?.as_deref() != Some(creator)
     {
         return Err(refused(
@@ -171,7 +165,7 @@ fn resume(
     target: &[u8],
     captain: bool,
     creator_retired: bool,
-    target_flags: Option<(bool, bool)>,
+    target_flags: Option<(bool, Tenure)>,
 ) -> StoreResult<()> {
     match target_flags {
         None => created_by(c, project, target).map(|_| ()),
@@ -179,13 +173,13 @@ fn resume(
             "this agent is retired, so its saved conversation cannot be resumed",
             "Ask the project Owner to create a new agent for this work.".into(),
         )),
-        Some((_, true)) => Err(refused(
+        Some((_, Tenure::IdleExternal | Tenure::Helper)) => Err(refused(
             "the project captain resumes saved agents only; only the project Owner or the temporary agent itself resumes its conversation",
             "Omit resume to launch a fresh conversation, or ask the project Owner to resume it."
                 .into(),
         )),
-        Some((false, false)) if captain => Ok(()),
-        Some((false, false)) => Err(refused(
+        Some((false, Tenure::Saved)) if captain => Ok(()),
+        Some((false, Tenure::Saved)) => Err(refused(
             "only the project Owner, the agent itself or the active project captain may resume its saved conversation; a create grant does not",
             match creator_retired {
                 true => "Omit resume to launch a fresh conversation, or ask the project Owner to resume it from their own terminal.".into(),

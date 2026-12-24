@@ -277,6 +277,49 @@ fn a_temporary_external_agent_roots_its_own_tree() -> Boxed<()> {
     store.close()
 }
 
+/// Protects: a temporary external agent controls others as a saved agent does:
+/// what it created under its grant, and every saved agent as captain even
+/// without one, but never another temporary external agent. Its retirement
+/// ends both, even while its grant is still recorded.
+#[test]
+fn a_temporary_external_agent_controls_others_like_a_saved_agent() -> Boxed<()> {
+    let store = Store::new()?;
+    let (root, other) = (store.external_root(60)?, store.external_root(60)?);
+    let helper = store.create("delegate.start", &root, 60, DEFAULT)??;
+    let controls = |target: &AgentId| -> Boxed<bool> {
+        match store.snapshot(&root)?.control_target(target.clone()) {
+            Ok(target) => Ok(matches!(target, Read::Present { .. })),
+            Err(error) => {
+                assert_eq!(error.code, StoreErrorCode::CreatorControlRefused);
+                Ok(false)
+            }
+        }
+    };
+    let saved = &store.f.b;
+    assert!(controls(&helper)? && !controls(saved)?);
+
+    store.owner_writes(vec![
+        control::grant(&root, false, revision(1)?),
+        EventBody::ProjectCaptainChanged {
+            project: store.f.project.clone(),
+            captain: Some(Actor::Agent(root.clone())),
+            expected: Expected::Absent,
+        },
+    ])?;
+    assert!(controls(saved)? && !controls(&other)? && !controls(&helper)?);
+
+    store.owner_writes(vec![
+        control::grant(&root, true, revision(2)?),
+        EventBody::AgentRetired {
+            agent: root.clone(),
+            reason: RetirementReason::Cancelled,
+            final_session: None,
+        },
+    ])?;
+    assert!(!controls(&helper)? && !controls(saved)?);
+    store.close()
+}
+
 /// Protects: depth counts temporary levels below the root; `max_depth` 2
 /// admits depth 1 -> 2 and refuses 2 -> 3; `max_depth` 1 refuses 1 -> 2.
 #[test]

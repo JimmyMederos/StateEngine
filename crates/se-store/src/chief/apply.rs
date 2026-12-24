@@ -156,7 +156,7 @@ fn designate(
     let agent = key(c, "agent", chief.as_str(), &home_scope, false)?;
     if !matches!(
         crate::captain::agent_flags(c, home, &agent)?,
-        Some((false, false))
+        Some((false, crate::captain::Tenure::Saved))
     ) {
         return Err(fail(
             StoreErrorCode::ReferenceMissing,

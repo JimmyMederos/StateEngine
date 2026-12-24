@@ -71,7 +71,7 @@ impl LaunchCoordinator {
             Err(err) => Err(err),
         };
         let reply = self
-            .settle_delegate(reply, newly_created, &plan, &agent_id, &admission, deadline)
+            .settle_delegate(reply, newly_created, &plan, &agent_id, deadline)
             .await?;
         let (session_id, permission_profile) = match reply {
             LaunchReply::Running(launched) => {
@@ -237,32 +237,26 @@ impl LaunchCoordinator {
     }
 
     /// A launch that failed before activation retires the worker this call
-    /// created, through host cleanup authority, so it never counts until TTL.
+    /// created, so it never counts until TTL. The host does that as the Owner,
+    /// whoever called: the launch may have failed because the caller ended,
+    /// was retired or lost its grant, and then it controls no worker.
     pub(super) async fn settle_delegate(
         &self,
         reply: Result<LaunchReply>,
         newly_created: bool,
         plan: &DelegateStartPlan,
         agent: &se_types::AgentId,
-        admission: &Admission,
         deadline: &Deadline,
     ) -> Result<LaunchReply> {
         let launch_err = match reply {
             Ok(reply) => return Ok(reply),
             Err(error) => error,
         };
-        let cleanup = match admission.actor {
-            se_store::Actor::Remote(_) => self.owner_project_admission(&plan.project.id),
-            se_store::Actor::Agent(_)
-            | se_store::Actor::Human(_)
-            | se_store::Actor::Guest
-            | se_store::Actor::Chief(_) => admission.clone(),
-        };
         if !newly_created {
             return Err(launch_err);
         }
         match self
-            .retire_failed_delegate(&plan.project.id, agent, &cleanup, deadline)
+            .retire_failed_delegate(&plan.project.id, agent, deadline)
             .await
         {
             Ok(None) => Err(launch_err),
@@ -330,7 +324,6 @@ impl LaunchCoordinator {
         &self,
         project: &se_types::ProjectId,
         agent: &se_types::AgentId,
-        admission: &Admission,
         deadline: &Deadline,
     ) -> Result<Option<String>> {
         let bound = deadline.stage(Duration::from_secs(5))?;
@@ -353,9 +346,9 @@ impl LaunchCoordinator {
             Ok(Some(report)) => (!report.is_removed()).then(|| report.text().replace('\n', "; ")),
             Err(failure) => Some(failure.body.to_string()),
         };
-        let target = agent.clone();
+        let (host, target) = (self.owner_project_admission(project), agent.clone());
         self.store
-            .commit(admission.clone(), &bound, None, move |kernel, cx| {
+            .commit(host, &bound, None, move |kernel, cx| {
                 process_commit::retire_agent(kernel, target, RetirementReason::Cancelled, None, cx)
             })
             .await?;
@@ -371,13 +364,15 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<DelegateCancelOutput> {
         // Held until the agent is retired, so no new seat attaches meanwhile.
-        let seat = match plan.external {
+        let (_seat, revoked) = match plan.external {
             true => Some(
                 self.close_external_agent(&plan.project, &plan.agent.id, deadline)
                     .await?,
             ),
             false => None,
-        };
+        }
+        .unzip();
+        let revoked = revoked.flatten();
         let stopped = self
             .stop_ephemeral_jobs(
                 &plan.project,
@@ -423,14 +418,18 @@ impl LaunchCoordinator {
                     .await?
             }
         };
+        let stopped_lifecycle = stopped.any || revoked.is_some();
         if cleanup == Cleanup::IfUntouched {
-            self.retire_cancelled(&plan, admission, deadline).await?;
+            // A seat that attached after the plan was read is the newer one.
+            let last = revoked.or_else(|| plan.final_session.clone());
+            self.retire_cancelled(&plan, last, admission, deadline)
+                .await?;
         }
         Ok(DelegateCancelOutput {
             agent_id: plan.agent.id,
             name: plan.agent.name,
             retired: true,
-            stopped_lifecycle: stopped.any || seat.is_some_and(|(_, revoked)| revoked),
+            stopped_lifecycle,
             worktree,
         })
     }
@@ -438,10 +437,10 @@ impl LaunchCoordinator {
     async fn retire_cancelled(
         &self,
         plan: &DelegateCancelPlan,
+        final_session: Option<se_types::SessionId>,
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<()> {
-        let final_session = plan.final_session.clone();
         let agent = plan.agent.id.clone();
         if let Err(commit_err) = self
             .store

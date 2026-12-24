@@ -20,7 +20,7 @@ pub(crate) fn counts_idle(alias: &str) -> String {
 
 /// SQL true when principal row `alias` is a temporary helper, which sits below
 /// its creator in a delegation tree instead of rooting one.
-pub(super) fn is_helper(alias: &str) -> String {
+pub(crate) fn is_helper(alias: &str) -> String {
     format!(
         "(({alias}.ephemeral_ttl_seconds IS NOT NULL OR {alias}.ephemeral_one_shot!=0) AND NOT {})",
         counts_idle(alias)

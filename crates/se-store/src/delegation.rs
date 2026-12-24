@@ -1,5 +1,6 @@
 //! Checks that must see the same SQLite write transaction as agent creation or launch.
 use crate::{
+    captain::Tenure,
     codec,
     connection::project_id,
     error::*,
@@ -12,7 +13,7 @@ mod idle;
 mod lineage;
 mod seat;
 pub use idle::{DEFAULT_IDLE_TTL_SECONDS, MAX_IDLE_TTL_SECONDS};
-pub(crate) use idle::{check_lifetime, counts_idle};
+pub(crate) use idle::{check_lifetime, counts_idle, is_helper};
 pub use lineage::{DelegationLineage, MAX_DELEGATION_DEPTH};
 pub(crate) use lineage::{read_lineage, walk};
 
@@ -161,14 +162,16 @@ fn reserve(
             )?;
             // A temporary launcher's helpers count against its whole tree.
             let chain = match crate::captain::agent_flags(c, project, &parent)? {
-                Some((_, true)) => walk(
+                Some((_, Tenure::Helper)) => walk(
                     c,
                     (project, scope),
                     &parent,
                     Some(recorded),
                     MAX_DELEGATION_DEPTH,
                 )?,
-                Some((_, false)) | None => lineage::Chain::root(parent),
+                Some((_, Tenure::Saved | Tenure::IdleExternal)) | None => {
+                    lineage::Chain::root(parent)
+                }
             };
             chain.enforce_cap(c, project, Some(&target), policy.max_active_children)?;
         }
@@ -188,7 +191,7 @@ fn create(
     policy: DelegatedWrite,
 ) -> StoreResult<()> {
     let grant = codec::encode(&GrantKey::AgentCanCreate(actor.clone()))?;
-    let helper = idle::is_helper("p");
+    let helper = is_helper("p");
     let entitled: bool = c
         .query_row(
             &format!(

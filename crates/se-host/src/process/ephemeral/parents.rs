@@ -170,13 +170,13 @@ impl LaunchCoordinator {
 
     /// Close a temporary external agent for good: revoke its live seat, then
     /// stop its helpers. The guard keeps new seats out until the caller has
-    /// retired the agent. Also says whether a live seat was revoked.
+    /// retired the agent. Also names the session of a live seat it revoked.
     pub(in crate::process) async fn close_external_agent(
         &self,
         project: &ProjectId,
         agent: &AgentId,
         deadline: &Deadline,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, bool)> {
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, Option<SessionId>)> {
         let seat = self.lock_seat(project, agent, deadline).await?;
         let revoked = lifecycle::revoke_live_seat(
             &self.store,
@@ -191,7 +191,7 @@ impl LaunchCoordinator {
             diagnostic!("External seat of {agent} revoked with observer warning: {warning}");
         }
         self.stop_external_helpers(project, agent, deadline).await?;
-        Ok((seat, revoked.is_some()))
+        Ok((seat, revoked.map(|revoked| revoked.session_id)))
     }
 
     /// Retire a temporary external agent whose idle lifetime has run out.

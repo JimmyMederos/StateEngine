@@ -559,14 +559,15 @@ pub(crate) async fn revoke_seat(
             }
         }
     };
-    // The seat is revoked either way: helpers that would not stop yet stay
-    // with the registry, and the next sweep stops them.
+    // The seat is revoked either way: helpers that would not stop yet go back
+    // to the registry, already due, and the sweep it asks for stops them.
     if let Some(custody) = router.execution.custody.get()
         && let Err(failure) = custody
             .external_seat_revoked(&project, &agent_id, deadline)
             .await
     {
         diagnostic!("Helpers of revoked external agent {agent_id}: {failure}");
+        external.mark_orphan_now(&project, &agent_id)?;
     }
     if let Some(warning) = revoked.observer_warning {
         return Err(warning);

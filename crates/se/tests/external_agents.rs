@@ -46,6 +46,13 @@ fn a_seat_that_ended_starts_no_helper() -> Check {
     run_case("race")
 }
 
+/// Protects: a helper created just before its caller lost its seat and its grant,
+/// or was cancelled, is retired with the refusal instead of at its lifetime.
+#[test]
+fn a_helper_that_never_started_is_retired_whatever_its_caller_lost() -> Check {
+    run_case("unstarted")
+}
+
 /// Protects: an allowlist entry for one named ACP harness never speaks for
 /// another when delegating, creating or launching; `acp` still allows them all.
 #[test]

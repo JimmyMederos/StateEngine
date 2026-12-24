@@ -162,6 +162,7 @@ def run_lifecycle(f):
     assert json.loads(closed.stdout)["stopped_lifecycle"], closed.stdout.decode()
     assert not running(pid) and why_retired(f, helper) == "parent_ended"
     assert why_retired(f, desk) == "cancelled"
+    assert retirement(f, desk)["payload"]["final_session"] == seat.session, retirement(f, desk)
     assert row(f, desk) is None and row(f, desk, "--include-temp")["retired"]
     seat.close()
     refused(add(f, "Desk", "--external"), "agent-name-conflict")
@@ -204,24 +205,29 @@ def helpers_made(f):
             if event["payload"]["name"].startswith("tmp-")]
 
 
-def lose_seat_during_delegate(f, gate, tag, starts, made):
-    """End the seat while its delegation waits for provider start `starts`."""
+def revoke_seat(f):
+    f.ok("--project", f.project, "external", "revoke", "Desk")
+
+
+def lose_seat_during_delegate(f, gate, tag, starts, made, end=revoke_seat, why="state-conflict"):
+    """`end` the seat while its delegation waits for provider start `starts`."""
     seat, before = Seat(f, "Desk"), len(helpers_made(f))
     gate.park(starts)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         delegation = pool.submit(seat.delegate, tag)
         gate.wait()
         created = helpers_made(f)[before:]
-        # The revoke waits for a helper that is starting, so let it start only
-        # once the seat has ended.
-        revoke = pool.submit(f.ok, "--project", f.project, "external", "revoke", "Desk")
+        # Ending the seat waits for a helper that is starting, so let it start
+        # only once the seat has ended.
+        ending = pool.submit(end, f)
         until(lambda: seat.session not in json.dumps(f.ok("external", "list")), "the seat to end")
         gate.open()
         reply = delegation.result(timeout=60)
-        revoke.result(timeout=60)
+        ending.result(timeout=60)
     seat.close()
     assert len(created) == made, (tag, "the judge parked the wrong provider start", created)
-    assert reply["isError"], reply
+    assert reply["isError"] and why in json.dumps(reply), reply
+    assert "cleanup of temporary agent" not in json.dumps(reply), reply
     assert not (f.repo / f"child-{tag}-ready.json").exists(), "the helper started without its seat"
     assert helpers_made(f)[before:] == created, "a helper was created after the seat ended"
     return created
@@ -236,6 +242,36 @@ def run_race(f):
     helper, = lose_seat_during_delegate(f, gate, "c2", starts=2, made=1)
     assert why_retired(f, helper) in ("cancelled", "parent_ended")
     print("ok - a helper created just before its seat ended is never started", flush=True)
+
+
+def run_unstarted(f):
+    """Its caller loses all authority, not only its seat, before a helper starts."""
+    desk = added(f, "Desk", "--external", "--temporary", "--can-create")["agent"]["id"]
+    allow(f)
+    gate = Gate(f)
+
+    def grant(value):
+        f.ok("--project", f.project, "config", "set", "agent.Desk.can-create", value)
+
+    def lose_grant_and_seat(f):
+        grant("false")
+        revoke_seat(f)
+
+    def close(f):
+        closed = cancel(f, desk)
+        assert closed.returncode == 0, closed.stdout.decode()
+
+    # The refusal comes after the cleanup, so the helper is retired by now.
+    helper, = lose_seat_during_delegate(f, gate, "u1", starts=2, made=1, end=lose_grant_and_seat,
+                                        why="can-create grant")
+    assert retirement(f, helper), "the helper of a revoked creator was left until its lifetime ended"
+    assert why_retired(f, helper) == "cancelled" and row(f, desk)
+    print("ok - a helper whose creator lost its grant and seat is retired, not left behind", flush=True)
+    grant("true")
+    helper, = lose_seat_during_delegate(f, gate, "u2", starts=2, made=1, end=close)
+    assert retirement(f, helper), "the helper of a cancelled creator was left until its lifetime ended"
+    assert why_retired(f, helper) == "cancelled" and why_retired(f, desk) == "cancelled"
+    print("ok - a helper whose creator was cancelled before it started is retired too", flush=True)
 
 
 ACP_STUB = '''#!/usr/bin/env python3
@@ -375,6 +411,7 @@ def run_mail(f):
 CASES = {
     "lifecycle": (run_lifecycle, None),
     "race": (run_race, None),
+    "unstarted": (run_unstarted, None),
     "harness": (run_harness, None),
     "reconnect": (run_reconnect, "4000"),
     "idle": (run_idle, "60000"),

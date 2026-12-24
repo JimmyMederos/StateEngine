@@ -513,6 +513,7 @@ The receipt and every agent row carry `idle_ttl_seconds` for such an agent and o
 
 - **Lifetime:** only time without a live session counts. It starts when the agent is created and again each time a session of it ends, using times recorded in the store, so a host restart does not reset or shorten it. A session that was live when its host crashed is recorded as ended when the next host starts. The host never retires an agent while a session of it is live, however long that is.
 - **Delegation:** the agent is the root of its own tree, like a permanent agent. It does not count against anyone's `max_active_per_parent`, and its helpers start at depth 1.
+- **Control:** until it is retired, the agent controls other agents the way a permanent agent does: those it created, while it holds its `can-create` grant, and every permanent agent in the project if the Owner makes it the captain. No captain controls it.
 - **Retiring it by hand:** the Owner's `delegate.cancel` revokes its live seat, stops its helpers, and retires it. `stopped_lifecycle` is `true` when a seat or a process was ended. Every agent caller is refused, the captain and the agent itself included.
 - **Afterwards:** a retired agent is left out of `agent.list` unless `include_temp` is `true`. Its history stays, and so does its name: a new agent with that name refuses with `agent-name-conflict`.
 - `config.set agent.<AGENT>.external false` refuses for a temporary external agent; cancel it instead.
