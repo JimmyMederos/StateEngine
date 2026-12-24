@@ -254,13 +254,22 @@ pub(crate) fn clear_index(tx: &Transaction<'_>) -> Result<()> {
          DELETE FROM vocab_post; DELETE FROM vocab; DELETE FROM files;
          UPDATE meta SET discovery_complete=0, manifest_digest=NULL WHERE singleton=1;",
     )?;
-    set_state(tx, &serde_json::json!({ "cold_posted_through": 0 }))
+    // Word ids start over, so whoever still holds words has to be able to tell.
+    tx.execute(
+        "UPDATE meta SET state_json=json_object('cold_posted_through', 0,
+                                               'wiped', hex(randomblob(16)))
+         WHERE singleton=1",
+        [],
+    )?;
+    Ok(())
 }
 
-pub(crate) fn set_state(tx: &Transaction<'_>, state: &serde_json::Value) -> Result<()> {
+/// The build is done: every file's words are posted.
+pub(crate) fn all_posted(tx: &Transaction<'_>) -> Result<()> {
     tx.execute(
-        "UPDATE meta SET state_json=?1 WHERE singleton=1",
-        [state.to_string()],
+        "UPDATE meta SET state_json=json_remove(state_json, '$.cold_posted_through')
+         WHERE singleton=1",
+        [],
     )?;
     Ok(())
 }

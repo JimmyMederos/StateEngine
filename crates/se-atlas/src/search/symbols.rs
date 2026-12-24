@@ -6,7 +6,6 @@ use crate::index::{
     extract::{
         SymbolKind,
         declared::{norm_segment, parse_qualified, qualifiers_match},
-        display_name,
         generic::spelling,
     },
     store::ReadSnapshot,
@@ -94,6 +93,7 @@ fn candidate(plan: &Plan, row: &FileRow, symbol: SymbolRow, file: i64) -> Candid
     let line = u32::try_from(line).unwrap_or(0);
     let mut candidate = Candidate::new(file, &row.path, line, HitField::Symbol, plan.terms);
     candidate.symbol_kind = SymbolKind::from_code(kind);
+    candidate.origin = row.origin;
     candidate.text = sig.unwrap_or_default();
     candidate
 }
@@ -134,10 +134,7 @@ pub(crate) fn token_hits(
                 continue;
             }
             let mut candidate = candidate(plan, &row, symbol, file);
-            candidate.exact_case = plan
-                .query_exact_word
-                .as_deref()
-                .is_some_and(|w| display_name(Some(&candidate.text), &w.to_ascii_lowercase()) == w);
+            candidate.spelling = plan.declared(&candidate.text);
             plan.apply(&mut candidate, token.covers, token.hit);
             candidate.full_compact = token.full;
             candidates.add(candidate);
@@ -324,6 +321,7 @@ pub(crate) fn guesses(
             out.push(Hit {
                 path: row.path.clone(),
                 line,
+                column: 0,
                 field,
                 symbol_kind,
                 text: token.text.clone(),

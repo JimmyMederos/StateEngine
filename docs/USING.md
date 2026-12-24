@@ -174,6 +174,7 @@ Each section keeps its own coverage; refs and recent changes continue with a cur
 plain words that name nothing (`auto approve file removal`) are read as a description:
 after any exact match it ranks the functions and types that fit, each marked `guess` with
 the words it matched. It shows eight of them and counts the rest; `--limit` asks for more.
+While guesses fill a page, the count of word matches is a floor; a later page looks for them all.
 `--mode related` returns only those guesses and `--mode broad` only word matches. Project
 messages, working notes, captured agent edits, commits and turns are searched by
 setting `--kind`. `se atlas impact` shows what a change reaches: callers, files that
@@ -386,7 +387,9 @@ schema atlas.inspect --json`; without `--json` it prints only the operation name
   `authenticate` in the one `auth.rs` that declares it. The tagged forms
   `{"Symbol":{"Name":{"name":"authenticate"}}}` and `{"File":"src/auth.rs"}` narrow a
   symbol or force a file. Its `root` selects a registered worktree, and `regex` searches live source with a
-  case-sensitive expression (`(?i)` ignores case). Remote watch's `measure` reports
+  case-sensitive expression (`(?i)` ignores case; an expression naming `\n` matches across
+  lines). A search says how many matches it found in how many files, and how many files it
+  did not read. Remote watch's `measure` reports
   producer age at release, not a guaranteed delivery-latency bound.
 
 ## Getting help

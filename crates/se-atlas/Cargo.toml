@@ -20,6 +20,10 @@ rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 # Line confirmation inside index candidates and the bounded live scan.
 grep-regex = "=0.1.14"
 grep-searcher = "=0.1.17"
+# Where a regex matched in its line, already built for grep-regex.
+grep-matcher = "=0.1.9"
+# Finds a text in every word at once, already built for grep-regex.
+memchr = "=2.8.3"
 # Literal anchors of a regex query, already built for grep-regex.
 regex-syntax = "=0.8.11"
 

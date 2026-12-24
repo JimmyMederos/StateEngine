@@ -1,16 +1,15 @@
-//! `find`: index search, the dirty-file overlay and the top-K stat check,
-//! merged into one ranked page. Lines read live come first; index rows of
-//! any file read live are dropped, so a stale line never shows beside its
-//! replacement. Close spellings offered when nothing matched are a labelled
-//! fallback, never ordinary hits.
+//! `find`: one search over the index and the files, with every file that
+//! changed since it was indexed read as it is now, so an edited or new file
+//! ranks like any other and a stale line never shows. Close spellings offered
+//! when nothing matched are a labelled fallback, never ordinary hits.
 use super::{
-    Examined, PageFacts, answer, check_scope, checked, cursor, file_id, kind, language_tags, page,
-    pointer, size, span, unknown,
+    Examined, PageFacts, answer, check_scope, checked, cursor, file_id, kind, language_tags,
+    page_of, pointer, size, span, unknown,
 };
 use crate::service::{
     dirty::Change,
     error::{index_error, sqlite},
-    overlay::{self, FreshHit, Overlay, Terms},
+    overlay,
     read::{RecordCheck, STARTING},
     root::{Dirty, Msg, Shared},
 };
@@ -19,22 +18,22 @@ use se_atlas::index::{
     custody::{GuardedRead, IndexSourceRoot},
     decode,
     extract::{LanguageTag, SymbolKind as V5Kind, display_name},
-    store::Reader,
 };
 use se_atlas::search::{
-    Hit, HitField, Ideas, KindFilter, MatchKind, QueryMode, SearchOutcome, SearchRequest, Signal,
+    Hit, HitField, Ideas, KindFilter, MAX_OFFSET, MatchKind, QueryMode, SEARCH_DEADLINE,
+    SearchOutcome, SearchRequest, hit_text,
 };
 use se_types::code::AtlasText as _;
 use se_types::{
     Read, Result, SeError,
     code::{
-        Answer, BodyOrigin, CodeHit, ContentHash, CoverageReason, FindMethod, FindQuery, HitBody,
-        HitReason, HitTarget, IndexState, IndexSummary, RecordKind, RelativePath, SearchHit,
-        SearchKind, SearchMode, SearchResults, SearchScope, SnapshotFreshness, SymbolId,
-        TextSearchStats,
+        ATLAS_SOFT_WORK, Answer, BodyOrigin, CodeHit, ContentHash, CoverageReason, FindMethod,
+        FindQuery, HitBody, HitReason, HitTarget, IndexState, IndexSummary, RecordKind,
+        RelativePath, SearchHit, SearchKind, SearchMode, SearchResults, SearchScope,
+        SnapshotFreshness, SymbolId, TextSearchStats,
     },
 };
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet, time::Duration};
 
 /// Ranking version reported with every v5 hit.
 pub const RANK_VERSION: u32 = 6;
@@ -71,27 +70,86 @@ pub(crate) fn find(
         None => 0,
     };
     shared.with_reader(|reader| {
-        let outcome = se_atlas::search::search(reader, &source, &request(query, offset))
-            .map_err(|error| index_error(&error))?;
+        let conn = reader.connection();
+        let mut request = request(query, offset);
+        request.changed = dirty.paths.iter().map(|dirty| dirty.path.clone()).collect();
+        request.unsettled = unsettled(index, dirty);
+        let run = |request: &SearchRequest| {
+            se_atlas::search::search(reader, &source, request).map_err(|error| index_error(&error))
+        };
+        let mut outcome = run(&request)?;
+        // A file the watcher has not reported yet makes its index rows wrong:
+        // search once more with it read as it is.
+        let checked_files = answer_files(&outcome, &request.changed);
+        let stale = overlay::stale_files(conn, &source, &checked_files, now_ns());
+        if !stale.is_empty() {
+            report(shared, &stale);
+            request.changed.extend(stale.iter().cloned());
+            outcome = run(&request)?;
+        }
+        let verified = checked_files.iter().map(String::as_str);
         let view = View {
-            shared,
-            reader,
+            conn,
             source: &source,
             index,
-            dirty,
+            verified: verified
+                .chain(request.changed.iter().map(String::as_str))
+                .collect(),
+            changed: request.changed.iter().map(String::as_str).collect(),
+            behind: stale.len().max(usize::from(dirty.overflowed)),
         };
         assemble(&view, query, offset, &outcome)
     })
 }
 
-/// What one query reads from: the root, its connection, and the summary
-/// and dirty paths taken together when the query began.
+/// Whether there may be files the index misses that `dirty` does not name: too
+/// many changed, the watcher lost some, some could not be read when they were
+/// indexed, or the tree is still being compared with the index.
+fn unsettled(index: &IndexSummary, dirty: &Dirty) -> bool {
+    dirty.overflowed
+        || index.coverage.failed_files > 0
+        || match index.state {
+            IndexState::Updating { .. } => dirty.paths.is_empty(),
+            IndexState::VerificationNeeded { .. } => true,
+            // A first build in progress is the store's own to tell; the rest
+            // name their changes, or cannot answer at all.
+            IndexState::Opening
+            | IndexState::ColdIndexing { .. }
+            | IndexState::Current
+            | IndexState::Partial { .. }
+            | IndexState::NotBuilt
+            | IndexState::Disabled
+            | IndexState::Dormant
+            | IndexState::Absent
+            | IndexState::Suspended { .. }
+            | IndexState::Unreadable { .. }
+            | IndexState::Draining
+            | IndexState::Closed => false,
+        }
+}
+
+/// Hand files found changed to the writer.
+fn report(shared: &Shared, stale: &[String]) {
+    if let Ok(mut set) = shared.dirty() {
+        for path in stale {
+            set.mark(path, Change::Modified);
+        }
+    }
+    shared.send(Msg::Wake);
+}
+
+/// What one answer is made from: the search's connection and root, the index
+/// summary taken when the query began, and what was learned of the files.
 struct View<'a> {
-    shared: &'a Shared,
-    reader: &'a Reader,
+    conn: &'a Connection,
     source: &'a IndexSourceRoot,
     index: &'a IndexSummary,
-    dirty: &'a Dirty,
+    /// Files whose rows are known to describe them as they are now.
+    verified: BTreeSet<&'a str>,
+    /// Files read instead of their index rows.
+    changed: BTreeSet<&'a str>,
+    /// Files the index was found behind on without having been told.
+    behind: usize,
 }
 
 fn record_kind(kind: SearchKind) -> Option<RecordKind> {
@@ -142,12 +200,22 @@ fn request(query: &FindQuery, offset: usize) -> SearchRequest {
         .map(|path| path.as_str().to_owned())
         .collect();
     request.languages = language_tags(&query.scope.languages);
-    request.limit = offset
-        .saturating_add(usize::from(query.budget.max_results))
-        .min(se_atlas::search::MAX_LIMIT);
+    request.offset = offset;
+    request.limit = usize::from(query.budget.max_results);
     request.max_bytes = se_atlas::search::MAX_MAX_BYTES;
-    request.deadline = query.budget.work;
+    request.deadline = deadline(query.budget.work);
     request
+}
+
+/// The usual work budget covers index lookups; a search also reads every file
+/// that may match, for which it gets its own. A caller that asked for less
+/// than usual is held to what it asked for.
+fn deadline(work: Duration) -> Duration {
+    if work < ATLAS_SOFT_WORK {
+        work
+    } else {
+        SEARCH_DEADLINE
+    }
 }
 
 pub(crate) fn admits(scope: &SearchScope, path: &str) -> bool {
@@ -157,127 +225,44 @@ pub(crate) fn admits(scope: &SearchScope, path: &str) -> bool {
     in_path && (tags.is_empty() || tags.contains(&LanguageTag::detect(path)))
 }
 
-/// One merged row before mapping.
-enum Row<'h> {
-    Fresh(FreshHit),
-    Indexed(&'h Hit),
-}
-
-impl Row<'_> {
-    fn key(&self) -> (&str, u32) {
-        match self {
-            Self::Fresh(hit) => (&hit.path, hit.line),
-            Self::Indexed(hit) => (&hit.path, hit.line),
-        }
-    }
-}
-
 fn assemble(
     view: &View<'_>,
     query: &FindQuery,
     offset: usize,
     outcome: &SearchOutcome,
 ) -> Result<Answer<Read<SearchResults>>> {
-    let (shared, source, dirty) = (view.shared, view.source, view.dirty);
-    let kinds = filter(query.kind);
-    let terms = Terms::new(
-        query.query.as_str(),
-        query.regex,
-        matches!(kinds, KindFilter::All | KindFilter::Text),
-        matches!(kinds, KindFilter::All | KindFilter::Path),
-    );
-    let mut fresh = Overlay::default();
-    fresh.read(source, &terms, &dirty.paths, &|path| {
-        admits(&query.scope, path)
-    });
-    let checked_files = answer_files(outcome, &fresh.stale);
-    let conn = view.reader.connection();
-    let stale = overlay::stale_files(conn, source, &checked_files, now_ns());
-    if !stale.is_empty() {
-        if let Ok(mut set) = shared.dirty() {
-            for path in &stale {
-                set.mark(path, Change::Modified);
-            }
-        }
-        shared.send(Msg::Wake);
-        for path in &stale {
-            fresh.file(source, &terms, path);
-        }
-    }
-    fresh.unread = fresh.unread.max(unreproduced(outcome, &fresh, kinds));
-    let verified: BTreeSet<&str> = checked_files
-        .iter()
-        .map(String::as_str)
-        .filter(|path| !fresh.stale.contains(*path))
-        .collect();
-    // Live lines lead the page; among them, the same signal order as the index.
-    fresh.hits.sort_by_key(|hit| Signal::of(&hit.path, false));
-    let mut rows: Vec<Row<'_>> = fresh.hits.drain(..).map(Row::Fresh).collect();
-    rows.extend(
-        outcome
-            .hits
-            .iter()
-            .filter(|hit| !fresh.stale.contains(&hit.path))
-            .map(Row::Indexed),
-    );
-    let mut seen = BTreeSet::new();
-    rows.retain(|row| {
-        let (path, line) = row.key();
-        seen.insert((path.to_owned(), line))
-    });
-    let partial = outcome.stopped_early() || fresh.unread > 0 || dirty.overflowed;
     let mut index = view.index.clone();
-    if outcome.deadline_reached {
+    let late = outcome.deadline_reached || outcome.ideas.cut;
+    if late {
         index.note(CoverageReason::TimeLimit);
     }
-    if fresh.unread > 0 || dirty.overflowed || !stale.is_empty() {
-        updating(&mut index, fresh.unread.max(stale.len()));
+    if view.behind > 0 {
+        updating(&mut index, view.behind);
     }
-    let context = Context {
-        conn,
-        source,
-        verified: &verified,
-        full: query.full,
-    };
-    let mut shape = Shape {
-        offset,
-        examined: Examined::of(partial, outcome.deadline_reached),
-        stats: stats(outcome, &fresh),
+    // The last page is where files that no page reads have to be admitted.
+    let short = outcome.files_beyond_best > 0 && !outcome.more_pages();
+    // Guesses alone are never the whole answer to what was asked.
+    let guessed = outcome.ideas.count > 0 && outcome.matches == 0 && !outcome.ideas.matches_later;
+    let partly = outcome.stopped_early() || short || guessed;
+    let shape = Shape {
+        examined: Examined::of(partly, late),
+        stats: stats(outcome, view),
+        total: offset + outcome.hits.len() + outcome.omitted,
+        more: outcome.more_pages(),
         guesses: false,
-        more_ranked: outcome.omitted > 0 || outcome.omitted_at_least,
+        offset,
     };
-    if rows.is_empty() && !outcome.guesses.is_empty() {
-        let guesses: Vec<Row<'_>> = outcome.guesses.iter().map(Row::Indexed).collect();
-        shape.guesses = true;
-        shape.more_ranked = false;
-        return finish(&context, &index, query, &guesses, &shape);
+    if outcome.guesses.is_empty() {
+        return finish(view, &index, query, &outcome.hits, &shape);
     }
-    finish(&context, &index, query, &rows, &shape)
-}
-
-/// Files read live whose index rows were dropped but which the literal
-/// overlay cannot fully re-evaluate: a symbol search (the overlay reads lines,
-/// not declarations) or a search whose hits came from close spellings.
-fn unreproduced(outcome: &SearchOutcome, fresh: &Overlay, kinds: KindFilter) -> usize {
-    if fresh.stale.is_empty() {
-        return 0;
-    }
-    let close = |hit: &Hit| {
-        matches!(
-            hit.match_kind,
-            MatchKind::Fuzzy { .. }
-                | MatchKind::Partial
-                | MatchKind::Compact
-                | MatchKind::Idea
-                | MatchKind::Guess
-        )
+    let rest = outcome.guesses.get(offset..).unwrap_or_default();
+    let shape = Shape {
+        total: outcome.guesses.len(),
+        more: false,
+        guesses: true,
+        ..shape
     };
-    let fuzzy = outcome.hits.iter().any(close) || !outcome.guesses.is_empty();
-    if matches!(kinds, KindFilter::Symbol) || fuzzy {
-        fresh.stale.len()
-    } else {
-        0
-    }
+    finish(view, &index, query, rest, &shape)
 }
 
 /// The answer read past what the index holds: it is updating, never current.
@@ -299,58 +284,58 @@ fn updating(index: &mut IndexSummary, pending: usize) {
 
 /// How one page is cut and labelled.
 struct Shape {
+    /// Hits before the page.
     offset: usize,
     examined: Examined,
     stats: TextSearchStats,
+    /// Every hit there is to page through, as far as the search looked.
+    total: usize,
+    /// There are more hits than those handed to the page.
+    more: bool,
     guesses: bool,
-    /// The search ranked more hits than it returned.
-    more_ranked: bool,
 }
 
-/// Distinct files of the answer, in rank order, not already read live.
-fn answer_files(outcome: &SearchOutcome, read: &BTreeSet<String>) -> Vec<String> {
+/// Distinct files of the answer, in rank order, not read as they are already.
+fn answer_files(outcome: &SearchOutcome, changed: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for hit in &outcome.hits {
         if out.len() >= overlay::MAX_STAT_FILES {
             break;
         }
-        if !read.contains(&hit.path) && !out.contains(&hit.path) {
+        if !changed.contains(&hit.path) && !out.contains(&hit.path) {
             out.push(hit.path.clone());
         }
     }
     out
 }
 
-fn stats(outcome: &SearchOutcome, fresh: &Overlay) -> TextSearchStats {
+fn stats(outcome: &SearchOutcome, view: &View<'_>) -> TextSearchStats {
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     TextSearchStats {
         scanned_files: count(outcome.files_read),
-        matching_files: 0,
-        binary_files: 0,
+        matching_files: count(outcome.matching_files),
+        binary_files: count(outcome.files_binary),
         non_utf8_files: 0,
         oversized_files: count(outcome.files_partly_read),
-        changed_files: count(fresh.stale.len()),
+        changed_files: count(view.changed.len()),
         unavailable_files: count(
-            outcome.files_absent + outcome.files_refused + outcome.files_read_failed + fresh.unread,
+            outcome.files_absent + outcome.files_refused + outcome.files_read_failed,
         ),
         time_limited_files: count(outcome.files_unread),
         line_limited_files: 0,
         omitted_matches: outcome.omitted as u64,
+        matches: outcome.matches as u64,
+        matches_at_least: outcome.matches_at_least(),
+        guesses: count(outcome.ideas.count),
+        lower_ranked_files: count(outcome.files_passed_over + outcome.files_beyond_best),
     }
 }
 
-struct Context<'a> {
-    conn: &'a Connection,
-    source: &'a IndexSourceRoot,
-    verified: &'a BTreeSet<&'a str>,
-    full: bool,
-}
-
 fn finish(
-    context: &Context<'_>,
+    view: &View<'_>,
     index: &IndexSummary,
     query: &FindQuery,
-    rows: &[Row<'_>],
+    rows: &[Hit],
     shape: &Shape,
 ) -> Result<Answer<Read<SearchResults>>> {
     let mut budget = query.budget;
@@ -359,7 +344,7 @@ fn finish(
     }
     // Sized with the longest cursor, mode and omitted-body count, so a page
     // that gains any of them still fits.
-    let widest = encode_cursor(se_atlas::search::MAX_LIMIT)?;
+    let widest = encode_cursor(MAX_OFFSET)?;
     let mut empty = results(index, query, Vec::new(), Some(widest), 0, shape)?;
     empty.mode = SearchMode::Literal;
     empty.bodies_omitted = budget.max_results;
@@ -369,13 +354,13 @@ fn finish(
     let mut body_bytes = 0usize;
     let mut stopped_at = None;
     let mut guesses = query.guesses.map_or(usize::MAX, usize::from);
-    for (at, row) in rows.iter().enumerate().skip(shape.offset) {
-        let guess = matches!(row, Row::Indexed(hit) if hit.match_kind == MatchKind::Idea);
+    for (at, row) in rows.iter().enumerate() {
+        let guess = row.match_kind == MatchKind::Idea;
         if items.len() >= usize::from(budget.max_results) || (guess && guesses == 0) {
             stopped_at = Some(at);
             break;
         }
-        let mut hit = search_hit(context, row)?;
+        let mut hit = search_hit(view, query.full, row)?;
         let escaped_body_len = hit
             .body
             .as_ref()
@@ -423,10 +408,10 @@ fn finish(
         guesses -= usize::from(guess);
         items.push(hit);
     }
-    let resume_at = stopped_at
-        .or_else(|| (shape.more_ranked && !items.is_empty()).then_some(shape.offset + items.len()));
-    let next = resume_at
-        .filter(|at| *at < se_atlas::search::MAX_LIMIT && !items.is_empty())
+    let shown = stopped_at.unwrap_or(rows.len());
+    let next = (stopped_at.is_some() || shape.more)
+        .then_some(shape.offset + shown)
+        .filter(|at| *at <= MAX_OFFSET && !items.is_empty())
         .map(encode_cursor)
         .transpose()?;
     let mut value = results(index, query, items, next, bytes, shape)?;
@@ -451,6 +436,10 @@ fn results(
     bytes: usize,
     shape: &Shape,
 ) -> Result<SearchResults> {
+    let shown = shape.offset.saturating_add(items.len());
+    let left = shape.total.saturating_sub(shown);
+    // A guess further down may turn out to be one of the matches too.
+    let counted = !shape.stats.matches_at_least && shape.stats.guesses == 0;
     let mode = if shape.guesses {
         SearchMode::Broad
     } else if query.regex {
@@ -464,7 +453,7 @@ fn results(
     Ok(SearchResults {
         mode,
         fallback_from: shape.guesses.then_some(SearchMode::Exact),
-        page: page(
+        page: page_of(
             items,
             PageFacts {
                 index,
@@ -474,6 +463,7 @@ fn results(
                 examined: shape.examined,
                 bytes,
             },
+            counted.then_some(left as u64),
         )?,
         truncated_candidates: Some(truncated),
         full: query.full,
@@ -482,68 +472,54 @@ fn results(
     })
 }
 
-fn search_hit(context: &Context<'_>, row: &Row<'_>) -> Result<SearchHit> {
-    let (path, line, text, field, kind_of, matched, words) = match row {
-        Row::Fresh(hit) => (
-            hit.path.as_str(),
-            hit.line,
-            hit.text.as_str(),
-            if hit.line == 0 {
-                HitField::Path
-            } else {
-                HitField::Body
-            },
-            None,
-            MatchKind::Exact,
-            &[][..],
-        ),
-        Row::Indexed(hit) => (
-            hit.path.as_str(),
-            hit.line,
-            hit.text.as_str(),
-            hit.field,
-            hit.symbol_kind,
-            hit.match_kind,
-            hit.words.as_slice(),
-        ),
-    };
-    let live = matches!(row, Row::Fresh(_))
-        || matches!(field, HitField::Body | HitField::Signature)
-        || context.verified.contains(path);
+fn search_hit(view: &View<'_>, full: bool, hit: &Hit) -> Result<SearchHit> {
+    let (path, line, field) = (hit.path.as_str(), hit.line, hit.field);
+    let matched = hit.match_kind;
+    let live =
+        matches!(field, HitField::Body | HitField::Signature) || view.verified.contains(path);
     let freshness = if live {
         SnapshotFreshness::Current
     } else {
         SnapshotFreshness::Unknown
     };
-    let hash = indexed_hash(context.conn, path)?.filter(|_| !matches!(row, Row::Fresh(_)));
-    let symbol = if field == HitField::Symbol {
-        symbol_key(context.conn, path, line)?
+    // The index holds another version of a changed file.
+    let indexed = !view.changed.contains(path);
+    let hash = if indexed {
+        indexed_hash(view.conn, path)?
+    } else {
+        None
+    };
+    let symbol = if indexed && field == HitField::Symbol {
+        symbol_key(view.conn, path, line)?
     } else {
         None
     };
     let lines = (line > 0).then_some((line, line));
+    let mut pointer = pointer(path, lines, hash, freshness)?;
+    if let Some(span) = &mut pointer.span {
+        // Where the match starts; how long it is, nobody asked.
+        (span.start.byte_column, span.end.byte_column) = (hit.column, hit.column);
+    }
     let mode = mode_of(matched);
-    let body = if context.full && line > 0 {
-        body(context.source, path, line)
+    let body = if full && line > 0 {
+        body(view.source, path, line, hit.column)
     } else {
         None
     };
     Ok(SearchHit {
         target: HitTarget::Code(CodeHit {
-            pointer: pointer(path, lines, hash, freshness)?,
+            pointer,
             symbol: symbol.map(SymbolId),
-            name: text.to_owned(),
-            kind: kind_of.map(kind),
+            name: hit.text.clone(),
+            kind: hit.symbol_kind.map(kind),
             method: method(field, matched),
             accuracy: None,
             // An edit not yet indexed may have moved the outline's lines.
-            enclosing_name: match row {
-                Row::Indexed(_) if field == HitField::Body => {
-                    enclosing_name(context.conn, path, line)?
-                }
+            enclosing_name: match (indexed, field, matched) {
+                (true, HitField::Body, _) => enclosing_name(view.conn, path, line)?,
                 // Nobody asked for the name, so it has to say whose it is.
-                Row::Indexed(_) if matched == MatchKind::Idea => owner(context.conn, path, line)?,
-                Row::Indexed(_) | Row::Fresh(_) => None,
+                (true, _, MatchKind::Idea) => owner(view.conn, path, line)?,
+                _ => None,
             },
         }),
         reason: HitReason {
@@ -554,7 +530,7 @@ fn search_hit(context: &Context<'_>, row: &Row<'_>) -> Result<SearchHit> {
             cited_messages: 0,
             text_only: matches!(field, HitField::Body | HitField::Signature),
             related: matched == MatchKind::Idea,
-            matched: words.to_vec(),
+            matched: hit.words.clone(),
         },
         rank_version: RANK_VERSION,
         body,
@@ -652,13 +628,26 @@ fn owner(conn: &Connection, path: &str, line: u32) -> Result<Option<String>> {
 }
 
 /// Up to two lines either side of a hit, read live through custody.
-fn body(source: &IndexSourceRoot, path: &str, line: u32) -> Option<HitBody> {
+fn body(source: &IndexSourceRoot, path: &str, line: u32, column: u32) -> Option<HitBody> {
+    /// Bytes past which a line shows only the part around its match.
+    const LONG_LINE: usize = 2_000;
     let Ok(GuardedRead::Source(file)) = source.read_guarded_file(path) else {
         return None;
     };
     let text = decode::text(&file.bytes)?;
     let first = line.saturating_sub(2).max(1);
-    let lines: Vec<&str> = text.lines().skip(first as usize - 1).take(5).collect();
+    let mut whole = !file.prefix_only;
+    let lines: Vec<Cow<'_, str>> = (first..)
+        .zip(text.lines().skip(first as usize - 1).take(5))
+        .map(|(number, text)| {
+            if text.len() <= LONG_LINE {
+                return text.into();
+            }
+            whole = false;
+            let at = if number == line { column } else { 0 };
+            hit_text(text, at as usize).into()
+        })
+        .collect();
     let last = first + lines.len().saturating_sub(1) as u32;
     let excerpt = lines.join("\n");
     let origin = BodyOrigin::LiveSource {
@@ -669,7 +658,7 @@ fn body(source: &IndexSourceRoot, path: &str, line: u32) -> Option<HitBody> {
         content_hash: None,
         matches_index: None,
     };
-    HitBody::new(origin, excerpt, !file.prefix_only).ok()
+    HitBody::new(origin, excerpt, whole).ok()
 }
 
 fn now_ns() -> i128 {

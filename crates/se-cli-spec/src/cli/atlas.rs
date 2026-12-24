@@ -104,7 +104,7 @@ fn root(c: Command, remote: bool) -> Command {
         .arg(
             toggle("require_complete")
                 .long("require-complete")
-                .help("Exit 2 when the answer is incomplete or stale, even with hits"),
+                .help("Exit 2 when the answer is incomplete or stale, even with hits; a find page of guesses from a description counts as incomplete"),
         )
 }
 fn common(c: Command, remote: bool) -> Command {

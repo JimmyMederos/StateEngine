@@ -812,7 +812,7 @@ fn find_ranks_by_signal_pages_in_that_order_and_renders_grouped() -> TestResult 
     let signal = explained.contains(" · signal definition · evidence 100");
     assert!(signal, "{explained}");
     let order = explained
-        .contains("order: live edits (by signal), then indexed (terms matched, typo-free, signal:");
+        .contains("order: terms matched, typo-free, own files before data, generated and vendored ones, capitals as asked, signal: definition > source > test > docs");
     assert!(order, "{explained}");
     live.stop(STOP_TIMEOUT)
 }

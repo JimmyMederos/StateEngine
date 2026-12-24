@@ -328,9 +328,11 @@ its complete grammar. root selects a registered worktree when a project has seve
 copy its ID from results. File paths are relative to that registered root.
 
 se atlas find --regex takes a case-sensitive regular expression over live
-source; (?i) requests case-insensitive matching. The default kind
+source; (?i) requests case-insensitive matching, and an expression naming \n
+matches across lines. The default kind
 searches symbols, paths and live source; set --kind to message, working, edit (captured
-agent edits), commit or turn to search those records instead. Inspect
+agent edits), commit or turn to search those records instead. A search counts every match
+and says how many files it did not read, if any. Inspect
 coverage, index state, confidence, omissions and continuation on bounded answers.
 Name-only reference candidates are not claimed as resolved references.
 "#,

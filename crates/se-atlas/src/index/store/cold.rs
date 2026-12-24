@@ -512,7 +512,7 @@ impl<'c> ColdWriter<'c> {
             params![complete, &manifest_digest[..]],
         )?;
         history::record_rebuild(&tx, self.covers.len())?;
-        write::set_state(&tx, &serde_json::json!({}))?;
+        write::all_posted(&tx)?;
         tx.commit()?;
         self.report.tokens = self.vocab.ids.len();
         self.conn

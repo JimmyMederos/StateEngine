@@ -369,14 +369,14 @@ fn custody_and_policy_refuse_links_and_private_files_while_indexing_code() -> Te
 }
 
 #[test]
-fn symbol_find_degrades_on_stale_edit_instead_of_false_absent() -> TestResult {
+fn symbol_find_reads_a_stale_edit_and_says_the_index_is_behind() -> TestResult {
     let mut live = LiveRoot::start(
         "stale-sym",
         &[("src/sym.rs", "pub fn stale_sym_v0() -> u32 { 0 }\n")],
     )?;
     let mut summary = wait_current(live.root()?, SETTLE_TIMEOUT)?;
 
-    let mut observed_degraded = false;
+    let mut observed_stale = false;
     for round in 0..3u32 {
         let old_name = format!("stale_sym_v{round}");
         let new_name = format!("stale_sym_v{}", round + 1);
@@ -392,24 +392,20 @@ fn symbol_find_degrades_on_stale_edit_instead_of_false_absent() -> TestResult {
             let res = present(ans.data)?;
             assert!(
                 res.page.items().is_empty(),
-                "stale symbol ghost must be dropped"
+                "stale symbol ghost must be dropped: {res:?}"
             );
             assert!(
                 matches!(ans.index.state, IndexState::Updating { .. }),
                 "stale symbol find must degrade to Updating, got {:?}",
                 ans.index.state
             );
-            assert!(
-                !res.page.window().complete() && res.page.window().exit_code(false) == 2,
-                "stale symbol find must not return false exit-0 absent"
-            );
-            assert!(
-                ans.index
-                    .coverage
-                    .reasons
-                    .contains(&CoverageReason::StaleSnapshot)
-            );
-            observed_degraded = true;
+            // The changed file itself was read, so the name is really gone
+            // and its new one is found already.
+            assert!(res.page.window().complete(), "{res:?}");
+            let q = find_query(SearchKind::Symbol, &new_name, budget(20, 65_536)?, None)?;
+            let res = present(live.root()?.find(&q, &DenyAllRecords)?.data)?;
+            assert_eq!(res.page.items().len(), 1, "{res:?}");
+            observed_stale = true;
             let _ = wait_generation_gt(live.root()?, gen_before, SETTLE_TIMEOUT)?;
             wait_find_path(live.root()?, &new_name, "src/sym.rs")?;
             break;
@@ -417,7 +413,7 @@ fn symbol_find_degrades_on_stale_edit_instead_of_false_absent() -> TestResult {
         summary = wait_current(live.root()?, SETTLE_TIMEOUT)?;
     }
     assert!(
-        observed_degraded,
+        observed_stale,
         "expected query to observe the pre-commit stale symbol window"
     );
 

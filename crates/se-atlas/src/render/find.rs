@@ -1,5 +1,5 @@
-//! Find's page: matches under their file, the function around each line, and
-//! one line that says what was not read and why.
+//! Find's page: matches under their file, the function around each line, one
+//! line that counts every match, and one that says what was not read and why.
 use super::*;
 
 /// The longest declaration a guess shows, and the longest owner.
@@ -14,7 +14,7 @@ pub fn search(
 ) -> AtlasResult<String> {
     let mut output = String::new();
     match &answer.data {
-        Read::Present { value } => results(answer, value, explain, surface, &mut output)?,
+        Read::Present { value } => results(value, explain, surface, &mut output)?,
         Read::Absent { checked } => output.push_str(&format!("absent: {}\n", escape(checked))),
         Read::Unknown { what } => output.push_str(&format!("unknown: {}\n", escape(what))),
         Read::Unreadable { source, reason, .. } => output.push_str(&format!(
@@ -49,7 +49,6 @@ pub fn search(
 }
 
 fn results(
-    answer: &Answer<Read<SearchResults>>,
     value: &SearchResults,
     explain: bool,
     surface: Surface,
@@ -76,10 +75,13 @@ fn results(
         None => (),
     }
     grouped(items, value.mode, explain, surface, output)?;
+    // More pages are not a gap: the cursor below reaches them.
+    let omitted = value.page.window().omitted().reason;
+    let gap = omitted.is_some_and(|reason| reason != OmissionReason::Limit);
     if let Some(total) = value
         .text
         .as_ref()
-        .and_then(|stats| total(value, stats, surface))
+        .and_then(|stats| total(value, stats, gap, surface))
     {
         output.push_str(&total);
     }
@@ -92,21 +94,16 @@ fn results(
             value.bodies_omitted
         ));
     }
-    let timed = answer
-        .index
-        .coverage
-        .reasons
-        .contains(&CoverageReason::TimeLimit);
     let unread = value
         .text
         .as_ref()
-        .map_or_else(Vec::new, |stats| unread(stats, timed));
+        .map_or_else(Vec::new, |stats| unread(stats, gap));
     if !unread.is_empty() {
         output.push_str(&format!(
             "[partial: {}; narrow the query or its paths]\n",
             unread.join(", ")
         ));
-    } else if !value.page.window().complete() && !items.is_empty() && (timed || !guesses) {
+    } else if gap && !items.is_empty() && !guesses_only(value.text.as_ref()) {
         output.push_str("[partial: not every file was read; narrow the query or its paths]\n");
     }
     if explain {
@@ -115,51 +112,93 @@ fn results(
     Ok(())
 }
 
-/// How many matches there are past the ones shown, when they were counted.
-fn total(value: &SearchResults, stats: &TextSearchStats, surface: Surface) -> Option<String> {
-    let items = value.page.items();
-    let shown = items.len() as u64;
-    if stats.omitted_matches > 0 && items.last().is_some_and(|hit| hit.reason.related) {
-        let left = stats.omitted_matches;
-        let all = (shown + left).min(u64::from(ATLAS_FIND_PAGE.1));
-        let limit = match surface {
-            Surface::Cli => format!("--limit {all}"),
-            Surface::Tool => format!("limit {all}"),
-        };
-        return Some(format!("[{left} more fit less well: {limit}]\n"));
-    }
-    (stats.omitted_matches > 0).then(|| {
-        let floor = if value.page.window().complete() {
-            ""
-        } else {
-            "+"
-        };
-        format!(
-            "[showing {shown}; {}{floor} more matches ranked lower]\n",
-            stats.omitted_matches
-        )
-    })
+/// Whether nothing holds the words and the answer is guesses alone.
+fn guesses_only(stats: Option<&TextSearchStats>) -> bool {
+    stats.is_some_and(|stats| stats.matches == 0 && stats.guesses > 0)
 }
 
-/// What the scan did not read, each with its own reason. `timed` says the
-/// deadline stopped it; without that, only the file cap can have.
-fn unread(stats: &TextSearchStats, timed: bool) -> Vec<String> {
-    let unread = if timed {
-        "files not read before the time limit"
+/// Every match counted, how many are shown, and files with no text to match.
+/// Suggestions are not matches and have no total; guesses have their own.
+fn total(
+    value: &SearchResults,
+    stats: &TextSearchStats,
+    gap: bool,
+    surface: Surface,
+) -> Option<String> {
+    let items = value.page.items();
+    let shown = items.len();
+    let guesses = counted(u64::from(stats.guesses), "guess", "guesses");
+    if value.fallback_from.is_some() || (stats.matches == 0 && stats.guesses == 0) {
+        return None;
+    }
+    let floor = if stats.matches_at_least {
+        "at least "
     } else {
-        "files not read (cap on files per search)"
+        ""
     };
+    let mut line = match stats.matches {
+        // Without a full search for the words, nothing is said of them.
+        0 if stats.matches_at_least => format!("[{guesses}"),
+        0 => format!("[no matches; {guesses}"),
+        matches => format!(
+            "[{floor}{} in {}",
+            counted(matches, "match", "matches"),
+            counted(u64::from(stats.matching_files), "file", "files"),
+        ),
+    };
+    if stats.matches > 0 && stats.guesses > 0 {
+        line.push_str(&format!(", and {guesses}"));
+    }
+    if stats.omitted_matches > 0 {
+        let more = stats.omitted_matches;
+        if items.last().is_some_and(|hit| hit.reason.related) {
+            let all = (shown as u64 + more).min(u64::from(ATLAS_FIND_PAGE.1));
+            let limit = match surface {
+                Surface::Cli => "--limit",
+                Surface::Tool => "limit",
+            };
+            line.push_str(&format!("; {more} more fit less well: {limit} {all}"));
+        } else {
+            line.push_str(&format!("; showing {shown}, {more} more ranked lower"));
+        }
+    }
+    let skipped = [
+        (stats.binary_files, "binary"),
+        (stats.unavailable_files, "gone or private"),
+    ];
+    // With a gap, files that could not be read are part of it.
+    for (count, what) in skipped.into_iter().take(if gap { 1 } else { 2 }) {
+        if count > 0 {
+            let files = counted(u64::from(count), "file", "files");
+            line.push_str(&format!("; {files} skipped as {what}"));
+        }
+    }
+    line.push_str("]\n");
+    Some(line)
+}
+
+fn counted(count: u64, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// What the search did not read, each with its own reason. `gap` says that
+/// the answer may miss something it was asked for.
+fn unread(stats: &TextSearchStats, gap: bool) -> Vec<String> {
+    let unavailable = if gap { stats.unavailable_files } else { 0 };
     [
-        (stats.time_limited_files, unread),
-        (stats.line_limited_files, "files cut at the line limit"),
-        (stats.oversized_files, "large files read in part"),
-        (stats.unavailable_files, "files unavailable"),
-        (stats.non_utf8_files, "files not UTF-8"),
-        (stats.binary_files, "binary files"),
+        (stats.time_limited_files, "not read before the time limit"),
+        (
+            stats.lower_ranked_files,
+            "not read that hold only some of the words",
+        ),
+        (stats.line_limited_files, "cut at the line limit"),
+        (stats.oversized_files, "too large to read to the end"),
+        (unavailable, "unavailable"),
+        (stats.non_utf8_files, "not UTF-8"),
     ]
     .into_iter()
     .filter(|(count, _)| *count > 0)
-    .map(|(count, what)| format!("{count} {what}"))
+    .map(|(count, what)| format!("{} {what}", counted(u64::from(count), "file", "files")))
     .collect()
 }
 
@@ -186,11 +225,11 @@ fn explain_summary(value: &SearchResults) -> String {
     } else {
         match (has_code, has_records) {
             (true, false) => {
-                "live edits (by signal), then indexed (terms matched, typo-free, signal: definition > source > test > docs, score, path, line)"
+                "terms matched, typo-free, own files before data, generated and vendored ones, capitals as asked, signal: definition > source > test > docs, spelled as asked, score, path, line"
             }
             (false, true) => "newest first (occurred_unix_ms desc)",
             _ => {
-                "live edits, indexed code (terms matched, typo-free, signal: definition > source > test > docs, score, path, line), records (newest first)"
+                "code (terms matched, typo-free, own files before data, generated and vendored ones, capitals as asked, signal: definition > source > test > docs, spelled as asked, score, path, line), records (newest first)"
             }
         }
     };

@@ -710,7 +710,9 @@ impl super::AnyOutput {
     /// Atlas exits: any real hit is 0 in every index state, and an empty answer
     /// is 0 only when complete. `require_complete` makes any gap 2, even with
     /// hits. Pagination is never a gap: a page or byte limit leaves a cursor,
-    /// not missing results. Loose fallback guesses are never real hits.
+    /// not missing results; but a page that guesses fill was made before the
+    /// words themselves were looked for, and is one. Loose fallback guesses are
+    /// never real hits.
     pub fn atlas_exit(&self, require_complete: bool) -> Option<u8> {
         Some(match self {
             Self::AtlasAsk(v) => ask::ask_exit(&v.value, require_complete),
