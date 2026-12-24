@@ -306,9 +306,9 @@ pub struct Coverage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said_lines: Option<u64>,
     /// The type of the method asked about, once every file naming it was read,
-    /// whatever else was not.
+    /// whatever else was not, or with how many of them were not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub type_read: Option<String>,
+    pub type_read: Option<(String, u64)>,
     /// Process-lifetime counters; status reports scope/reset, never implies history.
     pub watch_stats_started: Option<crate::UnixMicros>,
     pub watch_activation_attempts: u64,

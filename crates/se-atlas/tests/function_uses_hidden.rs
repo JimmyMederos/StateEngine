@@ -2,9 +2,16 @@
 //! is listed, or counted, and the answer says that it is not complete.
 mod support;
 
-use se_atlas::query::{
-    Answer, Target,
-    refs::{RefAccuracy, RefsRequest, refs},
+use se_atlas::{
+    query::{
+        Answer, Target,
+        refs::{RefAccuracy, Refs, RefsRequest, refs},
+    },
+    search::stop::stoppable,
+};
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
 use support::{TestRepo, TestResult, refs_request};
 
@@ -292,5 +299,68 @@ fn a_name_in_strings_templates_and_parameters_is_counted() -> TestResult {
         assert!(found.groups.is_empty(), "{target}: {found:?}");
         assert_eq!(found.said, lines, "{target}");
     }
+    Ok(())
+}
+
+/// A busy machine: no time at all to judge anything in the usual time. A
+/// caller that waits gets the files that name the type all the same, and is
+/// told how many were left; no other caller waits any longer than before.
+#[test]
+fn the_files_that_name_the_type_are_read_on_for_while_the_caller_waits() -> TestResult {
+    let sure = "use tools::Tool;\npub fn pin(tool: &Tool) { tool.as_str(); }\n";
+    let other = format!(
+        "pub struct Tool;\n{}",
+        "pub fn show(tool: &Tool) { tool.name().as_str(); }\n".repeat(20)
+    );
+    let mut files: Vec<(String, &str)> = (0..600)
+        .map(|n| (format!("api/src/other{n:03}.rs"), &*other))
+        .collect();
+    let value =
+        "pub struct Tool(String);\nimpl Tool {\n    pub fn as_str(&self) -> &str { &self.0 }\n}\n";
+    files.push(("tools/src/lib.rs".to_owned(), value));
+    files.push((
+        "tools/Cargo.toml".to_owned(),
+        "[package]\nname = \"tools\"\n",
+    ));
+    files.push(("web/src/pin.rs".to_owned(), sure));
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (&**path, *text)).collect();
+    let repo = TestRepo::build("no-time", &files)?;
+    let mut request = refs_request(Target::Auto("tools/src/lib.rs:3".to_owned()));
+    request.deadline = Duration::ZERO;
+    let reader = repo.reader()?;
+    let ask = || match refs(&reader, &repo.root, &request) {
+        Ok(Answer::Found(found)) => Ok(found),
+        other => Err(format!("{other:?}")),
+    };
+    let certain = |found: &Refs| {
+        let mut groups = found.groups.iter();
+        groups.any(|group| {
+            group.accuracy == RefAccuracy::ImportedFile && group.path == "web/src/pin.rs"
+        })
+    };
+    let within = |wait: Duration, left: bool| {
+        stoppable(Arc::new(AtomicBool::new(left)), Instant::now() + wait, ask)
+    };
+    let long = Duration::from_secs(60);
+    // Nobody is known to wait, as for a paired machine, or the caller left.
+    for found in [ask()?, within(long, true)?, within(Duration::ZERO, false)?] {
+        assert!(!certain(&found) && found.deadline_reached, "{found:?}");
+        assert_eq!(found.type_read, None);
+    }
+    let found = within(long, false)?;
+    assert!(certain(&found), "{:?}", found.type_read);
+    assert_eq!(found.type_read, Some(("Tool".to_owned(), 0)));
+    assert!(found.deadline_reached, "the other files were not read");
+    // A caller with little time gets half of it, and is told what is left.
+    let mut told = 0;
+    for wait in (0..12).map(|step| Duration::from_millis(2 << step)) {
+        let found = within(wait, false)?;
+        if let Some((name, left)) = &found.type_read {
+            assert_eq!(name, "Tool");
+            assert!(*left > 0 || certain(&found), "{wait:?}: {found:?}");
+            told += usize::from(*left > 0);
+        }
+    }
+    assert!(told > 0, "no wait was short enough to leave some of them");
     Ok(())
 }

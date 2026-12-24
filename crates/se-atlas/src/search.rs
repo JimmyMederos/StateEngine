@@ -419,7 +419,7 @@ impl Budget {
     pub fn start(deadline: Duration) -> Self {
         Self {
             until: Instant::now().checked_add(deadline),
-            stop: stop::current(),
+            stop: stop::current().map(|(stop, _)| stop),
         }
     }
 

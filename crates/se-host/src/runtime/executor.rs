@@ -177,6 +177,7 @@ pub(crate) async fn run(
     // Dropped with this future when the caller leaves, which ends the read.
     let turn = super::long_read::turn(&context.blocking, long_read, &deadline).await?;
     let (_waiting, turn) = turn.unzip();
+    let turn = (turn, deadline.at());
     let (prepared, planning) =
         timings::blocking(&context.blocking, Mode::Finite, &deadline, move || {
             let planner = super::planning::Planner::new(&planning_context);

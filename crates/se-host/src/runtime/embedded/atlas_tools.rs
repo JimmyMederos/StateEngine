@@ -79,6 +79,7 @@ impl EmbeddedHost {
         let blocking = &router.execution.blocking;
         let turn = long_read::turn(blocking, operation.is_long_read(), &deadline).await?;
         let (_waiting, turn) = turn.unzip();
+        let turn = (turn, deadline.at());
         let output = store::read(&router, scope, &deadline, move |read| {
             binding::check(read, &checked, revision)?;
             let mut cx = Cx {

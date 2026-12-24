@@ -105,7 +105,7 @@ pub struct OwnCalls {
     /// Every file that may call it was read.
     pub read: bool,
     /// Its type, once every file naming that was read.
-    pub type_read: Option<String>,
+    pub type_read: Option<(String, u64)>,
     /// Lines that say its name with nothing that settles whether they use it.
     pub loose: usize,
 }

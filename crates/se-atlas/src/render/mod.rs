@@ -133,14 +133,16 @@ impl<'a> Caveat<'a> {
 
     /// Whether every file that can hold a use was read.
     fn sees_all(&self) -> bool {
-        self.read || self.coverage.type_read.is_some()
+        self.read || matches!(self.coverage.type_read, Some((_, 0)))
     }
 
     /// How far it read, when that was not everywhere.
     fn reach(&self) -> Option<String> {
         match &self.coverage.type_read {
             _ if self.read => None,
-            Some(name) => Some(format!("every file that names {} was read", escape(name))),
+            Some((ty, 0)) => Some(format!("every file that names {} was read", escape(ty))),
+            Some((ty, 1)) => Some(format!("1 file that names {} was not read", escape(ty))),
+            Some((ty, n)) => Some(format!("{n} files that name {} were not read", escape(ty))),
             None => Some("not every file was read".to_owned()),
         }
     }

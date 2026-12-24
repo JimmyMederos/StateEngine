@@ -53,7 +53,7 @@ pub(crate) struct Uses<'a> {
     /// Time ran out before every line was judged.
     pub late: bool,
     /// The type of the method asked about, once every file naming it was read.
-    pub type_read: Option<String>,
+    pub type_read: Option<(String, u64)>,
     /// How many lines say the name with nothing to tie them to it or to show
     /// that they mean something else; any that may use it where no code outside
     /// tests is certain to.
@@ -65,7 +65,7 @@ pub(crate) struct Uses<'a> {
 
 /// Where a use ranks in an answer: whether it is unsettled, no more than its
 /// name, tied to nothing, how far its file is, and its place.
-pub(super) type Rank = (bool, bool, bool, u8, bool, Rc<str>, u32);
+pub(super) type Rank = (bool, bool, bool, (bool, bool), bool, Rc<str>, u32);
 
 /// Whether what `symbols` name is code whose calls are followed.
 pub(crate) fn followed(symbols: &[SymbolRef]) -> bool {
@@ -90,8 +90,10 @@ pub(super) struct Near {
     types: Vec<String>,
     homes: Vec<Rc<str>>,
     files: HashSet<i64>,
-    /// All of those were judged before time ran out.
-    judged: bool,
+    /// How many of those were not judged before time ran out.
+    left: Option<usize>,
+    /// No other file is looked through.
+    pub only: bool,
     pub late: bool,
 }
 
@@ -100,12 +102,19 @@ pub(crate) fn uses<'a>(
     snapshot: &'a ReadSnapshot<'a>,
     root: &'a IndexSourceRoot,
     symbols: &[SymbolRef],
-    (clock, last): (&'a Budget, &'a Budget),
+    (clock, last, more): (&'a Budget, &'a Budget, &'a Budget),
 ) -> Result<Uses<'a>> {
     let mut code = Code::new(snapshot, root, clock);
     let mut nodes = Vec::new();
     symbol_ends(&mut code, symbols, &mut nodes)?;
     let mut places = code.places(&nodes, symbols, last)?;
+    let settled = code.near.left == Some(0) || places.iter().any(|(rank, _)| !rank.0);
+    if code.near.late && !settled && !more.expired() {
+        // Anew: nothing worked out as time ran out may be built on.
+        code = Code::new(snapshot, root, more);
+        code.near.only = true;
+        places = code.places(&nodes, symbols, last)?;
+    }
     // A line that does several things is told once, by the surest of them.
     let mut seen = BTreeSet::new();
     places.retain(|(_, site)| seen.insert((site.file, site.line)));
@@ -269,8 +278,8 @@ impl<'a> Code<'a> {
             ..Sites::default()
         };
         self.look(nodes, &mut sites)?;
-        self.near.judged = sites.near_judged;
-        if self.sources.expired() {
+        self.near.left = sites.near_left;
+        if self.sources.expired() || self.near.only {
             self.sources.go_on(last);
             self.holders.clear();
             (sites.late, self.near.late) = (true, true);
@@ -283,7 +292,7 @@ impl<'a> Code<'a> {
             let path = self.defs.path(site.file)?;
             let away = !symbols.iter().any(|symbol| symbol.file.id == site.file);
             let distance = match certain {
-                true => 0,
+                true => (false, false),
                 false => self.distance(site.file)?,
             };
             let rank = (
@@ -302,12 +311,13 @@ impl<'a> Code<'a> {
     }
 
     /// The type of the method whose places were looked for, when every file
-    /// naming it was read and judged.
-    pub(super) fn type_read(&self) -> Option<String> {
+    /// naming it was read and judged, or how many were not in the time added.
+    pub(super) fn type_read(&self) -> Option<(String, u64)> {
         let (near, reads) = (&self.near, self.sources.reads);
-        let whole = near.judged && !near.untyped;
-        let whole = whole && reads.unreadable + reads.refused + reads.partly == 0;
-        near.types.last().filter(|_| whole).cloned()
+        let left = near.left.filter(|left| *left == 0 || near.only)?;
+        let told = !near.untyped && reads.unreadable + reads.refused + reads.partly == 0;
+        let name = near.types.last().filter(|_| told)?;
+        Some((name.clone(), left as u64))
     }
 
     /// Whether the files judged so far are all that can use the script
@@ -351,20 +361,14 @@ impl<'a> Code<'a> {
         Ok(())
     }
 
-    /// How likely `file` uses what is asked about, the likeliest first: it
-    /// can name it, then it shares a folder or a package with it.
-    pub(super) fn distance(&mut self, file: i64) -> Result<u8> {
-        if self.near.files.contains(&file) {
-            return Ok(0);
-        }
+    /// How unlikely `file` is to use what is asked about: whether it cannot
+    /// name it, then whether it shares no folder or package with it.
+    pub(super) fn distance(&mut self, file: i64) -> Result<(bool, bool)> {
         let path = self.defs.path(file)?;
         let shares =
             |home: &Rc<str>| dir_of(home) == dir_of(&path) || package_of(home) == package_of(&path);
-        Ok(if self.near.homes.iter().any(shares) {
-            1
-        } else {
-            2
-        })
+        let named = self.near.files.contains(&file);
+        Ok((!named, !self.near.homes.iter().any(shares)))
     }
 
     /// The import statements that bring a target into `source` as `name`.
@@ -505,9 +509,9 @@ mod tests {
             let lines = found.lines.iter();
             lines.map(|used| (used.line, used.certain)).collect()
         };
-        let found = uses(&snapshot, &repo.root, &symbols, (&late, &late))?;
+        let found = uses(&snapshot, &repo.root, &symbols, (&late, &late, &late))?;
         assert_eq!(lines(&found), [(1, true), (2, true), (3, true)]);
-        let found = uses(&snapshot, &repo.root, &symbols, (&early, &late))?;
+        let found = uses(&snapshot, &repo.root, &symbols, (&early, &late, &early))?;
         assert_eq!(lines(&found), [(2, false), (3, false)]);
         Ok(())
     }

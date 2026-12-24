@@ -136,8 +136,8 @@ pub(super) struct Sites {
     pub all: bool,
     /// Time ran out to judge what is left: each is a possibility.
     pub late: bool,
-    /// The likeliest files were all judged before time ran out.
-    pub near_judged: bool,
+    /// How many of the likeliest files were not judged before time ran out.
+    pub near_left: Option<usize>,
     /// Places that say a name with nothing to tie them to a target, nor to
     /// prove that they mean something else: no more than well past [`MANY`].
     pub untied: Vec<Use>,
@@ -242,7 +242,7 @@ impl Code<'_> {
         for _ in 0..=MAX_RENAMES {
             waiting.extend(self.also_called(&mut sought, std::mem::take(&mut aliases))?);
             // The likelier files first: time may run out on the rest.
-            let mut likely: BTreeMap<u8, Vec<(String, i64)>> = BTreeMap::new();
+            let mut likely: BTreeMap<(bool, bool), Vec<(String, i64)>> = BTreeMap::new();
             for (name, file) in std::mem::take(&mut waiting) {
                 let distance = self.distance(file)?;
                 likely.entry(distance).or_default().push((name, file));
@@ -256,7 +256,9 @@ impl Code<'_> {
                     })
                 })
             };
-            for (distance, waiting) in likely {
+            likely.retain(|(unnamed, _), _| !(*unnamed && self.near.only));
+            for ((unnamed, _), waiting) in likely {
+                let mut left = waiting.len();
                 let mut files: BTreeMap<i64, Vec<String>> = BTreeMap::new();
                 for (name, file) in &waiting {
                     files.entry(*file).or_default().push(name.clone());
@@ -276,10 +278,12 @@ impl Code<'_> {
                         self.uses(&source, &name, sought, sites)?;
                     }
                     aliases.extend(self.renamed(file, &name));
+                    left -= usize::from(!self.sources.expired());
                 }
-                if distance == 0 && !sites.late {
-                    sites.near_judged = !self.sources.expired();
-                    if sites.near_judged && self.kept(targets, sites)? {
+                if !unnamed && !sites.late {
+                    let left = sites.near_left.unwrap_or(0) + left;
+                    sites.near_left = Some(left);
+                    if left == 0 && self.kept(targets, sites)? {
                         return Ok(());
                     }
                 }

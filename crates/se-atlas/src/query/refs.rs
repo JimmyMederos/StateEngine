@@ -168,7 +168,7 @@ pub struct Refs {
     /// What [`trace::said`] counts, when no code outside tests uses it.
     pub said: usize,
     /// The type of the method asked about, once every file naming it was read.
-    pub type_read: Option<String>,
+    pub type_read: Option<(String, u64)>,
     /// A re-export traversal hit the hop or barrel cap before exhausting every importer.
     pub traversal_truncated: bool,
     /// The defining file whose users cannot be followed, when nothing proven

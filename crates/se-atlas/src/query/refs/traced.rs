@@ -9,8 +9,12 @@ use crate::{
         trace::{self, Used},
         unfollowed,
     },
-    search::Budget,
+    search::{Budget, stop},
 };
+use std::time::{Duration, Instant};
+
+/// The usual time and what is added when nothing certain was found in it.
+const MORE: Duration = Duration::from_millis(1_750);
 
 /// Every line that uses the functions of `target`, a page of them.
 pub(super) fn traced(
@@ -22,7 +26,10 @@ pub(super) fn traced(
     // What is not settled by then still gets listed in the time left.
     let clock = Budget::start(request.deadline * 4 / 5);
     let last = Budget::start(request.deadline);
-    let mut uses = trace::uses(snapshot, root, target.symbols(), (&clock, &last))?;
+    // Only for a caller known to wait: half of its time is for the rest.
+    let half = |(_, until): (_, Instant)| until.saturating_duration_since(Instant::now()) / 2;
+    let more = Budget::start(MORE.min(stop::current().map_or(Duration::ZERO, half)));
+    let mut uses = trace::uses(snapshot, root, target.symbols(), (&clock, &last, &more))?;
     let reads = uses.reads;
     let several = target.files().len() > 1;
     let mut groups: Vec<RefGroup> = Vec::new();

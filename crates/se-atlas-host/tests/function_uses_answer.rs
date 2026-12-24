@@ -187,7 +187,7 @@ fn out_of_time(answer: AnyOutput, type_read: &str) -> Outcome<AnyOutput> {
         );
     found.data = serde_json::from_str(&cut)?;
     let coverage = &mut found.index.coverage;
-    coverage.type_read = Some(type_read.to_owned());
+    coverage.type_read = Some((type_read.to_owned(), 0));
     coverage.reasons.push(CoverageReason::TimeLimit);
     Ok(AnyOutput::AtlasInspect(late))
 }
@@ -330,5 +330,17 @@ fn an_answer_that_ran_out_of_time_says_it_cannot_tell() -> TestResult {
         "{late}"
     );
     assert!(!late.contains("no uses found"), "{late}");
+    // The files that name its type were read on for, and some are left.
+    let AnyOutput::AtlasInspect(inspected) = &mut output else {
+        return Err("not an inspect answer".into());
+    };
+    let refs = inspected.value.refs.as_mut().ok_or("no uses")?;
+    refs.index.coverage.type_read = Some(("Store".to_owned(), 5));
+    let left = text(&output)?;
+    assert!(
+        left.contains("# cannot tell who uses it: 5 files that name Store were not read\n"),
+        "{left}"
+    );
+    assert_eq!(left.matches("not read").count(), 1, "{left}");
     live.stop(STOP_TIMEOUT)
 }
