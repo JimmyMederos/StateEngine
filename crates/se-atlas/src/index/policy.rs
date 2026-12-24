@@ -58,6 +58,12 @@ const SECRET_NAMES: &[&str] = &[
     "key.properties",
     "keystore.properties",
     "application_default_credentials.json",
+    ".dockerconfigjson",
+    ".kube-config",
+    ".bash_history",
+    ".zsh_history",
+    ".python_history",
+    ".psql_history",
 ];
 
 /// Key, certificate, password-store and login containers, denied whatever the
@@ -90,6 +96,9 @@ const LOGIN_FILES: &[(&str, &str)] = &[
     (".docker", "config.json"),
     (".codex", "auth.json"),
     ("gh", "hosts.yml"),
+    (".m2", "settings.xml"),
+    (".gradle", "gradle.properties"),
+    ("gcloud", "credentials.db"),
 ];
 
 /// How a key without an extension ends when it is named for its use.
@@ -117,6 +126,7 @@ const SECRET_PREFIXES: &[&str] = &[
     "service-account",
     "service_account",
     "kubeconfig",
+    "firebase-adminsdk",
 ];
 
 /// Data and configuration formats a secret-named file may store values in.
@@ -299,6 +309,13 @@ mod tests {
             ".secrets",
             ".secrets.yaml",
             "client_secret_123.json",
+            "firebase-adminsdk-x.json",
+            "k8s/.dockerconfigjson",
+            ".kube-config",
+            "home/.bash_history",
+            ".m2/settings.xml",
+            ".gradle/gradle.properties",
+            ".config/gcloud/credentials.db",
             "credentials.csv",
             "aws_credentials",
             ".aws-credentials",
@@ -337,6 +354,10 @@ mod tests {
             "auth/credentials.py.bak",
             "src/client_secret.go",
             "src/sign_rsa.c",
+            "android/gradle.properties",
+            "config/settings.xml",
+            "src/bash_history.rs",
+            "config/database.yml",
             "docs/notes.old",
             "~",
             ".bak",
