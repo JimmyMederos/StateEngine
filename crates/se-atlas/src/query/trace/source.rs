@@ -13,7 +13,7 @@ use crate::index::{
     Result,
     custody::{GuardedRead, IndexSourceRoot},
     decode,
-    extract::{Grammar, SymbolKind, display_name, find_word, lex},
+    extract::{Grammar, SymbolKind, display_name, find_word, generic::embed},
     store::ReadSnapshot,
 };
 use crate::{query::threads::in_order, search::Budget};
@@ -110,7 +110,7 @@ impl Text {
 
     fn code(&self) -> &Coded {
         self.code.get_or_init(|| {
-            let masked = lex::mask_for(self.language, &self.raw);
+            let masked = embed::mask_apart(self.language, &self.raw);
             let mut starts = vec![0];
             starts.extend(masked.match_indices('\n').map(|(at, _)| at + 1));
             let imports = import_spans(self.grammar, &masked, &starts);
@@ -164,8 +164,13 @@ fn mentions(grammar: Grammar, raw: &str, name: &str) -> bool {
         let broken = raw.get(end..next).is_some_and(|gap| gap.contains('\n'));
         match byte_at(raw, next) {
             _ if broken => true,
-            b'=' | b'"' | b'\'' | b'{' | b'-' => false,
-            b':' => byte_at(raw, next + 1) == b':',
+            b'=' => byte_at(raw, next + 1) == b'=',
+            b'"' | b'\'' | b'{' | b'-' => false,
+            // `picked ? name : other`.
+            b':' => {
+                let line = raw[..at].rfind('\n').map_or(0, |newline| newline + 1);
+                byte_at(raw, next + 1) == b':' || raw[line..at].contains('?')
+            }
             _ => word.is_empty() || JOINS.split(' ').any(|join| join == word),
         }
     })

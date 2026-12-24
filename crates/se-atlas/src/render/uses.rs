@@ -69,6 +69,7 @@ pub(super) fn uses(parts: &Uses<'_>, surface: Surface, shrink: u32) -> (String, 
             out.push_str(&format!("# cannot tell who uses it: {UNFOLLOWED}\n"));
         } else {
             lines.callers(&mut out, found, surface, shrink);
+            out.push_str(&untied(&parts.refs.index));
         }
         seen.extend(lines.all().map(|row| row.path));
         seen.extend(lines.imports.keys());
@@ -109,6 +110,8 @@ struct Lines<'a> {
     /// Every line that uses the target was read, so a file without one
     /// reaches it only through other code.
     all: bool,
+    /// What to say when some file was not read, or nothing.
+    unread: Option<String>,
 }
 
 impl<'a> Lines<'a> {
@@ -126,8 +129,17 @@ impl<'a> Lines<'a> {
             let by_path = is_test_path(path) || tests.contains(path);
             site.in_test.unwrap_or(by_path)
         };
+        let index = &parts.refs.index;
+        let unread = match &index.coverage.type_read {
+            Some(name) => {
+                let name = escape(name);
+                format!("not every file was read, but every one that names {name} was")
+            }
+            None => "not every file was read".to_owned(),
+        };
         let mut out = Self {
             all: whole(found) && found.next().is_none(),
+            unread: (!all_read(whole(found), index)).then_some(unread),
             ..Self::default()
         };
         for hit in found.items() {
@@ -184,25 +196,24 @@ impl<'a> Lines<'a> {
         };
         let more = found.next().is_some();
         if self.code.is_empty() {
-            let place = if self.tests.is_empty() && self.loose.len() == self.unsettled {
+            let place = if self.tests.is_empty() && (self.unsettled > 0 || self.loose.is_empty()) {
                 ""
             } else {
                 " outside tests"
             };
-            let missing = match (whole(found), more) {
-                (true, false) => None,
-                (true, true) => Some("not every use was listed"),
-                (false, _) => Some("not every file was read"),
-            };
+            let missing = self.unread.as_deref();
+            let missing = missing.or(more.then_some("not every use was listed"));
             let unread = missing.map_or(String::new(), |missing| format!(" ({missing})"));
             out.push_str(&match (self.unsettled, more) {
                 (0, _) => match missing {
                     None => format!("# no uses found{place}\n"),
                     Some(missing) => format!("# cannot tell who uses it{place}: {missing}\n"),
                 },
-                (1, false) => format!("# no certain uses{place}; 1 line may be one{unread}\n"),
-                (lines, more) => {
-                    let floor = if more { "+" } else { "" };
+                (_, false) if self.loose.len() == 1 => {
+                    format!("# no certain uses{place}; 1 line may be one{unread}\n")
+                }
+                (_, more) => {
+                    let (lines, floor) = (self.loose.len(), if more { "+" } else { "" });
                     format!("# no certain uses{place}; {lines}{floor} lines may be{unread}\n")
                 }
             });
@@ -221,8 +232,8 @@ impl<'a> Lines<'a> {
             };
             out.push_str(&format!("  {floor}: {ask}\n"));
         }
-        if !whole(found) {
-            out.push_str("[some files were not read; there may be more uses]\n");
+        if let Some(unread) = &self.unread {
+            out.push_str(&format!("[{unread}; there may be more uses]\n"));
         }
     }
 

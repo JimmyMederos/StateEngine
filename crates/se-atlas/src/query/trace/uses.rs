@@ -3,11 +3,11 @@
 //! mean it, which are told apart and never dropped in silence.
 use super::{
     Reads,
-    calls::{Node, Sites, Sought, Use, could_mean, kind, link},
+    calls::{Node, Sites, Sought, Use, could_mean, kind, link, token_of},
     defs::only,
     imports::Bound,
     names::renamed_to,
-    resolve::Code,
+    resolve::{Code, package_of},
     site::uses_of,
     source::Source,
     symbol_ends, understood,
@@ -19,25 +19,42 @@ use crate::{
         extract::{Grammar, SymbolKind, find_word},
         store::ReadSnapshot,
     },
-    query::SymbolRef,
+    query::{
+        SymbolRef, dir_of,
+        refs::{EnclosingSymbol, RefLine},
+    },
     search::{Budget, hit_text},
 };
 use se_types::code::{ReferenceKind, TraceLink as Link};
-use std::{collections::BTreeSet, rc::Rc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    rc::Rc,
+};
 
 /// One line that uses the functions asked about, or may.
 pub(crate) struct Used {
     pub path: Rc<str>,
     pub line: u32,
-    pub text: String,
     pub kind: ReferenceKind,
-    /// The key and name of the function the line stands in.
-    pub within: Option<(Vec<u8>, String)>,
-    pub in_test: bool,
     /// Scope, an import or the receiver's type settles it.
     pub certain: bool,
     /// The files declaring what it can mean, among those asked about.
     pub reaches: BTreeSet<Rc<str>>,
+    /// Where it stands in which file, and in which function.
+    place: (i64, usize, Node),
+}
+
+/// The uses found, with what was read to find them.
+pub(crate) struct Uses<'a> {
+    pub lines: Vec<Used>,
+    pub reads: Reads,
+    /// The type of the method asked about, once every file naming it was read.
+    pub type_read: Option<String>,
+    /// Set when lines say the name with nothing to tie them to it or to show
+    /// that they mean something else, and are left out or are all there is:
+    /// how many are not among `lines`.
+    pub untied: Option<usize>,
+    code: Code<'a>,
 }
 
 /// Whether what `symbols` name is code whose calls are followed.
@@ -54,19 +71,34 @@ pub(crate) fn followed(symbols: &[SymbolRef]) -> bool {
     !symbols.is_empty() && symbols.iter().all(followed)
 }
 
+/// The functions asked about, by the files declaring them, and the files that
+/// import those or name the type of a method.
+#[derive(Default)]
+pub(super) struct Near {
+    /// One has no type: it is imported by its name.
+    untyped: bool,
+    types: Vec<String>,
+    homes: Vec<Rc<str>>,
+    files: HashSet<i64>,
+}
+
 /// The lines that use `symbols`: the settled ones first, those of the
 /// defining files ahead, then the ones that may, the likelier before what
-/// has only the name. Past `clock` nothing more is settled, and what is left
-/// is listed as a possibility until `last`.
+/// has only the name, and the nearer files before the others. Past `clock`
+/// nothing more is settled, and what is left is listed as a possibility
+/// until `last`.
 pub(crate) fn uses<'a>(
     snapshot: &'a ReadSnapshot<'a>,
     root: &'a IndexSourceRoot,
     symbols: &[SymbolRef],
     (clock, last): (&'a Budget, &'a Budget),
-) -> Result<(Vec<Used>, Reads)> {
+) -> Result<Uses<'a>> {
     let mut code = Code::new(snapshot, root, clock);
     let mut nodes = Vec::new();
     symbol_ends(&mut code, symbols, &mut nodes)?;
+    for symbol in symbols {
+        code.note_near(symbol)?;
+    }
     let mut sites = Sites {
         all: true,
         ..Sites::default()
@@ -79,58 +111,150 @@ pub(crate) fn uses<'a>(
         code.look(&nodes, &mut sites)?;
     }
     let mut found = Vec::new();
-    for site in sites.found {
+    let tied = sites.found.len();
+    for (at, site) in sites.found.into_iter().chain(sites.untied).enumerate() {
         let certain = !site.weak && site.hits.iter().any(|(_, certain)| *certain);
         let path = code.defs.path(site.file)?;
         let away = !symbols.iter().any(|symbol| symbol.file.id == site.file);
-        found.push(((!certain, site.weak, away, path, site.line), site));
+        let distance = match certain {
+            true => 0,
+            false => code.distance(site.file)?,
+        };
+        let place = (at >= tied, distance, away, path, site.line);
+        found.push(((!certain, site.weak, place), site));
     }
     // A line that does several things is told once, by the surest of them.
     found.sort_by(|(a, one), (b, other)| a.cmp(b).then_with(|| one.link.cmp(&other.link)));
     let mut seen = BTreeSet::new();
     found.retain(|(_, site)| seen.insert((site.file, site.line)));
-    let mut out = Vec::new();
-    for ((unsettled, _, _, path, line), site) in found {
-        let Some(source) = code.sources.get(site.file)? else {
-            continue;
-        };
+    let mut lines = Vec::new();
+    let mut untied = Vec::new();
+    for ((unsettled, _, (loose, _, _, path, line)), site) in found {
         let mut reaches = BTreeSet::new();
         for (target, _) in &site.hits {
             reaches.insert(Rc::clone(&code.defs.get(*target)?.path));
         }
-        let (within, in_test) = match site.from {
-            Node::Symbol(id) => {
-                let def = code.defs.get(id)?;
-                let within = (def.key.clone(), def.shown());
-                (Some(within), code.in_test(def)?)
-            }
-            Node::File(_) => (None, source.test),
-        };
-        let column = site.at.saturating_sub(source.start_of(line));
-        out.push(Used {
+        let used = Used {
             path,
             line,
-            text: hit_text(source.line(line), column),
             kind: site.kind,
-            within,
-            in_test,
             certain: !unsettled,
             reaches,
-        });
+            place: (site.file, site.at, site.from),
+        };
+        if loose { &mut untied } else { &mut lines }.push(used);
     }
     let mut reads = code.sources.reads;
     reads.unread += usize::from(code.cut);
-    Ok((out, reads))
+    let mut out = Uses {
+        lines,
+        untied: Some(untied.len()).filter(|lines| *lines > 0),
+        reads,
+        type_read: match code.near.types.pop() {
+            Some(name) if sites.near_judged && !code.near.untyped => Some(name),
+            _ => None,
+        },
+        code,
+    };
+    // Before nothing but tests is said to use it for certain, all are shown.
+    let loose = out.untied.is_some() || out.lines.iter().any(|used| !used.certain);
+    if loose && !out.settled()? {
+        out.lines.append(&mut untied);
+        out.untied = Some(0);
+    }
+    Ok(out)
+}
+
+impl Uses<'_> {
+    /// Whether a line outside tests is certain to use it.
+    fn settled(&mut self) -> Result<bool> {
+        for used in self.lines.iter().filter(|used| used.certain) {
+            if !told(&mut self.code, used)?.0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Fill in what `line` of the file at `path` says, and where it stands.
+    pub fn tell(&mut self, path: &str, line: &mut RefLine) -> Result<()> {
+        let mut lines = self.lines.iter();
+        if let Some(used) = lines.find(|used| used.line == line.line && *used.path == *path) {
+            let (in_test, text, enclosing) = told(&mut self.code, used)?;
+            (line.in_test, line.text, line.enclosing) = (Some(in_test), text, enclosing);
+        }
+        Ok(())
+    }
+}
+
+/// Whether a line is test code, its text, and the function it stands in.
+fn told(code: &mut Code<'_>, used: &Used) -> Result<(bool, String, Option<EnclosingSymbol>)> {
+    let (file, at, from) = used.place;
+    let source = code.sources.get(file)?;
+    let text = source.as_ref().map(|source| {
+        let column = at.saturating_sub(source.start_of(used.line));
+        hit_text(source.line(used.line), column)
+    });
+    let text = text.unwrap_or_default();
+    let Node::Symbol(id) = from else {
+        return Ok((source.is_some_and(|source| source.test), text, None));
+    };
+    let def = code.defs.get(id)?;
+    let (key, name) = (def.key.clone(), def.shown());
+    Ok((
+        code.in_test(def)?,
+        text,
+        Some(EnclosingSymbol { key, name }),
+    ))
 }
 
 impl Code<'_> {
+    fn note_near(&mut self, symbol: &SymbolRef) -> Result<()> {
+        let def = self.defs.get(symbol.id)?;
+        let mut select = self
+            .snapshot
+            .connection()
+            .prepare_cached("SELECT file FROM imp WHERE target_file=?1")?;
+        for file in select.query_map([def.file], |row| row.get(0))? {
+            self.near.files.insert(file?);
+        }
+        if let Some(owner) = &def.owner {
+            let named = self.holding(&[token_of(&owner.name)], &def.path)?;
+            self.near.files.extend(named);
+            self.near.types.push(owner.name.clone());
+            self.near.types.dedup();
+        }
+        self.near.untyped |= def.owner.is_none();
+        self.near.files.insert(def.file);
+        self.near.homes.push(Rc::clone(&def.path));
+        Ok(())
+    }
+
+    /// How likely `file` uses what is asked about, the likeliest first: it
+    /// can name it, then it shares a folder or a package with it.
+    pub(super) fn distance(&mut self, file: i64) -> Result<u8> {
+        if self.near.files.contains(&file) {
+            return Ok(0);
+        }
+        let path = self.defs.path(file)?;
+        let shares =
+            |home: &Rc<str>| dir_of(home) == dir_of(&path) || package_of(home) == package_of(&path);
+        Ok(if self.near.homes.iter().any(shares) {
+            1
+        } else {
+            2
+        })
+    }
+
     /// The import statements that bring a target into `source` as `name`.
+    /// The places of those known to bring in something are dropped from the
+    /// second of `out`.
     pub(super) fn imported(
         &mut self,
         source: &Rc<Source>,
         name: &str,
         sought: &Sought,
-        out: &mut Vec<Use>,
+        out: (&mut Vec<Use>, &mut BTreeSet<usize>),
     ) -> Result<()> {
         for (start, statement) in source.imports() {
             let mut from = 0;
@@ -139,7 +263,10 @@ impl Code<'_> {
                 from = at + name.len();
                 let other = renamed_to(statement, from);
                 let local = if other.is_empty() { name } else { other };
-                let (hits, open) = self.brought(source, name, local, sought)?;
+                let (hits, open, known) = self.brought(source, name, local, sought)?;
+                if known {
+                    out.1.remove(&(start + at));
+                }
                 if hits.is_empty() && !open {
                     continue;
                 }
@@ -147,7 +274,7 @@ impl Code<'_> {
                 let passes = ["pub", "export"]
                     .iter()
                     .any(|word| statement.starts_with(word));
-                out.push(Use {
+                out.0.push(Use {
                     from,
                     file: source.id,
                     at: start + at,
@@ -166,15 +293,16 @@ impl Code<'_> {
         Ok(())
     }
 
-    /// The targets an import of `name` in `source` binds to `local`, and
-    /// whether it may bind others: nothing says what the name is.
+    /// The targets an import of `name` in `source` binds to `local`, whether
+    /// it may bind others, as nothing says what the name is, and whether
+    /// either tells what it does.
     fn brought(
         &mut self,
         source: &Rc<Source>,
         name: &str,
         local: &str,
         sought: &Sought,
-    ) -> Result<(Vec<i64>, bool)> {
+    ) -> Result<(Vec<i64>, bool, bool)> {
         let mut bound = self.bound(source.id, local)?.to_vec();
         if let Some(imports) = self.imports_of(source.id)? {
             bound.extend_from_slice(imports.exported(local));
@@ -189,7 +317,7 @@ impl Code<'_> {
         let open = found.is_empty() && bound.iter().all(named);
         let ids = found.iter().map(|def| def.id);
         let hits = ids.filter(|id| sought.targets.contains(id)).collect();
-        Ok((hits, open))
+        Ok((hits, open, open || !found.is_empty()))
     }
 
     /// The places of `source` that may use a target, with no time to tell.
@@ -245,12 +373,13 @@ mod tests {
             Budget::start(Duration::ZERO),
             Budget::start(Duration::from_secs(30)),
         );
-        let lines = |used: &[Used]| -> Vec<(u32, bool)> {
-            used.iter().map(|used| (used.line, used.certain)).collect()
+        let lines = |found: &Uses<'_>| -> Vec<(u32, bool)> {
+            let lines = found.lines.iter();
+            lines.map(|used| (used.line, used.certain)).collect()
         };
-        let (found, _) = uses(&snapshot, &repo.root, &symbols, (&late, &late))?;
+        let found = uses(&snapshot, &repo.root, &symbols, (&late, &late))?;
         assert_eq!(lines(&found), [(1, true), (2, true), (3, true)]);
-        let (found, _) = uses(&snapshot, &repo.root, &symbols, (&early, &late))?;
+        let found = uses(&snapshot, &repo.root, &symbols, (&early, &late))?;
         assert_eq!(lines(&found), [(2, false), (3, false)]);
         Ok(())
     }

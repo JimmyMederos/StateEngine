@@ -297,6 +297,14 @@ pub struct Coverage {
     pub watched_directories: u64,
     pub unwatched_directories: u64,
     pub watch_discovery_complete: bool,
+    /// Set when lines say the name asked about with nothing to tie them to it
+    /// or to show that they mean something else: how many are not listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untied_lines: Option<u64>,
+    /// The type of the method asked about, once every file naming it was read,
+    /// whatever else was not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_read: Option<String>,
     /// Process-lifetime counters; status reports scope/reset, never implies history.
     pub watch_stats_started: Option<crate::UnixMicros>,
     pub watch_activation_attempts: u64,
