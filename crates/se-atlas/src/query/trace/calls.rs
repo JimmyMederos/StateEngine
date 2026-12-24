@@ -441,7 +441,7 @@ impl Code<'_> {
             });
         }
         for at in said {
-            if sites.untied.len() > 2 * MANY {
+            if sites.untied.len() > 2 * MANY || self.sources.expired() {
                 break;
             }
             if !self.names_other(source, name, at) {
