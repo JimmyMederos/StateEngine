@@ -453,8 +453,12 @@ static LIST: OnceLock<PathBuf> = OnceLock::new();
 #[test]
 fn the_users_own_ignore_list_ranks_last_and_only_the_user_names_it() -> TestResult {
     let home = TempDir::new("whole-home")?;
-    home.write("ignore", "private_notes/\n*.scratch\n/top.py\n")?;
+    home.write("dotfiles", "private_notes/\n*.scratch\n/top.py\n")?;
     let list = home.join("ignore");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(home.join("dotfiles"), &list)?;
+    #[cfg(windows)]
+    std::fs::rename(home.join("dotfiles"), &list)?;
     let repo = TempDir::new("whole-listed")?;
     let at = repo.path();
     git(at, &["init", "-q"])?;
@@ -482,6 +486,42 @@ fn the_users_own_ignore_list_ranks_last_and_only_the_user_names_it() -> TestResu
     assert_eq!(built.find("left_out")?, Vec::<String>::new());
     assert_eq!(built.find("plain_word")?.len(), 4);
     assert!(built.coverage()?.full);
+    Ok(())
+}
+
+/// Git follows a link for a list kept outside the checkout, and for a
+/// `.gitignore` it does not.
+#[cfg(unix)]
+#[test]
+fn an_ignore_file_that_is_a_link_counts_where_it_does_for_git() -> TestResult {
+    use std::os::unix::fs::symlink;
+    let lists = TempDir::new("whole-lists")?;
+    lists.write("exclude", "excluded.py\n")?;
+    lists.write("above", "above.py\n")?;
+    let repo = TempDir::new("whole-linked-rules")?;
+    git(repo.path(), &["init", "-q"])?;
+    for name in ["kept", "excluded", "above"] {
+        repo.write(&format!("svc/{name}.py"), "a_word = 1\n")?;
+    }
+    symlink(lists.join("above"), repo.join(".gitignore"))?;
+    let exclude = repo.join(".git/info/exclude");
+    std::fs::remove_file(&exclude)?;
+    symlink(lists.join("exclude"), &exclude)?;
+
+    let svc = repo.join("svc");
+    let mut built = Built::of(IndexSourceRoot::open(&svc)?)?;
+    let expected = ["above.py", "kept.py"].map(str::to_owned).into();
+    assert_eq!(listed(&svc)?, expected);
+    assert_eq!(built.paths()?, expected);
+    // Nothing is said to be ignored that was read.
+    let found = built.coverage()?;
+    assert_eq!(names(&found, CoverageGap::GitIgnored), ["excluded.py"]);
+
+    std::fs::remove_file(&exclude)?;
+    symlink(lists.join("nowhere"), &exclude)?;
+    let built = Built::of(IndexSourceRoot::open(&svc)?)?;
+    assert_eq!(built.paths()?, listed(&svc)?);
+    assert_eq!(built.paths()?.len(), 3);
     Ok(())
 }
 
