@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::{sync::watch, task::JoinSet};
 mod fence;
+mod idle_stop;
 mod supervisor;
 type Idle = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 use supervisor::Supervisor;

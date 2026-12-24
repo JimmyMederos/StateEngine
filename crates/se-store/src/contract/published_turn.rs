@@ -2,15 +2,32 @@
 //! Prose travels separately as the event's one erasable body.
 use se_types::{AgentId, SessionId};
 
-/// Token counts as the caller reported them. `cost_usd` is present only when
-/// the caller reported a cost; it is never derived.
+/// Token counts as the caller reported them. A count nobody reported stays
+/// absent, never zero. `cost_usd` is present only when the caller reported a
+/// cost; it is never derived.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TurnUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
+}
+
+impl TurnUsage {
+    /// Whether the caller reported anything at all. A usage with no facts is
+    /// stored, and read back, as no usage.
+    pub fn is_reported(&self) -> bool {
+        [
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+        ]
+        .iter()
+        .any(Option::is_some)
+            || self.cost_usd.is_some()
+    }
 }
 
 /// Change counts; the changed paths are prose in the erasable body.

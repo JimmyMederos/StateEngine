@@ -219,8 +219,15 @@ pub fn move_output(value: &MoveOutput, out: &mut impl Write) -> io::Result<()> {
 pub fn runtime_start(value: &RuntimeStart, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
-        "Runtime {} (PID {}, generation {})",
-        value.state, value.process.pid, value.generation
+        "Runtime {} (PID {}, generation {}){}",
+        value.state,
+        value.process.pid,
+        value.generation,
+        if value.started {
+            ""
+        } else {
+            "; it was already running"
+        }
     )?;
     writeln!(out, "Endpoint: {}", value.endpoint)?;
     if let Some(recovery) = &value.endpoint_recovery {

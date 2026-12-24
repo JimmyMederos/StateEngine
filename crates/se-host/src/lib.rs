@@ -81,6 +81,8 @@ mod process;
 ))]
 pub use process::unoffered_wake_hint;
 pub mod project_instructions;
+#[cfg(feature = "runtime")]
+pub mod project_summaries;
 #[cfg(all(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)

@@ -65,15 +65,25 @@ pub(super) fn deadline() -> Result<std::time::Instant> {
         .ok_or_else(|| SeError::invalid("agent observation deadline", "a finite native deadline"))
 }
 pub(super) fn has_runtime_observation(output: &AnyOutput) -> bool {
-    rows(output).iter().any(|row| match row.provider {
-        se_types::Provider::Claude | se_types::Provider::Codex => {
-            !matches!(&row.provider_activity, Some(Read::Absent { .. }))
-        }
-        se_types::Provider::Acp => !matches!(&row.acp_runtime, Some(Read::Absent { .. })),
-        se_types::Provider::Grapt => {
-            matches!(&row.grapt_binding, Some(Read::Present { .. }))
-        }
+    rows(output).iter().any(|row| {
+        seat_recorded_active(row)
+            || match row.provider {
+                se_types::Provider::Claude | se_types::Provider::Codex => {
+                    !matches!(&row.provider_activity, Some(Read::Absent { .. }))
+                }
+                se_types::Provider::Acp => !matches!(&row.acp_runtime, Some(Read::Absent { .. })),
+                se_types::Provider::Grapt => {
+                    matches!(&row.grapt_binding, Some(Read::Present { .. }))
+                }
+            }
     })
+}
+/// The store records this external seat as connected; only the host can tell
+/// whether it still is.
+fn seat_recorded_active(row: &AgentRow) -> bool {
+    row.external_seat
+        .as_ref()
+        .is_some_and(|seat| seat.state == "active")
 }
 fn rows(output: &AnyOutput) -> Vec<&AgentRow> {
     match output {
@@ -134,6 +144,9 @@ fn join_session_observations(
             }) {
                 row.pending_approvals = other.pending_approvals.clone();
                 row.session.permission_profile = other.session.permission_profile.clone();
+                if row.external_seat.is_some() && other.external_seat.is_some() {
+                    row.external_seat.clone_from(&other.external_seat);
+                }
             } else if live_state {
                 row.session.permission_profile = Some(Read::Unknown {
                     what: "The owning runtime did not return an active permission profile for this exact session.".into(),

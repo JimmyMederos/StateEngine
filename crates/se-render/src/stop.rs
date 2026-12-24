@@ -1,7 +1,9 @@
 //! Plain stop facts; the original structured receipt remains available as JSON.
 use se_core::ops::{
     StopResult,
-    agent_stop::{AgentStopResult, OwnershipRelease, StopCapture, StopResume, StopWitness},
+    agent_stop::{
+        AgentStopResult, DESCENDANTS_NOTE, OwnershipRelease, StopCapture, StopResume, StopWitness,
+    },
 };
 use std::io::{self, Write};
 
@@ -65,6 +67,7 @@ pub(super) fn output(value: &StopResult, out: &mut impl Write) -> io::Result<()>
     if let Some(remaining) = &value.remaining {
         processes(remaining, out)?;
     }
+    descendants(&value.remaining_descendants, out)?;
     if let Some(capture) = &value.capture {
         captured(capture, out)?;
     }
@@ -122,10 +125,19 @@ fn exit(value: &StopWitness, out: &mut impl Write) -> io::Result<()> {
         // Successful native stops carry Debug-formatted evidence in this legacy
         // detail field. The method and population above carry its plain facts;
         // preserve appended fallback and cleanup notes without printing the struct.
+        let (detail, descendants) = detail
+            .split_once(DESCENDANTS_NOTE)
+            .map_or((detail.as_str(), None), |(before, note)| {
+                (before.trim_end_matches("; "), Some(note))
+            });
+        // Descendants named in the receipt have their own line.
+        if let Some(note) = descendants.filter(|note| !note.starts_with("still run: ")) {
+            writeln!(out, "Temporary agents it started {note}")?;
+        }
         if detail.starts_with("scope=") {
             let (before_cleanup, unconfirmed_cleanup) = detail
                 .split_once("; native exit is witnessed, but ")
-                .map_or((detail.as_str(), None), |(head, tail)| (head, Some(tail)));
+                .map_or((detail, None), |(head, tail)| (head, Some(tail)));
             if let Some((_, failure)) =
                 before_cleanup.split_once("; graceful stop failed before the native fallback: ")
             {
@@ -134,7 +146,7 @@ fn exit(value: &StopWitness, out: &mut impl Write) -> io::Result<()> {
             if let Some(cleanup) = unconfirmed_cleanup {
                 writeln!(out, "Native exit is witnessed, but {cleanup}")?;
             }
-        } else {
+        } else if !detail.is_empty() {
             writeln!(out, "{detail}")?;
         }
     }
@@ -197,6 +209,7 @@ pub(super) fn agent(value: &AgentStopResult, out: &mut impl Write) -> io::Result
         released(release, out)?;
     }
     processes(&value.remaining, out)?;
+    descendants(&value.remaining_descendants, out)?;
     captured(&value.capture, out)?;
     resumable(&value.resume, out)
 }
@@ -245,6 +258,20 @@ fn processes(values: &[se_core::ops::ProcessView], out: &mut impl Write) -> io::
     Ok(())
 }
 
+fn descendants(
+    values: &[se_types::Named<se_types::AgentId>],
+    out: &mut impl Write,
+) -> io::Result<()> {
+    for agent in values {
+        writeln!(
+            out,
+            "Temporary agent {} ({}) did not stop with it and still runs; stop it separately.",
+            agent.name, agent.id
+        )?;
+    }
+    Ok(())
+}
+
 const UNCONFIRMED_CLEANUP_PREFIX: &str = "native exit is witnessed, but ";
 
 fn witness_has_unconfirmed_cleanup(witness: &StopWitness) -> bool {
@@ -264,6 +291,7 @@ fn row_exited_cleanly(row: &AgentStopResult) -> bool {
         && row.population_reason.is_none()
         && row.ownership_release.is_none()
         && row.remaining.is_empty()
+        && row.remaining_descendants.is_empty()
 }
 
 /// Every checked process has a witnessed exit and empty population; only
@@ -273,6 +301,7 @@ fn exited_capture_only(value: &StopResult) -> bool {
         || value.ownership_release.is_some()
         || value.population_reason.is_some()
         || !value.remaining.as_ref().is_none_or(Vec::is_empty)
+        || !value.remaining_descendants.is_empty()
     {
         return false;
     }
@@ -303,6 +332,7 @@ fn idle(value: &StopResult) -> Option<&se_core::ops::agent_stop::StopTarget> {
         && target.session_id.is_none()
         && target.launch_id.is_none()
         && target.process.is_none()
-        && value.remaining.as_ref().is_none_or(Vec::is_empty))
+        && value.remaining.as_ref().is_none_or(Vec::is_empty)
+        && value.remaining_descendants.is_empty())
     .then_some(target)
 }

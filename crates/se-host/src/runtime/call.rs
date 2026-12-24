@@ -50,6 +50,8 @@ pub struct ExecutionContext {
     pub atlas: Arc<crate::atlas_runtime::read_port::AtlasOwnerPort>,
     pub(crate) mail_waits: Arc<crate::http::mail::Waits>,
     pub(crate) external: Arc<crate::external::ExternalRegistry>,
+    /// What this host tells live subscribers besides stored events.
+    pub(crate) live: Arc<crate::events::live::LiveFeed>,
     pub(crate) owner: se_types::HumanId,
     pub(crate) http_proofs: Arc<crate::http::proof::Challenges>,
     pub(crate) state_directory: std::path::PathBuf,
@@ -130,6 +132,11 @@ pub trait CustodyExecutor: Send + Sync {
     /// Other adapters keep their ordinary ObserveStatus custody dispatch.
     fn prepares_status(&self) -> bool {
         false
+    }
+    /// What this coordinator is doing for its agents. With `close`, an answer of
+    /// nothing also ends its admission of new work: the caller stops this host.
+    fn live_work(&self, _close: bool) -> se_types::Result<Vec<super::LiveWork>> {
+        Ok(Vec::new())
     }
     /// Arm the existing TTL timer after a bounded child registration commits.
     fn schedule_ephemeral_expiry(&self, _ttl: std::time::Duration) {}

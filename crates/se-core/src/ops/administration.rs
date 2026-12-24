@@ -2,9 +2,12 @@
 //! identities are supplied separately by the admitted caller.
 use super::inputs::{Validate, bounded, name};
 use schemars::JsonSchema;
-use se_config::config_policy::{ConfigFile, DelegationAllowEntry, Preset, Provider};
+use se_config::config_policy::{
+    ConfigFile, DelegationAllowEntry, Preset, Provider, harness::Driver,
+};
 use se_types::{AgentId, Cursor, Detail, IdempotencyKey, Result, SeError, details};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -238,6 +241,48 @@ pub struct HarnessListEntry {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_url: Option<String>,
+    #[serde(flatten)]
+    pub launch: HarnessLaunchView,
+    /// Whether a host on this operating system and build can launch it at all,
+    /// installed or not.
+    pub host_supported: bool,
+    /// Why not, and what to use instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+}
+
+/// The rest of a harness's launch descriptor. Environment variables are listed
+/// by name only; their values never leave the configuration file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HarnessLaunchView {
+    /// The protocol StateEngine speaks to it. Absent for built-in providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<Driver>,
+    /// Added to `arguments` when the agent has a saved model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_arguments: Vec<String>,
+    /// The variable that carries the saved model instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_environment: Option<String>,
+    /// Variables the harness may read from the owner's environment, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment_keys: Vec<String>,
+    /// What each named permission profile adds to the launch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub permissions: BTreeMap<String, HarnessPermissionView>,
+}
+
+/// A permission profile's own launch settings for one harness.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HarnessPermissionView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
+    /// Variables this profile sets, sorted. Their values are withheld.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment_keys: Vec<String>,
+    /// The native mode the harness must report back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

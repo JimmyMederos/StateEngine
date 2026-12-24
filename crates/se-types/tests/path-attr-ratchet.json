@@ -102,9 +102,6 @@
   ],
   "crates/se/src/repository/identity.rs": [
    "../../../test-support/directory_owner.rs"
-  ],
-  "crates/se/src/route/status/projects/tests.rs": [
-   "../../../../../se-store/tests/support/store_fixture.rs"
   ]
  },
  "forward_sites": {

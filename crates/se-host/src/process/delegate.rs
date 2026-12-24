@@ -2,7 +2,7 @@
 //! auto-stop, and atomic post-`SessionEnded` completion notice + retirement.
 mod worktree;
 
-use super::{supervisor::Job, *};
+use super::{live_work::Operation, supervisor::Job, *};
 use crate::client::lease::Deadline;
 use se_core::{
     ops::{
@@ -47,11 +47,12 @@ impl LaunchCoordinator {
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<DelegateStartOutput> {
+        let live = self.admit_operation(Operation::Delegation)?;
         let _owned = self
             .lock_delegation(&admission, &plan.idempotency_key, deadline)
             .await?;
         let (agent_id, name, newly_created) = self
-            .create_delegate(&plan, &admission, CreateWrite::Local, deadline)
+            .create_delegate(&plan, &admission, CreateWrite::Local, &live, deadline)
             .await?;
         let mut worktree = None;
         let reply = match self
@@ -109,6 +110,7 @@ impl LaunchCoordinator {
         plan: &DelegateStartPlan,
         admission: &Admission,
         write: CreateWrite,
+        live: &Arc<Operation>,
         deadline: &Deadline,
     ) -> Result<(se_types::AgentId, String, bool)> {
         if let Some((agent, name)) = &plan.existing_agent {
@@ -130,7 +132,9 @@ impl LaunchCoordinator {
         let ttl_seconds = plan.ephemeral.ttl_seconds;
         let plan_for_fence = plan.clone();
         let actor_for_fence = admission.actor.clone();
+        let live = Arc::clone(live);
         let receipt = tokio::spawn(async move {
+            let _live = live;
             let _create_guard =
                 crate::runtime::pool::within(&owned_deadline, this.delegate_create_lock.lock())
                     .await?;
@@ -363,6 +367,7 @@ impl LaunchCoordinator {
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<DelegateCancelOutput> {
+        let _live = self.admit_operation(Operation::Delegation)?;
         // Held until the agent is retired, so no new seat attaches meanwhile.
         let (_seat, revoked) = match plan.external {
             true => Some(

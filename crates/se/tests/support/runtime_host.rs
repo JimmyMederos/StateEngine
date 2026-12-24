@@ -177,6 +177,7 @@ impl RunningHost {
             self.child.wait()?;
             return Ok(());
         }
+        cold_greeting::greet(&self.endpoint, &self.key)?;
         let until = se_types::UnixMicros::new(
             (std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -217,6 +218,8 @@ impl Drop for RunningHost {
     }
 }
 
+#[path = "../../../test-support/cold_greeting.rs"]
+mod cold_greeting;
 #[cfg(windows)]
 #[path = "foreground_host.rs"]
 mod foreground_host;

@@ -7,7 +7,13 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "listener")]
 pub(crate) mod admit;
 #[cfg(feature = "listener")]
+mod changes;
+#[cfg(feature = "listener")]
 pub(crate) mod cursor;
+#[cfg(feature = "listener")]
+pub(crate) mod live;
+#[cfg(feature = "listener")]
+mod producer;
 #[cfg(feature = "listener")]
 pub(crate) mod project;
 #[cfg(feature = "listener")]
@@ -20,6 +26,9 @@ pub(crate) use admit::AdmittedSubscribe;
 
 /// Capability token advertised by hosts supporting `IpcRequest::Subscribe`.
 pub const EVENTS_SUBSCRIBE_CAPABILITY: &str = "events.subscribe";
+/// The host pushes `project.changed`, `agent.changed`, `approval.requested` and
+/// `approval.decided` to a subscriber that asks for them.
+pub const EVENTS_LIVE_UPDATES_CAPABILITY: &str = "events.live_updates";
 
 /// Wire schema identifier carried on every streamed `OperationOutput` frame.
 pub const EVENT_STREAM_SCHEMA: &str = "se.event-stream/v1";
@@ -48,6 +57,14 @@ pub enum EventStreamKind {
     SessionHold,
     #[serde(rename = "session.revoke")]
     SessionRevoke,
+    #[serde(rename = "project.changed")]
+    ProjectChanged,
+    #[serde(rename = "agent.changed")]
+    AgentChanged,
+    #[serde(rename = "approval.requested")]
+    ApprovalRequested,
+    #[serde(rename = "approval.decided")]
+    ApprovalDecided,
 }
 
 impl EventStreamKind {
@@ -58,7 +75,49 @@ impl EventStreamKind {
         Self::Decision,
         Self::SessionHold,
         Self::SessionRevoke,
+        Self::ProjectChanged,
+        Self::AgentChanged,
+        Self::ApprovalRequested,
+        Self::ApprovalDecided,
     ];
+    /// What a subscriber without a filter receives. Kinds added later are not
+    /// here: a client written before them must not meet one it cannot read.
+    pub const UNFILTERED: &[Self] = &[
+        Self::MailNotice,
+        Self::AgentState,
+        Self::Assignment,
+        Self::Decision,
+        Self::SessionHold,
+        Self::SessionRevoke,
+    ];
+
+    /// Kinds that tell of the whole home or of a decision only its Owner makes.
+    pub fn is_owner_only(self) -> bool {
+        match self {
+            Self::ProjectChanged | Self::ApprovalRequested | Self::ApprovalDecided => true,
+            Self::MailNotice
+            | Self::AgentState
+            | Self::Assignment
+            | Self::Decision
+            | Self::SessionHold
+            | Self::SessionRevoke
+            | Self::AgentChanged => false,
+        }
+    }
+
+    /// Kinds that can come from what a host only holds in memory.
+    pub fn is_live(self) -> bool {
+        match self {
+            Self::AgentChanged | Self::ApprovalRequested | Self::ApprovalDecided => true,
+            Self::MailNotice
+            | Self::AgentState
+            | Self::Assignment
+            | Self::Decision
+            | Self::SessionHold
+            | Self::SessionRevoke
+            | Self::ProjectChanged => false,
+        }
+    }
 }
 
 /// Request payload for `IpcRequest::Subscribe`.
@@ -127,8 +186,17 @@ pub struct EventPushFrame {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlFrame {
-    Heartbeat { head_cursor: String },
-    Lagged { missed_through_cursor: String },
+    Heartbeat {
+        head_cursor: String,
+    },
+    Lagged {
+        missed_through_cursor: String,
+    },
+    /// Approvals or reported turns after the subscriber's cursor are no longer
+    /// held, or were held by an earlier host. The stream goes on from here.
+    LiveGap {
+        head_cursor: String,
+    },
 }
 
 /// Every frame emitted inside `OperationOutput { schema: "se.event-stream/v1", value }`.

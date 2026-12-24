@@ -3,6 +3,9 @@
     reason = "Shared native fixture supports several public consumers."
 )]
 #[cfg(unix)]
+#[path = "../../test-support/cold_greeting.rs"]
+mod cold_greeting;
+#[cfg(unix)]
 #[path = "../../test-support/home_reaper.rs"]
 mod home_reaper;
 #[cfg(unix)]
@@ -908,6 +911,7 @@ impl StatusHost {
         {
             return Ok(());
         }
+        cold_greeting::greet(&self.endpoint, &self.key)?;
         let until = se_types::UnixMicros::new(
             (std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?

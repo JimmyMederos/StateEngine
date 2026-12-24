@@ -14,6 +14,8 @@ pub(super) fn decode(
                 .map_err(|_| SeError::invalid("limit", "1..100"))?,
             cursor: text(m, "cursor").map(Cursor::new).transpose()?,
             include_temp: flag(m, "include-temp"),
+            only_temp: flag(m, "only-temp"),
+            only_active: flag(m, "only-active"),
         }),
         "agent.show" => AnyOp::AgentShow(AgentShow {
             target_agent_id: None,

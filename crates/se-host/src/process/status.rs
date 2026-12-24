@@ -17,6 +17,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<AnyOutput> {
         let (fresh, watch_only) = (input.fresh, input.watch_only);
+        let whole_home = input.is_all().then(|| input.clone());
         let home = self.options.home.clone();
         let observed_admission = admission.clone();
         let (mut output, plans) = self
@@ -47,6 +48,14 @@ impl LaunchCoordinator {
                 )?;
                 coordinator.observe_repository(&mut output, fresh, watch_only, &bound)?;
                 coordinator.observe_status(&mut output, &observed_admission, &bound)?;
+                if let Some(request) = whole_home {
+                    coordinator.observe_projects(
+                        &mut output,
+                        request,
+                        &observed_admission,
+                        &bound,
+                    )?;
+                }
                 bound.remaining()?;
                 Ok(output)
             })
@@ -81,10 +90,8 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Read<Vec<PeerRow>> {
         let input = ProjectStatus {
-            scope: StatusScope::Selected,
-            fresh: false,
             watch_only: true,
-            include_temp: false,
+            ..Default::default()
         };
         // The same observation chain every host read gets (Grapt, ACP and
         // provider), so each peer's state settles from the same facts.
@@ -171,5 +178,27 @@ impl LaunchCoordinator {
 
         deadline.remaining()?;
         Ok(())
+    }
+    /// Add every project's summary, a page at a time, to an Owner's whole-home
+    /// status. Planning already refused any other caller.
+    pub(super) fn observe_projects(
+        &self,
+        output: &mut AnyOutput,
+        request: ProjectStatus,
+        admission: &Admission,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        let AnyOutput::ProjectStatus(status) = output else {
+            return Err(error("host status", "the original status family"));
+        };
+        let summaries = crate::project_summaries::Summaries {
+            open: |scope| self.store.reads.read_phase()?.into_snapshot(scope),
+            admission,
+            home: &self.options.home,
+            deadline: deadline.at(),
+        };
+        summaries.complete(request, &mut status.value)?;
+        status.value.chief = summaries.chief()?;
+        deadline.remaining().map(drop)
     }
 }

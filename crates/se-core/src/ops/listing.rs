@@ -16,6 +16,14 @@ pub struct AgentList {
     /// Include retired temporary agents in the roster page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_temp: bool,
+    /// List only temporary agents: the unretired ones, or retired ones too
+    /// with `include_temp`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_temp: bool,
+    /// List only agents with an open session or a process not recorded as
+    /// exited. An agent whose stop is unproved stays listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_active: bool,
 }
 fn default_limit() -> u16 {
     20
@@ -52,6 +60,14 @@ pub fn agents<R: se_store::Snapshot>(input: AgentList, cx: &mut Cx<'_, R>) -> Re
     Ok(AgentPage {
         project,
         consistency: "live-keyset".into(),
-        page: super::agent_status::page_with_temp(budget, input.include_temp, cx)?,
+        page: super::agent_status::select(
+            budget,
+            se_store::AgentSelection {
+                include_retired: input.include_temp,
+                only_temporary: input.only_temp,
+                only_active: input.only_active,
+            },
+            cx,
+        )?,
     })
 }

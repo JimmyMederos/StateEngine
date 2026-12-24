@@ -4,11 +4,29 @@
 //! while no seat is waiting.
 use super::*;
 use crate::external::{SeatWatch, lifecycle};
+use se_core::ops::agent_stop::{AgentStopResult, DESCENDANTS_NOTE};
 use se_store::SessionSurface;
 use se_types::{Detail, SeError, details};
 use std::{collections::BTreeSet, time::Instant};
 
 const CASCADE_BUDGET: Duration = Duration::from_secs(15);
+
+/// Temporary agents that outlived the parent that was to end them.
+#[derive(Clone, Debug, Default)]
+pub(in crate::process) struct HelpersLeft {
+    running: Vec<AgentId>,
+    /// Why nothing can be said about them, when they could not be read.
+    unread: Option<String>,
+}
+
+impl HelpersLeft {
+    fn unread(error: SeError) -> Self {
+        Self {
+            running: Vec::new(),
+            unread: Some(error.to_string()),
+        }
+    }
+}
 
 /// What an agent's own sessions say about whether its helpers keep a parent.
 enum Presence {
@@ -42,23 +60,28 @@ impl LaunchCoordinator {
     /// mid-task during `se down`. The whole subtree shares this one budget and
     /// costs about one grace window, however deep it is.
     /// Never propagates errors, so `retire_files` and native release always
-    /// keep enough budget to settle the parent.
+    /// keep enough budget to settle the parent; the helpers it could not end
+    /// are returned for the parent's own stop receipt.
     pub(in crate::process) async fn cascade_parent_ended(
         &self,
         project: &ProjectId,
         parent: &AgentId,
         parent_lifecycle: &LifecycleId,
         deadline: &Deadline,
-    ) {
+    ) -> HelpersLeft {
         if self.stopping.load(Ordering::Acquire) {
-            return;
+            return HelpersLeft::default();
         }
-        let Ok(bound) = cascade_budget(deadline) else {
-            return;
+        let bound = match cascade_budget(deadline) {
+            Ok(bound) => bound,
+            Err(error) => return HelpersLeft::unread(error),
         };
-        let Ok(active) = self.all_active_ephemeral_agents(project, &bound).await else {
-            self.capability_admission.external.request_sweep();
-            return;
+        let active = match self.all_active_ephemeral_agents(project, &bound).await {
+            Ok(active) => active,
+            Err(error) => {
+                self.capability_admission.external.request_sweep();
+                return HelpersLeft::unread(error);
+            }
         };
         // A managed session holds a temporary external agent's idle time too.
         if active
@@ -68,18 +91,78 @@ impl LaunchCoordinator {
             self.capability_admission.external.request_sweep();
         }
         let helpers = descendants(active, parent);
-        self.stop_helpers(project, &helpers, Some(parent_lifecycle), &bound)
-            .await;
+        HelpersLeft {
+            running: self
+                .stop_helpers(project, &helpers, Some(parent_lifecycle), &bound)
+                .await,
+            unread: None,
+        }
     }
 
-    /// Stop every helper at once; `false` when any could not be stopped.
+    /// Name on a stopped parent's receipt each temporary descendant that its
+    /// end did not stop and that still runs now.
+    pub(in crate::process) async fn report_helpers_left(
+        &self,
+        project: &ProjectId,
+        left: &HelpersLeft,
+        row: &mut AgentStopResult,
+        deadline: &Deadline,
+    ) {
+        if let Some(reason) = &left.unread {
+            cold_stop::note(
+                &mut row.witness.detail,
+                &format!("{DESCENDANTS_NOTE}could not be checked: {reason}"),
+            );
+        }
+        let running: Vec<_> = left
+            .running
+            .iter()
+            // An unreadable registry proves no exit, so the helper stays named.
+            .filter(|helper| self.is_running(project, helper).unwrap_or(true))
+            .cloned()
+            .collect();
+        if running.is_empty() {
+            return;
+        }
+        let unnamed = running.clone();
+        let named = self
+            .store
+            .read(self.owner_project_admission(project), deadline, move |cx| {
+                running
+                    .iter()
+                    .map(|helper| se_core::ops::receipt::named_agent(cx.read, helper))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await;
+        // The IDs are the fact; a failed name read must not drop them.
+        row.remaining_descendants = named.unwrap_or_else(|_| {
+            unnamed
+                .into_iter()
+                .map(|id| se_types::Named {
+                    name: id.to_string(),
+                    id,
+                })
+                .collect()
+        });
+        let names: Vec<_> = row
+            .remaining_descendants
+            .iter()
+            .map(|helper| format!("{} ({})", helper.name, helper.id))
+            .collect();
+        cold_stop::note(
+            &mut row.witness.detail,
+            &format!("{DESCENDANTS_NOTE}still run: {}", names.join(", ")),
+        );
+    }
+
+    /// Stop every helper at once, and return those that could not be stopped.
     async fn stop_helpers(
         &self,
         project: &ProjectId,
         helpers: &[EphemeralAgentRecord],
         parent_lifecycle: Option<&LifecycleId>,
         deadline: &Deadline,
-    ) -> bool {
+    ) -> Vec<AgentId> {
         let stops = helpers.iter().map(|child| async {
             let stopped = self
                 .stop_ephemeral_jobs(
@@ -97,12 +180,13 @@ impl LaunchCoordinator {
                     failure.body
                 );
             }
-            stopped.is_ok()
+            stopped.is_err().then(|| child.agent.clone())
         });
         futures_util::future::join_all(stops)
             .await
             .into_iter()
-            .all(|stopped| stopped)
+            .flatten()
+            .collect()
     }
 
     /// Stop the helpers of an external agent whose seat is not coming back.
@@ -121,7 +205,8 @@ impl LaunchCoordinator {
         let bound = cascade_budget(deadline)?;
         let active = self.all_active_ephemeral_agents(project, &bound).await?;
         let helpers = descendants(active, parent);
-        if !self.stop_helpers(project, &helpers, None, &bound).await {
+        let left = self.stop_helpers(project, &helpers, None, &bound).await;
+        if !left.is_empty() {
             return Err(error(
                 "external parent cascade",
                 format!("not every temporary helper of external agent {parent} stopped"),
@@ -327,6 +412,18 @@ impl LaunchCoordinator {
     /// whose launch has only started counts.
     fn any_running(&self, project: &ProjectId, helpers: &[EphemeralAgentRecord]) -> Result<bool> {
         let helpers: BTreeSet<_> = helpers.iter().map(|record| &record.agent).collect();
+        self.has_unsettled_job(project, |agent| helpers.contains(agent))
+    }
+
+    fn is_running(&self, project: &ProjectId, helper: &AgentId) -> Result<bool> {
+        self.has_unsettled_job(project, |agent| agent == helper)
+    }
+
+    fn has_unsettled_job(
+        &self,
+        project: &ProjectId,
+        wanted: impl Fn(&AgentId) -> bool,
+    ) -> Result<bool> {
         Ok(self
             .jobs
             .0
@@ -336,7 +433,7 @@ impl LaunchCoordinator {
             .any(|job| {
                 !job.settled.load(Ordering::Acquire)
                     && &job.target.0 == project
-                    && helpers.contains(&job.target.1)
+                    && wanted(&job.target.1)
             }))
     }
 

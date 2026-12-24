@@ -573,7 +573,7 @@ impl LaunchCoordinator {
         work.retirement.session_retired = true;
         self.proofs.remove(&work.meta.session)?;
         // Helpers stop first, so their notices reach this agent before it retires.
-        Box::pin(self.cascade_parent_ended(
+        work.retirement.helpers_left = Box::pin(self.cascade_parent_ended(
             &work.meta.project.id,
             &work.meta.agent.id,
             &work.meta.lifecycle,

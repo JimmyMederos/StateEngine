@@ -52,6 +52,7 @@ fn stop_output(
         ownership_release: None,
         remaining: None,
         enumeration: None,
+        remaining_descendants: Vec::new(),
         capture: None,
         resume: None,
         stops: None,
@@ -565,6 +566,7 @@ fn all_stop_output(
         enumeration: None,
         capture: None,
         resume: None,
+        remaining_descendants: Vec::new(),
         stops: Some(rows),
     }
     .into())

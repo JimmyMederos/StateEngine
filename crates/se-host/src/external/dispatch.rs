@@ -165,7 +165,7 @@ fn execute_session_activity(
     let previous = router
         .execution
         .external
-        .report_activity(&lease, state, now_us)?
+        .report_activity(&lease, state, now_us, &router.execution.live)?
         .ok_or_else(|| {
             if session_pinned {
                 SeError::new(se_types::Detail::StateConflict(

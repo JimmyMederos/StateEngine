@@ -366,6 +366,14 @@ impl Snapshot for SqliteSnapshot {
             budget,
         )
     }
+    fn agents(
+        &mut self,
+        selection: AgentSelection,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<ProjectionRecord>> {
+        self.require_local_port()?;
+        self.read_agents(selection, budget)
+    }
     fn delegation_lineage(
         &mut self,
         max_depth: u32,
@@ -446,7 +454,6 @@ impl Snapshot for SqliteSnapshot {
         agent: AgentId,
         session: SessionId,
     ) -> StoreResult<Read<crate::published_turn::PublishedUsage>> {
-        use rusqlite::OptionalExtension;
         let checked = "No turn with token usage was published for this session.";
         if self.info.schema_version < 18 {
             return Ok(Read::Absent {
@@ -465,34 +472,38 @@ impl Snapshot for SqliteSnapshot {
             }
             Err(e) => return Err(e),
         };
-        let row: Option<(i64, i64, i64, i64, Option<f64>, i64)> = self
+        // The newest turn that counted anything, even when it left a count out:
+        // an older complete turn would describe an earlier conversation.
+        let mut query = self
             .db
-            .query_row(
+            .prepare_cached(
                 "SELECT input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_usd,occurred_at_us FROM published_turns INDEXED BY published_turns_session_time
-                 WHERE project_id=? AND session_id=? AND agent_id=? AND input_tokens IS NOT NULL AND parent_session_id IS NULL
+                 WHERE project_id=? AND session_id=? AND agent_id=? AND COALESCE(input_tokens,output_tokens,cache_read_tokens,cache_write_tokens) IS NOT NULL AND parent_session_id IS NULL
                  ORDER BY occurred_at_us DESC,event_seq DESC LIMIT 1",
-                crate::sql_value::sql_params![p, s, a],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
-            .optional()
             .map_err(sql)?;
-        let Some((input, output, cache_read, cache_write, cost_usd, occurred_at_us)) = row else {
-            return Ok(Read::Absent {
-                checked: checked.into(),
-            });
+        let mut rows = query
+            .query(crate::sql_value::sql_params![p, s, a])
+            .map_err(sql)?;
+        let newest = match rows.next().map_err(sql)? {
+            Some(row) => codec::published_usage(row)?
+                .map(|usage| {
+                    row.get::<_, i64>("occurred_at_us")
+                        .map(|occurred_at_us| (usage, occurred_at_us))
+                        .map_err(sql)
+                })
+                .transpose()?,
+            None => None,
         };
-        let count =
-            |v: i64| u64::try_from(v).map_err(|_| invalid("negative published token count"));
-        Ok(Read::Present {
-            value: crate::published_turn::PublishedUsage {
-                usage: crate::published_turn::TurnUsage {
-                    input_tokens: count(input)?,
-                    output_tokens: count(output)?,
-                    cache_read_tokens: count(cache_read)?,
-                    cache_write_tokens: count(cache_write)?,
-                    cost_usd,
+        Ok(match newest {
+            Some((usage, occurred_at_us)) => Read::Present {
+                value: crate::published_turn::PublishedUsage {
+                    usage,
+                    occurred_at_us,
                 },
-                occurred_at_us,
+            },
+            None => Read::Absent {
+                checked: checked.into(),
             },
         })
     }

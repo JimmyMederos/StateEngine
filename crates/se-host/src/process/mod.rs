@@ -21,6 +21,7 @@ mod grapt;
 mod integration;
 mod launch;
 pub(crate) mod launch_util;
+mod live_work;
 mod mail;
 mod monitor;
 mod native_record;
@@ -149,6 +150,7 @@ pub struct LaunchCoordinator {
     jobs: supervisor::Jobs,
     activity: tokio::sync::watch::Sender<u32>,
     controls: requests::Controls,
+    operations: live_work::Operations,
     capture: crate::runtime::CaptureHandle,
     atlas: Arc<crate::atlas_runtime::read_port::AtlasOwnerPort>,
     proofs: PreparedRequestProofs,
@@ -187,8 +189,12 @@ impl LaunchCoordinator {
     }
     /// Count a job's lifecycle as over, once.
     fn settle(&self, job: &supervisor::Job) {
-        self.approvals
-            .prune_session(&job.target.0, &job.target.1, &job.session);
+        self.approvals.prune_session(
+            &job.target.0,
+            &job.target.1,
+            &job.session,
+            crate::events::live::ApprovalOutcome::SessionEnded,
+        );
         if !job.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
             self.dec_activity();
         }
@@ -304,13 +310,16 @@ impl LaunchCoordinator {
             jobs: supervisor::Jobs::default(),
             activity: tokio::sync::watch::channel(0).0,
             controls: requests::Controls::default(),
+            operations: live_work::Operations::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             orphans: std::sync::Mutex::default(),
             ephemeral_ttl: Arc::new(ephemeral::TtlTimer::new()),
             delegate_create_lock: tokio::sync::Mutex::new(()),
             delegation_locks: std::sync::Mutex::default(),
             agent_launch_locks: std::sync::Mutex::default(),
-            approvals: Arc::new(crate::approvals::ApprovalRegistry::default()),
+            approvals: Arc::new(crate::approvals::ApprovalRegistry::new(Arc::clone(
+                &context.live,
+            ))),
         }))
     }
 

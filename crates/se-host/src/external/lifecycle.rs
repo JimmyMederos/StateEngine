@@ -213,7 +213,7 @@ pub(crate) async fn approve_claim(
     let _agent_guard = router
         .execution
         .external
-        .agent_lock(&peeked.project_id, &peeked.agent_id)?
+        .approval_lock(&peeked.project_id, &peeked.agent_id)?
         .lock_owned()
         .await;
     ensure_agent_clear_locked(router, &peeked.project_id, &peeked.agent_id, deadline).await?;

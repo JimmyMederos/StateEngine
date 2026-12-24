@@ -122,6 +122,7 @@ impl LaunchCoordinator {
                 ownership_release: None,
                 remaining: None,
                 enumeration: None,
+                remaining_descendants: Vec::new(),
                 capture: None,
                 resume: None,
                 stops: Some(stops),
@@ -145,6 +146,7 @@ impl LaunchCoordinator {
             ownership_release: row.ownership_release,
             remaining: Some(row.remaining),
             enumeration: Some(row.enumeration),
+            remaining_descendants: row.remaining_descendants,
             capture: Some(row.capture),
             resume: Some(row.resume),
             stops: None,
@@ -395,8 +397,7 @@ impl LaunchCoordinator {
                 return Err(StopOutcomeError::from(error));
             }
             self.retire_capture(&mut work, ctx.deadline).await?;
-            fill_stopped(row, &work, true, &self.options.home)?;
-            return Ok(());
+            return Ok(self.fill_exited(row, &work, true, ctx.deadline).await?);
         }
         self.stop_and_finish(
             &mut work,
@@ -408,7 +409,20 @@ impl LaunchCoordinator {
         )
         .await?;
         self.settle(&job);
-        fill_stopped(row, &work, false, &self.options.home)?;
+        Ok(self.fill_exited(row, &work, false, ctx.deadline).await?)
+    }
+    /// A witnessed exit, and the temporary agents that outlived it.
+    async fn fill_exited(
+        &self,
+        row: &mut AgentStopResult,
+        work: &super::launch::Work,
+        already: bool,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        fill_stopped(row, work, already, &self.options.home)?;
+        let left = &work.retirement.helpers_left;
+        self.report_helpers_left(&work.meta.project.id, left, row, deadline)
+            .await;
         Ok(())
     }
     /// A remote stop selects its recorded lifecycle; an expected-session stop selects that exact session.
@@ -718,6 +732,7 @@ mod tests {
             ownership_release: None,
             remaining: Vec::new(),
             enumeration: "unavailable".into(),
+            remaining_descendants: Vec::new(),
             capture: StopCapture {
                 flushed: false,
                 last_event_id: None,

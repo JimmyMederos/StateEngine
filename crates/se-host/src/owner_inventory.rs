@@ -241,10 +241,21 @@ fn pending_owner_alive(checkpoint: &se_proc::Checkpoint) -> Result<Option<bool>>
     ))
 }
 
-fn live_pending_conflict() -> se_types::SeError {
+const LAUNCH_CUSTODY: &str = "native launch custody";
+
+/// Whether this is the refusal that ends once a running host records its launch.
+#[cfg(feature = "listener")]
+pub(crate) fn is_live_pending_conflict(error: &se_types::SeError) -> bool {
+    matches!(
+        error.body.detail(),
+        se_types::Detail::StateConflict(conflict) if conflict.subject == LAUNCH_CUSTODY
+    )
+}
+
+pub(crate) fn live_pending_conflict() -> se_types::SeError {
     se_types::ErrorBody::new(se_types::Detail::StateConflict(
         se_types::details::StateConflict {
-            subject: "native launch custody".into(),
+            subject: LAUNCH_CUSTODY.into(),
             reason: "The original host is still alive and launch custody has not finished publication or retirement; owner admission remains withheld.".into(),
             next_step: "Wait one second, then retry the same command with its original request key. If this persists, inspect the original host; do not delete custody records.".into(),
         },
