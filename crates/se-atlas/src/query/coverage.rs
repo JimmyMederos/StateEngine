@@ -1,7 +1,8 @@
 //! Whether the index really holds everything. Its rows are set against two
 //! counts of their own: a fresh walk of the folder, and the list Git keeps of
 //! what it tracks. A tracked file the walk did not bring up is looked into
-//! one by one, so neither count can hide what the other missed.
+//! one by one, so neither count can hide what the other missed. A file only
+//! the index has is looked at again before it is named: it may just have left.
 use crate::index::{
     Result,
     custody::{FULL_READ_LIMIT, GuardedOpen, IndexSourceRoot},
@@ -16,11 +17,15 @@ use rusqlite::Connection;
 use se_types::code::{CoverageGap, CoverageGroup, CoverageName, RepoCoverage};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Names kept per reason.
 pub const MAX_NAMES: usize = 1_000;
+/// How long the index may take to let go of a file that left. It looks at the
+/// rules outside the folder every two seconds.
+const LETS_GO: Duration = Duration::from_secs(3);
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
 
 /// Count the root again and hold the index to it. `current` says whether the
 /// index had caught up with the folder when this began.
@@ -30,16 +35,19 @@ pub fn coverage(
     current: bool,
     deadline: Instant,
 ) -> Result<RepoCoverage> {
-    let options = WalkOptions {
-        deadline: Some(deadline),
-        ..WalkOptions::default()
-    };
-    let found = walk::discover(root, &options)?;
-    // Read after the walk: a file it saw has had the time to be indexed.
-    let rows = super::within(reader, deadline, |reader| {
-        rows(reader.snapshot()?.connection())
-    })?;
+    let (mut found, mut rows) = look(reader, root, deadline)?;
+    let first = rows.keys().filter(|path| is_left_over(path, &found, &rows));
+    let mut left_over: Vec<String> = first.cloned().collect();
+    let until = deadline.min(Instant::now() + LETS_GO);
+    while !left_over.is_empty() && Instant::now() < until {
+        std::thread::sleep(LOOK_AGAIN);
+        (found, rows) = look(reader, root, deadline)?;
+        left_over.retain(|path| is_left_over(path, &found, &rows));
+    }
     let mut tally = Tally::default();
+    for path in &left_over {
+        tally.name(CoverageGap::LeftOver, path, None, None);
+    }
     tally.admitted(&found, &rows);
     tally.skipped(&found);
     let checked_with_git = tally.tracked(root, &found, deadline)?;
@@ -54,6 +62,30 @@ pub fn coverage(
         tally.note(&format!("{reason}, so {place} was counted without it"));
     }
     Ok(tally.report(checked_with_git))
+}
+
+fn look(
+    reader: &mut Reader,
+    root: &IndexSourceRoot,
+    deadline: Instant,
+) -> Result<(Discovery, HashMap<String, Row>)> {
+    let options = WalkOptions {
+        deadline: Some(deadline),
+        ..WalkOptions::default()
+    };
+    let found = walk::discover(root, &options)?;
+    // Read after the walk: a file it saw has had the time to be indexed.
+    let rows = super::within(reader, deadline, |reader| {
+        rows(reader.snapshot()?.connection())
+    })?;
+    Ok((found, rows))
+}
+
+/// Whether only the index has `path`. Never said when folders are missing from
+/// the walk: that is told already, and the file may well be in one.
+fn is_left_over(path: &String, found: &Discovery, rows: &HashMap<String, Row>) -> bool {
+    let belongs = |paths: &[String]| paths.binary_search(path).is_ok();
+    found.complete && rows.contains_key(path) && !belongs(&found.files) && !belongs(&found.links)
 }
 
 /// What the index holds of one file.

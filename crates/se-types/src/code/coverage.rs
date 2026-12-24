@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub enum CoverageGap {
     /// Belongs here, but the index does not list it.
     NotIndexed,
+    /// In the index, but no longer belongs here. Not counted under `files`.
+    LeftOver,
     /// Only part of its text can be searched.
     Cut,
     /// Has unbroken runs of text too long to be searched whole.
@@ -58,7 +60,8 @@ impl CoverageGap {
     pub fn is_kept_out(self) -> bool {
         matches!(
             self,
-            Self::Private
+            Self::LeftOver
+                | Self::Private
                 | Self::PrivateIgnored
                 | Self::AtlasIgnored
                 | Self::GitIgnored
@@ -76,8 +79,8 @@ pub struct RepoCoverage {
     /// Those the index holds in full: every word of a text file, the path of
     /// a binary file or link.
     pub indexed: u64,
-    /// Every file is indexed in full, and nothing kept that from being
-    /// checked. Never set on a guess.
+    /// Every file is indexed in full and no other is, and nothing kept that
+    /// from being checked. Never set on a guess.
     pub full: bool,
     /// The files were also counted from Git's own list.
     pub checked_with_git: bool,

@@ -79,7 +79,7 @@ fn listed_with(repo: &Path, list: &str) -> TestResult<BTreeSet<String>> {
 struct Built {
     root: IndexSourceRoot,
     reader: Reader,
-    _state: TempDir,
+    state: TempDir,
 }
 
 impl Built {
@@ -96,7 +96,7 @@ impl Built {
         Ok(Self {
             root,
             reader,
-            _state: state,
+            state,
         })
     }
 
@@ -522,6 +522,40 @@ fn an_ignore_file_that_is_a_link_counts_where_it_does_for_git() -> TestResult {
     let built = Built::of(IndexSourceRoot::open(&svc)?)?;
     assert_eq!(built.paths()?, listed(&svc)?);
     assert_eq!(built.paths()?.len(), 3);
+    Ok(())
+}
+
+/// A file only the index has is named, but not one it is about to let go.
+#[test]
+fn what_no_longer_belongs_is_named_and_never_called_full() -> TestResult {
+    let repo = TempDir::new("whole-left-over")?;
+    let at = repo.path();
+    git(at, &["init", "-q"])?;
+    repo.write(".gitignore", "gen/\n")?;
+    repo.write("gen/kept.rs", "pub fn kept() {}\n")?;
+    repo.write("gen/table.rs", "pub fn table() {}\n")?;
+    git(at, &["add", "-f", "."])?;
+    let mut built = Built::new(&repo)?;
+    assert!(built.coverage()?.full);
+
+    git(at, &["rm", "-q", "--cached", "gen/table.rs"])?;
+    let found = built.coverage()?;
+    assert_eq!(names(&found, CoverageGap::LeftOver), ["gen/table.rs"]);
+    assert!(!found.full, "{found:?}");
+    assert_eq!((found.files, found.indexed), (2, 2), "{found:?}");
+
+    let db = built.state.join("atlas.db");
+    let (mut store, _) = Store::open(&db, &StoreIdentity::default())?;
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        store
+            .remove_file("gen/table.rs")
+            .is_ok_and(|removed| removed)
+    });
+    let found = built.coverage()?;
+    assert_eq!(names(&found, CoverageGap::LeftOver), Vec::<&str>::new());
+    assert!(found.full, "{found:?}");
+    assert!(letting_go.join().is_ok_and(|removed| removed));
     Ok(())
 }
 
