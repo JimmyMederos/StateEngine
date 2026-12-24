@@ -710,11 +710,10 @@ fn the_likeliest_files_are_read_first_when_time_is_short() -> TestResult {
             ..asked("Tool.as_str")
         };
         let found = found(&repo, &request)?;
-        assert!(
-            found.groups.is_empty() || near(&found),
-            "{wait} ms: {found:?}"
-        );
         let certain = found.imported_candidates > 0;
+        // A word search cut short lists what it read, and says it was cut.
+        let whole = certain || !found.deadline_reached;
+        assert!(!whole || near(&found), "{wait} ms: {found:?}");
         assert!(certain || found.type_read.is_none(), "{wait} ms: {found:?}");
         assert!(certain || found.deadline_reached, "{wait} ms: {found:?}");
         cut += usize::from(found.deadline_reached);
