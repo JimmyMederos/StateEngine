@@ -157,74 +157,29 @@ fn a_rename_lists_every_leftover_until_none_is_left() -> TestResult {
 }
 
 #[test]
-fn a_new_signature_or_value_lists_what_uses_it_and_a_new_body_does_not() -> TestResult {
-    let mut live = live("diff-names-redeclared")?;
-    let edit = |from: &str, to: &str| live.repo.write("src/guard.rs", &GUARD.replace(from, to));
-    edit("port: u16)", "port: u16, strict: bool)")?;
-    let (scope, text) = after_edit(&live)?;
-    let name = only(&scope)?;
-    assert!(
-        matches!(&name.change, NameChange::Redeclared { was, now, .. }
-            if !was.contains("strict") && now.contains("strict: bool")),
-        "{name:?}"
-    );
-    assert_eq!(lines(name), [("src/user.rs", 4, UsePlace::Code)]);
-    assert!(text.contains("\n  was: pub fn exact_host("), "{text}");
-    assert!(
-        text.contains("used in 1 line in 1 file\nsrc/user.rs\n  L4 in admit: "),
-        "{text}"
-    );
-
-    edit("= 25;", "= 40;")?;
-    let (scope, _) = after_edit(&live)?;
-    let name = only(&scope)?;
-    assert_eq!(name.name, "MAX_WAIT");
-    assert_eq!(lines(name), [("src/user.rs", 4, UsePlace::Code)]);
-
-    edit("headers.contains(&wanted)", "!headers.is_empty()")?;
-    let (scope, _) = after_edit(&live)?;
-    assert!(scope.names.is_empty(), "{:?}", scope.names);
+fn a_new_signature_value_or_body_changes_no_name() -> TestResult {
+    let mut live = live("diff-names-same")?;
+    for (from, to) in [
+        ("port: u16)", "port: u16, strict: bool)"),
+        ("= 25;", "= 40;"),
+        ("headers.contains(&wanted)", "!headers.is_empty()"),
+    ] {
+        live.repo.write("src/guard.rs", &GUARD.replace(from, to))?;
+        let (scope, _) = after_edit(&live)?;
+        assert!(scope.names.is_empty(), "{:?}", scope.names);
+    }
     live.stop(STOP_TIMEOUT)
 }
 
 #[test]
-fn a_new_signature_counts_the_imports_prose_and_namesakes_it_leaves_out() -> TestResult {
-    let mut live = live("diff-names-unlisted")?;
-    let seat = concat!(
-        "pub struct Seat;\n",
-        "impl Seat {\n",
-        "    pub fn exact_host(&self) -> bool { true }\n",
-        "    pub fn sits(&self) -> bool { self.exact_host() }\n",
-        "}\n",
-    );
-    live.repo.write("src/seat.rs", seat)?;
-    live.repo.write(
-        "src/lib.rs",
-        "pub mod guard;\npub mod seat;\npub mod user;\n",
-    )?;
+fn a_data_file_shows_two_lines_of_a_lost_name_and_counts_the_rest() -> TestResult {
+    let mut live = live("diff-names-data")?;
     let rows = "  {\"function\": \"guard::exact_host\"},\n".repeat(4);
     live.repo
         .write("inventory.json", &format!("[\n{rows}  {{}}\n]\n"))?;
     git(live.repo.path(), &["add", "-A"])?;
     git(live.repo.path(), &["commit", "-q", "-m", "more"])?;
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
-    let guard = GUARD.replace("port: u16)", "port: u16, strict: bool)");
-    live.repo.write("src/guard.rs", &guard)?;
-    let (scope, text) = after_edit(&live)?;
-    let name = only(&scope)?;
-    assert_eq!(lines(name), [("src/user.rs", 4, UsePlace::Code)]);
-    let totals = [name.code, name.imports, name.text, name.others];
-    let totals = totals.map(|total| (total.lines, total.files));
-    // Every line that says the name but its own declaration is in one of them.
-    assert_eq!(totals, [(1, 1), (1, 1), (5, 2), (2, 1)], "{name:?}");
-    let said = concat!(
-        "  [not listed: 1 line in 1 file importing it",
-        " · 5 lines in 2 files naming it in comments, strings, docs or data",
-        " · 2 lines in 1 file with the same name, not tied to this one]\n",
-    );
-    assert!(text.contains(said), "{text}");
-
-    // The same data once the name is gone: two lines, and a true total.
     let guard = GUARD.replace("exact_host", "host_matches");
     live.repo.write("src/guard.rs", &guard)?;
     let (_, text) = after_edit(&live)?;
@@ -336,8 +291,7 @@ fn renamed_enum_values_and_fields_list_what_still_says_the_old_name() -> TestRes
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
     let edited = kinds
         .replace("RetentionGap", "HistoryGap")
-        .replace("omitted_rows", "left_out")
-        .replace("Limit = 3", "Limit = 4");
+        .replace("omitted_rows", "left_out");
     live.repo.write("src/kinds.rs", &edited)?;
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
     let (scope, text) = after_edit(&live)?;
@@ -352,6 +306,5 @@ fn renamed_enum_values_and_fields_list_what_still_says_the_old_name() -> TestRes
     assert_eq!(used("omitted_rows"), [("src/user.rs", 8)], "{text}");
     assert!(text.contains("RetentionGap → "), "{text}");
     assert!(text.contains("omitted_rows → "), "{text}");
-    assert!(text.contains("Limit"), "{text}");
     live.stop(STOP_TIMEOUT)
 }

@@ -7,8 +7,7 @@ use super::*;
 use crate::index::extract::covers::is_test_path;
 use std::fmt::Write as _;
 
-/// Longest signature or value shown on one line, and longest name.
-const SIG_BYTES: usize = 240;
+/// Longest name shown.
 const NAME_BYTES: usize = 96;
 /// Lines shown with their code under one name, and under one file there.
 const ROWS: usize = 60;
@@ -21,12 +20,10 @@ const TAIL: usize = 96;
 /// changed names they leave out.
 pub(super) fn names(scope: &DiffScope, max: usize, surface: Surface) -> String {
     let mut out = String::new();
-    let (open, done): (Vec<_>, Vec<_>) = scope.names.iter().partition(|name| unfinished(name));
-    let (lost, same): (Vec<&ChangedName>, Vec<&ChangedName>) =
-        open.into_iter().partition(|name| is_lost(name));
+    let (open, done): (Vec<_>, Vec<_>) = scope.names.iter().partition(unfinished);
     let room = max.saturating_sub(TAIL);
     let mut hidden = 0;
-    for name in lost.into_iter().chain(same) {
+    for name in open {
         let left = room.saturating_sub(out.len());
         match block(name, left) {
             Some(text) if left >= LEAST => out.push_str(&text),
@@ -67,17 +64,9 @@ pub(super) fn names(scope: &DiffScope, max: usize, surface: Surface) -> String {
     out
 }
 
-fn is_lost(name: &ChangedName) -> bool {
-    match name.change {
-        NameChange::Removed | NameChange::Renamed { .. } | NameChange::Moved { .. } => true,
-        NameChange::Redeclared { .. } => false,
-    }
-}
-
 /// Whether anything is left to do, or could be: an unread file may use it.
-/// Prose about a name declared differently is only counted.
-fn unfinished(name: &ChangedName) -> bool {
-    name.code.lines > 0 || (is_lost(name) && name.text.lines > 0) || !name.complete
+fn unfinished(name: &&ChangedName) -> bool {
+    name.code.lines > 0 || name.text.lines > 0 || !name.complete
 }
 
 /// Names with nothing left over, by what happened to them and in which file.
@@ -100,7 +89,6 @@ fn end(name: &ChangedName) -> &'static str {
         NameChange::Renamed { .. } => "renamed, no uses of the old name left",
         NameChange::Removed => "removed, no uses left",
         NameChange::Moved { .. } => "moved, every import follows",
-        NameChange::Redeclared { .. } => "changed, not used anywhere else",
     }
 }
 
@@ -114,7 +102,7 @@ fn outcome(name: &ChangedName) -> String {
         NameChange::Moved { path, line } => {
             let _ = write!(out, " → {}:{line}", path_name(path));
         }
-        NameChange::Removed | NameChange::Redeclared { .. } => {}
+        NameChange::Removed => {}
     }
     if let Some(unlisted) = unlisted(name) {
         let _ = write!(out, " [{unlisted}]");
@@ -160,12 +148,10 @@ fn block(name: &ChangedName, room: usize) -> Option<String> {
             .collect()
     };
     for (code, total) in [(true, name.code), (false, name.text)] {
-        // Prose about a name declared differently is in the note.
-        if total.lines == 0 || (!code && !is_lost(name)) {
+        if total.lines == 0 {
             continue;
         }
         let what = match (&name.change, code) {
-            (NameChange::Redeclared { .. }, _) => "used in",
             (NameChange::Moved { .. }, true) => "still imported from the old place in",
             (NameChange::Removed | NameChange::Renamed { .. }, true) => "still used in",
             (_, false) => "still named in comments, strings, docs or config in",
@@ -197,7 +183,6 @@ fn block(name: &ChangedName, room: usize) -> Option<String> {
 }
 
 fn heading(name: &ChangedName) -> String {
-    let sig = |text: &str| terminal::preview_line(text, SIG_BYTES, " …");
     let (old, path) = (title(name), path_name(&name.path));
     match &name.change {
         NameChange::Removed => format!("removed: {old} ({path})\n"),
@@ -211,37 +196,14 @@ fn heading(name: &ChangedName) -> String {
         NameChange::Moved { path: at, line } => {
             format!("moved: {old} from {path} to {}:{line}\n", path_name(at))
         }
-        NameChange::Redeclared { line, was, now } => format!(
-            "changed: {old} ({path}:{line})\n  was: {}\n  now: {}\n",
-            sig(was),
-            sig(now)
-        ),
     }
 }
 
-/// The lines that say the name and are not listed, by what they are.
+/// The lines that say the name for something else.
 fn unlisted(name: &ChangedName) -> Option<String> {
-    let said = |UseTotal { lines, files }: UseTotal| count(lines.into(), files.into(), false);
-    let word = short(&name.name);
-    if is_lost(name) {
-        let others = name.others;
-        return (others.lines > 0).then(|| format!("{} use another {word}", said(others)));
-    }
-    let parts: Vec<String> = [
-        (name.imports, "importing it"),
-        (name.text, "naming it in comments, strings, docs or data"),
-        (name.others, "with the same name, not tied to this one"),
-    ]
-    .into_iter()
-    .filter(|(total, _)| total.lines > 0)
-    .map(|(total, what)| format!("{} {what}", said(total)))
-    .collect();
-    let floor = if name.counts_cut {
-        "; there may be more"
-    } else {
-        ""
-    };
-    (!parts.is_empty()).then(|| format!("not listed: {}{floor}", parts.join(" · ")))
+    let UseTotal { lines, files } = name.others;
+    let said = count(lines.into(), files.into(), false);
+    (lines > 0).then(|| format!("{said} use another {}", short(&name.name)))
 }
 
 fn use_row(one: &NameUse) -> Row<'_> {

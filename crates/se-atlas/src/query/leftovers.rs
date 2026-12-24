@@ -22,7 +22,7 @@ use crate::index::{
 };
 use crate::search::{Budget, confirm::hit_text};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeSet, HashSet},
     time::Instant,
 };
 
@@ -97,57 +97,6 @@ pub fn leftovers(
     };
     scan.run(&delta.name, |file, path, bytes| {
         judge.read(file, path, bytes)
-    })
-}
-
-/// The lines that say a name declared differently now, past its `known` ones.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Mentions {
-    /// In comments, strings, docs and data.
-    pub text: Total,
-    /// In code that is not known to mean this declaration, and as a plain
-    /// word anywhere.
-    pub others: Total,
-    pub complete: bool,
-}
-
-/// Count what else says the name of `delta`, declared at `line`: every line
-/// outside `known`, the lines by file that use or import it.
-pub fn mentions(
-    reader: &Reader,
-    root: &IndexSourceRoot,
-    delta: &NameDelta,
-    line: u32,
-    known: &BTreeMap<String, BTreeSet<u32>>,
-    deadline: Instant,
-) -> Result<Mentions> {
-    let snapshot = reader.snapshot()?;
-    let judge = Judge::new(&snapshot, root, delta, deadline)?;
-    let scan = Scan {
-        snapshot: &snapshot,
-        root,
-        own: &delta.path,
-        deadline,
-    };
-    let found = scan.run(&delta.name, |_, path, bytes| {
-        let known = |at: u32| known.get(path).is_some_and(|lines| lines.contains(&at));
-        let (mut uses, mut others) = each_line(path, bytes, &delta.name, |place, spot, line| {
-            place == Place::Code || known(line.number) || judge.means(place, line.of(place), spot)
-        });
-        let mut declared = path != delta.path;
-        uses.retain(|one| {
-            let own = !declared && one.place == Place::Code && one.line >= line;
-            declared |= own;
-            let other = one.place == Place::Code && !own && !known(one.line);
-            others = others.saturating_add(u32::from(other));
-            one.place != Place::Code && !known(one.line)
-        });
-        Ok((uses, others))
-    })?;
-    Ok(Mentions {
-        text: found.text,
-        others: found.others,
-        complete: found.complete,
     })
 }
 
@@ -290,7 +239,7 @@ impl<'a> Judge<'a> {
     ) -> Result<Self> {
         let moved = match &delta.change {
             Change::Moved { path, .. } | Change::Renamed { path, .. } => Some(path.as_str()),
-            Change::Removed | Change::Redeclared { .. } => None,
+            Change::Removed => None,
         };
         let (same, capped) = symbols_named(snapshot, &delta.name)?;
         let own = |path: &str| path == delta.path || Some(path) == moved;
@@ -313,10 +262,9 @@ impl<'a> Judge<'a> {
             None if confusable => Some(HashSet::new()),
             Some(_) | None => None,
         };
-        let gone = !matches!(delta.change, Change::Redeclared { .. });
         let free = delta.container.is_none() && spot::Sources::free(delta.kind);
         let sources = match file_by_path(snapshot, &delta.path)? {
-            Some(file) if confusable && gone && free && !capped => {
+            Some(file) if confusable && free && !capped => {
                 match holders(snapshot, &delta.name)? {
                     Some(holders) => {
                         // Where a moved name went, it is right.
@@ -353,7 +301,7 @@ impl<'a> Judge<'a> {
             rust: Grammar::detect(&delta.path) == Grammar::Rust,
             module: match &delta.change {
                 Change::Moved { .. } => module_of(&delta.path),
-                Change::Removed | Change::Renamed { .. } | Change::Redeclared { .. } => None,
+                Change::Removed | Change::Renamed { .. } => None,
             },
         })
     }

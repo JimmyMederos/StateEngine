@@ -218,7 +218,6 @@ fn diff_scope(scope: &DiffScope, base: Option<String>, room: usize, counts: usiz
         scope.names.iter().any(|name| match &name.change {
             NameChange::Renamed { to, path, .. } => *to == symbol.name && *path == symbol.path,
             NameChange::Moved { path, .. } => name.name == symbol.name && *path == symbol.path,
-            NameChange::Redeclared { .. } => name.name == symbol.name && name.path == symbol.path,
             NameChange::Removed => false,
         })
     };

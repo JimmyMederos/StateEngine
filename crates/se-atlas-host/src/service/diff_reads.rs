@@ -15,14 +15,14 @@ use se_atlas::{
         SymbolRef,
         blocks::{Home, homes},
         cochange::{Companions, companions},
-        leftovers::{Leftovers, Mentions, leftovers, mentions},
+        leftovers::{Leftovers, leftovers},
         names::{NameDelta, Texts, changed_names},
         outlines::Outlines,
     },
 };
 use se_types::{AgentId, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     time::{Duration, Instant},
 };
 
@@ -93,18 +93,6 @@ impl Root {
     /// What still says a name the diff took from its file, by `deadline`.
     pub(crate) fn leftovers(&self, delta: &NameDelta, deadline: Instant) -> Result<Leftovers> {
         self.read_leftovers(|reader, source| leftovers(reader, source, delta, deadline))
-    }
-
-    /// How many lines besides the `known` ones say a name that `delta`
-    /// declares differently at `line`, counted until `deadline`.
-    pub(crate) fn mentions(
-        &self,
-        delta: &NameDelta,
-        line: u32,
-        known: &BTreeMap<String, BTreeSet<u32>>,
-        deadline: Instant,
-    ) -> Result<Mentions> {
-        self.read_leftovers(|reader, source| mentions(reader, source, delta, line, known, deadline))
     }
 
     /// Which of `symbols` each block that reopens a type belongs to.
