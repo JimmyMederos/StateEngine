@@ -21,7 +21,6 @@ impl Queue {
                 stop: Arc::new(tokio::sync::Notify::new()),
                 serial: AtomicU64::new(1),
                 closed: AtomicBool::new(false),
-                hung_up: AtomicBool::new(false),
                 terminal: StdMutex::new(None),
             }),
             tasks: tokio::sync::Mutex::new(Vec::new()),
