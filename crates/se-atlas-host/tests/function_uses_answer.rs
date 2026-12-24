@@ -56,11 +56,15 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
             ),
             (
                 "web/store.ts",
-                "export class Store { persist() { return 1; } }\n",
+                "export class Store { persist() { return 1; } tilt() {} }\n",
             ),
             (
                 "web/app.ts",
                 "export function go(box) {\n  const kept = box.persist;\n  return kept;\n}\n",
+            ),
+            (
+                "web/app.test.ts",
+                "it('tilts', (box) => {\n  box.tilt();\n});\n",
             ),
             (
                 "tools/run.lua",
@@ -82,6 +86,14 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
     );
     assert!(named.contains("maybe, 1 line "), "{named}");
     assert!(named.contains("const kept = box.persist;"), "{named}");
+    // The only line that may use it is a test's.
+    let tested = text(&asked(&live, "Store.tilt")?)?;
+    assert!(
+        tested.contains("# no uses found outside tests\n"),
+        "{tested}"
+    );
+    assert!(tested.contains("maybe, 1 line "), "{tested}");
+    assert!(tested.contains("box.tilt();"), "{tested}");
     // A language whose calls are matched by name.
     let matched = text(&asked(&live, "warm_up")?)?;
     assert!(!matched.contains("no uses found"), "{matched}");

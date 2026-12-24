@@ -184,7 +184,7 @@ impl<'a> Lines<'a> {
         };
         let more = found.next().is_some();
         if self.code.is_empty() {
-            let place = if self.tests.is_empty() {
+            let place = if self.tests.is_empty() && self.loose.len() == self.unsettled {
                 ""
             } else {
                 " outside tests"
@@ -239,7 +239,10 @@ impl<'a> Lines<'a> {
         let mut tests = Tests::default();
         for test in &impact.tests {
             if hops(test) == 0 {
-                tests.inline.push(test);
+                let path = test.pointer.path.as_str();
+                if self.tests.iter().all(|row| row.path != path) {
+                    tests.inline.push(test);
+                }
             } else if !seen.contains(test.pointer.path.as_str()) {
                 // Every line that uses the target was read, and this file
                 // has none.
