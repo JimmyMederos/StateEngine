@@ -5,6 +5,7 @@ use super::{
     Reads,
     calls::{Node, Sites, Sought, Use, could_mean, kind, link},
     defs::only,
+    imports::Bound,
     names::renamed_to,
     resolve::Code,
     site::uses_of,
@@ -138,8 +139,8 @@ impl Code<'_> {
                 from = at + name.len();
                 let other = renamed_to(statement, from);
                 let local = if other.is_empty() { name } else { other };
-                let hits = self.brought(source, name, local, sought)?;
-                if hits.is_empty() {
+                let (hits, open) = self.brought(source, name, local, sought)?;
+                if hits.is_empty() && !open {
                     continue;
                 }
                 let (from, line) = self.caller_at(source, start + at);
@@ -156,23 +157,24 @@ impl Code<'_> {
                         true => ReferenceKind::Export,
                         false => ReferenceKind::Import,
                     },
+                    weak: hits.is_empty(),
                     hits: hits.into_iter().map(|id| (id, true)).collect(),
                     choices: 1,
-                    weak: false,
                 });
             }
         }
         Ok(())
     }
 
-    /// The targets an import of `name` in `source` binds to `local`.
+    /// The targets an import of `name` in `source` binds to `local`, and
+    /// whether it may bind others: nothing says what the name is.
     fn brought(
         &mut self,
         source: &Rc<Source>,
         name: &str,
         local: &str,
         sought: &Sought,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<(Vec<i64>, bool)> {
         let mut bound = self.bound(source.id, local)?.to_vec();
         if let Some(imports) = self.imports_of(source.id)? {
             bound.extend_from_slice(imports.exported(local));
@@ -183,8 +185,11 @@ impl Code<'_> {
             let named = self.defs.named(name)?;
             found.extend(only(&named, |def| def.file == source.id));
         }
+        let named = |bound: &Bound| matches!(bound, Bound::Name { .. } | Bound::Default { .. });
+        let open = found.is_empty() && bound.iter().all(named);
         let ids = found.iter().map(|def| def.id);
-        Ok(ids.filter(|id| sought.targets.contains(id)).collect())
+        let hits = ids.filter(|id| sought.targets.contains(id)).collect();
+        Ok((hits, open))
     }
 
     /// The places of `source` that may use a target, with no time to tell.

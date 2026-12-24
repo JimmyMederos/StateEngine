@@ -250,6 +250,10 @@ impl Imports {
                 self.bind(local, bound);
             } else {
                 let home = self.module(module);
+                // One of its own the index could not find.
+                if home.is_none() && module.starts_with('.') {
+                    continue;
+                }
                 self.bind(
                     local,
                     home.map_or(Bound::Outside, |file| Bound::named(file, name)),

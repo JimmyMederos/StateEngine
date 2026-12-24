@@ -316,7 +316,9 @@ const VALUES: &[Case] = &[
         ],
         &[
             "src/use.ts:3",
+            "?src/lib.ts:2",
             "?src/lib.ts:4",
+            "?src/lost.ts:1",
             "?src/lost.ts:2",
             "?src/use.ts:2",
         ],
@@ -337,14 +339,19 @@ const VALUES: &[Case] = &[
             ("Cargo.toml", "[package]\nname = \"app\"\n"),
             (
                 "src/lib.rs",
-                "pub mod other;\npub struct Store;\nimpl Store { pub fn refill(&self) {} }\npub trait Reads { fn all(&self); }\nimpl Reads for std::sync::Arc<Store> {\n    fn all(&self) {\n        self.refill();\n    }\n}\nfn pass(store: &Store) {\n    forward!(store, refill());\n}\n",
+                "pub mod other;\npub struct Store;\nimpl Store { pub fn refill(&self) {} }\npub trait Reads { fn all(&self); }\nimpl Reads for std::sync::Arc<Store> {\n    fn all(&self) {\n        self.refill();\n    }\n}\nfn pass(store: &Store) {\n    forward!(store, refill());\n}\nuse other::Made;\nfn last(made: &Made) {\n    made.refill();\n    String::refill();\n}\n",
             ),
             (
                 "src/other.rs",
-                "pub struct Other;\nimpl Other { pub fn refill(&self) {} }\npub struct Held;\npub fn some(other: &Other, held: &Held) {\n    other.refill();\n    \"text\".refill();\n    held.refill();\n}\n",
+                "pub struct Other;\nimpl Other { pub fn refill(&self) {} }\npub struct Held;\npub fn some(other: &Other, held: &Held) {\n    other.refill();\n    \"text\".refill();\n    held.refill();\n}\nmade! { pub struct Made; }\n",
             ),
         ],
-        &["src/lib.rs:7", "?src/lib.rs:11", "?src/other.rs:7"],
+        &[
+            "src/lib.rs:7",
+            "?src/lib.rs:11",
+            "?src/lib.rs:15",
+            "?src/other.rs:7",
+        ],
     ),
     (
         "kotlin-values",

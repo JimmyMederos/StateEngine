@@ -126,11 +126,10 @@ impl Code<'_> {
         }
         // A generic parameter named by its bound, or a type of another crate.
         let given = self.provided(real, name)?;
-        // One of ours may get it from a macro or what it points to, but gets
-        // a standard one from a standard trait.
-        let ours = types.first();
-        let elsewhere = ours.is_none_or(|def| standard(def.grammar, name));
-        Ok(match given.defs.is_empty() && elsewhere {
+        // A type may get it from a macro or what it points to, but gets a
+        // standard one from a standard trait.
+        let known = named.first().map(|def| standard(def.grammar, name));
+        Ok(match given.defs.is_empty() && known == Some(true) {
             true => Reached::elsewhere(),
             false => given,
         })

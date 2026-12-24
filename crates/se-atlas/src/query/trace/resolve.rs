@@ -493,7 +493,13 @@ impl<'a> Code<'a> {
                 return self.method_on(real, *file, name);
             }
         }
-        self.method_on(last, source.id, name)
+        let found = self.method_on(last, source.id, name)?;
+        // A type nothing here declares or brings in is a library's.
+        let library = found.defs.is_empty() && self.types_named(last, source.id)?.is_empty();
+        Ok(match library {
+            true => Reached::elsewhere(),
+            false => found,
+        })
     }
 
     /// The type a path in `file` names, and the file to look its name up in.
