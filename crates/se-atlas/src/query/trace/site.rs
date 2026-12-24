@@ -149,16 +149,23 @@ pub(super) fn names_other(grammar: Grammar, text: &str, at: usize, end: usize) -
     let line = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
     let before = &text[line..at];
     let after = &text[skip_ws(text, end)..];
-    let given = after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>");
+    let rust = grammar == Grammar::Rust;
+    let given = after.starts_with('=') && !after.starts_with("==");
+    // `name => ..` takes what it matched by the name, `name::` is a module.
+    let given = given && (rust || !after.starts_with("=>"))
+        || rust && after.starts_with("::") && !after.starts_with("::<")
+        || rust && before.ends_with("mut ") && !before.ends_with("&mut ");
     let chosen = before.contains('?') || before.trim_start().starts_with("case ");
     let key = (after.starts_with(':') && !after.starts_with("::")) || after.starts_with("?:");
     let key = key && !chosen && (grammar != Grammar::Python || before.trim().is_empty());
-    let read = grammar == Grammar::Rust && (field(text, at) || before.ends_with('\''));
+    let read = rust && (field(text, at) || before.ends_with('\''));
     let shown = match call_opens(grammar, text, end) {
         Some(open) => declares_here(grammar, text, at, open),
         None => given || key || read,
     };
-    shown || declares(before, after)
+    // In a shell `re-name` is one name.
+    let part = before.ends_with('-') || text[end..].starts_with('-');
+    shown || (part && grammar == Grammar::Shell) || declares(before, after)
 }
 
 /// Every use of any name between `start` and `end`, in order, until `budget`
@@ -216,7 +223,8 @@ fn judge(grammar: Grammar, text: &str, at: usize, end: usize) -> Option<Site> {
     let form = form(grammar, text, at)?;
     let site = |how| Some(Site { at, end, form, how });
     let (word, word_at) = word_before(text, at);
-    if form == Form::Bare && word_at < at && listed(DECLARES, word) {
+    let lent = word == "mut" && byte_before(text, trim_back(text, word_at)) == b'&';
+    if form == Form::Bare && word_at < at && listed(DECLARES, word) && !lent {
         return None;
     }
     if script(grammar) && renders(text, at, end) {
@@ -271,7 +279,8 @@ fn form(grammar: Grammar, text: &str, at: usize) -> Option<Form> {
             receiver_end: receiver.len(),
         });
     }
-    (!head.ends_with('@') || grammar == Grammar::Python).then_some(Form::Bare)
+    let decorates = grammar == Grammar::Python || script(grammar);
+    (!head.ends_with('@') || decorates).then_some(Form::Bare)
 }
 
 /// What stands before the `::` at `cut`: a module or type; nothing, as in
@@ -432,7 +441,7 @@ fn handed_on(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
         }
         b'=' => !matches!(byte_before(text, before - 1), b'=' | b'!' | b'<' | b'>'),
         b'>' => byte_before(text, before - 1) == b'=',
-        b'@' => grammar == Grammar::Python,
+        b'@' => true,
         _ => listed(BEFORE_VALUE, word),
     };
     let mut after = end;
@@ -443,6 +452,8 @@ fn handed_on(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
         byte_at(text, after),
         0 | b')' | b',' | b']' | b'}' | b';' | b'\n' | b'\r'
     ) || text.get(after..).unwrap_or("").starts_with("||")
+        // `ready ? name : other`.
+        || (byte_at(text, after) == b':' && byte_before(text, before) == b'?')
         || (byte_at(text, after) == b'.' && grammar == Grammar::Rust);
     led && ends
 }

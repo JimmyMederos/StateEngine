@@ -4,7 +4,11 @@
 //! most import paths lead; this also follows paths through modules kept
 //! elsewhere, and names a parent brings into scope for its children.
 use super::{imports::Bound, resolve::Code, source::Source};
-use crate::index::{Result, store::ReadSnapshot};
+use crate::index::{
+    Result,
+    extract::{Grammar, manifests::parse_cargo_toml, same_family},
+};
+use crate::query::dir_of;
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
@@ -12,6 +16,7 @@ use std::{
 
 /// Modules and re-exports followed for one path.
 const MAX_STEPS: usize = 12;
+const INIT: &str = "/__init__.py";
 
 /// A file whose every name another brings into scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +54,12 @@ impl Code<'_> {
         // `use a::a;` looks its own first word up without itself.
         self.modules.bound.insert(key.clone(), Rc::from([]));
         let mut out = imports.bound(name).to_vec();
+        if let Some(path) = imports.unplaced.get(name)
+            && out == [Bound::Outside]
+        {
+            let found = self.by_folders(file, path)?;
+            out = found.map_or(out, |found| vec![found]);
+        }
         for path in imports.uses(name) {
             for found in self.item(file, path)? {
                 if !out.contains(&found) {
@@ -246,6 +257,42 @@ impl Code<'_> {
         Ok(out)
     }
 
+    /// What the dotted import path `path` in `file` leads to by the folders
+    /// it says: in Python from one above `file` or its `src`, elsewhere from
+    /// any, as the package `a.b` or the class `a.b` that holds it.
+    fn by_folders(&mut self, file: i64, path: &str) -> Result<Option<Bound>> {
+        let from = self.defs.path(file)?;
+        let (home, name) = path.rsplit_once('.').unwrap_or(("", path));
+        let (whole, home) = (path.replace('.', "/"), home.replace('.', "/"));
+        if Grammar::detect(&from) != Grammar::Python {
+            let named = self.defs.named(name)?;
+            let held = named.iter().find(|def| {
+                let class = def.path.rsplit_once('.').map_or("", |(class, _)| class);
+                let leads = |place: &str| {
+                    let root = place.strip_suffix(&*home);
+                    root.is_some_and(|root| root.is_empty() || root.ends_with('/'))
+                };
+                same_family(&def.path, &from) && (leads(dir_of(&def.path)) || leads(class))
+            });
+            return Ok(held.map(|def| Bound::named(def.file, name)));
+        }
+        let mut below = &*from;
+        while !below.is_empty() {
+            below = dir_of(below);
+            let slash = if below.is_empty() { "" } else { "/" };
+            for (src, end) in [("", ".py"), ("", INIT), ("src/", ".py"), ("src/", INIT)] {
+                let at = |path: &str| format!("{below}{slash}{src}{path}{end}");
+                if let Some(file) = self.defs.file_at(&at(&whole))? {
+                    return Ok(Some(Bound::Module { file }));
+                }
+                if let Some(file) = self.defs.file_at(&at(&home))? {
+                    return Ok(Some(Bound::named(file, name)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The files that declare `file` as a module of theirs.
     fn parents_of(&mut self, file: i64) -> Result<Rc<[i64]>> {
         if let Some(known) = self.modules.parents.get(&file) {
@@ -437,14 +484,36 @@ impl Code<'_> {
         let known = match &self.modules.libraries {
             Some(known) => known,
             None => {
-                let mut found = libraries(self.snapshot)?;
-                if self.defs.file_at("Cargo.toml")?.is_some() {
-                    found.remove("");
-                }
+                let found = self.libraries()?;
                 self.modules.libraries.insert(found)
             }
         };
         Ok(known.get(name).copied())
+    }
+
+    /// Every `src/lib.rs` by the name of its crate, which is the one of the
+    /// folder that holds `src` unless its manifest says otherwise.
+    fn libraries(&mut self) -> Result<HashMap<String, i64>> {
+        let mut select = (self.snapshot.connection())
+            .prepare_cached("SELECT path, id FROM files WHERE path GLOB '*src/lib.rs'")?;
+        let rows = select.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (path, id) = row?;
+            let folder = path.strip_suffix("src/lib.rs").unwrap_or("");
+            let manifest = format!("{folder}Cargo.toml");
+            let told = match self.defs.file_at(&manifest)? {
+                Some(file) => self.sources.get(file)?,
+                None => None,
+            };
+            let told = told.and_then(|told| parse_cargo_toml(&manifest, told.raw().as_bytes()));
+            let name = folder.trim_end_matches('/').rsplit('/').next();
+            let name = name.unwrap_or("").replace('-', "_");
+            out.insert(told.map_or(name, |told| told.ident), id);
+        }
+        Ok(out)
     }
 
     /// Whether a word no module answers to may be the name of a crate here.
@@ -452,25 +521,6 @@ impl Code<'_> {
         let known = self.modules.libraries.as_ref();
         known.is_some_and(|known| known.contains_key(""))
     }
-}
-
-/// `src/lib.rs` files by the name of the folder that holds `src`, which is
-/// the crate's name unless its manifest says otherwise.
-fn libraries(snapshot: &ReadSnapshot<'_>) -> Result<HashMap<String, i64>> {
-    let mut select = snapshot
-        .connection()
-        .prepare_cached("SELECT path, id FROM files WHERE path GLOB '*src/lib.rs'")?;
-    let rows = select.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-    })?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (path, id) = row?;
-        let folder = path.strip_suffix("/src/lib.rs").unwrap_or("");
-        let name = folder.rsplit('/').next().unwrap_or(folder);
-        out.insert(name.replace('-', "_"), id);
-    }
-    Ok(out)
 }
 
 fn split(path: &str) -> Vec<&str> {

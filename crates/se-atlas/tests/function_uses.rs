@@ -8,7 +8,7 @@ use se_atlas::query::{
 };
 use se_types::code::ReferenceKind;
 use std::time::Duration;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, refs_request};
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -84,10 +84,7 @@ fn listed(found: &Refs) -> Vec<String> {
 }
 
 fn asked(target: &str) -> RefsRequest {
-    let mut request = RefsRequest::new(Target::Auto(target.to_owned()));
-    // A loaded machine must not turn a whole answer into a late one.
-    request.deadline = Duration::from_secs(30);
-    request
+    refs_request(Target::Auto(target.to_owned()))
 }
 
 #[test]
@@ -175,6 +172,7 @@ fn uses_that_are_no_calls_are_kept() -> TestResult {
             "src/far.ts:2",
             "src/index.ts:1",
             "?src/loose.js:1",
+            "?src/loose.js:2",
         ]
     );
     let kind_at = |path: &str, line: u32| {
@@ -321,6 +319,8 @@ const VALUES: &[Case] = &[
             "?src/lib.ts:4",
             "?src/lost.ts:1",
             "?src/lost.ts:2",
+            "?src/lib.ts:1",
+            "?src/lib.ts:3",
         ],
     ),
     (
@@ -564,6 +564,66 @@ const VALUES: &[Case] = &[
         ],
         &["?use.go:6", "?use.go:7"],
     ),
+    // Modules, patterns and imports of the name of a function.
+    (
+        "rust-other-namesakes",
+        "src/lib.rs::wire",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            (
+                "src/lib.rs",
+                "pub mod all;\npub mod net;\npub fn wire() {}\nfn sure(n: Got) {\n    {\n        n.map_err(wire);\n    }\n    if true {}\n}\n",
+            ),
+            ("src/net/mod.rs", "pub mod wire;\n"),
+            ("src/net/wire.rs", "pub fn send() {}\n"),
+            (
+                "src/all.rs",
+                "use crate::net::wire;\nuse crate::net::{self, wire as other};\nuse wire::Far;\npub fn all(n: u8) {\n    crate::net::wire::send();\n    let _ = n.map(|mut wire| 1);\n    match n {\n        wire => 1,\n    };\n    crate::wire::<u8>();\n    crate::wire();\n    wire!(n);\n    if let (Some(wire), None) = n {}\n    for (at, wire) in n {}\n}\nfn pair((at, wire): (u8, u8)) {}\n",
+            ),
+        ],
+        &["src/lib.rs:6", "src/all.rs:10", "src/all.rs:11"],
+    ),
+    // One that never leaves its file is used in no other.
+    (
+        "script-kept-in-file",
+        "href",
+        &[
+            (
+                "src/page.ts",
+                "import { props } from './props';\nexport function page() {\n  const href = () => props.at;\n  return href();\n}\n",
+            ),
+            (
+                "src/other.ts",
+                "export const one = (link) => link.href();\n",
+            ),
+        ],
+        &["src/page.ts:4"],
+    ),
+    (
+        "script-handed-out-of-file",
+        "href",
+        &[
+            (
+                "src/page.ts",
+                "import { props } from './props';\nexport function page() {\n  const href = () => props.at;\n  return { href };\n}\n",
+            ),
+            (
+                "src/other.ts",
+                "export const one = (link) => link.href();\n",
+            ),
+        ],
+        &["src/page.ts:4", "?src/other.ts:1"],
+    ),
+    // Asked for another type, it is one no longer sure to be a `Store`.
+    (
+        "script-asked-types",
+        "Store.fetch",
+        &[(
+            "src/use.ts",
+            "class Cache { fetch() {} }\nclass Store { fetch() {} }\nexport function one(x: Store) {\n  x.fetch()\n}\nexport function two(x: Store) {\n  if (x instanceof Cache) x.fetch()\n}\n",
+        )],
+        &["src/use.ts:4", "?src/use.ts:7"],
+    ),
     (
         "csharp-values",
         "Calc.Twice",
@@ -580,6 +640,44 @@ const VALUES: &[Case] = &[
         &["cs/Use.cs:3", "cs/Use.cs:4"],
     ),
 ];
+
+/// Uses that are certain lead; the rest follow, the nearest folder first.
+#[test]
+fn uses_keep_one_order_over_every_page() -> TestResult {
+    let far: Vec<(String, &str)> = (0..30)
+        .map(|n| (format!("a/noise{n:02}.js"), "dispatch();\n"))
+        .collect();
+    let mut files: Vec<(&str, &str)> = far.iter().map(|(path, text)| (&**path, *text)).collect();
+    files.extend([
+        ("lib/core.js", "export function dispatch() {}\n"),
+        ("lib/sibling.js", "dispatch();\n"),
+        (
+            "z/importer.js",
+            "import { dispatch } from '../lib/core.js';\ndispatch();\n",
+        ),
+    ]);
+    let repo = TestRepo::build("ordered-uses", &files)?;
+    let mut wanted: Vec<String> = ["z/importer.js:1", "z/importer.js:2", "?lib/sibling.js:1"]
+        .map(str::to_owned)
+        .to_vec();
+    wanted.extend(far.iter().map(|(path, _)| format!("?{path}:1")));
+    let mut request = asked("dispatch");
+    request.limit = 7;
+    let mut paged = Vec::new();
+    for _ in 0..wanted.len() {
+        let page = found(&repo, &request)?;
+        assert!(listed(&page).len() <= 7, "{page:?}");
+        assert_eq!(page.imported_candidates, 1, "{page:?}");
+        paged.extend(listed(&page));
+        request.cursor = page.next_cursor;
+        request.cursor_lines = page.next_lines;
+        if page.next_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paged, wanted);
+    Ok(())
+}
 
 #[test]
 fn the_likeliest_files_are_read_first_when_time_is_short() -> TestResult {

@@ -77,6 +77,15 @@ impl<'c, 'a> Graph<'c, 'a> {
         }
     }
 
+    /// Take `edges` as all the calls of `nodes`.
+    pub fn know_callers(&mut self, nodes: &[Node], edges: Vec<Edge>) {
+        self.into
+            .extend(nodes.iter().map(|node| (*node, Vec::new())));
+        for edge in edges {
+            self.into.entry(edge.to).or_default().push(edge);
+        }
+    }
+
     pub fn expired(&self) -> bool {
         self.code.sources.expired()
     }
@@ -107,12 +116,7 @@ impl<'c, 'a> Graph<'c, 'a> {
                     return Ok(());
                 }
                 let found = self.code.callers_of(&unknown, &mut self.unclear)?;
-                for node in unknown {
-                    self.into.entry(node).or_default();
-                }
-                for edge in found {
-                    self.into.entry(edge.to).or_default().push(edge);
-                }
+                self.know_callers(&unknown, found);
             }
         }
         Ok(())

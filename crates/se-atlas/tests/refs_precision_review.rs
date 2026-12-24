@@ -7,14 +7,14 @@ mod support;
 
 use se_atlas::query::{
     Answer, Resolved, Target,
-    refs::{RefAccuracy, RefsRequest, refs},
+    refs::{RefAccuracy, refs},
     resolve,
 };
 use se_atlas::render;
 use se_atlas::search::{HitField, SearchRequest, search};
 use se_types::code::*;
 use std::time::Duration;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, refs_request};
 
 #[test]
 fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() -> TestResult {
@@ -73,8 +73,7 @@ fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() 
         Target::Symbol("text".into()),
         Target::Auto("crates/se-render/src/terminal.rs:3".into()),
     ] {
-        let Answer::Found(found) = refs(&reader, &repo.root, &RefsRequest::new(target.clone()))?
-        else {
+        let Answer::Found(found) = refs(&reader, &repo.root, &refs_request(target.clone()))? else {
             return Err(format!("{target:?} must resolve").into());
         };
         for group in &found.groups {
@@ -121,7 +120,7 @@ fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() 
     let Answer::Found(file_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("crates/se-render/src/terminal.rs:1".into())),
+        &refs_request(Target::Auto("crates/se-render/src/terminal.rs:1".into())),
     )?
     else {
         return Err("FILE:LINE on header comment must resolve to file".into());
@@ -142,7 +141,7 @@ fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() 
     let Answer::Found(py_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("emit".into())),
+        &refs_request(Target::Symbol("emit".into())),
     )?
     else {
         return Err("emit must resolve".into());
@@ -235,7 +234,7 @@ fn qualified_symbol_lookups_resolve_modules_types_and_multi_segment_paths() -> T
         let Answer::Found(found) = refs(
             &reader,
             &repo.root,
-            &RefsRequest::new(Target::Auto(query.into())),
+            &refs_request(Target::Auto(query.into())),
         )?
         else {
             return Err(format!("refs for {query} must resolve").into());
@@ -344,7 +343,7 @@ fn common_name_refs_ignore_local_vars_fields_and_prose() -> TestResult {
     let Answer::Found(found) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("terminal::text".into())),
+        &refs_request(Target::Auto("terminal::text".into())),
     )?
     else {
         return Err("terminal::text must resolve".into());
@@ -359,7 +358,7 @@ fn common_name_refs_ignore_local_vars_fields_and_prose() -> TestResult {
     assert_eq!(lines, [(8, ReferenceKind::Call)]);
 
     // ReferenceKind filter on RefsRequest.
-    let mut only_imports = RefsRequest::new(Target::Auto("terminal::text".into()));
+    let mut only_imports = refs_request(Target::Auto("terminal::text".into()));
     only_imports.kinds = vec![ReferenceKind::Import];
     let Answer::Found(imp_only) = refs(&reader, &repo.root, &only_imports)? else {
         return Err("filtered refs must resolve".into());
@@ -566,7 +565,7 @@ fn a_use_is_certain_only_where_the_name_itself_is_imported() -> TestResult {
     let uses = |target: &str,
                 sure: bool|
      -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
-        let request = RefsRequest::new(Target::Auto(target.into()));
+        let request = refs_request(Target::Auto(target.into()));
         let Answer::Found(found) = refs(&reader, &repo.root, &request)? else {
             return Err(format!("{target} must resolve").into());
         };
@@ -629,7 +628,7 @@ fn a_file_that_imports_a_namesake_is_no_possible_use_however_common_the_name() -
         ),
     ]);
     let repo = TestRepo::build("refs-common-namesake", &files)?;
-    let request = RefsRequest::new(Target::Auto("py/review.py:1".into()));
+    let request = refs_request(Target::Auto("py/review.py:1".into()));
     let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
         return Err("the class must resolve".into());
     };
@@ -668,7 +667,7 @@ fn an_import_by_name_beats_a_path_to_something_beside_a_namesake() -> TestResult
             ("src/c.rs", both.as_str()),
         ],
     )?;
-    let request = RefsRequest::new(Target::Auto("src/outline.rs:1".into()));
+    let request = refs_request(Target::Auto("src/outline.rs:1".into()));
     let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
         return Err("the struct must resolve".into());
     };

@@ -13,7 +13,7 @@ pub mod imports;
 pub(crate) mod js_ts;
 mod kind;
 pub(crate) mod lex;
-mod manifests;
+pub(crate) mod manifests;
 mod markup;
 mod members;
 mod outline;

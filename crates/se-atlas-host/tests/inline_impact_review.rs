@@ -62,11 +62,9 @@ fn symbol_impact_query(
         include_name_only,
         next: None,
         budget: QueryBudget {
-            max_results: 50,
-            max_bytes: 65_536,
             work,
-        }
-        .checked()?,
+            ..budget(50, 65_536)?
+        },
     })
 }
 
@@ -173,10 +171,9 @@ fn impact_wire_marks_incomplete_on_unreadable_source_cap_and_deadline() -> TestR
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
 
     // 1. Intra-file depth cap hit -> complete == false, frontier_count_complete == false, ResultLimit
-    let capped_ans = live.root()?.impact(
-        &symbol_impact_query("f0", false, Duration::from_millis(250))?,
-        &DenyAllRecords,
-    )?;
+    let capped_ans = live
+        .root()?
+        .impact(&symbol_impact_query("f0", false, ROOMY)?, &DenyAllRecords)?;
     let capped = present(capped_ans.data)?;
     assert!(
         !capped.complete,
@@ -214,10 +211,9 @@ fn impact_wire_marks_incomplete_on_unreadable_source_cap_and_deadline() -> TestR
     )?;
     wait_current(live_unreadable.root()?, SETTLE_TIMEOUT)?;
     std::fs::remove_file(live_unreadable.repo.join("src/lib.rs"))?;
-    let ans = live_unreadable.root()?.impact(
-        &symbol_impact_query("leaf", false, Duration::from_millis(250))?,
-        &DenyAllRecords,
-    )?;
+    let ans = live_unreadable
+        .root()?
+        .impact(&symbol_impact_query("leaf", false, ROOMY)?, &DenyAllRecords)?;
     if let se_types::Read::Present { value } = ans.data {
         assert!(
             !value.complete,
@@ -261,7 +257,7 @@ fn same_directory_js_comment_test_is_excluded_unless_include_name_only() -> Test
     let strict = present(
         live.root()?
             .impact(
-                &symbol_impact_query("targetWidget", false, Duration::from_millis(250))?,
+                &symbol_impact_query("targetWidget", false, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -284,7 +280,7 @@ fn same_directory_js_comment_test_is_excluded_unless_include_name_only() -> Test
     let with_name_only = present(
         live.root()?
             .impact(
-                &symbol_impact_query("targetWidget", true, Duration::from_millis(250))?,
+                &symbol_impact_query("targetWidget", true, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -299,7 +295,7 @@ fn same_directory_js_comment_test_is_excluded_unless_include_name_only() -> Test
     let go_strict = present(
         live.root()?
             .impact(
-                &symbol_impact_query("GoTarget", false, Duration::from_millis(250))?,
+                &symbol_impact_query("GoTarget", false, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -351,7 +347,7 @@ fn strict_impact_excludes_go_external_test_package_comment_only_and_filename_mat
     let js_strict = present(
         live.root()?
             .impact(
-                &symbol_impact_query("targetAlpha", false, Duration::from_millis(250))?,
+                &symbol_impact_query("targetAlpha", false, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -366,7 +362,7 @@ fn strict_impact_excludes_go_external_test_package_comment_only_and_filename_mat
     let js_loose = present(
         live.root()?
             .impact(
-                &symbol_impact_query("targetAlpha", true, Duration::from_millis(250))?,
+                &symbol_impact_query("targetAlpha", true, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -382,7 +378,7 @@ fn strict_impact_excludes_go_external_test_package_comment_only_and_filename_mat
     let go_strict = present(
         live.root()?
             .impact(
-                &symbol_impact_query("GoStrictTarget", false, Duration::from_millis(250))?,
+                &symbol_impact_query("GoStrictTarget", false, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -438,12 +434,7 @@ fn wire_refs_surfaces_nine_hop_reexport_truncation() -> TestResult {
         kinds: Vec::new(),
         include_name_only: false,
         next: None,
-        budget: QueryBudget {
-            max_results: 50,
-            max_bytes: 65_536,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(50, 65_536)?,
     };
     let ans = live.root()?.refs(&query)?;
     assert!(

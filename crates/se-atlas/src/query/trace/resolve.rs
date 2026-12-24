@@ -463,8 +463,10 @@ impl<'a> Code<'a> {
                 && qualifiers_match(&path, &def.path, &scope).is_some()
         });
         let named = source.grammar == Grammar::Rust && !self.unnamed_crate();
-        let library = path[0] == "std" || (named && self.foreign(source.id, &path)?);
+        let own = matches!(path[0], "std" | "core" | "alloc");
+        let library = own || (named && self.foreign(source.id, &path)?);
         Ok(match library && matching.is_empty() {
+            true if own => Reached::elsewhere(),
             true => Reached::outside(),
             false => self.nearest(&source.path, matching),
         })
@@ -508,11 +510,10 @@ impl<'a> Code<'a> {
         }
         let found = self.method_on(last, source.id, name)?;
         // A type nothing here declares or brings in is a library's.
-        let library = found.defs.is_empty() && self.types_named(last, source.id)?.is_empty();
-        Ok(match library {
-            true => Reached::outside(),
-            false => found,
-        })
+        if found.defs.is_empty() && self.types_named(last, source.id)?.is_empty() {
+            return self.method_of_foreign(last, name);
+        }
+        Ok(found)
     }
 
     /// The type a path in `file` names, and the file to look its name up in.

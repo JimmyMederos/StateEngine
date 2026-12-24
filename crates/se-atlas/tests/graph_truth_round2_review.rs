@@ -15,10 +15,10 @@ use se_atlas::index::extract::{
 use se_atlas::query::{
     Answer, Target,
     hooks::hooks,
-    impact::{CallerVia, ImpactRequest, impact_with_source},
-    refs::{RefAccuracy, RefsRequest, refs},
+    impact::{CallerVia, impact_with_source},
+    refs::{RefAccuracy, refs},
 };
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, impact_request, refs_request};
 
 #[test]
 fn js_wildcard_plus_named_alias_retains_both_and_scans_file_once() -> TestResult {
@@ -53,7 +53,7 @@ fn js_wildcard_plus_named_alias_retains_both_and_scans_file_once() -> TestResult
     let Answer::Found(alpha_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("alphaThing".into())),
+        &refs_request(Target::Auto("alphaThing".into())),
     )?
     else {
         return Err("alphaThing refs must resolve".into());
@@ -90,7 +90,7 @@ fn js_wildcard_plus_named_alias_retains_both_and_scans_file_once() -> TestResult
     let Answer::Found(beta_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("betaThing".into())),
+        &refs_request(Target::Auto("betaThing".into())),
     )?
     else {
         return Err("betaThing refs must resolve".into());
@@ -107,7 +107,7 @@ fn js_wildcard_plus_named_alias_retains_both_and_scans_file_once() -> TestResult
     let Answer::Found(alpha_imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Auto("alphaThing".into())),
+        &impact_request(Target::Auto("alphaThing".into())),
     )?
     else {
         return Err("alphaThing impact must resolve".into());
@@ -157,7 +157,7 @@ fn rust_wildcard_plus_named_alias_retains_both() -> TestResult {
     let Answer::Found(alpha_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("AlphaType".into())),
+        &refs_request(Target::Auto("AlphaType".into())),
     )?
     else {
         return Err("AlphaType refs must resolve".into());
@@ -174,7 +174,7 @@ fn rust_wildcard_plus_named_alias_retains_both() -> TestResult {
     let Answer::Found(beta_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("BetaType".into())),
+        &refs_request(Target::Auto("BetaType".into())),
     )?
     else {
         return Err("BetaType refs must resolve".into());
@@ -234,7 +234,7 @@ fn js_namespace_reexport_binds_only_namespace_not_unrestricted_wildcard() -> Tes
     let Answer::Found(found_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("secretOp".into())),
+        &refs_request(Target::Auto("secretOp".into())),
     )?
     else {
         return Err("secretOp refs must resolve".into());
@@ -267,7 +267,7 @@ fn js_namespace_reexport_binds_only_namespace_not_unrestricted_wildcard() -> Tes
     assert_eq!(accuracy_of("app/unrelated_ns.ts"), None);
 
     // m.ts -> barrel.ts -> rebarrel_right.ts -> app/right_chain.ts is a 3-edge chain.
-    let mut imp_req = ImpactRequest::new(Target::Auto("secretOp".into()));
+    let mut imp_req = impact_request(Target::Auto("secretOp".into()));
     imp_req.depth = 3;
     let Answer::Found(imp) = impact_with_source(&reader, Some(&repo.root), &imp_req)? else {
         return Err("secretOp impact must resolve".into());
@@ -331,7 +331,7 @@ fn js_named_default_declarations_traverse_default_as_alias_reexports() -> TestRe
     let Answer::Found(fn_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("defaultFn".into())),
+        &refs_request(Target::Auto("defaultFn".into())),
     )?
     else {
         return Err("defaultFn refs must resolve".into());
@@ -356,7 +356,7 @@ fn js_named_default_declarations_traverse_default_as_alias_reexports() -> TestRe
     let Answer::Found(cls_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("DefaultWidget".into())),
+        &refs_request(Target::Auto("DefaultWidget".into())),
     )?
     else {
         return Err("DefaultWidget refs must resolve".into());
@@ -398,7 +398,7 @@ fn nine_hop_reexport_chain_surfaces_truncation_in_refs_and_hooks() -> TestResult
     let Answer::Found(found_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("deepTarget".into())),
+        &refs_request(Target::Auto("deepTarget".into())),
     )?
     else {
         return Err("deepTarget refs must resolve".into());
@@ -658,7 +658,7 @@ const EXCLUDED_DEFAULT_CONSUMERS: &[&str] = &[
 #[test]
 fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs() -> TestResult {
     let repo = TestRepo::build("js-default-reexport-dirs", DEFAULT_REEXPORT_FILES)?;
-    let mut req = ImpactRequest::new(Target::Symbol("paint".into()));
+    let mut req = impact_request(Target::Symbol("paint".into()));
     req.include_name_only = false;
     let Answer::Found(impact) = impact_with_source(&repo.reader()?, Some(&repo.root), &req)? else {
         return Err("expected found impact".into());
@@ -678,7 +678,7 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
     let Answer::Found(found_refs) = refs(
         &repo.reader()?,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("paint".into())),
+        &refs_request(Target::Symbol("paint".into())),
     )?
     else {
         return Err("expected found refs".into());

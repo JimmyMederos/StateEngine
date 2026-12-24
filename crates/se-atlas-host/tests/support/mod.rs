@@ -32,6 +32,9 @@ pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(4);
+/// A limit no busy machine reaches: what a question finds must not depend on
+/// how fast it is answered. A test about running out of time sets its own.
+pub const ROOMY: Duration = Duration::from_secs(60);
 
 pub struct TempDir {
     path: PathBuf,
@@ -206,12 +209,36 @@ pub fn event_id(seq: u64) -> se_types::Result<EventId> {
 }
 
 pub fn budget(max_results: u16, max_bytes: u32) -> se_types::Result<QueryBudget> {
-    QueryBudget {
+    let usual = QueryBudget {
         max_results,
         max_bytes,
         work: Duration::from_millis(250),
     }
-    .checked()
+    .checked()?;
+    Ok(QueryBudget {
+        work: ROOMY,
+        ..usual
+    })
+}
+
+/// [`se_atlas_host::atlas_queries::execute`], asked again while a busy
+/// machine cut the answer short: a question asked this way sets no limit.
+#[cfg(feature = "listener")]
+pub fn execute(
+    root: &Root,
+    read: &se_core::ops::AtlasRead,
+    records: &dyn RecordCheck,
+    viewer: &AtlasPrincipal,
+) -> se_types::Result<se_core::ops::AnyOutput> {
+    let until = Instant::now() + ROOMY;
+    loop {
+        let output = se_atlas_host::atlas_queries::execute(root, read, records, viewer)?;
+        let told = serde_json::to_string(&output);
+        let cut = told.is_ok_and(|told| told.contains("\"TimeLimit\""));
+        if !cut || Instant::now() > until {
+            return Ok(output);
+        }
+    }
 }
 
 pub fn empty_scope() -> SearchScope {

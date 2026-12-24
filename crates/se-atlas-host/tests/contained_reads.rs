@@ -5,7 +5,7 @@
 mod support;
 
 use se_atlas_host::{
-    atlas_queries::{Surface, compact, execute},
+    atlas_queries::{Surface, compact},
     service::RecordCheck,
 };
 use se_core::ops::{AnyOutput, AtlasAsk, AtlasRead};

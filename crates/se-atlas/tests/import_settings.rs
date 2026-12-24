@@ -4,7 +4,7 @@
 mod support;
 
 use se_atlas::query::{Answer, Target, impact, refs};
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, impact_request, refs_request};
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -316,7 +316,7 @@ fn references_and_tests_reach_through_mapped_names() -> TestResult {
     )?;
     let reader = se_atlas::index::store::Reader::open(&repo.db)?;
     let target = Target::Auto("total".into());
-    let request = refs::RefsRequest::new(target.clone());
+    let request = refs_request(target.clone());
     let Answer::Found(found) = refs::refs(&reader, &repo.root, &request)? else {
         return Err("total must resolve".into());
     };
@@ -326,7 +326,7 @@ fn references_and_tests_reach_through_mapped_names() -> TestResult {
         .find(|group| group.path == "src/cart.ts");
     let cart = cart.ok_or("the renamed import is a reference")?;
     assert_eq!(cart.accuracy, refs::RefAccuracy::ImportedFile);
-    let request = impact::ImpactRequest::new(target);
+    let request = impact_request(target);
     let Answer::Found(found) = impact::impact_with_source(&reader, Some(&repo.root), &request)?
     else {
         return Err("total must resolve".into());

@@ -35,9 +35,10 @@ mod uses;
 mod walk;
 mod written;
 
+pub(crate) use calls::MANY;
 pub(crate) use site::commands;
 pub use source::Reads;
-pub(crate) use uses::{Used, followed, uses};
+pub(crate) use uses::{Used, followed, said, uses};
 
 use super::{
     Answer, SymbolRef, Target, TargetOf,
@@ -51,14 +52,18 @@ use crate::index::{
     store::Reader,
 };
 use crate::search::{Budget, hit_text};
-use calls::{Edge, Node};
+use calls::{Edge, Edges, Node, Use};
 use defs::Def;
 use resolve::Code;
 use se_types::code::{
-    RelativePath, Trace as Told, TraceCall, TraceEnd, TraceGap, TraceLooked, TracePlace, TraceRole,
-    TraceUnparsed, TraceWays,
+    ReferenceKind, RelativePath, Trace as Told, TraceCall, TraceEnd, TraceGap, TraceLooked,
+    TracePlace, TraceRole, TraceUnparsed, TraceWays,
 };
-use std::{collections::HashMap, rc::Rc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    time::Duration,
+};
 use walk::{Graph, Reach, Way};
 
 /// Callers or calls listed to this many hops unless asked otherwise.
@@ -91,6 +96,18 @@ pub struct Trace {
     /// The cap on functions visited was met.
     pub capped: bool,
     pub deadline_reached: bool,
+    pub own: OwnCalls,
+}
+
+/// What `refs` tells too when asked who calls one function.
+#[derive(Clone, Debug, Default)]
+pub struct OwnCalls {
+    /// Every file that may call it was read.
+    pub read: bool,
+    /// Its type, once every file naming that was read.
+    pub type_read: Option<String>,
+    /// Lines that say its name with nothing that settles whether they use it.
+    pub loose: usize,
 }
 
 /// Which end of the question a refusal is about.
@@ -124,9 +141,13 @@ struct Ends {
 
 pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) -> Result<Traced> {
     let budget = Budget::start(request.deadline);
+    // The callers of one function are what `refs` finds, in the same time.
+    let clock = Budget::start(request.deadline * 4 / 9);
+    let last = Budget::start(request.deadline * 5 / 9);
     let snapshot = reader.snapshot()?;
     let mut code = Code::new(&snapshot, root, &budget);
     let mut ends = [None, None];
+    let mut own = None;
     for (slot, which, target) in [(0, Which::From, &request.from), (1, Which::To, &request.to)] {
         let Some(target) = target else {
             continue;
@@ -145,10 +166,23 @@ pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) ->
                 followed: target.files().iter().all(|file| understood(&file.path)),
             });
         }
+        if which == Which::To && request.from.is_none() && followed(target.symbols()) {
+            code.sources.go_on(&clock);
+            let places = code.places(&found.nodes, target.symbols(), &last)?;
+            own = Some(own_calls(&code, &places));
+            code.sources.go_on(&budget);
+            code.holders.clear();
+        }
         ends[slot] = Some(found);
     }
-    let mut graph = Graph::new(&mut code);
     let mut told = Told::default();
+    let mut graph = Graph::new(&mut code);
+    let own = own.zip(ends[1].as_ref()).map(|((edges, own), to)| {
+        graph.know_callers(&to.nodes, edges);
+        graph.unclear.untied = Some(0);
+        told.own_read = Some(own.read);
+        own
+    });
     let capped = match ends {
         [Some(from), Some(to)] => between(&mut graph, from, to, &mut told)?,
         [Some(from), None] => around(&mut graph, Way::Calls, from, request.depth, &mut told)?,
@@ -169,10 +203,32 @@ pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) ->
     Ok(Traced::Found(Box::new(Trace {
         told,
         reads,
+        deadline_reached: budget.expired() || graph.code.near.late,
         unfollowed: graph.code.unfollowed.take(),
         capped,
-        deadline_reached: budget.expired(),
+        own: own.unwrap_or_default(),
     })))
+}
+
+/// The calls of the one function asked about, as `refs` finds them.
+fn own_calls(code: &Code<'_>, places: &[(uses::Rank, Use)]) -> (Vec<Edge>, OwnCalls) {
+    let mut edges = Edges::default();
+    let (mut seen, mut loose) = (HashSet::new(), 0);
+    for (rank, used) in places {
+        loose += usize::from(seen.insert((used.file, used.line)) && rank.0);
+        let imports = matches!(used.kind, ReferenceKind::Import | ReferenceKind::Export);
+        if !used.weak && !imports {
+            edges.add_use(used);
+        }
+    }
+    let reads = code.sources.reads;
+    let unread = reads.unread + reads.unreadable + reads.refused + reads.partly;
+    let own = OwnCalls {
+        read: !code.near.late && !code.cut && unread == 0,
+        type_read: code.type_read(),
+        loose,
+    };
+    (edges.into_vec(), own)
 }
 
 fn relative(path: &str) -> Result<RelativePath> {

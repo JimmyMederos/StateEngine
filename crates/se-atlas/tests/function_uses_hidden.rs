@@ -6,8 +6,7 @@ use se_atlas::query::{
     Answer, Target,
     refs::{RefAccuracy, RefsRequest, refs},
 };
-use std::time::Duration;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, refs_request};
 
 /// A project, and for each function its uses: `?` for one that is not certain.
 type Case = (
@@ -41,17 +40,17 @@ const CASES: &[Case] = &[
         &[
             (
                 "sub_frm",
-                &["?backend/app/main.py:1", "?backend/app/main.py:3"],
+                &["backend/app/main.py:1", "backend/app/main.py:3"],
             ),
-            ("sub_mod", &["?backend/app/main.py:4"]),
+            ("sub_mod", &["backend/app/main.py:4"]),
             (
                 "deep_frm",
                 &[
-                    "?services/api/tests/test_core.py:1",
-                    "?services/api/tests/test_core.py:4",
+                    "services/api/tests/test_core.py:1",
+                    "services/api/tests/test_core.py:4",
                 ],
             ),
-            ("deep_mod", &["?services/api/tests/test_core.py:5"]),
+            ("deep_mod", &["services/api/tests/test_core.py:5"]),
         ],
     ),
     (
@@ -80,10 +79,10 @@ const CASES: &[Case] = &[
             ),
         ],
         &[
-            ("inline", &["?crates/user/src/lib.rs:2"]),
+            ("inline", &["crates/user/src/lib.rs:2"]),
             ("by_macro", &["?crates/core/src/lib.rs:3"]),
-            ("made", &["?crates/user/src/lib.rs:3"]),
-            ("method", &["?crates/user/src/lib.rs:4"]),
+            ("made", &["crates/user/src/lib.rs:3"]),
+            ("method", &["crates/user/src/lib.rs:4"]),
         ],
     ),
     (
@@ -103,7 +102,7 @@ const CASES: &[Case] = &[
         &[
             ("on_text", &["?src/uses.rs:3"]),
             ("on_list", &["?src/uses.rs:4"]),
-            ("lent", &["src/uses.rs:1", "?src/uses.rs:5"]),
+            ("lent", &["src/uses.rs:1", "src/uses.rs:5"]),
             ("picked", &["src/uses.rs:1", "?src/uses.rs:6"]),
             ("Backend::begin", &["?src/uses.rs:7"]),
         ],
@@ -137,11 +136,11 @@ const CASES: &[Case] = &[
         &[
             (
                 "app/kotlin/com/ex/util/Text.kt",
-                "package com.ex.util\n\nfun shorten(s: String) = s\nfun String.slugify() = this\n",
+                "package com.ex.util\n\nfun shorten(s: String) = s\nfun String.slugify() = this\nclass Repo {\n    companion object { fun create() = Repo() }\n}\n",
             ),
             (
                 "app/kotlin/com/ex/ui/Main.kt",
-                "package com.ex.ui\n\nimport com.ex.util.shorten\nimport com.ex.util.slugify\n\nfun show() = shorten(\"abc\").slugify() + \"x\".slugify()\n",
+                "package com.ex.ui\n\nimport com.ex.util.shorten\nimport com.ex.util.slugify\nimport com.ex.util.Repo\nfun show() = shorten(\"abc\").slugify() + \"x\".slugify()\nfun made() = Repo.create()\n",
             ),
             (
                 "svc/com/ex/Checks.java",
@@ -170,12 +169,13 @@ const CASES: &[Case] = &[
             (
                 "shorten",
                 &[
-                    "?app/kotlin/com/ex/ui/Main.kt:3",
-                    "?app/kotlin/com/ex/ui/Main.kt:6",
+                    "app/kotlin/com/ex/ui/Main.kt:3",
+                    "app/kotlin/com/ex/ui/Main.kt:6",
                 ],
             ),
             ("slugify", &["?app/kotlin/com/ex/ui/Main.kt:6"]),
-            ("requireSet", &["?svc/com/ex/api/Api.java:7"]),
+            ("create", &["?app/kotlin/com/ex/ui/Main.kt:7"]),
+            ("requireSet", &["svc/com/ex/api/Api.java:7"]),
             ("Trimmed", &["?cs/Page.cs:6"]),
             ("Plain", &["?cs/Page.cs:6"]),
             ("Dotted", &["?go/b/b.go:6"]),
@@ -195,11 +195,11 @@ const CASES: &[Case] = &[
         ],
         &[
             ("showToast", &["src/page.ts:1", "?src/page.ts:2"]),
-            ("chosen", &["src/page.ts:1", "?src/page.ts:3"]),
-            ("sealed", &["src/page.ts:1", "?src/page.ts:4"]),
+            ("chosen", &["src/page.ts:1", "src/page.ts:3"]),
+            ("sealed", &["src/page.ts:1", "src/page.ts:4"]),
             ("#priv", &["?src/page.ts:7"]),
             ("makeOld", &["src/page.ts:1", "?src/page.ts:9"]),
-            ("given", &["src/page.ts:1", "?src/page.ts:11"]),
+            ("given", &["src/page.ts:1", "src/page.ts:11"]),
         ],
     ),
 ];
@@ -212,8 +212,7 @@ fn what_nothing_ties_to_a_function_is_listed_or_counted() -> TestResult {
         for (target, wanted) in *targets {
             let request = RefsRequest {
                 limit: 500,
-                deadline: Duration::from_secs(30),
-                ..RefsRequest::new(Target::Auto((*target).to_owned()))
+                ..refs_request(Target::Auto((*target).to_owned()))
             };
             let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
                 return Err(format!("{label}: {target} must resolve").into());
@@ -225,7 +224,6 @@ fn what_nothing_ties_to_a_function_is_listed_or_counted() -> TestResult {
                     listed.push((format!("{}:{}", group.path, line.line), sure));
                 }
             }
-            let counted = found.untied.unwrap_or(0);
             let mut missing = Vec::new();
             for want in *wanted {
                 let place = want.trim_start_matches('?');
@@ -234,13 +232,65 @@ fn what_nothing_ties_to_a_function_is_listed_or_counted() -> TestResult {
                     _ => missing.push(*want),
                 }
             }
-            // One left out for others that are certain is still counted.
-            let hidden = missing.iter().filter(|want| want.starts_with('?')).count();
-            if hidden < missing.len() || hidden > counted {
+            if !missing.is_empty() {
                 wrong.push(format!("{label} {target}: {missing:?} of {listed:?}"));
             }
+            let loose = listed.iter().filter(|(_, sure)| !sure).count();
+            assert_eq!(found.loose, loose, "{label} {target}");
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// What a framework finds by its name is told of beside "no uses".
+#[test]
+fn a_name_in_strings_templates_and_parameters_is_counted() -> TestResult {
+    let repo = TestRepo::build(
+        "said-names",
+        &[
+            (
+                "app/views.py",
+                "def shown_by_name():\n    return 1\ndef fixture_value():\n    return 1\ndef in_template():\n    return 1\ndef told_of():\n    return 1\n",
+            ),
+            (
+                "app/urls.py",
+                "# shown_by_name is served here\nURLS = [\"app.views.shown_by_name\"]\n",
+            ),
+            (
+                "pyproject.toml",
+                "[tool]\nrun = \"app.views:shown_by_name\"\n",
+            ),
+            (
+                "tests/test_app.py",
+                "def test_one(fixture_value):\n    assert fixture_value\n",
+            ),
+            ("app/page.html", "<p>{{ user.in_template }}</p>\n"),
+            ("README.md", "`told_of` is not used.\n"),
+            (
+                "web/list.php",
+                "<?php\nfunction php_cb($x) { return $x; }\n$b = array_map('php_cb', $a);\nusort($a, \"php_cb\");\n",
+            ),
+            (
+                "app/loose.py",
+                "class Loose:\n    def dyn_attr(self):\n        return 1\n    def run(self):\n        return getattr(self, \"dyn_attr\")()\n",
+            ),
+        ],
+    )?;
+    for (target, lines) in [
+        ("shown_by_name", 2),
+        ("fixture_value", 1),
+        ("in_template", 1),
+        ("told_of", 0),
+        ("php_cb", 2),
+        ("dyn_attr", 1),
+    ] {
+        let request = refs_request(Target::Auto(target.to_owned()));
+        let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
+            return Err(format!("{target} must resolve").into());
+        };
+        assert!(found.groups.is_empty(), "{target}: {found:?}");
+        assert_eq!(found.said, lines, "{target}");
+    }
     Ok(())
 }

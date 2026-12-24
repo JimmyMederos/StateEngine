@@ -2,10 +2,10 @@
 //! one function to another as numbered steps. Each line is a place to open,
 //! the function there and the code that makes the call.
 use super::{
-    escape, footer,
+    Caveat, escape, footer,
     inspect::Surface,
     pages::{Fit, available, fewest_dropped, finish},
-    unfollowed,
+    said_above, unfollowed,
 };
 use crate::{
     errors::AtlasResult,
@@ -32,7 +32,8 @@ pub fn trace(answer: &Answer<Read<Trace>>, max: usize, surface: Surface) -> Atla
         let shown = Shown {
             value,
             told: !unfollowed(&answer.index),
-            so_far: so_far(&answer.index.coverage.reasons, value),
+            so_far: so_far(&answer.index.coverage, value),
+            coverage: &answer.index.coverage,
             calls: value.calls.get(..value.calls.len() - cut).unwrap_or(&[]),
             surface,
         };
@@ -53,11 +54,15 @@ pub fn trace(answer: &Answer<Read<Trace>>, max: usize, surface: Surface) -> Atla
         true => 0,
         false => fewest_dropped(total, |cut| text(cut).len() <= room),
     };
-    finish(text(cut), &answer.index, true, None, fit)
+    let index = match value.own_read {
+        Some(_) => &said_above(&answer.index),
+        None => &answer.index,
+    };
+    finish(text(cut), index, true, None, fit)
 }
 
 /// What ends a "none found" that is only so far.
-fn so_far(reasons: &[CoverageReason], value: &Trace) -> &'static str {
+fn so_far(coverage: &Coverage, value: &Trace) -> &'static str {
     let unread = |reason: &CoverageReason| {
         matches!(
             reason,
@@ -67,13 +72,16 @@ fn so_far(reasons: &[CoverageReason], value: &Trace) -> &'static str {
                 | CoverageReason::SourceBytesLimit
         )
     };
-    if reasons.iter().any(unread) {
+    if value.own_read == Some(false) {
+        // The line that follows says why.
+        " so far"
+    } else if coverage.reasons.iter().any(unread) {
         " so far: not every file was read"
-    } else if reasons.contains(&CoverageReason::StaleSnapshot) {
+    } else if coverage.reasons.contains(&CoverageReason::StaleSnapshot) {
         " so far: the latest edits are not indexed yet"
     } else if value.unparsed.is_some() {
         " so far: not every file that holds the name is understood"
-    } else if value.unclear_uses > 0 {
+    } else if value.unclear_uses > 0 || coverage.untied_lines.is_some() {
         " for certain"
     } else {
         ""
@@ -87,6 +95,7 @@ struct Shown<'a> {
     told: bool,
     /// Why finding nothing does not mean there is nothing, when it does not.
     so_far: &'static str,
+    coverage: &'a Coverage,
     calls: &'a [TraceCall],
     surface: Surface,
 }
@@ -424,7 +433,8 @@ impl<'a> Shown<'a> {
     /// What the answer leaves out, each only when there is some.
     fn limits(&self, out: &mut String, cut: u64) {
         let value = self.value;
-        if self.calls.iter().any(|call| !call.certain) {
+        let unsure = self.calls.iter().any(|call| !call.certain);
+        if unsure && value.own_read.is_none() {
             out.push_str("? = maybe: the name fits, the receiver's type is not proven\n");
         }
         if !self.told && !out.contains(UNFOLLOWED) {
@@ -463,7 +473,15 @@ impl<'a> Shown<'a> {
                 ),
             };
         }
-        if value.unclear_uses > 0 {
+        if let Some(read) = value.own_read {
+            let coverage = self.coverage;
+            let left = value.unclear_uses > 0 || !coverage.reasons.is_empty();
+            let further = read && left && !self.calls.is_empty();
+            let further = further.then_some("callers further up may be missing");
+            let unsure = unsure.then_some("? = maybe");
+            let further: Vec<&str> = unsure.into_iter().chain(further).collect();
+            out.push_str(&Caveat { read, coverage }.line(&further));
+        } else if value.unclear_uses > 0 {
             let _ = match value.unclear_uses {
                 1 => writeln!(out, "left out: 1 place says the name, not tied to it"),
                 places => writeln!(
