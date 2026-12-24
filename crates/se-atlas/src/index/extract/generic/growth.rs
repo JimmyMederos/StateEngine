@@ -45,7 +45,8 @@ const TOO_MUCH: f64 = 3.0;
 /// clears a case, and only a reader slow in all of them fails.
 const ROUNDS: usize = 6;
 /// Texts that once took from 8 to 88 seconds, and the lengths they are held to
-/// now: starting over may add half of what a byte is due.
+/// now. A byte that is read again and again costs 16 times as much there. One
+/// that is not costs up to half more, and twice as much on a busy machine.
 const ONCE_SLOW: [(&str, &str); 4] = [
     ("a.rb", "  list <<ITEM\n"),
     ("a.ts", "=/["),
@@ -53,7 +54,7 @@ const ONCE_SLOW: [(&str, &str); 4] = [
     ("a.nix", "a = b\n"),
 ];
 const LESS: &str = "<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n";
-const ONCE: (usize, usize, f64) = (1 << 14, 1 << 18, 1.5);
+const ONCE: (usize, usize, f64) = (1 << 14, 1 << 18, TOO_MUCH);
 /// Cases one test reports. A slow reader shows in many.
 const ENOUGH: usize = 5;
 

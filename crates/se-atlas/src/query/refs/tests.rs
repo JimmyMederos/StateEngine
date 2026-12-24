@@ -126,7 +126,10 @@ fn a_name_in_strings_is_found_among_many_files_or_said_to_be_cut_short() -> Test
     let snapshot = reader.snapshot()?;
     let spent = Budget::start(Duration::ZERO);
     let told = trace::Certain::default();
-    let cut = trace::by_name(&snapshot, &repo.root, &found.definitions, &told, &spent)?;
+    let Ok(target) = Answer::<()>::unresolved(resolve_in(&snapshot, &request.target)?) else {
+        return Err("OPTIONS must resolve".into());
+    };
+    let cut = trace::by_name(&snapshot, &repo.root, &target, &told, &spent)?;
     assert_eq!((cut.said.count.left, cut.late), (0, true));
     Ok(())
 }

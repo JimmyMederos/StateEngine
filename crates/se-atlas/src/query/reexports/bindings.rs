@@ -5,6 +5,7 @@ use crate::index::{
         SymbolKind,
         declared::{display_name, file_module_segments, norm_segment},
         go,
+        imports::python::submodule,
         reexport::{ReexportSpec, is_rust_module_reexport, rust_module_stem},
         tokens,
     },
@@ -175,7 +176,8 @@ pub(super) enum ExportedBinding {
 
 pub(super) struct EdgeBindings<'a> {
     spec: ReexportSpec,
-    rust_mod: Option<&'a str>,
+    /// What an import takes the file itself by, as a module.
+    module: Option<&'a str>,
     go_pkg: Option<&'a str>,
     is_reexport: bool,
     rust_reexport_mod: bool,
@@ -190,16 +192,17 @@ impl<'a> EdgeBindings<'a> {
         raw_names: Option<&str>,
     ) -> Self {
         let spec = ReexportSpec::decode(is_reexport, raw_names);
-        let rust_mod = rust_module_stem(current_path).filter(|stem| {
+        let rust = rust_module_stem(current_path).filter(|stem| {
             let suffix = format!("::{stem}");
             let doubled = format!("::{stem}::{stem}");
             spelling.ends_with(&suffix) && !spelling.ends_with(&doubled)
         });
+        let module = rust.or_else(|| submodule(current_path, spelling));
         let rust_reexport_mod =
             is_reexport && is_rust_module_reexport(current_path, spelling, &spec.bindings);
         Self {
             spec,
-            rust_mod,
+            module,
             go_pkg,
             is_reexport,
             rust_reexport_mod,
@@ -207,7 +210,7 @@ impl<'a> EdgeBindings<'a> {
     }
 
     fn local_names<'s>(&'s self, source: &'s str, include_ns_passthrough: bool) -> Vec<&'s str> {
-        let (mut out, mut renamed, mut kept_direct, mut has_rust_mod) =
+        let (mut out, mut renamed, mut kept_direct, mut has_module) =
             (Vec::new(), false, false, false);
         let push_unique = |out: &mut Vec<&'s str>, name: &'s str| {
             if !out.contains(&name) {
@@ -215,8 +218,8 @@ impl<'a> EdgeBindings<'a> {
             }
         };
         for (src, local) in &self.spec.import_aliases {
-            if self.rust_mod == Some(src.as_str()) {
-                has_rust_mod = true;
+            if self.module == Some(src.as_str()) {
+                has_module = true;
             } else if src == source {
                 if local == source {
                     kept_direct = true;
@@ -229,7 +232,7 @@ impl<'a> EdgeBindings<'a> {
         if kept_direct
             || (self.spec.import_wildcard && !renamed)
             || (include_ns_passthrough
-                && (has_rust_mod
+                && (has_module
                     || !self.spec.import_namespaces.is_empty()
                     || self.spec.import_pkg_default.is_present()))
         {
@@ -269,7 +272,7 @@ impl EdgeBindings<'_> {
                     .map(SymbolMatch::direct)
                     .collect();
                 for (src, local) in &self.spec.import_aliases {
-                    if self.rust_mod == Some(src.as_str()) {
+                    if self.module == Some(src.as_str()) {
                         out.push(SymbolMatch::namespace_member(local.clone(), name.clone()));
                     }
                 }

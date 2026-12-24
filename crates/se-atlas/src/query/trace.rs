@@ -37,7 +37,7 @@ mod walk;
 mod written;
 
 pub use said::SaidLines;
-pub(crate) use said::Told as Certain;
+pub(crate) use said::{Told as Certain, vue_tag};
 pub(crate) use site::commands;
 pub use source::Reads;
 pub(crate) use uses::{Used, Uses, by_name, followed, uses};
