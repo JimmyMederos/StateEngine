@@ -13,7 +13,7 @@ use se_atlas::errors::AtlasResult;
 use se_store::Scope;
 use se_store::{Actor, Admission, Snapshot};
 #[cfg(feature = "listener")]
-use se_types::{ProjectId, Read};
+use se_types::{NativePath, ProjectId, Read};
 use se_types::{SeError, code::*};
 
 #[cfg(feature = "listener")]
@@ -120,10 +120,17 @@ pub fn owner_read<R: Snapshot>(
     request: &se_core::ops::AtlasRead,
     read: &mut R,
     admission: &Admission,
-    _now_unix_ms: i64,
+    folder: Option<&NativePath>,
 ) -> AtlasResult<se_core::ops::AnyOutput> {
-    let answer = || answer_admitted(owner, ticket, request, read, admission);
-    contained(&asked::asked(request), answer, |_| ())
+    let mut about = None;
+    let answer = || answer_admitted(owner, ticket, request, read, admission, folder, &mut about);
+    let answered = contained(&asked::asked(request), answer, |_| ());
+    let Some(about) = about else {
+        return answered;
+    };
+    let mut output = answered.map_err(|error| error.advise(&about))?;
+    note(&mut output, CoverageReason::OtherFolder);
+    within_budget(request.options(), output.with_elsewhere(about))
 }
 
 #[cfg(feature = "listener")]
@@ -133,6 +140,8 @@ fn answer_admitted<R: Snapshot>(
     request: &se_core::ops::AtlasRead,
     read: &mut R,
     admission: &Admission,
+    folder: Option<&NativePath>,
+    about: &mut Option<String>,
 ) -> AtlasResult<se_core::ops::AnyOutput> {
     let Scope::Project(project) = &admission.scope else {
         return Err(SeError::invalid(
@@ -140,14 +149,16 @@ fn answer_admitted<R: Snapshot>(
             "one admitted registered project",
         ));
     };
+    request_project(owner, read, project, None)?;
     // An agent working in its own worktree means that one, not the project's
-    // checkout, unless it names a root.
+    // checkout, unless it names a root; any other question means its folder.
     let root = match &request.options().root {
         Some(root) => Some(root.clone()),
         None => own_root(owner, read, project, agent(admission))?,
     };
+    let (root, elsewhere) = owner.place(project, root.as_ref(), folder)?;
+    *about = elsewhere;
     let root = root.as_ref();
-    request_project(owner, read, project, root)?;
     let summary = owner.summary(project, root)?;
     if &summary.project != project || root.is_some_and(|root| root != &summary.root) {
         return Err(SeError::invalid(

@@ -74,7 +74,6 @@ impl EmbeddedHost {
         let scope = binding::session_scope(session)?;
         let checked = scope.clone();
         let revision = session.binding_revision;
-        let now = super::super::start::now_unix_micros()? / 1000;
         let blocking = &router.execution.blocking;
         let turn = long_read::turn(blocking, operation.is_long_read(), &deadline).await?;
         let (_waiting, turn) = turn.unzip();
@@ -95,7 +94,7 @@ impl EmbeddedHost {
                         &request,
                         cx.read,
                         &checked.admission,
-                        now,
+                        None,
                     )
                 }),
                 _ => Err(invalid("the registered read-only Atlas execution plan")),

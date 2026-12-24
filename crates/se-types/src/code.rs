@@ -226,6 +226,8 @@ pub enum CoverageReason {
     BaselineReset,
     BulkChange,
     RetentionGap,
+    /// The question came from a folder this index does not hold.
+    OtherFolder,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -386,6 +388,7 @@ impl IndexSummary {
             && c.stale_files == 0
             && c.failed_files == 0
             && c.deferred_files == 0
+            && !c.reasons.contains(&CoverageReason::OtherFolder)
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]

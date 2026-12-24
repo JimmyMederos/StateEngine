@@ -31,6 +31,18 @@ pub struct HostedCall {
     /// remaining selectors are applied in the planning snapshot itself.
     pub selections: Option<CliSelections>,
 }
+impl HostedCall {
+    /// The root an Atlas question is about, when not `project`'s saved one.
+    pub(super) fn asked_root(
+        &self,
+        atlas: &crate::atlas_runtime::read_port::AtlasOwnerPort,
+        project: &se_types::ProjectId,
+        named: Option<&se_types::code::RootId>,
+    ) -> Option<se_types::code::RootId> {
+        let folder = self.selections.as_ref().and_then(|s| s.folder.as_ref());
+        atlas.place(project, named, folder).ok()?.0
+    }
+}
 #[derive(Clone)]
 pub struct ExecutionContext {
     pub atlas: Arc<crate::atlas_runtime::read_port::AtlasOwnerPort>,

@@ -108,6 +108,10 @@ pub fn run(
             &mut dispatch,
         );
     }
+    // A named project is meant itself, wherever the command runs.
+    if context.project.is_none() && operation.atlas_options().is_some() {
+        context.selections.folder = se_types::NativePath::from_local(context.cwd.clone()).ok();
+    }
     let pending_send = remote::PendingSend::before(&context, &operation, json, &mut stderr)?;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if matches!(&operation, AnyOp::RuntimeUp(input) if input.foreground) {

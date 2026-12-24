@@ -14,6 +14,11 @@ macro_rules! output_types {
                 match &mut self { $( $( #[$cfg] )* Self::$variant(value)=>value.maintenance_pending=pending, )+ }
                 self
             }
+            pub fn elsewhere(&self) -> Option<&str> { match self { $( $( #[$cfg] )* Self::$variant(value)=>value.elsewhere.as_deref(), )+ } }
+            pub fn with_elsewhere(mut self, about: String) -> Self {
+                match &mut self { $( $( #[$cfg] )* Self::$variant(value)=>value.elsewhere=Some(about), )+ }
+                self
+            }
             pub fn human_kind(&self) -> HumanKind { match self { $( $( #[$cfg] )* Self::$variant(_)=><$input>::META.human, )+ } }
             /// Called by the host with this request's store measurements. Direct
             /// output constructors leave diagnostics absent.

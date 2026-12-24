@@ -311,6 +311,10 @@ fn gather_candidates<S: Snapshot>(
 ) -> Result<(Vec<Candidate>, Vec<ProjectChoice>, usize)> {
     let mut candidates = Vec::new();
     let mut choices = Vec::new();
+    // Only a question about code follows a Git worktree to its project.
+    let linked = ancestry_cwd
+        .filter(|_| op.atlas_options().is_some())
+        .and_then(se_repository::linked);
     for record in inventory_at(snapshot, None)? {
         let Some((id, name, roots)) = active_project(&record.current.body) else {
             return Err(scope::unreadable(
@@ -327,7 +331,7 @@ fn gather_candidates<S: Snapshot>(
                 None => "no registered root".into(),
             },
         });
-        let depth = candidate_depth(requested, id, name, roots, ancestry_cwd)?;
+        let depth = candidate_depth(requested, id, name, roots, ancestry_cwd, linked.as_ref())?;
         if let Some(depth) = depth {
             candidates.push((depth, id.clone()));
         }
@@ -360,6 +364,7 @@ fn candidate_depth(
     name: &str,
     roots: &[Root],
     ancestry_cwd: Option<&std::path::Path>,
+    linked: Option<&(std::path::PathBuf, std::path::PathBuf)>,
 ) -> Result<Option<usize>> {
     if let Some(selector) = requested {
         return Ok(if selector == name || selector == id.to_string() {
@@ -383,9 +388,7 @@ fn candidate_depth(
                 ));
             }
         };
-        if ancestry_cwd.starts_with(&root) {
-            nearest = Some(nearest.unwrap_or(0).max(root.components().count()));
-        }
+        nearest = nearest.max(se_repository::nearness(&root, ancestry_cwd, linked));
     }
     Ok(nearest)
 }
