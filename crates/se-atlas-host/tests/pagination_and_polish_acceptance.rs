@@ -58,12 +58,7 @@ fn refs_query(
         kinds: Vec::new(),
         include_name_only: false,
         next,
-        budget: QueryBudget {
-            max_results,
-            max_bytes,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(max_results, max_bytes)?,
     })
 }
 
@@ -93,12 +88,7 @@ fn changes_query_with_bytes(
             languages: Vec::new(),
         },
         next,
-        budget: QueryBudget {
-            max_results,
-            max_bytes,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(max_results, max_bytes)?,
     })
 }
 
@@ -116,12 +106,7 @@ fn scoped_changes_query(
             languages: Vec::new(),
         },
         next,
-        budget: QueryBudget {
-            max_results,
-            max_bytes,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(max_results, max_bytes)?,
     })
 }
 
@@ -512,12 +497,7 @@ fn outline_byte_budget_trims_symbols() -> TestResult {
     let tight_q = OutlineQuery {
         path: RelativePath::new("src/big.js")?,
         next: None,
-        budget: QueryBudget {
-            max_results: 200,
-            max_bytes: tight,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(200, tight)?,
     };
     let tight_ans = live.root()?.outline(&tight_q, &DenyAllRecords)?;
     let tight_json = serde_json::to_vec(&tight_ans)?;
@@ -545,12 +525,7 @@ fn outline_byte_budget_trims_symbols() -> TestResult {
     let tiny_q = OutlineQuery {
         path: RelativePath::new("src/big.js")?,
         next: None,
-        budget: QueryBudget {
-            max_results: 200,
-            max_bytes: 64,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(200, 64)?,
     };
     match live.root()?.outline(&tiny_q, &DenyAllRecords) {
         Err(SeError { body, .. }) if matches!(body.detail(), Detail::AtlasResourceBudget(_)) => {}
@@ -704,12 +679,7 @@ fn start_signal_root() -> Result<LiveRoot, Box<dyn std::error::Error>> {
 }
 
 fn signal_query(max_results: u16, next: Option<AtlasCursor>) -> se_types::Result<FindQuery> {
-    let budget = QueryBudget {
-        max_results,
-        max_bytes: 65_536,
-        work: Duration::from_millis(250),
-    }
-    .checked()?;
+    let budget = budget(max_results, 65_536)?;
     find_query(SearchKind::All, "frobnicate", budget, next)
 }
 

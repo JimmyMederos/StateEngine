@@ -31,7 +31,7 @@ pub(crate) fn trace(
         from: end(&query.from)?,
         to: end(&query.to)?,
         depth: u32::from(query.depth),
-        deadline: DEFAULT_DEADLINE,
+        deadline: DEFAULT_DEADLINE.max(query.budget.work),
     };
     let found = shared.with_reader(|reader| {
         engine::trace(reader, &source, &request).map_err(|e| index_error(&e))

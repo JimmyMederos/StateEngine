@@ -10,14 +10,15 @@ use se_atlas::index::{
 use se_atlas::query::{
     Answer, Resolved, Target,
     hooks::hooks,
-    impact::{CallerVia, ImpactRequest, MAX_CALLERS, MAX_CHANGES, MAX_RECORDS, MAX_TESTS, impact},
+    impact::{CallerVia, MAX_CALLERS, MAX_CHANGES, MAX_RECORDS, MAX_TESTS, impact},
     outline::{OutlineRequest, outline},
-    refs::{MAX_SCAN_FILES, RefAccuracy, RefsRequest, refs},
+    refs::{MAX_SCAN_FILES, RefAccuracy, refs},
     resolve,
 };
 use std::{fs, time::Duration};
 use support::{
-    RecordSeed, TempDir, TestRepo, TestResult, TouchSeed, seed_mention, seed_record, seed_touch,
+    RecordSeed, TempDir, TestRepo, TestResult, TouchSeed, impact_request, refs_request,
+    seed_mention, seed_record, seed_touch,
 };
 
 #[test]
@@ -72,12 +73,12 @@ fn target_normalization_policy_refusal_and_allowed_sources() -> TestResult {
             refs(
                 &reader,
                 &repo.root,
-                &RefsRequest::new(Target::Auto(denied.into()))
+                &refs_request(Target::Auto(denied.into()))
             )?,
             Answer::Refused { .. }
         ));
         assert!(matches!(
-            impact(&reader, &ImpactRequest::new(Target::Auto(denied.into())))?,
+            impact(&reader, &impact_request(Target::Auto(denied.into())))?,
             Answer::Refused { .. }
         ));
         assert!(matches!(
@@ -264,7 +265,7 @@ fn display_name_preserves_declared_casing_across_outline_target_and_refs() -> Te
         let Answer::Found(found_refs) = refs(
             &reader,
             &repo.root,
-            &RefsRequest::new(Target::Symbol(query.into())),
+            &refs_request(Target::Symbol(query.into())),
         )?
         else {
             return Err(format!("refs for {query} must resolve").into());
@@ -370,7 +371,7 @@ fn refs_phase_ordering_and_hyphenated_crate_matching() -> TestResult {
     let Answer::Found(p1) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("Dispatch".into())),
+        &refs_request(Target::Symbol("Dispatch".into())),
     )?
     else {
         return Err("Dispatch must resolve".into());
@@ -388,7 +389,7 @@ fn refs_phase_ordering_and_hyphenated_crate_matching() -> TestResult {
             .all(|g| g.accuracy == RefAccuracy::NameOnly)
     );
 
-    let mut req2 = RefsRequest::new(Target::Symbol("Dispatch".into()));
+    let mut req2 = refs_request(Target::Symbol("Dispatch".into()));
     req2.cursor = p1.next_cursor;
     let Answer::Found(p2) = refs(&reader, &repo.root, &req2)? else {
         return Err("page 2 must resolve".into());
@@ -404,7 +405,7 @@ fn refs_phase_ordering_and_hyphenated_crate_matching() -> TestResult {
     let Answer::Found(crate_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::File("crates/foo-bar/src/lib.rs".into())),
+        &refs_request(Target::File("crates/foo-bar/src/lib.rs".into())),
     )?
     else {
         return Err("hyphenated crate must resolve".into());
@@ -447,7 +448,7 @@ fn refs_custody_refuses_swapped_link_outside_root() -> TestResult {
     let Answer::Found(found) = refs(
         &custody_reader,
         &custody_repo.root,
-        &RefsRequest::new(Target::Symbol("probe".into())),
+        &refs_request(Target::Symbol("probe".into())),
     )?
     else {
         return Err("probe must resolve".into());
@@ -565,10 +566,7 @@ fn impact_depth2_callers_covering_tests_and_restricted_acl() -> TestResult {
     };
     seed_impact_acl_rows(&repo, &file_key("src/core.js"), &symbols[0].key)?;
 
-    let Answer::Found(ans) = impact(
-        &reader,
-        &ImpactRequest::new(Target::Symbol("compute".into())),
-    )?
+    let Answer::Found(ans) = impact(&reader, &impact_request(Target::Symbol("compute".into())))?
     else {
         return Err("compute impact must resolve".into());
     };
@@ -596,7 +594,7 @@ fn impact_depth2_callers_covering_tests_and_restricted_acl() -> TestResult {
     assert!(tests.contains(&("src/core.test.js", Some(CoverHow::Name), false)));
 
     let Answer::Found(inline_ans) =
-        impact(&reader, &ImpactRequest::new(Target::Symbol("solo".into())))?
+        impact(&reader, &impact_request(Target::Symbol("solo".into())))?
     else {
         return Err("solo impact must resolve".into());
     };
@@ -673,10 +671,7 @@ fn impact_caps_and_more_counts_across_all_sections() -> TestResult {
         }
     }
     let cap_reader = cap_repo.reader()?;
-    let Answer::Found(capped) = impact(
-        &cap_reader,
-        &ImpactRequest::new(Target::Symbol("hub".into())),
-    )?
+    let Answer::Found(capped) = impact(&cap_reader, &impact_request(Target::Symbol("hub".into())))?
     else {
         return Err("hub impact must resolve".into());
     };
@@ -709,7 +704,7 @@ fn impact_zero_deadline_returns_found_with_floor_and_no_mislabeled_callers() -> 
         ],
     )?;
     let reader = repo.reader()?;
-    let mut req = ImpactRequest::new(Target::Symbol("compute".into()));
+    let mut req = impact_request(Target::Symbol("compute".into()));
     req.deadline = Duration::ZERO;
     let Answer::Found(found) = impact(&reader, &req)? else {
         return Err("zero-deadline impact must still return Found".into());

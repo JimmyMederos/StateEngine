@@ -4,7 +4,7 @@
 
 mod support;
 
-use se_atlas_host::atlas_queries::{Surface, compact, execute};
+use se_atlas_host::atlas_queries::{Surface, compact};
 use se_core::ops::{AnyOutput, AtlasImpact, AtlasRead};
 use se_types::code::{
     AtlasPrincipal, AtlasText as _, ChangedName, DiffScope, NameChange, UsePlace,

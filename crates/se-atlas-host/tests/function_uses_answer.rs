@@ -4,7 +4,7 @@
 
 mod support;
 
-use se_atlas_host::atlas_queries::{Surface, compact, execute};
+use se_atlas_host::atlas_queries::{Surface, compact};
 use se_core::ops::{AnyOutput, AtlasInspect, AtlasOptions, AtlasRead, AtlasRefs, AtlasTrace};
 use se_types::code::{AtlasFormat, AtlasPrincipal, AtlasTarget, QueryBudget, QueryText, RefsQuery};
 use std::time::Duration;

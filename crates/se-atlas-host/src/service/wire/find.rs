@@ -214,7 +214,7 @@ fn deadline(work: Duration) -> Duration {
     if work < ATLAS_SOFT_WORK {
         work
     } else {
-        SEARCH_DEADLINE
+        SEARCH_DEADLINE.max(work)
     }
 }
 

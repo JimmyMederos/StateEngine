@@ -14,10 +14,10 @@ use se_atlas::index::{
 };
 use se_atlas::query::{
     Answer, Target,
-    impact::{CallerVia, ImpactRequest, impact_with_source},
-    refs::{RefAccuracy, RefsRequest, refs},
+    impact::{CallerVia, impact_with_source},
+    refs::{RefAccuracy, refs},
 };
-use support::{TempDir, TestRepo, TestResult};
+use support::{TempDir, TestRepo, TestResult, impact_request, refs_request};
 
 #[test]
 fn go_package_imports_resolve_all_non_test_files_and_go_mod_root() -> TestResult {
@@ -53,7 +53,7 @@ fn go_package_imports_resolve_all_non_test_files_and_go_mod_root() -> TestResult
         let Answer::Found(found) = refs(
             &reader,
             &repo.root,
-            &RefsRequest::new(Target::Symbol(sym.into())),
+            &refs_request(Target::Symbol(sym.into())),
         )?
         else {
             return Err(format!("{sym} must resolve").into());
@@ -83,7 +83,7 @@ fn go_package_imports_resolve_all_non_test_files_and_go_mod_root() -> TestResult
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("BetaHelper".into())),
+        &impact_request(Target::Symbol("BetaHelper".into())),
     )?
     else {
         return Err("BetaHelper impact must resolve".into());
@@ -141,7 +141,7 @@ fn rust_hyphenated_crates_and_pub_use_reexports_resolve_cross_crate() -> TestRes
         let Answer::Found(found) = refs(
             &reader,
             &repo.root,
-            &RefsRequest::new(Target::Symbol(sym.into())),
+            &refs_request(Target::Symbol(sym.into())),
         )?
         else {
             return Err(format!("{sym} must resolve").into());
@@ -160,7 +160,7 @@ fn rust_hyphenated_crates_and_pub_use_reexports_resolve_cross_crate() -> TestRes
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("plan_launch".into())),
+        &impact_request(Target::Symbol("plan_launch".into())),
     )?
     else {
         return Err("plan_launch impact must resolve".into());
@@ -214,7 +214,7 @@ fn ts_multi_hop_barrels_and_reexport_cycles_resolve_safely() -> TestResult {
     let Answer::Found(ts_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("verifyToken".into())),
+        &refs_request(Target::Symbol("verifyToken".into())),
     )?
     else {
         return Err("verifyToken must resolve".into());
@@ -227,7 +227,7 @@ fn ts_multi_hop_barrels_and_reexport_cycles_resolve_safely() -> TestResult {
     assert_eq!(login.accuracy, RefAccuracy::ImportedFile);
 
     // auth.ts -> core/index.ts -> web/index.ts -> app/login.ts is a 3-edge chain.
-    let mut ts_req = ImpactRequest::new(Target::Symbol("verifyToken".into()));
+    let mut ts_req = impact_request(Target::Symbol("verifyToken".into()));
     ts_req.depth = 3;
     let Answer::Found(ts_imp) = impact_with_source(&reader, Some(&repo.root), &ts_req)? else {
         return Err("verifyToken impact must resolve".into());
@@ -250,7 +250,7 @@ fn ts_multi_hop_barrels_and_reexport_cycles_resolve_safely() -> TestResult {
     let Answer::Found(_) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("cycFn".into())),
+        &refs_request(Target::Symbol("cycFn".into())),
     )?
     else {
         return Err("cycFn must resolve without hanging".into());
@@ -281,7 +281,7 @@ fn symbol_refs_are_case_sensitive() -> TestResult {
     let Answer::Found(found) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("src/continuity/read.rs:1".into())),
+        &refs_request(Target::Auto("src/continuity/read.rs:1".into())),
     )?
     else {
         return Err("read.rs:1 must resolve".into());
@@ -330,7 +330,7 @@ fn intra_file_caller_chains_surface_external_callers_enclosing_and_tests() -> Te
     let Answer::Found(sock_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("remove_stale_socket".into())),
+        &refs_request(Target::Symbol("remove_stale_socket".into())),
     )?
     else {
         return Err("remove_stale_socket refs must resolve".into());
@@ -356,7 +356,7 @@ fn intra_file_caller_chains_surface_external_callers_enclosing_and_tests() -> Te
     let Answer::Found(sock_imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("remove_stale_socket".into())),
+        &impact_request(Target::Symbol("remove_stale_socket".into())),
     )?
     else {
         return Err("remove_stale_socket impact must resolve".into());
@@ -466,7 +466,7 @@ fn parser_and_indexer_cliffs_preserve_outlines_templates_and_discovery() -> Test
     let Answer::Found(long_refs) = refs(
         &long_repo.reader()?,
         &long_repo.root,
-        &RefsRequest::new(Target::Symbol("late_line_target".into())),
+        &refs_request(Target::Symbol("late_line_target".into())),
     )?
     else {
         return Err("late_line_target must resolve".into());
@@ -491,7 +491,7 @@ fn expect_refs(
     target: Target,
 ) -> Result<se_atlas::query::refs::Refs, Box<dyn std::error::Error>> {
     let reader = repo.reader()?;
-    match refs(&reader, &repo.root, &RefsRequest::new(target))? {
+    match refs(&reader, &repo.root, &refs_request(target))? {
         Answer::Found(found) => Ok(found),
         other => Err(format!("expected Found refs, got {other:?}").into()),
     }
@@ -563,7 +563,7 @@ fn ts_selective_reexports_block_unrelated_symbols_and_map_aliases() -> TestResul
     let Answer::Found(beta_imp) = impact_with_source(
         &repo.reader()?,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("BetaSym".into())),
+        &impact_request(Target::Symbol("BetaSym".into())),
     )?
     else {
         return Err("BetaSym impact must resolve".into());
@@ -618,7 +618,7 @@ fn rust_selective_reexports_block_unrelated_symbols_and_map_aliases() -> TestRes
     let Answer::Found(rust_beta_imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("rust_beta".into())),
+        &impact_request(Target::Symbol("rust_beta".into())),
     )?
     else {
         return Err("rust_beta must resolve".into());
@@ -633,7 +633,7 @@ fn rust_selective_reexports_block_unrelated_symbols_and_map_aliases() -> TestRes
     let Answer::Found(rust_gamma_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("rust_gamma".into())),
+        &refs_request(Target::Symbol("rust_gamma".into())),
     )?
     else {
         return Err("rust_gamma must resolve".into());
@@ -722,7 +722,7 @@ fn impact_propagates_incomplete_evidence_on_unreadable_source_limit_and_deadline
     let Answer::Found(unreadable) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("leaf".into())),
+        &impact_request(Target::Symbol("leaf".into())),
     )?
     else {
         return Err("leaf must resolve".into());
@@ -742,7 +742,7 @@ fn impact_propagates_incomplete_evidence_on_unreadable_source_limit_and_deadline
     let Answer::Found(capped) = impact_with_source(
         &deep_repo.reader()?,
         Some(&deep_repo.root),
-        &ImpactRequest::new(Target::Symbol("f0".into())),
+        &impact_request(Target::Symbol("f0".into())),
     )?
     else {
         return Err("f0 must resolve".into());
@@ -752,7 +752,7 @@ fn impact_propagates_incomplete_evidence_on_unreadable_source_limit_and_deadline
     assert!(capped.tests.more_is_floor);
 
     // 3. Zero deadline marks deadline_reached + floor
-    let mut expired_req = ImpactRequest::new(Target::Symbol("f0".into()));
+    let mut expired_req = impact_request(Target::Symbol("f0".into()));
     expired_req.deadline = std::time::Duration::ZERO;
     let Answer::Found(expired) =
         impact_with_source(&deep_repo.reader()?, Some(&deep_repo.root), &expired_req)?

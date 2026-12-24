@@ -6,8 +6,7 @@ use se_atlas::query::{
     Answer, Target,
     refs::{RefAccuracy, RefsRequest, refs},
 };
-use std::time::Duration;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, refs_request};
 
 /// A project, and for each function its uses: `?` for one that is not certain.
 type Case = (
@@ -212,8 +211,7 @@ fn what_nothing_ties_to_a_function_is_listed_or_counted() -> TestResult {
         for (target, wanted) in *targets {
             let request = RefsRequest {
                 limit: 500,
-                deadline: Duration::from_secs(30),
-                ..RefsRequest::new(Target::Auto((*target).to_owned()))
+                ..refs_request(Target::Auto((*target).to_owned()))
             };
             let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
                 return Err(format!("{label}: {target} must resolve").into());

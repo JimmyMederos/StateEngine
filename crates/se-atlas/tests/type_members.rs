@@ -6,14 +6,14 @@ mod support;
 use se_atlas::index::extract::{SymbolKind, display_name, extract};
 use se_atlas::query::{
     Answer, Resolved, SymbolRef, Target,
-    impact::{CallerVia, ImpactRequest, impact_with_source},
+    impact::{CallerVia, impact_with_source},
     outline::{OutlineRequest, outline},
-    refs::{RefsRequest, refs},
+    refs::refs,
     resolve,
     target::namesakes,
 };
-use se_atlas::search::{SearchRequest, search};
-use support::{TestRepo, TestResult};
+use se_atlas::search::search;
+use support::{TestRepo, TestResult, impact_request, refs_request, search_request};
 
 /// Each symbol as `kind Parent.name:line`, in source order.
 fn listed(path: &str, text: &str) -> Vec<String> {
@@ -672,7 +672,7 @@ fn a_description_lists_declarations_and_a_name_lists_its_field() -> TestResult {
         ],
     )?;
     let kinds = |query: &str| -> Result<Vec<SymbolKind>, Box<dyn std::error::Error>> {
-        let found = search(&repo.reader()?, &repo.root, &SearchRequest::new(query))?;
+        let found = search(&repo.reader()?, &repo.root, &search_request(query))?;
         Ok(found
             .hits
             .iter()
@@ -696,7 +696,7 @@ fn a_description_lists_declarations_and_a_name_lists_its_field() -> TestResult {
 
 /// `path:line` of every reference to `name`.
 fn uses(repo: &TestRepo, name: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let request = RefsRequest::new(Target::Auto(name.into()));
+    let request = refs_request(Target::Auto(name.into()));
     let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
         return Err(format!("{name} must resolve").into());
     };
@@ -746,7 +746,7 @@ fn judge(effect: Effect, gate: &Gate) -> bool {
         ["src/gate.rs:11", "src/user.rs:3", "src/user.rs:6"]
     );
     assert_eq!(uses(&repo, "Effect::Allow")?, ["src/user.rs:7"]);
-    let request = ImpactRequest::new(Target::Auto("Effect::Allow".into()));
+    let request = impact_request(Target::Auto("Effect::Allow".into()));
     let Answer::Found(impact) = impact_with_source(&repo.reader()?, Some(&repo.root), &request)?
     else {
         return Err("Effect::Allow must resolve".into());

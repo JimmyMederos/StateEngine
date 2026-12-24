@@ -7,11 +7,11 @@ mod support;
 use se_atlas::index::extract::{covers::CoverHow, extract, flags};
 use se_atlas::query::{
     Answer, Target,
-    impact::{CallerVia, ImpactRequest, impact_with_source},
-    refs::{RefAccuracy, RefsRequest, refs},
+    impact::{CallerVia, impact_with_source},
+    refs::{RefAccuracy, refs},
 };
 use se_types::code::ReferenceKind;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, impact_request, refs_request};
 
 #[test]
 fn large_rust_pub_use_facade_extracts_without_truncation() {
@@ -64,7 +64,7 @@ fn rust_reexported_type_alias_method_is_found_by_refs_and_impact() -> TestResult
     let Answer::Found(found_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("local_socket".into())),
+        &refs_request(Target::Symbol("local_socket".into())),
     )?
     else {
         return Err("local_socket must resolve".into());
@@ -80,7 +80,7 @@ fn rust_reexported_type_alias_method_is_found_by_refs_and_impact() -> TestResult
     let Answer::Found(found_imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("local_socket".into())),
+        &impact_request(Target::Symbol("local_socket".into())),
     )?
     else {
         return Err("local_socket impact must resolve".into());
@@ -129,7 +129,7 @@ fn ts_template_interpolations_and_consumer_aliases() -> TestResult {
     let Answer::Found(r) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("templateOnly".into())),
+        &refs_request(Target::Symbol("templateOnly".into())),
     )?
     else {
         return Err("templateOnly must resolve".into());
@@ -170,7 +170,7 @@ fn ts_barrel_multihop_impact_preserves_true_depths() -> TestResult {
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("greet".into())),
+        &impact_request(Target::Symbol("greet".into())),
     )?
     else {
         return Err("greet impact must resolve".into());
@@ -245,7 +245,7 @@ fn go_same_package_siblings_transitive_tests_and_stdlib_isolation() -> TestResul
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("SecondFileFunc".into())),
+        &impact_request(Target::Symbol("SecondFileFunc".into())),
     )?
     else {
         return Err("SecondFileFunc must resolve".into());
@@ -287,7 +287,7 @@ fn go_same_package_siblings_transitive_tests_and_stdlib_isolation() -> TestResul
     let Answer::Found(http_imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::File("http/local.go".into())),
+        &impact_request(Target::File("http/local.go".into())),
     )?
     else {
         return Err("http/local.go must resolve".into());
@@ -324,7 +324,7 @@ fn intra_file_extra_names_do_not_cross_product_across_defining_files() -> TestRe
         ],
     )?;
     let reader = repo.reader()?;
-    let mut req = ImpactRequest::new(Target::Symbol("shared_priv".into()));
+    let mut req = impact_request(Target::Symbol("shared_priv".into()));
     req.include_name_only = false;
     let Answer::Found(imp) = impact_with_source(&reader, Some(&repo.root), &req)? else {
         return Err("shared_priv must resolve".into());
@@ -384,7 +384,7 @@ pub fn skip() -> u32 { aliased_fn() }
     let Answer::Found(r) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("orig_fn".into())),
+        &refs_request(Target::Symbol("orig_fn".into())),
     )?
     else {
         return Err("orig_fn must resolve".into());
@@ -444,7 +444,7 @@ fn rust_unrelated_type_qualifier_does_not_match_imported_method() -> TestResult 
     let Answer::Found(r) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("m::LocalSocketId::local_socket".into())),
+        &refs_request(Target::Symbol("m::LocalSocketId::local_socket".into())),
     )?
     else {
         return Err("local_socket must resolve".into());
@@ -478,7 +478,7 @@ fn rust_unrelated_type_qualifier_does_not_match_imported_method() -> TestResult 
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("m::LocalSocketId::local_socket".into())),
+        &impact_request(Target::Symbol("m::LocalSocketId::local_socket".into())),
     )?
     else {
         return Err("local_socket impact must resolve".into());
@@ -548,7 +548,7 @@ export function g() { return y(); }
     let Answer::Found(r) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("x".into())),
+        &refs_request(Target::Symbol("x".into())),
     )?
     else {
         return Err("x must resolve".into());
@@ -588,7 +588,7 @@ export function g() { return y(); }
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("x".into())),
+        &impact_request(Target::Symbol("x".into())),
     )?
     else {
         return Err("x impact must resolve".into());
@@ -651,7 +651,7 @@ export function run() { return coreFn() + wrap(); }
 
     // With depth 3, consumer is reachable via 3-hop barrel [def, b1, b2, consumer]
     // AND 2-hop direct [def, direct, consumer]. The shorter 2-hop route must win!
-    let mut req3 = ImpactRequest::new(Target::Symbol("coreFn".into()));
+    let mut req3 = impact_request(Target::Symbol("coreFn".into()));
     req3.depth = 3;
     let Answer::Found(imp3) = impact_with_source(&reader, Some(&repo.root), &req3)? else {
         return Err("coreFn impact(3) must resolve".into());
@@ -673,7 +673,7 @@ export function run() { return coreFn() + wrap(); }
     );
 
     // With depth 1, ONLY 1-hop dependents (b1, direct) may appear; 2+ hop (b2, consumer) are excluded!
-    let mut req1 = ImpactRequest::new(Target::Symbol("coreFn".into()));
+    let mut req1 = impact_request(Target::Symbol("coreFn".into()));
     req1.depth = 1;
     req1.include_name_only = false;
     let Answer::Found(imp1) = impact_with_source(&reader, Some(&repo.root), &req1)? else {
@@ -739,7 +739,7 @@ fn go_contest_sibling_included_and_unrelated_caller_tests_excluded() -> TestResu
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("TargetFn".into())),
+        &impact_request(Target::Symbol("TargetFn".into())),
     )?
     else {
         return Err("TargetFn must resolve".into());

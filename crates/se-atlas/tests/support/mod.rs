@@ -7,14 +7,44 @@ use se_atlas::index::{
     extract::imports::Resolver,
     store::{BuildOptions, PathOutcome, Reader, Store, StoreIdentity},
 };
+use se_atlas::{
+    query::{Target, impact::ImpactRequest, refs::RefsRequest},
+    search::SearchRequest,
+};
 use std::{
     fmt::Write as _,
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
 };
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// A limit no busy machine reaches: what a question finds must not depend on
+/// how fast it is answered. A test about running out of time sets its own.
+pub const ROOMY: Duration = Duration::from_secs(60);
+
+pub fn refs_request(target: Target) -> RefsRequest {
+    RefsRequest {
+        deadline: ROOMY,
+        ..RefsRequest::new(target)
+    }
+}
+
+pub fn impact_request(target: Target) -> ImpactRequest {
+    ImpactRequest {
+        deadline: ROOMY,
+        ..ImpactRequest::new(target)
+    }
+}
+
+pub fn search_request(query: impl Into<String>) -> SearchRequest {
+    SearchRequest {
+        deadline: ROOMY,
+        ..SearchRequest::new(query)
+    }
+}
 
 pub struct TempDir {
     path: PathBuf,

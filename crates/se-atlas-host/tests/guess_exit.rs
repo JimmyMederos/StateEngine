@@ -5,7 +5,6 @@
 mod support;
 
 use se_atlas::render;
-use se_atlas_host::atlas_queries::execute;
 use se_core::ops::{AnyOutput, AtlasFind, AtlasRead};
 use se_types::{
     Read,
@@ -13,7 +12,9 @@ use se_types::{
 };
 use serde_json::json;
 use std::time::Instant;
-use support::{DenyAllRecords, LiveRoot, SETTLE_TIMEOUT, STOP_TIMEOUT, TestResult, wait_current};
+use support::{
+    DenyAllRecords, LiveRoot, SETTLE_TIMEOUT, STOP_TIMEOUT, TestResult, execute, wait_current,
+};
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 

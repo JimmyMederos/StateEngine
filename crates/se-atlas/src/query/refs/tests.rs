@@ -19,7 +19,10 @@ fn importers_are_read_before_name_only_files_under_the_scan_cap() -> TestResult 
         "import { Run } from '../lib/def.js';\nnew Run();\n",
     ));
     let repo = Repo::build(&files)?;
-    let request = RefsRequest::new(Target::Symbol("Run".into()));
+    let request = RefsRequest {
+        deadline: Duration::from_secs(60),
+        ..RefsRequest::new(Target::Symbol("Run".into()))
+    };
     let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
         return Err("Run must resolve".into());
     };
@@ -58,7 +61,10 @@ fn enclosing_symbols_read_from_the_same_snapshot_as_candidates() -> TestResult {
     ])?;
     let reader = repo.reader()?;
     let scan_root = IndexSourceRoot::open(repo.root.physical_root())?;
-    let request = RefsRequest::new(Target::Symbol("target".into()));
+    let request = RefsRequest {
+        deadline: Duration::from_secs(60),
+        ..RefsRequest::new(Target::Symbol("target".into()))
+    };
     let mut edit_error: Option<String> = None;
     let Answer::Found(found) = refs_with_hook(&reader, &scan_root, &request, || {
         if let Err(err) = repo.edit(

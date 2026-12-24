@@ -11,12 +11,12 @@ mod support;
 use se_atlas::index::extract::covers::CoverHow;
 use se_atlas::query::{
     Answer, Target,
-    impact::{CallerVia, ImpactRequest, impact, impact_with_source},
-    refs::{RefsRequest, refs},
+    impact::{CallerVia, impact, impact_with_source},
+    refs::refs,
 };
 use se_types::code::ReferenceKind;
 use std::time::Duration;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, impact_request, refs_request};
 
 #[test]
 fn shortest_path_tracks_binding_chain_ignoring_unrelated_direct_import() -> TestResult {
@@ -39,7 +39,7 @@ fn shortest_path_tracks_binding_chain_ignoring_unrelated_direct_import() -> Test
         ],
     )?;
     let reader = repo.reader()?;
-    let mut req = ImpactRequest::new(Target::Symbol("x".into()));
+    let mut req = impact_request(Target::Symbol("x".into()));
     req.depth = 3;
     let Answer::Found(imp) = impact_with_source(&reader, Some(&repo.root), &req)? else {
         return Err("x must resolve".into());
@@ -103,7 +103,7 @@ fn rust_self_inside_impl_other_is_rejected_while_owner_impl_matches() -> TestRes
     let Answer::Found(r) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("LocalSocketId::local_socket".into())),
+        &refs_request(Target::Symbol("LocalSocketId::local_socket".into())),
     )?
     else {
         return Err("local_socket refs must resolve".into());
@@ -133,7 +133,7 @@ fn rust_self_inside_impl_other_is_rejected_while_owner_impl_matches() -> TestRes
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("LocalSocketId::local_socket".into())),
+        &impact_request(Target::Symbol("LocalSocketId::local_socket".into())),
     )?
     else {
         return Err("LocalSocketId::local_socket impact must resolve".into());
@@ -176,7 +176,7 @@ fn empty_namespace_candidate_does_not_leak_back_via_name_only_fallback() -> Test
         ],
     )?;
     let reader = repo.reader()?;
-    let mut req = ImpactRequest::new(Target::Symbol("targetOp".into()));
+    let mut req = impact_request(Target::Symbol("targetOp".into()));
     req.depth = 3;
     req.include_name_only = true;
     let Answer::Found(imp) = impact_with_source(&reader, Some(&repo.root), &req)? else {
@@ -230,7 +230,7 @@ fn alias_plus_namespace_import_does_not_restore_bare_source_name() -> TestResult
     let Answer::Found(r) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("m::x".into())),
+        &refs_request(Target::Symbol("m::x".into())),
     )?
     else {
         return Err("x refs must resolve".into());
@@ -271,7 +271,7 @@ fn alias_plus_namespace_import_does_not_restore_bare_source_name() -> TestResult
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("m::x".into())),
+        &impact_request(Target::Symbol("m::x".into())),
     )?
     else {
         return Err("x impact must resolve".into());
@@ -332,7 +332,7 @@ fn multiline_untyped_parameter_shadowing_excluded_in_refs_and_impact() -> TestRe
     let Answer::Found(r) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("y".into())),
+        &refs_request(Target::Symbol("y".into())),
     )?
     else {
         return Err("y refs must resolve".into());
@@ -362,7 +362,7 @@ fn multiline_untyped_parameter_shadowing_excluded_in_refs_and_impact() -> TestRe
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("y".into())),
+        &impact_request(Target::Symbol("y".into())),
     )?
     else {
         return Err("y impact must resolve".into());
@@ -432,7 +432,7 @@ fn go_external_package_test_filters_by_symbol_reference() -> TestResult {
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("TargetFn".into())),
+        &impact_request(Target::Symbol("TargetFn".into())),
     )?
     else {
         return Err("TargetFn impact must resolve".into());
@@ -470,10 +470,8 @@ fn go_external_package_test_filters_by_symbol_reference() -> TestResult {
     );
 
     // Also verify snapshot-only impact() (without root) filters unrelated_test.go!
-    let Answer::Found(snap_imp) = impact(
-        &reader,
-        &ImpactRequest::new(Target::Symbol("TargetFn".into())),
-    )?
+    let Answer::Found(snap_imp) =
+        impact(&reader, &impact_request(Target::Symbol("TargetFn".into())))?
     else {
         return Err("TargetFn snapshot impact must resolve".into());
     };
@@ -515,7 +513,7 @@ fn expired_deadline_short_circuits_bounded_impact_honestly() -> TestResult {
         ],
     )?;
     let reader = repo.reader()?;
-    let mut req = ImpactRequest::new(Target::Symbol("target".into()));
+    let mut req = impact_request(Target::Symbol("target".into()));
     req.deadline = Duration::ZERO;
     let Answer::Found(imp) = impact_with_source(&reader, Some(&repo.root), &req)? else {
         return Err("target must resolve".into());
@@ -564,7 +562,7 @@ const SELECTIVE_BINDING_FIXTURE: &[(&str, &str)] = &[
 fn selective_direct_import_cannot_shortcut_barrel_alias_for_callers_or_tests() -> TestResult {
     let repo = TestRepo::build("selective-binding-no-shortcut", SELECTIVE_BINDING_FIXTURE)?;
     let reader = repo.reader()?;
-    let mut req_y = ImpactRequest::new(Target::Symbol("y".into()));
+    let mut req_y = impact_request(Target::Symbol("y".into()));
     req_y.depth = 3;
     let Answer::Found(imp_y) = impact_with_source(&reader, Some(&repo.root), &req_y)? else {
         return Err("y must resolve".into());
@@ -613,7 +611,7 @@ fn selective_direct_import_cannot_shortcut_barrel_alias_for_callers_or_tests() -
         );
     }
 
-    let mut req_x = ImpactRequest::new(Target::Symbol("x".into()));
+    let mut req_x = impact_request(Target::Symbol("x".into()));
     req_x.depth = 3;
     let Answer::Found(imp_x) = impact_with_source(&reader, Some(&repo.root), &req_x)? else {
         return Err("x must resolve".into());
@@ -664,7 +662,7 @@ fn js_ts_multiline_call_named_fn_keeps_argument_reference_in_refs_and_impact() -
     let Answer::Found(r) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("y".into())),
+        &refs_request(Target::Symbol("y".into())),
     )?
     else {
         return Err("y refs must resolve".into());
@@ -685,7 +683,7 @@ fn js_ts_multiline_call_named_fn_keeps_argument_reference_in_refs_and_impact() -
     let Answer::Found(imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("y".into())),
+        &impact_request(Target::Symbol("y".into())),
     )?
     else {
         return Err("y impact must resolve".into());
@@ -750,7 +748,7 @@ fn go_external_test_filtering_enforces_local_package_qualifier() -> TestResult {
         ],
     )?;
     let reader = repo.reader()?;
-    let req = ImpactRequest::new(Target::Auto("demo/a.go:2".into()));
+    let req = impact_request(Target::Auto("demo/a.go:2".into()));
     let Answer::Found(src_imp) = impact_with_source(&reader, Some(&repo.root), &req)? else {
         return Err("demo/a.go:2 impact_with_source must resolve".into());
     };
@@ -815,7 +813,7 @@ fn namespace_import_does_not_shortcut_barrel_covering_test() -> TestResult {
         ],
     )?;
     let reader = repo.reader()?;
-    let req = ImpactRequest::new(Target::Symbol("orig".into()));
+    let req = impact_request(Target::Symbol("orig".into()));
     let Answer::Found(src_imp) = impact_with_source(&reader, Some(&repo.root), &req)? else {
         return Err("orig impact_with_source must resolve".into());
     };

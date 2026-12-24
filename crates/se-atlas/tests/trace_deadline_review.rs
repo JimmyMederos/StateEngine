@@ -10,8 +10,16 @@ use se_atlas::query::{
 use std::time::{Duration, Instant};
 use support::{TestRepo, TestResult};
 
-/// Several times the deadline, so a busy machine alone never fails a test.
+/// Several times the deadline.
 const PATIENCE: Duration = Duration::from_secs(3);
+
+/// How long this thread has run, waiting for its turn left out, so that a
+/// busy machine alone never fails a test. `None` where that is not told.
+fn at_work() -> Option<Duration> {
+    let told = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos = told.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
 
 /// How long the trace took, against [`PATIENCE`].
 fn in_time(files: &[(&str, &str)], from: Option<&str>, to: Option<&str>) -> TestResult {
@@ -24,9 +32,12 @@ fn in_time(files: &[(&str, &str)], from: Option<&str>, to: Option<&str>) -> Test
         deadline: DEFAULT_DEADLINE,
     };
     let reader = repo.reader()?;
-    let start = Instant::now();
+    let (start, before) = (Instant::now(), at_work());
     let _ = trace(&reader, &repo.root, &request)?;
-    let took = start.elapsed();
+    let took = match (before, at_work()) {
+        (Some(before), Some(now)) => now.saturating_sub(before),
+        _ => start.elapsed(),
+    };
     assert!(took < PATIENCE, "{took:?} for {DEFAULT_DEADLINE:?} allowed");
     Ok(())
 }

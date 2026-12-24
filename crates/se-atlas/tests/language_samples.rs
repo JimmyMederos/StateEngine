@@ -5,17 +5,12 @@ mod support;
 
 use se_atlas::{
     index::extract::{extract, imports::Resolver},
-    query::{
-        Answer, Resolved, Target,
-        impact::{ImpactRequest, impact_with_source},
-        refs::{RefsRequest, refs},
-        resolve,
-    },
-    search::{KindFilter, SearchRequest, search},
+    query::{Answer, Resolved, Target, impact::impact_with_source, refs::refs, resolve},
+    search::{KindFilter, search},
 };
 use se_types::code::ReferenceKind;
 use std::collections::BTreeSet;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, impact_request, refs_request, search_request};
 
 const GROUPS: &[&str] = &[
     include_str!("languages/scripting.txt"),
@@ -140,7 +135,7 @@ fn every_language_finds_its_callers_and_nothing_in_comments_or_strings() -> Test
                 path: sample.path.to_owned(),
                 name: (*name).to_owned(),
             };
-            let mut request = RefsRequest::new(target);
+            let mut request = refs_request(target);
             request.kinds = vec![ReferenceKind::Call];
             let mut found = BTreeSet::new();
             if let Answer::Found(answer) = refs(&reader, &repo.root, &request)? {
@@ -180,7 +175,7 @@ fn a_scoped_name_is_found_by_its_last_part_and_in_full() -> TestResult {
                     .collect(),
                 _ => BTreeSet::new(),
             };
-            let mut request = SearchRequest::new(*spelling);
+            let mut request = search_request(*spelling);
             request.kind = KindFilter::Symbol;
             let hits = search(&reader, &repo.root, &request)?.hits;
             let listed = places.iter().all(|place| {
@@ -264,7 +259,7 @@ fn a_component_is_tested_by_what_imports_it_not_by_a_shared_local_name() -> Test
         ("src/ui/Card.astro", vec!["src/pages/index.astro"], vec![]),
         ("src/ui/Panel.vue", vec![], vec!["test/panel.test.ts"]),
     ] {
-        let request = ImpactRequest::new(Target::File(file.to_owned()));
+        let request = impact_request(Target::File(file.to_owned()));
         let Answer::Found(found) = impact_with_source(&reader, Some(&repo.root), &request)? else {
             return Err(format!("{file} must resolve").into());
         };
@@ -292,7 +287,7 @@ fn users_of_a_file_are_read_past_blank_lines() -> TestResult {
             ),
         ],
     )?;
-    let request = RefsRequest::new(Target::Auto("lib/store.rb".into()));
+    let request = refs_request(Target::Auto("lib/store.rb".into()));
     let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
         return Err("the file must resolve".into());
     };

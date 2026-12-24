@@ -14,7 +14,7 @@ use se_atlas::render;
 use se_atlas::search::{HitField, SearchRequest, search};
 use se_types::code::*;
 use std::time::Duration;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, refs_request};
 
 #[test]
 fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() -> TestResult {
@@ -73,8 +73,7 @@ fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() 
         Target::Symbol("text".into()),
         Target::Auto("crates/se-render/src/terminal.rs:3".into()),
     ] {
-        let Answer::Found(found) = refs(&reader, &repo.root, &RefsRequest::new(target.clone()))?
-        else {
+        let Answer::Found(found) = refs(&reader, &repo.root, &refs_request(target.clone()))? else {
             return Err(format!("{target:?} must resolve").into());
         };
         for group in &found.groups {
@@ -121,7 +120,7 @@ fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() 
     let Answer::Found(file_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("crates/se-render/src/terminal.rs:1".into())),
+        &refs_request(Target::Auto("crates/se-render/src/terminal.rs:1".into())),
     )?
     else {
         return Err("FILE:LINE on header comment must resolve to file".into());
@@ -142,7 +141,7 @@ fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() 
     let Answer::Found(py_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("emit".into())),
+        &refs_request(Target::Symbol("emit".into())),
     )?
     else {
         return Err("emit must resolve".into());
@@ -235,7 +234,7 @@ fn qualified_symbol_lookups_resolve_modules_types_and_multi_segment_paths() -> T
         let Answer::Found(found) = refs(
             &reader,
             &repo.root,
-            &RefsRequest::new(Target::Auto(query.into())),
+            &refs_request(Target::Auto(query.into())),
         )?
         else {
             return Err(format!("refs for {query} must resolve").into());
@@ -344,7 +343,7 @@ fn common_name_refs_ignore_local_vars_fields_and_prose() -> TestResult {
     let Answer::Found(found) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("terminal::text".into())),
+        &refs_request(Target::Auto("terminal::text".into())),
     )?
     else {
         return Err("terminal::text must resolve".into());
@@ -359,7 +358,7 @@ fn common_name_refs_ignore_local_vars_fields_and_prose() -> TestResult {
     assert_eq!(lines, [(8, ReferenceKind::Call)]);
 
     // ReferenceKind filter on RefsRequest.
-    let mut only_imports = RefsRequest::new(Target::Auto("terminal::text".into()));
+    let mut only_imports = refs_request(Target::Auto("terminal::text".into()));
     only_imports.kinds = vec![ReferenceKind::Import];
     let Answer::Found(imp_only) = refs(&reader, &repo.root, &only_imports)? else {
         return Err("filtered refs must resolve".into());

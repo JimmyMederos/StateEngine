@@ -5,17 +5,17 @@ mod support;
 use se_atlas::index::custody::FULL_READ_LIMIT;
 use se_atlas::query::{
     Answer, Target,
-    impact::{CallerVia, Impact, ImpactRequest, MAX_CALLERS, impact_with_source},
-    refs::{Refs, RefsRequest, refs},
+    impact::{CallerVia, Impact, MAX_CALLERS, impact_with_source},
+    refs::{Refs, refs},
 };
 use std::{collections::BTreeSet, time::Duration};
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, impact_request, refs_request};
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// The default question an agent asks: no name-only mentions wanted.
 fn impact_of(repo: &TestRepo, target: Target) -> Outcome<Impact> {
-    let mut request = ImpactRequest::new(target);
+    let mut request = impact_request(target);
     request.include_name_only = false;
     // A loaded machine must not turn a whole answer into a late one.
     request.deadline = Duration::from_secs(30);
@@ -26,7 +26,7 @@ fn impact_of(repo: &TestRepo, target: Target) -> Outcome<Impact> {
 }
 
 fn refs_of(repo: &TestRepo, target: Target) -> Outcome<Refs> {
-    match refs(&repo.reader()?, &repo.root, &RefsRequest::new(target))? {
+    match refs(&repo.reader()?, &repo.root, &refs_request(target))? {
         Answer::Found(found) => Ok(found),
         other => Err(format!("target did not resolve: {other:?}").into()),
     }
@@ -590,7 +590,7 @@ fn go_same_package_wrapper_and_field_shadow_are_not_direct_callers() -> TestResu
     );
 
     // Even with include_name_only=true, shadow.go is at most PossibleCaller, never Caller.
-    let mut with_mentions = ImpactRequest::new(Target::Auto("pkg/target.go::Target".into()));
+    let mut with_mentions = impact_request(Target::Auto("pkg/target.go::Target".into()));
     with_mentions.deadline = Duration::from_secs(30);
     let Answer::Found(all) = impact_with_source(&repo.reader()?, Some(&repo.root), &with_mentions)?
     else {

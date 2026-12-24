@@ -8,7 +8,7 @@ use se_atlas::query::{
 };
 use se_types::code::ReferenceKind;
 use std::time::Duration;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, refs_request};
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -84,10 +84,7 @@ fn listed(found: &Refs) -> Vec<String> {
 }
 
 fn asked(target: &str) -> RefsRequest {
-    let mut request = RefsRequest::new(Target::Auto(target.to_owned()));
-    // A loaded machine must not turn a whole answer into a late one.
-    request.deadline = Duration::from_secs(30);
-    request
+    refs_request(Target::Auto(target.to_owned()))
 }
 
 #[test]

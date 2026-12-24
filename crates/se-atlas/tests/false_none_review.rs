@@ -7,11 +7,11 @@ use se_atlas::{
         Answer, Target,
         leftovers::leftovers,
         names::{Change, NameDelta},
-        refs::{RefsRequest, refs},
+        refs::refs,
     },
 };
 use std::time::{Duration, Instant};
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, refs_request};
 
 /// `gofmt` writes a subtraction inside an index or an argument without
 /// spaces, and the word list keeps `n-headerLen` as one word.
@@ -52,7 +52,7 @@ fn a_renamed_function_still_called_after_a_minus_sign_is_a_leftover() -> TestRes
 #[test]
 fn a_function_called_after_a_minus_sign_has_a_reference() -> TestResult {
     let repo = TestRepo::build("none-minus-refs", GO)?;
-    let request = RefsRequest::new(Target::Auto("headerLen".into()));
+    let request = refs_request(Target::Auto("headerLen".into()));
     let answer = refs(&repo.reader()?, &repo.root, &request)?;
     let Answer::Found(found) = answer else {
         return Err("headerLen did not resolve".into());
