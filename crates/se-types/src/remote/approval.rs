@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 /// Serialized size limit of one list. A connection queues at most 256 KiB for
 /// its device, so the largest list leaves room for the replies beside it.
 pub const REMOTE_APPROVAL_LIST_BYTES: usize = 128 * 1024;
-/// The same for a compact list, which goes along with every agent list.
-pub const REMOTE_APPROVAL_COMPACT_BYTES: usize = 32 * 1024;
+/// The same for a compact list, which goes along with every agent list. A full
+/// list holds half its room back for one whole request, so this other half fits
+/// every approval that one shows.
+pub const REMOTE_APPROVAL_COMPACT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

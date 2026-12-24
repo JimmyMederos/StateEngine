@@ -240,7 +240,7 @@ fn notice(helper: &RemoteHelper, ending: &Ending) -> String {
 
 /// The paired machine's notice without its own first line.
 fn account(text: &str) -> String {
-    let clean = terminal::preview_text(text, REMOTE_HELPER_NOTICE_BYTES, "...");
+    let clean = remote_helper_notice(text);
     match clean.split_once('\n') {
         Some((first, rest)) if first.starts_with(se_core::ops::delegate::NOTICE_PREFIX) => {
             rest.to_owned()

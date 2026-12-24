@@ -628,7 +628,7 @@ An ACP agent may ask its user to fill in a form (`elicitation/create` with mode 
 
 - The other fields of the entry are those of any approval, and `message` and `requestedSchema` are redacted, escaped and bounded as every `request` is. `summary` is the message alone, so `summary_complete` is always `false`: show the user the fields too. When `request_complete` is `false`, part of the form is missing. Offer only a denial.
 - **Answering:** `tool_approval_decide` with `approve: true` needs `form_response`, a JSON object of at most 32,768 bytes with one entry per answered field: `{ "branch": "dev" }`.
-  - Each entry must be a field of the form and match its schema: the type, `enum`, `oneOf` and `anyOf` choices, `minLength` and `maxLength`, `minimum` and `maximum`, `minItems` and `maxItems`. Every `required` field needs an entry. `pattern`, `format` and `default` are shown and not checked. A field of a type this host does not know takes no answer, so a form that requires one can only be denied.
+  - Each entry must be a field of the form and match its schema: the type, `enum`, `oneOf` and `anyOf` choices, `minLength` and `maxLength`, `minimum` and `maximum`, `minItems`, `maxItems` and `uniqueItems`. Every `required` field needs an entry. `pattern`, `format` and `default` are shown and not checked. A field of a type this host does not know takes no answer, so a form that requires one can only be denied.
   - Answers that do not match, or `approve: true` without `form_response`, are refused with `usage-invalid-value`. Nothing is sent and the form keeps waiting.
   - `approve: false` declines the form and takes no `form_response`. `reason` goes to the agent and into the turn's history.
   - A form offers no `options` and refuses `option_id`. Any other approval refuses `form_response`.
@@ -653,7 +653,7 @@ The Owner can read and answer, from here, what waits for the Owner on a machine 
 - `targets`: at most 64 `{ "project": ProjectId, "agent": AgentId }`. Empty selects every agent this machine may list there.
 - `compact`: `true` leaves out each `request`.
 
-The output schema is `se.remote-approval-list/v1`: `{ "approvals": [ ... ], "omitted_requests": 0, "omitted_approvals": 0 }`, with the entries and meanings of `se.approval-list/v1`. IDs, tools, summaries, completeness, grants and times are that machine's own. The list is at most 131,072 bytes, or 32,768 when `compact`.
+The output schema is `se.remote-approval-list/v1`: `{ "approvals": [ ... ], "omitted_requests": 0, "omitted_approvals": 0 }`, with the entries and meanings of `se.approval-list/v1`. IDs, tools, summaries, completeness, grants and times are that machine's own. The list is at most 131,072 bytes, or 65,536 when `compact`. This host escapes all text in it once more. Names, options, pointers and the `title`, `kind`, `name` and `cwd` of a `request` must then fit on one line, so a line break, a tab or a joiner in one arrives escaped too and sets `terminal_escaped`.
 
 #### `remote_approval_decide`
 

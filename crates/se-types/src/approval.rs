@@ -1,10 +1,13 @@
 //! What waits for the Owner, and how the Owner answers it, in the one shape
 //! the local queue and a paired machine's queue share.
-use crate::{Result, SeError};
+use crate::{Result, SeError, terminal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// What a form's fields were answered with.
 pub type FormResponse = Map<String, Value>;
@@ -250,7 +253,7 @@ impl PendingApprovalView {
             &mut self.summary,
             &mut self.requested_at,
         ] {
-            *text = crate::terminal::line(text).into_owned();
+            *text = terminal::line(text).into_owned();
         }
         if let Some(request) = &mut self.request {
             request.escape_untrusted();
@@ -259,59 +262,94 @@ impl PendingApprovalView {
 }
 
 impl RedactedToolRequest {
+    /// Labels, names and pointers are read as one line, so a line break or a
+    /// joiner in one is escaped too. Prose and values keep theirs. Every field
+    /// is named here, so a new one cannot go unescaped unnoticed.
     fn escape_untrusted(&mut self) {
-        let lines = [
-            &mut self.title,
-            &mut self.kind,
-            &mut self.name,
-            &mut self.cwd,
-        ];
-        for text in lines.into_iter().chain([&mut self.policy_reason]).flatten() {
-            escape(text, &mut self.terminal_escaped);
-        }
-        for text in &mut self.prioritized_targets {
-            escape(text, &mut self.terminal_escaped);
-        }
-        for option in &mut self.options {
-            escape(&mut option.id, &mut self.terminal_escaped);
-            escape(&mut option.name, &mut self.terminal_escaped);
-        }
-        for value in [&mut self.locations, &mut self.raw_input, &mut self.content]
+        let Self {
+            title,
+            kind,
+            name,
+            cwd,
+            policy_reason,
+            prioritized_targets,
+            locations,
+            raw_input,
+            content,
+            options,
+            metadata,
+            redacted: _,
+            redacted_paths,
+            terminal_escaped: changed,
+            from_earlier_update,
+            omitted,
+        } = self;
+        let offered = options.iter_mut().flat_map(|option| {
+            let ApprovalOption { id, name, kind: _ } = option;
+            [id, name]
+        });
+        let gaps = omitted.iter_mut().map(|gap| {
+            let RequestOmission {
+                field,
+                bytes: _,
+                reason: _,
+            } = gap;
+            field
+        });
+        let lines = [title, kind, name, cwd]
             .into_iter()
             .flatten()
-            .chain(self.metadata.values_mut())
-        {
-            escape_value(value, &mut self.terminal_escaped);
+            .chain(offered)
+            .chain(redacted_paths)
+            .chain(from_earlier_update)
+            .chain(gaps);
+        for text in lines {
+            escape(text, terminal::line, changed);
         }
+        for text in policy_reason.iter_mut().chain(prioritized_targets) {
+            escape(text, terminal::text, changed);
+        }
+        for value in [locations, raw_input, content].into_iter().flatten() {
+            escape_value(value, changed);
+        }
+        *metadata = escape_fields(std::mem::take(metadata), changed);
     }
 }
 
-fn escape(text: &mut String, changed: &mut bool) {
-    let shown = crate::terminal::text(text);
-    if shown != text.as_str() {
-        *text = shown.into_owned();
+fn escape(text: &mut String, shown: fn(&str) -> Cow<'_, str>, changed: &mut bool) {
+    let clean = shown(text);
+    if clean != text.as_str() {
+        *text = clean.into_owned();
         *changed = true;
     }
 }
 
-/// Names need it too: a form's fields and a tool's arguments are shown by name.
 fn escape_value(value: &mut Value, changed: &mut bool) {
     match value {
-        Value::String(text) => escape(text, changed),
+        Value::String(text) => escape(text, terminal::text, changed),
         Value::Array(items) => items
             .iter_mut()
             .for_each(|item| escape_value(item, changed)),
-        Value::Object(fields) => {
-            for (mut name, mut field) in std::mem::take(fields) {
-                escape(&mut name, changed);
-                escape_value(&mut field, changed);
-                // Two names can read the same once escaped; both stay.
-                while fields.contains_key(&name) {
-                    name.push('+');
-                }
-                fields.insert(name, field);
-            }
-        }
+        Value::Object(fields) => *fields = escape_fields(std::mem::take(fields), changed),
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+/// Names need it too: a form's fields and a tool's arguments are shown by name.
+fn escape_fields<M>(fields: M, changed: &mut bool) -> M
+where
+    M: IntoIterator<Item = (String, Value)> + FromIterator<(String, Value)>,
+{
+    let mut taken = BTreeSet::new();
+    let escaped = fields.into_iter().map(|(mut name, mut value)| {
+        escape(&mut name, terminal::line, changed);
+        escape_value(&mut value, changed);
+        // Two names can read the same once escaped; both stay.
+        while taken.contains(&name) {
+            name.push('+');
+        }
+        taken.insert(name.clone());
+        (name, value)
+    });
+    escaped.collect()
 }

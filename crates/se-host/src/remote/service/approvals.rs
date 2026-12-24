@@ -3,6 +3,10 @@
 use super::*;
 use std::collections::BTreeSet;
 
+/// What a list reply holds besides the list itself. The asking machine measures
+/// the whole reply against the limit, so the list gets only the rest.
+const LIST_SCHEMA_BYTES: usize = "\"schema\":\"\",".len() + RemoteApprovalListResult::SCHEMA.len();
+
 impl Service {
     fn queue(&self) -> Result<Arc<dyn crate::CustodyExecutor>> {
         let custody = self.router.execution.custody.get().cloned();
@@ -50,7 +54,8 @@ impl Service {
         if input.compact {
             waiting = waiting.iter().map(|view| view.compact()).collect();
         }
-        let listed = crate::approvals::bounded_list(waiting, input.max_bytes())?;
+        let limit = input.max_bytes() - LIST_SCHEMA_BYTES;
+        let listed = crate::approvals::bounded_list(waiting, limit)?;
         Ok(RemoteApprovalListResult {
             schema: RemoteApprovalListResult::SCHEMA.into(),
             body: RemoteApprovalListBody {

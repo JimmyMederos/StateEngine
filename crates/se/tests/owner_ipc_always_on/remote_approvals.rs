@@ -12,7 +12,8 @@ const APPROVAL: &str = "apr_0000000000000001";
 
 /// Protects: neither a managed agent, whether it presents its session or hides
 /// it, nor an external seat reads or answers what waits on a paired machine.
-/// The refusal comes before the machine's name is looked up.
+/// The refusal comes before the machine's name is looked up. A build without
+/// remote support has no such command, and its host refuses a seat all the same.
 #[test]
 fn no_agent_session_reaches_a_paired_machines_approvals() -> Check {
     let owner = Owner::new("owner-remote-approvals")?;
@@ -41,10 +42,15 @@ fn no_agent_session_reaches_a_paired_machines_approvals() -> Check {
             .and_then(|found| serde_json::from_str(&found).ok()))
     })?;
     assert_eq!(rows.len(), expected);
+    let refused_as = if cfg!(feature = "remote") {
+        "owner-required"
+    } else {
+        "feature-unavailable"
+    };
     for row in rows {
         let refusal: Value = serde_json::from_str(&text(&row["stdout"])?)
             .or_else(|_| serde_json::from_str(row["stderr"].as_str().unwrap_or("")))?;
-        assert_eq!(refusal["code"], "owner-required", "{row}");
+        assert_eq!(refusal["code"], refused_as, "{row}");
     }
 
     owner.json(&[

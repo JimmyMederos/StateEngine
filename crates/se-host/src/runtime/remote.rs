@@ -108,28 +108,117 @@ enum KeptRequest {
     Helper { host: String },
 }
 #[cfg(feature = "remote")]
+impl KeptRequest {
+    /// Only remote operations get this far. The list is whole all the same, so
+    /// that whoever adds an operation decides here whether an agent is owed
+    /// something after it.
+    fn of(operation: &se_core::ops::AnyOp) -> Option<Self> {
+        use se_core::ops::AnyOp;
+        Some(match operation {
+            AnyOp::RemoteSend(input) => Self::Send(Box::new(input.clone())),
+            AnyOp::RemoteDelegate(input) => Self::Helper {
+                host: input.host.clone(),
+            },
+            AnyOp::AtlasAugment(_)
+            | AnyOp::AtlasFind(_)
+            | AnyOp::AtlasInspect(_)
+            | AnyOp::AtlasRefs(_)
+            | AnyOp::AtlasImpact(_)
+            | AnyOp::AtlasChanges(_)
+            | AnyOp::AtlasMap(_)
+            | AnyOp::AtlasOutline(_)
+            | AnyOp::ClientWatch(_)
+            | AnyOp::RemotePrepareSend(_)
+            | AnyOp::RemoteList(_)
+            | AnyOp::RemoteAtlas(_)
+            | AnyOp::RemoteWatch(_)
+            | AnyOp::RemoteLaunch(_)
+            | AnyOp::RemoteStop(_)
+            | AnyOp::MetaVersion(_)
+            | AnyOp::MetaHelp(_)
+            | AnyOp::MetaGuide(_)
+            | AnyOp::MetaSchema(_)
+            | AnyOp::IdentityWhoami(_)
+            | AnyOp::ProjectInit(_)
+            | AnyOp::CaptainSet(_)
+            | AnyOp::CaptainClear(_)
+            | AnyOp::AssignmentWrite(_)
+            | AnyOp::AssignmentList(_)
+            | AnyOp::ChiefInit(_)
+            | AnyOp::ChiefShow(_)
+            | AnyOp::ChiefAttach(_)
+            | AnyOp::ChiefRevoke(_)
+            | AnyOp::ChiefStatus(_)
+            | AnyOp::ChiefLaunch(_)
+            | AnyOp::ChiefResume(_)
+            | AnyOp::ChiefStop(_)
+            | AnyOp::ChiefSend(_)
+            | AnyOp::ChiefAssign(_)
+            | AnyOp::ChiefWake(_)
+            | AnyOp::ChiefInbox(_)
+            | AnyOp::ChiefRead(_)
+            | AnyOp::ChiefDismiss(_)
+            | AnyOp::ChiefEscalate(_)
+            | AnyOp::CaptainShow(_)
+            | AnyOp::ProjectMove(_)
+            | AnyOp::WorktreeRemove(_)
+            | AnyOp::DiagnosticBundle(_)
+            | AnyOp::DoctorInspect(_)
+            | AnyOp::DoctorRepair(_)
+            | AnyOp::ProjectStatus(_)
+            | AnyOp::EventRead(_)
+            | AnyOp::HistoryList(_)
+            | AnyOp::HistorySearch(_)
+            | AnyOp::MessageSend(_)
+            | AnyOp::MessageRead(_)
+            | AnyOp::MessageAck(_)
+            | AnyOp::MessageDismiss(_)
+            | AnyOp::MessageList(_)
+            | AnyOp::MessageWait(_)
+            | AnyOp::MessageInbox(_)
+            | AnyOp::WorkingStateGet(_)
+            | AnyOp::SessionPublishTurn(_)
+            | AnyOp::WorkingStateSet(_)
+            | AnyOp::HookClaude(_)
+            | AnyOp::RuntimeUp(_)
+            | AnyOp::RuntimeDown(_)
+            | AnyOp::Uninstall(_)
+            | AnyOp::AgentCreate(_)
+            | AnyOp::AgentRename(_)
+            | AnyOp::Resume(_)
+            | AnyOp::HandoffExport(_)
+            | AnyOp::SessionContext(_)
+            | AnyOp::AgentList(_)
+            | AnyOp::AgentLaunch(_)
+            | AnyOp::AgentStop(_)
+            | AnyOp::AgentWake(_)
+            | AnyOp::DelegateStart(_)
+            | AnyOp::DelegateCancel(_)
+            | AnyOp::StoreRestore(_)
+            | AnyOp::StoreForget(_)
+            | AnyOp::ProjectRemove(_)
+            | AnyOp::AgentShow(_)
+            | AnyOp::ConfigGet(_)
+            | AnyOp::ConfigSet(_)
+            | AnyOp::HarnessAdd(_)
+            | AnyOp::DelegationSet(_)
+            | AnyOp::HarnessList(_)
+            | AnyOp::ConfigList(_) => return None,
+            #[cfg(feature = "import")]
+            AnyOp::ImportNode(_) => return None,
+        })
+    }
+}
+#[cfg(feature = "remote")]
 impl Kept {
     fn of(
         operation: &se_core::ops::AnyOp,
         source: crate::remote::broker::VerifiedSourceSession,
     ) -> Option<Self> {
-        let (key, request) = match operation {
-            se_core::ops::AnyOp::RemoteSend(input) => (
-                input.request.idempotency_key.clone(),
-                KeptRequest::Send(Box::new(input.clone())),
-            ),
-            se_core::ops::AnyOp::RemoteDelegate(input) => (
-                input.request.idempotency_key.clone(),
-                KeptRequest::Helper {
-                    host: input.host.clone(),
-                },
-            ),
-            _ => return None,
-        };
         Some(Self {
             source,
-            key,
-            request,
+            key: operation.idempotency_key()?.clone(),
+            request: KeptRequest::of(operation)?,
         })
     }
 

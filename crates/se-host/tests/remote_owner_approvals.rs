@@ -51,6 +51,11 @@ impl Queue {
     fn lists(&self) -> usize {
         self.lists.load(Ordering::Relaxed)
     }
+    /// Let `waiting` wait here, and return what did.
+    fn hold(&self, waiting: Vec<PendingApprovalView>) -> R<Vec<PendingApprovalView>> {
+        let mut held = self.waiting.lock().map_err(|_| "poisoned queue")?;
+        Ok(std::mem::replace(&mut *held, waiting))
+    }
     fn answered(&self) -> R<Vec<Answered>> {
         Ok(self.answered.lock().map_err(|_| "poisoned queue")?.clone())
     }
@@ -333,6 +338,93 @@ async fn owner_reads_and_answers(near: &Near, far: &Far, queue: &Queue) -> Check
     Ok(())
 }
 
+/// Protects: a list packed to its limit is still one the asking machine takes.
+/// It measures the whole reply, so two requests of some 65 KiB, or two long
+/// summaries in a compact list, are never refused as too large.
+async fn packed_lists_stay_inside_their_limit(near: &Near, far: &Far, queue: &Queue) -> Check {
+    let client = near.connect(&far.wide).await?;
+    let mut kept = None;
+    for compact in [false, true] {
+        let request = RemoteApprovalList {
+            compact,
+            ..everything()
+        };
+        let limit = request.max_bytes();
+        // Two approvals that make the reply `size` bytes long.
+        let packed = |size: usize| -> R<Vec<PendingApprovalView>> {
+            let mut views = [far.first.waiting(), far.second.waiting()];
+            let pad = |views: &mut [PendingApprovalView; 2], bytes: [usize; 2]| {
+                for (view, bytes) in views.iter_mut().zip(bytes) {
+                    let text = "x".repeat(bytes);
+                    if compact {
+                        view.summary = text;
+                    } else if let Some(request) = &mut view.request {
+                        request.raw_input = Some(json!(text));
+                    }
+                }
+            };
+            pad(&mut views, [0, 0]);
+            let bare = RemoteApprovalListResult {
+                schema: RemoteApprovalListResult::SCHEMA.into(),
+                body: RemoteApprovalListBody {
+                    approvals: views
+                        .iter()
+                        .map(|view| {
+                            if compact {
+                                view.compact()
+                            } else {
+                                view.clone()
+                            }
+                        })
+                        .collect(),
+                    omitted_requests: 0,
+                    omitted_approvals: 0,
+                },
+            };
+            let spare = size - serde_json::to_vec(&bare)?.len();
+            pad(&mut views, [spare / 2, spare - spare / 2]);
+            Ok(views.into())
+        };
+        for size in [limit - 64].into_iter().chain(limit - 1..=limit + 8) {
+            let before = queue.hold(packed(size)?)?;
+            kept.get_or_insert(before);
+            let listed = client.approvals(device(), request.clone()).await?;
+            let bytes = serde_json::to_vec(&listed)?.len();
+            assert!(bytes <= limit, "compact {compact}: {bytes} of {limit}");
+            if size == limit - 64 {
+                assert_eq!(bytes, size, "compact {compact}: both fit whole");
+            }
+        }
+    }
+
+    // `se remote approve` finds an approval in the compact list, so whatever a
+    // full list shows must be there, wherever the last one ends.
+    for pad in 0..6 {
+        let waiting = (0..400).map(|n| PendingApprovalView {
+            approval_id: format!("apr_{n:016x}"),
+            summary: "s".repeat(pad),
+            ..far.second.waiting()
+        });
+        queue.hold(waiting.collect())?;
+        let full = client.approvals(device(), everything()).await?;
+        assert!(full.omitted_approvals > 0, "the full list has to overflow");
+        let compact = RemoteApprovalList {
+            compact: true,
+            ..everything()
+        };
+        let compact = client.approvals(device(), compact).await?;
+        assert!(
+            ids(&compact).starts_with(&ids(&full)),
+            "summaries of {pad}: {} shown, {} found",
+            full.approvals.len(),
+            compact.approvals.len()
+        );
+    }
+    queue.hold(kept.unwrap_or_default())?;
+    client.close().await?;
+    Ok(())
+}
+
 /// Protects: the far host checks its own current grant, whatever scope the
 /// asking machine claims for itself.
 async fn scope_is_the_far_hosts_own(near: &Near, far: &Far, queue: &Queue) -> Check {
@@ -486,6 +578,7 @@ async fn run(initialized: HostProcessInitialization, handle: tokio::runtime::Han
             scope_is_the_far_hosts_own(&near, &far, &queue).await?;
             agents_are_refused(&near, &far, &queue).await?;
             an_older_host_is_not_asked(&near, &far, &queue).await?;
+            packed_lists_stay_inside_their_limit(&near, &far, &queue).await?;
 
             let client = near.connect(&far.wide).await?;
             let revoke = RevokeGrant {

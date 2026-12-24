@@ -26,6 +26,10 @@ impl Forms {
         self.0.is_empty()
     }
 
+    pub(super) fn holds(&self, id: &Value) -> bool {
+        self.0.values().any(|form| &form.rpc_id == id)
+    }
+
     pub(super) fn waiting(&self) -> impl Iterator<Item = PendingApproval> {
         self.0
             .iter()
@@ -96,6 +100,15 @@ impl Session {
                 reason.to_owned(),
             ))))
         };
+        {
+            let state = self.lock()?;
+            ready(&state)?;
+            // Not even a refusal may go to a reused ID: the agent would take it
+            // for the answer to the request that still waits under it.
+            if state.holds_request(id) {
+                return Err(failure("ACP form", "duplicate request identity"));
+            }
+        }
         let form = match Form::parse(id.clone(), params) {
             Ok(form) => form,
             Err(reason) => return refused(reason),
@@ -105,9 +118,6 @@ impl Session {
         let named = params.get("sessionId").filter(|id| !id.is_null());
         if named.is_some_and(|id| id.as_str() != state.open.conversation()) {
             return refused("the form names another conversation");
-        }
-        if state.forms.0.values().any(|waiting| &waiting.rpc_id == id) {
-            return Err(failure("ACP form", "duplicate request identity"));
         }
         // No preset and no bypass fills in a form: it asks for words, not for leave.
         if !asks_owner(self.policy) {
@@ -169,6 +179,11 @@ impl Session {
             }
             state.forms.withdraw()
         };
+        if replies.is_empty() {
+            return Ok(());
+        }
+        // As in `send_replies`: the form leaves the host's list first.
+        self.notify_owner();
         self.send_form_replies(replies, self.reply_cx()).await
     }
 

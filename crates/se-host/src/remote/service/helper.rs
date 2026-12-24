@@ -28,13 +28,7 @@ impl Service {
                 value: ending.map_or(RemoteHelperState::Running, |ending| {
                     RemoteHelperState::Ended {
                         reason: ending.reason,
-                        notice: ending.notice.map(|text| {
-                            se_types::terminal::preview_text(
-                                &text,
-                                REMOTE_HELPER_NOTICE_BYTES,
-                                "...",
-                            )
-                        }),
+                        notice: ending.notice.map(|text| remote_helper_notice(&text)),
                     }
                 }),
             }

@@ -1,6 +1,12 @@
 //! What an agent list says about the approvals of the machine it came from.
 use super::*;
-use se_types::{AgentId, Provider, approval::ApprovalGrant};
+use se_types::{
+    AgentId, Provider,
+    approval::{
+        ApprovalGrant, ApprovalOption, ApprovalOptionKind, RedactedToolRequest, RequestOmission,
+    },
+};
+use serde_json::{Value, json};
 
 type Check = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -8,6 +14,8 @@ type Check = std::result::Result<(), Box<dyn std::error::Error>>;
 struct Far {
     capabilities: RemoteCapabilities,
     listed: Option<RemoteApprovalListBody>,
+    /// How it must be asked: an agent list wants compact approvals.
+    compact: bool,
 }
 impl RemoteClient for Far {
     fn capabilities(&self) -> RemoteFuture<'_, RemoteCapabilities> {
@@ -19,7 +27,7 @@ impl RemoteClient for Far {
         request: RemoteApprovalList,
     ) -> RemoteFuture<'_, RemoteApprovalListResult> {
         Box::pin(async move {
-            assert!(request.compact, "an agent list asks for compact approvals");
+            assert_eq!(request.compact, self.compact);
             let body = self.listed.clone();
             Ok(RemoteApprovalListResult {
                 schema: RemoteApprovalListResult::SCHEMA.into(),
@@ -103,6 +111,7 @@ async fn rows_say_what_waits_or_that_it_is_not_known() -> Check {
     let current = Far {
         capabilities: named,
         listed: Some(listed.clone()),
+        compact: true,
     };
     let [first, second] = &rows(&current).await?[..] else {
         return Err("two rows".into());
@@ -121,6 +130,7 @@ async fn rows_say_what_waits_or_that_it_is_not_known() -> Check {
     let older = Far {
         capabilities: RemoteCapabilities::default(),
         listed: Some(listed.clone()),
+        compact: true,
     };
     for row in rows(&older).await? {
         assert!(matches!(row, Read::Unknown { .. }), "{row:?}");
@@ -131,10 +141,137 @@ async fn rows_say_what_waits_or_that_it_is_not_known() -> Check {
         let far = Far {
             capabilities: named,
             listed,
+            compact: true,
         };
         for row in rows(&far).await? {
             assert!(matches!(row, Read::Unreadable { .. }), "{row:?}");
         }
     }
+    Ok(())
+}
+
+/// `request` as the Owner gets it from a far machine that sent it like this.
+async fn shown(request: RedactedToolRequest) -> std::result::Result<RedactedToolRequest, SeError> {
+    let mut view = waiting_on(1, "apr_0000000000000001")?;
+    view.request = Some(request);
+    let far = Far {
+        capabilities: RemoteCapabilities::default(),
+        listed: Some(RemoteApprovalListBody {
+            approvals: vec![view],
+            omitted_requests: 0,
+            omitted_approvals: 0,
+        }),
+        compact: false,
+    };
+    let mut listed = read(&far, RemoteApprovalList::default()).await?;
+    let view = listed.approvals.pop();
+    view.and_then(|view| view.request)
+        .ok_or_else(|| refused("the request was lost"))
+}
+
+/// Whether any text or name in `value` could still act on a terminal, break its
+/// line or hide a character.
+fn acts(value: &Value) -> bool {
+    let raw = |text: &str| {
+        text.chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{ad}' | '\u{200d}' | '\u{202e}'))
+    };
+    match value {
+        Value::String(text) => raw(text),
+        Value::Array(items) => items.iter().any(acts),
+        Value::Object(fields) => fields.iter().any(|(name, value)| raw(name) || acts(value)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Protects: no part of a far machine's request reaches the Owner's screen raw,
+/// and a request that held such text says so.
+#[tokio::test]
+async fn every_part_of_a_far_request_is_escaped_and_admits_it() -> Check {
+    fn offer(id: &str, name: &str) -> Vec<ApprovalOption> {
+        vec![ApprovalOption {
+            id: id.into(),
+            name: name.into(),
+            kind: ApprovalOptionKind::AllowOnce,
+        }]
+    }
+    type Hide = fn(&mut RedactedToolRequest);
+    let parts: [(&str, Hide); 17] = [
+        ("title line break", |r| r.title = Some("a\nb".into())),
+        ("title joiner", |r| r.title = Some("pay\u{ad}pal".into())),
+        ("kind", |r| r.kind = Some("execute\n".into())),
+        ("name", |r| r.name = Some("Ba\u{200d}sh".into())),
+        ("cwd", |r| r.cwd = Some("/work\n/etc".into())),
+        ("reason", |r| r.policy_reason = Some("\u{202e}why".into())),
+        ("target", |r| {
+            r.prioritized_targets = vec!["/\u{1b}[2K".into()]
+        }),
+        ("option id", |r| r.options = offer("yes\nno", "Allow")),
+        ("option name", |r| r.options = offer("yes", "Al\u{ad}low")),
+        ("input name", |r| r.raw_input = Some(json!({"a\nb": 1}))),
+        ("input joiner", |r| {
+            r.raw_input = Some(json!([{"a\u{ad}b": 1}]))
+        }),
+        ("content", |r| r.content = Some(json!(["\u{1b}[2J"]))),
+        ("metadata name", |r| {
+            r.metadata.insert("\u{1b}]0;owned\u{7}".into(), json!(1));
+        }),
+        ("metadata value", |r| {
+            r.metadata.insert("note".into(), json!("\u{1b}[2J"));
+        }),
+        ("replaced path", |r| {
+            r.redacted_paths = vec!["/title\u{202e}".into()]
+        }),
+        ("earlier update", |r| {
+            r.from_earlier_update = vec!["/title\u{202e}".into()];
+        }),
+        ("left-out field", |r| {
+            r.omitted.push(RequestOmission {
+                field: "/raw_input/\u{202e}cod".into(),
+                bytes: Some(1),
+                reason: None,
+            });
+        }),
+    ];
+    let mut leaks = Vec::new();
+    for (part, hide) in parts {
+        let mut sent = RedactedToolRequest::default();
+        hide(&mut sent);
+        assert!(acts(&serde_json::to_value(&sent)?), "{part} hides nothing");
+        let shown = shown(sent).await?;
+        if acts(&serde_json::to_value(&shown)?) || !shown.terminal_escaped {
+            leaks.push(part);
+        }
+    }
+    assert!(leaks.is_empty(), "raw or not admitted: {leaks:?}");
+    Ok(())
+}
+
+/// Protects: escaping loses nothing. Prose and values keep their lines, text
+/// the far machine escaped itself stays as it is, and two names that come to
+/// read the same are both still there.
+#[tokio::test]
+async fn escaping_a_far_request_loses_nothing() -> Check {
+    let clean = RedactedToolRequest {
+        title: Some("make \\u{1b}".into()),
+        policy_reason: Some("Outside.\n\tAsk first.".into()),
+        prioritized_targets: vec!["/etc/hosts".into()],
+        raw_input: Some(json!({"command": "make\n\tall", "\\u{1b}": "\\u{1b}"})),
+        metadata: [("note".into(), json!("one\ntwo"))].into(),
+        redacted_paths: vec!["/raw_input/command".into()],
+        ..RedactedToolRequest::default()
+    };
+    assert_eq!(shown(clean.clone()).await?, clean);
+
+    let twins = json!({"\u{1b}": 1, "\\u{1b}": 2});
+    let sent = RedactedToolRequest {
+        raw_input: Some(twins.clone()),
+        metadata: serde_json::from_value(twins)?,
+        ..RedactedToolRequest::default()
+    };
+    let shown = shown(sent).await?;
+    let both = json!({"\\u{1b}": 1, "\\u{1b}+": 2});
+    assert_eq!(shown.raw_input.as_ref(), Some(&both));
+    assert_eq!(serde_json::to_value(&shown.metadata)?, both);
     Ok(())
 }

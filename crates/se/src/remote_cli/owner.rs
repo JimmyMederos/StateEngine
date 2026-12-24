@@ -102,7 +102,10 @@ fn run<H: OwnerCommands + Presentation + 'static>(
     if name == "init" && !m.get_flag("help") {
         return init::run(m, json, &mut stdout, &mut stderr, host);
     }
-    if matches!(name, "approvals" | "approve" | "deny") && !m.get_flag("help") {
+    if matches!(name, "approvals" | "approve" | "deny")
+        && !m.get_flag("help")
+        && !m.get_flag("version")
+    {
         drop((stdout, stderr));
         return host.approvals(name, m);
     }

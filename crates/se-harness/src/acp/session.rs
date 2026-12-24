@@ -489,6 +489,9 @@ impl Session {
             )
         };
         self.signal();
+        // The host is woken first, so nothing withdrawn here is still on its
+        // list when the agent reads the answer.
+        self.notify_owner();
         for (request, id, response) in requests {
             self.connection
                 .respond(id, response, remaining(&cx, until)?)
@@ -643,6 +646,12 @@ impl State {
             self.failure = Some(body);
             self.phase_started = Some(std::time::Instant::now());
         }
+    }
+
+    /// Whether a request of the agent is still open under `id`. Permissions and
+    /// forms arrive on one stream, so neither may reuse an ID of the other.
+    fn holds_request(&self, id: &Value) -> bool {
+        self.permissions.values().any(|open| &open.id == id) || self.forms.holds(id)
     }
 }
 

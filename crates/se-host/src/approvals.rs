@@ -46,8 +46,9 @@ pub(crate) fn bounded_list(
     };
     for mut view in approvals {
         let request = view.request.take();
-        // A comma, and one more byte should `request_complete` turn false below.
-        let size = encoded_len(&view)? + 2;
+        // A comma, and one more byte where `request_complete` may turn false
+        // below. An approval so takes the same room with its request or without.
+        let size = encoded_len(&view)? + 1 + usize::from(view.request_complete);
         if !listed.is_empty() && used + size > limit.saturating_sub(held_back) {
             break;
         }

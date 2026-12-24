@@ -1,7 +1,7 @@
 //! Two private homes with the installed binary, paired as two machines are:
 //! the Owner answers from one what waits on the other, and an agent hears how
 //! the helper it sent across ended.
-#![cfg(target_os = "linux")]
+#![cfg(all(feature = "remote", target_os = "linux"))]
 
 mod machines;
 

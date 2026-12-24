@@ -10,7 +10,7 @@ mod acp_fake_io;
 mod acp_waiting;
 
 use acp_fake_io::{Check, cx};
-use acp_waiting::{Acp, asking};
+use acp_waiting::{Acp, asking, yes_or_no};
 use se_config::config_policy::Preset;
 use se_core::ops::ApprovalGrant;
 use se_harness::{
@@ -18,6 +18,8 @@ use se_harness::{
     harness::binding::{ApprovalDecision, FormAnswer, PendingApproval},
 };
 use serde_json::{Map, Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Notify;
 
 fn color() -> Value {
     json!({"type": "object", "required": ["color"], "properties": {
@@ -122,6 +124,9 @@ async fn answers_that_do_not_fit_leave_the_form_waiting() -> Check {
         "sure": {"type": "boolean"},
         "tags": {"type": "array", "minItems": 1, "maxItems": 2,
             "items": {"type": "string", "enum": ["a", "b", "c"]}},
+        "once": {"type": "array", "uniqueItems": true, "minItems": null,
+            "items": {"type": "string", "enum": ["a", "b"]}},
+        "short": {"type": "string", "enum": ["ab", "abcde"], "maxLength": 4},
         "titled": {"type": "array", "items": {"anyOf": [{"const": "x", "title": "X"}]}},
         "novel": {"type": "matrix"}}});
     let pending = parked(&acp, &form(schema)).await?;
@@ -141,6 +146,10 @@ async fn answers_that_do_not_fit_leave_the_form_waiting() -> Check {
         ("tags", json!({"name": "ok", "tags": []})),
         ("tags", json!({"name": "ok", "tags": ["a", "b", "c"]})),
         ("tags", json!({"name": "ok", "tags": ["z"]})),
+        ("tags", json!({"name": "ok", "tags": ["a", 1]})),
+        ("once", json!({"name": "ok", "once": ["a", "a"]})),
+        ("short", json!({"name": "ok", "short": "abcde"})),
+        ("short", json!({"name": "ok", "short": "abc"})),
         ("titled", json!({"name": "ok", "titled": ["X"]})),
         ("novel", json!({"name": "ok", "novel": [[1]]})),
     ] {
@@ -159,7 +168,7 @@ async fn answers_that_do_not_fit_leave_the_form_waiting() -> Check {
     let plain = acp.decide(id, ApprovalDecision::Approve, None).await;
     assert!(plain.is_err());
     let good = json!({"name": "ét", "level": "low", "count": 5, "ratio": 0.5, "sure": false,
-        "tags": ["a", "c"], "titled": ["x"]});
+        "tags": ["a", "a"], "once": ["b", "a"], "short": "ab", "titled": ["x"]});
     accept(&acp, id, good.clone()).await??;
     assert_eq!(answered(&acp, 0).await?["content"], good);
     Ok(())
@@ -223,6 +232,12 @@ async fn other_modes_and_unbounded_forms_are_refused() -> Check {
         change(&mut params);
         params
     };
+    let limited = |field: Value| form(json!({"type": "object", "properties": {"a": field}}));
+    let list = |key: &str, limit: Value| {
+        let mut field = json!({"type": "array", "items": {"type": "string", "enum": ["a"]}});
+        field[key] = limit;
+        field
+    };
     let mut deep = json!({"type": "string"});
     for _ in 0..40 {
         deep = json!({"type": "array", "items": deep});
@@ -265,6 +280,16 @@ async fn other_modes_and_unbounded_forms_are_refused() -> Check {
             form(json!({"type": "object", "properties": {"a": {"type": "string", "enum": []}}})),
             "choices",
         ),
+        (
+            limited(json!({"type": "integer", "minimum": "10"})),
+            "limits",
+        ),
+        (
+            limited(json!({"type": "string", "minLength": true})),
+            "limits",
+        ),
+        (limited(list("maxItems", json!([2]))), "limits"),
+        (limited(list("uniqueItems", json!("yes"))), "uniqueItems"),
     ];
     for (id, (params, named)) in cases.into_iter().enumerate() {
         send(&acp, id, &params)?;
@@ -300,10 +325,15 @@ async fn a_form_ends_with_its_turn() -> Check {
 
     let stopped = Acp::open().await?;
     parked(&stopped, &form(color())).await?;
+    let wake = Arc::new(Notify::new());
+    stopped.session.arm(&wake)?;
+    let woken = || tokio::time::timeout(Duration::from_millis(200), wake.notified());
+    while woken().await.is_ok() {}
     let session = stopped.session.clone();
     let cancel = cx()?;
     let cancelling = tokio::spawn(async move { session.cancel(cancel).await });
     assert_eq!(answered(&stopped, 0).await?, json!({"action": "cancel"}));
+    assert!(woken().await.is_ok(), "the host still lists the form");
     let prompt = stopped.io.write(2).await?;
     stopped
         .io
@@ -321,6 +351,38 @@ async fn a_form_ends_with_its_turn() -> Check {
     )?;
     lost.waiting(0).await?;
     assert!(lost.session.observe()?.failure.is_some(), "a reused ID");
+    Ok(())
+}
+
+/// Protects: forms and tool approvals share one stream of request IDs. A request
+/// that reuses an ID still waiting ends the session, and nothing is sent under
+/// that ID, since the agent could take it for the answer to the other request.
+#[tokio::test]
+async fn an_id_that_still_waits_is_never_reused() -> Check {
+    let call = json!({"toolCallId": "call-1", "title": "make", "kind": "execute"});
+    let malformed = form(json!({"type": "string"}));
+    for (case, second) in [
+        ("a form, then a call", None),
+        ("a call, then a form", Some(form(color()))),
+        ("a call, then a malformed form", Some(malformed)),
+    ] {
+        let acp = Acp::open().await?;
+        match &second {
+            None => {
+                parked(&acp, &form(color())).await?;
+                acp.request(0, call.clone(), yes_or_no())?;
+            }
+            Some(form) => {
+                acp.ask(0, call.clone()).await?;
+                send(&acp, 0, form)?;
+            }
+        }
+        acp.waiting(0).await.map_err(|e| format!("{case}: {e}"))?;
+        let failure = acp.session.observe()?.failure.ok_or("no failure")?;
+        assert!(failure.message().contains("duplicate request"), "{case}");
+        let writes = acp.io.writes.lock().map_err(|_| "poisoned")?.clone();
+        assert!(writes.iter().all(|v| v["id"] != 100), "{case}: {writes:?}");
+    }
     Ok(())
 }
 

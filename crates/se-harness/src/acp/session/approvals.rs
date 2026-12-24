@@ -180,9 +180,7 @@ pub(super) fn end_changed(state: &mut State, update: &Value) -> Result<Vec<Reply
 }
 
 pub(super) fn ensure_permission_slot(state: &State, id: &Value) -> Result<()> {
-    let busy = state.active.is_none()
-        || state.permissions.len() >= 32
-        || state.permissions.values().any(|v| &v.id == id);
+    let busy = state.active.is_none() || state.permissions.len() >= 32 || state.holds_request(id);
     (!busy).then_some(()).ok_or_else(|| {
         failure(
             "ACP permission",

@@ -46,6 +46,7 @@ enum FieldKind {
     Flag,
     Several {
         count: Range,
+        unique: bool,
         choices: BTreeSet<String>,
     },
     /// A field type this version does not know. It is shown and never answered.
@@ -60,12 +61,22 @@ struct Range {
 }
 
 impl Range {
-    fn of(schema: &Map<String, Value>, least: &str, most: &str) -> Self {
-        let limit = |key: &str| schema.get(key).and_then(Value::as_f64);
-        Self {
-            least: limit(least),
-            most: limit(most),
-        }
+    fn of(
+        schema: &Map<String, Value>,
+        least: &str,
+        most: &str,
+    ) -> std::result::Result<Self, Refused> {
+        let limit = |key: &str| match schema.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(limit) => limit
+                .as_f64()
+                .map(Some)
+                .ok_or("a field's limits must be numbers"),
+        };
+        Ok(Self {
+            least: limit(least)?,
+            most: limit(most)?,
+        })
     }
 
     fn holds(self, value: f64) -> bool {
@@ -162,12 +173,21 @@ impl Form {
 impl Field {
     fn check(&self, value: &Value) -> Result<()> {
         let expected = match &self.kind {
-            FieldKind::Text { length, choices } => match (value.as_str(), choices) {
-                (Some(text), Some(choices)) if choices.contains(text) => return Ok(()),
-                (_, Some(choices)) => one_of(choices),
-                (Some(text), None) if length.holds(text.chars().count() as f64) => return Ok(()),
-                (_, None) => length.describe("text with a length in characters"),
-            },
+            FieldKind::Text { length, choices } => {
+                let fits = value.as_str().is_some_and(|text| {
+                    length.holds(text.chars().count() as f64)
+                        && choices.as_ref().is_none_or(|choices| choices.contains(text))
+                });
+                if fits {
+                    return Ok(());
+                }
+                let limits = length.describe("text with a length in characters");
+                match (length, choices) {
+                    (_, None) => limits,
+                    (Range { least: None, most: None }, Some(choices)) => one_of(choices),
+                    (_, Some(choices)) => format!("{limits}, {}", one_of(choices)),
+                }
+            }
             FieldKind::Number { whole, value: range } => {
                 match value.as_f64() {
                     Some(number)
@@ -185,17 +205,26 @@ impl Field {
                 }
                 "true or false".into()
             }
-            FieldKind::Several { count, choices } => {
-                let picked = value.as_array();
-                let known = picked.is_some_and(|picked| {
-                    picked
-                        .iter()
-                        .all(|item| item.as_str().is_some_and(|item| choices.contains(item)))
+            FieldKind::Several {
+                count,
+                unique,
+                choices,
+            } => {
+                let fits = value.as_array().is_some_and(|picked| {
+                    let mut seen = BTreeSet::new();
+                    count.holds(picked.len() as f64)
+                        && picked.iter().all(|item| {
+                            item.as_str().is_some_and(|item| {
+                                choices.contains(item) && (seen.insert(item) || !unique)
+                            })
+                        })
                 });
-                if known && picked.is_some_and(|picked| count.holds(picked.len() as f64)) {
+                if fits {
                     return Ok(());
                 }
-                format!("{}, each {}", count.describe("a list with a length"), one_of(choices))
+                let limits = count.describe("a list with a length");
+                let each = if *unique { "each different and" } else { "each" };
+                format!("{limits}, {each} {}", one_of(choices))
             }
             FieldKind::Unknown => {
                 "no answer, because this version does not know the field's type; deny the form instead"
@@ -267,19 +296,25 @@ fn fields(schema: &Map<String, Value>) -> std::result::Result<Vec<Field>, Refuse
 fn kind(schema: &Map<String, Value>) -> std::result::Result<FieldKind, Refused> {
     Ok(match schema.get("type").and_then(Value::as_str) {
         Some("string") => FieldKind::Text {
-            length: Range::of(schema, "minLength", "maxLength"),
+            length: Range::of(schema, "minLength", "maxLength")?,
             choices: choices(schema, "oneOf")?,
         },
         Some(name @ ("number" | "integer")) => FieldKind::Number {
             whole: name == "integer",
-            value: Range::of(schema, "minimum", "maximum"),
+            value: Range::of(schema, "minimum", "maximum")?,
         },
         Some("boolean") => FieldKind::Flag,
         Some("array") => {
             let items = schema.get("items").and_then(Value::as_object);
             match items.map(|items| choices(items, "anyOf")).transpose()? {
                 Some(Some(choices)) => FieldKind::Several {
-                    count: Range::of(schema, "minItems", "maxItems"),
+                    count: Range::of(schema, "minItems", "maxItems")?,
+                    unique: match schema.get("uniqueItems") {
+                        None | Some(Value::Null) => false,
+                        Some(unique) => unique
+                            .as_bool()
+                            .ok_or("`uniqueItems` must be true or false")?,
+                    },
                     choices,
                 },
                 Some(None) | None => FieldKind::Unknown,
