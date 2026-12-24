@@ -35,7 +35,7 @@ const LEVEL: f64 = 1.2;
 /// What is left is decided between texts this far apart. A byte of the long
 /// one costs up to 16 times as much in a reader that starts over at every
 /// mark, and at least 4 times in the mildest that comes this far. The most in
-/// any reader as it should be is 1.9, for elements left open, which look a
+/// any reader as it should be is about 2, for elements left open, which look a
 /// fixed distance back.
 const SHORT: usize = 1 << 12;
 const LONG: usize = 1 << 16;
