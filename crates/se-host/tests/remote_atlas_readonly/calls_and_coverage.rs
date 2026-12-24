@@ -139,7 +139,7 @@ async fn exercise_coverage(client: &dyn RemoteClient, project: &ProjectId) -> Ch
     let text = compact(client, coverage(project)).await?;
     require(
         text.contains("private, never opened · 1 file\n[1 not named]")
-            && text.contains("ignored by Git · 1: not named"),
+            && text.contains("ignored by Git · 1, nothing more to index\n[1 not named]"),
         format!("the names must be said to be missing: {text}"),
     )
 }
