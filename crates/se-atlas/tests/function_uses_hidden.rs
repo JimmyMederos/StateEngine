@@ -79,10 +79,10 @@ const CASES: &[Case] = &[
             ),
         ],
         &[
-            ("inline", &["?crates/user/src/lib.rs:2"]),
+            ("inline", &["crates/user/src/lib.rs:2"]),
             ("by_macro", &["?crates/core/src/lib.rs:3"]),
-            ("made", &["?crates/user/src/lib.rs:3"]),
-            ("method", &["?crates/user/src/lib.rs:4"]),
+            ("made", &["crates/user/src/lib.rs:3"]),
+            ("method", &["crates/user/src/lib.rs:4"]),
         ],
     ),
     (

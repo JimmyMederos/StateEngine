@@ -6,8 +6,7 @@
 use super::{imports::Bound, resolve::Code, source::Source};
 use crate::index::{
     Result,
-    extract::{Grammar, same_family},
-    store::ReadSnapshot,
+    extract::{Grammar, manifests::parse_cargo_toml, same_family},
 };
 use crate::query::dir_of;
 use std::{
@@ -485,14 +484,36 @@ impl Code<'_> {
         let known = match &self.modules.libraries {
             Some(known) => known,
             None => {
-                let mut found = libraries(self.snapshot)?;
-                if self.defs.file_at("Cargo.toml")?.is_some() {
-                    found.remove("");
-                }
+                let found = self.libraries()?;
                 self.modules.libraries.insert(found)
             }
         };
         Ok(known.get(name).copied())
+    }
+
+    /// Every `src/lib.rs` by the name of its crate, which is the one of the
+    /// folder that holds `src` unless its manifest says otherwise.
+    fn libraries(&mut self) -> Result<HashMap<String, i64>> {
+        let mut select = (self.snapshot.connection())
+            .prepare_cached("SELECT path, id FROM files WHERE path GLOB '*src/lib.rs'")?;
+        let rows = select.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (path, id) = row?;
+            let folder = path.strip_suffix("src/lib.rs").unwrap_or("");
+            let manifest = format!("{folder}Cargo.toml");
+            let told = match self.defs.file_at(&manifest)? {
+                Some(file) => self.sources.get(file)?,
+                None => None,
+            };
+            let told = told.and_then(|told| parse_cargo_toml(&manifest, told.raw().as_bytes()));
+            let name = folder.trim_end_matches('/').rsplit('/').next();
+            let name = name.unwrap_or("").replace('-', "_");
+            out.insert(told.map_or(name, |told| told.ident), id);
+        }
+        Ok(out)
     }
 
     /// Whether a word no module answers to may be the name of a crate here.
@@ -500,25 +521,6 @@ impl Code<'_> {
         let known = self.modules.libraries.as_ref();
         known.is_some_and(|known| known.contains_key(""))
     }
-}
-
-/// `src/lib.rs` files by the name of the folder that holds `src`, which is
-/// the crate's name unless its manifest says otherwise.
-fn libraries(snapshot: &ReadSnapshot<'_>) -> Result<HashMap<String, i64>> {
-    let mut select = snapshot
-        .connection()
-        .prepare_cached("SELECT path, id FROM files WHERE path GLOB '*src/lib.rs'")?;
-    let rows = select.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-    })?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (path, id) = row?;
-        let folder = path.strip_suffix("/src/lib.rs").unwrap_or("");
-        let name = folder.rsplit('/').next().unwrap_or(folder);
-        out.insert(name.replace('-', "_"), id);
-    }
-    Ok(out)
 }
 
 fn split(path: &str) -> Vec<&str> {

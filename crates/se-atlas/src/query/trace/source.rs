@@ -233,6 +233,11 @@ impl Source {
         self.text.raw.get(from..to).unwrap_or("")
     }
 
+    /// The whole text as it is written.
+    pub fn raw(&self) -> &str {
+        &self.text.raw
+    }
+
     pub fn in_import(&self, at: usize) -> bool {
         let spans = &self.text.code().imports;
         let index = spans.partition_point(|(start, _)| *start <= at);
