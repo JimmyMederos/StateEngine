@@ -468,9 +468,12 @@ fn oversized_multiline_source_file_reports_partial_with_source_bytes_limit() -> 
     assert_eq!(summary.coverage.partial_files, 0);
     whole.stop(STOP_TIMEOUT)?;
 
-    let line = "// the same words on every line of a very long comment\n";
+    // Words would double the time it takes to read and prove nothing more.
+    let line = format!("// {}\n", "-".repeat(76));
     let lines = usize::try_from(FULL_READ_LIMIT)? / line.len() + 1;
     let huge = format!("export const first = 1;\n{}", line.repeat(lines));
+    // Reading 32 MiB takes a while in a build without optimization.
+    let patience = Duration::from_secs(60);
     let mut live = LiveRoot::start(
         "oversized-multiline-partial",
         &[
@@ -479,7 +482,7 @@ fn oversized_multiline_source_file_reports_partial_with_source_bytes_limit() -> 
         ],
     )?;
     let root = live.root()?;
-    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+    let deadline = std::time::Instant::now() + patience;
     let summary = loop {
         let s = root.summary()?;
         if matches!(s.state, se_types::code::IndexState::Partial { .. })
