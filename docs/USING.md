@@ -223,7 +223,8 @@ out when a tool wrote it (`node_modules`, a Python environment, a folder with a
 `CACHEDIR.TAG`), and `.atlasignore` leaves out whatever you list in it, tracked or not.
 Another worktree of the same repository inside the project (`.claude/worktrees/one`) is
 left out too; asked from inside it, Atlas answers from an index of its own.
-Private files such as `.env`, `.pgpass`, `*.tfvars` and keys are never opened. `se atlas
+Private files such as `.env`, `.pgpass`, `*.tfvars` and keys, and copies of them such as
+`server.key.bak`, are never opened. `se atlas
 coverage` counts the project again, sets the index against that count and against Git's own
 list, and names each file that is not indexed in full with the reason, and each file that
 is still in the index but no longer belongs there:
