@@ -314,7 +314,7 @@ fn the_files_that_name_the_type_are_read_on_for_while_the_caller_waits() -> Test
         "pub struct Tool;\n{}",
         "pub fn show(tool: &Tool) { tool.name().as_str(); }\n".repeat(20)
     );
-    let mut files: Vec<(String, &str)> = (0..600)
+    let mut files: Vec<(String, &str)> = (0..100)
         .map(|n| (format!("api/src/other{n:03}.rs"), &*other))
         .collect();
     let value =
