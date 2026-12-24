@@ -1,18 +1,24 @@
 //! Typo-tolerant code search over the Atlas v5 index, confirmed against the
 //! files.
 //!
-//! The index answers first. Each query word resolves to vocabulary tokens
-//! (exact, separator-stripped, then typo matches; see [`fuzzy`]); punctuated
-//! words and quoted phrases are literals that narrow the files by their
-//! identifier parts. The best `<= 50` candidate files are then read through
-//! [`IndexSourceRoot`] custody and only lines that really contain a match
-//! become hits; symbol definitions come straight from the index. Every
-//! SQLite read runs inside one [`Reader::snapshot`].
+//! The index names every file a query may match in: each query word resolves
+//! to vocabulary tokens (exact, separator-stripped, then typo matches; see
+//! [`fuzzy`]), and [`narrow`] finds the files of every token holding one of
+//! those spellings. Punctuated words, quoted phrases and the literals of a
+//! regex narrow the files the same way. All of those files are then read
+//! through [`IndexSourceRoot`] custody, several at a time, and only lines
+//! that really contain a match become hits; symbol definitions come straight
+//! from the index. Every SQLite read runs inside one [`Reader::snapshot`].
 //!
-//! The whole tree is scanned only when the index cannot narrow the query: a
-//! cold index with nothing committed yet, a regex with no literal anchor, or
-//! a query of operators alone. That scan is bounded by the soft deadline and
-//! a byte cap and returns what it found with `deadline_reached` set.
+//! When the index cannot narrow a query (a regex without a literal, or a
+//! query of operators alone), every indexed file in scope is read; before the
+//! index has seen the whole tree, the tree is walked instead. Either way
+//! [`SearchOutcome::scan_reason`] says so.
+//!
+//! An answer counts every match, on its page or not. When something was left
+//! unexamined it says what and why: files past the deadline, files that hold
+//! only some of several words, and files that could not be read are separate
+//! counts.
 //!
 //! No hit is invented: a literal that is not confirmed yields nothing, and
 //! close spellings found when nothing matched come back separately as
@@ -24,6 +30,7 @@ mod fuzzy;
 mod idea;
 mod index;
 mod live;
+mod narrow;
 mod query;
 mod rank;
 mod read;
@@ -31,7 +38,8 @@ pub(crate) mod ref_lines;
 mod ref_listed;
 pub(crate) mod ref_members;
 mod ref_scope;
-mod regex;
+mod run;
+mod scan;
 pub mod stop;
 mod symbols;
 
@@ -42,13 +50,11 @@ use crate::index::{
     store::Reader,
     walk::WalkOptions,
 };
-pub use confirm::{FileRead, LiteralLines, hit_text};
+pub use confirm::{FileRead, hit_text};
 pub use fuzzy::spellings;
 pub(crate) use fuzzy::{max_distance, osa_distance};
 pub use idea::Ideas;
-use query::Parsed;
 pub use rank::Signal;
-use rusqlite::OptionalExtension;
 use std::{
     sync::{
         Arc,
@@ -61,10 +67,14 @@ pub const DEFAULT_LIMIT: usize = 20;
 pub const MAX_LIMIT: usize = 200;
 pub const DEFAULT_MAX_BYTES: usize = 16_384;
 pub const MAX_MAX_BYTES: usize = 262_144;
-/// The soft deadline: past it, a search returns what it has.
+/// The most hits a page may skip: a search holds every hit up to the end of
+/// its page while it ranks them.
+pub const MAX_OFFSET: usize = 50_000;
+/// The soft deadline of a query answered from the index alone.
 pub const DEFAULT_DEADLINE: Duration = Duration::from_millis(250);
-/// Candidate files read to confirm matches.
-pub const MAX_CONFIRM_FILES: usize = 50;
+/// The soft deadline of a search, which reads every file that may match. It
+/// is a ceiling for very large trees and busy machines, not a target.
+pub const SEARCH_DEADLINE: Duration = Duration::from_millis(1_500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QueryMode {
@@ -100,6 +110,14 @@ pub struct SearchRequest {
     pub in_paths: Vec<String>,
     /// Languages to keep; empty keeps all.
     pub languages: Vec<LanguageTag>,
+    /// Files that changed since they were indexed, root-relative: their lines
+    /// and declarations are read from the files, never from the index.
+    pub changed: Vec<String>,
+    /// More files may have changed than `changed` names, so the files to read
+    /// are listed from the tree.
+    pub unsettled: bool,
+    /// Ranked hits before the page, at most [`MAX_OFFSET`].
+    pub offset: usize,
     /// Hits per page, at most [`MAX_LIMIT`]; zero means the default.
     pub limit: usize,
     /// Bytes of paths and text per page, at most [`MAX_MAX_BYTES`]; zero
@@ -119,9 +137,12 @@ impl SearchRequest {
             ideas: Ideas::Auto,
             in_paths: Vec::new(),
             languages: Vec::new(),
+            changed: Vec::new(),
+            unsettled: false,
+            offset: 0,
             limit: DEFAULT_LIMIT,
             max_bytes: DEFAULT_MAX_BYTES,
-            deadline: DEFAULT_DEADLINE,
+            deadline: SEARCH_DEADLINE,
             walk: WalkOptions::default(),
         }
     }
@@ -139,6 +160,31 @@ impl SearchRequest {
             n => n.min(MAX_MAX_BYTES),
         }
     }
+
+    fn slice(&self) -> Slice {
+        Slice {
+            offset: self.offset.min(MAX_OFFSET),
+            limit: self.limit(),
+            max_bytes: self.max_bytes(),
+        }
+    }
+}
+
+/// The part of the ranked hits one page holds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Slice {
+    /// Hits before it.
+    pub offset: usize,
+    pub limit: usize,
+    /// Of paths and text; the first hit is kept whatever its size.
+    pub max_bytes: usize,
+}
+
+impl Slice {
+    /// Hits up to its end.
+    pub fn reach(&self) -> usize {
+        self.offset.saturating_add(self.limit)
+    }
 }
 
 /// Where a hit came from.
@@ -147,7 +193,7 @@ pub enum HitSource {
     /// Index candidates, confirmed in the file where a line is shown.
     #[default]
     Index,
-    /// A bounded scan of the tree.
+    /// A scan of every file in scope.
     LiveScan,
 }
 
@@ -217,6 +263,9 @@ pub struct Hit {
     pub path: String,
     /// 1-based; 0 when the hit is the file's path.
     pub line: u32,
+    /// The byte of the line where the first match starts, from 0; also 0 for
+    /// a hit that no line was read for.
+    pub column: u32,
     pub field: HitField,
     pub symbol_kind: Option<SymbolKind>,
     /// The line, the declaration header, or the path. For a guess, the
@@ -246,62 +295,105 @@ pub enum PageEnd {
 #[derive(Clone, Debug, Default)]
 pub struct SearchOutcome {
     pub hits: Vec<Hit>,
-    /// Close spellings, only when `hits` is empty.
+    /// Close spellings, only when nothing matched.
     pub guesses: Vec<Hit>,
     pub source: HitSource,
     pub page_end: PageEnd,
-    /// Ranked hits left off the page.
+    /// Every match found, on the page or not.
+    pub matches: usize,
+    /// Files holding a match.
+    pub matching_files: usize,
+    /// Definitions offered because they fit the description, on the page or
+    /// not. They are guesses and never among [`Self::matches`].
+    pub ideas: Offered,
+    /// Matches found, and guesses, that come after the page.
     pub omitted: usize,
-    /// True when hits may exist beyond those ranked, because the search
-    /// stopped early: see [`SearchOutcome::stopped_early`].
+    /// True when there may be matches beyond those counted, because something
+    /// was left unexamined: see [`SearchOutcome::stopped_early`].
     pub omitted_at_least: bool,
-    /// Files the index named as candidates (after the scope filter where
-    /// it was checked).
+    /// Files in scope that may hold a match.
     pub candidate_files: usize,
     /// Files read to confirm or scan.
     pub files_read: usize,
-    /// Candidates not read: past the confirmation cap or the deadline.
+    /// Candidates the deadline left unread.
     pub files_unread: usize,
+    /// Candidates left unread because the page was already full of matches
+    /// for more of the query's terms than they hold. A later page reads them.
+    pub files_passed_over: usize,
+    /// Files that hold only some of the query's words and are not among the
+    /// best of those. No page reads them.
+    pub files_beyond_best: usize,
     /// Indexed files no longer present.
     pub files_absent: usize,
     /// Files the policy or custody refused to open.
     pub files_refused: usize,
     pub files_read_failed: usize,
-    /// Files read only in part: past the full-read limit or a line cap.
+    /// Candidates that are not text.
+    pub files_binary: usize,
+    /// Files read only in part, being too large to read whole.
     pub files_partly_read: usize,
     pub deadline_reached: bool,
-    /// A live scan stopped before the end of the tree, or its walk was
-    /// incomplete.
+    /// Part of the tree could not be listed.
     pub scan_incomplete: bool,
-    /// Why the tree was scanned instead of the index, for a live scan.
+    /// Why every file was scanned, when the index did not name the files.
     pub scan_reason: Option<ScanReason>,
 }
 
-/// Why a search scanned the tree.
+/// The guesses made for a description.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Offered {
+    pub count: usize,
+    /// The deadline left files unread that are worth a guess. What is said of
+    /// the matches does not depend on it.
+    pub cut: bool,
+    /// The page ends among the guesses, and the matches that come after them
+    /// were not looked for yet: the page they are on does that. Those counted
+    /// are only the ones that lead.
+    pub matches_later: bool,
+}
+
+/// Why a search read every file in scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanReason {
     /// Nothing has been committed to the index yet.
     ColdIndex,
-    /// The query holds no word or identifier the index could look up.
+    /// A first build is still publishing, so the index does not know every
+    /// file.
+    BuildUnfinished,
+    /// Changes were lost, so the index does not know which files to doubt.
+    ChangesUnknown,
+    /// The query holds no word or identifier that narrows the files.
     NoIndexableTerms,
     /// A regex none of whose required literals narrows the files.
     NoLiteralAnchor,
-    /// A cold build is still publishing, so the trigrams a regex needs are
-    /// not written yet.
-    TrigramsPending,
-    /// Vocabulary supplementation hit the search deadline; scanned live instead.
-    VocabBudgetExceeded,
 }
 
 impl SearchOutcome {
-    /// Whether the search left something unexamined: the deadline, unread
-    /// candidates, partly read files, a stopped scan, or a symbol row cap.
+    /// Whether the search left something unexamined that its caller asked
+    /// for: files past the deadline, files that failed or were read in part,
+    /// a tree listed only in part, or a symbol row cap.
     pub fn stopped_early(&self) -> bool {
         self.deadline_reached
             || self.files_unread > 0
+            || self.files_read_failed > 0
             || self.files_partly_read > 0
             || self.scan_incomplete
-            || self.omitted_at_least
+            || (self.omitted_at_least && !self.ideas.matches_later)
+    }
+
+    /// Whether [`Self::matches`] may be short of the true count: the search
+    /// stopped early, left out files that hold only some of the words, or has
+    /// shown guesses alone so far.
+    pub fn matches_at_least(&self) -> bool {
+        self.stopped_early()
+            || self.ideas.matches_later
+            || self.files_passed_over > 0
+            || self.files_beyond_best > 0
+    }
+
+    /// Whether a later page may hold more than this one.
+    pub fn more_pages(&self) -> bool {
+        self.omitted > 0 || self.files_passed_over > 0 || self.ideas.matches_later
     }
 }
 
@@ -320,49 +412,7 @@ pub fn search(
             "a regex search matches lines of text; search with kind all or text",
         ));
     }
-    let snapshot = reader.snapshot()?;
-    let reason = if index_is_cold(snapshot.connection())? {
-        ScanReason::ColdIndex
-    } else {
-        match &parsed {
-            Parsed::Text { .. } if !parsed.indexable() => ScanReason::NoIndexableTerms,
-            Parsed::Text { words, literals } => {
-                return idea::text(&snapshot, root, request, words, literals, &budget);
-            }
-            Parsed::Regex { pattern, pieces } => {
-                match regex::search(&snapshot, root, request, pattern, pieces, &budget)? {
-                    Ok(outcome) => return Ok(outcome),
-                    Err(reason) => reason,
-                }
-            }
-        }
-    };
-    drop(snapshot);
-    let mut outcome = live::scan(root, request, &parsed, &budget)?;
-    outcome.scan_reason = Some(reason);
-    Ok(outcome)
-}
-
-/// Whether `kind` keeps a hit on `field`.
-pub(crate) fn keeps(kind: KindFilter, field: HitField) -> bool {
-    match kind {
-        KindFilter::All => true,
-        KindFilter::Symbol => field == HitField::Symbol,
-        KindFilter::Text => matches!(field, HitField::Signature | HitField::Body),
-        KindFilter::Path => field == HitField::Path,
-    }
-}
-
-/// Nothing has been committed and discovery has not finished.
-fn index_is_cold(conn: &rusqlite::Connection) -> Result<bool> {
-    let complete: Option<i64> = conn
-        .prepare_cached("SELECT discovery_complete FROM meta WHERE singleton=1")?
-        .query_row([], |row| row.get(0))
-        .optional()?;
-    let any_file: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM files)")?
-        .query_row([], |row| row.get(0))?;
-    Ok(complete.unwrap_or(0) == 0 && !any_file)
+    run::run(&reader.snapshot()?, root, request, parsed, &budget)
 }
 
 /// The soft deadline shared by every phase of one search.
@@ -385,6 +435,14 @@ impl Budget {
         let left = |stop: &Arc<AtomicBool>| stop.load(Ordering::Acquire);
         self.stop.as_ref().is_some_and(left)
             || self.until.is_some_and(|until| Instant::now() >= until)
+    }
+
+    /// Whether a file of `size` bytes can be read before the deadline.
+    pub fn covers(&self, size: u64) -> bool {
+        const BYTES_PER_MICROSECOND: u64 = 40;
+        let needed = Duration::from_micros(size / BYTES_PER_MICROSECOND);
+        self.until
+            .is_none_or(|until| until.saturating_duration_since(Instant::now()) >= needed)
     }
 
     /// The instant the deadline falls, for work that checks it itself.
@@ -424,13 +482,35 @@ impl Scope {
     }
 
     pub fn admits(&self, path: &str, lang: &str) -> bool {
-        let in_path = self.prefixes.is_empty()
+        self.within(path) && self.speaks(lang)
+    }
+
+    /// Whether `path` may be in scope, before its text says which language
+    /// it holds.
+    pub fn may_admit(&self, path: &str) -> bool {
+        self.admits(path, LanguageTag::detect(path).as_str())
+            || self.open(path) && self.within(path)
+    }
+
+    /// Whether only the text of `path` tells if its language is asked for.
+    pub fn open(&self, path: &str) -> bool {
+        !self.languages.is_empty() && LanguageTag::open(path)
+    }
+
+    /// Whether a file [`Self::may_admit`] let through is in scope.
+    pub fn admits_text(&self, path: &str, text: &str) -> bool {
+        !self.open(path) || self.speaks(LanguageTag::detect_in(path, text).as_str())
+    }
+
+    fn within(&self, path: &str) -> bool {
+        self.prefixes.is_empty()
             || self.prefixes.iter().any(|prefix| {
                 path.strip_prefix(prefix.as_str())
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            });
-        let in_language =
-            self.languages.is_empty() || self.languages.iter().any(|tag| tag.as_str() == lang);
-        in_path && in_language
+            })
+    }
+
+    fn speaks(&self, lang: &str) -> bool {
+        self.languages.is_empty() || self.languages.iter().any(|tag| tag.as_str() == lang)
     }
 }

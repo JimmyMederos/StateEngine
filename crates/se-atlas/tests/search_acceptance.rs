@@ -259,7 +259,7 @@ fn typo_queries_find_the_intended_identifier_first() -> TestResult {
 }
 
 #[test]
-fn an_exact_line_outranks_a_typo_match_in_a_better_field() -> TestResult {
+fn a_word_found_as_spelled_is_not_mixed_with_typo_matches() -> TestResult {
     let repo = TempDir::new("exact-first")?;
     // `app-QueryReader` indexes the joined token and its parts, never
     // `queryreader` alone, so the only token near the query is the typo.
@@ -275,16 +275,17 @@ fn an_exact_line_outranks_a_typo_match_in_a_better_field() -> TestResult {
         "{}",
         describe(&outcome.hits)
     );
-    let typo = outcome
-        .hits
-        .iter()
-        .position(|hit| hit.path == "src/decl.rs" && hit.field == HitField::Symbol)
-        .ok_or_else(|| format!("typo symbol missing:\n{}", describe(&outcome.hits)))?;
-    assert!(typo > 0);
-    assert!(matches!(
-        outcome.hits[typo].match_kind,
-        MatchKind::Fuzzy { .. }
-    ));
+    // Its count is of the word asked for, not of near misses.
+    assert_eq!(outcome.matches, 1, "{}", describe(&outcome.hits));
+
+    // A word found nowhere as spelled still finds the close name.
+    let outcome = index.text("QueryReedr")?;
+    let top = outcome.hits.first().ok_or("QueryReedr found nothing")?;
+    assert_eq!(
+        (top.path.as_str(), top.field),
+        ("src/decl.rs", HitField::Symbol)
+    );
+    assert!(matches!(top.match_kind, MatchKind::Fuzzy { .. }));
     Ok(())
 }
 
@@ -418,9 +419,13 @@ fn symbol_queries_past_the_row_cap_stay_honest() -> TestResult {
     assert_eq!(outcome.files_unread, 0);
     assert!(!outcome.stopped_early(), "{outcome:?}");
 
-    // The same mentions do exceed the confirmation cap for a text search.
+    // A text search reads every file mentioning it and counts every mention.
     let outcome = index.find(&kind("rarelydefined", KindFilter::Text))?;
-    assert!(outcome.files_unread > 0 && outcome.stopped_early());
+    assert!(!outcome.stopped_early(), "{outcome:?}");
+    assert!(outcome.candidate_files > 50, "{outcome:?}");
+    assert_eq!(outcome.files_read, outcome.candidate_files);
+    assert!(outcome.matches >= outcome.matching_files && outcome.matching_files > 50);
+    assert_eq!(outcome.omitted, outcome.matches - outcome.hits.len());
     Ok(())
 }
 
@@ -466,8 +471,7 @@ fn regex_anchors_reach_untrigrammed_and_case_folded_tokens() -> TestResult {
     assert!(index.reader.token_id(&digest)?.is_some());
     assert!(index.reader.token_id(&long_run)?.is_some());
 
-    // The digest's own pieces are digits or hex letters and never narrow;
-    // its label does, and the 64-byte token is confirmed by the expression.
+    // The label narrows, and the 64-byte token is confirmed by the expression.
     let outcome = index.find(&regex("sha256:[0-9a-f]{64}"))?;
     assert_eq!(outcome.source, HitSource::Index, "{outcome:?}");
     assert_eq!(
@@ -480,10 +484,11 @@ fn regex_anchors_reach_untrigrammed_and_case_folded_tokens() -> TestResult {
         "{}",
         describe(&outcome.hits)
     );
-    // Alone, the digest's pieces anchor nothing, so the tree is scanned.
+    // Hex digits from the middle of the digest narrow to the token around them.
     let outcome = index.find(&regex("cafe1234[0-9a-f]{4}"))?;
-    assert_eq!(outcome.scan_reason, Some(ScanReason::NoLiteralAnchor));
-    assert!(outcome.hits.iter().any(|hit| hit.path == "src/digest.rs"));
+    assert_eq!(outcome.source, HitSource::Index, "{outcome:?}");
+    let paths: Vec<&str> = outcome.hits.iter().map(|hit| hit.path.as_str()).collect();
+    assert_eq!(paths, ["src/digest.rs"]);
 
     // The piece narrows through the short token's trigrams; the long run
     // holding it is not trigrammed and must still be a candidate.
@@ -510,8 +515,8 @@ fn regex_anchors_reach_untrigrammed_and_case_folded_tokens() -> TestResult {
     let outcome = index.find(&regex("mixedCaseMarker"))?;
     assert!(outcome.hits.is_empty(), "{}", describe(&outcome.hits));
 
-    // `deadbeefcafe` is hex letters alone and sits inside a run longer than
-    // the token cap: it must not narrow to the one short token holding it.
+    // `deadbeefcafe` also sits inside a run longer than the token cap: it must
+    // not narrow to the one short token holding it.
     let outcome = index.find(&regex("deadbeefcafe"))?;
     let paths: Vec<&str> = outcome.hits.iter().map(|hit| hit.path.as_str()).collect();
     assert!(
@@ -663,7 +668,7 @@ fn unnarrowable_queries_scan_the_tree_and_say_why() -> TestResult {
 }
 
 #[test]
-fn a_cold_index_scans_and_symbol_searches_admit_they_cannot_answer() -> TestResult {
+fn a_cold_index_answers_text_and_symbols_from_the_files() -> TestResult {
     let repo = TempDir::new("cold")?;
     repo.write("src/lib.rs", "pub fn coldscanmarker() {}\n")?;
     let root = IndexSourceRoot::open(repo.path())?;
@@ -689,11 +694,15 @@ fn a_cold_index_scans_and_symbol_searches_admit_they_cannot_answer() -> TestResu
     );
 
     let outcome = search(&reader, &root, &kind("coldscanmarker", KindFilter::Symbol))?;
-    assert!(outcome.hits.is_empty());
-    assert!(
-        outcome.stopped_early(),
-        "a cold symbol search claimed it saw everything"
+    assert_eq!(
+        outcome
+            .hits
+            .iter()
+            .map(|hit| (hit.path.as_str(), hit.line, hit.field))
+            .collect::<Vec<_>>(),
+        [("src/lib.rs", 1, HitField::Symbol)]
     );
+    assert!(!outcome.stopped_early(), "{outcome:?}");
     Ok(())
 }
 
@@ -772,10 +781,17 @@ fn policy_denied_files_never_reach_the_index_or_a_scan() -> TestResult {
     );
     assert_no_leak(&outcome, "operator scan");
 
-    let outcome = index.find(&regex("custodysecret.*"))?;
-    assert_eq!(outcome.source, HitSource::LiveScan);
-    assert!(outcome.hits.is_empty(), "{}", describe(&outcome.hits));
-    assert_no_leak(&outcome, "regex scan");
+    // The index proves the word absent; the second expression narrows nothing,
+    // so every file the policy allows is read for it.
+    for (pattern, source) in [
+        ("custodysecret.*", HitSource::Index),
+        ("cu.to.ys.cr.tt.k.n", HitSource::LiveScan),
+    ] {
+        let outcome = index.find(&regex(pattern))?;
+        assert_eq!(outcome.source, source, "{pattern}");
+        assert!(outcome.hits.is_empty(), "{}", describe(&outcome.hits));
+        assert_no_leak(&outcome, pattern);
+    }
 
     // A cold index scans the same tree under the same policy.
     let state = TempDir::new("policy-cold")?;

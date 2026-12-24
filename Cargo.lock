@@ -1668,10 +1668,12 @@ name = "se-atlas"
 version = "0.1.6"
 dependencies = [
  "blake3",
+ "grep-matcher",
  "grep-regex",
  "grep-searcher",
  "ignore",
  "libc",
+ "memchr",
  "regex-syntax",
  "rusqlite",
  "se-native-path",

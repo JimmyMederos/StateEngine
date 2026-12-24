@@ -111,6 +111,16 @@ impl LanguageTag {
     pub fn detect(path: &str) -> Self {
         Self(Cow::Borrowed(Grammar::detect(path).tag()))
     }
+
+    /// The language of a file whose text is at hand, as the index says it.
+    pub(crate) fn detect_in(path: &str, text: &str) -> Self {
+        Self(Cow::Borrowed(Grammar::detect_in(path, text).tag()))
+    }
+
+    /// Whether the text may name another language than the path suggests.
+    pub(crate) fn open(path: &str) -> bool {
+        generic::open(path, Grammar::detect(path))
+    }
 }
 
 impl fmt::Display for LanguageTag {

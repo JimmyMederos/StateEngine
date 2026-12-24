@@ -3,14 +3,17 @@
 use crate::service::{
     authorship::Witnesses,
     dirty::{Change, DirtyPath, DirtySet},
-    error::{index_error, poisoned},
+    error::{index_error, poisoned, sqlite},
     failures,
     settle::Progress,
 };
-use se_atlas::index::{custody::IndexSourceRoot, store::Reader};
+use se_atlas::index::{
+    custody::IndexSourceRoot,
+    store::{Reader, Words},
+};
 use se_types::{
     ProjectId, Result,
-    code::{CacheEpoch, DescribedWorktree, IndexSummary, RecordFeed, RootId},
+    code::{CacheEpoch, DescribedWorktree, IndexState, IndexSummary, RecordFeed, RootId},
 };
 use std::{
     path::PathBuf,
@@ -76,6 +79,8 @@ pub(crate) enum Msg {
 pub(crate) struct ReaderPool {
     epoch: Option<CacheEpoch>,
     idle: Vec<Reader>,
+    /// What every reader of this epoch searches words in.
+    words: Arc<Words>,
 }
 
 pub(crate) struct Shared {
@@ -148,6 +153,17 @@ impl Shared {
     /// The summary and the dirty paths it was computed from, taken under one
     /// lock, so an answer never says `Current` while its overlay drops rows.
     pub fn snapshot(&self) -> Result<(IndexSummary, Dirty)> {
+        let (mut summary, dirty) = self.published()?;
+        if matches!(summary.state, IndexState::ColdIndexing { .. }) {
+            // Counts are published when a build ends; until then the store
+            // itself knows how many files it holds. A store still being
+            // created holds none.
+            summary.coverage.indexed_files = self.with_reader(committed_files).unwrap_or(0);
+        }
+        Ok((summary, dirty))
+    }
+
+    fn published(&self) -> Result<(IndexSummary, Dirty)> {
         // Lock order everywhere: progress, then dirty.
         let progress = self.progress()?;
         let dirty = self.dirty()?;
@@ -172,17 +188,20 @@ impl Shared {
     /// is idle.
     pub fn reader(&self) -> Result<Reader> {
         let epoch = self.progress()?.epoch.clone();
-        {
+        let words = {
             let mut pool = self.readers.lock().map_err(|_| poisoned("reader pool"))?;
             if pool.epoch != epoch {
-                pool.idle.clear();
-                pool.epoch = epoch;
+                *pool = ReaderPool {
+                    epoch,
+                    ..ReaderPool::default()
+                };
             }
             if let Some(reader) = pool.idle.pop() {
                 return Ok(reader);
             }
-        }
-        Reader::open(&self.db()).map_err(|error| index_error(&error))
+            pool.words.clone()
+        };
+        Reader::sharing(&self.db(), words).map_err(|error| index_error(&error))
     }
 
     /// Run `read` on a pooled reader. A reader whose query failed is dropped,
@@ -241,7 +260,7 @@ impl Shared {
             self.witnesses.clear_poison();
         }
         if let Err(held) = self.readers.lock() {
-            held.into_inner().idle.clear();
+            *held.into_inner() = ReaderPool::default();
             self.readers.clear_poison();
         }
     }
@@ -258,6 +277,17 @@ impl Shared {
     fn source_slot(&self) -> MutexGuard<'_, Option<Arc<IndexSourceRoot>>> {
         self.source.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn committed_files(reader: &mut Reader) -> Result<u64> {
+    let mut count = reader
+        .connection()
+        .prepare_cached("SELECT count(*) FROM files")
+        .map_err(|e| sqlite(&e))?;
+    let files: i64 = count
+        .query_row([], |row| row.get(0))
+        .map_err(|e| sqlite(&e))?;
+    Ok(u64::try_from(files).unwrap_or(0))
 }
 
 /// A started root. Dropping it does not stop the writer; call [`Root::stop`].
@@ -358,7 +388,7 @@ impl Root {
         self.shared.source_slot().take();
         let mut pool = self.shared.readers.lock();
         pool.as_mut()
-            .map(|pool| pool.idle.clear())
+            .map(|pool| (pool.idle, pool.words) = Default::default())
             .map_err(|_| poisoned("reader pool"))
     }
 

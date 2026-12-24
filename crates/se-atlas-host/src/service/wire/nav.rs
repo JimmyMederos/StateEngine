@@ -3,8 +3,8 @@
 //! marked stale or left out, and an answer read while changes are pending
 //! is never complete: the index may not list what the edit added.
 use super::{
-    Examined, PageFacts, answer, checked, cursor, envelope, file_id, page, pointer, records, size,
-    unknown,
+    Examined, PageFacts, answer, building, checked, cursor, envelope, file_id, page, pointer,
+    records, size, unknown,
 };
 use crate::service::{
     dirty::Change,
@@ -318,6 +318,7 @@ pub(crate) fn impact(
         || found.incomplete.any()
         || found.unfollowed.is_some()
         || linked.limited
+        || building(&index)
         || pending;
     let mut value = Impact {
         dependents,

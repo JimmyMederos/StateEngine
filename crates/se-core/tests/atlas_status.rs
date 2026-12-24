@@ -49,6 +49,20 @@ fn published_current_index_never_hides_partial_file_or_watch_coverage()
     Ok(())
 }
 #[test]
+fn a_first_build_says_how_many_files_are_indexed_so_far() -> Result<(), Box<dyn std::error::Error>>
+{
+    for (discovered, said) in [(0, "Listing the files"), (40, "3 of 40 files so far")] {
+        let mut building = summary()?;
+        building.state = serde_json::from_value(serde_json::json!({
+            "ColdIndexing":{"job":"0".repeat(32),"discovered_files":discovered}
+        }))?;
+        let view = atlas_view(Ok(Read::Present { value: building }));
+        assert_eq!(view.state, "preparing");
+        assert!(view.reason.is_some_and(|reason| reason.contains(said)));
+    }
+    Ok(())
+}
+#[test]
 fn preparing_unavailable_and_unreadable_are_distinct_from_current_and_disabled()
 -> Result<(), Box<dyn std::error::Error>> {
     let view = atlas_view(Ok(Read::Unknown {

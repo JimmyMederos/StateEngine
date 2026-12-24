@@ -22,7 +22,7 @@ pub use pages::{
     changes, drop_impact_rows, fewest_dropped, fit_impact, impact, impact_rows, outline, refs,
 };
 use pointer::{extent, location, pointer};
-use se_types::{Read, code::*, terminal};
+use se_types::{OmissionReason, Read, code::*, terminal};
 pub use trace::trace;
 /// Hits shown under one file; the rest of that file's hits on the page are
 /// counted, so one noisy file cannot fill the screen.
@@ -138,7 +138,19 @@ fn footer(index: &IndexSummary) -> String {
         IndexState::Closed => "closed",
     };
     let c = &index.coverage;
-    let mut line = format!("index: {state} · {} files", c.indexed_files);
+    let mut line = match &index.state {
+        IndexState::ColdIndexing {
+            discovered_files: 0,
+            ..
+        } => format!("index: {state} · still listing files"),
+        IndexState::ColdIndexing {
+            discovered_files, ..
+        } => format!(
+            "index: {state} · {} of {discovered_files} files so far",
+            c.indexed_files
+        ),
+        _ => format!("index: {state} · {} files", c.indexed_files),
+    };
     if let IndexState::Suspended { reason } = &index.state {
         line.push_str(&format!(" · {}", escape(&reason.message())));
     }

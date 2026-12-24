@@ -16,6 +16,7 @@ pub mod read;
 mod relink;
 mod schema;
 pub mod varint;
+mod words;
 mod write;
 
 pub use cold::{BuildOptions, BuildReport};
@@ -24,6 +25,7 @@ pub use history::{ChangeKind, RETAINED_GENERATIONS, now_unix_ms};
 pub use incremental::{PathOutcome, SymbolDiff, UpdateReport};
 pub use read::{ReadSnapshot, Reader};
 pub use schema::{SCHEMA_VERSION, StoreIdentity};
+pub use words::Words;
 
 use crate::index::{IndexError, Result, extract::EXTRACTOR_VERSION};
 use files::{Pointer, StoreFiles};

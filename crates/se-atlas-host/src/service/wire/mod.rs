@@ -14,11 +14,11 @@ use se_types::{
     Cursor, Omission, OmissionReason, Page, Read, Result, SeError, Sequence, Source, StopReason,
     Window, WindowFields,
     code::{
-        Answer, AtlasCursor, CodePointer, ContentHash, FileId, IndexSummary, Language, Position,
-        QueryBudget, RelativePath, SearchScope, SnapshotFreshness, Span, SymbolKind,
+        Answer, AtlasCursor, CodePointer, ContentHash, FileId, IndexState, IndexSummary, Language,
+        Position, QueryBudget, RelativePath, SearchScope, SnapshotFreshness, Span, SymbolKind,
     },
 };
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 pub(crate) fn answer<T>(index: &IndexSummary, data: Read<T>) -> Answer<Read<T>> {
     Answer {
@@ -231,7 +231,30 @@ impl Examined {
     }
 }
 
-pub(crate) fn page<T>(items: Vec<T>, facts: PageFacts<'_>) -> Result<Page<T>> {
+/// Whether a build is still filling the index, so that no answer read from
+/// the index alone is the whole answer.
+pub(crate) fn building(index: &IndexSummary) -> bool {
+    matches!(
+        index.state,
+        IndexState::Opening | IndexState::ColdIndexing { .. }
+    )
+}
+
+/// A page read from the index alone.
+pub(crate) fn page<T>(items: Vec<T>, mut facts: PageFacts<'_>) -> Result<Page<T>> {
+    if building(facts.index) && facts.examined == Examined::All {
+        facts.examined = Examined::Partly;
+    }
+    page_of(items, facts, None)
+}
+
+/// A page of a source that looks past the index itself, or knows how many
+/// items are `left` after the page.
+pub(crate) fn page_of<T>(
+    items: Vec<T>,
+    facts: PageFacts<'_>,
+    left: Option<u64>,
+) -> Result<Page<T>> {
     let PageFacts {
         index,
         budget,
@@ -245,8 +268,10 @@ pub(crate) fn page<T>(items: Vec<T>, facts: PageFacts<'_>) -> Result<Page<T>> {
             reason: OmissionReason::SourceIncomplete,
         }
     } else if next.is_some() {
-        Omission::Unknown {
-            reason: OmissionReason::Limit,
+        let reason = OmissionReason::Limit;
+        match left.and_then(NonZeroU64::new) {
+            Some(count) => Omission::Known { count, reason },
+            None => Omission::Unknown { reason },
         }
     } else {
         Omission::None

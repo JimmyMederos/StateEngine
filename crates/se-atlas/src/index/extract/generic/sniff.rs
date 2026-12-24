@@ -259,14 +259,18 @@ const SIGNS: &[Sign] = &[
     ("html", &["{%"], &["<script"], "jinja"),
 ];
 
+/// The ending of `path`, when several languages share it.
+pub(super) fn shared(path: &str) -> Option<&str> {
+    let (_, ext) = path.rsplit_once('.')?;
+    let known = |sign: &(&str, _, _, _)| sign.0.eq_ignore_ascii_case(ext);
+    (!ext.contains('/') && SIGNS.iter().any(known)).then_some(ext)
+}
+
 /// Settle an ending several languages share by what the text holds.
 pub(super) fn settle(path: &str, known: Grammar, text: &str) -> Grammar {
-    let Some((_, ext)) = path.rsplit_once('.') else {
+    let Some(ext) = shared(path) else {
         return known;
     };
-    if ext.contains('/') || !SIGNS.iter().any(|sign| sign.0.eq_ignore_ascii_case(ext)) {
-        return known;
-    }
     // A sign that opens a line may stand on the first one.
     let head = format!("\n{}", char_prefix(text, SAMPLE));
     let holds = |signs: &[&str]| signs.iter().any(|sign| head.contains(sign));

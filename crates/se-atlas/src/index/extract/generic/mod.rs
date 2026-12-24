@@ -370,6 +370,11 @@ pub(super) fn by_text(path: &str, known: Grammar, text: &str) -> Grammar {
     sniff::settle(path, grammar, text)
 }
 
+/// Whether [`by_text`] may answer anything but `known`.
+pub(super) fn open(path: &str, known: Grammar) -> bool {
+    known == Grammar::Text && !is_prose_name(path) || sniff::shared(path).is_some()
+}
+
 /// Feed `each` name that holds a character the tokenizer splits at, such as
 /// `valid?`, `string->list` or `foldl'`, so a search for it finds its users.
 pub(super) fn punctuated_names(spec: &Spec, masked: &str, mut each: impl FnMut(&str)) {
