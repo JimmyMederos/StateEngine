@@ -484,7 +484,7 @@ fn a_name_exported_by_a_list_of_several_lines_is_not_taken_for_private() -> Test
 /// is never said to be followed by everything.
 #[test]
 fn a_move_speaks_only_of_the_imports_that_were_found() -> TestResult {
-    let format = "export function shown(d) {\n  return `${d}`;\n}\n";
+    let format = "export function shown(d) {\n  return `${d}`;\n}\nexport function idle(d) {\n  return d + 1;\n}\n";
     let mut live = live_with(
         "names-mock",
         &[
@@ -506,7 +506,56 @@ fn a_move_speaks_only_of_the_imports_that_were_found() -> TestResult {
         "import { shown } from \"./dates\";\nexport const u = shown(1);\n",
     )?;
     let (_, text) = after_edit(&live)?;
-    let moved = "moved, every import found follows: shown → ts/dates.ts:1 (ts/format.ts)";
-    assert!(text.contains(moved), "{text}");
+    for told in [
+        // Both lines take it from its new place: a number is enough.
+        "moved, the name also stands on other lines: \
+         shown → ts/dates.ts:1 [2 lines in 1 file] (ts/format.ts)\n",
+        // Nothing else says this one.
+        "moved, every import found follows: idle → ts/dates.ts:4 (ts/format.ts)\n",
+    ] {
+        assert!(text.contains(told), "{told}{text}");
+    }
+    live.stop(STOP_TIMEOUT)
+}
+
+/// Kotlin and Java name no file in an import, so nothing is judged there: the
+/// lines are given as they stand, and "no uses" only where there are none.
+#[test]
+fn an_old_name_that_stands_somewhere_is_shown_and_never_called_unused() -> TestResult {
+    let model = "class Model {\n    private var seen = 0\n    private var spare = 0\n    fun next() { seen++ }\n}\n";
+    let money = "package k.a\n\nfun money(c: Int): String {\n  val s = \"$c\"\n  return s\n}\n";
+    let mut live = live_with(
+        "names-stand",
+        &[
+            ("k/Model.kt", model),
+            ("k/a/Fmt.kt", money),
+            ("k/a/Near.kt", "package k.a\n\nval near = money(1)\n"),
+            (
+                "k/b/Far.kt",
+                "package k.b\n\nimport k.a.money\n\nval far = money(2)\n",
+            ),
+        ],
+    )?;
+    let edited = model
+        .replace("var seen", "var known")
+        .replace("var spare", "var extra");
+    live.repo.write("k/Model.kt", &edited)?;
+    std::fs::remove_file(live.repo.path().join("k/a/Fmt.kt"))?;
+    live.repo
+        .write("k/c/Fmt.kt", &money.replace("k.a", "k.c"))?;
+    let (scope, text) = after_edit(&live)?;
+    for told in [
+        "renamed: Model::seen → known (k/Model.kt:2)\n\
+         the old name still stands on 1 line in 1 file\n\
+         k/Model.kt\n  L4 fun next() { seen++ }\n",
+        "renamed, no uses of the old name left: Model::spare → extra (k/Model.kt)\n",
+        "the name also stands on 3 lines in 2 files\n\
+         k/a/Near.kt\n  L3 val near = money(1)\n\
+         k/b/Far.kt\n  L3 import k.a.money\n  L5 val far = money(2)\n",
+    ] {
+        assert!(text.contains(told), "{told}{text}");
+    }
+    let near = scope.names.iter().map(|name| name.near.len());
+    assert_eq!(near.sum::<usize>(), 4, "{text}");
     live.stop(STOP_TIMEOUT)
 }

@@ -363,16 +363,16 @@ fn a_stale_use_is_told_from_a_rivals_line_by_line() -> TestResult {
         )?;
         let lost = removed("src/life.rs", "delete_session", SymbolKind::Function, None);
         let found = left(&repo, &lost, soon())?;
-        let mut expected = vec![
-            ("src/cleanup.rs", 2, Place::Code),
-            ("src/context.rs", 2, Place::Code),
-        ];
-        // A file that only says the name, or calls it, gives it to no one.
+        // The files that import the old one come first. A file that only says
+        // the name, or calls it, gives it to no one.
+        let mut expected = Vec::new();
         if !renamed {
             expected.push(("src/lib.rs", 7, Place::Code));
         }
         expected.push(("src/lib.rs", 9, Place::Code));
         expected.push(("src/screen.rs", 4, Place::Code));
+        expected.push(("src/cleanup.rs", 2, Place::Code));
+        expected.push(("src/context.rs", 2, Place::Code));
         expected.push(("src/lib.rs", 1, Place::Comment));
         assert_eq!(places(&found), expected, "{renamed}: {found:?}");
         assert_eq!(
@@ -506,7 +506,10 @@ fn a_moved_name_is_stale_wherever_its_old_file_is_still_imported() -> TestResult
         let found = left(&repo, &moved(old, name, new), soon())?;
         let uses = found.uses.iter().map(|one| (one.path.as_str(), one.line));
         assert_eq!(uses.collect::<Vec<_>>(), expected, "{name}: {found:?}");
-        assert_eq!(found.others.lines, 0, "{name}: {found:?}");
+        // The call below a stale import, and both lines of the file that
+        // follows: their imports settle them, so they are only counted.
+        assert_eq!(found.others.lines, 3, "{name}: {found:?}");
+        assert!(found.near.is_empty(), "{name}: {found:?}");
         assert!(found.importers.is_empty(), "{name}: {found:?}");
     }
     Ok(())
@@ -578,13 +581,13 @@ fn a_name_that_its_barrel_or_package_still_gives_is_not_called_stale() -> TestRe
             ),
         ],
     )?;
-    for (old, name, new) in [
-        ("ts/format.ts", "formatDate", "ts/dates.ts"),
-        ("util/a.go", "Trim", "util/b.go"),
+    for (old, name, new, lines) in [
+        ("ts/format.ts", "formatDate", "ts/dates.ts", 2),
+        ("util/a.go", "Trim", "util/b.go", 1),
     ] {
         let found = left(&repo, &moved(old, name, new), soon())?;
         assert!(found.uses.is_empty(), "{name}: {found:?}");
-        assert_eq!(found.others.lines, 0, "{name}: {found:?}");
+        assert_eq!(found.others.lines, lines, "{name}: {found:?}");
         assert!(found.importers.is_empty(), "{name}: {found:?}");
     }
     // Go names no function in an import, so this one can only be counted.
@@ -626,5 +629,135 @@ fn a_huge_line_of_data_does_not_keep_a_moved_field_from_an_answer() -> TestResul
         "{:?}",
         start.elapsed()
     );
+    Ok(())
+}
+
+fn field(path: &str, name: &str, container: &str) -> NameDelta {
+    removed(path, name, SymbolKind::Field, Some(container))
+}
+
+/// A class says its fields bare, or by `this`; whatever a line is taken for,
+/// it is told of.
+#[test]
+fn a_lost_field_its_own_class_still_says_is_never_without_a_line() -> TestResult {
+    let files = [
+        (
+            "c/a.h",
+            "class A {\n public:\n  int a();\n private:\n  int count2 = 0;\n};\n",
+        ),
+        (
+            "c/a.cpp",
+            "#include \"a.h\"\nint A::a() { count_++; return count_; }\n",
+        ),
+        (
+            "s/A.cs",
+            "class A {\n  int _orders2 = 1;\n  int B() => _orders + 1;\n}\n",
+        ),
+        (
+            "j/A.java",
+            "class A {\n  int hits2 = 1;\n  int a() { return hits + 1; }\n  void b() { this.hits = 2; }\n}\n",
+        ),
+        (
+            "k/A.kt",
+            "class A(private val seen2: Int) {\n    fun a() = seen + 1\n}\n",
+        ),
+        (
+            "w/A.swift",
+            "class A {\n    private var total2 = 0\n    func a() -> Int { total + 1 }\n}\n",
+        ),
+    ];
+    let repo = TestRepo::build("leftovers-fields", &files)?;
+    for (path, name, said) in [
+        ("c/a.h", "count_", vec![("c/a.cpp", 2)]),
+        ("s/A.cs", "_orders", vec![("s/A.cs", 3)]),
+        ("j/A.java", "hits", vec![("j/A.java", 3), ("j/A.java", 4)]),
+        ("k/A.kt", "seen", vec![("k/A.kt", 2)]),
+        ("w/A.swift", "total", vec![("w/A.swift", 3)]),
+    ] {
+        let found = left(&repo, &field(path, name, "A"), soon())?;
+        let lines = found.uses.iter().chain(&found.near);
+        let mut lines: Vec<_> = lines.map(|one| (one.path.as_str(), one.line)).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, said, "{found:?}");
+        let counted = found.code.lines + found.text.lines + found.others.lines;
+        assert_eq!(counted as usize, said.len(), "{found:?}");
+    }
+    Ok(())
+}
+
+/// A package can be called like a field, and every file under it says so.
+#[test]
+fn the_name_of_a_package_is_no_line_of_a_field() -> TestResult {
+    let repo = TestRepo::build(
+        "leftovers-package",
+        &[
+            (
+                "a/notes/Model.kt",
+                "package com.acme.notes\n\nimport com.acme.notes.data.Note\n\nclass Model { val all = 1 }\n",
+            ),
+            (
+                "a/notes/Use.kt",
+                "package com.acme.notes.ui\n\nfun use(m: Model) = m.notes\n",
+            ),
+            (
+                "a/cs/Page.cs",
+                "namespace Acme.notes;\nusing Acme.notes.Data;\nclass Page { }\n",
+            ),
+            // The same words also open a statement and a declaration.
+            (
+                "a/cs/Open.cs",
+                "class Open {\n  void Go(Model m) {\n    using var x = m.notes.Open();\n    using (m.notes.Open()) { }\n  }\n}\n",
+            ),
+            ("a/swift/Show.swift", "package let shown = Model().notes\n"),
+            (
+                "a/notes/Top.java",
+                "package com.acme.top;\nimport static com.acme.Model.notes;\nclass Top { }\n",
+            ),
+        ],
+    )?;
+    let found = left(&repo, &field("a/notes/Model.kt", "notes", "Model"), soon())?;
+    let lines = found.uses.iter().chain(&found.near);
+    let mut lines: Vec<_> = lines.map(|one| (one.path.as_str(), one.line)).collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            ("a/cs/Open.cs", 3),
+            ("a/cs/Open.cs", 4),
+            ("a/notes/Top.java", 2),
+            ("a/notes/Use.kt", 3),
+            ("a/swift/Show.swift", 1),
+        ],
+        "{found:?}"
+    );
+    assert_eq!(found.code.lines + found.others.lines, 5, "{found:?}");
+    Ok(())
+}
+
+/// Half a project says `get`: a number and the nearest five lines, the file
+/// itself first, then who imports it.
+#[test]
+fn a_common_name_is_counted_whole_and_shown_five_times_at_most() -> TestResult {
+    let other = "export class Other { get() { return 1 } }\nexport const o = new Other().get()\n";
+    let names: Vec<String> = (0..60).map(|at| format!("ts/a{at:02}.ts")).collect();
+    let mut files: Vec<(&str, &str)> = names.iter().map(|path| (path.as_str(), other)).collect();
+    files.push((
+        "ts/store.ts",
+        "export class Store { read() { return 1 } }\n// get\n",
+    ));
+    files.push((
+        "ts/zed.ts",
+        "import { Store } from \"./store\"\nconst get = 1\n",
+    ));
+    let repo = TestRepo::build("leftovers-common", &files)?;
+    let lost = removed("ts/store.ts", "get", SymbolKind::Method, Some("Store"));
+    let found = left(&repo, &lost, soon())?;
+    let said = found.code.lines + found.text.lines + found.others.lines;
+    assert_eq!(said, 122, "{found:?}");
+    let shown = found.uses.iter().chain(&found.near);
+    let shown: Vec<&str> = shown.map(|one| one.path.as_str()).collect();
+    assert_eq!(shown.len(), 5, "{found:?}");
+    let own = |path: &&str| ["ts/store.ts", "ts/zed.ts"].contains(path);
+    assert_eq!(shown.into_iter().filter(own).count(), 2, "{found:?}");
     Ok(())
 }

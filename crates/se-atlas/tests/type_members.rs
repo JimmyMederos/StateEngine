@@ -891,3 +891,33 @@ fn an_enum_of_any_size_keeps_every_value() {
     assert_eq!(kinds(SymbolKind::Variant), 3000);
     assert!(found.iter().any(|symbol| symbol.name == "After"));
 }
+
+/// Every file of a package says the package's name, which is no use of a field
+/// called like it.
+#[test]
+fn a_package_line_is_no_use_of_a_field_called_like_the_package() -> TestResult {
+    let repo = TestRepo::build(
+        "members-package",
+        &[
+            (
+                "com/acme/notes/Model.kt",
+                "package com.acme.notes\n\nclass Model {\n    val notes = 1\n}\n",
+            ),
+            (
+                "com/acme/notes/ui/Screen.kt",
+                "package com.acme.notes.ui\n\nimport com.acme.notes.Model\n\nfun show(m: Model) = m.notes\n",
+            ),
+            ("swift/Show.swift", "package let shown = Model().notes\n"),
+            (
+                "com/acme/notes/Plain.java",
+                "package com.acme.notes;\n\nclass Plain { }\n",
+            ),
+        ],
+    )?;
+    let lines = uses(&repo, "com/acme/notes/Model.kt:4")?;
+    assert_eq!(
+        lines,
+        ["com/acme/notes/ui/Screen.kt:5", "swift/Show.swift:1"]
+    );
+    Ok(())
+}
