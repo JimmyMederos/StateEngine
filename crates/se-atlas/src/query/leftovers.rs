@@ -21,6 +21,7 @@ use crate::index::{
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{Budget, confirm::hit_text};
+pub use se_types::code::{UsePlace as Place, UseTotal as Total};
 use std::{
     collections::{BTreeSet, HashSet},
     time::Instant,
@@ -33,16 +34,6 @@ const MAX_OUTLINED: usize = 64;
 /// Lines of one data file worth listing: one shows how the rest say it.
 pub(crate) const DATA_ROWS: usize = 2;
 
-/// Where on its line a name stands, in the order an editor needs them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Place {
-    Code,
-    Comment,
-    String,
-    Docs,
-    Config,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Use {
     pub path: String,
@@ -54,18 +45,9 @@ pub struct Use {
     pub more_in_file: u32,
 }
 
-/// Lines, and the files they are in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Total {
-    pub lines: u32,
-    pub files: u32,
-}
-
-impl Total {
-    fn add(&mut self, lines: u32) {
-        self.lines = self.lines.saturating_add(lines);
-        self.files = self.files.saturating_add(u32::from(lines > 0));
-    }
+fn add(total: &mut Total, lines: u32) {
+    total.lines = total.lines.saturating_add(lines);
+    total.files = total.files.saturating_add(u32::from(lines > 0));
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -89,98 +71,65 @@ pub fn leftovers(
 ) -> Result<Leftovers> {
     let snapshot = reader.snapshot()?;
     let judge = Judge::new(&snapshot, root, delta, deadline)?;
-    let scan = Scan {
-        snapshot: &snapshot,
-        root,
-        own: &delta.path,
-        deadline,
+    let mut out = Leftovers {
+        complete: true,
+        ..Leftovers::default()
     };
-    scan.run(&delta.name, |file, path, bytes| {
-        judge.read(file, path, bytes)
-    })
-}
-
-/// One bounded read of every indexed file that holds a word.
-struct Scan<'a> {
-    snapshot: &'a ReadSnapshot<'a>,
-    root: &'a IndexSourceRoot,
-    /// The changed file, read first.
-    own: &'a str,
-    deadline: Instant,
-}
-
-impl Scan<'_> {
-    /// `judge` answers the uses in one file and how many of its lines say the
-    /// word for something else.
-    fn run(
-        &self,
-        word: &str,
-        judge: impl Fn(i64, &str, &[u8]) -> Result<(Vec<Use>, u32)>,
-    ) -> Result<Leftovers> {
-        let mut out = Leftovers {
-            complete: true,
-            ..Leftovers::default()
-        };
-        let Some(mut files) = holders(self.snapshot, word)? else {
-            // The index does not keep this spelling as one word.
+    let Some(mut files) = holders(&snapshot, &delta.name)? else {
+        // The index does not keep this spelling as one word.
+        out.complete = false;
+        return Ok(out);
+    };
+    // The changed file first.
+    let own = &delta.path;
+    files.sort_unstable_by(|a, b| (a.1 != *own, &a.1).cmp(&(b.1 != *own, &b.1)));
+    let mut outlined = 0;
+    for (file, path) in &files {
+        if Instant::now() >= deadline {
             out.complete = false;
-            return Ok(out);
-        };
-        files.sort_unstable_by(|a, b| (a.1 != self.own, &a.1).cmp(&(b.1 != self.own, &b.1)));
-        let mut outlined = 0;
-        for (file, path) in &files {
-            if Instant::now() >= self.deadline {
+            break;
+        }
+        let bytes = match root.read_guarded_file(path) {
+            Ok(GuardedRead::Source(source)) => {
+                out.complete &= !source.prefix_only;
+                source.bytes
+            }
+            // Gone since it was indexed: it says nothing any more.
+            Ok(GuardedRead::Absent) => continue,
+            Ok(GuardedRead::Denied | GuardedRead::Refused) | Err(_) => {
                 out.complete = false;
-                break;
+                continue;
             }
-            let bytes = match self.root.read_guarded_file(path) {
-                Ok(GuardedRead::Source(source)) => {
-                    out.complete &= !source.prefix_only;
-                    source.bytes
-                }
-                // Gone since it was indexed: it says nothing any more.
-                Ok(GuardedRead::Absent) => continue,
-                Ok(GuardedRead::Denied | GuardedRead::Refused) | Err(_) => {
-                    out.complete = false;
-                    continue;
-                }
-            };
-            let (mut uses, others) = judge(*file, path, &bytes)?;
-            let code = uses.iter().filter(|one| one.place == Place::Code).count();
-            out.others.add(others);
-            out.code.add(u32::try_from(code).unwrap_or(u32::MAX));
-            out.text
-                .add(u32::try_from(uses.len() - code).unwrap_or(u32::MAX));
-            // A file whose text turned out to be code keeps every line.
-            let settled = uses.iter().all(|one| one.place == Place::Config);
-            if settled && data(path) && uses.len() > DATA_ROWS {
-                let more = uses.len() - DATA_ROWS;
-                uses.truncate(DATA_ROWS);
-                if let Some(last) = uses.last_mut() {
-                    last.more_in_file = u32::try_from(more).unwrap_or(u32::MAX);
-                }
+        };
+        let (mut uses, others) = judge.read(*file, path, &bytes)?;
+        let code = uses.iter().filter(|one| one.place == Place::Code).count();
+        let lines = |lines: usize| u32::try_from(lines).unwrap_or(u32::MAX);
+        add(&mut out.others, others);
+        add(&mut out.code, lines(code));
+        add(&mut out.text, lines(uses.len() - code));
+        // A file whose text turned out to be code keeps every line.
+        let settled = uses.iter().all(|one| one.place == Place::Config);
+        if settled && data(path) && uses.len() > DATA_ROWS {
+            let more = uses.len() - DATA_ROWS;
+            uses.truncate(DATA_ROWS);
+            if let Some(last) = uses.last_mut() {
+                last.more_in_file = lines(more);
             }
-            if code > 0 && outlined < MAX_OUTLINED {
-                outlined += 1;
-                self.enclose(*file, &mut uses)?;
-            }
-            out.uses.append(&mut uses);
         }
-        out.uses
-            .sort_by(|a, b| (a.place, &a.path, a.line).cmp(&(b.place, &b.path, b.line)));
-        out.uses.truncate(MAX_KEPT);
-        Ok(out)
-    }
-
-    /// Name the function or type around each line of code.
-    fn enclose(&self, file: i64, uses: &mut [Use]) -> Result<()> {
-        let symbols = file_symbols(self.snapshot, file)?;
-        for one in uses.iter_mut().filter(|one| one.place == Place::Code) {
-            let around = tightest_enclosing(&symbols, one.line);
-            one.enclosing = around.map(|symbol| symbol.name.clone());
+        if code > 0 && outlined < MAX_OUTLINED {
+            outlined += 1;
+            let symbols = file_symbols(&snapshot, *file)?;
+            for one in uses.iter_mut().filter(|one| one.place == Place::Code) {
+                let around = tightest_enclosing(&symbols, one.line);
+                one.enclosing = around.map(|symbol| symbol.name.clone());
+            }
         }
-        Ok(())
+        out.uses.append(&mut uses);
     }
+    out.uses
+        .sort_by(|a, b| (a.place, &a.path, a.line).cmp(&(b.place, &b.path, b.line)));
+    out.uses.truncate(MAX_KEPT);
+    Ok(out)
 }
 
 /// `(id, path)` of every indexed file that holds `name`, or may because its
@@ -249,8 +198,9 @@ impl<'a> Judge<'a> {
             && same
                 .iter()
                 .any(|symbol| !own(&symbol.file.path) && symbol.kind != Some(SymbolKind::Test));
-        let bound = match file_by_path(snapshot, &delta.path)? {
-            Some(file) if confusable => {
+        let file = file_by_path(snapshot, &delta.path)?.filter(|_| confusable);
+        let bound = match &file {
+            Some(file) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 let budget = Budget::start(left);
                 let bounds = WalkBounds::new(Some(&budget));
@@ -259,35 +209,32 @@ impl<'a> Judge<'a> {
                 found.insert(file.id);
                 Some(found)
             }
-            None if confusable => Some(HashSet::new()),
-            Some(_) | None => None,
+            None => confusable.then(HashSet::new),
         };
         let free = delta.container.is_none() && spot::Sources::free(delta.kind);
-        let sources = match file_by_path(snapshot, &delta.path)? {
-            Some(file) if confusable && free && !capped => {
-                match holders(snapshot, &delta.name)? {
-                    Some(holders) => {
-                        // Where a moved name went, it is right.
-                        let others: Vec<&SymbolRef> = same
-                            .iter()
-                            .filter(|one| one.file.path != delta.path)
-                            .filter(|one| one.kind.is_some_and(spot::Sources::free))
-                            .collect();
-                        let holders = holders.into_iter().map(|(file, _)| file).collect();
-                        let home = (file.id, delta.path.as_str());
-                        spot::Sources::read(
-                            (snapshot, root),
-                            &delta.name,
-                            home,
-                            &others,
-                            holders,
-                            deadline,
-                        )?
-                    }
-                    None => None,
-                }
+        let held = if file.is_some() && free && !capped {
+            holders(snapshot, &delta.name)?
+        } else {
+            None
+        };
+        let sources = match (&file, held) {
+            (Some(file), Some(holders)) => {
+                // Where a moved name went, it is right.
+                let others: Vec<&SymbolRef> = same
+                    .iter()
+                    .filter(|one| one.file.path != delta.path)
+                    .filter(|one| one.kind.is_some_and(spot::Sources::free))
+                    .collect();
+                spot::Sources::read(
+                    (snapshot, root),
+                    &delta.name,
+                    (file.id, delta.path.as_str()),
+                    &others,
+                    holders.into_iter().map(|(file, _)| file).collect(),
+                    deadline,
+                )?
             }
-            Some(_) | None => None,
+            _ => None,
         };
         let first = delta.name.chars().next();
         let parts = split_parts(&delta.name).len();

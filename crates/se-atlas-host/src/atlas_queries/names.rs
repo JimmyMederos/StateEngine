@@ -8,7 +8,7 @@ use se_atlas::{
     errors::AtlasResult,
     index::extract::covers::is_test_path,
     query::{
-        leftovers::{Leftovers, Place, Total},
+        leftovers::Leftovers,
         names::{Change, Texts},
         outlines::Outlines,
     },
@@ -143,13 +143,6 @@ fn wire_change(change: &Change) -> AtlasResult<NameChange> {
     })
 }
 
-fn total(total: Total) -> UseTotal {
-    UseTotal {
-        lines: total.lines,
-        files: total.files,
-    }
-}
-
 /// The uses of a name `path` lost; the caller names it.
 fn named(path: &str, found: Leftovers) -> AtlasResult<ChangedName> {
     let uses = found.uses.into_iter().map(|one| {
@@ -158,13 +151,7 @@ fn named(path: &str, found: Leftovers) -> AtlasResult<ChangedName> {
             line: one.line,
             text: one.text,
             enclosing: one.enclosing,
-            place: match one.place {
-                Place::Code => UsePlace::Code,
-                Place::Comment => UsePlace::Comment,
-                Place::String => UsePlace::String,
-                Place::Docs => UsePlace::Docs,
-                Place::Config => UsePlace::Config,
-            },
+            place: one.place,
             more_in_file: one.more_in_file,
         })
     });
@@ -175,9 +162,9 @@ fn named(path: &str, found: Leftovers) -> AtlasResult<ChangedName> {
         container: None,
         change: NameChange::Removed,
         uses: uses.collect::<AtlasResult<_>>()?,
-        code: total(found.code),
-        text: total(found.text),
-        others: total(found.others),
+        code: found.code,
+        text: found.text,
+        others: found.others,
         complete: found.complete,
     })
 }
