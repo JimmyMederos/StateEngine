@@ -279,6 +279,9 @@ impl Code<'_> {
                 }
                 if distance == 0 && !sites.late {
                     sites.near_judged = !self.sources.expired();
+                    if sites.near_judged && self.kept(targets, sites)? {
+                        return Ok(());
+                    }
                 }
             }
             if aliases.is_empty() {

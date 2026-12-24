@@ -583,6 +583,37 @@ const VALUES: &[Case] = &[
         ],
         &["src/lib.rs:6", "src/all.rs:10", "src/all.rs:11"],
     ),
+    // One that never leaves its file is used in no other.
+    (
+        "script-kept-in-file",
+        "href",
+        &[
+            (
+                "src/page.ts",
+                "import { props } from './props';\nexport function page() {\n  const href = () => props.at;\n  return href();\n}\n",
+            ),
+            (
+                "src/other.ts",
+                "export const one = (link) => link.href();\n",
+            ),
+        ],
+        &["src/page.ts:4"],
+    ),
+    (
+        "script-handed-out-of-file",
+        "href",
+        &[
+            (
+                "src/page.ts",
+                "import { props } from './props';\nexport function page() {\n  const href = () => props.at;\n  return { href };\n}\n",
+            ),
+            (
+                "src/other.ts",
+                "export const one = (link) => link.href();\n",
+            ),
+        ],
+        &["src/page.ts:4", "?src/other.ts:1"],
+    ),
     (
         "csharp-values",
         "Calc.Twice",

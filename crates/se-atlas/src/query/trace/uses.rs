@@ -4,7 +4,7 @@
 use super::{
     Reads,
     calls::{Node, Sites, Sought, Use, could_mean, kind, link, token_of},
-    defs::only,
+    defs::{only, script},
     imports::Bound,
     names::renamed_to,
     resolve::{Code, package_of},
@@ -238,6 +238,26 @@ impl<'a> Code<'a> {
         let whole = near.judged && !near.untyped;
         let whole = whole && reads.unreadable + reads.refused + reads.partly == 0;
         near.types.last().filter(|_| whole).cloned()
+    }
+
+    /// Whether the files judged so far are all that can use the script
+    /// function in `targets`: it stands in another, or its module does not
+    /// export it, and its file does not hand it on.
+    pub(super) fn kept(&mut self, targets: &[Node], sites: &Sites) -> Result<bool> {
+        let [Node::Symbol(id)] = *targets else {
+            return Ok(false);
+        };
+        let def = self.defs.get(id)?;
+        let mut places = sites.found.iter().chain(&sites.untied);
+        let handed = places.any(|used| used.link == Link::Passes);
+        if handed || !sites.all || !script(def.grammar) || def.exported != 0 || def.member() {
+            return Ok(false);
+        }
+        if let Some(parent) = def.parent {
+            return Ok(self.defs.get(parent)?.function());
+        }
+        let source = self.sources.get(def.file)?;
+        Ok(source.is_some_and(|source| source.imports().next().is_some()))
     }
 
     fn note_near(&mut self, symbol: &SymbolRef) -> Result<()> {
