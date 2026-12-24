@@ -6,7 +6,7 @@ use crate::index::{
     extract::{Grammar, ImportKind, ImportSpec, imports::Resolver, reexport::ReexportSpec},
     store::Reader,
 };
-use crate::query::{leftovers::module_of, names::NameDelta, target::file_by_path};
+use crate::query::{dir_of, leftovers::module_of, names::NameDelta, target::file_by_path};
 use std::collections::{BTreeSet, HashMap};
 
 /// Every import of one file that lost names.
@@ -45,28 +45,31 @@ impl OldImports {
         )?;
         let mut rows = select.query([home])?;
         while let Some(row) = rows.next()? {
-            let (from, names): (String, Option<String>) = (row.get(1)?, row.get(5)?);
-            let (reexport, now): (bool, Option<String>) = (row.get(4)?, row.get(6)?);
-            let import = ImportSpec {
-                spelling: row.get(2)?,
-                kind: ImportKind::from_code(row.get(3)?).unwrap_or(ImportKind::Import),
-                reexport,
-                reexport_spec: ReexportSpec::decode(reexport, names.as_deref()),
-            };
+            let (from, now): (String, Option<String>) = (row.get(1)?, row.get(6)?);
             // Another file may answer now. A Rust path is linked to the module
             // above one that is gone, and a Go one to the rest of its package.
             let missing = now.is_none_or(|now| match Grammar::detect(&from) {
-                Grammar::Rust => module_of(&now) != module_of(path),
+                Grammar::Rust => {
+                    path.starts_with(dir_of(&now)) && module_of(&now) != module_of(path)
+                }
                 other => other == Grammar::Go,
             });
-            let meant = resolver.as_ref().is_none_or(|resolver| {
+            let mut import = ImportSpec {
+                spelling: row.get(2)?,
+                kind: ImportKind::from_code(row.get(3)?).unwrap_or(ImportKind::Import),
+                reexport: row.get(4)?,
+                reexport_spec: ReexportSpec::default(),
+            };
+            let meant = |resolver: &Resolver| {
                 missing
                     && resolver
                         .resolve_all(&from, &import)
                         .iter()
                         .any(|to| to == path)
-            });
-            if meant {
+            };
+            if resolver.as_ref().is_none_or(meant) {
+                let names: Option<String> = row.get(5)?;
+                import.reexport_spec = ReexportSpec::decode(import.reexport, names.as_deref());
                 let known = out.files.entry(row.get(0)?);
                 known.or_insert((from, Vec::new())).1.push(import);
             }
