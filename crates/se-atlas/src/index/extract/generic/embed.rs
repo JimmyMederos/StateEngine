@@ -9,6 +9,7 @@
 use super::{Grammar, Spec, by_tag, first_word, sniff, special::attribute, trait_of};
 use crate::index::extract::{
     MAX_MEMBERS, MAX_SYMBOLS, Symbol, SymbolKind, lex, markup,
+    members::offset_in,
     outline::{self, Builder, Decl, skip_group},
 };
 
@@ -197,13 +198,13 @@ impl Parts {
             "ejs" => parts.islands(text, ("<%", "%>"), inner),
             "mdx" => {
                 let body = parts.module_lines(text);
-                parts.markup(&body, true);
+                parts.markup(&body, spec.tag);
             }
             "astro" => {
                 let from = parts.front_matter(text);
-                parts.markup(&hidden(text, &[(0, from)]), true);
+                parts.markup(&hidden(text, &[(0, from)]), spec.tag);
             }
-            tag => parts.markup(text, tag == "svelte"),
+            page => parts.markup(text, page),
         }
         parts
     }
@@ -274,19 +275,28 @@ impl Parts {
         hidden(text, &hide)
     }
 
-    /// Scripts and styles, what `{{ }}` hold and, where `braces` says so,
-    /// `{ }` too, and tags with the attributes that name or bind something.
-    fn markup(&mut self, text: &str, braces: bool) {
+    /// Scripts and styles, what `{{ }}` hold and, in a `page` of components
+    /// written so, `{ }` too, and tags with the attributes that name or bind
+    /// something.
+    fn markup(&mut self, text: &str, page: &str) {
+        let braces = page_has_braces(page);
         let mut at = 0;
         while let Some(from) = text[at..].find(['<', '{']).map(|found| at + found) {
             let rest = &text[from..];
             let tag = |c: char| c.is_ascii_alphabetic() || c == '/';
             at = if rest.starts_with("<!--") {
                 from + rest.find("-->").map_or(rest.len(), |end| end + 3)
-            } else if rest.starts_with("{{") || braces && rest.starts_with('{') {
+            } else if let Some(code) = rest.strip_prefix("{{") {
+                let end = from + 2 + code.find("}}").unwrap_or(code.len());
+                self.using.push((from + 2, end));
+                (end + 2).min(text.len())
+            } else if braces && rest.starts_with('{') {
                 self.expression(text, from)
-            } else if rest[1..].starts_with(tag) {
-                self.tag(text, from + 1, braces)
+            } else if rest
+                .strip_prefix('<')
+                .is_some_and(|rest| rest.starts_with(tag))
+            {
+                self.tag(text, from + 1, page)
             } else {
                 from + 1
             };
@@ -307,7 +317,8 @@ impl Parts {
 
     /// The tag whose name or `/` stands at `from`; a script or a style takes
     /// its content with it. Returns the offset after what was read.
-    fn tag(&mut self, text: &str, from: usize, braces: bool) -> usize {
+    fn tag(&mut self, text: &str, from: usize, page: &str) -> usize {
+        let braces = page_has_braces(page);
         let end = tag_end(text.as_bytes(), from);
         let marks = if braces {
             &['"', '\'', '{'][..]
@@ -316,7 +327,7 @@ impl Parts {
         };
         let mut at = from;
         while let Some(open) = text[at..end].find(marks).map(|found| at + found) {
-            self.kept.push((at, open));
+            self.names(text, (at, open));
             let name = text[at..open].trim_end_matches('=');
             let name = name.rsplit(char::is_whitespace).next().unwrap_or("");
             let quote = &text[open..=open];
@@ -326,15 +337,21 @@ impl Parts {
             }
             let close = text[open + 1..end].find(quote);
             let close = close.map_or(end, |len| open + 1 + len);
-            let binds = [":", "@", "#", "(", "v-", "x-", "on"];
-            if binds.iter().any(|lead| name.starts_with(lead)) {
+            let binds = name.starts_with("x-")
+                || name.starts_with('(')
+                || !braces && name.starts_with("on")
+                || page == "vue" && (name.starts_with([':', '@', '#']) || name.starts_with("v-"));
+            if binds {
                 self.using.push((open + 1, close));
             } else if matches!(name, "class" | "id" | "for") {
                 self.kept.push((open + 1, close));
+            } else if matches!(name, "src" | "href") {
+                self.kept
+                    .extend([(open, open + 1), (close, (close + 1).min(end))]);
             }
             at = (close + 1).min(end);
         }
-        self.kept.push((at, end));
+        self.names(text, (at, end));
         let tag = &text[from..end];
         let name = first_word(tag).to_ascii_lowercase();
         if !matches!(name.as_str(), "script" | "style") || tag.ends_with("/>") {
@@ -348,6 +365,21 @@ impl Parts {
         }
         content
     }
+
+    /// The names in `span` of a tag, without the values that have no quotes.
+    fn names(&mut self, text: &str, (from, to): Span) {
+        for word in text[from..to].split(|c: char| c.is_whitespace() || c == '>') {
+            let name = word.trim_start_matches('/');
+            let at = offset_in(text, name);
+            let len = name.find(['=', '/']).unwrap_or(name.len());
+            self.kept.push((at, at + len));
+        }
+    }
+}
+
+/// Whether `{ }` holds code anywhere in the markup of this kind of page.
+fn page_has_braces(page: &str) -> bool {
+    matches!(page, "svelte" | "astro" | "mdx")
 }
 
 /// Where the tag at `from` ends, past what its quotes and braces hold.
