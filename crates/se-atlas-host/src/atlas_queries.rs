@@ -303,7 +303,7 @@ fn answer(
         ImpactPlan,
     };
     let request = target::settled(engine, request)?;
-    Ok(match &*request {
+    Ok(match &request {
         AtlasRead::Ask(input) => ask::ask(engine, input, records, viewer).into(),
         AtlasRead::Find(input) => {
             let query = input.query()?;
