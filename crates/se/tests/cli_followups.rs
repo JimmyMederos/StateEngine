@@ -908,6 +908,21 @@ impl StatusHost {
         {
             return Ok(());
         }
+        // On first contact each side reads the other's whole executable, so
+        // that happens before the stop's own short clock starts.
+        se_host::client::BlockingIpcClient::connect_cold_authenticated(
+            &self.endpoint,
+            se_host::client::lease::ClientCredential::Machine(se_types::Secret::new(
+                self.key.expose().to_vec(),
+            )?),
+            std::num::NonZeroU32::new(se_host::client::wire::DEFAULT_REPLY_BYTES)
+                .ok_or("reply limit")?,
+            &se_host::client::ClientOptions {
+                expected_generation: Some(self.endpoint.generation),
+                timeout: Duration::from_secs(20),
+                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        )?;
         let until = se_types::UnixMicros::new(
             (std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
