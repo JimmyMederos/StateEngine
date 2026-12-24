@@ -1,4 +1,5 @@
 //! Inbound protocol state transitions; no streamed prefix is a sealed turn.
+use super::approvals::{Reply, end_changed, ensure_permission_slot, record_permission_refusal};
 use super::durability::{carries_content, check_empty_prompt_stderr, update_history, update_usage};
 use super::mode::{ModeOptionPolicy, apply_open_modes, update_config_options, update_mode};
 use super::*;
@@ -104,7 +105,7 @@ impl Session {
             message => self.event(message).await,
         }
     }
-    fn reply_cx(&self) -> CallContext {
+    pub(super) fn reply_cx(&self) -> CallContext {
         CallContext::new(
             self.connection.generation(),
             std::time::Duration::from_secs(10),
@@ -151,7 +152,10 @@ impl Session {
     }
     async fn event(&self, message: Message) -> Result<()> {
         match message {
-            Message::Update(params) => self.update(params),
+            Message::Update(params) => {
+                let ended = self.update(params)?;
+                self.send_replies(ended).await
+            }
             Message::Response {
                 id,
                 method,
@@ -190,14 +194,7 @@ impl Session {
         let mut parsed = Permission::parse(0, id, params)?;
         let inspected = if let Some(active) = state.active.as_ref() {
             let own = state.attached_stateengine_server.as_deref();
-            parsed.correlated =
-                crate::acp::permission::correlate_tool_call(&parsed.view.tool, &active.tools, own);
-            parsed.stateengine_mcp = crate::acp::permission::is_own_stateengine_mcp(
-                own,
-                state.server_match_mode(),
-                &parsed.correlated,
-                &active.tools,
-            );
+            parsed.correlate(active, own, state.server_match_mode());
             crate::acp::permission::inspect_correlated_targets(&parsed.view.tool, &active.tools)
         } else {
             crate::tool_capture::workspace_targets::inspect_target_paths(&parsed.view.tool)
@@ -276,24 +273,31 @@ impl Session {
                         &mut response,
                     )?;
                 }
-                let automatic = (permission.id.clone(), response);
+                let reply = Reply {
+                    request,
+                    rpc_id: permission.id.clone(),
+                    response,
+                };
                 state.permissions.insert(request, permission);
-                Some((request, automatic))
+                Some(reply)
             }
         };
         self.signal();
-        if let Some((request, (id, response))) = immediate {
-            self.connection
-                .respond(id, response, self.reply_cx())
-                .await?;
-            self.lock()?.permissions.remove(&request);
-            self.signal();
-        }
-        Ok(())
+        self.send_replies(immediate.into_iter().collect()).await
     }
-    fn update(&self, params: Value) -> Result<()> {
+    /// Take in one update and return the answers it forces. A failure is
+    /// recorded under the same lock, so no approval is answered after it.
+    fn update(&self, params: Value) -> Result<Vec<Reply>> {
         let mut state = self.lock()?;
-        ready(&state)?;
+        let ended = Self::take_update(&mut state, params);
+        if let Err(error) = &ended {
+            state.fail(error.body.clone());
+        }
+        ended
+    }
+    fn take_update(state: &mut State, params: Value) -> Result<Vec<Reply>> {
+        let mut ended = Vec::new();
+        ready(state)?;
         let id = valid_id(
             params
                 .get("sessionId")
@@ -315,20 +319,23 @@ impl Session {
             && id != parent
         {
             // Helper/sub-session updates never touch parent mode/config/usage state.
-            return if let Some(active) = state.active.as_mut() {
-                active.record_helper_update(id, update)
+            if let Some(active) = state.active.as_mut() {
+                active.record_helper_update(id, update)?;
             } else {
-                state.ensure_autonomous()?.record_helper_update(id, update)
-            };
+                state
+                    .ensure_autonomous()?
+                    .record_helper_update(id, update)?;
+            }
+            return Ok(ended);
         }
-        session_matches(&state, &params)?;
+        session_matches(state, &params)?;
         let kind = update.get("sessionUpdate").and_then(Value::as_str);
         match kind {
-            Some("current_mode_update") => update_mode(&mut state, update)?,
+            Some("current_mode_update") => update_mode(state, update)?,
             Some("config_option_update") => {
-                let _ = update_config_options(&mut state, update, ModeOptionPolicy::Enforce, true)?;
+                let _ = update_config_options(state, update, ModeOptionPolicy::Enforce, true)?;
             }
-            Some("usage_update") => update_usage(&mut state, update),
+            Some("usage_update") => update_usage(state, update),
             _ => {}
         }
         if matches!(
@@ -338,7 +345,7 @@ impl Session {
                 ..
             }
         ) {
-            update_history(&mut state, update)?;
+            update_history(state, update)?;
         } else if state.active.is_some() {
             let copilot_notice =
                 state.is_copilot_agent() && crate::acp::turn::is_copilot_ephemeral_notice(update);
@@ -349,6 +356,7 @@ impl Session {
                     active.update(update)?;
                 }
             }
+            ended = end_changed(state, update)?;
         } else if state.open.conversation().is_some() {
             let Some(kind) = kind else {
                 return Err(failure("ACP update", "variant is absent"));
@@ -362,7 +370,7 @@ impl Session {
                 "conversation content outside an owned prompt or replay",
             ));
         }
-        Ok(())
+        Ok(ended)
     }
     fn response(
         &self,
@@ -581,131 +589,5 @@ fn response_prompt(state: &mut State, id: u64, result: Value) -> Result<()> {
     // they continue to block a new prompt or reuse of the same ID.
     state.completed.push(completed);
 
-    Ok(())
-}
-
-impl Session {
-    pub fn pending_approvals(&self) -> Result<Vec<crate::harness::binding::PendingApproval>> {
-        let state = self.lock()?;
-        Ok(state
-            .permissions
-            .values()
-            .filter(|p| !p.view.response_uncertain)
-            .map(|p| crate::harness::binding::PendingApproval {
-                harness_request_id: format!("acp:{}", p.view.request),
-                tool: p.tool_label(),
-                summary: p.summary(),
-                grant: se_core::ops::ApprovalGrant::ONE_CALL,
-                requested_at_us: p.requested_at_us,
-            })
-            .collect())
-    }
-    pub async fn resolve_approval(
-        &self,
-        harness_request_id: &str,
-        decision: crate::harness::binding::ApprovalDecision,
-        custom_reason: Option<&str>,
-        cx: CallContext,
-    ) -> Result<()> {
-        let req_num: u64 = harness_request_id
-            .strip_prefix("acp:")
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| {
-                SeError::invalid("ACP approval ID", "a pending `acp:<number>` request")
-            })?;
-        if cx.timeout.is_zero() {
-            return Err(failure(
-                "ACP permission",
-                "approval response deadline already expired before sending",
-            ));
-        }
-        let (rpc_id, response) = {
-            let mut state = self.lock()?;
-            let permission = state.permissions.get_mut(&req_num).ok_or_else(|| {
-                SeError::invalid(
-                    "ACP approval",
-                    "an active pending permission request on this session",
-                )
-            })?;
-            let (option, denial_reason, approval_detail) = match decision {
-                crate::harness::binding::ApprovalDecision::Approve => {
-                    let allow = permission
-                        .allow_once_id()
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            failure("ACP permission", "no allow_once option offered by harness")
-                        })?;
-                    (Some(allow), None, Some(permission.describe_approval()))
-                }
-                crate::harness::binding::ApprovalDecision::Deny => {
-                    let reject = permission.reject_id().map(str::to_owned);
-                    let base = custom_reason
-                        .filter(|s| !s.trim().is_empty())
-                        .or(permission.policy_reason)
-                        .unwrap_or("Denied by Owner.");
-                    (reject, Some(permission.describe_refusal(base)), None)
-                }
-            };
-            let mut response = permission.select(option.as_deref())?;
-            let rpc_id = permission.id.clone();
-            let tool_call_id = permission.tool_call_id.clone();
-            if let Some(detail) = approval_detail
-                && let Some(active) = state.active.as_mut()
-            {
-                active.record_approval(detail)?;
-            }
-            if let Some(reason) = denial_reason {
-                record_permission_refusal(
-                    &mut state,
-                    req_num,
-                    tool_call_id.as_deref(),
-                    reason,
-                    &mut response,
-                )?;
-            }
-            (rpc_id, response)
-        };
-        self.signal();
-        if let Err(error) = self.connection.respond(rpc_id, response, cx).await {
-            if let Ok(mut state) = self.lock() {
-                state.permissions.remove(&req_num);
-            }
-            let _ = self.fail(error.body.clone());
-            self.signal();
-            return Err(error);
-        }
-        self.lock()?.permissions.remove(&req_num);
-        self.signal();
-        Ok(())
-    }
-}
-
-fn ensure_permission_slot(state: &State, id: &Value) -> Result<()> {
-    let busy = state.active.is_none()
-        || state.permissions.len() >= 32
-        || state.permissions.values().any(|v| &v.id == id);
-    (!busy).then_some(()).ok_or_else(|| {
-        failure(
-            "ACP permission",
-            "no active prompt, duplicate request or permission bound exceeded",
-        )
-    })
-}
-
-fn record_permission_refusal(
-    state: &mut State,
-    request: u64,
-    tool: Option<&str>,
-    reason: String,
-    response: &mut Value,
-) -> Result<()> {
-    if let Some(active) = state.active.as_mut() {
-        if let Some(tool) = tool {
-            active.refused_tool(tool)?;
-        }
-        active.record_refusal(reason.clone())?;
-    }
-    response["_meta"] = json!({"stateengine.dev/refusal_reason": &reason});
-    state.permission_refusal = Some(PermissionRefusal { request, reason });
     Ok(())
 }

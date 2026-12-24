@@ -895,7 +895,11 @@ fn a_native_client_reads_the_grant_and_decides_by_exact_id_only() -> Check {
     let mut owner = OwnerIpc::connect(&home)?;
     let capabilities = owner.connection.negotiated().capabilities.clone();
     let capabilities = capabilities.ok_or("no capabilities")?;
-    for expected in ["tool_approvals", "tool_approvals.bound"] {
+    for expected in [
+        "tool_approvals",
+        "tool_approvals.bound",
+        "tool_approvals.acp_exact",
+    ] {
         assert!(capabilities.iter().any(|cap| cap == expected), "{expected}");
     }
     let once = serde_json::json!({"kind": "tool_call", "scope": "once"});

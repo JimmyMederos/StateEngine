@@ -7,96 +7,24 @@
 #[path = "support/acp_fake_io.rs"]
 mod acp_fake_io;
 #[expect(dead_code, reason = "shared fixture; this suite uses part of it")]
+#[path = "support/acp_waiting.rs"]
+mod acp_waiting;
+#[expect(dead_code, reason = "shared fixture; this suite uses part of it")]
 #[path = "support/pi_rpc_fake_io.rs"]
 mod pi_rpc_fake_io;
 
+use acp_waiting::{Acp, ask_about_everything};
 use pi_rpc_fake_io::{
     Check, cmds_resp, cx, emit_confirm, retain_pi_policy, start_prompt, state_resp, temp_workspace,
     wait_until_cond,
 };
-use se_config::config_policy::{ApprovalMode, LaunchPermissions, Preset};
 use se_core::ops::ApprovalGrant;
-use se_harness::{
-    ProviderTransport, acp, acp::PermissionPolicy, harness::binding::*, pi_rpc, pi_rpc::OpenRequest,
-};
-use se_types::Generation;
+use se_harness::{harness::binding::*, pi_rpc, pi_rpc::OpenRequest};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
 const TAG: &str = "se-pi-guard:req";
 const COMMAND: &str = "se-guard-req";
-
-/// Locked asks the Owner about everything but reading and searching.
-fn ask_about_everything() -> PermissionPolicy {
-    PermissionPolicy::PresetWithApproval(LaunchPermissions {
-        preset: Preset::Locked,
-        network: false,
-        approval: ApprovalMode::OwnerQueue,
-    })
-}
-
-struct Acp {
-    io: Arc<acp_fake_io::FakeIo>,
-    session: Arc<acp::Session>,
-}
-
-impl Acp {
-    async fn open() -> Check<Self> {
-        let io = acp_fake_io::FakeIo::new();
-        let (conn, incoming) = acp::Connection::open(
-            io.clone(),
-            ProviderTransport::console(),
-            Generation::new(1)?,
-        )
-        .await;
-        let session = acp::Session::retain(
-            conn,
-            incoming,
-            ask_about_everything(),
-            acp::WorkspaceAccess::ReadWrite,
-            Arc::new(|| Box::pin(async { false })),
-        )
-        .await;
-        let s = session.clone();
-        let (init, reply) = tokio::join!(s.initialize(cx()?), async {
-            let request = io.write(0).await?;
-            io.emit(json!({"jsonrpc": "2.0", "id": request["id"],
-                "result": {"protocolVersion": 1, "agentCapabilities": {}}}))
-        });
-        init?;
-        reply?;
-        let (opened, reply) =
-            tokio::join!(s.open("/work", vec![], None, "", false, cx()?), async {
-                let request = io.write(1).await?;
-                io.emit(json!({"jsonrpc": "2.0", "id": request["id"],
-                    "result": {"sessionId": "conv-1"}}))
-            });
-        opened?;
-        reply?;
-        session.prompt("k1".into(), "work".into(), cx()?).await?;
-        Ok(Self { io, session })
-    }
-
-    fn update(&self, update: Value) -> Check {
-        self.io
-            .emit(json!({"jsonrpc": "2.0", "method": "session/update",
-                "params": {"sessionId": "conv-1", "update": update}}))
-    }
-
-    async fn ask(&self, id: usize, tool: Value) -> Check<PendingApproval> {
-        self.io.emit(json!({"jsonrpc": "2.0", "id": 100 + id,
-            "method": "session/request_permission",
-            "params": {"sessionId": "conv-1", "toolCall": tool, "options": [
-                {"optionId": "yes", "name": "Allow once", "kind": "allow_once"},
-                {"optionId": "no", "name": "Reject", "kind": "reject_once"}]}}))?;
-        wait_until_cond(|| Ok(self.session.pending_approvals()?.len() > id)).await?;
-        Ok(self
-            .session
-            .pending_approvals()?
-            .pop()
-            .ok_or("no approval")?)
-    }
-}
 
 struct Pi {
     io: Arc<pi_rpc_fake_io::FakeIo>,
@@ -250,7 +178,14 @@ async fn acp_and_pi_agree_on_what_the_summary_leaves_out() -> Check {
             assert!(!summary.request.redacted, "{sent}");
             assert!(summary.request.policy_reason.is_some());
         }
-        assert_eq!(from_acp.summary, from_pi.summary, "{sent}");
+        // Apart from the answers, which only ACP offers, both say the same.
+        let mut request = (*from_acp.summary.request).clone();
+        let offered = std::mem::take(&mut request.options);
+        let ids: Vec<&str> = offered.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(ids, ["yes", "no"], "{sent}");
+        let mut from_acp = from_acp.summary;
+        from_acp.request = Arc::new(request);
+        assert_eq!(from_acp, from_pi.summary, "{sent}");
     }
     Ok(())
 }
@@ -582,16 +517,11 @@ async fn a_reused_acp_rpc_id_is_a_new_approval() -> Check {
         let id = pending.harness_request_id;
         assert_eq!(id, format!("acp:{}", settled.len() + 1));
         for old in &settled {
-            let late = acp
-                .session
-                .resolve_approval(old, ApprovalDecision::Approve, None, cx()?)
-                .await;
+            let late = acp.decide(old, ApprovalDecision::Approve, None).await;
             assert!(late.is_err(), "{old} answered {id}");
         }
         assert_eq!(acp.session.pending_approvals()?.len(), 1);
-        acp.session
-            .resolve_approval(&id, ApprovalDecision::Deny, None, cx()?)
-            .await?;
+        acp.decide(&id, ApprovalDecision::Deny, None).await?;
         settled.push(id);
     }
     Ok(())

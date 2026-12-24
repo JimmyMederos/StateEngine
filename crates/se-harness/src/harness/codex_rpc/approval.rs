@@ -2,7 +2,11 @@
 use super::wire;
 use crate::{
     harness::binding::{ApprovalDecision, ApprovalSummary, PendingApproval},
-    tool_capture::{approval_request::Asked, coverage, redact::sanitize_whole},
+    tool_capture::{
+        approval_request::{Asked, CallNotes},
+        coverage,
+        redact::sanitize_whole,
+    },
 };
 use se_core::ops::ApprovalGrant;
 use se_types::{ProviderSessionId, Result, SeError};
@@ -304,6 +308,7 @@ fn describe(method: &str, params: &Value) -> (String, ApprovalSummary) {
         prioritized: &[],
         flagged: &[],
         unsent: missing_action(tool, params),
+        call: CallNotes::default(),
     }
     .present(text, whole && named && shows_every_param(params));
     (tool.to_owned(), summary)

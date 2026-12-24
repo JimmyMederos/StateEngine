@@ -64,6 +64,7 @@ pub(crate) enum ExternalCall {
         target: String,
         exact_id: bool,
         approve: bool,
+        option_id: Option<String>,
         reason: Option<String>,
     },
 }
@@ -340,10 +341,7 @@ impl AdmissionContext {
                 }
                 ExternalRequest::List { project } => {
                     require_owner("external.list")?;
-                    let chief_home = match project {
-                        Some(_) => self.coordination_home(&mut pin)?,
-                        None => None,
-                    };
+                    let chief_home = self.listing_home(&mut pin, project.as_ref())?;
                     Ok(ExternalCall::List {
                         project,
                         chief_home,
@@ -408,6 +406,7 @@ impl AdmissionContext {
                     approve,
                     reason,
                     exact_id,
+                    option_id,
                 } => self.admit_tool_approval(
                     &mut pin,
                     caller,
@@ -417,6 +416,7 @@ impl AdmissionContext {
                         approve,
                         reason,
                         exact_id,
+                        option_id,
                     },
                 ),
             }

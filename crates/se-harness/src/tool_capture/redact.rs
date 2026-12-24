@@ -1,7 +1,12 @@
 //! Secret redaction, terminal sanitization, and UTF-8-safe truncation for
 //! approval prompts, tool summaries, and refusal / approval history records.
+use super::workspace_targets::matches_any_norm;
 use regex::Regex;
+use serde_json::{Map, Value};
 use std::{borrow::Cow, sync::OnceLock};
+
+mod user_flag;
+pub(crate) use user_flag::Invocation;
 
 const MARK: &str = "[REDACTED]";
 
@@ -52,8 +57,33 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
         || upper.contains("AUTH")
         || upper.contains("COOKIE")
         || upper.contains("CREDENTIAL")
-        || upper == "--USER"
         || names_secret_material(clean)
+}
+
+/// Whether the field `key` of `fields` holds a secret: by its own name, or by
+/// the one beside it, as environment and header lists spell
+/// `{"name": "API_TOKEN", "value": "..."}`.
+pub(crate) fn is_secret_field(fields: &Map<String, Value>, key: &str, value: &Value) -> bool {
+    is_secret_under(key, value)
+        || matches_any_norm(key, &["value", "values"])
+            && fields.iter().any(|(label, name)| {
+                matches_any_norm(label, &["name", "key", "header", "variable"])
+                    && name
+                        .as_str()
+                        .is_some_and(|name| is_secret_under(name, value))
+            })
+}
+
+/// Whether `value` is a secret under `name`: a name that says so, or the flag
+/// that takes `name:password` when the value has that form.
+pub(crate) fn is_secret_under(name: &str, value: &Value) -> bool {
+    let has_password = |value: &Value| value.as_str().is_some_and(|text| text.contains(':'));
+    is_sensitive_key(name)
+        || user_flag::is_flag(strip_token_punctuation(name))
+            && match value {
+                Value::Array(items) => items.iter().any(has_password),
+                value => has_password(value),
+            }
 }
 
 /// Secret names in any spelling: `privateKey`, `client-secret`, `Access_Key`.
@@ -118,7 +148,7 @@ pub(crate) fn is_secret_flag(word: &str) -> bool {
     }
     matches!(
         lower.as_str(),
-        "bearer" | "basic" | "--password" | "--token" | "--api-key" | "--secret" | "--user" | "-u"
+        "bearer" | "basic" | "--password" | "--token" | "--api-key" | "--secret"
     )
 }
 
@@ -211,7 +241,12 @@ fn find_colon_assignment(word: &str) -> Option<Found<'_>> {
 /// Replace every credential-shaped value and leave all other text, spacing and
 /// line breaks as they are.
 pub(crate) fn scrub_text(text: &str) -> String {
-    let text = scrub_shapes(text);
+    scrub_text_within(text, &Invocation::default())
+}
+
+/// The same for text that continues the command in `run`, as an argument does.
+pub(crate) fn scrub_text_within(text: &str, run: &Invocation) -> String {
+    let text = scrub_shapes(&user_flag::scrub(text, run));
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
@@ -225,8 +260,27 @@ pub(crate) fn scrub_text(text: &str) -> String {
     out
 }
 
+/// An argument list as one line. Each item is one word whatever it holds, so
+/// its credentials go before the joined line loses where a word ends.
+pub(crate) fn join_arguments(words: &[&str]) -> String {
+    let mut run = Invocation::default();
+    let mut hide = false;
+    let words = words.iter().map(|word| {
+        let hidden = std::mem::take(&mut hide);
+        hide = is_secret_flag(word);
+        if hidden && !hide {
+            return Cow::Borrowed(MARK);
+        }
+        match run.read(word) {
+            Some(at) => Cow::Owned(format!("{}{MARK}", word.get(..at).unwrap_or_default())),
+            None => user_flag::scrub(word, &run.quoted()),
+        }
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
 fn redact_inline_secrets(text: &str) -> String {
-    let text = scrub_shapes(text);
+    let text = scrub_shapes(&user_flag::scrub(text, &Invocation::default()));
     let words: Vec<&str> = text.split_whitespace().collect();
     scrub_words(&words).join(" ")
 }
@@ -256,7 +310,7 @@ fn shape_rules() -> Vec<String> {
         r#"(://)[^\s/?#"']*(?P<keep>@)"#.into(),
         format!(r#"(?i)([?&;#](?:[^=&\s"'?#]*(?:{label}|auth)[^=&\s"']*|key|sig|signature)=)[^&\s"'#;]+"#),
         format!(r#"(?is)((?:{label}|{auth})(?:\\*["'])?\s*[:=]\s*){quoted}"#),
-        format!(r#"(?is)((?:--(?:{label}|{auth})|(?:\A|\s)-u)\s+){quoted}"#),
+        format!(r#"(?is)(--(?:{label}|{auth})\s+){quoted}"#),
         r#"(?i)(\bcookie["']?\s*:\s*)[^\s;"',]+(?:;\s*[^\s;"'=]+=[^\s;"']*)*"#.into(),
         // A header quoted whole hides everything up to its closing quote.
         format!(r"(?i)('{header}\s*[:=]\s*)[^'\r\n]+"),

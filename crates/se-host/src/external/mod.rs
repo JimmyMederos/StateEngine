@@ -130,8 +130,15 @@ pub enum ExternalRequest {
         /// Left off the wire when false, which hosts that predate it require.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exact_id: bool,
+        /// The `id` of one of the request's `options` to answer with. Left off
+        /// the wire when absent, for hosts that predate it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
     },
 }
+
+/// An option ID as listed: 512 bytes, each perhaps written as an escape.
+const MAX_OPTION_ID_BYTES: usize = 4096;
 
 /// Turn state an external seat's runner reports for its agent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -182,6 +189,7 @@ impl ExternalRequest {
                 target,
                 reason,
                 exact_id,
+                option_id,
                 ..
             } => {
                 if *exact_id && !is_exact_approval_id(target) {
@@ -199,6 +207,16 @@ impl ExternalRequest {
                     return Err(SeError::invalid(
                         "approval reason",
                         "at most 512 bytes without control characters",
+                    ));
+                }
+                if let Some(option) = option_id
+                    && (option.is_empty()
+                        || option.len() > MAX_OPTION_ID_BYTES
+                        || option.chars().any(char::is_control))
+                {
+                    return Err(SeError::invalid(
+                        "approval option",
+                        "the `id` of one of the request's `options`, exactly as listed",
                     ));
                 }
                 Ok(())

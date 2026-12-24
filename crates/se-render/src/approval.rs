@@ -1,6 +1,9 @@
 //! The Owner's approval list: each request in one line, and in full whenever
 //! that line leaves something out.
-use se_core::ops::{ApprovalGrantScope, PendingApprovalView, RedactedToolRequest};
+use se_core::ops::{
+    ApprovalGrantScope, ApprovalOptionKind, OmissionReason, PendingApprovalView,
+    RedactedToolRequest,
+};
 use se_types::terminal;
 use serde_json::Value;
 use std::io::{self, Write};
@@ -40,7 +43,7 @@ pub fn pending(
         if item.request.is_some() && !item.request_complete {
             writeln!(
                 out,
-                "  This request is also incomplete. Deny it if you need to see the missing part."
+                "  This request is also incomplete or disputed. Deny it if you need to see all of it."
             )?;
         }
     }
@@ -57,7 +60,38 @@ pub fn pending(
         )?,
         Some(ApprovalGrantScope::Once) | None => {}
     }
+    if let Some(request) = &item.request {
+        offered(request, &format!("{se} approve {id}"), out)?;
+    }
     writeln!(out, "  Approve: {se} approve {id}  |  Deny: {se} deny {id}")
+}
+
+fn offered(request: &RedactedToolRequest, approve: &str, out: &mut impl Write) -> io::Result<()> {
+    if request.options.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "  The harness offers these answers:")?;
+    for option in &request.options {
+        let does = match option.kind {
+            ApprovalOptionKind::AllowOnce => "allows this call",
+            ApprovalOptionKind::AllowAlways => "also allows later calls, never sent",
+            ApprovalOptionKind::RejectOnce => "rejects this call",
+            ApprovalOptionKind::RejectAlways => "also rejects later calls, never sent",
+        };
+        let (id, name) = (terminal::line(&option.id), terminal::line(&option.name));
+        writeln!(out, "{FIELD}{id}: {name} ({does})")?;
+    }
+    let approvals = request
+        .options
+        .iter()
+        .filter(|option| option.kind == ApprovalOptionKind::AllowOnce);
+    if approvals.count() > 1 {
+        writeln!(
+            out,
+            "  Several of them allow this call. Name one: {approve} --option ID"
+        )?;
+    }
+    Ok(())
 }
 
 fn full_request(request: &RedactedToolRequest, out: &mut impl Write) -> io::Result<()> {
@@ -75,6 +109,10 @@ fn full_request(request: &RedactedToolRequest, out: &mut impl Write) -> io::Resu
     for path in &request.prioritized_targets {
         field("target", path, out)?;
     }
+    if !request.from_earlier_update.is_empty() {
+        let places = request.from_earlier_update.join(", ");
+        field("taken from an earlier update", &places, out)?;
+    }
     for (name, value) in [
         ("locations", &request.locations),
         ("input", &request.raw_input),
@@ -89,9 +127,13 @@ fn full_request(request: &RedactedToolRequest, out: &mut impl Write) -> io::Resu
     }
     for gap in &request.omitted {
         let at = terminal::line(&gap.field);
-        match gap.bytes {
-            Some(bytes) => writeln!(out, "{FIELD}Left out: {bytes} bytes at {at}")?,
-            None => writeln!(out, "{FIELD}Left out: {at} (the harness did not send it)")?,
+        match (gap.reason, gap.bytes) {
+            (Some(OmissionReason::EarlierUpdateDiffers), _) => writeln!(
+                out,
+                "{FIELD}Disputed: {at} (an earlier update for this call says something else, shown as earlier.*)"
+            )?,
+            (None, Some(bytes)) => writeln!(out, "{FIELD}Left out: {bytes} bytes at {at}")?,
+            (None, None) => writeln!(out, "{FIELD}Left out: {at} (the harness did not send it)")?,
         }
     }
     Ok(())

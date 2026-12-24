@@ -690,13 +690,12 @@ impl AdapterBinding for Arc<Binding> {
     fn resolve_approval<'a>(
         &'a self,
         harness_request_id: &'a str,
-        decision: crate::harness::binding::ApprovalDecision,
-        reason: Option<&'a str>,
+        answer: crate::harness::binding::ApprovalAnswer<'a>,
         cx: CallContext,
     ) -> HostFuture<'a, ()> {
         Box::pin(async move {
             self.session
-                .resolve_approval(harness_request_id, decision, reason, cx)
+                .resolve_approval(harness_request_id, answer, cx)
                 .await
         })
     }

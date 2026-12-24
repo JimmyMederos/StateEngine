@@ -2,7 +2,7 @@
 use crate::{
     harness::binding::{ApprovalDecision, ApprovalSummary, PendingApproval},
     tool_capture::{
-        approval_request::Asked,
+        approval_request::{Asked, CallNotes},
         coverage,
         redact::{sanitize_whole, scrub_text},
         summary::{Described, Shown},
@@ -230,6 +230,7 @@ fn describe_request(req: &Map<String, Value>, tool: &str, label: &str) -> Approv
         prioritized: &[],
         flagged: &[],
         unsent: missing_action(req),
+        call: CallNotes::default(),
     }
     .present(described.text, complete)
 }

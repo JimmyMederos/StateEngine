@@ -43,6 +43,28 @@ pub mod binding {
         Deny,
     }
 
+    /// The Owner's answer to one parked request.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ApprovalAnswer<'a> {
+        pub decision: ApprovalDecision,
+        /// The `id` of one of the request's `options`, which only ACP agents offer.
+        pub option_id: Option<&'a str>,
+        pub reason: Option<&'a str>,
+    }
+
+    impl<'a> ApprovalAnswer<'a> {
+        /// The plain yes or no, for a harness that offers no options to name.
+        pub fn plain(self) -> se_types::Result<(ApprovalDecision, Option<&'a str>)> {
+            match self.option_id {
+                None => Ok((self.decision, self.reason)),
+                Some(_) => Err(SeError::invalid(
+                    "approval option",
+                    "no `option_id`, because this harness offers no options. Nothing was answered",
+                )),
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Default)]
     pub struct StopPolicy {
         pub signal: Option<Signal>,
@@ -67,8 +89,7 @@ pub mod binding {
         fn resolve_approval<'a>(
             &'a self,
             _harness_request_id: &'a str,
-            _decision: ApprovalDecision,
-            _reason: Option<&'a str>,
+            _answer: ApprovalAnswer<'a>,
             _cx: crate::CallContext,
         ) -> crate::HostFuture<'a, ()> {
             Box::pin(async {
@@ -366,12 +387,10 @@ impl HarnessBinding {
     pub fn resolve_approval<'a>(
         &'a self,
         harness_request_id: &'a str,
-        decision: binding::ApprovalDecision,
-        reason: Option<&'a str>,
+        answer: binding::ApprovalAnswer<'a>,
         cx: CallContext,
     ) -> HostFuture<'a, ()> {
-        self.value
-            .resolve_approval(harness_request_id, decision, reason, cx)
+        self.value.resolve_approval(harness_request_id, answer, cx)
     }
 }
 

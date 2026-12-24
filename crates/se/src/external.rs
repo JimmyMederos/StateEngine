@@ -123,12 +123,14 @@ fn transport_command() -> Command {
         .subcommand(
             Command::new("approve")
                 .about("List or approve pending tool-approval requests")
-                .arg(Arg::new("target").required(false)),
+                .arg(Arg::new("target").required(false))
+                .arg(Arg::new("option").long("option").requires("target")),
         )
         .subcommand(
             Command::new("deny")
                 .about("Deny a pending tool-approval request")
                 .arg(Arg::new("target").required(true))
+                .arg(Arg::new("option").long("option"))
                 .arg(Arg::new("reason").long("reason")),
         )
         .subcommand(

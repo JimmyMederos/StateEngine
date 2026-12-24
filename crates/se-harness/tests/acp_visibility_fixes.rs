@@ -327,8 +327,11 @@ async fn live_refusal_records_command_and_refused_tool_settles_on_end_turn() -> 
     f.session
         .resolve_approval(
             &pending[0].harness_request_id,
-            se_harness::harness::binding::ApprovalDecision::Deny,
-            None,
+            se_harness::harness::binding::ApprovalAnswer {
+                decision: se_harness::harness::binding::ApprovalDecision::Deny,
+                option_id: None,
+                reason: None,
+            },
             cx()?,
         )
         .await?;

@@ -1,5 +1,6 @@
 //! One retained ACP conversation with a serialized input boundary and an owned
 //! update pump. Replayed history never enters the new-turn capture queue.
+mod approvals;
 mod durability;
 mod events;
 mod mode;
@@ -616,18 +617,23 @@ impl Session {
             .map_err(|_| failure("ACP session", "poisoned state"))
     }
     fn fail(&self, body: ErrorBody) -> Result<()> {
-        let mut state = self.lock()?;
-        if state.failure.is_none() {
-            state.failure = Some(body);
-            state.phase_started = Some(std::time::Instant::now());
-        }
-        drop(state);
+        self.lock()?.fail(body);
         self.notify_owner();
         self.signal();
         Ok(())
     }
     fn signal(&self) {
         self.changed.send_modify(|v| *v = v.wrapping_add(1));
+    }
+}
+
+impl State {
+    /// The first failure ends the session and stays the one it reports.
+    fn fail(&mut self, body: ErrorBody) {
+        if self.failure.is_none() {
+            self.failure = Some(body);
+            self.phase_started = Some(std::time::Instant::now());
+        }
     }
 }
 

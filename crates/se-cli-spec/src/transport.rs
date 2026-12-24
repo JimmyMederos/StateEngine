@@ -56,6 +56,11 @@ pub(crate) fn commands(root: Command) -> Command {
             positional("target", 1, false).help(
                 "Pending approval ID (`apr_...`), or the agent name or ID with one pending request; omit to list open approvals",
             ),
+        )
+        .arg(
+            value("option")
+                .requires("target")
+                .help("ID of the offered answer to approve with, needed when a request offers several"),
         ),
     )
     .subcommand(
@@ -68,6 +73,7 @@ pub(crate) fn commands(root: Command) -> Command {
                 "Pending approval ID (`apr_...`), or the agent name or ID with one pending request",
             ),
         )
+        .arg(value("option").help("ID of the offered answer to deny with"))
         .arg(value("reason").help("Optional denial reason (forwarded to harnesses that accept denial text, such as Claude, and recorded on ACP)")),
     )
     .subcommand(
