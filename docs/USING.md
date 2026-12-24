@@ -155,7 +155,7 @@ source, callers and covering tests; a name the index does not have is searched f
 the same call; anything else returns the matching lines or definitions. Up to eight
 questions share one answer: `se atlas parse_config Store::open "retry after a timeout"`.
 A question that cannot be answered says why in its place and never hides the others.
-While the index is still being built, answers come from a live scan of the files and
+While the index is still being built, answers may miss some callers and tests, and
 say so. A shell removes the outer quotes, so exact text is written `'"exact text"'`.
 
 This is the only local Atlas tool. An agent without a shell sends `impact --diff` or
