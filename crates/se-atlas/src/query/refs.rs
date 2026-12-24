@@ -22,6 +22,8 @@
 //! Each page reads at most [`MAX_SCAN_FILES`] files or [`MAX_SCAN_BYTES`]
 //! through [`IndexSourceRoot`] custody and keeps only lines where the name
 //! stands as a whole identifier. Declaration lines are not references.
+mod traced;
+
 use super::{
     Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of,
     homonyms::bound_elsewhere,
@@ -29,7 +31,7 @@ use super::{
     profile::{declaring_lines, owner_holders, scan_profile},
     symbol_importers_with_chains,
     target::{file_symbols, resolve_in, tightest_enclosing},
-    trace::{self, Used},
+    trace,
 };
 use crate::index::{
     Result,
@@ -166,37 +168,6 @@ impl Refs {
             (found.at + 1, 0)
         })
     }
-
-    /// Keep the lines of `groups` the request's page holds, and where the
-    /// next one starts.
-    fn keep_page(&mut self, groups: Vec<RefGroup>, request: &RefsRequest) {
-        let mut room = page_limit(request.limit, DEFAULT_LIMIT, MAX_LIMIT);
-        let start = request.cursor.unwrap_or(0);
-        for mut group in groups.into_iter().skip(start) {
-            if room == 0 {
-                self.next_cursor = Some(group.at);
-                return;
-            }
-            if group.at == start {
-                group.first = request.cursor_lines.min(group.lines.len());
-                group.lines.drain(..group.first);
-            }
-            let over = group.lines.len().saturating_sub(room);
-            group.lines.truncate(room);
-            room -= group.lines.len();
-            if over > 0 {
-                self.omitted_lines = over;
-                self.next_cursor = Some(group.at);
-                self.next_lines = group.first + group.lines.len();
-            }
-            if !group.lines.is_empty() {
-                self.groups.push(group);
-            }
-            if over > 0 {
-                return;
-            }
-        }
-    }
 }
 
 struct Candidate {
@@ -249,7 +220,9 @@ fn refs_with_hook(
         Err(answer) => return Ok(answer),
     };
     if trace::followed(target.symbols()) {
-        return Ok(Answer::Found(traced(&snapshot, root, &target, request)?));
+        return Ok(Answer::Found(traced::traced(
+            &snapshot, root, &target, request,
+        )?));
     }
     let cand = candidates(&snapshot, &target, &budget)?;
     let (name, candidates, walk_stop) = (cand.name, cand.candidates, cand.walk_stop);
@@ -329,74 +302,6 @@ fn refs_with_hook(
     }
     out.name = name;
     Ok(Answer::Found(out))
-}
-
-/// Every line that uses the functions of `target`, a page of them.
-fn traced(
-    snapshot: &ReadSnapshot<'_>,
-    root: &IndexSourceRoot,
-    target: &TargetOf,
-    request: &RefsRequest,
-) -> Result<Refs> {
-    // What is not settled by then still gets listed in the time left.
-    let clock = Budget::start(request.deadline * 4 / 5);
-    let last = Budget::start(request.deadline);
-    let (uses, reads) = trace::uses(snapshot, root, target.symbols(), (&clock, &last))?;
-    let several = target.files().len() > 1;
-    let mut groups: Vec<RefGroup> = Vec::new();
-    let kept = |used: &Used| request.kinds.is_empty() || request.kinds.contains(&used.kind);
-    for used in uses.into_iter().filter(kept) {
-        let accuracy = match used.certain {
-            true => RefAccuracy::ImportedFile,
-            false => RefAccuracy::NameOnly,
-        };
-        let only = used.reaches.first().filter(|_| used.reaches.len() == 1);
-        let definition = only.filter(|_| several).map(|path| path.to_string());
-        let line = RefLine {
-            line: used.line,
-            text: used.text,
-            kind: used.kind,
-            enclosing: used.within.map(|(key, name)| EnclosingSymbol { key, name }),
-        };
-        match groups.last_mut().filter(|group| {
-            group.path == *used.path && group.accuracy == accuracy && group.definition == definition
-        }) {
-            Some(group) => group.lines.push(line),
-            None => groups.push(RefGroup {
-                at: groups.len(),
-                path: used.path.to_string(),
-                accuracy,
-                definition,
-                first: 0,
-                lines: vec![line],
-            }),
-        }
-    }
-    let settled = groups.iter().filter(|group| proven(group)).count();
-    let mut out = Refs {
-        name: target
-            .symbols()
-            .first()
-            .map_or(String::new(), |s| s.name.clone()),
-        definitions: target.symbols().to_vec(),
-        definitions_capped: target.capped(),
-        candidates: reads.read + reads.unread + reads.unreadable + reads.refused,
-        imported_candidates: settled,
-        files_read: reads.read,
-        files_refused: reads.refused,
-        files_read_failed: reads.unreadable,
-        files_partly_read: reads.partly,
-        traversal_truncated: reads.unread > 0,
-        deadline_reached: clock.expired(),
-        unfollowed: super::unfollowed(target.files()).filter(|_| settled == 0),
-        ..Refs::default()
-    };
-    out.keep_page(groups, request);
-    if out.deadline_reached && out.groups.is_empty() {
-        // The page asked for was not reached; it is still the next one.
-        (out.next_cursor, out.next_lines) = (request.cursor, request.cursor_lines);
-    }
-    Ok(out)
 }
 
 fn proven(group: &RefGroup) -> bool {
