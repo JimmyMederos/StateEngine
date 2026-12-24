@@ -412,6 +412,34 @@ fn another_worktree_of_the_repository_is_not_part_of_the_project() -> TestResult
     Ok(())
 }
 
+/// Lines the matcher reads differently, held to what Git makes of them.
+#[test]
+fn odd_ignore_lines_mean_what_they_mean_to_git() -> TestResult {
+    let repo = TempDir::new("whole-odd")?;
+    git(repo.path(), &["init", "-q"])?;
+    for path in ["a.py", "B.py", "7.py", "_.py", "sub/a.py", "keep.txt"] {
+        repo.write(path, "word\n")?;
+    }
+    for lines in [
+        "*.py\n!\n",
+        "*.py\n! \r\n",
+        "*.py\n!",
+        "*.py\n!a.py\n",
+        "[[:alpha:]].py\n",
+        "[[:digit:]_].py\n",
+        "[^[:alnum:]].py\n",
+        "[[:lower:]].py\n![[:upper:]].py\n",
+    ] {
+        repo.write(".gitignore", lines)?;
+        assert_eq!(
+            Built::new(&repo)?.paths()?,
+            listed(repo.path())?,
+            "{lines:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A project may be one folder of a repository; the rules above it hold.
 #[test]
 fn a_project_inside_a_repository_follows_the_rules_above_it() -> TestResult {
