@@ -780,6 +780,9 @@ allow = ["copilot"]
 "#,
     )?;
     cfg.validate()?;
-    assert!(cfg.delegation.is_allowed(Provider::Acp, "default"));
+    assert!(
+        cfg.delegation
+            .is_allowed(Provider::Acp, Some("copilot"), "default")
+    );
     Ok(())
 }

@@ -501,7 +501,7 @@ impl BlockingConnection {
         let session = validated?;
         Ok(crate::remote::OwnerOutput::Bootstrap(Box::new(session)))
     }
-    /// Bounded exchange for external wait requests and watch pages.
+    /// Bounded exchange for mail waits, external wait requests and watch pages.
     /// Ordinary RPCs must continue using `exchange` (30s `CALL_TIMEOUT` cap).
     pub fn exchange_long_poll(
         &mut self,
@@ -522,6 +522,10 @@ impl BlockingConnection {
             {
                 Deadline::from_long_poll_options(options)?.stage(CALL_TIMEOUT + WRITE_TIMEOUT)?
             }
+            // A mail wait holds its call open for the whole requested wait.
+            crate::IpcRequest::Operation(op) if op.name == se_core::ops::MessageWait::META.name => {
+                Deadline::from_long_poll_options(options)?
+            }
             crate::IpcRequest::External(req)
                 if matches!(
                     req.as_ref(),
@@ -534,7 +538,7 @@ impl BlockingConnection {
             _ => {
                 return Err(SeError::invalid(
                     "IPC long-poll call",
-                    "an external wait or watch request",
+                    "a mail wait, external wait or watch request",
                 ));
             }
         };

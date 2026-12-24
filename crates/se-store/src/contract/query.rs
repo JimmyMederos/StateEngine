@@ -234,7 +234,12 @@ pub struct EphemeralAgentRecord {
     pub created_by: Option<Actor>,
     pub one_shot: bool,
     pub ttl_seconds: Option<u32>,
-    pub registered_at_us: i64,
+    /// The lifetime counts idle time: a temporary external agent.
+    pub idle_ttl: bool,
+    /// When `ttl_seconds` started counting, in recorded store time: the
+    /// registration, or the end of the last session for an idle lifetime.
+    /// `None` while a live session holds an idle lifetime still.
+    pub lifetime_from_us: Option<i64>,
     pub latest_session: Option<SessionId>,
 }
 /// Exact retained registration selector; active project lists remain separate.
@@ -264,6 +269,7 @@ mod tests {
             ephemeral: ttl.map(|ttl_seconds| EphemeralSpec {
                 one_shot: false,
                 ttl_seconds,
+                idle_ttl: false,
                 worktree: None,
             }),
             expected: Expected::Absent,

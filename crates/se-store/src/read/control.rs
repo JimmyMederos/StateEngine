@@ -41,10 +41,14 @@ impl SqliteSnapshot {
         let after = i64::try_from(after_seq.unwrap_or(0)).map_err(invalid)?;
         let p = self.project_bytes()?;
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let idle = crate::delegation::counts_idle("p");
         let mut stmt = self
             .db
-            .prepare(
-                "SELECT p.first_seq, p.principal_id, p.created_by, p.ephemeral_one_shot, p.ephemeral_ttl_seconds, e.recorded_at_us,
+            .prepare(&format!(
+                "SELECT p.first_seq, p.principal_id, p.created_by, p.ephemeral_one_shot, p.ephemeral_ttl_seconds, {idle},
+                 CASE WHEN NOT {idle} THEN e.recorded_at_us
+                  WHEN EXISTS(SELECT 1 FROM sessions s WHERE s.project_id=p.project_id AND s.agent_id=p.principal_id AND s.state IN ('prepared','active')) THEN NULL
+                  ELSE MAX(e.recorded_at_us, COALESCE((SELECT MAX(ended.recorded_at_us) FROM sessions s JOIN events ended ON ended.seq=s.last_seq WHERE s.project_id=p.project_id AND s.agent_id=p.principal_id),0)) END,
                  (SELECT s.session_id FROM sessions s WHERE s.project_id=p.project_id AND s.agent_id=p.principal_id ORDER BY s.first_seq DESC LIMIT 1)
                  FROM principals p
                  JOIN events e ON e.seq=p.first_seq
@@ -52,7 +56,7 @@ impl SqliteSnapshot {
                    AND (p.ephemeral_one_shot=1 OR p.ephemeral_ttl_seconds IS NOT NULL)
                    AND p.first_seq>?
                  ORDER BY p.first_seq ASC LIMIT ?",
-            )
+            ))
             .map_err(|error| self.read_sql(error))?;
         let fetch = i64::from(limit) + 1;
         let rows = stmt
@@ -63,8 +67,9 @@ impl SqliteSnapshot {
                     r.get::<_, Option<Vec<u8>>>(2)?,
                     crate::sql_value::value::<i64>(r, 3)?,
                     r.get::<_, Option<i64>>(4)?,
-                    crate::sql_value::value::<i64>(r, 5)?,
-                    r.get::<_, Option<Vec<u8>>>(6)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<Vec<u8>>>(7)?,
                 ))
             })
             .map_err(|error| self.read_sql(error))?;
@@ -78,7 +83,8 @@ impl SqliteSnapshot {
                 created_bytes,
                 one_shot,
                 ttl,
-                registered_at_us,
+                idle_ttl,
+                lifetime_from_us,
                 session_bytes,
             ) = row.map_err(|error| self.read_sql(error))?;
             if out.len() == limit as usize {
@@ -103,7 +109,8 @@ impl SqliteSnapshot {
                 created_by,
                 one_shot: one_shot != 0,
                 ttl_seconds,
-                registered_at_us,
+                idle_ttl,
+                lifetime_from_us,
                 latest_session,
             });
             last_seq = Some(u64::try_from(first_seq).map_err(invalid)?);

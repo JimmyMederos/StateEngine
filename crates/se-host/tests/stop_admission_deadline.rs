@@ -196,6 +196,7 @@ fn native_admission_host() -> Check {
                 maximum_sessions: 4,
                 restore_deadline_ms: ProcessOptions::DEFAULT_RESTORE_DEADLINE_MS,
                 stop_grace_ms: None,
+                parent_grace_ms: None,
             },
             &bound()?,
         )

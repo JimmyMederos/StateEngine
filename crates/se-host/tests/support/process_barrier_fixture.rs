@@ -13,6 +13,7 @@ pub fn launch_configuration() -> ConfigFile {
         .into_iter()
         .map(|provider| DelegationAllowEntry {
             provider,
+            harness: None,
             profile: "default".into(),
         })
         .collect();

@@ -331,6 +331,10 @@ fn principal_registered(
             spec.worktree = optional("ephemeral_worktree")
                 .map(|value| serde_json::from_value(value).map_err(invalid))
                 .transpose()?;
+            spec.idle_ttl = optional("ephemeral_idle")
+                .map(|value| serde_json::from_value(value).map_err(invalid))
+                .transpose()?
+                .unwrap_or_default();
             StoreResult::Ok(spec)
         })
         .transpose()?;

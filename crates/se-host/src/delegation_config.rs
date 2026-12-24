@@ -72,8 +72,8 @@ pub fn edit(
         .map_err(|e: toml_edit::TomlError| scope::unreadable("configuration", &e.to_string()))?;
     let (field, written) = match &change {
         DelegationEdit::Allow(specs) | DelegationEdit::RemoteAllow(specs) => {
-            require_profiles(input.setting, specs, observed)?;
-            (input.setting.field(), allow_value(specs))
+            require_known_names(input.setting, specs, observed)?;
+            (input.setting.field(), Some(allow_value(specs)))
         }
         DelegationEdit::MaxPreset(preset) => (
             input.setting.field(),
@@ -111,7 +111,7 @@ pub fn edit(
 fn value_refusal(mut error: SeError, setting: DelegationSetting) -> SeError {
     let text = match setting {
         DelegationSetting::Allow | DelegationSetting::RemoteAllow => format!(
-            "Name a built-in provider (claude, codex or acp), a configured or catalog harness such as opencode, or PROVIDER:PROFILE with a defined profile, then rerun se config set {}; config.toml was not changed.",
+            "Name a built-in provider (claude, codex or acp) or a configured or catalog harness such as opencode, alone or as NAME:PROFILE with a defined profile, then rerun se config set {}; config.toml was not changed.",
             setting.key()
         ),
         DelegationSetting::MaxPreset => format!(
@@ -126,23 +126,25 @@ fn value_refusal(mut error: SeError, setting: DelegationSetting) -> SeError {
     error
 }
 
-fn allow_value(specs: &[AllowSpec]) -> Option<Value> {
-    if specs.is_empty() {
-        return None;
-    }
+/// The list as written. An empty one is written too: the Owner's explicit
+/// "nothing" is a different fact from a key nobody set.
+fn allow_value(specs: &[AllowSpec]) -> Value {
     let mut array = Array::new();
     for spec in specs {
         match spec {
             AllowSpec::Shorthand(name) => array.push(name.as_str()),
-            AllowSpec::Explicit { provider, profile } => {
+            AllowSpec::Explicit(entry) => {
                 let mut table = InlineTable::new();
-                table.insert("provider", provider.id().into());
-                table.insert("profile", profile.as_str().into());
+                table.insert("provider", entry.provider.id().into());
+                if let Some(harness) = &entry.harness {
+                    table.insert("harness", harness.as_str().into());
+                }
+                table.insert("profile", entry.profile.as_str().into());
                 array.push(table);
             }
         }
     }
-    Some(Value::Array(array))
+    Value::Array(array)
 }
 
 /// Set or remove one `[delegation]` field in whichever table form the file
@@ -191,25 +193,40 @@ fn set_field(
     Ok(())
 }
 
-/// Name an explicit entry's missing profile before whole-file validation,
-/// which only says that some entry names an absent profile.
-fn require_profiles(
+/// Name an explicit entry's missing harness or profile before whole-file
+/// validation, which only says that some entry names an absent one.
+fn require_known_names(
     setting: DelegationSetting,
     specs: &[AllowSpec],
     observed: &ConfigFile,
 ) -> Result<()> {
     for spec in specs {
-        if let AllowSpec::Explicit { provider, profile } = spec
-            && profile != "default"
-            && !observed.profiles.contains_key(profile)
+        let AllowSpec::Explicit(entry) = spec else {
+            continue;
+        };
+        if let Some(harness) = &entry.harness
+            && !observed.knows_acp_harness(harness)
         {
+            return Err(SeError::new(Detail::ConfigurationInvalid(
+                details::ConfigurationInvalid {
+                    subject: setting.key().into(),
+                    reason: format!(
+                        "{entry} names '{harness}', which is neither a built-in provider nor a configured or catalog harness"
+                    ),
+                    next_step: format!(
+                        "Add it first with `se harness add {harness} --command PATH`, or name another harness; nothing was written."
+                    ),
+                },
+            )));
+        }
+        let profile = &entry.profile;
+        if profile != "default" && !observed.profiles.contains_key(profile) {
             let known: Vec<&str> = observed.profiles.keys().map(String::as_str).collect();
             return Err(SeError::new(Detail::ConfigurationInvalid(
                 details::ConfigurationInvalid {
                     subject: setting.key().into(),
                     reason: format!(
-                        "{}:{profile} names permission profile '{profile}', which config.toml does not define",
-                        provider.id()
+                        "{entry} names permission profile '{profile}', which config.toml does not define"
                     ),
                     next_step: format!(
                         "Use a defined profile ({}), or add [profiles.{profile}] to config.toml first; nothing was written.",
@@ -237,7 +254,7 @@ fn require_distinct_within_ceiling(
     if list.len() != requested {
         return Err(SeError::invalid(
             setting.key(),
-            "entries that each name a different (provider, profile) pair; two entries here resolve to the same pair, so name it once",
+            "entries that each name a different agent and profile; two entries here resolve to the same one, so name it once",
         ));
     }
     for entry in list {
@@ -247,9 +264,7 @@ fn require_distinct_within_ceiling(
                 details::CapabilityInvalid {
                     subject: setting.key().into(),
                     reason: format!(
-                        "{}:{} resolves to a bypass profile, which remote delegation never allows",
-                        entry.provider.id(),
-                        entry.profile,
+                        "{entry} resolves to a bypass profile, which remote delegation never allows"
                     ),
                     next_step: "Name a non-bypass profile such as default or locked for delegation.remote_allow; nothing was written.".into(),
                 },
@@ -270,9 +285,7 @@ fn require_distinct_within_ceiling(
                 SeError::new(Detail::CapabilityInvalid(details::CapabilityInvalid {
                     subject: setting.key().into(),
                     reason: format!(
-                        "{}:{} resolves to preset '{}', above [delegation].max_preset = '{}'",
-                        entry.provider.id(),
-                        entry.profile,
+                        "{entry} resolves to preset '{}', above [delegation].max_preset = '{}'",
                         resolved.preset.name(),
                         updated
                             .delegation
@@ -315,18 +328,14 @@ fn verify_only_setting_changed(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     let expected = match change {
-        DelegationEdit::Allow(specs) | DelegationEdit::RemoteAllow(specs) if specs.is_empty() => {
-            serde_json::Value::Null
-        }
         DelegationEdit::Allow(specs) | DelegationEdit::RemoteAllow(specs) => specs
             .iter()
             .map(|spec| match spec {
-                AllowSpec::Shorthand(name) => serde_json::json!(name),
-                AllowSpec::Explicit { provider, profile } => {
-                    serde_json::json!({"provider": provider.id(), "profile": profile})
-                }
+                AllowSpec::Shorthand(name) => Ok(serde_json::json!(name)),
+                AllowSpec::Explicit(entry) => serde_json::to_value(entry),
             })
-            .collect(),
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| scope::unreadable("delegation setting", &e.to_string()))?,
         DelegationEdit::MaxPreset(preset) => {
             preset.map_or(serde_json::Value::Null, |preset| preset.name().into())
         }

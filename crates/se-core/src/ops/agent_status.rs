@@ -194,7 +194,7 @@ fn from_principal<R: Snapshot>(
     cx: &mut Cx<'_, R>,
 ) -> Result<AgentStatusOutput> {
     let (name, role) = principal_name_role(&principal)?;
-    let (ephemeral, created_by) = principal_ephemeral_creator(&principal);
+    let origin = Origin::of(&principal);
     let retired = cx
         .read
         .principal_retired(agent.clone())
@@ -283,9 +283,11 @@ fn from_principal<R: Snapshot>(
                 working_note: Some(working_note),
                 last_reply,
                 background: None,
-                ephemeral,
+                ephemeral: origin.ephemeral,
+                idle_ttl_seconds: origin.idle_ttl_seconds,
                 retired,
-                created_by,
+                created_by: origin.created_by,
+                creator_session_id: origin.creator_session_id,
                 resume_after: None,
             },
         },
@@ -368,18 +370,32 @@ fn external_seat_view(
     })
 }
 
-fn principal_ephemeral_creator(principal: &ProjectionRecord) -> (bool, Option<String>) {
-    let first = principal.original.as_deref().unwrap_or(&principal.current);
-    match &first.body {
-        EventBody::PrincipalRegistered {
+/// What an agent's immutable registration says about how it came to be.
+#[derive(Default)]
+struct Origin {
+    ephemeral: bool,
+    idle_ttl_seconds: Option<u32>,
+    created_by: Option<String>,
+    creator_session_id: Option<se_types::SessionId>,
+}
+
+impl Origin {
+    fn of(principal: &ProjectionRecord) -> Self {
+        let first = principal.original.as_deref().unwrap_or(&principal.current);
+        let EventBody::PrincipalRegistered {
             ephemeral,
             created_by,
             ..
-        } => (
-            ephemeral.is_some(),
-            created_by.as_ref().map(|actor| actor.wire().to_owned()),
-        ),
-        _ => (false, None),
+        } = &first.body
+        else {
+            return Self::default();
+        };
+        Self {
+            ephemeral: ephemeral.is_some(),
+            idle_ttl_seconds: super::tenure::idle_ttl(ephemeral.as_ref()),
+            created_by: created_by.as_ref().map(|actor| actor.wire().to_owned()),
+            creator_session_id: first.header.session.clone(),
+        }
     }
 }
 

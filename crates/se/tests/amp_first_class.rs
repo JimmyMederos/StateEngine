@@ -707,11 +707,15 @@ command = "node"
 allow = ["amp"]
 "#,
     )?;
-    assert!(configured_full.delegation.is_allowed(Provider::Acp, "full"));
+    assert!(
+        configured_full
+            .delegation
+            .is_allowed(Provider::Acp, Some("amp"), "full")
+    );
     assert!(
         !configured_full
             .delegation
-            .is_allowed(Provider::Acp, "default")
+            .is_allowed(Provider::Acp, Some("amp"), "default")
     );
 
     let unconfigured: ConfigFile = toml::from_str(
@@ -722,7 +726,15 @@ version = 1
 allow = ["amp"]
 "#,
     )?;
-    assert!(unconfigured.delegation.is_allowed(Provider::Acp, "default"));
-    assert!(!unconfigured.delegation.is_allowed(Provider::Acp, "full"));
+    assert!(
+        unconfigured
+            .delegation
+            .is_allowed(Provider::Acp, Some("amp"), "default")
+    );
+    assert!(
+        !unconfigured
+            .delegation
+            .is_allowed(Provider::Acp, Some("amp"), "full")
+    );
     Ok(())
 }

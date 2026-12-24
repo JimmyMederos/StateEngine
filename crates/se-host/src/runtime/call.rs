@@ -133,6 +133,16 @@ pub trait CustodyExecutor: Send + Sync {
     }
     /// Arm the existing TTL timer after a bounded child registration commits.
     fn schedule_ephemeral_expiry(&self, _ttl: std::time::Duration) {}
+    /// Stop the temporary helpers of an external agent whose Owner revoked its
+    /// seat. The caller holds that agent's seat lock.
+    fn external_seat_revoked<'a>(
+        &'a self,
+        _project: &'a se_types::ProjectId,
+        _agent: &'a se_types::AgentId,
+        _deadline: &'a Deadline,
+    ) -> crate::HostFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     /// A failed native hook leaves its cursor with the existing session monitor.
     /// This wake supplies no transcript, capture authority or completion proof.
     fn notify_capture(&self, _session: &crate::SessionIdentity) -> se_types::Result<()> {

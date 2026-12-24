@@ -70,7 +70,9 @@ pub fn admit_source_delegate<R: Snapshot>(
                 provider,
                 &profile,
             )?;
-            configuration.require_delegation_allowed(provider, &profile, false)?;
+            // The destination picks its own ACP harness, so no entry for one
+            // named harness here can speak for the worker it will start.
+            configuration.require_delegation_allowed(provider, None, &profile, false)?;
         }
         Actor::Human(_) => {
             if let Some(profile) = request.profile.as_deref() {

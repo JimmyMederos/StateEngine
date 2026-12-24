@@ -104,6 +104,21 @@ pub const CAPABILITY_AGENT_EXTERNAL_CONFIG: &str = "agent.external_config";
 /// `agent.stop`, `expected_harness`/`expected_model`/`expected_profile` on `agent.launch`,
 /// and `session_id` on external `session_activity` and `mail_wait`).
 pub const CAPABILITY_SESSION_PRECONDITIONS: &str = "session.preconditions";
+/// The host accepts `temporary`, `idle_ttl_seconds` and `can_create` on `agent.create`,
+/// and `delegate.cancel` retires a temporary external agent.
+pub const CAPABILITY_AGENT_TEMPORARY_EXTERNAL: &str = "agent.temporary_external";
+/// Temporary helpers of an external agent stop when its seat is revoked, retired, or
+/// dropped without reconnecting within the grace.
+pub const CAPABILITY_EXTERNAL_PARENT_CASCADE: &str = "external.parent_cascade";
+/// Agent rows and events carry `creator_session_id`, `delegate.cancel` accepts
+/// `expected_creator_session_id`, and a caller whose session ended starts nothing.
+pub const CAPABILITY_SESSION_PROVENANCE: &str = "session.provenance";
+/// The long-poll IPC exchange carries `message.wait`, so an `mcp --stdio` seat can wait
+/// for mail with `stateengine_msg_wait`.
+pub const CAPABILITY_MCP_MSG_WAIT: &str = "mcp.msg_wait";
+/// `delegation.allow` and `delegation.remote_allow` take named ACP harnesses, and
+/// `config.get` tells an unset list from an empty one.
+pub const CAPABILITY_DELEGATION_HARNESS_ALLOW: &str = "delegation.harness_allow";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
@@ -114,6 +129,11 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_PROJECT_INIT_OPTIONS,
     CAPABILITY_AGENT_EXTERNAL_CONFIG,
     CAPABILITY_SESSION_PRECONDITIONS,
+    CAPABILITY_AGENT_TEMPORARY_EXTERNAL,
+    CAPABILITY_EXTERNAL_PARENT_CASCADE,
+    CAPABILITY_SESSION_PROVENANCE,
+    CAPABILITY_MCP_MSG_WAIT,
+    CAPABILITY_DELEGATION_HARNESS_ALLOW,
 ];
 
 pub struct ClientHello {

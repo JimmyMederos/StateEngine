@@ -79,12 +79,66 @@ impl Store {
         Ok(())
     }
 
+    /// A temporary external agent holding its create grant, as the Owner opens one.
+    fn external_root(&self, idle_seconds: u32) -> Boxed<AgentId> {
+        let root = agent()?;
+        self.owner_writes(vec![
+            EventBody::PrincipalRegistered {
+                principal: Actor::Agent(root.clone()),
+                kind: PrincipalKind::Agent,
+                owner: self.f.owner.clone(),
+                created_by: None,
+                name: root.as_str().into(),
+                role: String::new(),
+                ephemeral: Some(EphemeralSpec {
+                    one_shot: false,
+                    ttl_seconds: idle_seconds,
+                    idle_ttl: true,
+                    worktree: None,
+                }),
+                expected: Expected::Absent,
+            },
+            EventBody::ProfileSaved {
+                agent: root.clone(),
+                profile: Profile {
+                    provider: Provider::Claude,
+                    named_profile: "default".into(),
+                    permission: PermissionProfile::WorkspaceWrite,
+                    provider_settings: Default::default(),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    external: true,
+                },
+                expected: Expected::Absent,
+            },
+            control::grant(&root, true, Expected::Absent),
+        ])?;
+        Ok(root)
+    }
+
     /// `operation` from `caller`, registering one temporary child with `ttl`.
     fn create(
         &self,
         operation: &'static str,
         caller: &AgentId,
         ttl: u32,
+        policy: Policy,
+    ) -> Boxed<Result<AgentId, Box<StoreError>>> {
+        let helper = EphemeralSpec {
+            one_shot: true,
+            ttl_seconds: ttl,
+            idle_ttl: false,
+            worktree: None,
+        };
+        self.create_with(operation, caller, helper, policy)
+    }
+
+    fn create_with(
+        &self,
+        operation: &'static str,
+        caller: &AgentId,
+        lifetime: EphemeralSpec,
         policy: Policy,
     ) -> Boxed<Result<AgentId, Box<StoreError>>> {
         let child = agent()?;
@@ -104,11 +158,7 @@ impl Store {
                     created_by: Some(Actor::Agent(caller.clone())),
                     name: child.as_str().into(),
                     role: "helper".into(),
-                    ephemeral: Some(EphemeralSpec {
-                        one_shot: true,
-                        ttl_seconds: ttl,
-                        worktree: None,
-                    }),
+                    ephemeral: Some(lifetime),
                     expected: Expected::Absent,
                 },
                 EventBody::ProfileSaved {
@@ -184,6 +234,47 @@ fn now_us() -> Boxed<i64> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_micros(),
     )?)
+}
+
+/// Protects: a temporary external agent roots its own tree, so its helper sits
+/// at depth 1, its own cap applies and nobody else's does; its helpers do not
+/// inherit its idle lifetime; and only the Owner registers one, within bounds.
+#[test]
+fn a_temporary_external_agent_roots_its_own_tree() -> Boxed<()> {
+    let store = Store::new()?;
+    let one = Policy {
+        cap: 1,
+        max_depth: 1,
+        ..DEFAULT
+    };
+    assert!(store.external_root(MAX_IDLE_TTL_SECONDS + 1).is_err());
+    assert!(store.external_root(0).is_err());
+    let root = store.external_root(1)?;
+    let lineage = store.snapshot(&root)?.delegation_lineage(1, now_us()?)?;
+    assert_eq!((lineage.depth, lineage.remaining_seconds), (0, None));
+
+    let child = store.create("delegate.start", &root, 3_600, one)??;
+    refused(store.delegate(&child, one)?, "depth limit is 1")?;
+    refused(
+        store.delegate(&root, one)?,
+        "1 active agents across all its levels (limit 1)",
+    )?;
+    store.delegate(&store.f.a, one)??;
+
+    let idle = EphemeralSpec {
+        one_shot: false,
+        ttl_seconds: 60,
+        idle_ttl: true,
+        worktree: None,
+    };
+    for caller in [&store.f.a, &root] {
+        assert!(
+            store
+                .create_with("delegate.start", caller, idle.clone(), DEFAULT)?
+                .is_err()
+        );
+    }
+    store.close()
 }
 
 /// Protects: depth counts temporary levels below the root; `max_depth` 2

@@ -600,7 +600,10 @@ allow = ["muse"]
 "#,
     )?;
     cfg.validate()?;
-    assert!(cfg.delegation.is_allowed(Provider::Acp, "default"));
+    assert!(
+        cfg.delegation
+            .is_allowed(Provider::Acp, Some("muse"), "default")
+    );
     Ok(())
 }
 

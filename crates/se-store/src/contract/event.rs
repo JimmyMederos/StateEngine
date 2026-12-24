@@ -128,6 +128,11 @@ pub enum PrincipalKind {
 pub struct EphemeralSpec {
     pub one_shot: bool,
     pub ttl_seconds: u32,
+    /// Set for a temporary external agent: `ttl_seconds` counts only time
+    /// without a live session, from the end of its last one, or from its
+    /// registration before the first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_ttl: bool,
     /// The agent's own Git worktree; absent when it works in the project root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<DelegateWorktree>,

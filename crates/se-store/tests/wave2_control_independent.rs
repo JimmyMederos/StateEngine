@@ -239,6 +239,7 @@ fn delegated_reservation_fences_the_profile_revision_and_created_lifetime() -> C
 const MINUTE_CHILD: EphemeralSpec = EphemeralSpec {
     one_shot: false,
     ttl_seconds: 60,
+    idle_ttl: false,
     worktree: None,
 };
 

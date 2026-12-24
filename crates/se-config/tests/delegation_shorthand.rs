@@ -34,46 +34,157 @@ fn delegation_allow_accepts_table_shorthand_and_mixed_forms() -> Check {
         }
     }))?;
     parsed.validate()?;
-    assert!(parsed.delegation.is_allowed(Provider::Claude, "default"));
-    assert!(parsed.delegation.is_allowed(Provider::Acp, "protocol"));
-    assert!(parsed.delegation.is_allowed(Provider::Codex, "default"));
-    assert!(!parsed.delegation.is_allowed(Provider::Acp, "default"));
     assert!(
         parsed
             .delegation
-            .require_allowed(Provider::Acp, "protocol")
+            .is_allowed(Provider::Claude, None, "default")
+    );
+    assert!(
+        parsed
+            .delegation
+            .is_allowed(Provider::Acp, Some("antigravity"), "protocol")
+    );
+    assert!(
+        parsed
+            .delegation
+            .is_allowed(Provider::Codex, None, "default")
+    );
+    assert!(
+        !parsed
+            .delegation
+            .is_allowed(Provider::Acp, Some("antigravity"), "default")
+    );
+    assert!(
+        parsed
+            .delegation
+            .require_allowed(Provider::Acp, Some("opencode"), "protocol")
             .is_ok()
     );
     assert!(
         parsed
             .delegation
-            .require_remote_allowed(Provider::Claude, "default")
+            .require_remote_allowed(Provider::Claude, None, "default")
             .is_ok()
     );
     assert!(
         parsed
             .delegation
-            .require_remote_allowed(Provider::Acp, "protocol")
+            .require_remote_allowed(Provider::Acp, None, "protocol")
             .is_ok()
     );
-    // Deduplicated: antigravity and opencode both map to (acp, protocol).
+    // Each named harness keeps its own entry; neither speaks for the other.
+    let entry = |provider, harness: Option<&str>, profile: &str| DelegationAllowEntry {
+        provider,
+        harness: harness.map(str::to_owned),
+        profile: profile.into(),
+    };
     assert_eq!(
         parsed.delegation.allow,
         vec![
-            DelegationAllowEntry {
-                provider: Provider::Codex,
-                profile: "default".into(),
-            },
-            DelegationAllowEntry {
-                provider: Provider::Claude,
-                profile: "default".into(),
-            },
-            DelegationAllowEntry {
-                provider: Provider::Acp,
-                profile: "protocol".into(),
-            },
+            entry(Provider::Codex, None, "default"),
+            entry(Provider::Claude, None, "default"),
+            entry(Provider::Acp, Some("antigravity"), "protocol"),
+            entry(Provider::Acp, Some("opencode"), "protocol"),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn a_named_harness_entry_admits_only_that_harness() -> Check {
+    let config: ConfigFile = serde_json::from_value(json!({
+        "version": 1,
+        "profiles": { "default": {}, "safe": { "approval": "never" } },
+        "harnesses": {
+            "made-up": {
+                "driver": "acp-stdio",
+                "command": "/usr/bin/env",
+                "permissions": { "safe": {}, "default": {} }
+            }
+        },
+        "delegation": {
+            "allow": [
+                "made-up:safe",
+                { "provider": "acp", "harness": "opencode", "profile": "default" }
+            ],
+            "remote_allow": ["acp:safe"]
+        }
+    }))?;
+    config.validate()?;
+    let allowed = |harness: Option<&str>, profile: &str, remote: bool| {
+        config.is_delegation_allowed(Provider::Acp, harness, profile, remote)
+    };
+    assert!(allowed(Some("made-up"), "safe", false));
+    assert!(allowed(Some("opencode"), "default", false));
+    // Another harness, an unnamed one and another profile are all refused.
+    assert!(!allowed(Some("opencode"), "safe", false));
+    assert!(!allowed(Some("goose"), "default", false));
+    assert!(!allowed(Some("goose"), "safe", false));
+    assert!(!allowed(None, "default", false));
+    // A bare `acp` entry still speaks for every ACP harness.
+    for harness in [Some("made-up"), Some("goose"), None] {
+        assert!(allowed(harness, "safe", true), "{harness:?}");
+    }
+    let refusal = config
+        .require_delegation_allowed(Provider::Acp, Some("goose"), "safe", false)
+        .err()
+        .ok_or("goose must refuse")?;
+    let Detail::ConfigurationInvalid(detail) = refusal.body.detail() else {
+        return Err("expected ConfigurationInvalid".into());
+    };
+    assert!(
+        detail
+            .next_step
+            .contains("delegation.allow made-up:safe,opencode:default,goose:safe"),
+        "{}",
+        detail.next_step
+    );
+
+    for (bad, why) in [
+        (json!("nope:safe"), "unknown harness"),
+        (
+            json!({ "provider": "acp", "harness": "nope", "profile": "safe" }),
+            "unknown harness table",
+        ),
+        (
+            json!({ "provider": "codex", "harness": "opencode", "profile": "safe" }),
+            "harness under a native provider",
+        ),
+        (
+            json!({ "provider": "acp", "harness": "claude", "profile": "safe" }),
+            "provider name used as a harness",
+        ),
+    ] {
+        let parsed: ConfigFile = serde_json::from_value(json!({
+            "version": 1,
+            "profiles": { "default": {}, "safe": {} },
+            "delegation": { "allow": [bad] }
+        }))?;
+        assert!(parsed.validate().is_err(), "{why} must refuse");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_absent_allowlist_and_an_explicitly_empty_one_stay_apart() -> Check {
+    let unset: ConfigFile = serde_json::from_value(json!({
+        "version": 1, "delegation": { "max_depth": 1 }
+    }))?;
+    let none: ConfigFile = serde_json::from_value(json!({
+        "version": 1, "delegation": { "allow": [] }
+    }))?;
+    assert_eq!(unset.delegation.allow_setting(), None);
+    assert_eq!(none.delegation.allow_setting(), Some(&[][..]));
+    assert_eq!(none.delegation.remote_allow_setting(), None);
+    assert!(!none.delegation.is_default());
+    for config in [&unset, &none] {
+        assert!(!config.is_delegation_allowed(Provider::Claude, None, "locked", false));
+        let reread: ConfigFile = serde_json::from_value(serde_json::to_value(config)?)?;
+        assert_eq!(
+            reread.delegation.allow_setting(),
+            config.delegation.allow_setting()
+        );
+    }
     Ok(())
 }
 
@@ -87,8 +198,16 @@ fn delegation_shorthand_resolves_minimal_and_custom_harness_configs() -> Check {
         }
     }))?;
     minimal.validate()?;
-    assert!(minimal.delegation.is_allowed(Provider::Claude, "default"));
-    assert!(minimal.delegation.is_allowed(Provider::Acp, "default"));
+    assert!(
+        minimal
+            .delegation
+            .is_allowed(Provider::Claude, None, "default")
+    );
+    assert!(
+        minimal
+            .delegation
+            .is_allowed(Provider::Acp, Some("antigravity"), "default")
+    );
 
     // Custom configured harness in [harnesses.<name>] resolves to its mapped profile.
     let custom: ConfigFile = serde_json::from_value(json!({
@@ -111,7 +230,11 @@ fn delegation_shorthand_resolves_minimal_and_custom_harness_configs() -> Check {
         }
     }))?;
     custom.validate()?;
-    assert!(custom.delegation.is_allowed(Provider::Acp, "protocol"));
+    assert!(
+        custom
+            .delegation
+            .is_allowed(Provider::Acp, Some("my-local-acp"), "protocol")
+    );
     Ok(())
 }
 
@@ -187,12 +310,15 @@ fn shorthands_survive_roundtrip_and_track_all_provider_default_changes() -> Chec
         }
     }))?;
     cfg.validate()?;
-    assert!(cfg.delegation.is_allowed(Provider::Claude, "default"));
-    assert!(cfg.delegation.is_allowed(Provider::Acp, "default"));
-    assert!(cfg.delegation.is_allowed(Provider::Codex, "default"));
+    assert!(cfg.delegation.is_allowed(Provider::Claude, None, "default"));
     assert!(
         cfg.delegation
-            .require_remote_allowed(Provider::Grapt, "default")
+            .is_allowed(Provider::Acp, Some("opencode"), "default")
+    );
+    assert!(cfg.delegation.is_allowed(Provider::Codex, None, "default"));
+    assert!(
+        cfg.delegation
+            .require_remote_allowed(Provider::Grapt, None, "default")
             .is_ok()
     );
 
@@ -208,18 +334,21 @@ fn shorthands_survive_roundtrip_and_track_all_provider_default_changes() -> Chec
     }
     cfg.refresh_delegation_shorthands();
     cfg.validate()?;
-    assert!(cfg.delegation.is_allowed(Provider::Claude, "locked"));
-    assert!(!cfg.delegation.is_allowed(Provider::Claude, "default"));
-    assert!(cfg.delegation.is_allowed(Provider::Acp, "locked"));
-    assert!(cfg.delegation.is_allowed(Provider::Codex, "default"));
+    assert!(cfg.delegation.is_allowed(Provider::Claude, None, "locked"));
+    assert!(!cfg.delegation.is_allowed(Provider::Claude, None, "default"));
     assert!(
         cfg.delegation
-            .require_remote_allowed(Provider::Claude, "locked")
+            .is_allowed(Provider::Acp, Some("opencode"), "locked")
+    );
+    assert!(cfg.delegation.is_allowed(Provider::Codex, None, "default"));
+    assert!(
+        cfg.delegation
+            .require_remote_allowed(Provider::Claude, None, "locked")
             .is_ok()
     );
     assert!(
         cfg.delegation
-            .require_remote_allowed(Provider::Grapt, "locked")
+            .require_remote_allowed(Provider::Grapt, None, "locked")
             .is_ok()
     );
 
@@ -231,20 +360,36 @@ fn shorthands_survive_roundtrip_and_track_all_provider_default_changes() -> Chec
     assert!(allow.contains(&json!("opencode")));
     let reloaded: ConfigFile = serde_json::from_value(encoded)?;
     reloaded.validate()?;
-    assert!(reloaded.delegation.is_allowed(Provider::Claude, "locked"));
-    assert!(!reloaded.delegation.is_allowed(Provider::Claude, "default"));
-    assert!(reloaded.delegation.is_allowed(Provider::Acp, "locked"));
-    assert!(reloaded.delegation.is_allowed(Provider::Codex, "default"));
     assert!(
         reloaded
             .delegation
-            .require_remote_allowed(Provider::Claude, "locked")
+            .is_allowed(Provider::Claude, None, "locked")
+    );
+    assert!(
+        !reloaded
+            .delegation
+            .is_allowed(Provider::Claude, None, "default")
+    );
+    assert!(
+        reloaded
+            .delegation
+            .is_allowed(Provider::Acp, Some("opencode"), "locked")
+    );
+    assert!(
+        reloaded
+            .delegation
+            .is_allowed(Provider::Codex, None, "default")
+    );
+    assert!(
+        reloaded
+            .delegation
+            .require_remote_allowed(Provider::Claude, None, "locked")
             .is_ok()
     );
     assert!(
         reloaded
             .delegation
-            .require_remote_allowed(Provider::Grapt, "locked")
+            .require_remote_allowed(Provider::Grapt, None, "locked")
             .is_ok()
     );
     Ok(())

@@ -243,6 +243,15 @@ pub fn set<R: Snapshot>(
             ));
         }
     };
+    if matches!(field, Field::External)
+        && input.value == "false"
+        && super::tenure::Tenure::read(&agent, cx)? == Some(super::tenure::Tenure::IdleExternal)
+    {
+        return Err(SeError::invalid(
+            "external",
+            "true for a temporary external agent; retire it with delegate.cancel, or add a saved agent instead",
+        ));
+    }
     let body = match field {
         Field::CanCreate => EventBody::GrantRecorded {
             principal: Actor::Agent(agent.clone()),

@@ -589,6 +589,9 @@ fn pi_unauthenticated_launch_surfaces_login_and_api_key_remedy() -> Check {
 fn pi_delegation_shorthand_resolves_to_acp() -> Check {
     let cfg: ConfigFile = toml::from_str("version = 1\n[delegation]\nallow = [\"pi\"]\n")?;
     cfg.validate()?;
-    assert!(cfg.delegation.is_allowed(Provider::Acp, "default"));
+    assert!(
+        cfg.delegation
+            .is_allowed(Provider::Acp, Some("pi"), "default")
+    );
     Ok(())
 }

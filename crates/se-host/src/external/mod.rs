@@ -21,7 +21,7 @@ pub(crate) mod wait;
 
 #[cfg(feature = "listener")]
 pub(crate) use registry::{
-    ActiveLease, ClaimApprovalDelivery, ExternalRegistry, PendingClaimHandle,
+    ActiveLease, ClaimApprovalDelivery, ExternalRegistry, PendingClaimHandle, SeatWatch,
 };
 
 /// The reason recorded when a seat ends because its host is shutting down.

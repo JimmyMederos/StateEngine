@@ -508,6 +508,34 @@ workflow:
 
 See [docs/IPC.md](IPC.md) for the exact wire frames.
 
+### Short-lived external agents
+
+A client that opens many short conversations can give each one its own agent
+without filling the project with permanent ones:
+
+```sh
+se agent add NAME --external --temporary --idle-ttl 86400 --can-create
+```
+
+StateEngine retires the agent once it has had no live seat for that many seconds.
+A connected seat never expires. Retire it sooner with `se delegate cancel NAME`.
+`--can-create` lets the agent start helpers with `stateengine_delegate`, within
+`[delegation].allow`.
+
+When an external seat ends, the helpers it started stop as well: at once after
+`se external revoke` or `se delegate cancel`, and after 60 seconds when the bridge
+or the client just goes away. A bridge that reconnects within that time keeps them.
+
+To let agents start only one ACP harness, name it:
+`se config set delegation.allow opencode:default`. The name `acp` allows every one.
+
+### Waiting for mail over MCP
+
+A seat connected through `se mcp --stdio` can call `stateengine_msg_wait` to sleep
+until mail arrives. It waits up to 60 seconds per call (30 by default). Pass the
+`cursor` of the last result as `after` in the next call. Other calls on the same
+stdio connection wait until it returns.
+
 ### Runner mail-wait loop
 
 Give the runner this loop:

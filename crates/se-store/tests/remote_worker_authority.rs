@@ -208,6 +208,7 @@ fn worker_create_batch(
                 ephemeral: Some(EphemeralSpec {
                     one_shot: true,
                     ttl_seconds: 600,
+                    idle_ttl: false,
                     worktree: None,
                 }),
                 expected: Expected::Absent,

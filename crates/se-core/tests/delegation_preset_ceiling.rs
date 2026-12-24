@@ -52,6 +52,15 @@ fn kernel() -> Boxed<Kernel> {
     })?)
 }
 
+/// An allowlist entry that names no harness.
+fn allowing(provider: ConfigProvider, profile: &str) -> DelegationAllowEntry {
+    DelegationAllowEntry {
+        provider,
+        harness: None,
+        profile: profile.into(),
+    }
+}
+
 fn config_allowing_all_presets() -> ConfigFile {
     let mut config = ConfigFile::default();
     for preset in [Preset::Locked, Preset::Full] {
@@ -61,10 +70,7 @@ fn config_allowing_all_presets() -> ConfigFile {
     }
     config.delegation.allow = ["locked", "default", "full"]
         .into_iter()
-        .map(|profile| DelegationAllowEntry {
-            provider: ConfigProvider::Claude,
-            profile: profile.into(),
-        })
+        .map(|profile| allowing(ConfigProvider::Claude, profile))
         .collect();
     config
 }
@@ -202,6 +208,7 @@ fn register_ephemeral(
             ephemeral: Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 600,
+                idle_ttl: false,
                 worktree: None,
             }),
             expected: Expected::Absent,
@@ -682,14 +689,8 @@ fn config_with_harness_gaps() -> ConfigFile {
     let mut config = config_allowing_all_presets();
     config.providers.set_default_profile("full");
     config.delegation.allow.extend([
-        DelegationAllowEntry {
-            provider: ConfigProvider::Codex,
-            profile: "full".into(),
-        },
-        DelegationAllowEntry {
-            provider: ConfigProvider::Acp,
-            profile: "full".into(),
-        },
+        allowing(ConfigProvider::Codex, "full"),
+        allowing(ConfigProvider::Acp, "full"),
     ]);
     let mut default_only = se_config::config_policy::harness::HarnessDescriptor {
         driver: se_config::config_policy::harness::Driver::AcpStdio,
@@ -1009,10 +1010,8 @@ fn inherited_delegation_obeys_max_preset_and_refuses_drifted_parent_profile() ->
     // Drifted config: parent saved as ReadOnly ("locked") while config removed [profiles.locked]
     // and only has WorkspaceWrite "default" -> must fail closed instead of falling back unchecked.
     let mut drifted = ConfigFile::default();
-    drifted.delegation.allow.push(DelegationAllowEntry {
-        provider: ConfigProvider::Codex,
-        profile: "default".into(),
-    });
+    let codex_default = allowing(ConfigProvider::Codex, "default");
+    drifted.delegation.allow.push(codex_default);
     save_profile(
         &mut direct,
         &lease,

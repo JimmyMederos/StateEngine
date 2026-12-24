@@ -7,6 +7,7 @@ use crate::{
         agent_launch::{AgentLaunch, LaunchPlan},
         delegate::require_delegate_authority,
         process_plan,
+        tenure::Tenure,
     },
 };
 use se_config::config_policy::{ConfigFile, EffectiveSandbox, Preset};
@@ -30,7 +31,7 @@ pub fn launch_key(
 }
 
 /// The source machine's policy, applied before a launch leaves it. An agent
-/// caller is a saved agent holding its create grant: a temporary worker never
+/// caller roots its own tree and holds its create grant: a temporary worker never
 /// starts remote work, so an agent the destination revoked cannot reach it
 /// again under a worker's fresh address. The source stamps the caller's
 /// ceiling, which the destination enforces against the saved target it alone
@@ -49,7 +50,10 @@ pub fn admit_source_launch<R: Snapshot>(
             return Ok(());
         }
     };
-    if crate::ops::delegate::principal_is_ephemeral(cx, &caller)? != Some(false) {
+    if !matches!(
+        Tenure::read(&caller, cx)?,
+        Some(Tenure::Saved | Tenure::IdleExternal)
+    ) {
         return Err(se_types::SeError::new(se_types::Detail::StateConflict(se_types::details::StateConflict {
             subject: "remote launch".into(),
             reason: "a temporary agent, or one whose registration is unreadable, cannot launch remote agents".into(),

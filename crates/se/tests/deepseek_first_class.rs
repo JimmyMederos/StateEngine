@@ -711,6 +711,9 @@ version = 1
 allow = ["deepseek"]
 "#;
     let cfg: ConfigFile = toml::from_str(raw)?;
-    assert!(cfg.delegation.is_allowed(Provider::Acp, "default"));
+    assert!(
+        cfg.delegation
+            .is_allowed(Provider::Acp, Some("deepseek"), "default")
+    );
     Ok(())
 }

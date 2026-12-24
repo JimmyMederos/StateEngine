@@ -573,7 +573,11 @@ allow = ["cline"]
 "#,
     )?;
     stock.validate()?;
-    assert!(stock.delegation.is_allowed(Provider::Acp, "default"));
+    assert!(
+        stock
+            .delegation
+            .is_allowed(Provider::Acp, Some("cline"), "default")
+    );
     let settings = stock.acp_settings(Some("cline"), "default")?;
     assert_eq!(
         settings.arguments,

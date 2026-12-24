@@ -373,7 +373,10 @@ fn input_command_agent(name: &str, c: Command) -> Command {
             .arg(value("wire-api").help("Provider wire protocol: responses"))
             .arg(value("reasoning-effort").help("Per-agent reasoning effort"))
             .arg(value("context-window").help("Per-agent positive token count"))
-            .arg(toggle("external").help("Mark this agent eligible for owner-approved external seat leases")),
+            .arg(toggle("external").help("Mark this agent eligible for owner-approved external seat leases"))
+            .arg(toggle("temporary").help("Retire this external agent after it sits idle, with no live seat, for --idle-ttl; requires --external"))
+            .arg(value("idle-ttl").value_name("SECONDS").help("Idle seconds before a --temporary agent is retired (1..=2592000, default 86400)"))
+            .arg(toggle("can-create").help("Also grant can-create, so this agent may delegate within [delegation]")),
         "delegate.start" => c
             .subcommand_negates_reqs(true)
             .arg(value("task").required(true).help("Initial task prompt for the temporary agent"))
@@ -390,7 +393,8 @@ fn input_command_agent(name: &str, c: Command) -> Command {
             .arg(toggle("worktree").help("Work in a new Git worktree and se/delegate/<name> branch, kept outside the repository and removed afterwards only if nothing changed")),
         "delegate.cancel" => c.arg(
             positional("agent", 1, true).help("Temporary agent name or ID to stop and retire"),
-        ),
+        )
+        .arg(value("expected_creator_session").long("expected-creator-session").value_name("SESSION").help("Refuse with state-conflict unless this exact session created the agent")),
         "agent.rename" => c
             .arg(positional("agent", 1, true).help("Saved agent name or ID to rename"))
             .arg(positional("name", 2, true).help("New display name for the saved agent")),
@@ -518,7 +522,7 @@ fn input_command_config(name: &str, c: Command) -> Command {
             .arg(value("cursor").help("Cursor from a previous page of this same read")),
         "config.set" => {
             c.arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, agent.<AGENT>.profile, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or, Owner only, delegation.allow, delegation.remote_allow or delegation.max_preset in config.toml. Edit permission profiles directly in your state home's config.toml."))
-                .arg(positional("setting_value", 2, true).help("Model/provider/endpoint/effort string, positive context token count, null to inherit, an existing permission profile, or true/false for can-create or external. delegation.allow/remote_allow: comma-separated PROVIDER or PROVIDER:PROFILE entries (such as claude,codex:worker) replacing the list, or none to clear; delegation.max_preset: locked, default, full or none"))
+                .arg(positional("setting_value", 2, true).help("Model/provider/endpoint/effort string, positive context token count, null to inherit, an existing permission profile, or true/false for can-create or external. delegation.allow/remote_allow: comma-separated NAME or NAME:PROFILE entries, NAME being a provider or a named harness (such as claude,codex:worker,opencode:default), replacing the list, or none to allow nothing; delegation.max_preset: locked, default, full or none"))
         }
         "harness.add" => c
             .arg(positional("harness_name", 1, true).help("New harness name: 1..64 letters, digits, underscore or hyphen"))

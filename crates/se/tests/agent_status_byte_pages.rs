@@ -239,6 +239,9 @@ fn seed_observed_agents(root: &Path, home: &Path, initialized: &serde_json::Valu
             profile: None,
             idempotency_key: IdempotencyKey::new(format!("observed-page-agent-{index}"))?,
             external: false,
+            temporary: false,
+            idle_ttl_seconds: None,
+            can_create: false,
         });
         let mut snapshot = direct.snapshot(seed.scoped(Visibility::Owner))?;
         let mut cx = Cx {

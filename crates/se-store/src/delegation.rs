@@ -8,7 +8,11 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
+mod idle;
 mod lineage;
+mod seat;
+pub use idle::{DEFAULT_IDLE_TTL_SECONDS, MAX_IDLE_TTL_SECONDS};
+pub(crate) use idle::{check_lifetime, counts_idle};
 pub use lineage::{DelegationLineage, MAX_DELEGATION_DEPTH};
 pub(crate) use lineage::{read_lineage, walk};
 
@@ -44,6 +48,10 @@ pub(crate) fn validate(
     let project = project_id(c, &batch.admission.scope, false)?;
     let scope = scope_key(c, &batch.admission.scope, false)?;
     let parent = key(c, "agent", actor.as_str(), &scope, false)?;
+    // An agent replacing its own session is not starting anything below it.
+    if !matches!(&change, Change::Reserve(agent) if *agent == actor) {
+        seat::require_live(c, (&project, &scope), &parent, &batch.admission)?;
+    }
     match change {
         Change::Reserve(agent) => {
             reserve(
@@ -87,15 +95,18 @@ fn reserve(
     policy: DelegatedWrite,
 ) -> StoreResult<()> {
     let target = key(c, "agent", agent.as_str(), scope, false)?;
+    let idle = counts_idle("p");
     let row: Option<(i64, Option<i64>, i64, bool, i64)> = c
         .query_row(
-            "SELECT s.last_seq, p.ephemeral_ttl_seconds, e.recorded_at_us,
+            &format!(
+                "SELECT s.last_seq, CASE WHEN {idle} THEN NULL ELSE p.ephemeral_ttl_seconds END, e.recorded_at_us,
            EXISTS(SELECT 1 FROM principals creator WHERE creator.project_id=p.project_id
              AND creator.principal_id=p.created_by AND creator.principal_kind='agent'),
            p.first_seq
          FROM principals p JOIN profiles s ON s.project_id=p.project_id AND s.agent_id=p.principal_id
          JOIN events e ON e.seq=p.first_seq WHERE p.project_id=? AND p.principal_id=?
-           AND p.principal_kind='agent' AND p.retired_seq IS NULL",
+           AND p.principal_kind='agent' AND p.retired_seq IS NULL"
+            ),
             params![project, target],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
@@ -165,8 +176,9 @@ fn reserve(
     Ok(())
 }
 
-/// `agent.create` from an agent: only a saved, unretired agent holding its
-/// current create grant creates, never a temporary one.
+/// `agent.create` from an agent: only a saved or temporary external agent
+/// that is unretired and holds its current create grant creates, never a
+/// temporary helper.
 fn create(
     c: &Connection,
     info: &StoreInfo,
@@ -176,12 +188,15 @@ fn create(
     policy: DelegatedWrite,
 ) -> StoreResult<()> {
     let grant = codec::encode(&GrantKey::AgentCanCreate(actor.clone()))?;
+    let helper = idle::is_helper("p");
     let entitled: bool = c
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM principals p JOIN grants g ON g.principal_id=p.principal_id
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM principals p JOIN grants g ON g.principal_id=p.principal_id
              WHERE p.project_id=? AND p.principal_id=? AND p.principal_kind='agent'
-              AND p.retired_seq IS NULL AND p.ephemeral_ttl_seconds IS NULL
-              AND g.scope_key=? AND g.grant_key=? AND g.active=1)",
+              AND p.retired_seq IS NULL AND NOT {helper}
+              AND g.scope_key=? AND g.grant_key=? AND g.active=1)"
+            ),
             params![project, parent, scope, grant],
             |row| row.get(0),
         )

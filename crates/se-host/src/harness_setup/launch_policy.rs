@@ -1,13 +1,11 @@
 //! Pre-reservation and writer-enqueue policy drift verification for launches
 //! and delegated worker creation.
-use se_core::ops::agent_launch::LaunchPlan;
+use se_core::ops::agent_launch::{LaunchDelegation, LaunchPlan};
 use se_types::Result;
 
 #[derive(Clone, Copy)]
 enum DelegationCheck {
-    None,
-    OwnerSeat,
-    Local,
+    Here(LaunchDelegation),
     Remote,
 }
 
@@ -67,11 +65,7 @@ pub(crate) fn verify_launch_config_unchanged(
     {
         DelegationCheck::Remote
     } else {
-        match plan.delegation() {
-            se_core::ops::agent_launch::LaunchDelegation::None => DelegationCheck::None,
-            se_core::ops::agent_launch::LaunchDelegation::OwnerSeat => DelegationCheck::OwnerSeat,
-            se_core::ops::agent_launch::LaunchDelegation::Local => DelegationCheck::Local,
-        }
+        DelegationCheck::Here(plan.delegation())
     };
     check_launch_config_unchanged(
         &PlannedLaunchSnapshot {
@@ -97,6 +91,9 @@ pub(crate) fn verify_delegate_create_config(
     live: &se_config::config_policy::ConfigFile,
 ) -> Result<()> {
     let provider: se_config::config_policy::Provider = plan.stored_provider.into();
+    let harness = plan.harness.as_deref();
+    let require_allowed =
+        |remote| live.require_delegation_allowed(provider, harness, &plan.named_profile, remote);
     let live_resolved = live.resolve_profile(&plan.named_profile, provider, true)?;
     if plan.worktree {
         se_core::ops::delegate::require_worktree_profile(live, &plan.named_profile)?;
@@ -105,7 +102,7 @@ pub(crate) fn verify_delegate_create_config(
         live.require_within_max_preset(live_resolved.preset, "delegate.start")?;
     }
     if let Some(origin) = &plan.remote {
-        live.require_delegation_allowed(provider, &plan.named_profile, true)?;
+        require_allowed(true)?;
         let worker_profile = se_store::Profile {
             provider_settings: Default::default(),
             provider: plan.stored_provider,
@@ -125,9 +122,7 @@ pub(crate) fn verify_delegate_create_config(
         )?;
     } else {
         match actor {
-            se_store::Actor::Agent(_) => {
-                live.require_delegation_allowed(provider, &plan.named_profile, false)?;
-            }
+            se_store::Actor::Agent(_) => require_allowed(false)?,
             se_store::Actor::Human(_)
             | se_store::Actor::Remote(_)
             | se_store::Actor::Guest
@@ -137,8 +132,22 @@ pub(crate) fn verify_delegate_create_config(
     Ok(())
 }
 
-fn review_revision(profile: u64) -> Option<se_store::Revision> {
-    std::num::NonZeroU64::new(profile).map(|value| se_store::Revision { value })
+/// Whether the live configuration moved a remote anchor off its Owner review,
+/// or gives its worker access that the anchor does not have.
+fn worker_escapes_anchor(
+    anchor_profile: &se_store::Profile,
+    anchor: &se_types::remote::LaunchReview,
+    worker: &se_types::remote::LaunchAccess,
+    live: &se_config::config_policy::ConfigFile,
+) -> Result<bool> {
+    let Some(value) = std::num::NonZeroU64::new(anchor.profile) else {
+        return Ok(true);
+    };
+    let live_anchor =
+        se_core::remote::launch_review(live, se_store::Revision { value }, anchor_profile)?;
+    Ok(live_anchor != *anchor
+        || worker.sandbox == se_types::remote::LaunchSandbox::FullAccess
+        || !anchor.access.admits(worker))
 }
 
 fn check_remote_worker_create_config(
@@ -148,16 +157,8 @@ fn check_remote_worker_create_config(
     planned_worker_access: Option<se_types::remote::LaunchAccess>,
     live: &se_config::config_policy::ConfigFile,
 ) -> Result<()> {
-    let live_anchor = review_revision(anchor_review.profile)
-        .map(|rev| se_core::remote::launch_review(live, rev, anchor_profile))
-        .transpose()?;
     let live_access = se_core::remote::profile_access(live, worker_profile)?;
-    if live_anchor.as_ref() != Some(anchor_review)
-        || live_access.sandbox == se_types::remote::LaunchSandbox::FullAccess
-        || !live_anchor
-            .as_ref()
-            .is_some_and(|a| a.access.admits(&live_access))
-        || !anchor_review.access.admits(&live_access)
+    if worker_escapes_anchor(anchor_profile, anchor_review, &live_access, live)?
         || planned_worker_access.is_some_and(|planned| planned != live_access)
     {
         return Err(se_types::SeError::new(se_types::Detail::StateConflict(
@@ -179,12 +180,12 @@ fn check_launch_config_unchanged(
     let live_resolved =
         live.resolve_profile(&planned.profile.named_profile, provider, planned.detach)?;
     match planned.delegation {
-        DelegationCheck::None => {
+        DelegationCheck::Here(LaunchDelegation::None) => {
             if planned.is_remote {
                 live.require_within_max_preset(live_resolved.preset, "agent.launch")?;
             }
         }
-        DelegationCheck::OwnerSeat => {
+        DelegationCheck::Here(LaunchDelegation::OwnerSeat) => {
             live.require_within_max_preset(live_resolved.preset, "agent.launch")?;
             if !live.delegation.allow_captain_owner_profiles {
                 return Err(se_types::SeError::new(se_types::Detail::StateConflict(
@@ -196,7 +197,7 @@ fn check_launch_config_unchanged(
                 )));
             }
         }
-        DelegationCheck::Local => {
+        DelegationCheck::Here(LaunchDelegation::Local) => {
             se_core::ops::agent::require_delegated_profile(live, planned.profile, false)?;
         }
         DelegationCheck::Remote => {
@@ -220,17 +221,9 @@ fn check_launch_config_unchanged(
             anchor,
             worker: Some(worker),
         } => {
-            let live_anchor = review_revision(anchor.profile)
-                .map(|rev| se_core::remote::launch_review(live, rev, anchor_profile))
-                .transpose()?;
             let live_worker = se_core::remote::launch_review(live, revision, planned.profile)?;
-            live_anchor.as_ref() != Some(anchor)
-                || live_worker != *worker
-                || live_worker.access.sandbox == se_types::remote::LaunchSandbox::FullAccess
-                || !live_anchor
-                    .as_ref()
-                    .is_some_and(|a| a.access.admits(&live_worker.access))
-                || !anchor.access.admits(&live_worker.access)
+            live_worker != *worker
+                || worker_escapes_anchor(anchor_profile, anchor, &live_worker.access, live)?
         }
         ReviewCheck::Worker { .. } => true,
         ReviewCheck::None => false,
@@ -287,6 +280,7 @@ mod pinned_permission_tests {
             .remote_allow
             .push(se_config::config_policy::DelegationAllowEntry {
                 provider: se_config::config_policy::Provider::Claude,
+                harness: None,
                 profile: "worker".into(),
             });
         cfg
@@ -384,7 +378,7 @@ mod pinned_permission_tests {
         cap_cfg.delegation.allow_captain_owner_profiles = true;
         let captain_snap = PlannedLaunchSnapshot {
             reviewed: ReviewCheck::None,
-            delegation: DelegationCheck::OwnerSeat,
+            delegation: DelegationCheck::Here(LaunchDelegation::OwnerSeat),
             is_remote: false,
             ..planned.snapshot()
         };
@@ -459,6 +453,7 @@ mod pinned_permission_tests {
             ephemeral: se_store::EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 600,
+                idle_ttl: false,
                 worktree: None,
             },
             worktree: true,

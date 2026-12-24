@@ -71,6 +71,7 @@ mod cli_selections;
 pub mod config_listing;
 pub mod diagnostic_bundle;
 mod reopen;
+pub(crate) mod tenure;
 pub use diagnostic_bundle::{DiagnosticBundle, DiagnosticBundleOutput};
 pub mod doctor;
 pub use doctor::{Diagnosis, DoctorInspect, DoctorRepair, RepairOutput};
@@ -412,6 +413,10 @@ impl AnyOp {
             || matches!(self, Self::ProjectInit(input)
             if input.profile.as_deref().is_some_and(|profile| {
                 agent_config::profile_is_custom_bypass(profile, configuration)
+            }))
+            || matches!(self, Self::AgentCreate(input)
+            if input.profile.as_deref().is_some_and(|profile| {
+                agent_config::profile_is_custom_bypass(profile, configuration)
             })))
     }
     /// Whether only the verified owner outside every StateEngine agent tree
@@ -422,6 +427,11 @@ impl AnyOp {
                 se_config::config_policy::key_metadata(&input.key)?.authority
                     != se_config::config_policy::ConfigKeyAuthority::AnyCaller,
             );
+        }
+        if let Self::AgentCreate(input) = self
+            && (input.temporary || input.can_create)
+        {
+            return Ok(true);
         }
         Ok(self.meta().auth == Auth::Owner)
     }

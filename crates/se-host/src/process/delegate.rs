@@ -370,6 +370,14 @@ impl LaunchCoordinator {
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<DelegateCancelOutput> {
+        // Held until the agent is retired, so no new seat attaches meanwhile.
+        let seat = match plan.external {
+            true => Some(
+                self.close_external_agent(&plan.project, &plan.agent.id, deadline)
+                    .await?,
+            ),
+            false => None,
+        };
         let stopped = self
             .stop_ephemeral_jobs(
                 &plan.project,
@@ -422,7 +430,7 @@ impl LaunchCoordinator {
             agent_id: plan.agent.id,
             name: plan.agent.name,
             retired: true,
-            stopped_lifecycle: stopped.any,
+            stopped_lifecycle: stopped.any || seat.is_some_and(|(_, revoked)| revoked),
             worktree,
         })
     }

@@ -3,7 +3,7 @@
 //! that root still authorizes delegation, how long the shortest-lived
 //! temporary agent on the chain has left, and how many agents the whole tree
 //! runs.
-use super::refused;
+use super::{idle::is_helper, refused};
 use crate::{codec, error::*, identity, *};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -79,25 +79,26 @@ impl Chain {
     }
 
     /// Unretired agents below the root that count against the cap: each
-    /// temporary agent at any level and, under a saved agent root, the saved
+    /// temporary helper at any level and, under a saved agent root, the saved
     /// agents it created that hold a prepared or active session. The descent
-    /// passes only through temporary agents, so another saved agent's own
-    /// helpers stay in that agent's tree.
+    /// passes only through temporary helpers, so the helpers of another saved
+    /// or temporary external agent stay in that agent's own tree.
     fn active(&self, c: &Connection, project: &[u8], exclude: Option<&[u8]>) -> StoreResult<u32> {
+        let (up, below) = (is_helper("up"), is_helper("p"));
         c.query_row(
-            "WITH RECURSIVE tree(id, hops) AS (
+            &format!("WITH RECURSIVE tree(id, hops) AS (
                SELECT principal_id, 1 FROM principals WHERE project_id=?1 AND created_by=?2
                UNION
                SELECT p.principal_id, t.hops+1 FROM tree t
                  JOIN principals up ON up.project_id=?1 AND up.principal_id=t.id
                  JOIN principals p ON p.project_id=?1 AND p.created_by=t.id
-                WHERE t.hops<?5 AND (up.ephemeral_ttl_seconds IS NOT NULL OR up.ephemeral_one_shot!=0))
+                WHERE t.hops<?5 AND {up})
              SELECT COUNT(*) FROM principals p WHERE p.project_id=?1
                AND p.principal_id IN (SELECT id FROM tree)
                AND p.retired_seq IS NULL AND (?3 IS NULL OR p.principal_id<>?3)
-               AND (p.ephemeral_ttl_seconds IS NOT NULL OR p.ephemeral_one_shot!=0 OR (?4 AND EXISTS(
+               AND ({below} OR (?4 AND EXISTS(
                  SELECT 1 FROM sessions s WHERE s.project_id=p.project_id AND s.agent_id=p.principal_id
-                  AND s.state IN ('prepared','active'))))",
+                  AND s.state IN ('prepared','active'))))"),
             params![project, self.root, exclude, self.agent_root, MAX_DELEGATION_DEPTH],
             |row| row.get(0),
         )
@@ -203,9 +204,10 @@ enum Link {
     Human { owner: bool },
     /// A retired agent, which roots or carries nothing.
     Retired,
-    /// A saved agent, which roots a tree while it holds its create grant.
+    /// A saved or temporary external agent, which roots a tree while it holds
+    /// its create grant.
     Saved,
-    /// A temporary agent: its lifetime, creator, and registration time in
+    /// A temporary helper: its lifetime, creator, and registration time in
     /// microseconds.
     Temporary {
         ttl: Option<i64>,
@@ -216,19 +218,21 @@ enum Link {
 
 fn link(c: &Connection, project: &[u8], node: &[u8]) -> StoreResult<Option<Link>> {
     c.query_row(
-        "SELECT p.principal_kind='human', p.owner_id=p.principal_id, p.retired_seq IS NOT NULL,
-            p.ephemeral_ttl_seconds, p.ephemeral_one_shot!=0, p.created_by, e.recorded_at_us
+        &format!(
+            "SELECT p.principal_kind='human', p.owner_id=p.principal_id, p.retired_seq IS NOT NULL,
+            p.ephemeral_ttl_seconds, {}, p.created_by, e.recorded_at_us
          FROM principals p JOIN events e ON e.seq=p.first_seq
          WHERE p.project_id=? AND p.principal_id=?",
+            is_helper("p")
+        ),
         params![project, node],
         |r| {
-            let ttl: Option<i64> = r.get(3)?;
-            Ok(match (r.get(0)?, r.get(2)?, ttl.is_some() || r.get(4)?) {
+            Ok(match (r.get(0)?, r.get(2)?, r.get(4)?) {
                 (true, _, _) => Link::Human { owner: r.get(1)? },
                 (false, true, _) => Link::Retired,
                 (false, false, false) => Link::Saved,
                 (false, false, true) => Link::Temporary {
-                    ttl,
+                    ttl: r.get(3)?,
                     by: r.get(5)?,
                     created: r.get(6)?,
                 },

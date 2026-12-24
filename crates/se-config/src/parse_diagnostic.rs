@@ -39,7 +39,7 @@ pub fn format_config_parse_error(
     };
     let next_step = match key_path.as_deref() {
         Some("delegation.allow" | "delegation.remote_allow") => {
-            "Fix [delegation] allowlist in config.toml. Example: allow = [\"claude\", \"antigravity\"] or allow = [{ provider = \"acp\", profile = \"protocol\" }]."
+            "Fix [delegation] allowlist in config.toml. Example: allow = [\"claude\", \"antigravity\"] or allow = [{ provider = \"acp\", harness = \"opencode\", profile = \"default\" }]."
                 .into()
         }
         Some(key) if key.starts_with("delegation.") => {

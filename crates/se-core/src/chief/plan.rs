@@ -221,6 +221,9 @@ pub fn init<R: Snapshot>(
             model: None,
             profile: None,
             external: false,
+            temporary: false,
+            idle_ttl_seconds: None,
+            can_create: false,
             idempotency_key: input.idempotency_key.clone(),
         },
     )?;

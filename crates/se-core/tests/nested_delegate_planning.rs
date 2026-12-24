@@ -53,6 +53,7 @@ fn configuration(max_depth: Option<u32>) -> ConfigFile {
     let mut config = ConfigFile::default();
     config.delegation.allow = vec![DelegationAllowEntry {
         provider: ConfigProvider::Claude,
+        harness: None,
         profile: "default".into(),
     }];
     config.delegation.max_depth = max_depth;
@@ -87,6 +88,7 @@ fn temporary(f: &Fixture, id: &AgentId, by: &AgentId, ttl: u32) -> EventBody<Inp
         ephemeral: Some(EphemeralSpec {
             one_shot: true,
             ttl_seconds: ttl,
+            idle_ttl: false,
             worktree: None,
         }),
         expected: Expected::Absent,
@@ -304,6 +306,7 @@ fn offline_default_parent_cannot_delegate_network_or_git_write_child() -> Boxed<
         );
         config.delegation.allow.push(DelegationAllowEntry {
             provider: ConfigProvider::Codex,
+            harness: None,
             profile: name.into(),
         });
     }
@@ -455,6 +458,7 @@ fn omitted_profile_inheritance_from_offline_parent_never_widens_network_or_git_w
         .into_iter()
         .map(|profile| DelegationAllowEntry {
             provider: ConfigProvider::Codex,
+            harness: None,
             profile: profile.into(),
         })
         .collect();
@@ -511,6 +515,7 @@ fn a_worktree_is_opt_in_and_never_planned_for_a_git_write_profile() -> Boxed<()>
     let mut config = configuration(None);
     config.delegation.allow.push(DelegationAllowEntry {
         provider: ConfigProvider::Claude,
+        harness: None,
         profile: "commits".into(),
     });
     config.profiles.insert(

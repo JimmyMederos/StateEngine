@@ -132,6 +132,7 @@ fn a_temporary_worker_is_refused_remote_launch_at_the_source() -> Check {
                 ephemeral: Some(EphemeralSpec {
                     one_shot: false,
                     ttl_seconds: 3600,
+                    idle_ttl: false,
                     worktree: None,
                 }),
                 expected: Expected::Absent,
@@ -451,6 +452,7 @@ fn remote_delegate_omitted_profile_steps_down_below_bypass_and_obeys_max_preset(
         .into_iter()
         .map(|profile| DelegationAllowEntry {
             provider: ConfigProvider::Claude,
+            harness: None,
             profile: profile.into(),
         })
         .collect();
