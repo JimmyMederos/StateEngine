@@ -40,7 +40,7 @@ mod target;
 mod touched;
 
 #[cfg(feature = "listener")]
-pub use ask::{settle, starting};
+pub use ask::{patience, settle};
 /// One presentation path for CLI and MCP. JSON remains the typed wire family.
 pub use se_atlas::render::Surface;
 pub use se_mcp::compact;

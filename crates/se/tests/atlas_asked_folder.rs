@@ -108,15 +108,48 @@ fn until(expected: &str, ask: impl Fn() -> Case<String>) -> Case<String> {
     }
 }
 
-#[test]
-fn a_question_is_about_the_checkout_it_is_asked_from() -> Case<()> {
-    let root = std::env::temp_dir().join(format!("se-asked-{}", std::process::id()));
-    fs::create_dir_all(root.join("stranger/deep"))?;
+/// An empty folder of its own, and what stops its host and deletes it again.
+fn scratch(name: &str) -> Case<(PathBuf, host_guard::HostGuard, Scratch)> {
+    let root = std::env::temp_dir().join(format!("se-{name}-{}", std::process::id()));
+    fs::create_dir_all(&root)?;
     let root = root.canonicalize()?;
-    let _scratch = Scratch(root.clone());
+    let scratch = Scratch(root.clone());
     let mut down = se(&root, &root);
     down.arg("down");
-    let _host = host_guard::HostGuard::arm(down, &root.join("state"), true)?;
+    let host = host_guard::HostGuard::arm(down, &root.join("state"), true)?;
+    Ok((root, host, scratch))
+}
+
+/// Every kind of question waits for an index that is only being opened, so
+/// the very first one in a new worktree is answered.
+#[test]
+fn the_first_question_in_a_new_worktree_is_answered() -> Case<()> {
+    let (root, _host, _scratch) = scratch("first")?;
+    let main = project(&root, "main")?;
+    for kind in ["find", "refs", "impact"] {
+        let (tree, name) = (root.join(kind), format!("only_in_{kind}"));
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", kind, &format!("../{kind}")],
+        )?;
+        fs::write(tree.join("src/lib.rs"), format!("pub fn {name}() {{}}\n"))?;
+        let done = se(&root, &tree).args(["atlas", kind, &name]).output()?;
+        let said = String::from_utf8([done.stdout, done.stderr].concat())?;
+        assert!(!said.contains("queued or starting"), "{kind}: {said}");
+        assert!(
+            said.contains(&format!("worktree {}", tree.display())),
+            "{kind}: {said}"
+        );
+        // Files the index does not have yet are read by a search.
+        assert!(kind != "find" || said.contains("src/lib.rs"), "{said}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_question_is_about_the_checkout_it_is_asked_from() -> Case<()> {
+    let (root, _host, _scratch) = scratch("asked")?;
+    fs::create_dir_all(root.join("stranger/deep"))?;
 
     // The only project answers for a folder outside it, and says so first.
     let one = project(&root, "one")?;
