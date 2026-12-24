@@ -37,6 +37,7 @@ pub(super) fn traced(
             line: used.line,
             text: used.text,
             kind: used.kind,
+            in_test: Some(used.in_test),
             enclosing: used.within.map(|(key, name)| EnclosingSymbol { key, name }),
         };
         match groups.last_mut().filter(|group| {

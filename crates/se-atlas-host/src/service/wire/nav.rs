@@ -195,6 +195,7 @@ pub(crate) fn refs(
                 enclosing_name: line.enclosing.as_ref().map(|e| e.name.clone()),
                 resolved_target: resolved,
                 accuracy,
+                in_test: line.in_test,
                 definition: definition(group.definition.as_deref())?,
             });
             let cost = size(&hit) + 1;

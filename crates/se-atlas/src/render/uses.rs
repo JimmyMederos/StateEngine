@@ -121,7 +121,11 @@ impl<'a> Lines<'a> {
             .map(|test| test.pointer.path.as_str())
             .filter(|path| Some(*path) != home)
             .collect();
-        let is_test = |path: &str| is_test_path(path) || tests.contains(path);
+        let is_test = |site: &Reference| {
+            let path = site.site.path.as_str();
+            let by_path = is_test_path(path) || tests.contains(path);
+            site.in_test.unwrap_or(by_path)
+        };
         let mut out = Self {
             all: whole(found) && found.next().is_none(),
             ..Self::default()
@@ -132,12 +136,12 @@ impl<'a> Lines<'a> {
             };
             let row = row(site);
             if site.accuracy == Accuracy::NameOnly {
-                out.unsettled += usize::from(!is_test(row.path));
+                out.unsettled += usize::from(!is_test(site));
                 out.loose.push(row);
             } else if site.kind == ReferenceKind::Import && !parts.file {
                 let line = row.line.unwrap_or_default();
                 out.imports.entry(row.path).or_insert(line);
-            } else if is_test(row.path) {
+            } else if is_test(site) {
                 out.tests.push(row);
             } else {
                 out.code.push(row);
@@ -157,7 +161,7 @@ impl<'a> Lines<'a> {
                 && !used.contains(site.site.path.as_str())
             {
                 let row = row(site);
-                let rows = if is_test(row.path) {
+                let rows = if is_test(site) {
                     &mut out.tests
                 } else {
                     &mut out.code

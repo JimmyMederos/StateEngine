@@ -105,6 +105,8 @@ pub struct RefLine {
     pub line: u32,
     pub text: String,
     pub kind: ReferenceKind,
+    /// Whether it is test code, where that is known.
+    pub in_test: Option<bool>,
     pub enclosing: Option<EnclosingSymbol>,
 }
 
@@ -389,6 +391,7 @@ fn scan_candidate(
                     line,
                     text,
                     kind,
+                    in_test: None,
                     enclosing: None,
                 });
             }
