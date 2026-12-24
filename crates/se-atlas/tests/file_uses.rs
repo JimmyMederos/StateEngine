@@ -183,3 +183,16 @@ fn a_name_of_the_package_is_no_use_of_its_modules() -> TestResult {
     assert_eq!(lines(&found, true), ["use.py:1"]);
     Ok(())
 }
+
+/// More files take on what a file passes on than one page reads.
+#[test]
+fn who_imports_a_file_comes_before_who_takes_it_on() -> TestResult {
+    let user = "import { go } from '../z/all'\ngo()\n";
+    let users: Vec<String> = (0..40).map(|n| format!("a/user{n:02}.ts")).collect();
+    let mut files: Vec<(&str, &str)> = users.iter().map(|path| (&**path, user)).collect();
+    files.push(("z/all.ts", "export * from './leaf'\n"));
+    files.push(("z/leaf.ts", "export function go() {}\n"));
+    let found = uses(&files, "z/leaf.ts")?;
+    assert_eq!(lines(&found, true), ["z/all.ts:1"]);
+    Ok(())
+}

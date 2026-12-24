@@ -30,8 +30,8 @@ mod traced;
 use super::{
     Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of,
     homonyms::{bound_elsewhere, named_elsewhere},
-    importers, imports_by_name, match_qualifiers, matched_symbol_entries, name_postings,
-    page_limit,
+    importers_with_chains, imports_by_name, match_qualifiers, matched_symbol_entries,
+    name_postings, page_limit,
     profile::{declaring_lines, owner_holders, scan_profile},
     symbol_importers_with_chains,
     target::{file_symbols, resolve_in, tightest_enclosing},
@@ -489,11 +489,11 @@ fn candidates(
     if let Some(symbol) = target.symbols().first() {
         return symbol_candidates(snapshot, target, symbol, &defining, budget);
     }
-    let (imps, walk_stop) = importers(
-        snapshot,
-        defining[0].id,
-        super::WalkBounds::new(Some(budget)),
-    )?;
+    let bounds = super::WalkBounds::new(Some(budget));
+    let (mut imps, walk_stop) = importers_with_chains(snapshot, defining[0].id, bounds)?;
+    // A page may not hold them all: who imports it, before who takes it on.
+    imps.sort_by_key(|(_, chain)| chain.len());
+    let imps = imps.into_iter().map(|(file, _)| file);
     let out = paths(snapshot, imps)?
         .into_iter()
         .map(|(path, file)| {
