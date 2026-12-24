@@ -7,11 +7,11 @@ use crate::{
     runtime::{WriteIdentity, start::now_unix_micros, submit},
 };
 use se_core::store_error::store_error;
-use se_types::{AgentId, ProjectId, Result, SeError, Secret};
+use se_types::{AgentId, HumanId, ProjectId, Result, SeError, Secret, SessionId};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-pub(crate) use commit::resolve_external_agent;
+pub(crate) use commit::{resolve_external_agent, session_is_active_on_store};
 pub(crate) use reconcile::{
     DisconnectTarget, EXPIRED_LEASE_REASON, fenced_disconnect_with_retry, reconcile_expired_leases,
     reconcile_expired_on_execution, reconcile_external_for_launch_on_store,
@@ -462,35 +462,68 @@ async fn resolve_agent_id_for_revoke(
         .await
 }
 
-async fn read_active_external_session(
-    router: &HostedRouter,
-    project: &ProjectId,
-    agent_id: &AgentId,
-    deadline: &Deadline,
-) -> Result<Option<commit::ActiveExternalSession>> {
-    let context = router.context.clone();
-    let project = project.clone();
-    let agent = agent_id.clone();
-    router
-        .execution
-        .blocking
-        .run_owned(deadline, move || {
-            let phase = context.reads.read_phase().map_err(|e| store_error(&e))?;
-            if let Err(error) = context.check_generation(&phase) {
-                return crate::runtime::executor::close_read(Err(error), phase.close());
-            }
-            commit::find_active_external_session(
-                phase,
-                &project,
-                &context.owner,
-                context.generation.get(),
-                &agent,
-            )
-        })
-        .await
+/// What revoking an agent's live external seat left to report.
+pub(crate) struct RevokedSeat {
+    pub session_id: SessionId,
+    pub lease_generation: Option<u64>,
+    /// The revocation committed, but a later observer of it failed.
+    pub observer_warning: Option<SeError>,
 }
 
-/// Owner revokes an active external seat by agent name or ID, serialized per agent.
+/// Settle earlier revocations of this agent, then revoke its live external
+/// seat for the Owner; `None` when it has none. The caller holds its agent lock.
+pub(crate) async fn revoke_live_seat(
+    store: &crate::runtime::store::Store,
+    external: &ExternalRegistry,
+    owner: &HumanId,
+    (project, agent): (&ProjectId, &AgentId),
+    reason: &str,
+    deadline: &Deadline,
+) -> Result<Option<RevokedSeat>> {
+    reconcile::reconcile_pending_revocations_on_store(
+        store, external, owner, project, agent, deadline,
+    )
+    .await?;
+    let Some(active) =
+        commit::active_external_session_on_store(store, owner, project, agent, deadline).await?
+    else {
+        return Ok(None);
+    };
+    let identity = external.ensure_revoke_identity(project, agent, &active.session_id, true)?;
+    let observer_warning = commit::commit_revocation_on_store(
+        store,
+        owner,
+        commit::Revocation {
+            project,
+            session_id: &active.session_id,
+            session_rev: active.session_rev,
+            cred: active.cred,
+            reason,
+            identity,
+            deadline,
+        },
+    )
+    .await?;
+    // This revocation supersedes an earlier outcome nobody collected.
+    let _ = external.take_settled_revocation(project, agent)?;
+    let removed = external.settle_pending_revocation(
+        &store.pending,
+        project,
+        agent,
+        &active.session_id,
+        false,
+    )?;
+    Ok(Some(RevokedSeat {
+        session_id: active.session_id,
+        lease_generation: removed
+            .map(|lease| lease.lease_generation)
+            .or(active.lease_generation),
+        observer_warning,
+    }))
+}
+
+/// Owner revokes an active external seat by agent name or ID, serialized per
+/// agent. Its temporary helpers stop before this returns.
 pub(crate) async fn revoke_seat(
     router: &HostedRouter,
     project: ProjectId,
@@ -500,89 +533,50 @@ pub(crate) async fn revoke_seat(
 ) -> Result<ExternalRevokeOutput> {
     router.check_open()?;
     let agent_id = resolve_agent_id_for_revoke(router, &project, agent_selector, deadline).await?;
-    let _agent_guard = router
-        .execution
-        .external
-        .agent_lock(&project, &agent_id)?
-        .lock_owned()
-        .await;
-    reconcile::reconcile_pending_revocations_on_execution(
-        &router.execution,
+    let external = &router.execution.external;
+    let _agent_guard = external.agent_lock(&project, &agent_id)?.lock_owned().await;
+    let revoked = revoke_live_seat(
+        &crate::runtime::store::Store::for_execution(&router.execution),
+        external,
         &router.context.owner,
-        &project,
-        &agent_id,
+        (&project, &agent_id),
+        reason,
         deadline,
     )
     .await?;
-    let active_opt = read_active_external_session(router, &project, &agent_id, deadline).await?;
-    let active = match active_opt {
-        Some(active) => active,
+    let revoked = match revoked {
+        Some(revoked) => revoked,
         None => {
-            if let Some((session_id, lease_generation)) = router
-                .execution
-                .external
+            let (session_id, lease_generation) = external
                 .take_settled_revocation(&project, &agent_id)?
-            {
-                return Ok(ExternalRevokeOutput {
-                    project_id: project,
-                    agent_id,
-                    session_id,
-                    lease_generation,
-                    revoked: true,
-                });
+                .ok_or_else(|| {
+                    SeError::invalid("external seat", "an active external seat for this agent")
+                })?;
+            RevokedSeat {
+                session_id,
+                lease_generation,
+                observer_warning: None,
             }
-            return Err(SeError::invalid(
-                "external seat",
-                "an active external seat for this agent",
-            ));
         }
     };
-
-    let revoke_identity = router.execution.external.ensure_revoke_identity(
-        &project,
-        &agent_id,
-        &active.session_id,
-        true,
-    )?;
-    let observer_warning = commit::commit_revocation(
-        router,
-        commit::Revocation {
-            project: &project,
-            session_id: &active.session_id,
-            session_rev: active.session_rev,
-            cred: active.cred,
-            reason,
-            identity: revoke_identity,
-            deadline,
-        },
-    )
-    .await?;
-
-    let _ = router
-        .execution
-        .external
-        .take_settled_revocation(&project, &agent_id)?;
-
-    let removed = router.execution.external.settle_pending_revocation(
-        &router.execution.pending_writes,
-        &project,
-        &agent_id,
-        &active.session_id,
-        false,
-    )?;
-    if let Some(warn) = observer_warning {
-        return Err(warn);
+    // The seat is revoked either way: helpers that would not stop yet go back
+    // to the registry, already due, and the sweep it asks for stops them.
+    if let Some(custody) = router.execution.custody.get()
+        && let Err(failure) = custody
+            .external_seat_revoked(&project, &agent_id, deadline)
+            .await
+    {
+        diagnostic!("Helpers of revoked external agent {agent_id}: {failure}");
+        external.mark_orphan_now(&project, &agent_id)?;
     }
-    let lease_generation = removed
-        .as_ref()
-        .map(|lease| lease.lease_generation)
-        .or(active.lease_generation);
-
+    if let Some(warning) = revoked.observer_warning {
+        return Err(warning);
+    }
     Ok(ExternalRevokeOutput {
         project_id: project,
         agent_id,
-        session_id: active.session_id,
-        lease_generation,
+        session_id: revoked.session_id,
+        lease_generation: revoked.lease_generation,
         revoked: true,
     })
 }

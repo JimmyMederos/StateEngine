@@ -749,6 +749,9 @@ version = 1
 allow = ["droid"]
 "#;
     let cfg: ConfigFile = toml::from_str(raw)?;
-    assert!(cfg.delegation.is_allowed(Provider::Acp, "default"));
+    assert!(
+        cfg.delegation
+            .is_allowed(Provider::Acp, Some("droid"), "default")
+    );
     Ok(())
 }

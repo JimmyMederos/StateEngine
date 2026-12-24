@@ -273,6 +273,61 @@ fn status_of(
         }
     }
 }
+/// A row that says only what a remote read proves about its agent.
+fn remote_row(
+    (agent, name): (AgentId, &str),
+    pending: u64,
+    provider: se_types::Provider,
+    profile: &se_store::Profile,
+    session: se_core::ops::SessionView,
+) -> AgentRow {
+    AgentRow {
+        provider_settings: profile.provider_settings.clone(),
+        harness: None,
+        provider_activity: None,
+        context: (provider != se_types::Provider::Grapt).then(|| Read::Unknown {
+            what: "Token usage is not reported for an agent on another machine".into(),
+        }),
+        id: agent,
+        name: name.to_owned(),
+        role: None,
+        provider,
+        model: None,
+        profile: String::new(),
+        session,
+        conversation: ConversationView {
+            id: None,
+            state: "unverified".into(),
+        },
+        resume: ResumeCommand {
+            ready: false,
+            mode: "unavailable".into(),
+            reason: None,
+            command: None,
+            argv: None,
+        },
+        unread: Some(pending),
+        last_activity_at: None,
+        state: None,
+        working_note: None,
+        last_reply: None,
+        background: None,
+        // Remote watch/list rows expose status and pending count, not Grapt bindings.
+        grapt_binding: None,
+        grapt_runtime: None,
+        external_seat: None,
+        acp_runtime: None,
+        codex_login: None,
+        harness_policy_notice: None,
+        ephemeral: false,
+        idle_ttl_seconds: None,
+        retired: false,
+        created_by: None,
+        creator_session_id: None,
+        pending_approvals: Vec::new(),
+        resume_after: None,
+    }
+}
 fn observe(
     facts: TargetFacts,
     deadline: Instant,
@@ -309,50 +364,13 @@ fn observe(
         }
         _ => None,
     };
-    let mut row = AgentRow {
-        provider_settings: profile.provider_settings.clone(),
-        harness: None,
-        provider_activity: None,
-        context: (provider != se_types::Provider::Grapt).then(|| Read::Unknown {
-            what: "Token usage is not reported for an agent on another machine".into(),
-        }),
-        id: facts.target.agent.clone(),
-        name: name.clone(),
-        role: None,
+    let mut row = remote_row(
+        (facts.target.agent.clone(), &name),
+        facts.pending,
         provider,
-        model: None,
-        profile: String::new(),
+        &profile,
         session,
-        conversation: ConversationView {
-            id: None,
-            state: "unverified".into(),
-        },
-        resume: ResumeCommand {
-            ready: false,
-            mode: "unavailable".into(),
-            reason: None,
-            command: None,
-            argv: None,
-        },
-        unread: Some(facts.pending),
-        last_activity_at: None,
-        state: None,
-        working_note: None,
-        last_reply: None,
-        background: None,
-        // Remote watch/list rows expose status and pending count, not Grapt bindings.
-        grapt_binding: None,
-        grapt_runtime: None,
-        external_seat: None,
-        acp_runtime: None,
-        codex_login: None,
-        harness_policy_notice: None,
-        ephemeral: false,
-        retired: false,
-        created_by: None,
-        pending_approvals: Vec::new(),
-        resume_after: None,
-    };
+    );
     let recorded_session = match &facts.session {
         Read::Present { value } => Some(value),
         _ => None,

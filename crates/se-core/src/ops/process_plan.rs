@@ -90,6 +90,8 @@ fn refuse_retired_or_expired(
         return Err(retired_agent_refusal("agent.launch"));
     }
     let lifetime = match &ephemeral {
+        // Counts idle time only, so the host's sweep decides it, not this age.
+        Some(spec) if spec.idle_ttl => None,
         Some(spec) => {
             Some(delegation_ttl.map_or(spec.ttl_seconds, |limit| spec.ttl_seconds.min(limit)))
         }
@@ -729,6 +731,7 @@ mod delegation_tests {
             Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 60,
+                idle_ttl: false,
                 worktree: None,
             }),
         ] {
@@ -736,6 +739,7 @@ mod delegation_tests {
         }
         config.delegation.allow.push(DelegationAllowEntry {
             provider: Provider::Claude,
+            harness: None,
             profile: "default".into(),
         });
         crate::ops::agent::require_delegated_profile(&config, &profile, false)?;
@@ -744,6 +748,7 @@ mod delegation_tests {
             Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 60,
+                idle_ttl: false,
                 worktree: None,
             }),
         ] {

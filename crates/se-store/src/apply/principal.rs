@@ -38,9 +38,7 @@ pub(super) fn register(
         if !matches!(kind, PrincipalKind::Agent) || x.pk.is_none() {
             return Err(invalid("ephemeral registration requires a project agent"));
         }
-        if spec.ttl_seconds == 0 || spec.ttl_seconds > 86_400 {
-            return Err(invalid("ephemeral ttl_seconds must be within 1..=86400"));
-        }
+        crate::delegation::check_lifetime(spec, header.actor == Actor::Human(owner.clone()))?;
         if let Some(worktree) = &spec.worktree {
             check_worktree(worktree)?;
         }

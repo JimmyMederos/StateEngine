@@ -268,10 +268,13 @@ async fn measured_with(
     let recipients = super::mail::recipients(&batch);
     let revocations = super::mail::revocations(&batch);
     let custody = context.custody.get().cloned();
-    let ephemeral_ttl = batch
-        .delegated
-        .filter(|policy| policy.launch_profile.is_none())
-        .map(|policy| Duration::from_secs(policy.ttl_seconds.into()));
+    let ephemeral_ttl = batch.events.iter().find_map(|event| match &event.body {
+        se_store::EventBody::PrincipalRegistered {
+            ephemeral: Some(spec),
+            ..
+        } => Some(Duration::from_secs(spec.ttl_seconds.into())),
+        _ => None,
+    });
     let mail_waits = Arc::clone(&context.mail_waits);
     let writer = context.writer.clone();
     let submit_deadline = deadline.clone();

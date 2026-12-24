@@ -107,10 +107,18 @@ pub struct AgentRow {
     pub external_seat: Option<ExternalSeatView>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    /// Set for a temporary external agent: how many idle seconds, with no
+    /// live session, pass before StateEngine retires it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retired: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    /// The managed or external session that created this agent; absent when
+    /// the Owner did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_session_id: Option<SessionId>,
     /// Live tool approval requests currently paused awaiting Owner action.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_approvals: Vec<super::PendingApprovalView>,

@@ -83,6 +83,10 @@ pub struct ProcessOptions {
     /// forced stop. `None` keeps the production default; an explicit value is
     /// capped by the stop budget at the staging site.
     pub stop_grace_ms: Option<u32>,
+    /// How long a dropped external seat may take to reconnect before the
+    /// temporary helpers below it stop. `None` keeps the production default;
+    /// independent judges shorten it at spawn.
+    pub parent_grace_ms: Option<u32>,
 }
 impl ProcessOptions {
     /// Section 30's default native custody budget, independent of stored sessions.
@@ -95,6 +99,10 @@ impl ProcessOptions {
     pub const DEFAULT_STOP_GRACE_MS: u32 = 5_000;
     /// Upper bound for an explicitly injected graceful-stop window.
     pub const MAX_STOP_GRACE_MS: u32 = 3_600_000;
+    /// Default reconnect grace of a dropped external seat with helpers.
+    pub const DEFAULT_PARENT_GRACE_MS: u32 = 60_000;
+    /// Upper bound for an explicitly injected reconnect grace.
+    pub const MAX_PARENT_GRACE_MS: u32 = 3_600_000;
 }
 pub struct ProcessConfiguration {
     pub home: PathBuf,
@@ -106,6 +114,7 @@ pub struct ProcessConfiguration {
     pub maximum_sessions: u32,
     pub restore_deadline_ms: u64,
     pub stop_grace_ms: Option<u32>,
+    pub parent_grace_ms: Option<u32>,
 }
 type AgentLaunchLocks = std::sync::Mutex<
     std::collections::BTreeMap<
@@ -194,6 +203,7 @@ impl LaunchCoordinator {
     ) -> Result<(Arc<Self>, Reconciliation)> {
         host_runtime.bind_loopback()?;
         let coordinator = Self::open(host_runtime, requested, deadline).await?;
+        coordinator.watch_external_seats()?;
         host_runtime.install_prepared_request_proofs(coordinator.prepared_request_proofs())?;
         host_runtime.install_custody(
             Arc::new(coordinator.clone()),
@@ -384,6 +394,7 @@ impl LaunchCoordinator {
             maximum_sessions: requested.maximum_sessions,
             restore_deadline_ms: requested.restore_deadline_ms,
             stop_grace_ms: requested.stop_grace_ms,
+            parent_grace_ms: requested.parent_grace_ms,
         })
     }
     /// Open the native process arena and read the live runtime identity.

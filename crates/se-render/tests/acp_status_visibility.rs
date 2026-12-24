@@ -90,6 +90,8 @@ fn acp_row(
         grapt_runtime: None,
         external_seat: None,
         ephemeral: false,
+        idle_ttl_seconds: None,
+        creator_session_id: None,
         retired: false,
         created_by: None,
         pending_approvals: Vec::new(),

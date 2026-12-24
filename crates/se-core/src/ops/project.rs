@@ -656,6 +656,9 @@ pub fn initial_agent_op(input: &super::ProjectInit) -> Result<super::AnyOp> {
         profile: input.requested_profile().map(str::to_owned),
         idempotency_key: phase_key(&input.idempotency_key, "agent")?,
         external: input.external,
+        temporary: false,
+        idle_ttl_seconds: None,
+        can_create: false,
     }))
 }
 

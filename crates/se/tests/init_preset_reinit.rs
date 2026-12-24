@@ -556,15 +556,17 @@ fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_
     let after_locked = fs::read_to_string(&cfg_path)?;
     let parsed_locked: se_config::config_policy::ConfigFile = toml::from_str(&after_locked)?;
     assert!(
-        parsed_locked
-            .delegation
-            .is_allowed(se_config::config_policy::Provider::Claude, "locked"),
+        parsed_locked.delegation.is_allowed(
+            se_config::config_policy::Provider::Claude,
+            None,
+            "locked"
+        ),
         "shorthand allow = [\"claude\"] must resolve to locked after preset update:\n{after_locked}"
     );
     assert!(
         parsed_locked
             .delegation
-            .require_remote_allowed(se_config::config_policy::Provider::Claude, "locked")
+            .require_remote_allowed(se_config::config_policy::Provider::Claude, None, "locked")
             .is_ok(),
         "shorthand remote_allow = [\"claude\"] must resolve to locked:\n{after_locked}"
     );
@@ -713,10 +715,12 @@ fn plain_reinit_backfills_missing_builtin_profiles_without_changing_defaults() -
     assert!(
         after
             .delegation
-            .is_allowed(se_config::config_policy::Provider::Claude, "default")
-            && !after
-                .delegation
-                .is_allowed(se_config::config_policy::Provider::Claude, "full"),
+            .is_allowed(se_config::config_policy::Provider::Claude, None, "default")
+            && !after.delegation.is_allowed(
+                se_config::config_policy::Provider::Claude,
+                None,
+                "full"
+            ),
         "plain re-init must not widen delegation shorthand to full"
     );
     run_se_ok(

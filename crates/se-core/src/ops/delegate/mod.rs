@@ -11,9 +11,7 @@ pub use completion::{
     completion_notice_batch,
 };
 pub use proof::{DelegateWorktreeReport, WorktreeChanges, WorktreeFile, WorktreeOutcome};
-pub(crate) use start::{
-    RemoteRequest, Requester, plan_worker, principal_is_ephemeral, require_delegate_authority,
-};
+pub(crate) use start::{RemoteRequest, Requester, plan_worker, require_delegate_authority};
 pub use start::{
     committed_worker, create_ephemeral_batch, enforce_active_child_cap, plan_start,
     require_worktree_profile,
@@ -212,6 +210,10 @@ pub struct RemoteDelegation {
 pub struct DelegateCancel {
     /// Temporary agent ID or name to stop and terminally retire.
     pub agent: String,
+    /// Refuse unless exactly this session created the agent, so a caller that
+    /// lost its seat never cancels work a later session started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_creator_session_id: Option<SessionId>,
     pub idempotency_key: IdempotencyKey,
 }
 
@@ -238,6 +240,8 @@ pub struct DelegateCancelPlan {
     pub project: ProjectId,
     pub agent: Named<AgentId>,
     pub already_retired: bool,
+    /// A temporary external agent, whose live seat must be revoked first.
+    pub external: bool,
     pub final_session: Option<SessionId>,
     pub idempotency_key: IdempotencyKey,
 }

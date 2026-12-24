@@ -398,6 +398,7 @@ mod served {
             maximum_sessions: 2,
             restore_deadline_ms: ProcessOptions::DEFAULT_RESTORE_DEADLINE_MS,
             stop_grace_ms: None,
+            parent_grace_ms: None,
         };
         let (_coordinator, reconciliation) =
             LaunchCoordinator::install(&mut host, options, &bound()?).await?;

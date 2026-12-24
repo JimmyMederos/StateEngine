@@ -142,6 +142,9 @@ fn receipt_case(family: &str) -> Check {
             profile: None,
             idempotency_key: key.clone(),
             external: false,
+            temporary: false,
+            idle_ttl_seconds: None,
+            can_create: false,
         }),
         "config" => AnyOp::ConfigSet(ConfigSet {
             key: format!("agent.{}.can-create", f.a),

@@ -38,6 +38,7 @@ fn seed_worker_session(
             ephemeral: Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 3_600,
+                idle_ttl: false,
                 worktree: None,
             }),
             expected: Expected::Absent,

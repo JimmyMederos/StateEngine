@@ -138,7 +138,7 @@ impl LaunchCoordinator {
             }
             Err(error) => Err(error),
         };
-        self.settle_delegate(reply, newly_created, &plan, &agent, &admission, deadline)
+        self.settle_delegate(reply, newly_created, &plan, &agent, deadline)
             .await
     }
 }

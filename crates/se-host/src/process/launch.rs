@@ -371,6 +371,8 @@ impl LaunchCoordinator {
             self.grapt.register(&plan.session, prepared, &images)?;
             self.grapt_input_intent(&request.identity, deadline).await?;
         }
+        self.require_calling_seat(&plan.agent.id, &work.admission, deadline)
+            .await?;
         let (io, identity, runtime, owner) = (
             self.io.clone(),
             request.identity.clone(),

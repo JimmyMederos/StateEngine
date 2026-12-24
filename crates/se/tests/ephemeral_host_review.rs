@@ -91,6 +91,7 @@ fn inject_temporary_agent() -> Check {
                 ephemeral: Some(EphemeralSpec {
                     one_shot: false,
                     ttl_seconds,
+                    idle_ttl: false,
                     worktree: None,
                 }),
                 expected: Expected::Absent,

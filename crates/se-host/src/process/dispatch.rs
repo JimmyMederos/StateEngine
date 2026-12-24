@@ -29,6 +29,15 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         self.arm_ephemeral_ttl(ttl);
     }
 
+    fn external_seat_revoked<'a>(
+        &'a self,
+        project: &'a se_types::ProjectId,
+        agent: &'a se_types::AgentId,
+        deadline: &'a Deadline,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(self.stop_external_helpers(project, agent, deadline))
+    }
+
     fn prepares_status(&self) -> bool {
         true
     }

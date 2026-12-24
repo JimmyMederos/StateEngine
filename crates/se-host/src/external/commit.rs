@@ -543,43 +543,40 @@ pub(crate) async fn commit_revocation_on_execution(
     commit_revocation_on_store(&store, owner, revocation).await
 }
 
-pub(crate) fn find_active_external_session(
-    phase: se_store::ReadPhase,
-    project: &ProjectId,
+pub(crate) async fn active_external_session_on_store(
+    store: &crate::runtime::store::Store,
     owner: &se_types::HumanId,
-    generation: u64,
-    agent_id: &AgentId,
+    project: &ProjectId,
+    agent: &AgentId,
+    deadline: &Deadline,
 ) -> Result<Option<ActiveExternalSession>> {
-    let mut snap = owner_snapshot(phase, project, owner, generation)?;
-    let res = (|| {
-        let target = se_core::scope::require_present(
-            snap.control_target(agent_id.clone())
-                .map_err(|e| store_error(&e))?,
-            "external revoke target",
-            "Verify the agent exists in this project.",
-        )?;
-        for session_rec in &target.sessions {
-            let orig = session_rec
-                .original
-                .as_deref()
-                .unwrap_or(&session_rec.current);
-            let is_external = matches!(
-                orig.body,
-                EventBody::SessionPrepared {
-                    surface: Some(SessionSurface::External),
-                    ..
-                }
-            );
-            if !is_external {
-                continue;
+    let target = agent.clone();
+    let found = owner_read(store, owner, project, deadline, |snap| {
+        snap.control_target(target)
+    })
+    .await?;
+    let target = se_core::scope::require_present(
+        found,
+        "external revoke target",
+        "Verify the agent exists in this project.",
+    )?;
+    for session_rec in &target.sessions {
+        let orig = session_rec
+            .original
+            .as_deref()
+            .unwrap_or(&session_rec.current);
+        let is_external = matches!(
+            orig.body,
+            EventBody::SessionPrepared {
+                surface: Some(SessionSurface::External),
+                ..
             }
-            if let Some(live) = live_external_session(session_rec)? {
-                return Ok(Some(live));
-            }
+        );
+        if is_external && let Some(live) = live_external_session(session_rec)? {
+            return Ok(Some(live));
         }
-        Ok(None)
-    })();
-    crate::runtime::executor::close_read(res, snap.close())
+    }
+    Ok(None)
 }
 
 /// One project's records as its Owner reads them.

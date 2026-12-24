@@ -28,6 +28,7 @@ fn seat(f: &Fixture, id: &AgentId, by: Option<&AgentId>, ttl: Option<u32>) -> Ev
         ephemeral: ttl.map(|ttl_seconds| EphemeralSpec {
             one_shot: false,
             ttl_seconds,
+            idle_ttl: false,
             worktree: None,
         }),
         expected: Expected::Absent,
@@ -266,6 +267,64 @@ fn the_opt_in_never_admits_a_bypassed_delegated_child() -> Check {
         });
         refused(&client, batch, operation)?;
     }
+    drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
+    Ok(())
+}
+
+/// Protects: a temporary external agent the Owner made captain launches saved
+/// seats in the writer as a saved captain does, without a create grant, and
+/// stops being able to once it is retired.
+#[test]
+fn a_temporary_external_captain_launches_saved_seats_until_it_retires() -> Check {
+    let f = Fixture::new()?;
+    let (host, lease) = host(&f)?;
+    let writer = host.start_writer(options(256)?, lease)?;
+    let client = writer.client();
+    let [desk, owned, later] = [agent()?, agent()?, agent()?];
+    let mut external = seat(&f, &desk, None, Some(600));
+    if let EventBody::PrincipalRegistered {
+        ephemeral: Some(spec),
+        ..
+    } = &mut external
+    {
+        spec.idle_ttl = true;
+    }
+    wait(client.submit(f.batch(
+        f.owner_project(),
+        Some(request("external-captain-setup")?),
+        vec![
+            external,
+            seat(&f, &owned, None, None),
+            seat(&f, &later, None, None),
+            workspace_profile(&desk),
+            workspace_profile(&f.b),
+            bypass(&owned, false),
+            workspace_profile(&later),
+            captain(&f, Some(&desk), Expected::Absent),
+        ],
+    )?)?)??;
+    for (target, opt_in) in [(&f.b, false), (&owned, true)] {
+        let (_, batch) = reservation(&f, &desk, target, opt_in)?;
+        wait(client.submit(batch)?)??;
+    }
+    wait(client.submit(f.batch(
+        f.owner_project(),
+        Some(request("external-captain-retired")?),
+        vec![EventBody::AgentRetired {
+            agent: desk.clone(),
+            reason: RetirementReason::Cancelled,
+            final_session: None,
+        }],
+    )?)?)??;
+    let (_, batch) = reservation(&f, &desk, &later, false)?;
+    let error = wait(client.submit(batch)?)?
+        .err()
+        .ok_or("a retired captain launched a saved seat")?;
+    assert_eq!(
+        error.code,
+        StoreErrorCode::CreatorControlRefused,
+        "{error:?}"
+    );
     drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
     Ok(())
 }

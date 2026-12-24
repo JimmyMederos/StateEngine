@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "project.init_options", "agent.external_config", "session.preconditions"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow"]
 }
 ```
 
@@ -184,6 +184,11 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"project.init_options"`: `project.init` resolves built-in harness names (`"claude"`, `"codex"`, `"acp"`) identically to `se init`, and accepts additive optional fields `profile` (per-agent permission profile without mutating home `[providers.*].profile` defaults), `external` (marks the initial agent eligible for owner-approved external seats), and `no_provider_mcp` (skips provider MCP setup in `se init`).
     - `"agent.external_config"`: `config.set` and `config.get` accept `agent.<AGENT>.external` (`"true"` / `"false"`, Owner-only).
     - `"session.preconditions"`: Optimistic-concurrency preconditions are enforced on `agent.stop` (`expected_session_id`), `agent.launch` (`expected_harness`, `expected_model`, `expected_profile`), and external `session_activity` and `mail_wait` (`session_id`), refusing mismatches with `code = "state-conflict"`.
+    - `"agent.temporary_external"`: `agent.create` accepts `temporary`, `idle_ttl_seconds` and `can_create`, and `delegate.cancel` retires a temporary external agent (see [Temporary external agents](#temporary-external-agents-agenttemporary_external)).
+    - `"external.parent_cascade"`: The temporary helpers of an external agent stop when its seat ends for good (see [Helpers of an external seat](#helpers-of-an-external-seat-externalparent_cascade)).
+    - `"session.provenance"`: Agents and events name the session that made them, `delegate.cancel` accepts `expected_creator_session_id`, and a caller whose session ended starts nothing (see [Session provenance](#session-provenance-sessionprovenance)).
+    - `"mcp.msg_wait"`: The long-poll exchange carries `message.wait`, so `stateengine_msg_wait` works for a seat connected through `se mcp --stdio`. The `se` binary that runs the bridge must have this too.
+    - `"delegation.harness_allow"`: Delegation allowlists take named ACP harnesses, and `config.get` tells an unset list from an empty one (see [Delegation allowlists](#delegation-allowlists-delegationharness_allow)).
 
 ---
 
@@ -495,5 +500,60 @@ Check for `"session.preconditions"` before sending any of the optional precondit
   - `expected_profile`: matches the exact saved `profile.named_profile`.
 - **External `session_activity` and `mail_wait` (`session_id: SessionId | null`):**
   - Enforced as described under Section 4 above: `owner_proof` callers pinning a missing or ended lease receive `state-conflict`, while `external_session` credential callers whose lease ended receive `capability-invalid` (credential admission runs first).
+
+### Temporary external agents (`agent.temporary_external`)
+
+Check for `"agent.temporary_external"` before sending these `agent.create` fields; older hosts refuse them as unknown. All three are optional and Owner-only: an agent caller gets `code = "owner-required"`.
+
+- `temporary` *(`bool`, default `false`)*: the agent is retired once it has been idle for its lifetime. It requires `external: true`; without it the call refuses with `usage-invalid-value`. Use `delegate.start` for a temporary agent that StateEngine runs itself.
+- `idle_ttl_seconds` *(`u64`, `1..=2592000`, default `86400`)*: the idle lifetime. Refused with `usage-invalid-value` when `temporary` is not `true`.
+- `can_create` *(`bool`, default `false`)*: grants `agent.<ID>.can-create` in the same transaction that creates the agent. It also works without `temporary`.
+
+The receipt and every agent row carry `idle_ttl_seconds` for such an agent and omit it for all others. The same idempotency key returns the same agent.
+
+- **Lifetime:** only time without a live session counts. It starts when the agent is created and again each time a session of it ends, using times recorded in the store, so a host restart does not reset or shorten it. A session that was live when its host crashed is recorded as ended when the next host starts. The host never retires an agent while a session of it is live, however long that is.
+- **Delegation:** the agent is the root of its own tree, like a permanent agent. It does not count against anyone's `max_active_per_parent`, and its helpers start at depth 1.
+- **Control:** until it is retired, the agent controls other agents the way a permanent agent does: those it created, while it holds its `can-create` grant, and every permanent agent in the project if the Owner makes it the captain. No captain controls it.
+- **Retiring it by hand:** the Owner's `delegate.cancel` revokes its live seat, stops its helpers, and retires it. `stopped_lifecycle` is `true` when a seat or a process was ended. Every agent caller is refused, the captain and the agent itself included.
+- **Afterwards:** a retired agent is left out of `agent.list` unless `include_temp` is `true`. Its history stays, and so does its name: a new agent with that name refuses with `agent-name-conflict`.
+- `config.set agent.<AGENT>.external false` refuses for a temporary external agent; cancel it instead.
+
+### Helpers of an external seat (`external.parent_cascade`)
+
+When an external agent's seat ends, the temporary helpers below it stop too, at every level. They retire with the reason `parent_ended`, as they do under an agent that StateEngine runs.
+
+- **At once** when the Owner revokes the seat, or when the agent is cancelled or expires. The reply to `external.revoke` and `delegate.cancel` comes after the helpers have stopped. If one does not stop in time, `external.revoke` still succeeds and the host keeps trying; `delegate.cancel` fails and leaves the agent unretired, so repeat it.
+- **After 60 seconds** when the seat's connection drops or its lease expires, and 60 seconds after the next start when its host crashed. A new seat of the same agent within that time keeps the helpers running.
+
+A normal host shutdown stops every managed agent itself, so it starts no such wait.
+
+### Session provenance (`session.provenance`)
+
+- `creator_session_id` *(`SessionId`, omitted when absent)* names the managed or external session that did it. It appears on `agent.list` and `agent.show` rows beside `created_by`, and in the payload of `principal.registered`, `message.sent` and `message.work_sent` events. It is absent when the Owner acted without a session. Events stored by older hosts show it as well, because the session was already part of each event's record.
+- `delegate.cancel` takes `expected_creator_session_id` *(optional `SessionId | null`)*. The call refuses with `state-conflict`, and stops nothing, unless the temporary agent was created by exactly that session. An agent without a creating session never matches. The creating session never changes, so a repeated cancel gets the same answer.
+- `delegate.start`, `agent.create` and `agent.launch` of another agent refuse with `state-conflict` when the calling session ended after the call was admitted. The host checks this in the transaction that creates or reserves the agent and once more just before the process starts. An agent that was already created is retired again. A call that arrives after the seat ended refuses with `capability-invalid`, as every call does.
+
+### Delegation allowlists (`delegation.harness_allow`)
+
+`delegation.allow` and `delegation.remote_allow` take entries of the form `NAME` or `NAME:PROFILE`.
+
+| `NAME` | Allows |
+|---|---|
+| `claude`, `codex` or another built-in provider | that provider |
+| `acp` | every ACP harness |
+| a configured or catalog ACP harness, such as `opencode` | only that harness |
+
+Without `PROFILE`, the entry uses the profile that provider or harness is configured with. An unknown harness or profile refuses with `configuration-invalid` and writes nothing. In `config.toml`, a table entry may carry `harness` beside `provider = "acp"`.
+
+The same check runs for `agent.create`, `agent.launch` and `delegate.start` against `allow`, and for remote launches against `remote_allow`. An ACP agent saved without a harness name runs the `[acp]` command and matches only an `acp` entry. So does ACP work that an agent delegates to another machine, because the destination picks its own harness.
+
+`config.get` returns the list as `NAME:PROFILE` strings and tells two empty states apart:
+
+```json
+{ "schema": "se.config-value/v1", "key": "delegation.allow", "value": { "state": "absent", "checked": "not set in the effective configuration" } }
+{ "schema": "se.config-value/v1", "key": "delegation.allow", "value": { "state": "present", "value": [] } }
+```
+
+`absent` means the key is not in `config.toml`. `present` with `[]` means the Owner allowed nothing on purpose. Both refuse every delegation. Setting `none` writes `allow = []`: `changed` is `true` when the key was absent or held entries, and `false` when it was already `[]`.
 
 See [docs/OPS.md](OPS.md) for the complete operation inventory and [docs/USING.md](USING.md) for external seat workflows (`se agent add <name> --external`, `se external approve`, `se msg wait`).
