@@ -55,11 +55,10 @@ pub(crate) struct RefScanSpec<'a> {
 }
 
 impl RefScanSpec<'_> {
-    /// Whether a line declares the target, or like `package com.app.notes`
-    /// the place of its own file.
+    /// Whether a line declares the target, or only names its own package.
     pub fn declares(&self, place: (i64, u32), code: &str) -> bool {
-        let package = self.profile != TargetProfile::File;
-        self.declarations.contains(&place) || package && code.trim_start().starts_with("package ")
+        let file = self.profile == TargetProfile::File;
+        self.declarations.contains(&place) || !file && names_package(code)
     }
 }
 
@@ -192,6 +191,31 @@ fn scan_declared_file(
             true
         },
     )
+}
+
+/// Whether a line only names a package: `package a.notes` uses no field
+/// `notes`. Swift opens declarations with the same word.
+fn names_package(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    matches!(words.next(), Some("package" | "namespace"))
+        && words.next().is_some_and(|name| !name.contains(['(', '=']))
+        && words.next().is_none()
+}
+
+/// Where a line says `name`; a `member`'s not in a package's name, as in an
+/// import of `a.notes.B`. C# also opens statements with `using`.
+pub(crate) fn said_at(line: &str, name: &str, member: bool) -> Vec<(usize, usize)> {
+    let mut spots = find_words(line, name, true);
+    let first = line.split_whitespace().next();
+    if member && matches!(first, Some("import" | "using" | "from" | "use")) {
+        let path = line.find(['(', '=', ';']).unwrap_or(line.len());
+        let part = |end| line.get(end..path).unwrap_or_default();
+        spots.retain(|(_, end)| !part(*end).starts_with(['.', ':', '/', '\\']));
+    }
+    if member && names_package(line) {
+        spots.clear();
+    }
+    spots
 }
 
 /// Where the first of the names stands in a line. Masked code keeps every

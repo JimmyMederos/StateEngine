@@ -48,6 +48,15 @@ pub const CACHE_TAG: &str = "CACHEDIR.TAG";
 const CACHE_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 pub const PYTHON_ENVIRONMENT: &str = "pyvenv.cfg";
 
+/// Named classes Git reads inside `[...]`, spelled out for the matcher.
+const CLASSES: [(&str, &str); 5] = [
+    ("[:alpha:]", "a-zA-Z"),
+    ("[:digit:]", "0-9"),
+    ("[:alnum:]", "a-zA-Z0-9"),
+    ("[:lower:]", "a-z"),
+    ("[:upper:]", "A-Z"),
+];
+
 /// Why a name is not in the index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Why {
@@ -69,6 +78,8 @@ pub enum Why {
     RulesTooLarge,
     /// An untracked dependency or build folder.
     BuildOutput,
+    /// Another worktree of the same repository, which has its own index.
+    Worktree,
     AtlasIgnored,
     GitIgnored,
 }
@@ -84,7 +95,11 @@ impl Patterns {
         let mut builder = GitignoreBuilder::new(base);
         let mut invalid = 0;
         for line in lines {
-            if builder.add_line(None, line).is_err() {
+            let mut line = line.to_owned();
+            for (class, spelled) in CLASSES {
+                line = line.replace(class, spelled);
+            }
+            if builder.add_line(None, &line).is_err() {
                 invalid += 1;
             }
         }
@@ -103,6 +118,8 @@ impl Patterns {
         };
         let text = String::from_utf8_lossy(bytes);
         let lines = text.strip_prefix('\u{feff}').unwrap_or(&text).lines();
+        // A lone `!` keeps nothing for Git, but everything for the matcher.
+        let lines = lines.filter(|line| line.trim_end() != "!");
         let (built, invalid) = Self::build(base, lines);
         notes.invalid_lines += invalid;
         built
@@ -172,7 +189,15 @@ impl Level {
         verdict: Verdict,
         near: &Neighbours<'_>,
     ) -> Result<(std::result::Result<Self, Why>, RuleNotes)> {
-        let repository = (path.is_empty() || (near.inside)(".git"))
+        let starts = (near.inside)(".git");
+        let absolute = root.physical_root().join(path);
+        if starts
+            && home(above).is_some_and(|(_, home)| home.repeats(&absolute))
+            && atlas_said(above, &absolute, true) != Some(false)
+        {
+            return Ok((Err(Why::Worktree), RuleNotes::default()));
+        }
+        let repository = (path.is_empty() || starts)
             .then(|| (near.repository)())
             .flatten();
         let mut notes = repository

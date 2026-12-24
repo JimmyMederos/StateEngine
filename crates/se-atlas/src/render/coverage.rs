@@ -135,6 +135,7 @@ fn heading(why: CoverageGap) -> &'static str {
         CoverageGap::Link => "links, found by path, not followed",
         CoverageGap::Missing => "tracked by Git, not in the folder",
         CoverageGap::Submodule => "submodules not checked out",
+        CoverageGap::Worktree => "other worktrees of this repository, each with its own index",
         CoverageGap::PrivateIgnored => "private and ignored by Git, never opened",
         CoverageGap::BuildOutput => "untracked dependency or build output",
         CoverageGap::GitIgnored => "ignored by Git",

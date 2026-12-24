@@ -22,7 +22,13 @@ const TAIL: usize = 96;
 /// changed names they leave out.
 pub(super) fn names(scope: &DiffScope, max: usize, surface: Surface) -> String {
     let mut out = String::new();
-    let (open, done): (Vec<_>, Vec<_>) = scope.names.iter().partition(unfinished);
+    let (mut open, done): (Vec<_>, Vec<_>) = scope.names.iter().partition(unfinished);
+    // A test nobody names again is no news.
+    let done = done
+        .into_iter()
+        .filter(|name| !is_test_path(name.path.as_str()));
+    let (said, done): (Vec<_>, Vec<_>) = done.partition(|name| !name.near.is_empty());
+    open.extend(said);
     let room = max.saturating_sub(TAIL);
     let mut hidden = 0;
     for name in open {
@@ -32,11 +38,6 @@ pub(super) fn names(scope: &DiffScope, max: usize, surface: Surface) -> String {
             Some(_) | None => hidden += 1,
         }
     }
-    // A test nobody names again is no news.
-    let done: Vec<_> = done
-        .into_iter()
-        .filter(|name| !is_test_path(name.path.as_str()))
-        .collect();
     for (what, items) in finished(&done) {
         let line = format!("{what}: {}\n", items.join(", "));
         if out.len() + line.len() <= room {
@@ -91,7 +92,7 @@ fn end(name: &ChangedName) -> String {
         NameChange::Renamed { .. } => ("renamed", "no uses of the old name left"),
         NameChange::Removed => ("removed", "no uses found"),
         NameChange::Moved { .. } if name.others.lines > 0 => {
-            ("moved", "not every import could be judged")
+            ("moved", "the name also stands on other lines")
         }
         NameChange::Moved { .. } => ("moved", "every import found follows"),
     };
@@ -113,7 +114,7 @@ fn importers(name: &ChangedName) -> Option<String> {
     (!files.is_empty()).then(|| format!("the old file is still imported by {files}{more}"))
 }
 
-/// `old`, with what it became and what else is called the same.
+/// `old`, with what it became.
 fn outcome(name: &ChangedName) -> String {
     let mut out = title(name);
     match &name.change {
@@ -125,8 +126,9 @@ fn outcome(name: &ChangedName) -> String {
         }
         NameChange::Removed => {}
     }
-    if let Some(unlisted) = unlisted(name) {
-        let _ = write!(out, " [{unlisted}]");
+    if name.others.lines > 0 {
+        let UseTotal { lines, files } = name.others;
+        let _ = write!(out, " [{}]", count(lines.into(), files.into(), false));
     }
     out
 }
@@ -147,8 +149,7 @@ fn title(name: &ChangedName) -> String {
 /// even its heading fits.
 fn block(name: &ChangedName, room: usize) -> Option<String> {
     let mut out = heading(name);
-    let notes = [unlisted(name), importers(name)].into_iter().flatten();
-    let note: String = notes.map(|text| format!("  [{text}]\n")).collect();
+    let note = importers(name).map_or(String::new(), |text| format!("  [{text}]\n"));
     let unread = if name.complete {
         ""
     } else {
@@ -158,26 +159,31 @@ fn block(name: &ChangedName, room: usize) -> Option<String> {
     if out.len() + kept > room {
         return None;
     }
-    let rows: Vec<(bool, Row<'_>)> = name
-        .uses
-        .iter()
-        .map(|one| (one.place == UsePlace::Code, use_row(one)))
-        .collect();
     let of = |code: bool| -> Vec<Row<'_>> {
-        rows.iter()
-            .filter(|(is_code, _)| *is_code == code)
-            .map(|(_, row)| *row)
+        let uses = name.uses.iter();
+        uses.filter(|one| (one.place == UsePlace::Code) == code)
+            .map(use_row)
             .collect()
     };
-    for (code, total) in [(true, name.code), (false, name.text)] {
+    let used = match name.change {
+        NameChange::Moved { .. } => "still imported from the old place in",
+        NameChange::Removed | NameChange::Renamed { .. } => "still used in",
+    };
+    let named = "still named in comments, strings, docs or config in";
+    let stands = match (&name.change, name.uses.is_empty()) {
+        (NameChange::Moved { .. }, _) => "the name also stands on",
+        (_, true) => "the old name still stands on",
+        (_, false) => "the old name also stands on",
+    };
+    let near = name.near.iter().map(use_row).collect();
+    for (what, total, rows) in [
+        (used, name.code, of(true)),
+        (named, name.text, of(false)),
+        (stands, name.others, near),
+    ] {
         if total.lines == 0 {
             continue;
         }
-        let what = match (&name.change, code) {
-            (NameChange::Moved { .. }, true) => "still imported from the old place in",
-            (NameChange::Removed | NameChange::Renamed { .. }, true) => "still used in",
-            (_, false) => "still named in comments, strings, docs or config in",
-        };
         let more = !name.complete;
         let total_text = count(total.lines.into(), total.files.into(), more);
         let line = format!("{what} {total_text}\n");
@@ -193,9 +199,9 @@ fn block(name: &ChangedName, room: usize) -> Option<String> {
             room: left.saturating_sub(line.len()) * 3 / 4,
             places: left.saturating_sub(line.len()) / 4,
         };
-        let listed = list(&mut out, &of(code), limits).lines();
+        let listed = list(&mut out, &rows, limits).lines();
         let rest = (total.lines as usize).saturating_sub(listed);
-        if rest > 0 {
+        if rest > 0 && what != stands {
             let _ = writeln!(out, "  +{rest} more lines not shown");
         }
     }
@@ -219,17 +225,6 @@ fn heading(name: &ChangedName) -> String {
             format!("moved: {old} from {path} to {}:{line}\n", path_name(at))
         }
     }
-}
-
-/// The lines that say the name for something else.
-fn unlisted(name: &ChangedName) -> Option<String> {
-    let UseTotal { lines, files } = name.others;
-    let said = count(lines.into(), files.into(), false);
-    let what = match name.change {
-        NameChange::Moved { .. } => "may still take the old",
-        NameChange::Renamed { .. } | NameChange::Removed => "use another",
-    };
-    (lines > 0).then(|| format!("{said} {what} {}", short(&name.name)))
 }
 
 fn use_row(one: &NameUse) -> Row<'_> {

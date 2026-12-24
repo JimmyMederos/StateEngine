@@ -117,6 +117,7 @@ fn gap(why: Why) -> CoverageGap {
         Why::TooDeep => CoverageGap::TooDeep,
         Why::RulesTooLarge => CoverageGap::RulesTooLarge,
         Why::BuildOutput => CoverageGap::BuildOutput,
+        Why::Worktree => CoverageGap::Worktree,
         Why::AtlasIgnored => CoverageGap::AtlasIgnored,
         Why::GitIgnored => CoverageGap::GitIgnored,
     }
