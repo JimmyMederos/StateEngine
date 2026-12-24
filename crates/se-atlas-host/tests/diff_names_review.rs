@@ -59,14 +59,19 @@ const USER: &str = concat!(
 );
 
 fn live(label: &str) -> Outcome<LiveRoot> {
-    let repo = TempDir::new(&format!("{label}-repo"))?;
-    for (path, text) in [
+    let files = [
         ("Cargo.toml", "[package]\nname = \"example\"\n"),
         ("src/lib.rs", "pub mod guard;\npub mod user;\n"),
         ("src/guard.rs", GUARD),
         ("src/user.rs", USER),
         ("docs/guide.md", "`exact_host` compares the Host header.\n"),
-    ] {
+    ];
+    live_with(label, &files)
+}
+
+fn live_with(label: &str, files: &[(&str, &str)]) -> Outcome<LiveRoot> {
+    let repo = TempDir::new(&format!("{label}-repo"))?;
+    for (path, text) in files {
         repo.write(path, text)?;
     }
     git(repo.path(), &["init", "-q"])?;
@@ -309,5 +314,88 @@ fn renamed_enum_values_and_fields_list_what_still_says_the_old_name() -> TestRes
     assert_eq!(used("omitted_rows"), [("src/user.rs", 8)], "{text}");
     assert!(text.contains("RetentionGap → "), "{text}");
     assert!(text.contains("omitted_rows → "), "{text}");
+    live.stop(STOP_TIMEOUT)
+}
+
+/// Whoever imports a default export calls it what they like, so no line need
+/// say its name; the files that take it are named instead.
+#[test]
+fn a_default_export_taken_out_of_a_file_that_stays_names_who_imports_it() -> TestResult {
+    let kept = "export const size = 1;\n";
+    let card = format!("{kept}export default function Card() {{\n  return size;\n}}\n");
+    let tile = format!("{kept}export default {{ wide: true }};\n");
+    let lone = format!("{kept}export default function Lone() {{\n  return size * 2;\n}}\n");
+    let named = format!(
+        "{kept}function Panel() {{\n  return size + 3;\n}}\nexport {{\n  Panel as default,\n}};\n"
+    );
+    let mut live = live_with(
+        "names-default",
+        &[
+            ("ui/deck.tsx", card.as_str()),
+            ("ui/wall.ts", tile.as_str()),
+            ("ui/solo.tsx", lone.as_str()),
+            ("ui/side.tsx", named.as_str()),
+            (
+                "ui/a.tsx",
+                "import MyCard from \"./deck\";\nexport const a = MyCard();\n",
+            ),
+            (
+                "ui/index.ts",
+                "export { default as Shown } from \"./deck\";\n",
+            ),
+            (
+                "ui/late.ts",
+                "export const late = () => import(\"./deck\");\n",
+            ),
+            ("ui/old.js", "use(require(\"./deck\"));\n"),
+            (
+                "ui/sized.ts",
+                "import { size } from \"./deck\";\nexport const s = size;\n",
+            ),
+            (
+                "ui/b.ts",
+                "import options from \"./wall\";\nexport const b = options.wide;\n",
+            ),
+            (
+                "ui/c.ts",
+                "import { size } from \"./solo\";\nexport const c = size;\n",
+            ),
+            (
+                "ui/d.ts",
+                "import Side from \"./side\";\nexport const d = Side();\n",
+            ),
+        ],
+    )?;
+    for path in ["ui/deck.tsx", "ui/wall.ts", "ui/solo.tsx", "ui/side.tsx"] {
+        live.repo.write(path, kept)?;
+    }
+    let (_, text) = after_edit(&live)?;
+    let still = "removed, but the old file is still imported by";
+    for told in [
+        format!("{still} ui/a.tsx, ui/index.ts, ui/late.ts, ui/old.js: Card (ui/deck.tsx)\n"),
+        "[the old file is still imported by ui/b.ts]\n".to_owned(),
+        format!("{still} ui/d.ts: Panel (ui/side.tsx)\n"),
+        // Its other name is all that is imported.
+        "removed, no uses left: Lone (ui/solo.tsx)\n".to_owned(),
+    ] {
+        assert!(text.contains(&told), "{told}{text}");
+    }
+
+    // What it became is still its default, so every import of it holds.
+    live.repo
+        .write("ui/deck.tsx", &card.replace("Card", "Tag"))?;
+    live.repo.write(
+        "ui/wall.ts",
+        &format!("{kept}export {{ default }} from \"./wide\";\n"),
+    )?;
+    live.repo
+        .write("ui/wide.ts", "export default { wide: true };\n")?;
+    let (_, text) = after_edit(&live)?;
+    assert!(
+        text.contains("renamed, no uses of the old name left: Card → Tag (ui/deck.tsx)"),
+        "{text}"
+    );
+    // `default::wide` moved along; the default itself is not lost.
+    assert!(!text.contains(": default "), "{text}");
     live.stop(STOP_TIMEOUT)
 }

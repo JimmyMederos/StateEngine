@@ -8,7 +8,7 @@ use super::{
 };
 use crate::index::{
     Result, decode,
-    extract::{Extracted, Grammar, Symbol, SymbolKind, find_words, flags, is_module_source},
+    extract::{Extracted, Grammar, Symbol, SymbolKind, find_words, flags, is_module_source, lex},
     store::Reader,
 };
 use std::{
@@ -46,6 +46,8 @@ pub struct NameDelta {
     pub container: Option<String>,
     /// Its header lets no code outside its own module name it.
     pub private: bool,
+    /// Its file had a default export and has none any more.
+    pub default: bool,
     pub change: Change,
 }
 
@@ -130,6 +132,7 @@ fn changed_among(
     kind_of: &mut KindOf<'_>,
 ) -> (Vec<NameDelta>, bool) {
     let (mut out, mut gone, mut fresh) = (Vec::new(), Vec::new(), Vec::new());
+    let mut lost = HashSet::new();
     for file in files.iter().filter(|file| is_module_source(file.path)) {
         let mut side = |text: Option<&[u8]>, outlines: &HashMap<&str, Extracted>| match text {
             Some(text) => declared(file.path, text, outlines.get(file.path)?, kind_of),
@@ -137,17 +140,26 @@ fn changed_among(
             None => Some(Vec::new()),
         };
         // A side that cannot be outlined whole says nothing about its names.
-        let (Some(base), Some(current)) = (
+        let (Some(mut base), Some(current)) = (
             side(file.base, &outlines.base),
             side(file.current, &outlines.current),
         ) else {
             continue;
         };
+        let kept = gives_default(file.path, file.current);
+        if !kept && gives_default(file.path, file.base) {
+            lost.insert(file.path);
+        }
+        // Whatever it is now, what is imported as the default is still there.
+        base.retain(|one| !kept || one.name != "default" || one.container.is_some());
         split(base, current, &mut gone, &mut fresh);
     }
     let more = gone.len() > MAX_GONE;
     gone.truncate(MAX_GONE);
     pair(gone, fresh, &mut out);
+    for (_, delta) in &mut out {
+        delta.default = lost.contains(delta.path.as_str());
+    }
     let order: HashMap<&str, usize> = files
         .iter()
         .enumerate()
@@ -228,6 +240,7 @@ fn pair(gone: Vec<Declared<'_>>, fresh: Vec<Declared<'_>>, out: &mut Vec<(u32, N
             kind: old.kind,
             container: old.container.clone(),
             private: old.private,
+            default: false,
             change,
         };
         out.push((old.line, delta));
@@ -331,6 +344,19 @@ fn declared<'a>(
     Some(out)
 }
 
+/// Whether a side of a JavaScript file exports a default, in any spelling.
+fn gives_default(path: &str, side: Option<&[u8]>) -> bool {
+    let grammar = Grammar::detect(path);
+    let js = matches!(grammar.base(), Grammar::JavaScript | Grammar::TypeScript);
+    let text = side.filter(|_| js).and_then(decode::text);
+    let code = lex::mask_for(grammar, &text.unwrap_or_default());
+    let parts: Vec<&str> = code.split("default").map(str::trim).collect();
+    parts.windows(2).any(|pair| {
+        let listed = [" as", "{", ","].iter().any(|end| pair[0].ends_with(end));
+        pair[0].ends_with("export") || listed && pair[1].starts_with([',', '}'])
+    })
+}
+
 /// Whether a declaration that stands on its own is closed to other modules:
 /// in Rust without `pub`, in a JavaScript module without an `export` of it.
 /// Where a language does not say so on the declaration, it is open.
@@ -352,7 +378,7 @@ fn private(path: &str, text: &str, symbol: &Symbol, header: &str) -> bool {
     match Grammar::detect(path) {
         Grammar::Rust => true,
         Grammar::JavaScript | Grammar::TypeScript if !path.ends_with(".d.ts") => {
-            let exports = |line: &str| line.contains("export");
+            let exports = |line: &str| line.contains("export") || line.contains(" as default");
             text.lines()
                 .any(|line| exports(line) || line.starts_with("import "))
                 && !text
