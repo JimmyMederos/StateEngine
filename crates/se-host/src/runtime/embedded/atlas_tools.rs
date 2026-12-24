@@ -74,6 +74,8 @@ impl EmbeddedHost {
         let scope = binding::session_scope(session)?;
         let checked = scope.clone();
         let revision = session.binding_revision;
+        let asked_in = &scope.admission.scope;
+        crate::atlas_queries::settle(&owner, &operation, asked_in, None, deadline.at()).await;
         let blocking = &router.execution.blocking;
         let turn = long_read::turn(blocking, operation.is_long_read(), &deadline).await?;
         let (_waiting, turn) = turn.unzip();
