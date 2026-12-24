@@ -5,7 +5,7 @@ use se_harness::{
     CallContext, HostFuture, ProviderIo, ProviderIoPlatform, ProviderStream, ProviderTransport,
     SessionIdentity, StreamRead, StreamWrite,
     acp::{Connection, PermissionPolicy, Session, WorkspaceAccess},
-    harness::binding::ApprovalDecision,
+    harness::binding::{ApprovalAnswer, ApprovalDecision},
 };
 use se_types::{Generation, Result};
 use serde_json::{Value, json};
@@ -284,8 +284,11 @@ async fn assert_parked_and_denied(
     f.session
         .resolve_approval(
             &pending[0].harness_request_id,
-            ApprovalDecision::Deny,
-            None,
+            ApprovalAnswer {
+                decision: ApprovalDecision::Deny,
+                option_id: None,
+                reason: None,
+            },
             cx()?,
         )
         .await?;
@@ -811,8 +814,11 @@ async fn assert_parked_exact_summary_and_denied(
     f.session
         .resolve_approval(
             &pending[0].harness_request_id,
-            ApprovalDecision::Deny,
-            None,
+            ApprovalAnswer {
+                decision: ApprovalDecision::Deny,
+                option_id: None,
+                reason: None,
+            },
             cx()?,
         )
         .await?;

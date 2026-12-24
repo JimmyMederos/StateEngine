@@ -708,11 +708,11 @@ impl AdapterBinding for Arc<Binding> {
     fn resolve_approval<'a>(
         &'a self,
         harness_request_id: &'a str,
-        decision: crate::harness::binding::ApprovalDecision,
-        _reason: Option<&'a str>,
+        answer: crate::harness::binding::ApprovalAnswer<'a>,
         cx: CallContext,
     ) -> HostFuture<'a, ()> {
         Box::pin(async move {
+            let (decision, _) = answer.plain()?;
             let deadline = tokio::time::Instant::now() + cx.timeout;
             let mut sender = tokio::time::timeout_at(deadline, self.sender.lock())
                 .await

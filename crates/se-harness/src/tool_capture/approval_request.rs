@@ -2,18 +2,21 @@
 //! credentials replaced, terminal controls escaped and a byte bound that
 //! reports whatever it cuts.
 use super::{
-    coverage, redact, summary,
+    coverage,
+    redact::{self, Invocation},
+    summary,
     workspace_targets::{is_base_dir_key, matches_any_norm},
 };
-use se_core::ops::{RedactedToolRequest, RequestOmission};
-use serde_json::{Map, Value};
-use std::{io, sync::Arc};
+use se_core::ops::{ApprovalOption, OmissionReason, RedactedToolRequest, RequestOmission};
+use serde_json::{Map, Value, json};
+use std::{collections::BTreeSet, io, sync::Arc};
 
 /// Serialized size limit of one approval's request.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Nesting kept inside a request, so the whole reply stays under the wire's own depth limit.
 const MAX_DEPTH: usize = 32;
 const MAX_OMISSIONS: usize = 32;
+const MAX_REDACTED_PATHS: usize = 32;
 const MAX_POINTER_BYTES: usize = 256;
 const SMALLEST_CAP: usize = 64;
 const MARK: &str = "[REDACTED]";
@@ -44,6 +47,17 @@ pub(crate) struct Asked<'a> {
     pub(crate) flagged: &'a [String],
     /// Pointer to a value the harness itself could not send.
     pub(crate) unsent: Option<&'static str>,
+    pub(crate) call: CallNotes<'a>,
+}
+
+/// What only a harness that updates its calls and offers answers has to add.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CallNotes<'a> {
+    pub(crate) options: &'a [ApprovalOption],
+    /// Pointers to fields that an earlier update for the same call contradicts.
+    pub(crate) disputed: &'a [&'static str],
+    /// Pointers to fields that only such an update filled.
+    pub(crate) borrowed: &'a [&'static str],
 }
 
 impl Asked<'_> {
@@ -63,7 +77,7 @@ impl Asked<'_> {
     pub(crate) fn present(&self, text: String, summary_complete: bool) -> ApprovalSummary {
         ApprovalSummary {
             text,
-            complete: summary_complete && self.unsent.is_none(),
+            complete: summary_complete && self.gaps().is_empty(),
             request: Arc::new(self.request()),
         }
     }
@@ -71,21 +85,53 @@ impl Asked<'_> {
     fn request(&self) -> RedactedToolRequest {
         let mut scrub = Scrub::default();
         let mut full = scrub.fields(self.tool);
-        if let Some(cwd) = named_folder(self.tool) {
-            full.insert("cwd".into(), Value::String(scrub.text(cwd)));
+        for (field, text) in [
+            ("cwd", named_folder(self.tool)),
+            ("policy_reason", self.policy_reason),
+        ] {
+            if let Some(text) = text {
+                full.insert(field.into(), scrub.under(field, |scrub| scrub.text(text)));
+            }
         }
-        if let Some(reason) = self.policy_reason {
-            full.insert("policy_reason".into(), Value::String(scrub.text(reason)));
+        let targets = scrub.list("prioritized_targets", self.flagged, |scrub, path| {
+            scrub.text(path)
+        });
+        let options = scrub.list("options", self.call.options, |scrub, option| {
+            json!({
+                "id": scrub.under("id", |scrub| scrub.label(&option.id)),
+                "name": scrub.under("name", |scrub| scrub.label(&option.name)),
+                "kind": option.kind,
+            })
+        });
+        for (field, items) in [("prioritized_targets", targets), ("options", options)] {
+            if !items.is_empty() {
+                full.insert(field.into(), Value::Array(items));
+            }
         }
-        let targets: Vec<Value> = self
-            .flagged
+        let marks = RedactedToolRequest {
+            redacted: !scrub.paths.is_empty(),
+            redacted_paths: scrub.paths.into_iter().collect(),
+            terminal_escaped: scrub.escaped,
+            from_earlier_update: self.call.borrowed.iter().map(|at| (*at).into()).collect(),
+            ..RedactedToolRequest::default()
+        };
+        bound(&Value::Object(full), &self.gaps(), &marks)
+    }
+
+    /// What makes the request incomplete before anything is cut to fit.
+    fn gaps(&self) -> Vec<RequestOmission> {
+        let gap = |field: &str, reason| RequestOmission {
+            field: field.into(),
+            bytes: None,
+            reason,
+        };
+        let disputed = self.call.disputed;
+        let unsent = self.unsent.filter(|field| !disputed.contains(field));
+        disputed
             .iter()
-            .map(|path| Value::String(scrub.text(path)))
-            .collect();
-        if !targets.is_empty() {
-            full.insert("prioritized_targets".into(), Value::Array(targets));
-        }
-        bound(&Value::Object(full), self.unsent, &scrub)
+            .map(|field| gap(field, Some(OmissionReason::EarlierUpdateDiffers)))
+            .chain(unsent.map(|field| gap(field, None)))
+            .collect()
     }
 }
 
@@ -100,26 +146,98 @@ fn named_folder(tool: &Value) -> Option<&str> {
         .find_map(|(_, value)| value.as_str().filter(|path| !path.trim().is_empty()))
 }
 
-#[derive(Default)]
 struct Scrub {
-    redacted: bool,
     escaped: bool,
+    /// Pointer to the value being read, in the request as the Owner gets it.
+    at: String,
+    /// Where something was replaced, no deeper than `depth`.
+    paths: BTreeSet<String>,
+    depth: usize,
+}
+
+impl Default for Scrub {
+    fn default() -> Self {
+        Self {
+            escaped: false,
+            at: String::new(),
+            paths: BTreeSet::new(),
+            depth: usize::MAX,
+        }
+    }
 }
 
 impl Scrub {
-    fn text(&mut self, raw: &str) -> String {
-        let clean = redact::scrub_text(raw);
-        self.redacted |= clean != raw;
-        let shown = se_types::terminal::text(&clean);
-        self.escaped |= shown != clean;
-        shown.into_owned()
+    fn under<T>(&mut self, name: &str, read: impl FnOnce(&mut Self) -> T) -> T {
+        let parent = self.at.len();
+        self.at.push('/');
+        self.at.push_str(&pointer_part(name));
+        let out = read(self);
+        self.at.truncate(parent);
+        out
     }
 
-    fn key(&mut self, raw: &str) -> String {
-        let clean = self.text(raw);
+    /// Record that something here was replaced. Too many places are named by
+    /// their parents, so none goes unmentioned.
+    fn mark(&mut self) {
+        self.paths.insert(ancestor(&self.at, self.depth).to_owned());
+        while self.paths.len() > MAX_REDACTED_PATHS && self.depth > 1 {
+            let deepest = self
+                .paths
+                .iter()
+                .map(|path| path.matches('/').count())
+                .max();
+            self.depth = deepest.unwrap_or(1).saturating_sub(1).max(1);
+            let paths = std::mem::take(&mut self.paths);
+            let shorter = paths
+                .iter()
+                .map(|path| ancestor(path, self.depth).to_owned());
+            self.paths = shorter.collect();
+        }
+    }
+
+    fn text(&mut self, raw: &str) -> Value {
+        self.argument_text(raw, &Invocation::default())
+    }
+
+    /// Text that continues the command in `run`.
+    fn argument_text(&mut self, raw: &str, run: &Invocation) -> Value {
+        let clean = redact::scrub_text_within(raw, run);
+        if clean != raw {
+            self.mark();
+        }
+        let shown = se_types::terminal::text(&clean);
+        self.escaped |= shown != clean;
+        Value::String(shown.into_owned())
+    }
+
+    /// A name on one line, and whether part of it was replaced.
+    fn line(&mut self, raw: &str) -> (String, bool) {
+        let clean = redact::scrub_text(raw);
         let shown = se_types::terminal::line(&clean);
         self.escaped |= shown != clean;
-        shown.into_owned()
+        (shown.into_owned(), clean != raw)
+    }
+
+    fn label(&mut self, raw: &str) -> Value {
+        let (shown, replaced) = self.line(raw);
+        if replaced {
+            self.mark();
+        }
+        Value::String(shown)
+    }
+
+    fn list<T>(
+        &mut self,
+        name: &str,
+        items: &[T],
+        mut show: impl FnMut(&mut Self, &T) -> Value,
+    ) -> Vec<Value> {
+        self.under(name, |scrub| {
+            let items = items.iter().enumerate();
+            items
+                .map(|(index, item)| scrub.under(&index.to_string(), |scrub| show(scrub, item)))
+                .collect()
+        })
     }
 
     /// Sort the harness's top-level fields into the typed request fields.
@@ -139,9 +257,12 @@ impl Scrub {
             };
             match field {
                 Some(field) => {
-                    out.insert(field.to_owned(), self.value(value));
+                    let value = self.under(field, |scrub| scrub.value(value));
+                    out.insert(field.to_owned(), value);
                 }
-                None => self.insert(&mut metadata, key, value, false),
+                None => self.under("metadata", |scrub| {
+                    scrub.insert(&mut metadata, key, value, false, &Invocation::default());
+                }),
             }
         }
         if !metadata.is_empty() {
@@ -151,15 +272,29 @@ impl Scrub {
     }
 
     fn value(&mut self, value: &Value) -> Value {
+        self.argument(value, &Invocation::default())
+    }
+
+    /// A value that continues the command in `run`.
+    fn argument(&mut self, value: &Value, run: &Invocation) -> Value {
         match value {
-            Value::String(text) => Value::String(self.text(text)),
-            Value::Array(items) => Value::Array(self.array(items)),
+            Value::String(text) => self.argument_text(text, run),
+            Value::Array(items) => Value::Array(self.array(items, run.clone())),
             Value::Object(fields) => {
                 let named_secret = names_a_secret(fields);
+                let program = summary::raw_command_entry(fields)
+                    .and_then(|(_, command)| command.as_str())
+                    .map(Invocation::after)
+                    .unwrap_or_default();
                 let mut out = Map::new();
                 for (key, field) in fields {
                     let hide = named_secret && matches_any_norm(key, &["value", "values"]);
-                    self.insert(&mut out, key, field, hide);
+                    let run = if matches_any_norm(key, &["args", "arguments", "argv"]) {
+                        program.clone()
+                    } else {
+                        Invocation::default()
+                    };
+                    self.insert(&mut out, key, field, hide, &run);
                 }
                 Value::Object(out)
             }
@@ -167,25 +302,41 @@ impl Scrub {
         }
     }
 
-    /// Argument lists split a flag from its value, so a secret flag hides the next item.
-    fn array(&mut self, items: &[Value]) -> Vec<Value> {
+    /// Argument lists split a flag from its value, so a secret flag hides the
+    /// next item. Each item is one word, whatever characters it holds.
+    fn array(&mut self, items: &[Value], mut run: Invocation) -> Vec<Value> {
         let mut hide = false;
+        let mut show = |scrub: &mut Self, item: &Value| {
+            let hidden = std::mem::take(&mut hide);
+            hide = item.as_str().is_some_and(redact::is_secret_flag);
+            if hidden && !hide {
+                return scrub.hidden(item);
+            }
+            let Value::String(word) = item else {
+                return scrub.value(item);
+            };
+            let Some(secret) = run.read(word) else {
+                return scrub.argument_text(word, &run);
+            };
+            scrub.mark();
+            let flag = word.get(..secret).unwrap_or_default();
+            Value::String(format!("{flag}{MARK}"))
+        };
+        let items = items.iter().enumerate();
         items
-            .iter()
-            .map(|item| {
-                let hidden = std::mem::take(&mut hide);
-                let flag = item.as_str().is_some_and(redact::is_secret_flag);
-                if hidden && !flag {
-                    return self.hidden(item);
-                }
-                hide = flag;
-                self.value(item)
-            })
+            .map(|(index, item)| self.under(&index.to_string(), |scrub| show(scrub, item)))
             .collect()
     }
 
-    fn insert(&mut self, out: &mut Map<String, Value>, key: &str, value: &Value, hide: bool) {
-        let clean = self.key(key);
+    fn insert(
+        &mut self,
+        out: &mut Map<String, Value>,
+        key: &str,
+        value: &Value,
+        hide: bool,
+        run: &Invocation,
+    ) {
+        let (clean, replaced) = self.line(key);
         // Two names can read the same once redacted; neither may replace the other.
         let mut name = clean.clone();
         let mut copy = 2;
@@ -193,11 +344,18 @@ impl Scrub {
             name = format!("{clean} ({copy})");
             copy += 1;
         }
-        let value = if hide || redact::is_sensitive_key(key) {
-            self.hidden(value)
-        } else {
-            self.value(value)
-        };
+        let user = matches!(key, "-u" | "-U" | "--user" | "--proxy-user")
+            && value.as_str().is_some_and(|value| value.contains(':'));
+        let value = self.under(&name, |scrub| {
+            if replaced {
+                scrub.mark();
+            }
+            if hide || user || redact::is_sensitive_key(key) {
+                scrub.hidden(value)
+            } else {
+                scrub.argument(value, run)
+            }
+        });
         out.insert(name, value);
     }
 
@@ -206,11 +364,29 @@ impl Scrub {
             Value::Null | Value::Bool(_) => value.clone(),
             Value::String(text) if text.is_empty() => value.clone(),
             Value::String(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
-                self.redacted = true;
+                self.mark();
                 Value::String(MARK.into())
             }
         }
     }
+}
+
+fn pointer_part(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
+}
+
+/// `path`, or the nearest parent at most `depth` names deep and within the
+/// pointer bound. The first name is always one of the request's own fields.
+fn ancestor(path: &str, depth: usize) -> &str {
+    let mut end = 0;
+    for (nth, name) in path.split('/').skip(1).enumerate() {
+        let next = end + 1 + name.len();
+        if nth > 0 && (nth >= depth || next > MAX_POINTER_BYTES) {
+            break;
+        }
+        end = next;
+    }
+    path.get(..end).unwrap_or(path)
 }
 
 /// `{"name": "API_TOKEN", "value": "..."}`, as environment and header lists spell a secret.
@@ -223,12 +399,16 @@ fn names_a_secret(fields: &Map<String, Value>) -> bool {
 
 /// Fit the request under its byte bound by shortening the longest strings and
 /// lists first, so one huge value never pushes a small one out.
-fn bound(full: &Value, unsent: Option<&'static str>, scrub: &Scrub) -> RedactedToolRequest {
+fn bound(
+    full: &Value,
+    gaps: &[RequestOmission],
+    marks: &RedactedToolRequest,
+) -> RedactedToolRequest {
     let mut cap = usize::MAX;
     while cap >= SMALLEST_CAP {
-        let mut cut = Cut::new(cap, unsent);
+        let mut cut = Cut::new(cap, gaps);
         let kept = cut.value(full, "", 0);
-        let request = typed(kept, cut.finish(), scrub);
+        let request = typed(kept, cut.finish(), marks);
         if encoded_len(&request) <= MAX_REQUEST_BYTES {
             return request;
         }
@@ -240,17 +420,17 @@ fn bound(full: &Value, unsent: Option<&'static str>, scrub: &Scrub) -> RedactedT
     }
     // Wide nested structures can outgrow any per-value cap. Keep the labels
     // and name every field that had to go.
-    let mut cut = Cut::new(SMALLEST_CAP, unsent);
+    let mut cut = Cut::new(SMALLEST_CAP, gaps);
     let mut kept = Map::new();
     for (key, value) in full.as_object().into_iter().flatten() {
         let at = format!("/{key}");
         if value.is_string() {
             kept.insert(key.clone(), cut.value(value, &at, 1));
         } else {
-            cut.omit(&at, Some(encoded_len(value)));
+            cut.omit(&at, encoded_len(value));
         }
     }
-    typed(Value::Object(kept), cut.finish(), scrub)
+    typed(Value::Object(kept), cut.finish(), marks)
 }
 
 struct Cut {
@@ -261,29 +441,25 @@ struct Cut {
 }
 
 impl Cut {
-    fn new(cap: usize, unsent: Option<&'static str>) -> Self {
-        let mut cut = Self {
+    fn new(cap: usize, gaps: &[RequestOmission]) -> Self {
+        Self {
             cap,
             items: (cap / 16).max(16),
-            omitted: Vec::new(),
+            omitted: gaps.to_vec(),
             beyond: None,
-        };
-        if let Some(field) = unsent {
-            cut.omit(field, None);
         }
-        cut
     }
 
-    fn omit(&mut self, at: &str, bytes: Option<usize>) {
-        let bytes = bytes.map(|count| count as u64);
+    fn omit(&mut self, at: &str, bytes: usize) {
+        let bytes = bytes as u64;
         if self.omitted.len() < MAX_OMISSIONS {
             self.omitted.push(RequestOmission {
                 field: se_types::terminal::preview_line(at, MAX_POINTER_BYTES, "..."),
-                bytes,
+                bytes: Some(bytes),
+                reason: None,
             });
         } else {
-            let more = self.beyond.unwrap_or(0);
-            self.beyond = Some(more.saturating_add(bytes.unwrap_or(0)));
+            self.beyond = Some(self.beyond.unwrap_or(0).saturating_add(bytes));
         }
     }
 
@@ -292,6 +468,7 @@ impl Cut {
             self.omitted.push(RequestOmission {
                 field: "*".into(),
                 bytes: Some(bytes),
+                reason: None,
             });
         }
         self.omitted
@@ -305,17 +482,17 @@ impl Cut {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        self.omit(at, Some(text.len() - end));
+        self.omit(at, text.len() - end);
         text.get(..end).unwrap_or_default().to_owned()
     }
 
     fn value(&mut self, value: &Value, at: &str, depth: usize) -> Value {
         if let Some(bytes) = dropped_edit_text(value) {
-            self.omit(at, Some(bytes));
+            self.omit(at, bytes);
             return Value::String(String::new());
         }
         if depth > MAX_DEPTH && (value.is_array() || value.is_object()) {
-            self.omit(at, Some(encoded_len(value)));
+            self.omit(at, encoded_len(value));
             return Value::Null;
         }
         match value {
@@ -327,16 +504,16 @@ impl Cut {
                 }
                 if let Some(rest) = items.get(self.items..).filter(|rest| !rest.is_empty()) {
                     let bytes = rest.iter().map(encoded_len).sum();
-                    self.omit(&format!("{at}/{}..", self.items), Some(bytes));
+                    self.omit(&format!("{at}/{}..", self.items), bytes);
                 }
                 Value::Array(out)
             }
             Value::Object(fields) => {
                 let mut out = Map::new();
                 for (key, field) in fields {
-                    let at = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
+                    let at = format!("{at}/{}", pointer_part(key));
                     if out.len() >= self.items || key.len() > self.cap || out.contains_key(key) {
-                        self.omit(&at, Some(key.len() + encoded_len(field)));
+                        self.omit(&at, key.len() + encoded_len(field));
                         continue;
                     }
                     out.insert(key.clone(), self.value(field, &at, depth + 1));
@@ -357,7 +534,11 @@ fn dropped_edit_text(value: &Value) -> Option<usize> {
     usize::try_from(fields.get("bytes")?.as_u64()?).ok()
 }
 
-fn typed(kept: Value, omitted: Vec<RequestOmission>, scrub: &Scrub) -> RedactedToolRequest {
+fn typed(
+    kept: Value,
+    mut omitted: Vec<RequestOmission>,
+    marks: &RedactedToolRequest,
+) -> RedactedToolRequest {
     let Value::Object(mut kept) = kept else {
         return RedactedToolRequest::default();
     };
@@ -377,6 +558,15 @@ fn typed(kept: Value, omitted: Vec<RequestOmission>, scrub: &Scrub) -> RedactedT
             .collect(),
         _ => Vec::new(),
     };
+    let options = kept.remove("options").map(serde_json::from_value);
+    let options = options.unwrap_or(Ok(Vec::new())).unwrap_or_else(|_| {
+        omitted.push(RequestOmission {
+            field: "/options".into(),
+            bytes: None,
+            reason: None,
+        });
+        Vec::new()
+    });
     let metadata = match kept.remove("metadata") {
         Some(Value::Object(fields)) => fields.into_iter().collect(),
         _ => Default::default(),
@@ -391,10 +581,10 @@ fn typed(kept: Value, omitted: Vec<RequestOmission>, scrub: &Scrub) -> RedactedT
         locations: kept.remove("locations"),
         raw_input: kept.remove("raw_input"),
         content: kept.remove("content"),
+        options,
         metadata,
-        redacted: scrub.redacted,
-        terminal_escaped: scrub.escaped,
         omitted,
+        ..marks.clone()
     }
 }
 

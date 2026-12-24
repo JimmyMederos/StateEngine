@@ -97,6 +97,8 @@ pub struct OwnerDecision<'a> {
     pub target: &'a str,
     pub exact_id: bool,
     pub approve: bool,
+    /// One of the request's offered `options`, by its listed `id`.
+    pub option_id: Option<&'a str>,
     pub reason: Option<&'a str>,
 }
 

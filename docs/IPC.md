@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on"]
 }
 ```
 
@@ -181,6 +181,11 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
       - Every approval carries `grant`.
       - `request.terminal_escaped` tells escaped control characters from the same text sent literally.
       - `tool_approval_decide` accepts `exact_id`.
+    - `"tool_approvals.acp_exact"`: A yes to an ACP request reaches exactly the call the user read, with the answer the user picked (see [Tool approvals](#tool-approvals)). Without it, give ACP requests only a denial:
+      - What a request says about its call is never replaced by an earlier update. When the two differ, the request has `request_complete: false` and `omitted` says why.
+      - An update that changes a waiting call ends its approval: the agent gets `cancelled`, the approval ID is gone and a late decision is refused.
+      - `request.options` lists every answer the agent offers, and `tool_approval_decide` accepts `option_id`. None is picked among several, and a persistent answer is never sent.
+      - `request.redacted_paths` says where something was replaced.
     - `"project.init_options"`: `project.init` resolves built-in harness names (`"claude"`, `"codex"`, `"acp"`) identically to `se init`, and accepts additive optional fields `profile` (per-agent permission profile without mutating home `[providers.*].profile` defaults), `external` (marks the initial agent eligible for owner-approved external seats), and `no_provider_mcp` (skips provider MCP setup in `se init`).
     - `"agent.external_config"`: `config.set` and `config.get` accept `agent.<AGENT>.external` (`"true"` / `"false"`, Owner-only).
     - `"session.preconditions"`: Optimistic-concurrency preconditions are enforced on `agent.stop` (`expected_session_id`), `agent.launch` (`expected_harness`, `expected_model`, `expected_profile`), and external `session_activity` and `mail_wait` (`session_id`), refusing mismatches with `code = "state-conflict"`.
@@ -515,8 +520,13 @@ The output schema is `se.approval-list/v1`:
           "patchText": "*** Begin Patch\n*** Update File: a.rs\n-old\n+new\n*** End Patch",
           "api_token": "[REDACTED]"
         },
+        "options": [
+          { "id": "yes", "name": "Allow once", "kind": "allow_once" },
+          { "id": "no", "name": "Reject", "kind": "reject_once" }
+        ],
         "metadata": { "toolCallId": "call-1" },
-        "redacted": true
+        "redacted": true,
+        "redacted_paths": ["/raw_input/api_token"]
       },
       "request_complete": true,
       "requested_at": "2026-01-01T00:00:00Z",
@@ -536,10 +546,13 @@ The output schema is `se.approval-list/v1`:
   - `policy_reason`: why the saved profile paused the call.
   - `prioritized_targets`: paths the workspace check flagged as outside the workspace or not verifiable. Absent when the policy ran no such check.
   - `raw_input`, `locations`, `content`: the tool's input, file locations and content blocks, with every field, path and line break.
-  - `metadata`: every other field, under its original name. Fields of the permission request beside the tool call are prefixed `request.`.
-  - `redacted`: `true` when a credential-shaped value was replaced by `[REDACTED]`. Field names, flags, headers, URL credentials, query parameters, private keys and known token shapes are checked. No filter can prove arbitrary text free of secrets.
+  - `metadata`: every other field, under its original name. Fields of the permission request beside the tool call are prefixed `request.`, further fields of an option `request.options.<index>.`, and what an earlier update said about a disputed field `earlier.`.
+  - `options`: the answers an ACP agent offers, in its order, each with `id`, `name` and `kind` (`allow_once`, `allow_always`, `reject_once` or `reject_always`). Absent for harnesses that take only a yes or a no. `summary` never shows them.
+  - `from_earlier_update`: JSON pointers to fields that the request itself left empty, such as `/raw_input`. Their values come from the latest update for the same call. Absent when the request said everything itself.
+  - `redacted`: `true` when a credential-shaped value was replaced by `[REDACTED]`. Field names, flags, headers, URL credentials, query parameters, private keys and known token shapes are checked. The value of `-u` or `--user` is replaced only for a program that takes a password there (such as `curl`, `wget`, `mysql` or `docker login`), or when no program is named, and only when it has the form `name:password`. No filter can prove arbitrary text free of secrets.
+  - `redacted_paths`: JSON pointers into `request` to every value or field name that lost something, sorted. Present whenever `redacted` is `true`, so a program can tell a hidden part of the command from a hidden environment value. At most 32 pointers of at most 256 bytes; when they do not fit, a parent stands for everything it holds.
   - `terminal_escaped`: `true` when a value or field name held terminal control, bidirectional or invisible format characters (or a field name held a line break, a tab or a joiner) that were escaped as visible text. Absent otherwise, also when the harness itself sent text such as `\\u{1b}`, which reads the same. It does not change `request_complete`. A program that cannot show the difference should offer only a denial.
-  - `omitted`: what was left out, as `{ "field": "<JSON pointer>", "bytes": n }`. `bytes` is absent when the harness itself did not send the value. A `field` of `*` totals the omissions past the first 32. Absent when nothing was left out.
+  - `omitted`: what was left out, as `{ "field": "<JSON pointer>", "bytes": n }`. `bytes` is absent when the harness itself did not send the value. A `reason` of `earlier_update_differs` means that nothing was cut: the field shows what the request says, but the harness's own earlier update for the same call says something else, kept in `metadata` as `earlier.<field>`. A `field` of `*` totals the omissions past the first 32. Absent when nothing was left out.
 - `request_complete` is `true` only when `request` is present and `omitted` is empty. A redacted value does not make a request incomplete. With `tool_approvals.bound`, `omitted` also names an action the harness left out: `/raw_input/command`, `/raw_input/fileChanges` or `/raw_input/permissions` for Codex, and `/raw_input` (or `/name`, for a tool without a name) for the others. A title or name alone is not an action. Offer only a denial for these.
 - `grant` says what a yes gives and for how long. Hosts without `tool_approvals.bound` omit it.
   - `kind`: `"tool_call"` for the call in `request`, or `"permissions"` for the permissions in `request.raw_input.permissions`.
@@ -562,20 +575,25 @@ The output schema is `se.approval-list/v1`:
     "target": "apr_0123456789abcdef",
     "approve": false,
     "reason": "Use the staging folder",
-    "exact_id": true
+    "exact_id": true,
+    "option_id": "no"
   }
 }
 ```
 
 - `target`: an exact approval ID, or an agent name or ID that has exactly one pending approval. Several matches refuse and list the IDs. Send the exact ID the user saw.
 - `exact_id` *(optional, default `false`)*: `true` accepts only an exact approval ID in `target`. Anything else, an agent name included, is refused with `usage-invalid-value`. Programs should always set it. Send it only to a host that advertises `tool_approvals.bound`; older hosts refuse the unknown field.
+- `option_id` *(optional)*: the `id` of one of the request's `options`, exactly as listed. Send it only to a host that advertises `tool_approvals.acp_exact`; older hosts refuse the unknown field. A refused one answers nothing and leaves the approval open.
+  - With `approve: true` it must name an `allow_once` option, with `approve: false` a `reject_once` one. The persistent kinds are refused, because they also decide later calls.
+  - Without it, a yes needs exactly one `allow_once` option and is refused when there are several. A no sends the only `reject_once` option. When there is none, or several, the agent gets `cancelled`; a `reject_always` is never sent in its place.
+  - Harnesses other than ACP agents offer no options and refuse any `option_id` with `usage-invalid-value`.
 - `project`: `ProjectId | null`. When present, an approval in another project is refused.
 - `approve`: `true` gives exactly what the approval's `grant` states: one `tool_call` `once`, or the requested `permissions` for the `turn`. It never changes the harness's own policy beyond that.
 - `reason`: `String | null`, at most 512 bytes without control characters, recorded with the decision.
 
 The output schema is `se.approval-decide/v1`: `{ "approval": { ... }, "decision": "approved" | "denied" }`. `approval` has the list entry's shape, `grant` included, without `request`.
 
-**One decision per approval:** these requests take no idempotency key. The first decision claims the approval. A second one, while the first is being delivered or after it is settled, is refused with `usage-invalid-value` and never reaches the harness. So is a decision for a request the harness no longer holds exactly as it was shown. After an uncertain reply, list again: an approval that is gone was settled, or its session ended; one still listed can be decided again.
+**One decision per approval:** these requests take no idempotency key. The first decision claims the approval. A second one, while the first is being delivered or after it is settled, is refused with `usage-invalid-value` and never reaches the harness. So is a decision for a request the harness no longer holds exactly as it was shown. With `tool_approvals.acp_exact` that includes an ACP call whose `kind`, `title`, `name`, `rawInput`, `locations` or `content` a later update changed; updates that report only progress, or repeat the same details, change nothing. The turn's history records the cancelled approval. After an uncertain reply, list again: an approval that is gone was settled, or its session ended; one still listed can be decided again.
 
 ### Project initialization options & external agent config
 

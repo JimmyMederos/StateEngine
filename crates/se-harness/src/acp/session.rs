@@ -1,5 +1,6 @@
 //! One retained ACP conversation with a serialized input boundary and an owned
 //! update pump. Replayed history never enters the new-turn capture queue.
+mod approvals;
 mod durability;
 mod events;
 mod mode;

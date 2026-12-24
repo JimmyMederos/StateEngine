@@ -115,6 +115,7 @@ pub(crate) async fn execute(
             target,
             exact_id,
             approve,
+            option_id,
             reason,
         } => {
             let decision = crate::OwnerDecision {
@@ -123,6 +124,7 @@ pub(crate) async fn execute(
                 target: &target,
                 exact_id,
                 approve,
+                option_id: option_id.as_deref(),
                 reason: reason.as_deref(),
             };
             execute_tool_approval_decide(router, decision, deadline).await

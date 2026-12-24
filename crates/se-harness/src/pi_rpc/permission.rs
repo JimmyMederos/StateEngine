@@ -3,7 +3,7 @@
 //! policy evaluation for tool calls forwarded through `pi-guard.mjs`.
 use crate::{
     acp::{
-        PermissionOption, PermissionPolicy, PermissionView, WorkspaceCheck,
+        PermissionPolicy, PermissionView, WorkspaceCheck,
         client::{Client, WorkspaceOutcome},
     },
     harness::binding::PendingApproval,
@@ -12,6 +12,7 @@ use crate::{
         summary, workspace_targets,
     },
 };
+use se_core::ops::{ApprovalOption, ApprovalOptionKind};
 use serde_json::{Map, Value, json};
 
 const PATH_ARRAY_KEYS_NORM: [&str; 4] = ["files", "paths", "locations", "targets"];
@@ -194,15 +195,15 @@ impl PiPermission {
             .and_then(|d| i64::try_from(d.as_micros()).ok())
             .unwrap_or(0);
         let options = vec![
-            PermissionOption {
+            ApprovalOption {
                 id: "allow_once".into(),
                 name: "Allow once".into(),
-                kind: "allow_once".into(),
+                kind: ApprovalOptionKind::AllowOnce,
             },
-            PermissionOption {
+            ApprovalOption {
                 id: "reject_once".into(),
                 name: "Reject once".into(),
-                kind: "reject_once".into(),
+                kind: ApprovalOptionKind::RejectOnce,
             },
         ];
         Self {
@@ -301,6 +302,7 @@ impl PiPermission {
             prioritized: &self.prioritized_targets,
             flagged: &self.prioritized_targets,
             unsent: self.unsent,
+            call: Default::default(),
         }
         .describe(&self.tool)
     }

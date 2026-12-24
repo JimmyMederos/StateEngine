@@ -58,17 +58,28 @@ pub struct RedactedToolRequest {
     pub raw_input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Value>,
+    /// The answers the harness offers; empty for one that takes only a yes or a no.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ApprovalOption>,
     /// Every other field of the request, under its original name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, Value>,
     /// Whether any credential-shaped value was replaced.
     #[serde(default)]
     pub redacted: bool,
+    /// JSON pointers into this request to every value or name with a replaced
+    /// part, sorted. A parent stands for all it holds when they are too many.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redacted_paths: Vec<String>,
     /// Whether any value or name held terminal controls, now escaped as visible
     /// text. The same text sent literally leaves this false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_escaped: bool,
-    /// Everything shortened or left out; empty when the request is complete.
+    /// JSON pointers to the fields the request itself left empty, shown here
+    /// from the harness's latest update for the same call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_earlier_update: Vec<String>,
+    /// Everything shortened, left out or disputed; empty when the request is complete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted: Vec<RequestOmission>,
 }
@@ -80,6 +91,38 @@ pub struct RequestOmission {
     /// Bytes left out; absent when the harness itself did not send the value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// Set when nothing was cut and the field is unreliable for another reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<OmissionReason>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OmissionReason {
+    /// An earlier update for the same call says something else. The request's
+    /// own value is shown; the other one is in `metadata` as `earlier.<field>`.
+    EarlierUpdateDiffers,
+}
+
+/// One answer a harness offers for its request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalOption {
+    /// Names this answer in a decision.
+    pub id: String,
+    pub name: String,
+    pub kind: ApprovalOptionKind,
+}
+
+/// What an offered answer does, and for how long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOptionKind {
+    AllowOnce,
+    /// Also changes what the harness asks about from then on.
+    AllowAlways,
+    RejectOnce,
+    /// Also changes what the harness asks about from then on.
+    RejectAlways,
 }
 
 /// How long a yes lasts.

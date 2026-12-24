@@ -133,7 +133,10 @@ Owner approval via `se approve` / `se deny` under profiles with
 are not OS-confined to the workspace. Only a named bypass profile with
 `approval = "never"`, such as the `full` profile `se init` saves, approves every
 permission request without preset filtering, and even then StateEngine still picks
-only an `"allow once"` option and cancels any request that does not offer one. For Gemini CLI under `default` and `full`, StateEngine sets
+only an `"allow once"` option and cancels any request that does not offer exactly one.
+When an agent offers several `"allow once"` options, StateEngine never picks for you:
+the request waits for the Owner, who names one with `se approve <approval> --option <id>`
+(`se deny` takes `--option` too). For Gemini CLI under `default` and `full`, StateEngine sets
 `GEMINI_CLI_TRUST_WORKSPACE=true` for the Owner-registered project folder so Gemini
 loads its StateEngine MCP server (this also permits repo-local `.gemini/settings.json`;
 Gemini remains unavailable under `locked`). For Antigravity under `default`,

@@ -30,6 +30,7 @@ pub(super) enum ToolApprovalRequest {
         approve: bool,
         reason: Option<String>,
         exact_id: bool,
+        option_id: Option<String>,
     },
 }
 
@@ -191,10 +192,7 @@ impl AdmissionContext {
         match request {
             ToolApprovalRequest::List { project } => {
                 self.require_external_owner(pinned(pin)?, caller, "approval.list")?;
-                let chief_home = match project {
-                    Some(_) => self.coordination_home(pin)?,
-                    None => None,
-                };
+                let chief_home = self.listing_home(pin, project.as_ref())?;
                 Ok(ExternalCall::ToolApprovalList {
                     project,
                     chief_home,
@@ -206,6 +204,7 @@ impl AdmissionContext {
                 approve,
                 reason,
                 exact_id,
+                option_id,
             } => {
                 let op = if approve {
                     "approval.approve"
@@ -223,9 +222,22 @@ impl AdmissionContext {
                     target,
                     exact_id,
                     approve,
+                    option_id,
                     reason,
                 })
             }
+        }
+    }
+
+    /// The coordination home a list of one project also covers.
+    pub(super) fn listing_home(
+        &self,
+        pin: &mut AdmissionPin,
+        project: Option<&ProjectId>,
+    ) -> Result<Option<ProjectId>> {
+        match project {
+            Some(_) => self.coordination_home(pin),
+            None => Ok(None),
         }
     }
 

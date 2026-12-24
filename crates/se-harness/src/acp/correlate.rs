@@ -8,6 +8,87 @@ use crate::tool_capture::{
     workspace_targets::{TargetInspection, inspect_target_paths, inspect_target_paths_chain},
 };
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+/// The fields that say what a call is and does, with the place of each in the
+/// request the Owner reads.
+const CALL_FIELDS: [(&str, &str); 6] = [
+    ("kind", "/kind"),
+    ("title", "/title"),
+    ("name", "/name"),
+    ("rawInput", "/raw_input"),
+    ("locations", "/locations"),
+    ("content", "/content"),
+];
+const META_FIELD: (&str, &str) = ("_meta", "/metadata/_meta");
+/// What a field that is sent empty holds.
+const BLANK: [u8; 32] = [0; 32];
+
+/// What frames said about one call, field by field. Digests keep every value
+/// comparable, also text too long to retain.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CallFacts([Option<[u8; 32]>; CALL_FIELDS.len()]);
+
+impl CallFacts {
+    pub(super) fn of(frame: &Value) -> Self {
+        Self(CALL_FIELDS.map(|(key, _)| match frame.get(key)? {
+            Value::Null => None,
+            value if is_blank(value) => Some(BLANK),
+            Value::String(label) if matches!(key, "kind" | "title" | "name") => {
+                Some(Sha256::digest(label.trim()).into())
+            }
+            value => Some(Sha256::digest(value.to_string()).into()),
+        }))
+    }
+
+    /// Take over what a later frame says. An empty field says nothing new.
+    pub(super) fn learn(&mut self, later: &Self) {
+        for (known, said) in self.0.iter_mut().zip(later.0) {
+            if said.is_some_and(|said| said != BLANK) {
+                *known = said;
+            }
+        }
+    }
+
+    /// Fields where both say something, and not the same.
+    fn disputes(&self, other: &Self) -> Vec<&'static str> {
+        let says = |fact: Option<[u8; 32]>| fact.filter(|fact| *fact != BLANK);
+        self.places(other, |own, other| {
+            says(own).zip(says(other)).is_some_and(|(a, b)| a != b)
+        })
+    }
+
+    /// Fields that `update` sets to anything but what this holds.
+    pub(super) fn changed_by(&self, update: &Self) -> Vec<&'static str> {
+        self.places(update, |held, set| {
+            set.is_some_and(|set| set != held.unwrap_or(BLANK))
+        })
+    }
+
+    fn places(
+        &self,
+        other: &Self,
+        differ: impl Fn(Option<[u8; 32]>, Option<[u8; 32]>) -> bool,
+    ) -> Vec<&'static str> {
+        let pairs = self.0.iter().zip(&other.0).zip(CALL_FIELDS);
+        pairs
+            .filter(|((own, other), _)| differ(**own, **other))
+            .map(|(_, (_, place))| place)
+            .collect()
+    }
+}
+
+/// Empty in the way a frame leaves a field out. `{"command": ""}` is not: it
+/// is what the frame says.
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
 
 /// Unified correlated tool evidence shared by ACP permission policy and
 /// Owner approval/refusal summaries.
@@ -27,6 +108,14 @@ pub(crate) struct CorrelatedTool {
     /// The latest `locations` and `content` from earlier updates that this
     /// request does not repeat. Shown to the Owner; never read by the policy.
     pub(crate) earlier: Map<String, Value>,
+    /// Places in the Owner's request that the request itself left empty.
+    pub(super) borrowed: Vec<&'static str>,
+    /// Places where an earlier update says something else than the request.
+    pub(super) disputed: Vec<&'static str>,
+    /// Those other values, as `earlier.<field>`.
+    disputing: Map<String, Value>,
+    /// Fields whose frames conflict for the policy.
+    conflicts: Vec<&'static str>,
 }
 
 impl CorrelatedTool {
@@ -38,6 +127,32 @@ impl CorrelatedTool {
             has_raw_command_key,
             prior_non_stateengine_mcp: false,
             earlier: Map::new(),
+            borrowed: Vec::new(),
+            disputed: Vec::new(),
+            disputing: Map::new(),
+            conflicts: Vec::new(),
+        }
+    }
+
+    /// Note where the call, as `known` before this request, says something else
+    /// than the request does in `own`. What the request says always stays; the
+    /// other value is kept beside it.
+    pub(super) fn dispute(&mut self, own: &CallFacts, known: &CallFacts, prior_tools: &[Value]) {
+        let disputed = own.disputes(known);
+        let frames = matching_frames(&self.tool, prior_tools);
+        for (key, place) in CALL_FIELDS.into_iter().chain([META_FIELD]) {
+            let shown = self.tool.get(key);
+            let said = frames.iter().rev().filter_map(|frame| frame.get(key));
+            let mut said = said.filter(|value| !is_blank(value));
+            let other = said.clone().find(|value| Some(*value) != shown);
+            if !disputed.contains(&place) && !(self.conflicts.contains(&key) && other.is_some()) {
+                continue;
+            }
+            self.disputed.push(place);
+            if let Some(value) = other.or_else(|| said.next()) {
+                self.disputing
+                    .insert(format!("earlier.{key}"), value.clone());
+            }
         }
     }
 }
@@ -47,21 +162,29 @@ impl CorrelatedTool {
 pub(super) struct SentRequest {
     /// The tool call as sent, kept only when the policy's view shortened it.
     unshortened: Option<Value>,
-    /// Fields of the request itself beyond the tool call and its options.
+    /// Fields of the request itself beyond the tool call and what its options
+    /// are shown with.
     beside_tool: Map<String, Value>,
 }
 
 impl SentRequest {
     pub(super) fn new(params: &Value, sent: &Value, view: &Value) -> Self {
+        let fields = params.as_object().into_iter().flatten();
+        let mut beside_tool: Map<String, Value> = fields
+            .filter(|(key, _)| !matches!(key.as_str(), "sessionId" | "toolCall" | "options"))
+            .map(|(key, value)| (format!("request.{key}"), value.clone()))
+            .collect();
+        let options = params.get("options").and_then(Value::as_array);
+        for (index, option) in options.into_iter().flatten().enumerate() {
+            for (key, value) in option.as_object().into_iter().flatten() {
+                if !matches!(key.as_str(), "optionId" | "name" | "kind") {
+                    beside_tool.insert(format!("request.options.{index}.{key}"), value.clone());
+                }
+            }
+        }
         Self {
             unshortened: (view != sent).then(|| sent.clone()),
-            beside_tool: params
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(key, _)| !matches!(key.as_str(), "sessionId" | "toolCall" | "options"))
-                .map(|(key, value)| (format!("request.{key}"), value.clone()))
-                .collect(),
+            beside_tool,
         }
     }
 
@@ -80,18 +203,20 @@ impl SentRequest {
         };
         let unshortened = self.unshortened.iter().filter_map(Value::as_object);
         for (key, value) in unshortened.flatten() {
-            match (key.as_str(), fields.get_mut(key), value) {
-                ("rawInput", Some(Value::Object(merged)), Value::Object(sent)) => {
-                    merged.extend(sent.clone());
-                }
-                ("rawInput" | "content", _, _) => {
-                    fields.insert(key.clone(), value.clone());
-                }
-                _ => {}
+            if matches!(key.as_str(), "rawInput" | "content") && !is_blank(value) {
+                fields.insert(key.clone(), value.clone());
             }
         }
-        for (key, value) in correlated.earlier.iter().chain(&self.beside_tool) {
+        for (key, value) in &correlated.earlier {
             fields.insert(key.clone(), value.clone());
+        }
+        for (key, value) in correlated.disputing.iter().chain(&self.beside_tool) {
+            // The tool call may use such a name itself, and what it says stays.
+            let mut name = key.clone();
+            while fields.contains_key(&name) {
+                name.push('+');
+            }
+            fields.insert(name, value.clone());
         }
         tool
     }
@@ -124,15 +249,7 @@ pub(crate) fn correlate_tool_call(
     let Some(base) = tool.as_object() else {
         return CorrelatedTool::from_uncorrelated(tool.clone());
     };
-    let matching: Vec<&Map<String, Value>> = exact_tool_call_id(base)
-        .map(|id| {
-            prior_tools
-                .iter()
-                .filter_map(Value::as_object)
-                .filter(|obj| exact_tool_call_id(obj) == Some(id))
-                .collect()
-        })
-        .unwrap_or_default();
+    let matching = matching_frames(tool, prior_tools);
     if matching.is_empty() {
         let mut out = CorrelatedTool::from_uncorrelated(tool.clone());
         let dispatcher_conflict = frame_is_call_mcp(base)
@@ -150,28 +267,59 @@ pub(crate) fn correlate_tool_call(
     let label_conflict = reconcile_labels(&mut merged, base, &matching, own);
     let (meta_conflict, prior_non_stateengine_mcp) =
         reconcile_meta_mcp(&merged, base, &matching, own);
-    let (raw_conflict, has_raw_command_key) = reconcile_raw_input(&mut merged, base, &matching);
-    let earlier = ["locations", "content"]
+    let input = reconcile_raw_input(&mut merged, base, &matching);
+    let earlier: Map<String, Value> = ["locations", "content"]
         .into_iter()
         .filter(|key| lacks(base, key))
-        .filter_map(|key| {
-            let frame = matching.iter().rev().find(|frame| !lacks(frame, key))?;
-            Some((key.to_owned(), frame.get(key)?.clone()))
-        })
+        .filter_map(|key| Some((key.to_owned(), latest(&matching, key)?.clone())))
         .collect();
+    let borrowed = CALL_FIELDS
+        .into_iter()
+        .filter(|(key, _)| lacks(base, key) && !(lacks(&merged, key) && lacks(&earlier, key)))
+        .map(|(_, place)| place)
+        .collect();
+    let conflicts = [
+        (kind_conflict, "kind"),
+        (label_conflict, "title"),
+        (label_conflict, "name"),
+        (meta_conflict, META_FIELD.0),
+        (input.conflict || input.joined, "rawInput"),
+    ];
     CorrelatedTool {
         tool: Value::Object(merged),
-        conflicting_evidence: kind_conflict || label_conflict || meta_conflict || raw_conflict,
-        has_raw_command_key,
+        conflicting_evidence: kind_conflict || label_conflict || meta_conflict || input.conflict,
+        has_raw_command_key: input.has_command,
         prior_non_stateengine_mcp,
         earlier,
+        borrowed,
+        disputed: Vec::new(),
+        disputing: Map::new(),
+        conflicts: conflicts
+            .into_iter()
+            .filter_map(|(conflict, key)| conflict.then_some(key))
+            .collect(),
     }
 }
 
+/// Earlier frames for the same call, oldest first.
+fn matching_frames<'a>(tool: &Value, prior_tools: &'a [Value]) -> Vec<&'a Map<String, Value>> {
+    let Some(id) = tool.as_object().and_then(exact_tool_call_id) else {
+        return Vec::new();
+    };
+    let frames = prior_tools.iter().filter_map(Value::as_object);
+    frames
+        .filter(|frame| exact_tool_call_id(frame) == Some(id))
+        .collect()
+}
+
 fn lacks(frame: &Map<String, Value>, key: &str) -> bool {
-    frame
-        .get(key)
-        .is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
+    frame.get(key).is_none_or(is_blank)
+}
+
+/// The last value any frame gave this field.
+fn latest<'a>(frames: &[&'a Map<String, Value>], key: &str) -> Option<&'a Value> {
+    let mut said = frames.iter().rev().filter_map(|frame| frame.get(key));
+    said.find(|value| !is_blank(value))
 }
 
 /// Return `None` when neither alias is present, `Some(Some(s))` when present
@@ -389,13 +537,23 @@ fn reconcile_meta_mcp(
     (conflict, prior_non_se)
 }
 
+struct ReconciledInput {
+    /// Frames name different targets for the MCP dispatcher.
+    conflict: bool,
+    has_command: bool,
+    /// The shown input joins fields that no single frame sent together.
+    joined: bool,
+}
+
 fn reconcile_raw_input(
     merged: &mut Map<String, Value>,
     base: &Map<String, Value>,
     matching: &[&Map<String, Value>],
-) -> (bool, bool) {
-    for obj in matching.iter().rev() {
-        merge_missing_object(merged, obj, "rawInput");
+) -> ReconciledInput {
+    // Only a request that says nothing itself is described by earlier frames.
+    let silent = lacks(base, "rawInput");
+    if silent && let Some(input) = latest(matching, "rawInput") {
+        merged.insert("rawInput".to_owned(), input.clone());
     }
     let merged_has_cmd = merged
         .get("rawInput")
@@ -407,15 +565,17 @@ fn reconcile_raw_input(
             .and_then(raw_command_entry)
     });
     let has_cmd = merged_has_cmd || prior_cmd_entry.is_some();
-    if !merged_has_cmd && let Some((cmd_key, cmd_val)) = prior_cmd_entry {
-        let raw = merged
-            .entry("rawInput")
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(map) = raw.as_object_mut() {
-            map.insert(cmd_key.to_owned(), cmd_val.clone());
-        }
-    }
     let mut conflict = false;
+    let mut joined = false;
+    // A command that later frames no longer mention stays visible.
+    if silent
+        && !merged_has_cmd
+        && let Some((cmd_key, cmd_val)) = prior_cmd_entry
+        && let Some(input) = merged.get_mut("rawInput").and_then(Value::as_object_mut)
+    {
+        input.insert(cmd_key.to_owned(), cmd_val.clone());
+        joined = true;
+    }
     if frame_is_call_mcp(merged) {
         let mut target: Option<(&str, &str)> = None;
         for obj in std::iter::once(base).chain(matching.iter().copied()) {
@@ -432,19 +592,10 @@ fn reconcile_raw_input(
             }
         }
     }
-    (conflict, has_cmd)
-}
-
-fn merge_missing_object(target: &mut Map<String, Value>, source: &Map<String, Value>, key: &str) {
-    let target_empty = target
-        .get(key)
-        .and_then(Value::as_object)
-        .is_none_or(Map::is_empty);
-    if target_empty
-        && let Some(src) = source.get(key).and_then(Value::as_object)
-        && !src.is_empty()
-    {
-        target.insert(key.to_owned(), Value::Object(src.clone()));
+    ReconciledInput {
+        conflict,
+        has_command: has_cmd,
+        joined,
     }
 }
 

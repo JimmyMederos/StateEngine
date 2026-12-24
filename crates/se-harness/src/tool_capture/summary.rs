@@ -91,7 +91,7 @@ fn parse_command_value(value: &Value) -> Option<String> {
         }
         Value::Array(words) => {
             let words: Vec<&str> = words.iter().map(Value::as_str).collect::<Option<_>>()?;
-            let joined = words.join(" ");
+            let joined = redact::join_arguments(&words);
             let trimmed = joined.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         }
@@ -126,13 +126,11 @@ pub(crate) fn execute_command(tool: &Value) -> Option<String> {
     if let Some(command) = raw_command(tool) {
         return Some(command);
     }
-    let raw_absent_or_empty = match tool.get("rawInput") {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(map)) => map.is_empty(),
-        _ => false,
-    };
-    if !raw_absent_or_empty {
-        return None;
+    match tool.get("rawInput") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) if map.is_empty() => {}
+        // An input that is no object is the command itself, never its title.
+        Some(input) => return parse_command_value(input),
     }
     let title = tool.get("title").and_then(Value::as_str)?.trim();
     let candidate = title

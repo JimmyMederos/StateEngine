@@ -15,6 +15,7 @@ pub(crate) fn run(sub: &clap::ArgMatches, approve: bool) -> io::Result<u8> {
         home: sub.get_one::<String>("home").map(PathBuf::from),
         project: sub.get_one::<String>("project").cloned(),
         act_as: sub.get_one::<String>("as").is_some(),
+        option: sub.get_one::<String>("option").cloned(),
         action: match (approve, sub.get_one::<String>("target").cloned()) {
             (true, None) => ApprovalAction::List,
             (true, Some(target)) => ApprovalAction::Approve(target),
@@ -55,6 +56,7 @@ struct ApprovalOptions {
     home: Option<PathBuf>,
     project: Option<String>,
     act_as: bool,
+    option: Option<String>,
     action: ApprovalAction,
     output: OutputMode,
 }
@@ -64,6 +66,7 @@ fn dispatch(opts: ApprovalOptions, stdout: &mut impl Write) -> Result<()> {
         home,
         project: project_arg,
         act_as,
+        option: option_id,
         action,
         output,
     } = opts;
@@ -96,6 +99,7 @@ fn dispatch(opts: ApprovalOptions, stdout: &mut impl Write) -> Result<()> {
             approve: true,
             reason: None,
             exact_id: false,
+            option_id,
         },
         ApprovalAction::Deny {
             target: Some(target),
@@ -106,6 +110,7 @@ fn dispatch(opts: ApprovalOptions, stdout: &mut impl Write) -> Result<()> {
             approve: false,
             reason,
             exact_id: false,
+            option_id,
         },
         ApprovalAction::Deny { target: None, .. } => {
             return Err(SeError::invalid(

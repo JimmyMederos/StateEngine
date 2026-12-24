@@ -509,8 +509,11 @@ impl LaunchCoordinator {
         let result = binding
             .resolve_approval(
                 &chosen.parked.harness_request_id,
-                decision,
-                answer.reason,
+                crate::harness::binding::ApprovalAnswer {
+                    decision,
+                    option_id: answer.option_id,
+                    reason: answer.reason,
+                },
                 cx,
             )
             .await;

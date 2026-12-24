@@ -106,6 +106,10 @@ pub const CAPABILITY_AGENT_LIST_FILTERS: &str = "agent.list_filters";
 /// agents that outlived a stopped parent, accepts turns with some usage counts missing,
 /// and lets an Owner connect while an agent launch is being recorded.
 pub const CAPABILITY_HOST_ALWAYS_ON: &str = "host.always_on";
+/// An ACP request is shown as sent and says when an earlier update disagrees, an
+/// update that changes a waiting call ends its approval, `request` carries `options`
+/// and `redacted_paths`, and `tool_approval_decide` accepts `option_id`.
+pub const CAPABILITY_TOOL_APPROVALS_ACP_EXACT: &str = "tool_approvals.acp_exact";
 /// The host resolves built-in harness names on `project.init` and accepts per-agent
 /// `profile`, `external`, and `no_provider_mcp`.
 pub const CAPABILITY_PROJECT_INIT_OPTIONS: &str = "project.init_options";
@@ -137,6 +141,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_SESSION_ACTIVITY,
     CAPABILITY_TOOL_APPROVALS,
     CAPABILITY_TOOL_APPROVALS_BOUND,
+    CAPABILITY_TOOL_APPROVALS_ACP_EXACT,
     CAPABILITY_PROJECT_INIT_OPTIONS,
     CAPABILITY_AGENT_EXTERNAL_CONFIG,
     CAPABILITY_SESSION_PRECONDITIONS,

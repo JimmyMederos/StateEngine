@@ -9,6 +9,7 @@ fn decide<'a>(project: Option<&'a ProjectId>, target: &'a str) -> OwnerDecision<
         target,
         exact_id: false,
         approve: true,
+        option_id: None,
         reason: None,
     }
 }

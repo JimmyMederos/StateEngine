@@ -341,7 +341,11 @@ fn assert_capability_advertised(host: &LiveHost) -> Result<(), Box<dyn std::erro
             .any(|cap| cap == se_host::events::EVENTS_SUBSCRIBE_CAPABILITY),
         "expected events.subscribe in ServerHello capabilities: {advertised:?}"
     );
-    for expected in ["tool_approvals", "tool_approvals.bound"] {
+    for expected in [
+        "tool_approvals",
+        "tool_approvals.bound",
+        "tool_approvals.acp_exact",
+    ] {
         assert!(
             advertised.iter().any(|cap| cap == expected),
             "expected {expected} in ServerHello capabilities: {advertised:?}"

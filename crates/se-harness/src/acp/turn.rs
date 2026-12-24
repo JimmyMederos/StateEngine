@@ -1,6 +1,6 @@
 //! A streamed prefix is provisional. Only a terminal prompt response seals it.
 mod payload;
-use super::failure;
+use super::{correlate::CallFacts, failure};
 pub(crate) use payload::is_copilot_ephemeral_notice;
 pub use payload::{
     ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText, TurnItem, TurnNote,
@@ -95,6 +95,8 @@ pub(crate) struct Turn {
     notes: Vec<TurnNote>,
     order: Vec<TurnItem>,
     statuses: BTreeMap<String, String>,
+    /// What the updates of this turn said about each call so far, latest last.
+    calls: BTreeMap<String, CallFacts>,
     permission_tools: BTreeSet<String>,
     refused_tools: BTreeSet<String>,
     /// Tool calls opened as `kind == "edit"`: their later updates may omit the
@@ -169,6 +171,10 @@ impl Turn {
             .filter(|(_, status)| is_terminal_tool_status(status))
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    pub(super) fn known_call(&self, id: &str) -> CallFacts {
+        self.calls.get(id).cloned().unwrap_or_default()
     }
 
     /// A permission request names a tool call before its update arrives; remember
@@ -404,6 +410,8 @@ impl Turn {
                 *original = status.into();
             }
         }
+        let said = CallFacts::of(update);
+        self.calls.entry(id.into()).or_default().learn(&said);
         // An update without its own kind keeps the kind its call opened with;
         // an explicit kind on the update still decides.
         let is_edit = match update.get("kind") {
