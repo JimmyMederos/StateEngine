@@ -231,6 +231,9 @@ pub(super) fn dispatch(
         selections,
         observation_deadline,
     } = req;
+    let AnyOp::ProjectStatus(request) = op else {
+        return Err(SeError::invalid("status operation", "project.status"));
+    };
     // Ask the daemon concurrently with this process's own build. The local
     // build stays authoritative, so status is still honest when the daemon
     // is absent or stale; only the wall time changes, from the sum of the
@@ -250,10 +253,6 @@ pub(super) fn dispatch(
     let defer_git = pending.is_some() && matches!(op, AnyOp::ProjectStatus(input) if !input.fresh);
     #[cfg(not(any(windows, target_os = "macos")))]
     let defer_git = false;
-    let request = match op {
-        AnyOp::ProjectStatus(input) => input.clone(),
-        _ => Default::default(),
-    };
     let result = super::status::observe_snapshot_watched(
         cx,
         &mut snapshot,
@@ -263,7 +262,7 @@ pub(super) fn dispatch(
         super::status::ObserveOptions {
             watched: None,
             defer_git,
-            request,
+            request: request.clone(),
         },
     );
     #[cfg(any(windows, target_os = "macos"))]

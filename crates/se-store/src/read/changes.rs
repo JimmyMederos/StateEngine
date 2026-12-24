@@ -124,7 +124,75 @@ impl SqliteSnapshot {
                 "SELECT p.first_seq FROM events e JOIN projects p ON p.project_id=e.project_id
                  WHERE e.seq=?"
             }
-            _ => return Ok(None),
+            // These repeat the facts a reader needs, or are about neither.
+            EventBody::ChannelRecorded { .. }
+            | EventBody::RemoteSecurity { .. }
+            | EventBody::RemoteMessageAttributed { .. }
+            | EventBody::RemoteLaunchAttributed { .. }
+            | EventBody::RemoteDelegateAttributed { .. }
+            | EventBody::RemoteMailboxRecorded { .. }
+            | EventBody::CaptainMessageRouted { .. }
+            | EventBody::CoordinationHomeCreated { .. }
+            | EventBody::ChiefDesignated { .. }
+            | EventBody::ProjectAttached { .. }
+            | EventBody::ProjectAttachmentRevoked { .. }
+            | EventBody::ChiefDirectiveRouted { .. }
+            | EventBody::AssignmentOpened { .. }
+            | EventBody::AssignmentTransitioned { .. }
+            | EventBody::ProjectRegistered { .. }
+            | EventBody::ProjectUpdated { .. }
+            | EventBody::ProjectMoved { .. }
+            | EventBody::PrincipalRegistered { .. }
+            | EventBody::PrincipalRenamed { .. }
+            | EventBody::AgentRetired { .. }
+            | EventBody::AliasImported { .. }
+            | EventBody::ProfileSaved { .. }
+            | EventBody::GrantRecorded { .. }
+            | EventBody::SessionPrepared { .. }
+            | EventBody::CredentialIssued { .. }
+            | EventBody::CredentialActivated { .. }
+            | EventBody::CredentialRotated { .. }
+            | EventBody::CredentialRevoked { .. }
+            | EventBody::MessageSent { .. }
+            | EventBody::WorkMessageSent { .. }
+            | EventBody::MessageDelivered { .. }
+            | EventBody::MessageRead { .. }
+            | EventBody::MessageDismissed { .. }
+            | EventBody::MessageSuperseded { .. }
+            | EventBody::DecisionProposed { .. }
+            | EventBody::DecisionRatified { .. }
+            | EventBody::DecisionRejected { .. }
+            | EventBody::DecisionRetracted { .. }
+            | EventBody::DecisionSuperseded { .. }
+            | EventBody::SessionTurn { .. }
+            | EventBody::SessionTurnPublished { .. }
+            | EventBody::CaptureSource { .. }
+            | EventBody::CaptureProgress { .. }
+            | EventBody::CaptureVerified { .. }
+            | EventBody::CaptureFailed { .. }
+            | EventBody::CaptureSuppressed { .. }
+            | EventBody::ProcessRegistered { .. }
+            | EventBody::ProcessTransition { .. }
+            | EventBody::WorkingStateSet { .. }
+            | EventBody::CursorRecorded { .. }
+            | EventBody::CursorAcknowledged { .. }
+            | EventBody::EffectRequested { .. }
+            | EventBody::EffectOffered { .. }
+            | EventBody::EffectSettled { .. }
+            | EventBody::IntegrationRecorded { .. }
+            | EventBody::RuntimeOwnerEstablished { .. }
+            | EventBody::RuntimeHandoverRecorded { .. }
+            | EventBody::BackupRecorded { .. }
+            | EventBody::ImportStarted { .. }
+            | EventBody::ImportProgress { .. }
+            | EventBody::ImportFinished { .. }
+            | EventBody::ImportUnreadable { .. }
+            | EventBody::LegacyRetained { .. }
+            | EventBody::TurnErased { .. }
+            | EventBody::MessageErased { .. }
+            | EventBody::ErasureRequested { .. }
+            | EventBody::ErasureCompleted { .. }
+            | EventBody::RecoveryRecorded { .. } => return Ok(None),
         };
         let seq = event.position.sequence();
         let first: Option<i64> = self

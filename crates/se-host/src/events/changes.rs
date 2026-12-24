@@ -5,7 +5,7 @@
 //! makes to an agent is not in that agent's own history. What a session may see
 //! is decided here, by the agent and session each change is about.
 use super::{EventPushFrame, EventStreamKind, project::SessionScope};
-use se_store::{Actor, EventBody, EventKind, SessionSurface, StoredChange, StoredEvent};
+use se_store::{Actor, EventBody, EventKind, Scope, SessionSurface, StoredChange, StoredEvent};
 use se_types::{AgentId, ProjectId, SessionId};
 use serde_json::json;
 
@@ -72,7 +72,7 @@ struct Changed {
 /// The frame for `change`, if it is one of these and about a selected subject.
 /// The stream sets its cursor.
 pub(super) fn frame(change: &StoredChange, subjects: &Subjects<'_>) -> Option<EventPushFrame> {
-    let changed = project_change(change).or_else(|| agent_change(change))?;
+    let changed = changed(change)?;
     subjects.include(&changed).then(|| EventPushFrame {
         cursor: String::new(),
         event_id: change.event.header.event.clone(),
@@ -82,110 +82,186 @@ pub(super) fn frame(change: &StoredChange, subjects: &Subjects<'_>) -> Option<Ev
     })
 }
 
-fn registered_name(origin: Option<&StoredEvent>) -> Option<&str> {
-    match &origin?.body {
-        EventBody::ProjectRegistered { name, .. } => Some(name),
-        _ => None,
-    }
-}
-
-fn project_change(change: &StoredChange) -> Option<Changed> {
-    let origin = change.origin.as_ref();
-    let (project, action, name) = match &change.event.body {
-        EventBody::ProjectRegistered { project, name, .. } => (project, "created", Some(&**name)),
-        EventBody::ProjectUpdated { project, name, .. } => (project, "updated", Some(&**name)),
-        EventBody::ProjectMoved { project, name, .. } => (project, "moved", Some(&**name)),
-        EventBody::ProjectRemoved { project, .. } => (project, "removed", registered_name(origin)),
+/// Every stored event is named here, so a new one is a decision about who
+/// hears of it.
+fn changed(change: &StoredChange) -> Option<Changed> {
+    match &change.event.body {
+        EventBody::ProjectRegistered { project, name, .. } => named(project, "created", name),
+        EventBody::ProjectUpdated { project, name, .. } => named(project, "updated", name),
+        EventBody::ProjectMoved { project, name, .. } => named(project, "moved", name),
+        EventBody::ProjectRemoved { project, .. } => {
+            project_change(project, "removed", registered_name(change))
+        }
         EventBody::ProjectCaptainChanged { project, .. } => {
-            (project, "captain_changed", registered_name(origin))
+            project_change(project, "captain_changed", registered_name(change))
         }
-        _ => return None,
-    };
-    Some(Changed {
-        kind: EventStreamKind::ProjectChanged,
-        project: project.clone(),
-        agent: None,
-        session: None,
-        payload: json!({
-            "project_id": project,
-            "action": action,
-            "name": name,
-        }),
-    })
-}
-
-fn agent_change(change: &StoredChange) -> Option<Changed> {
-    let event = &change.event;
-    let se_store::Scope::Project(project) = &event.header.scope else {
-        return None;
-    };
-    let changed = |agent: &AgentId, session: Option<&SessionId>, facts: serde_json::Value| {
-        let mut payload = json!({ "project_id": project, "agent_id": agent });
-        if let (Some(payload), serde_json::Value::Object(facts)) = (payload.as_object_mut(), facts)
-        {
-            payload.extend(facts);
-        }
-        Some(Changed {
-            kind: EventStreamKind::AgentChanged,
-            project: project.clone(),
-            agent: Some(agent.clone()),
-            session: session.cloned(),
-            payload,
-        })
-    };
-    match &event.body {
         EventBody::PrincipalRegistered {
-            principal: Actor::Agent(agent),
+            principal,
             name,
             ephemeral,
             ..
-        } => changed(
-            agent,
-            None,
-            json!({ "change": "created", "name": name, "temporary": ephemeral.is_some() }),
-        ),
+        } => created(change, principal, name, ephemeral.is_some()),
         EventBody::PrincipalRenamed {
-            principal: Actor::Agent(agent),
-            name,
-            ..
-        } => changed(agent, None, json!({ "change": "renamed", "name": name })),
+            principal, name, ..
+        } => renamed(change, principal, name),
         // An agent's first profile is part of its creation.
         EventBody::ProfileSaved {
             expected: se_store::Expected::Absent,
             ..
         } => None,
-        EventBody::ProfileSaved { agent, .. }
-        | EventBody::GrantRecorded {
-            principal: Actor::Agent(agent),
-            ..
-        } => changed(agent, None, json!({ "change": "config" })),
+        EventBody::ProfileSaved { agent, .. } => configured(change, agent),
+        EventBody::GrantRecorded { principal, .. } => configured(change, agent_of(principal)?),
         EventBody::AgentRetired {
             agent,
             reason,
             final_session,
-        } => changed(
-            agent,
-            final_session.as_ref(),
-            json!({ "change": "retired", "reason": reason, "session_id": final_session }),
-        ),
-        EventBody::SessionActivated { session, .. } => {
-            let agent = seat_holder(change.origin.as_ref())?;
-            changed(agent, Some(session), seat(session, "connected"))
+        } => {
+            let session = final_session.as_ref();
+            let facts = json!({ "change": "retired", "reason": reason, "session_id": session });
+            agent_change(change, agent, session, facts)
         }
-        EventBody::SessionEnded { session, .. } => {
-            let agent = seat_holder(change.origin.as_ref())?;
-            changed(agent, Some(session), seat(session, "ended"))
-        }
-        EventBody::SessionRevoked { session, .. } => {
-            let agent = seat_holder(change.origin.as_ref())?;
-            changed(agent, Some(session), seat(session, "revoked"))
-        }
+        EventBody::SessionActivated { session, .. } => seat_change(change, session, "connected"),
+        EventBody::SessionEnded { session, .. } => seat_change(change, session, "ended"),
+        EventBody::SessionRevoked { session, .. } => seat_change(change, session, "revoked"),
+        EventBody::ChannelRecorded { .. }
+        | EventBody::RemoteSecurity { .. }
+        | EventBody::RemoteMessageAttributed { .. }
+        | EventBody::RemoteLaunchAttributed { .. }
+        | EventBody::RemoteDelegateAttributed { .. }
+        | EventBody::RemoteMailboxRecorded { .. }
+        | EventBody::CaptainMessageRouted { .. }
+        | EventBody::CoordinationHomeCreated { .. }
+        | EventBody::ChiefDesignated { .. }
+        | EventBody::ProjectAttached { .. }
+        | EventBody::ProjectAttachmentRevoked { .. }
+        | EventBody::ChiefDirectiveRouted { .. }
+        | EventBody::AssignmentOpened { .. }
+        | EventBody::AssignmentTransitioned { .. }
+        | EventBody::AliasImported { .. }
+        | EventBody::SessionPrepared { .. }
+        | EventBody::CredentialIssued { .. }
+        | EventBody::CredentialActivated { .. }
+        | EventBody::CredentialRotated { .. }
+        | EventBody::CredentialRevoked { .. }
+        | EventBody::MessageSent { .. }
+        | EventBody::WorkMessageSent { .. }
+        | EventBody::MessageDelivered { .. }
+        | EventBody::MessageRead { .. }
+        | EventBody::MessageDismissed { .. }
+        | EventBody::MessageSuperseded { .. }
+        | EventBody::DecisionProposed { .. }
+        | EventBody::DecisionRatified { .. }
+        | EventBody::DecisionRejected { .. }
+        | EventBody::DecisionRetracted { .. }
+        | EventBody::DecisionSuperseded { .. }
+        | EventBody::SessionTurn { .. }
+        | EventBody::SessionTurnPublished { .. }
+        | EventBody::CaptureSource { .. }
+        | EventBody::CaptureProgress { .. }
+        | EventBody::CaptureVerified { .. }
+        | EventBody::CaptureFailed { .. }
+        | EventBody::CaptureSuppressed { .. }
+        | EventBody::ProcessRegistered { .. }
+        | EventBody::ProcessTransition { .. }
+        | EventBody::WorkingStateSet { .. }
+        | EventBody::CursorRecorded { .. }
+        | EventBody::CursorAcknowledged { .. }
+        | EventBody::EffectRequested { .. }
+        | EventBody::EffectOffered { .. }
+        | EventBody::EffectSettled { .. }
+        | EventBody::IntegrationRecorded { .. }
+        | EventBody::RuntimeOwnerEstablished { .. }
+        | EventBody::RuntimeHandoverRecorded { .. }
+        | EventBody::BackupRecorded { .. }
+        | EventBody::ImportStarted { .. }
+        | EventBody::ImportProgress { .. }
+        | EventBody::ImportFinished { .. }
+        | EventBody::ImportUnreadable { .. }
+        | EventBody::LegacyRetained { .. }
+        | EventBody::TurnErased { .. }
+        | EventBody::MessageErased { .. }
+        | EventBody::ErasureRequested { .. }
+        | EventBody::ErasureCompleted { .. }
+        | EventBody::RecoveryRecorded { .. } => None,
+    }
+}
+
+fn named(project: &ProjectId, action: &str, name: &str) -> Option<Changed> {
+    project_change(project, action, Some(name))
+}
+
+fn project_change(project: &ProjectId, action: &str, name: Option<&str>) -> Option<Changed> {
+    Some(Changed {
+        kind: EventStreamKind::ProjectChanged,
+        project: project.clone(),
+        agent: None,
+        session: None,
+        payload: json!({ "project_id": project, "action": action, "name": name }),
+    })
+}
+
+/// The name a project was registered under, for a change that has none.
+fn registered_name(change: &StoredChange) -> Option<&str> {
+    match &change.origin.as_ref()?.body {
+        EventBody::ProjectRegistered { name, .. } => Some(name),
         _ => None,
     }
 }
 
-fn seat(session: &SessionId, state: &str) -> serde_json::Value {
-    json!({ "change": "seat_changed", "session_id": session, "state": state })
+/// The agent a principal is. No other principal is on a project's agent list.
+fn agent_of(principal: &Actor) -> Option<&AgentId> {
+    match principal {
+        Actor::Agent(agent) => Some(agent),
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => None,
+    }
+}
+
+fn created(
+    change: &StoredChange,
+    principal: &Actor,
+    name: &str,
+    temporary: bool,
+) -> Option<Changed> {
+    let facts = json!({ "change": "created", "name": name, "temporary": temporary });
+    agent_change(change, agent_of(principal)?, None, facts)
+}
+
+fn renamed(change: &StoredChange, principal: &Actor, name: &str) -> Option<Changed> {
+    let facts = json!({ "change": "renamed", "name": name });
+    agent_change(change, agent_of(principal)?, None, facts)
+}
+
+fn configured(change: &StoredChange, agent: &AgentId) -> Option<Changed> {
+    agent_change(change, agent, None, json!({ "change": "config" }))
+}
+
+fn seat_change(change: &StoredChange, session: &SessionId, state: &str) -> Option<Changed> {
+    let agent = seat_holder(change.origin.as_ref())?;
+    let facts = json!({ "change": "seat_changed", "session_id": session, "state": state });
+    agent_change(change, agent, Some(session), facts)
+}
+
+/// A change to one agent of the project the event is stored in.
+fn agent_change(
+    change: &StoredChange,
+    agent: &AgentId,
+    session: Option<&SessionId>,
+    facts: serde_json::Value,
+) -> Option<Changed> {
+    let Scope::Project(project) = &change.event.header.scope else {
+        return None;
+    };
+    let mut payload = json!({ "project_id": project, "agent_id": agent });
+    if let (Some(payload), serde_json::Value::Object(facts)) = (payload.as_object_mut(), facts) {
+        payload.extend(facts);
+    }
+    Some(Changed {
+        kind: EventStreamKind::AgentChanged,
+        project: project.clone(),
+        agent: Some(agent.clone()),
+        session: session.cloned(),
+        payload,
+    })
 }
 
 /// The agent whose external seat a session was; a managed one is no seat, and
