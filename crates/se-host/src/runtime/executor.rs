@@ -164,11 +164,10 @@ pub(crate) async fn run(
     }
     // Before the store is read: an index that is only just starting gets a
     // moment to become readable, and nothing is held meanwhile.
-    if let HostedInput::Operation(se_core::ops::AnyOp::AtlasAsk(input)) = &admitted.input
-        && let se_store::Scope::Project(project) = &admitted.admission.scope
-    {
-        let root = admitted.asked_root(&context.atlas, project, input.options.root.as_ref());
-        crate::atlas_queries::settle(&context.atlas, project, root.as_ref()).await;
+    if let HostedInput::Operation(asked) = &admitted.input {
+        let (scope, folder) = (&admitted.admission.scope, admitted.folder());
+        let end = deadline.at();
+        crate::atlas_queries::settle(&context.atlas, asked, scope, folder, end).await;
     }
     let reader = context.reads.clone();
     let generation = context.generation;

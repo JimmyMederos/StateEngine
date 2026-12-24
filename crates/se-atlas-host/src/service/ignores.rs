@@ -27,6 +27,8 @@ pub(crate) fn is_rule_file(path: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct Ignores {
     levels: HashMap<String, Option<Arc<Level>>>,
+    /// What [`IndexSourceRoot::said`] was when they were read.
+    said: u64,
 }
 
 impl Ignores {
@@ -45,8 +47,9 @@ impl Ignores {
     }
 
     fn skipped(&mut self, source: &IndexSourceRoot, path: &str, leaf_directory: bool) -> bool {
-        if self.levels.len() >= MAX_CACHED {
+        if self.levels.len() >= MAX_CACHED || self.said != source.said() {
             self.levels.clear();
+            self.said = source.said();
         }
         let mut chain: Vec<Arc<Level>> = Vec::new();
         match self.level(source, &chain, "", Verdict::Keep) {

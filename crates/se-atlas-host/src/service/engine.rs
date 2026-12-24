@@ -112,8 +112,8 @@ struct Engine<'a> {
     unnamed_failed: u64,
     watcher: Option<Watcher>,
     pace: pace::Pace,
-    /// What Git tracked when the tree was last walked.
-    repository: Option<Arc<Repository>>,
+    /// What Git said when the tree was last walked, by worktree folder.
+    repositories: BTreeMap<String, Arc<Repository>>,
     head: Option<Vec<u8>>,
     /// When a head change began waiting for Git's index lock.
     head_waiting: Option<Instant>,
@@ -155,7 +155,8 @@ impl<'a> Engine<'a> {
             .map_err(|e| format!("cannot create the index folder: {e}"))?;
         let source = Arc::new(
             IndexSourceRoot::open(&spec.source)
-                .map_err(|e| format!("cannot open the project folder: {e}"))?,
+                .map_err(|e| format!("cannot open the project folder: {e}"))?
+                .with_ignore_list(se_repository::user_ignore_list),
         );
         let display = spec.source.display().to_string();
         let identity = StoreIdentity {
@@ -176,7 +177,7 @@ impl<'a> Engine<'a> {
             unnamed_failed: 0,
             watcher: None,
             pace: pace::Pace::default(),
-            repository: None,
+            repositories: BTreeMap::new(),
             head: None,
             head_waiting: None,
             history: git::History::Settled,
@@ -272,10 +273,11 @@ impl<'a> Engine<'a> {
 
     fn discover(&mut self) -> se_atlas::index::Result<walk::Discovery> {
         let due = self.watch_due();
-        // Taken first: a change during the walk is then noticed after it.
-        self.repository = self.source.repository("");
         let mut failure = match walk::discover_for_watch(&self.source, &WalkOptions::default()) {
-            Ok(discovery) => return Ok(discovery),
+            Ok(discovery) => {
+                self.repositories.clone_from(&discovery.repositories);
+                return Ok(discovery);
+            }
             Err(failure) => failure,
         };
         let expanded = cfg!(target_os = "linux")
@@ -520,6 +522,8 @@ impl<'a> Engine<'a> {
         } else if self.history.is_due() {
             self.read_history();
         } else {
+            // Ignore files that lie outside the folder have no watch.
+            self.notice_tracked();
             self.compact();
         }
     }

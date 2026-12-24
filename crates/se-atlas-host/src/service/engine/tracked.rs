@@ -1,24 +1,37 @@
-//! Following Git's index. Git rewrites it for a plain `git status` too, so a
-//! new one is compared with the last by the names it tracks, and the tree is
-//! walked again only when a name that came or went is one the rules decide
-//! differently for a tracked file.
+//! Following what Git says. It rewrites its index for a plain `git status`
+//! too, so a new one is compared with the last by the names it tracks, and the
+//! tree is walked again only when a name that came or went is one the rules
+//! decide differently for a tracked file, or when an ignore file kept outside
+//! the folder changed.
 use super::Engine;
 use crate::service::reconcile;
 use se_atlas::index::git::{Repository, Tracked};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeSet};
+
+/// Repositories looked at each time; further nested ones wait for a walk.
+const FOLLOWED: usize = 64;
 
 impl Engine<'_> {
-    /// Git replaced its index: catch up if that changes what belongs here.
+    /// Look at Git's files again: catch up if they change what belongs here.
     pub(super) fn notice_tracked(&mut self) {
-        let now = self.source.repository("");
-        let before = std::mem::replace(&mut self.repository, now.clone());
-        if self.moves_a_file(before.as_deref(), now.as_deref()) {
-            self.ignores.clear();
-            self.lose();
+        let mut folders: BTreeSet<String> = self.repositories.keys().cloned().collect();
+        folders.insert(String::new());
+        for folder in folders.into_iter().take(FOLLOWED) {
+            let now = self.source.repository(&folder);
+            let before = self.repositories.remove(&folder);
+            if self.moves_a_file(&folder, before.as_deref(), now.as_deref()) {
+                self.lose();
+            }
+            self.repositories.extend(now.map(|now| (folder, now)));
         }
     }
 
-    fn moves_a_file(&mut self, before: Option<&Repository>, now: Option<&Repository>) -> bool {
+    fn moves_a_file(
+        &mut self,
+        folder: &str,
+        before: Option<&Repository>,
+        now: Option<&Repository>,
+    ) -> bool {
         let (before, now) = match (before, now) {
             (None, None) => return false,
             (Some(before), Some(now)) if std::ptr::eq(before, now) => return false,
@@ -28,14 +41,14 @@ impl Engine<'_> {
         let (Some(before), Some(now)) = (before.tracked(), now.tracked()) else {
             return before.tracked.is_ok() != now.tracked.is_ok();
         };
-        let changed = differing(before, now);
-        self.ignores.clear();
-        changed.iter().any(|path| {
-            let wanted = !self.ignores.ignored(&self.source, path);
-            match self.store.holds(path) {
+        let start = if folder.is_empty() { "" } else { "/" };
+        differing(before, now).iter().any(|name| {
+            let path = format!("{folder}{start}{name}");
+            let wanted = !self.ignores.ignored(&self.source, &path);
+            match self.store.holds(&path) {
                 Ok(held) if held == wanted => false,
                 Ok(true) | Err(_) => true,
-                Ok(false) => !matches!(reconcile::stat(&self.source, path), Ok(None)),
+                Ok(false) => !matches!(reconcile::stat(&self.source, &path), Ok(None)),
             }
         })
     }

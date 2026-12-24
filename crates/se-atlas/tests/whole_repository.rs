@@ -6,7 +6,7 @@ mod support;
 use se_atlas::index::{
     custody::{FULL_READ_LIMIT, IndexSourceRoot},
     extract::{Extracted, extract, flags},
-    rules::Why,
+    rules::{MAX_RULE_BYTES, Why},
     store::{BuildOptions, Reader, Store, StoreIdentity},
     walk::{self, WalkOptions},
 };
@@ -15,8 +15,9 @@ use se_atlas::search::{SearchRequest, search};
 use se_types::code::{CoverageGap, RepoCoverage};
 use std::{
     collections::BTreeSet,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use support::TempDir;
@@ -47,9 +48,17 @@ fn git(repo: &Path, args: &[&str]) -> TestResult<Vec<u8>> {
 
 /// Every name Git tracks or would add, that is in the folder now.
 fn listed(repo: &Path) -> TestResult<BTreeSet<String>> {
+    listed_with(repo, "")
+}
+
+/// The same for someone whose own ignore list is the file `list`.
+fn listed_with(repo: &Path, list: &str) -> TestResult<BTreeSet<String>> {
+    let setting = format!("core.excludesFile={list}");
     let out = git(
         repo,
         &[
+            "-c",
+            &setting,
             "ls-files",
             "-co",
             "--exclude-standard",
@@ -75,7 +84,10 @@ struct Built {
 
 impl Built {
     fn new(repo: &TempDir) -> TestResult<Self> {
-        let root = IndexSourceRoot::open(repo.path())?;
+        Self::of(IndexSourceRoot::open(repo.path())?)
+    }
+
+    fn of(root: IndexSourceRoot) -> TestResult<Self> {
         let state = TempDir::new("whole-state")?;
         let db = state.join("atlas.db");
         let (mut store, _) = Store::open(&db, &StoreIdentity::default())?;
@@ -352,6 +364,124 @@ fn worktrees_submodules_and_index_formats_are_all_read() -> TestResult {
         found.files.iter().any(|path| path == "gen/made.rs"),
         "{found:?}"
     );
+    Ok(())
+}
+
+/// A project may be one folder of a repository; the rules above it hold.
+#[test]
+fn a_project_inside_a_repository_follows_the_rules_above_it() -> TestResult {
+    let repo = TempDir::new("whole-inside")?;
+    let at = repo.path();
+    git(at, &["init", "-q"])?;
+    repo.write(
+        ".gitignore",
+        "hidden/\n*.secret.py\napps/svc/anchored/\n/elsewhere/\n*.log\n",
+    )?;
+    // Bytes that are not text spoil nothing but their own line.
+    let nearer = b"# caf\xe9\n/svc/near.py\n!kept.log\n/src/\n";
+    repo.write_bytes("apps/.gitignore", nearer)?;
+    for path in [
+        "src/a.py",
+        "elsewhere/a.py",
+        "kept.log",
+        ".gitignore",
+        "gen/tracked.secret.py",
+    ] {
+        repo.write(&format!("apps/svc/{path}"), "in_the_project = 1\n")?;
+    }
+    repo.write("apps/svc/.gitignore", "own/\n!shown.secret.py\n")?;
+    repo.write("apps/other/b.py", "in_the_neighbour = 1\n")?;
+    git(at, &["add", "."])?;
+    git(at, &["add", "-f", "apps/svc/gen/tracked.secret.py"])?;
+    git(at, &["commit", "-qm", "base"])?;
+    for path in [
+        "hidden/h.py",
+        "src/x.secret.py",
+        "anchored/a.py",
+        "near.py",
+        "own/o.py",
+        "noise.log",
+        "excluded/e.py",
+        "gen/not_tracked.secret.py",
+    ] {
+        repo.write(&format!("apps/svc/{path}"), "left_out = 1\n")?;
+    }
+    repo.write("apps/svc/shown.secret.py", "in_the_project = 1\n")?;
+    repo.write(".git/info/exclude", "excluded/\n")?;
+
+    let svc = repo.join("apps/svc");
+    let mut built = Built::of(IndexSourceRoot::open(&svc)?)?;
+    let expected = listed(&svc)?;
+    assert_eq!(built.paths()?, expected);
+    assert_eq!(expected.len(), 6, "{expected:?}");
+    assert_eq!(built.find("left_out")?, Vec::<String>::new());
+    let found = built.coverage()?;
+    assert!(found.full && found.checked_with_git, "{found:?}");
+
+    // Rules too long to read leave only what Git tracks certain.
+    repo.write(".gitignore", &"#".repeat(MAX_RULE_BYTES + 1))?;
+    let tracked = String::from_utf8(git(&svc, &["ls-files"])?)?;
+    let tracked: BTreeSet<String> = tracked.lines().map(str::to_owned).collect();
+    let built = Built::of(IndexSourceRoot::open(&svc)?)?;
+    assert_eq!(built.paths()?, tracked);
+    Ok(())
+}
+
+/// Someone who opens a folder their repository ignores wants it read, unless
+/// Git tracks part of it: then the rest is what the rule leaves out.
+#[test]
+fn a_project_its_repository_ignores_is_read_as_a_folder_of_its_own() -> TestResult {
+    let repo = TempDir::new("whole-ignored")?;
+    let at = repo.path();
+    git(at, &["init", "-q"])?;
+    repo.write(".gitignore", "*\n")?;
+    repo.write("work/app/main.py", "opened_on_purpose = 1\n")?;
+    let app = repo.join("work/app");
+    let built = Built::of(IndexSourceRoot::open(&app)?)?;
+    assert_eq!(built.find("opened_on_purpose")?, ["main.py:1"]);
+
+    repo.write("work/app/kept.py", "tracked_on_purpose = 1\n")?;
+    git(at, &["add", "-f", "work/app/kept.py"])?;
+    let built = Built::of(IndexSourceRoot::open(&app)?)?;
+    assert_eq!(built.paths()?, listed(&app)?);
+    assert_eq!(built.paths()?, ["kept.py".to_owned()].into());
+    Ok(())
+}
+
+static LIST: OnceLock<PathBuf> = OnceLock::new();
+
+#[test]
+fn the_users_own_ignore_list_ranks_last_and_only_the_user_names_it() -> TestResult {
+    let home = TempDir::new("whole-home")?;
+    home.write("ignore", "private_notes/\n*.scratch\n/top.py\n")?;
+    let list = home.join("ignore");
+    let repo = TempDir::new("whole-listed")?;
+    let at = repo.path();
+    git(at, &["init", "-q"])?;
+    // A repository cannot name a list of its own.
+    let hostile = repo.join("hostile").to_string_lossy().into_owned();
+    git(at, &["config", "core.excludesFile", &hostile])?;
+    repo.write("hostile", "src/\n")?;
+    repo.write(".gitignore", "!kept.scratch\n")?;
+    repo.write("src/lib.rs", "pub fn plain_word() {}\n")?;
+    repo.write("src/top.py", "plain_word = 1\n")?;
+    repo.write("tracked.scratch", "plain_word\n")?;
+    git(at, &["add", "-f", "."])?;
+    repo.write("private_notes/n.py", "left_out = 1\n")?;
+    repo.write("src/draft.scratch", "left_out\n")?;
+    repo.write("top.py", "left_out = 1\n")?;
+    repo.write("kept.scratch", "plain_word\n")?;
+
+    let all = Built::new(&repo)?;
+    assert_eq!(all.find("left_out")?.len(), 3);
+    let expected = listed_with(at, &list.to_string_lossy())?;
+    LIST.set(list).map_err(|_| "set once")?;
+    let root = IndexSourceRoot::open(at)?.with_ignore_list(|| LIST.get().cloned());
+    let mut built = Built::of(root)?;
+    assert_eq!(built.paths()?, expected);
+    assert_eq!(built.find("left_out")?, Vec::<String>::new());
+    assert_eq!(built.find("plain_word")?.len(), 4);
+    assert!(built.coverage()?.full);
     Ok(())
 }
 

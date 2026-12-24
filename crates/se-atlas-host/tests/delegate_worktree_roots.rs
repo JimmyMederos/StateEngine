@@ -15,18 +15,18 @@ mod support;
 
 use se_atlas_host::{
     atlas_owner::Service,
-    atlas_queries::{Surface, compact, owner_read, remote_owner_read},
+    atlas_queries::{self, Surface, compact, owner_read, remote_owner_read},
     atlas_runtime::{
         read_port::{AtlasOwnerPort, AtlasReadPort as _},
         record_fence::RecordFeedFence,
     },
     host::{AtlasHost, BoxedWork, HostFuture},
 };
-use se_core::ops::{AnyOutput, AtlasRead};
+use se_core::ops::{AnyOutput, AtlasRead, decode_tool};
 use se_repository::managed_worktree::{self, ManagedWorktree};
 use se_store::*;
 use se_types::{
-    AgentId, Generation, NativePath,
+    AgentId, Generation, NativePath, ProjectId,
     code::{IndexState, RootId},
 };
 use std::{
@@ -179,6 +179,26 @@ impl Desk {
         );
         snapshot.close().map_err(store)?;
         found
+    }
+
+    /// What the host does before `query`, asked in `folder` with `left` to
+    /// answer it, reads anything: its index gets a moment to open.
+    fn moment(&self, project: &ProjectId, folder: &Path, query: &str, left: Duration) -> Check {
+        let asked = decode_tool("stateengine_atlas", serde_json::json!({"query": query}))?;
+        let scope = Scope::Project(project.clone());
+        let folder = NativePath::from_local(folder.to_owned())?;
+        let (owner, end) = (&self.owner, Instant::now() + left);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(atlas_queries::settle(
+                owner,
+                &asked,
+                &scope,
+                Some(&folder),
+                end,
+            ));
+        Ok(())
     }
 
     /// The compact page `agent` reads once its root's index has settled.
@@ -371,7 +391,12 @@ fn a_question_from_a_git_worktree_is_about_that_worktree() -> Check {
     std::fs::write(plain.join("src/new.rs"), "pub fn only_in_plain() {}\n")?;
     std::fs::write(plain.join(".env"), "only_in_plain=PRIVATE\n")?;
 
-    // The first question finds it, read live if the index is not there yet.
+    // The host knows the project; the worktree is new to it. The first question
+    // finds it, read live if the index is not there yet.
+    let saved = std::slice::from_ref(&desk.main);
+    desk.service.observe_project(&desk.f.project, saved)?;
+    let left = support::SETTLE_TIMEOUT;
+    desk.moment(&desk.f.project, &plain, "only_in_plain", left)?;
     let first = desk.answer(Some(&plain), &desk.f.a, &question("only_in_plain")?)?;
     assert!(shown(&first)?.contains("src/new.rs"), "{}", shown(&first)?);
 
@@ -416,6 +441,20 @@ fn a_question_from_a_git_worktree_is_about_that_worktree() -> Check {
     let own = desk.page_in(Some(&plain), &desk.worker, &find("edited_in_plain")?)?;
     let folder = desk.worktree.path.display().to_string();
     assert!(own.contains(&format!("worktree {folder}")), "{own}");
+    desk.release()
+}
+
+/// An index that does not open in time is answered for as it is, with half of
+/// the question's own time left to say so.
+#[test]
+fn the_wait_for_an_index_leaves_time_to_answer() -> Check {
+    let desk = Desk::new()?;
+    let unseen = ProjectId::from_parts(9, [9; 10])?;
+    let left = Duration::from_millis(400);
+    let start = Instant::now();
+    desk.moment(&unseen, &desk.home()?, "base", left)?;
+    let waited = start.elapsed();
+    assert!(waited >= left / 2 && waited < left, "{waited:?}");
     desk.release()
 }
 

@@ -32,15 +32,9 @@ pub struct HostedCall {
     pub selections: Option<CliSelections>,
 }
 impl HostedCall {
-    /// The root an Atlas question is about, when not `project`'s saved one.
-    pub(super) fn asked_root(
-        &self,
-        atlas: &crate::atlas_runtime::read_port::AtlasOwnerPort,
-        project: &se_types::ProjectId,
-        named: Option<&se_types::code::RootId>,
-    ) -> Option<se_types::code::RootId> {
-        let folder = self.selections.as_ref().and_then(|s| s.folder.as_ref());
-        atlas.place(project, named, folder).ok()?.0
+    /// The folder an Atlas question is asked from, when that says what it means.
+    pub(super) fn folder(&self) -> Option<&se_types::NativePath> {
+        self.selections.as_ref()?.folder.as_ref()
     }
 }
 #[derive(Clone)]

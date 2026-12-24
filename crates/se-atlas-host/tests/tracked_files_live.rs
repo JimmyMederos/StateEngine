@@ -1,5 +1,6 @@
 //! A running index follows what Git tracks, not only what is on disk: files
-//! enter and leave it with `git add` and `git rm`, and links with the folder.
+//! enter and leave it with `git add` and `git rm`, or when an ignore file
+//! changes that lies outside the folder, and links come and go with it.
 mod support;
 
 use se_atlas_host::service::Root;
@@ -116,5 +117,70 @@ fn a_link_made_while_running_is_found_by_its_path() -> TestResult {
         shown.contains(" · a link, ") && !shown.contains("no_longer"),
         "{shown}"
     );
+    live.stop(STOP_TIMEOUT)
+}
+
+/// Run the test `name` of this file again as someone whose home is `home`.
+fn as_user(name: &str, home: &TempDir) -> TestResult {
+    let done = Command::new(std::env::current_exe()?)
+        .args(["--exact", name, "--nocapture"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env("ATLAS_TEST_HOME", home.path())
+        .output()?;
+    if done.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&[done.stdout, done.stderr].concat()).into())
+}
+
+#[test]
+fn ignore_files_outside_the_folder_are_followed_while_running() -> TestResult {
+    let Some(home) = std::env::var_os("ATLAS_TEST_HOME") else {
+        let name = "ignore_files_outside_the_folder_are_followed_while_running";
+        return as_user(name, &TempDir::new("live-home")?);
+    };
+    let home = Path::new(&home);
+    let top = TempDir::new("live-top")?;
+    git(top.path(), &["init", "-q"])?;
+    top.write("svc/kept.py", "always_here = 1\n")?;
+    git(top.path(), &["add", "."])?;
+    for folder in ["parent", "exclude", "usual", "named"] {
+        top.write(&format!("svc/{folder}/f.py"), &format!("in_{folder} = 1\n"))?;
+    }
+    let state = TempDir::new("live-inside-state")?;
+    let mut live = LiveRoot::start_at("svc", top, state)?;
+    let (root, top) = (live.root()?, &live.repo);
+    wait_full(root, 5)?;
+    let gone = |word: &str, left: u64| -> TestResult {
+        wait_until(SETTLE_TIMEOUT, &format!("{word} to go"), || {
+            Ok(found(root, word)?.is_empty().then_some(()))
+        })?;
+        wait_full(root, left).map(|_| ())
+    };
+    let write = |path: &str, text: &str| -> TestResult {
+        let path = home.join(path);
+        std::fs::create_dir_all(path.parent().ok_or("a folder")?)?;
+        Ok(std::fs::write(path, text)?)
+    };
+
+    top.write(".gitignore", "parent/\n")?;
+    gone("in_parent", 4)?;
+    top.write(".git/info/exclude", "exclude/\n")?;
+    gone("in_exclude", 3)?;
+    write(".config/git/ignore", "usual/\n")?;
+    gone("in_usual", 2)?;
+    // Naming another list replaces the usual one.
+    write("my list", "named/\n")?;
+    write(".gitconfig", "[core]\n\texcludesFile = \"~/my list\"\n")?;
+    wait_find_path(root, "in_usual", "usual/f.py")?;
+    gone("in_named", 2)?;
+
+    // What a rule lets back in is watched again.
+    top.write(".gitignore", "")?;
+    wait_find_path(root, "in_parent", "parent/f.py")?;
+    top.write("svc/parent/f.py", "after_an_edit = 1\n")?;
+    wait_find_path(root, "after_an_edit", "parent/f.py")?;
     live.stop(STOP_TIMEOUT)
 }

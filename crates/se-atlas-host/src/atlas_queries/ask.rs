@@ -7,40 +7,69 @@ use crate::{
 };
 use se_atlas::{errors::AtlasResult, query::Resolved};
 use se_core::ops::{
-    AskAnswer, AskReply, AtlasAsk, AtlasAskOutput, AtlasFind, AtlasFindOutput, AtlasInspect,
+    AnyOp, AskAnswer, AskReply, AtlasAsk, AtlasAskOutput, AtlasFind, AtlasFindOutput, AtlasInspect,
     AtlasOptions, AtlasTrace, AtlasTraceOutput, FileList, ReadAs, Reading, calls, read, typed,
     unscoped,
 };
-use se_types::{Detail, ProjectId, Read, SeError, code::*, details};
+use se_store::Scope;
+use se_types::{Detail, NativePath, Read, SeError, code::*, details};
 use std::time::{Duration, Instant};
 
 /// How long one call works on its questions; the rest are left to ask again.
 const ASK_WORK: Duration = Duration::from_secs(4);
-/// How long a call waits for an index that is still starting.
-const READY_WAIT: Duration = Duration::from_secs(1);
-const READY_POLL: Duration = Duration::from_millis(50);
+/// Longest a question waits for an index that is only being opened.
+const OPEN_WAIT: Duration = Duration::from_secs(2);
+/// Longest a plain question waits for a first build it could read already: a
+/// small project's is done by then, and its answer whole.
+const WHOLE_WAIT: Duration = Duration::from_secs(1);
+const READY_POLL: Duration = Duration::from_millis(20);
 /// Rows a description or an unknown name answers with, unless the call says
 /// otherwise: past the first few they are guesses.
 const GUESS_ROWS: u16 = 10;
 
-/// Give an index that is still starting a moment to become readable. It holds
-/// no store read, and an index that is ready, disabled or failed costs none.
-pub async fn settle(owner: &AtlasOwnerPort, project: &ProjectId, root: Option<&RootId>) {
-    let until = Instant::now() + READY_WAIT;
-    while starting(owner, project, root) && Instant::now() < until {
+/// Give the index `asked` is about a moment, at most half the time left until
+/// `deadline`: the answer needs the rest. The caller holds no store read and
+/// no worker meanwhile.
+pub async fn settle(
+    owner: &AtlasOwnerPort,
+    asked: &AnyOp,
+    scope: &Scope,
+    folder: Option<&NativePath>,
+    deadline: Instant,
+) {
+    let start = Instant::now();
+    let most = deadline.saturating_duration_since(start) / 2;
+    while patience(owner, asked, scope, folder).is_some_and(|it| start.elapsed() < it.min(most)) {
         tokio::time::sleep(READY_POLL).await;
     }
 }
 
-/// Whether the index of this project is still being built for the first time.
-pub fn starting(owner: &AtlasOwnerPort, project: &ProjectId, root: Option<&RootId>) -> bool {
-    owner.is_available()
-        && match owner.status(project, root) {
-            Ok(Read::Present { value }) => building(&value),
-            // The host has not reached this project's registration yet.
-            Ok(Read::Unknown { .. }) => true,
-            Ok(Read::Absent { .. } | Read::Unreadable { .. }) | Err(_) => false,
+/// How long an Atlas question may wait for its index as that is now; absent
+/// for one that is ready, disabled or failed, and for any other call.
+pub fn patience(
+    owner: &AtlasOwnerPort,
+    asked: &AnyOp,
+    scope: &Scope,
+    folder: Option<&NativePath>,
+) -> Option<Duration> {
+    let (Scope::Project(project), Some(options)) = (scope, asked.atlas_options()) else {
+        return None;
+    };
+    // A remote question reads another machine's index.
+    if !owner.is_available() || matches!(asked, AnyOp::RemoteAtlas(_)) {
+        return None;
+    }
+    let place = owner.place(project, options.root.as_ref(), folder);
+    let root = place.ok().and_then(|(root, _)| root);
+    match owner.status(project, root.as_ref()) {
+        Ok(Read::Present { value }) if !building(&value) => None,
+        Ok(Read::Present { value }) if super::readable(&value) => {
+            matches!(asked, AnyOp::AtlasAsk(_)).then_some(WHOLE_WAIT)
         }
+        // Unknown: the host has not reached this project's registration yet.
+        Ok(Read::Present { .. } | Read::Unknown { .. }) => Some(OPEN_WAIT),
+        Ok(Read::Absent { .. } | Read::Unreadable { .. }) | Err(_) => None,
+    }
 }
 
 fn building(index: &IndexSummary) -> bool {
