@@ -702,6 +702,16 @@ pub(crate) fn ident(text: &str) -> &str {
     &text[..end]
 }
 
+/// The word `text` ends with (letters, digits, `_`).
+pub(crate) fn trailing_ident(text: &str) -> &str {
+    let start = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    &text[start..]
+}
+
 /// `text` after a leading keyword, only when the keyword ends at an
 /// identifier boundary (`fun` but not `function`, `enum` but not
 /// `enumerable`).

@@ -170,26 +170,4 @@ pub(super) static ROWS: &[Spec] = &[
         roots: "lisp",
         ..LISP
     },
-    Spec {
-        tag: "fennel",
-        ext: "fnl janet hy",
-        run: "fennel janet hy",
-        lex: LexSpec {
-            line: &[";", "#"],
-            blocks: &[],
-            features: MULTILINE | HASH_AFTER_SPACE,
-            ..SEMICOLON
-        },
-        name_chars: "-+*<>=!?&%$~^",
-        scopes: &[".", ":", "/"],
-        forms: &[
-            def("( macro|defmacro|defmacro- @", Macro),
-            def("( fn|lambda|defn|defn-|varfn @", Function),
-            def("( defclass @", Class),
-            def("( local|global|var|def|def-|setv @", Variable),
-        ],
-        imports: &["... ( require|import|include ~: @*"],
-        index: "init",
-        ..LISP
-    },
 ];

@@ -1,5 +1,5 @@
 //! Declarations no leading word announces: equations, clauses, style rules,
-//! markup elements, settings and TeX commands.
+//! markup elements and TeX commands.
 use super::{Spec, body, flow, outline::Found, pattern, source::Source, trait_of};
 use crate::index::extract::{MAX_SYMBOLS, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -16,9 +16,6 @@ pub(super) fn add(spec: &Spec, source: &Source<'_>, found: &mut Vec<Found>) {
     }
     if spec.is(trait_of::ELEMENTS) {
         elements(source, found);
-    }
-    if spec.is(trait_of::SETTINGS) {
-        settings(source, found);
     }
     if spec.is(trait_of::TEX) {
         tex(source, found);
@@ -47,7 +44,6 @@ pub(super) fn leads(spec: &Spec, source: &Source<'_>, at: usize) -> bool {
         || spec.is(trait_of::LABELS) && margin && text.contains(':')
         || spec.is(trait_of::SELECTORS) && text.ends_with(['{', ','])
         || spec.is(trait_of::SELECTOR_METHODS) && text.starts_with(['-', '+'])
-        || spec.is(trait_of::SETTINGS) && at == line.body
 }
 
 /// Words that lead a line at the margin without naming a function.
@@ -471,41 +467,6 @@ fn strip_tags(text: &str) -> String {
         }
     }
     out.trim_end().to_owned()
-}
-
-/// `[section]` headers and the keys under them.
-fn settings(source: &Source<'_>, found: &mut Vec<Found>) {
-    for line in &source.lines {
-        if line.is_blank() || found.len() >= MAX_SYMBOLS {
-            continue;
-        }
-        let text = source.raw_slice(line.body, line.end);
-        if let Some(inner) = text
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-        {
-            let name = inner.trim_matches(['[', ']', ' ']);
-            if !name.is_empty() {
-                let mut one = Found::new(name, SymbolKind::Table, line.body, line.end, line.end);
-                one.rank = Some(1);
-                found.push(one);
-            }
-            continue;
-        }
-        let text = text.strip_prefix("export ").unwrap_or(text);
-        let Some(cut) = text.find(['=', ':']) else {
-            continue;
-        };
-        let key = text[..cut].trim_end();
-        let plain = !key.is_empty()
-            && key.len() <= 128
-            && !key
-                .contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '{' | '<'));
-        if plain {
-            let start = line.end - source.raw_slice(line.body, line.end).len();
-            found.push(Found::new(key, SymbolKind::Key, start, line.end, line.end));
-        }
-    }
 }
 
 const TEX_LEVELS: &[&str] = &[

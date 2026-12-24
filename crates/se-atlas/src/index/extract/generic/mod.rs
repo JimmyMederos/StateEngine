@@ -63,8 +63,6 @@ pub(crate) mod trait_of {
     pub const SELECTORS: u32 = 1 << 11;
     /// Markup elements: headings, `id="..."`.
     pub const ELEMENTS: u32 = 1 << 12;
-    /// `[section]` and `key = value`.
-    pub const SETTINGS: u32 = 1 << 13;
     /// `\section{Title}`.
     pub const TEX: u32 = 1 << 14;
     /// The spec was guessed from one file's text.
@@ -322,7 +320,7 @@ static LOOKUP: LazyLock<Lookup> = LazyLock::new(|| {
 const PROSE: &str = "txt text rst adoc asciidoc org textile wiki log out csv tsv psv dat po pot srt vtt eml mbox \
     ics vcf bib ris diff patch rej sum sha256 sha512 sha1 md5 asc pem crt cer key pub sig lst man 1 2 3 4 5 6 7 8 \
     stderr stdout snap ndjson jsonl geojson map har dic aff ftl strings xliff lock license rtf svg \
-    pod ps eps afm xpm xbm page dtd ent pc la";
+    pod ps eps afm xpm xbm page dtd ent pc la roff mdoc ms me mm1 tmac";
 const PROSE_NAMES: &str = "license licence copying copyright readme changelog changes history news authors \
     contributors credits notice todo install thanks maintainers version codeowners owners patents unlicense";
 

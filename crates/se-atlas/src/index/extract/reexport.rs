@@ -6,6 +6,7 @@
 //! (`export * as ns from './m'`) without lossy collapse when combined on one
 //! import spelling.
 use super::declared::ident_byte;
+use super::members::split_top;
 
 /// Whether an edge carries an unaliased Go package import (`import "pkg/path"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -544,7 +545,7 @@ pub(crate) fn expand_rust_tree(
     match tree.find('{') {
         Some(open) if tree.ends_with('}') => {
             let base = join(tree[..open].trim_end_matches("::"));
-            for part in split_top_level(&tree[open + 1..tree.len() - 1]) {
+            for part in split_top(&tree[open + 1..tree.len() - 1], b',') {
                 let (item, alias) = split_rust_alias(part);
                 match item {
                     "" => {}
@@ -579,25 +580,6 @@ fn split_rust_alias(item: &str) -> (&str, Option<&str>) {
         Some((path, alias)) => (path.trim(), Some(alias.trim()).filter(|a| !a.is_empty())),
         None => (item.trim(), None),
     }
-}
-
-fn split_top_level(text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, b) in text.bytes().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            b',' if depth == 0 => {
-                parts.push(text[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(text[start..].trim());
-    parts
 }
 
 #[cfg(test)]

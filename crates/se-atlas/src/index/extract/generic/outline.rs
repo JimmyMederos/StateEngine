@@ -9,7 +9,7 @@ use super::{
 };
 use crate::index::extract::{
     MAX_SYMBOLS, SymbolKind,
-    outline::{Builder, Decl},
+    outline::{Builder, Decl, trailing_ident},
 };
 
 /// One recognised declaration, before nesting.
@@ -348,21 +348,13 @@ pub(crate) fn declares(spec: &Spec, raw: &str, code: &str, at: usize) -> bool {
         return true;
     }
     let before = source.slice(line.body, at).trim_end();
-    let word = before
-        .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .map_or(before, |cut| {
-            before[cut..].trim_start_matches(|c: char| !(c.is_alphanumeric() || c == '_'))
-        });
+    let word = trailing_ident(before);
     if spec.is(trait_of::LEARNED) {
         return learn::declaring(word);
     }
     // Not the first statement of its line: `interface A { function b(); }`.
     let leads = |form: &super::Form| form.pattern.split([' ', '|']).any(|token| token == word);
     if learn::declaring(word) && spec.forms.iter().any(leads) {
-        return true;
-    }
-    // Another clause of a function: `| size_of (Item n) = n`.
-    if spec.tag == "sml" && before == "|" {
         return true;
     }
     // `Type name(` with a body on a later line.

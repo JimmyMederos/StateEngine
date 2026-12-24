@@ -107,31 +107,4 @@ pub(super) static ROWS: &[Spec] = &[
         role: Role::Data,
         ..Spec::NONE
     },
-    Spec {
-        tag: "linker-script",
-        ext: "ld lds ldscript",
-        lex: C_LIKE,
-        name_chars: ".",
-        forms: &[
-            def("@=SECTIONS|MEMORY|PHDRS", Section),
-            def("@ ~() :", Key),
-            one("@ =", Variable),
-        ],
-        imports: &["INCLUDE @/"],
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "tablegen",
-        ext: "td",
-        lex: LexSpec {
-            quotes: b"\"",
-            ..C_LIKE
-        },
-        forms: &[
-            def("class|multiclass @", Class),
-            def("def|defm @", Variable),
-        ],
-        imports: &["include @\""],
-        ..Spec::NONE
-    },
 ];

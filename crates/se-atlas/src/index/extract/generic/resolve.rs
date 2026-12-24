@@ -5,7 +5,7 @@
 //! from the language's source folders, and then by its last part: the one
 //! file whose name and folders answer to every part. Two answers are none.
 use super::{Grammar, Role, Spec, listed};
-use crate::index::extract::paths::normalize;
+use crate::index::extract::paths::{dir_of, normalize, split_path};
 use std::collections::{HashMap, HashSet};
 
 /// Folders walked up from an importing file.
@@ -23,14 +23,6 @@ fn fold(part: &str) -> String {
         .filter(|c| !matches!(c, '_' | '-'))
         .flat_map(char::to_lowercase)
         .collect()
-}
-
-fn split_path(path: &str) -> (&str, &str, &str) {
-    let (dir, name) = path
-        .rfind('/')
-        .map_or(("", path), |at| path.split_at(at + 1));
-    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-    (dir, stem, ext)
 }
 
 /// The row whose imports may mean `path`; an ending nobody listed counts as
@@ -173,9 +165,7 @@ impl Lookup<'_> {
         if let Some(found) = known(full.to_owned()) {
             return Some(found);
         }
-        let (dir, name) = full
-            .rfind('/')
-            .map_or(("", full), |at| full.split_at(at + 1));
+        let (dir, name) = full.split_at(dir_of(full).len());
         let exts = if spec == PLAIN {
             split_path(self.from).2
         } else {

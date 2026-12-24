@@ -1,6 +1,7 @@
 //! How each language names and places its tests, beyond the conventions the
 //! built-in languages use.
 use super::listed;
+use crate::index::extract::paths::split_path;
 
 /// Endings that mark a test file, as `(suffix of the stem, extensions)`.
 const SUFFIXES: &[(&str, &str)] = &[
@@ -33,14 +34,6 @@ const PREFIXES: &[(&str, &str)] = &[
 
 const FOLDERS: &str = "t testing test tests spec specs";
 
-fn split(path: &str) -> (&str, &str, &str) {
-    let (dir, name) = path
-        .rfind('/')
-        .map_or(("", path), |at| path.split_at(at + 1));
-    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-    (dir, stem, ext)
-}
-
 /// What is left of a test's stem once its mark is taken off.
 fn subject<'x>(stem: &'x str, ext: &str) -> Option<&'x str> {
     let ext = ext.to_ascii_lowercase();
@@ -59,7 +52,7 @@ fn subject<'x>(stem: &'x str, ext: &str) -> Option<&'x str> {
 
 /// Whether a file's name marks it as a test in its language.
 pub(crate) fn is_test_name(path: &str) -> bool {
-    let (dir, stem, ext) = split(path);
+    let (dir, stem, ext) = split_path(path);
     if matches!(ext, "bats" | "feature") {
         return true;
     }
@@ -70,7 +63,7 @@ pub(crate) fn is_test_name(path: &str) -> bool {
 /// Source files a test's name says it covers, in the folders its language
 /// keeps sources in.
 pub(crate) fn sources(path: &str) -> Vec<String> {
-    let (dir, stem, ext) = split(path);
+    let (dir, stem, ext) = split_path(path);
     let Some(subject) = subject(stem, ext) else {
         return Vec::new();
     };

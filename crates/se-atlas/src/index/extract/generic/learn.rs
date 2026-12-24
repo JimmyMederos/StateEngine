@@ -88,9 +88,10 @@ fn unlisted(marker: &'static str, shape: Shape, quotes: &'static [u8]) -> Spec {
         },
         shape,
         mods: "pub public private protected export static async abstract final override open internal inline \
-            extern external sealed partial virtual local global shared pure unsafe default",
+            extern external sealed partial virtual local global shared pure unsafe default unit",
         traits: trait_of::LEARNED
             | trait_of::DECORATORS
+            | trait_of::ENUM_BODY
             | trait_of::SHARES_FOLDER
             | trait_of::BARE_CALLS,
         imports: &[
@@ -365,9 +366,9 @@ const FUNCTIONS: &str = "function func fun fn def define defn defun proc procedu
     task rule action handler hook operation op predicate theorem lemma test command query mutation event \
     entrypoint kernel word flow job step stage target recipe";
 const TYPES: &str = "class struct structure record union interface trait protocol type data newtype object entity message \
-    contract component actor service schema model table view widget template concept signature variant typedef \
+    contract component actor service schema model table widget template concept signature variant typedef \
     typealias enum enumeration role mixin resource circuit";
-const MODULES: &str = "module namespace package library unit program scope app application agent machine workflow pipeline";
+const MODULES: &str = "module namespace package library program scope app application agent machine workflow pipeline";
 const VALUES: &str = "const let var val constant static global param parameter field property attribute input output \
     signal port state local";
 
@@ -501,7 +502,14 @@ pub(super) fn recognise(spec: &Spec, source: &Source<'_>) -> Vec<Found> {
             if let Some(kind) = kind_of(word) {
                 let quoted = source.slice(guess.name.0, guess.name.1).trim().is_empty();
                 if fits(kind, guess.follow) || quoted && guess.follow == Follow::Body {
-                    found.push(declare(spec, source, &guess, kind, &lead));
+                    // `let area = (r) => {` names a function.
+                    let value = matches!(kind, SymbolKind::Const | SymbolKind::Variable);
+                    let function = value
+                        .then(|| bare_function(spec, source, index, guess.name.0))
+                        .flatten();
+                    found.push(
+                        function.unwrap_or_else(|| declare(spec, source, &guess, kind, &lead)),
+                    );
                     continue;
                 }
             }
@@ -522,7 +530,10 @@ pub(super) fn recognise(spec: &Spec, source: &Source<'_>) -> Vec<Found> {
                 end: line.end,
             },
             &lead,
-        ) {
+        )
+        // `read: async func(..)` types a value.
+        .filter(|one| one.name != "func")
+        {
             found.push(one);
         }
     }
@@ -573,7 +584,9 @@ fn titled(source: &Source<'_>, guess: &Guess) -> bool {
 
 fn fits(kind: SymbolKind, follow: Follow) -> bool {
     match kind {
-        SymbolKind::Const | SymbolKind::Variable => follow == Follow::Value,
+        SymbolKind::Const | SymbolKind::Variable => {
+            matches!(follow, Follow::Value | Follow::Body)
+        }
         SymbolKind::Module => follow != Follow::Parameters,
         SymbolKind::Function | SymbolKind::Macro | SymbolKind::Test => follow != Follow::Nothing,
         _ => matches!(follow, Follow::Body | Follow::Value | Follow::Function),
@@ -708,6 +721,10 @@ fn bare_function(spec: &Spec, source: &Source<'_>, index: usize, at: usize) -> O
     // `Prop("name") {` passes a value; parameters are names. `Err(e) =>` is
     // an arm of a match.
     let open = source.skip_blank(found.name.1);
+    // `f = fn;` gives a value that is there already.
+    if source.slice(found.end, line.end).trim() == ";" {
+        return None;
+    }
     if source.byte(open) == b'(' {
         let arrow = source.slice(found.end.saturating_sub(2), found.end);
         if matches!(arrow, "=>" | "->")

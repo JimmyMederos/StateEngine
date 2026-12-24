@@ -1,8 +1,5 @@
 //! Interface definitions, schemas and query languages.
-use super::{
-    C_LIKE, HASH, LexSpec, Role, Shape, Spec, SymbolKind::*, def, feature::*, none, one,
-    trait_of::*,
-};
+use super::{C_LIKE, HASH, LexSpec, Spec, SymbolKind::*, def, feature::*, none, one, trait_of::*};
 
 pub(super) static ROWS: &[Spec] = &[
     Spec {
@@ -53,60 +50,6 @@ pub(super) static ROWS: &[Spec] = &[
         ..Spec::NONE
     },
     Spec {
-        tag: "capnp",
-        ext: "capnp",
-        lex: LexSpec {
-            features: 0,
-            ..HASH
-        },
-        forms: &[
-            none("using|$|\\@"),
-            def("struct @", Struct),
-            def("interface @", Interface),
-            def("enum @", Enum),
-            def("annotation @", Interface),
-            def("group|union @", Struct),
-            one("const @", Const),
-            one("@ \\@ @_ (", Method),
-            one("@ \\@ @_ ... :", Field),
-            one("@ \\@ @_ ;", Variant),
-            one("@ : group|union", Field),
-        ],
-        imports: &["... import @\""],
-        traits: DIGIT_NAMES,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "flatbuffers",
-        ext: "fbs",
-        lex: C_LIKE,
-        forms: &[
-            one("namespace @.", Namespace),
-            def("table|struct @", Struct),
-            def("enum @", Enum),
-            def("union @", Enum),
-            def("rpc_service @", Interface),
-            one("root_type @", Key),
-            one("@ :", Field),
-        ],
-        imports: &["include @\""],
-        traits: ENUM_BODY,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "avro-idl",
-        ext: "avdl",
-        lex: C_LIKE,
-        forms: &[
-            def("protocol @", Interface),
-            def("record|error|fixed @", Struct),
-            def("enum @", Enum),
-        ],
-        imports: &["import idl|protocol|schema @\""],
-        traits: ENUM_BODY | TYPED_FUNCTIONS | DECORATORS,
-        ..Spec::NONE
-    },
-    Spec {
         tag: "graphql",
         ext: "graphql gql graphqls",
         lex: LexSpec {
@@ -149,53 +92,6 @@ pub(super) static ROWS: &[Spec] = &[
         ..Spec::NONE
     },
     Spec {
-        tag: "smithy",
-        ext: "smithy",
-        lex: LexSpec {
-            quotes: b"\"",
-            features: TRIPLE,
-            ..C_LIKE
-        },
-        forms: &[
-            one("namespace @.", Namespace),
-            def("structure|union|map|list|set @", Struct),
-            def("service|resource @", Interface),
-            def("operation @", Function),
-            def("enum|intEnum @", Enum),
-            one(
-                "string|integer|boolean|timestamp|blob|long|double|float @",
-                Type,
-            ),
-            one("@ :", Field),
-        ],
-        imports: &["use @."],
-        traits: ENUM_BODY | DECORATORS,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "wit",
-        ext: "wit witx",
-        lex: LexSpec {
-            quotes: b"",
-            features: NESTED,
-            ..C_LIKE
-        },
-        name_chars: "-",
-        forms: &[
-            one("package @.", Module),
-            def("interface @", Interface),
-            def("world @", Interface),
-            def("record|resource|flags @", Struct),
-            def("variant|enum @", Enum),
-            one("type @ =", Type),
-            one("~export|import @ : ~async func", Function),
-            one("@ : @_", Field),
-        ],
-        imports: &["use @. ~.{"],
-        traits: ENUM_BODY | DECORATORS | SHARES_FOLDER,
-        ..Spec::NONE
-    },
-    Spec {
         tag: "interface-definition",
         ext: "idl aidl webidl midl fidl",
         lex: C_LIKE,
@@ -210,43 +106,6 @@ pub(super) static ROWS: &[Spec] = &[
         ],
         imports: &["import @\"", "import @.", "#include @\""],
         traits: ENUM_BODY | TYPED_FUNCTIONS | DECORATORS,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "asn1",
-        ext: "asn1 asn",
-        lex: LexSpec {
-            line: &["--"],
-            quotes: b"\"",
-            ..LexSpec::PLAIN
-        },
-        name_chars: "-",
-        forms: &[
-            none("begin|end"),
-            def("@A ::= SEQUENCE|SET|CHOICE|ENUMERATED", Struct),
-            one("@A ::=", Type),
-            one("@A DEFINITIONS", Module),
-        ],
-        role: Role::Data,
-        ..Spec::NONE
-    },
-    Spec {
-        tag: "grammar",
-        ext: "pest peg pegjs g4 lark ebnf bnf abnf lalrpop grammar",
-        lex: LexSpec {
-            line: &["//"],
-            blocks: &[("/*", "*/")],
-            quotes: b"\"'",
-            ..LexSpec::PLAIN
-        },
-        name_chars: "-",
-        shape: Shape::Semicolon,
-        forms: &[
-            none("import|options|return|if"),
-            one("grammar @", Module),
-            def("@ ~() ::=|:=|=|:|<-", Function),
-        ],
-        imports: &["import @"],
         ..Spec::NONE
     },
 ];

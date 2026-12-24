@@ -237,6 +237,10 @@ impl Mention<'_> {
             || ["<-", "->", "=>", "<|"].iter().any(|sign| self.before.ends_with(sign))
             || generic::listed("do then else and or not if unless while until return in begin try when print say puts echo", word);
         let ends = |sign: &str| self.after.starts_with(sign);
+        // An unlisted language may write `measure-disk` as one name.
+        if self.spec.is(trait_of::LEARNED) && !self.spaced && ends("-") {
+            return false;
+        }
         if ["=", ":", ",", "."].iter().any(|sign| ends(sign)) && !ends("==") {
             return member && ends(".") && !ends("..");
         }

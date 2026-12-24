@@ -676,7 +676,7 @@ pub(crate) fn data(path: &str) -> bool {
 /// Whether a file in `grammar` holds records or settings. Styles and typeset
 /// documents call nothing either, but people write them line by line.
 fn records(grammar: Grammar, path: &str) -> bool {
-    const WRITTEN: [&str; 6] = ["css", "scss", "less", "sass", "latex", "roff"];
+    const WRITTEN: [&str; 5] = ["css", "scss", "less", "sass", "latex"];
     const ENDINGS: &str = "csv tsv psv lock jsonl ndjson geojson har snap svg po pot xliff";
     match grammar {
         Grammar::Json | Grammar::Toml | Grammar::Yaml => true,

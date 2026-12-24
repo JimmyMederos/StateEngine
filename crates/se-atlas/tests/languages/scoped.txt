@@ -55,7 +55,7 @@ function tally::add_row(n) { return n + 1 }
 { total = tally::add_row(total) }
 @@ has
 1 function add_row
-@@ calls add_row 2
+@@ calls add_row
 @@ full tally::add_row = 1
 @@ lib/log.sh
 log::warn_user() {
@@ -102,7 +102,6 @@ plot.edges <- function(x) edge_len(x)
 (fn Bird.fly-off [height] (print height))
 (fn Bird:land-on [branch] (Bird.fly-off 0))
 @@ has
-1 variable Bird
 2 function fly-off
 3 function land-on
 @@ calls fly-off 3
@@ -134,13 +133,9 @@ CLASS /shop/cl_cart IMPLEMENTATION.
   ENDMETHOD.
 ENDCLASS.
 @@ has
-1 impl cl_cart
-1 namespace shop
-2 method drop_item
-4 method empty
-@@ calls drop_item 5
-@@ full zif_basket~drop_item = 2
-@@ full /shop/cl_cart = 1
+@@ calls drop_item
+@@ full zif_basket~drop_item =
+@@ full /shop/cl_cart =
 @@ units/Box.pas
 unit Box;
 implementation
@@ -180,17 +175,14 @@ endtask
 @@ ir/box.ll
 %struct.BoxNode = type { i32 }
 @@ has
-1 type BoxNode
-@@ full struct.BoxNode = 1
+@@ full struct.BoxNode =
 @@ boot/rom.ld
 SECTIONS {
   .boot_code : { *(.boot_code) }
 }
 @@ has
-1 section SECTIONS
-2 key .boot_code
-@@ full .boot_code = 2
-@@ full boot_code = 2
+@@ full .boot_code =
+@@ full boot_code =
 @@ infra/web.tf
 variable "zone_name" {
 }

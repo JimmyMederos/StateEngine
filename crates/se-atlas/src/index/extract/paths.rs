@@ -6,6 +6,13 @@ pub(super) fn dir_of(path: &str) -> &str {
     path.rfind('/').map_or("", |at| &path[..=at])
 }
 
+/// Its folder, its name up to the last dot, and its ending.
+pub(super) fn split_path(path: &str) -> (&str, &str, &str) {
+    let (dir, name) = path.split_at(dir_of(path).len());
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    (dir, stem, ext)
+}
+
 pub(super) fn parent_dir(dir: &str) -> String {
     let trimmed = dir.trim_end_matches('/');
     trimmed

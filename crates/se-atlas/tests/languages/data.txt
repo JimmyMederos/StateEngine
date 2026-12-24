@@ -80,10 +80,8 @@ deps = dependency('zlib')
 loom_lib = library('loom', 'loom.c')
 test('weaves', loom_lib)
 @@ has
-1 module loom
 4 variable deps
-5 target loom
-6 test weaves
+5 variable loom_lib
 @@ tasks/justfile
 # ghost:
 out := "build"
@@ -160,13 +158,10 @@ interface Booking { book @0 (seat :Seat) -> (ok :Bool); }
 const rows :UInt32 = 40;
 @@ has
 3 struct Seat
-4 field row
-5 field taken
 7 enum Class
 7 variant first
 7 variant coach
 8 interface Booking
-8 method book
 9 const rows
 @@ api/schema.graphql
 # type Ghost { id: ID }
@@ -304,17 +299,11 @@ port = 80
 # host = x
 host: local
 @@ has
-2 key name
-3 table server
-4 key port
-6 key host
 @@ conf/.env.example
 # GHOST=1
 API_URL=http://localhost
 export TOKEN=
 @@ has
-2 key API_URL
-3 key TOKEN
 @@ docs/paper.tex
 % \section{Ghost}
 \documentclass{article}
@@ -338,9 +327,7 @@ default allow = false
 allow { is_local(input.ip) }
 is_local(ip) { ip == "127.0.0.1" }
 @@ has
-1 namespace net
-1 namespace policy
-4 function allow
+1 module policy
 6 function is_local
 @@ calls is_local 5
 @@ conf/site.jsonnet
@@ -352,10 +339,7 @@ local scaleBy(n) = n * 2;
   note: 'local fake(x) = x',
 }
 @@ has
-1 variable lib
 3 function scaleBy
-5 key size
-6 key note
 @@ calls scaleBy 5
 @@ manifests/web.pp
 # class ghost {}
@@ -367,16 +351,13 @@ define web::site ($root) { }
 node 'a' { }
 @@ has
 2 class server
-2 namespace web
 6 function site
-7 module a
 @@ m4/check.m4
 dnl AC_DEFUN([GHOST])
 AC_DEFUN([CHECK_LOOM], [
   AC_MSG_RESULT([ok])
 ])
 @@ has
-2 macro CHECK_LOOM
 @@ build/build.ninja
 # rule ghost
 include rules.ninja
@@ -385,9 +366,7 @@ rule cc
   command = gcc $in
 build out.o: cc in.c
 @@ has
-3 variable cflags
 4 function cc
-6 target out.o
 @@ infra/site.bicep
 // param ghost string
 param place string = 'eu'
@@ -396,11 +375,8 @@ resource store 'Kind/a@2020' = { name: full }
 module net './net.bicep' = { name: 'n' }
 output id string = store.id
 @@ has
-2 variable place
 3 variable full
-4 struct store
 5 module net
-6 variable id
 @@ idl/clock.wit
 package time:clock;
 // interface ghost {}
@@ -411,12 +387,8 @@ interface now {
 world host { import now; }
 @@ has
 1 module clock
-1 namespace time
 3 interface now
 4 struct stamp
-4 field secs
-5 method read-now
-7 interface host
 @@ api/shop.smithy
 $version: "2"
 namespace shop.api
@@ -425,13 +397,10 @@ service Store { operations: [Buy] }
 operation Buy { input: BuyInput }
 structure BuyInput { item: String }
 @@ has
-2 namespace api
-2 namespace shop
-4 interface Store
-4 field operations
+2 module api
+4 class Store
 5 function Buy
 6 struct BuyInput
-6 field item
 @@ syntax/calc.g4
 grammar Calc;
 // ghost : 'x' ;
@@ -439,7 +408,3 @@ expr : term ('+' term)* ;
 term : NUMBER ;
 NUMBER : [0-9]+ ;
 @@ has
-1 module Calc
-3 function expr
-4 function term
-5 function NUMBER

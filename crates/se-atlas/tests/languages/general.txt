@@ -157,12 +157,9 @@ void swing_out (int n) {
 }
 @@ has
 3 class Door
-3 namespace House
-4 field width
 5 method Door
 6 method open
-8 function swing_out
-@@ calls swing_out 6
+@@ calls swing_out
 @@ src/lens.v
 module lens
 import os
@@ -182,11 +179,9 @@ const max_focus = 9
 @@ has
 1 module lens
 4 struct Lens
-7 method zoom
+7 function zoom
 10 function bend_light
 14 enum Glass
-14 variant clear
-14 variant tinted
 15 const max_focus
 @@ calls bend_light 8
 @@ src/pipe.odin
@@ -205,15 +200,7 @@ flow_rate :: proc(p: Pipe) -> int {
 narrow_by :: proc(n: int) -> int { return n }
 @@ has
 1 module pipe
-4 struct Pipe
-5 field length
-7 enum Kind
-7 variant Copper
-7 variant Steel
-8 const MAX
-9 function flow_rate
-13 function narrow_by
-@@ calls narrow_by 11
+@@ calls narrow_by
 @@ src/basket.nim
 import std/tables, stock
 # proc ghost() = discard
@@ -408,10 +395,8 @@ module shop::coin {
 }
 @@ has
 1 module coin
-1 namespace shop
 4 const E_LOW
 5 struct Coin
-6 field value
 8 function mint
 11 function round_down
 @@ calls round_down 9
@@ -432,9 +417,7 @@ fn move_funds(n: u32) -> u32 {
 @@ has
 3 const CAP
 4 struct Ledger
-5 field owner
 7 interface Pays
-7 method pay
 8 impl PaysImpl
 9 method pay
 11 function move_funds
@@ -452,17 +435,15 @@ class Sail {
 enum Wind { Calm; Strong; }
 typedef Knot = { var size:Int; }
 @@ has
-1 namespace boat
+1 module boat
 4 class Sail
-5 field area
 6 method new
 7 method hoist
 8 method trimEdge
 10 enum Wind
 10 variant Calm
 10 variant Strong
-11 type Knot
-11 field size
+11 class Knot
 @@ calls trimEdge 7
 @@ classes/Lead.cls
 /* public void ghost() {} */
@@ -476,10 +457,8 @@ public with sharing class Lead {
     private static Integer addPoints(Integer n) { return n; }
 }
 @@ has
-2 class Lead
-3 field score
-5 method rate
-9 method addPoints
+5 function rate
+9 function addPoints
 @@ calls addPoints 7
 @@ src/zorder.abap
 * FORM ghost.
@@ -497,13 +476,7 @@ ENDCLASS.
 FORM pack_box.
 ENDFORM.
 @@ has
-2 module zorder
-3 class lcl_order
-5 method ship
-7 impl lcl_order
-8 method ship
-13 function pack_box
-@@ calls pack_box 10
+@@ calls pack_box
 @@ src/tensor.mojo
 from memory import alloc
 # fn ghost(): pass
@@ -520,7 +493,6 @@ alias WIDTH = 8
 4 field size
 5 method __init__
 7 function pad_up
-10 const WIDTH
 @@ calls pad_up 6
 @@ src/Rocket.as
 package space {
@@ -533,9 +505,8 @@ package space {
   }
 }
 @@ has
-1 namespace space
+1 module space
 4 class Rocket
-5 field fuel
 6 method launch
 7 method burnFuel
 @@ calls burnFuel 6

@@ -7,7 +7,7 @@ pub(crate) use types::{Trailing, anonymous_block, anonymous_typedef, trailing_na
 
 use super::{
     members::{Part, Place, offset_in, split_top},
-    outline::{Decl, Scope, SymbolKind, before_paren, ident, keyword, skip_group},
+    outline::{Decl, Scope, SymbolKind, before_paren, ident, keyword, skip_group, trailing_ident},
 };
 
 const MODIFIERS: &[&str] = &[
@@ -530,16 +530,6 @@ fn value_start(text: &str) -> Option<usize> {
         b':' => bytes.get(at + 1) != Some(&b':') && at > 0 && bytes[at - 1] != b':',
         _ => false,
     })
-}
-
-/// The identifier `text` ends with.
-fn trailing_ident(text: &str) -> &str {
-    let start = text
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
-        .map_or(0, |(at, c)| at + c.len_utf8());
-    &text[start..]
 }
 
 /// `using Name = Type`.

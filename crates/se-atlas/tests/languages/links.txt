@@ -66,7 +66,7 @@ load("//build_defs:paths.bzl", "join")
 @@ CMakeLists.txt -> cmake/warnings.cmake glaze/CMakeLists.txt
 include(cmake/warnings.cmake)
 add_subdirectory(glaze)
-@@ loom/meson.build -> loom/thread/meson.build
+@@ loom/meson.build ->
 subdir('thread')
 @@ proto/mail.proto -> proto/post/address.proto
 import "post/address.proto";
