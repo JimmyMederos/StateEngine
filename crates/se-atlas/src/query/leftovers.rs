@@ -280,7 +280,9 @@ impl<'a> Judge<'a> {
                 None => false,
             };
         let text = decode::text(bytes).unwrap_or_default();
-        let sources = self.sources.as_ref();
+        // No import brings a private name to a file outside its module.
+        let closed = foreign && self.delta.private;
+        let sources = self.sources.as_ref().filter(|_| !closed);
         let sources = sources.filter(|_| same_family(&self.delta.path, path));
         let reach = match sources {
             Some(sources) => sources.reach(file, path, &text)?,
