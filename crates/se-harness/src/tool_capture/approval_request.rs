@@ -261,7 +261,8 @@ impl Scrub {
                     out.insert(field.to_owned(), value);
                 }
                 None => self.under("metadata", |scrub| {
-                    scrub.insert(&mut metadata, key, value, false, &Invocation::default());
+                    let hide = redact::is_secret_under(key, value);
+                    scrub.insert(&mut metadata, key, value, hide, &Invocation::default());
                 }),
             }
         }
@@ -281,14 +282,13 @@ impl Scrub {
             Value::String(text) => self.argument_text(text, run),
             Value::Array(items) => Value::Array(self.array(items, run.clone())),
             Value::Object(fields) => {
-                let named_secret = names_a_secret(fields);
                 let program = summary::raw_command_entry(fields)
                     .and_then(|(_, command)| command.as_str())
                     .map(Invocation::after)
                     .unwrap_or_default();
                 let mut out = Map::new();
                 for (key, field) in fields {
-                    let hide = named_secret && matches_any_norm(key, &["value", "values"]);
+                    let hide = redact::is_secret_field(fields, key, field);
                     let run = if matches_any_norm(key, &["args", "arguments", "argv"]) {
                         program.clone()
                     } else {
@@ -344,13 +344,11 @@ impl Scrub {
             name = format!("{clean} ({copy})");
             copy += 1;
         }
-        let user = matches!(key, "-u" | "-U" | "--user" | "--proxy-user")
-            && value.as_str().is_some_and(|value| value.contains(':'));
         let value = self.under(&name, |scrub| {
             if replaced {
                 scrub.mark();
             }
-            if hide || user || redact::is_sensitive_key(key) {
+            if hide {
                 scrub.hidden(value)
             } else {
                 scrub.argument(value, run)
@@ -387,14 +385,6 @@ fn ancestor(path: &str, depth: usize) -> &str {
         end = next;
     }
     path.get(..end).unwrap_or(path)
-}
-
-/// `{"name": "API_TOKEN", "value": "..."}`, as environment and header lists spell a secret.
-fn names_a_secret(fields: &Map<String, Value>) -> bool {
-    fields.iter().any(|(key, value)| {
-        matches_any_norm(key, &["name", "key", "header", "variable"])
-            && value.as_str().is_some_and(redact::is_sensitive_key)
-    })
 }
 
 /// Fit the request under its byte bound by shortening the longest strings and

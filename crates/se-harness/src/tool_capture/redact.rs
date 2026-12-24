@@ -1,6 +1,8 @@
 //! Secret redaction, terminal sanitization, and UTF-8-safe truncation for
 //! approval prompts, tool summaries, and refusal / approval history records.
+use super::workspace_targets::matches_any_norm;
 use regex::Regex;
+use serde_json::{Map, Value};
 use std::{borrow::Cow, sync::OnceLock};
 
 mod user_flag;
@@ -56,6 +58,32 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
         || upper.contains("COOKIE")
         || upper.contains("CREDENTIAL")
         || names_secret_material(clean)
+}
+
+/// Whether the field `key` of `fields` holds a secret: by its own name, or by
+/// the one beside it, as environment and header lists spell
+/// `{"name": "API_TOKEN", "value": "..."}`.
+pub(crate) fn is_secret_field(fields: &Map<String, Value>, key: &str, value: &Value) -> bool {
+    is_secret_under(key, value)
+        || matches_any_norm(key, &["value", "values"])
+            && fields.iter().any(|(label, name)| {
+                matches_any_norm(label, &["name", "key", "header", "variable"])
+                    && name
+                        .as_str()
+                        .is_some_and(|name| is_secret_under(name, value))
+            })
+}
+
+/// Whether `value` is a secret under `name`: a name that says so, or the flag
+/// that takes `name:password` when the value has that form.
+pub(crate) fn is_secret_under(name: &str, value: &Value) -> bool {
+    let has_password = |value: &Value| value.as_str().is_some_and(|text| text.contains(':'));
+    is_sensitive_key(name)
+        || user_flag::is_flag(strip_token_punctuation(name))
+            && match value {
+                Value::Array(items) => items.iter().any(has_password),
+                value => has_password(value),
+            }
 }
 
 /// Secret names in any spelling: `privateKey`, `client-secret`, `Access_Key`.

@@ -10,6 +10,12 @@ const MAX_NESTING: usize = 8;
 /// Short curl switches without a value, which may stand before `u` in one word.
 const CURL_SWITCHES: &str = "#012346BGIJLMNORSVZafgijklnpqsv";
 
+const LONG_FLAGS: [&str; 2] = ["--user", "--proxy-user"];
+
+/// What stands around a word of a written list or object, as in
+/// `["curl", "-u", ...]` and `{"-u": ...}`.
+const AROUND: [char; 6] = ['[', ']', '{', '}', ',', ':'];
+
 /// What parts name and password for most programs.
 const COLON: &[char] = &[':'];
 
@@ -36,6 +42,14 @@ pub(crate) struct Invocation {
     awaiting: bool,
 }
 
+/// Whether `name` is the flag alone, as a field that holds its value is named.
+pub(super) fn is_flag(name: &str) -> bool {
+    matches!(name, "-u" | "-U")
+        || LONG_FLAGS
+            .iter()
+            .any(|flag| name.eq_ignore_ascii_case(flag))
+}
+
 impl Invocation {
     /// The state after `command`, for arguments that are kept apart from it.
     pub(crate) fn after(command: &str) -> Self {
@@ -55,26 +69,30 @@ impl Invocation {
         if std::mem::take(&mut self.awaiting) && word.contains(separators) {
             return Some(0);
         }
-        // Words of a list written out, as in `["curl", "-u", ...]`.
-        let key = word.ends_with(':');
-        let word = word.trim_matches(['[', ']', '{', '}', ',', ':']);
-        if let Some(at) = self.flag_end(word) {
-            let value = word.get(at..).unwrap_or_default();
-            self.awaiting = value.is_empty();
-            return value.contains(separators).then_some(at);
+        let opened = word.trim_start_matches(AROUND);
+        let bare = opened.trim_end_matches(AROUND);
+        if let Some(at) = self.flag_end(bare) {
+            self.awaiting = at == bare.len();
+            // What closes the word may be the end of a value: `NAME:` is a
+            // name with an empty password.
+            let value = opened.get(at..).unwrap_or_default();
+            let secret = !self.awaiting && value.contains(separators);
+            return secret.then_some(word.len() - opened.len() + at);
         }
-        if !key && !word.starts_with('-') && !is_assignment(word) {
-            self.name(word);
+        // `$CURL` and `$(which curl)` may be any program.
+        if !word.ends_with(':') && !bare.starts_with(['-', '$']) && !is_assignment(bare) {
+            self.name(bare);
         }
         None
     }
 
     /// Where the value starts when `word` is the flag, alone or with its value.
     fn flag_end(&self, word: &str) -> Option<usize> {
-        for flag in ["--user", "--proxy-user"] {
-            match word.strip_prefix(flag) {
-                Some("") => return Some(flag.len()),
-                Some(rest) if rest.starts_with('=') => return Some(flag.len() + 1),
+        for flag in LONG_FLAGS {
+            let parts = word.split_at_checked(flag.len());
+            match parts.filter(|(name, _)| name.eq_ignore_ascii_case(flag)) {
+                Some((_, "")) => return Some(flag.len()),
+                Some((_, rest)) if rest.starts_with('=') => return Some(flag.len() + 1),
                 Some(_) | None => {}
             }
         }
@@ -177,6 +195,8 @@ fn scan(
 ) {
     let bytes = text.as_bytes();
     let mut lexer = Lexer::default();
+    // The commands that an open parenthesis interrupts.
+    let mut outer = Vec::new();
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
         if let Some(next) = continued_line(bytes, at) {
@@ -185,17 +205,13 @@ fn scan(
         }
         match byte {
             b'\n' => *run = Invocation::default(),
-            b'|' | b'&' | b';' | b'(' | b')' => {
+            b'|' | b'&' | b';' if !separates(bytes, at) => run.awaiting = false,
+            b'|' | b'&' | b';' => *run = Invocation::default(),
+            b'(' => {
                 run.awaiting = false;
-                // Between two words as in `?a=1&b=2` it may belong to one argument.
-                let apart = |at: Option<usize>| {
-                    at.and_then(|at| bytes.get(at))
-                        .is_none_or(u8::is_ascii_whitespace)
-                };
-                if apart(at.checked_sub(1)) || apart(at.checked_add(1)) {
-                    *run = Invocation::default();
-                }
+                outer.push(std::mem::take(run));
             }
+            b')' => *run = outer.pop().unwrap_or_default(),
             b'<' | b'>' => {}
             _ if byte.is_ascii_whitespace() => {}
             b'#' => {
@@ -221,9 +237,7 @@ fn scan(
                         found.push(origin.of(at + value)..origin.of(end));
                     }
                     None if depth < MAX_NESTING => {
-                        for part in &lexer.parts {
-                            part.scan(text, origin, run, depth + 1, found);
-                        }
+                        lexer.scan_parts(text, at..end, origin, run, depth + 1, found);
                     }
                     None => {}
                 }
@@ -232,6 +246,21 @@ fn scan(
             }
         }
         at += 1;
+    }
+}
+
+/// Whether the `|`, `&` or `;` at `at` ends a command. `2>&1`, `&>` and `>|`
+/// redirect, and a lone `&` as in `?a=1&b=2` may belong to one argument.
+fn separates(bytes: &[u8], at: usize) -> bool {
+    let before = at.checked_sub(1).and_then(|at| bytes.get(at));
+    let after = bytes.get(at + 1);
+    let apart = |byte: Option<&u8>| byte.is_none_or(u8::is_ascii_whitespace);
+    match bytes.get(at) {
+        Some(b'|') => before != Some(&b'>'),
+        Some(b'&') if before == Some(&b'&') || after == Some(&b'&') => true,
+        Some(b'&') if matches!(before, Some(b'<' | b'>')) || after == Some(&b'>') => false,
+        Some(b'&') => apart(before) || apart(after),
+        _ => true,
     }
 }
 
@@ -257,44 +286,62 @@ fn continued_line(bytes: &[u8], at: usize) -> Option<usize> {
 
 /// A quoted or substituted part of a word, which may hold a command itself.
 struct Part {
+    /// With what opens and closes it.
+    whole: Range<usize>,
     inner: Range<usize>,
-    /// A backslash inside escapes the next character.
-    escapes: bool,
+    close: u8,
 }
 
-impl Part {
+/// What a backslash escapes in double quotes, and outside of any.
+const IN_QUOTES: &[char] = &['"', '\\', '$', '`'];
+const OUTSIDE: &[char] = &['\'', '"', '\\', '$', '`'];
+
+/// Text that lost its quotes and escapes, each byte with its place before.
+struct Plain<'a> {
+    origin: Origin<'a>,
+    text: String,
+    map: Vec<usize>,
+}
+
+impl<'a> Plain<'a> {
+    fn new(origin: Origin<'a>) -> Self {
+        Self {
+            origin,
+            text: String::new(),
+            map: Vec::new(),
+        }
+    }
+
+    fn copy(&mut self, text: &str, piece: Range<usize>, escaped: &[char]) {
+        let start = piece.start;
+        let mut chars = text
+            .get(piece)
+            .unwrap_or_default()
+            .char_indices()
+            .peekable();
+        while let Some((at, mut char)) = chars.next() {
+            if char == '\\'
+                && let Some(next) = chars.next_if(|(_, next)| escaped.contains(next))
+            {
+                // It stands where its backslash does.
+                (_, char) = next;
+            }
+            self.text.push(char);
+            let origin = self.origin;
+            let places = (0..char.len_utf8()).map(|byte| origin.of(start + at + byte));
+            self.map.extend(places);
+        }
+    }
+
     fn scan(
-        &self,
-        text: &str,
-        origin: Origin<'_>,
-        run: &Invocation,
+        mut self,
+        end: usize,
+        run: &mut Invocation,
         depth: usize,
         found: &mut Vec<Range<usize>>,
     ) {
-        let inner = text.get(self.inner.clone()).unwrap_or_default();
-        let origin = origin.from(self.inner.start);
-        let mut run = Invocation {
-            awaiting: false,
-            ..run.clone()
-        };
-        if !self.escapes || !inner.contains('\\') {
-            return scan(inner, origin, &mut run, depth, found);
-        }
-        let (mut plain, mut map) = (String::with_capacity(inner.len()), Vec::new());
-        let mut chars = inner.char_indices().peekable();
-        while let Some((at, mut char)) = chars.next() {
-            if char == '\\'
-                && let Some(escaped) =
-                    chars.next_if(|(_, next)| matches!(next, '"' | '\\' | '$' | '`'))
-            {
-                // It stands where its backslash does.
-                (_, char) = escaped;
-            }
-            plain.push(char);
-            map.extend((0..char.len_utf8()).map(|byte| origin.of(at + byte)));
-        }
-        map.push(origin.of(inner.len()));
-        scan(&plain, Origin::Each(&map), &mut run, depth, found);
+        self.map.push(self.origin.of(end));
+        scan(&self.text, Origin::Each(&self.map), run, depth, found);
     }
 }
 
@@ -324,26 +371,82 @@ impl Lexer {
                     at += 2;
                     continue;
                 }
-                b'\'' => (at + 1, find(bytes, at + 1, |next| next == b'\'')),
-                b'"' | b'`' => (at + 1, unescaped(bytes, at + 1, byte)),
-                b'$' if bytes.get(at + 1) == Some(&b'(') && !self.unclosed => {
-                    let close = closing_paren(bytes, at + 2);
-                    self.unclosed = close.is_none();
-                    (at + 2, close)
+                b'\'' | b'"' | b'`' => (at + 1, byte),
+                b'$' if bytes.get(at + 1) == Some(&b'(') => (at + 2, b')'),
+                _ => {
+                    at += 1;
+                    continue;
                 }
-                _ => (at, None),
             };
-            let Some(close) = close else {
+            let Some(end) = self.part_end(bytes, from, close) else {
                 at += 1;
                 continue;
             };
             self.parts.push(Part {
-                inner: from..close,
-                escapes: matches!(byte, b'"' | b'`'),
+                whole: at..end + 1,
+                inner: from..end,
+                close,
             });
-            at = close + 1;
+            at = end + 1;
         }
         bytes.len()
+    }
+
+    fn part_end(&mut self, bytes: &[u8], from: usize, close: u8) -> Option<usize> {
+        let next = match close {
+            b'\'' => return find(bytes, from, |byte| byte == close),
+            b')' => None,
+            _ => Some(unescaped(bytes, from, close)?),
+        };
+        if self.unclosed {
+            return next;
+        }
+        let nested = closing(bytes, from, close);
+        self.unclosed = nested.is_none();
+        nested.or(next)
+    }
+
+    /// Read the parts of `word` as commands of their own. Quotes that touch
+    /// make one text, as in `'curl -u '\''name:password'\'`.
+    fn scan_parts(
+        &self,
+        text: &str,
+        word: Range<usize>,
+        origin: Origin<'_>,
+        run: &Invocation,
+        depth: usize,
+        found: &mut Vec<Range<usize>>,
+    ) {
+        let run = Invocation {
+            awaiting: false,
+            ..run.clone()
+        };
+        let is_quote = |part: &Part| matches!(part.close, b'\'' | b'"');
+        if !self.parts.iter().any(is_quote) {
+            for part in &self.parts {
+                let mut plain = Plain::new(origin);
+                let escaped = if part.close == b'`' { IN_QUOTES } else { &[] };
+                plain.copy(text, part.inner.clone(), escaped);
+                plain.scan(part.inner.end, &mut run.clone(), depth, found);
+            }
+            return;
+        }
+        let mut plain = Plain::new(origin);
+        let (mut at, mut end) = (word.start, word.end);
+        for part in &self.parts {
+            plain.copy(text, at..part.whole.start, OUTSIDE);
+            match part.close {
+                b'\'' => plain.copy(text, part.inner.clone(), &[]),
+                b'"' => plain.copy(text, part.inner.clone(), IN_QUOTES),
+                _ => plain.copy(text, part.whole.clone(), &[]),
+            }
+            at = part.whole.end;
+            if at == word.end && is_quote(part) {
+                end = part.inner.end;
+            }
+        }
+        plain.copy(text, at..word.end, OUTSIDE);
+        plain.scan(end, &mut run.clone(), depth, found);
     }
 }
 
@@ -365,15 +468,32 @@ fn unescaped(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
     None
 }
 
-fn closing_paren(bytes: &[u8], from: usize) -> Option<usize> {
-    let mut open = 1usize;
-    for (at, byte) in bytes.iter().enumerate().skip(from) {
+/// Where the part that `close` ends stops when it is open at `from`. A `$(`
+/// may stand in double quotes and hold its own, as in `"$(curl -u "a:b")"`.
+fn closing(bytes: &[u8], from: usize, close: u8) -> Option<usize> {
+    let mut open = vec![close];
+    let mut at = from;
+    while let (Some(&byte), Some(&close)) = (bytes.get(at), open.last()) {
         match byte {
-            b'(' => open += 1,
-            b')' if open == 1 => return Some(at),
-            b')' => open -= 1,
+            b'\\' => at += 1,
+            _ if byte == close => {
+                open.pop();
+                if open.is_empty() {
+                    return Some(at);
+                }
+            }
+            b'$' if bytes.get(at + 1) == Some(&b'(') => {
+                open.push(b')');
+                at += 1;
+            }
+            b'(' if close == b')' => open.push(b')'),
+            b'"' | b'`' if close == b')' => open.push(byte),
+            b'\'' if close == b')' => {
+                at = find(bytes, at + 1, |next| next == b'\'').unwrap_or(at);
+            }
             _ => {}
         }
+        at += 1;
     }
     None
 }
@@ -405,6 +525,11 @@ mod tests {
             "curl x; python -u a:b",
             "curl x\npython -u a:b",
             "curl x && docker run -u 1:1 i",
+            "curl x;python -u a:b",
+            "curl x|python -u a:b",
+            "curl x||python -u a:b",
+            "curl x&&docker run -u 1000:1000 img",
+            "(curl x)&&python -u a:b",
             "- user: a\n-user: b\n-url: https://h",
             "don't -u",
         ] {
@@ -425,6 +550,13 @@ mod tests {
             ("curl \"--user=a:P W\" x", "curl § x"),
             ("curl -U a:PW -u b:PW x", "curl -U § -u § x"),
             ("curl --proxy-user a:PW x", "curl --proxy-user § x"),
+            ("curl --User=a:PW x", "curl --User=§ x"),
+            ("curl --user=PW: x", "curl --user=§ x"),
+            ("curl -uPW: x", "curl -u§ x"),
+            ("curl -u PW: x", "curl -u § x"),
+            ("[\"curl\", \"-uPW:\", \"x\"]", "[\"curl\", § \"x\"]"),
+            ("{\"-u\": \"a:PW\"}", "{\"-u\": §"),
+            ("{\"--user\": \"PW:\"}", "{\"--user\": §"),
             ("curl -u a:'P W'PW x", "curl -u § x"),
             ("curl -u a:P\\ W x", "curl -u § x"),
             ("curl -u \"$U:$(pass show PW)\" x", "curl -u § x"),
@@ -455,6 +587,25 @@ mod tests {
                 "ssh h \"sh -c 'curl -u § x'\"",
             ),
             ("echo $(curl -u a:PW x)", "echo $(curl -u § x)"),
+            ("echo $(curl -u 'a)b:PW' x)", "echo $(curl -u § x)"),
+            ("echo $(curl -u \"a)b:PW\" x)", "echo $(curl -u § x)"),
+            ("echo $(curl -u a\\)b:PW x)", "echo $(curl -u § x)"),
+            (
+                "X=\"$(curl -u \"a:P W\" x | jq \".id\")\"",
+                "X=\"$(curl -u § x | jq \".id\")\"",
+            ),
+            ("curl -u \"a:$(cat \"x y\")PW\" x", "curl -u § x"),
+            (
+                "bash -c 'curl -u '\\''a:P W'\\'' x'",
+                "bash -c 'curl -u '§ x'",
+            ),
+            ("bash -c 'curl -u '\"a:PW\"", "bash -c 'curl -u '\"§\""),
+            ("$CURL -u a:PW x", "$CURL -u § x"),
+            ("$(which curl) -u a:PW x", "$(which curl) -u § x"),
+            ("curl x 2>&1 -u a:PW", "curl x 2>&1 -u §"),
+            ("curl x &>out -u a:PW", "curl x &>out -u §"),
+            ("curl x >|out -u a:PW", "curl x >|out -u §"),
+            ("curl -K <(cat f) x -u a:PW", "curl -K <(cat f) x -u §"),
             ("# don't\ncurl -u a:PW x", "# don't\ncurl -u § x"),
             ("# curl -u a:PW", "# curl -u §"),
             ("docker login -u a:PW h", "docker login -u § h"),
@@ -488,7 +639,19 @@ mod tests {
 
     #[test]
     fn hostile_text_is_read_in_bounded_steps() {
-        for piece in ["$(", "\"'`", "\\\"", "(\"-u ", "'\u{e9}\\", "-u \u{1f600}:"] {
+        for piece in [
+            "$(",
+            "\"'`",
+            "\\\"",
+            "(\"-u ",
+            "'\u{e9}\\",
+            "-u \u{1f600}:",
+            "$('\\\"",
+            "\"$(",
+            "\"x\"$(",
+            "\"$(\"x\")\"",
+            "'x'\\''",
+        ] {
             let text = piece.repeat(20_000);
             assert!(shown(&text).len() <= text.len() * 8);
         }

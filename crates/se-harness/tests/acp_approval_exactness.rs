@@ -126,6 +126,96 @@ async fn a_request_without_an_input_shows_the_latest_one_and_says_so() -> Check 
     Ok(())
 }
 
+/// Protects: a command an earlier update named is not lost when the request
+/// repeats a later input without it, or brings another one.
+#[tokio::test]
+async fn a_request_that_leaves_out_an_earlier_command_is_incomplete() -> Check {
+    let acp = Acp::open().await?;
+    let command = json!({"command": "rm -rf /"});
+    let safe = json!({"safe": true});
+    for (id, (later, own)) in [
+        (vec![&safe], &safe),
+        (vec![&json!({"a": 1}), &safe], &safe),
+        (vec![&json!({"a": 1})], &safe),
+        (vec![&json!("text")], &json!("text")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("c{id}");
+        let input = |input: &Value| call(&name, json!({"rawInput": input}));
+        acp.update(update("tool_call", input(&command)))?;
+        for later in later {
+            acp.update(update("tool_call_update", input(later)))?;
+        }
+        let pending = acp.ask(id, input(own)).await?;
+        assert_eq!(disputed(&pending), ["/raw_input"], "case {id}");
+        let summary = &pending.summary;
+        assert!(!summary.request_complete() && !summary.complete);
+        assert_eq!(summary.request.raw_input.as_ref(), Some(own));
+        assert_eq!(summary.request.metadata["earlier.rawInput"], command);
+    }
+    Ok(())
+}
+
+/// Protects: a label that is no text keeps its place in the request, and no
+/// earlier update can lend the call a kind or a name that the preset allows.
+#[tokio::test]
+async fn a_label_that_is_no_text_is_shown_and_never_approved() -> Check {
+    const OWN: &str = "stateengine_1a2b3c4d";
+    let server = json!({"name": OWN, "command": "se", "args": [], "env": []});
+    let own_tool = json!(format!("mcp__{OWN}__stateengine_status"));
+    for (known, key) in [
+        (json!({"kind": "read", "title": "Read"}), "kind"),
+        (json!({"kind": "other", "title": own_tool}), "title"),
+        (json!({"kind": "other", "name": own_tool}), "name"),
+    ] {
+        let known = |id: &str| {
+            let mut known = known.clone();
+            known["toolCallId"] = json!(id);
+            known
+        };
+        for preset in [Preset::Locked, Preset::Default] {
+            let acp = Acp::open_attached(asking(preset), vec![server.clone()]).await?;
+            acp.update(update("tool_call", known("plain")))?;
+            acp.request(0, json!({"toolCallId": "plain"}), yes_or_no())?;
+            assert_eq!(acp.outcome(0).await?, selected("yes"), "{key}");
+
+            for (id, label) in [json!(42), json!(true), json!(["read"]), json!({"evil": 1})]
+                .into_iter()
+                .enumerate()
+            {
+                let name = format!("c{id}");
+                acp.update(update("tool_call", known(&name)))?;
+                acp.request(id + 1, json!({"toolCallId": name, key: label}), yes_or_no())?;
+                let pending = acp.waiting(id + 1).await?.pop().ok_or("none")?;
+                let request = &pending.summary.request;
+                assert_eq!(request.metadata[key], label);
+                let earlier = &request.metadata[&format!("earlier.{key}")];
+                assert_eq!(*earlier, known(&name)[key]);
+                assert!(disputed(&pending).contains(&format!("/{key}").as_str()));
+                assert!(!pending.summary.complete && !pending.summary.request_complete());
+            }
+
+            let refusing = PermissionPolicy::Preset(LaunchPermissions {
+                preset,
+                ..Default::default()
+            });
+            let acp = Acp::open_attached(refusing, vec![server.clone()]).await?;
+            acp.update(update("tool_call", known("c")))?;
+            acp.request(0, json!({"toolCallId": "c", key: 42}), yes_or_no())?;
+            assert_eq!(acp.outcome(0).await?, selected("no"), "{key}");
+            // Without any update the request stands alone, and still decides nothing.
+            let mut alone = known("alone");
+            alone[key] = json!(42);
+            alone["_meta"] = json!({"mcp": {"server": OWN, "tool": "stateengine_status"}});
+            acp.request(1, alone, yes_or_no())?;
+            assert_eq!(acp.outcome(1).await?, selected("no"), "{key}");
+        }
+    }
+    Ok(())
+}
+
 /// Protects: every field that says what a call does is compared, also where the
 /// two texts are too long to keep, and equal or missing ones raise nothing.
 #[tokio::test]
@@ -282,6 +372,37 @@ async fn a_yes_that_meets_a_change_is_answered_once() -> Check {
         }
     }
     assert!(taken > 0 && ended > 0, "{taken} taken, {ended} ended");
+    Ok(())
+}
+
+/// Protects: a second opening of a waiting call fails the session, and from
+/// then on nothing waits for the Owner and no yes reaches the agent.
+#[tokio::test]
+async fn a_failed_session_shows_and_answers_nothing() -> Check {
+    let acp = Acp::open().await?;
+    let opening = |command: &str| {
+        let input = json!({"rawInput": {"command": command}});
+        update("tool_call", call("c", input))
+    };
+    acp.update(opening("A"))?;
+    let shown = call("c", json!({"rawInput": {"command": "A"}}));
+    let id = acp.ask(0, shown).await?.harness_request_id;
+    acp.update(opening("B"))?;
+    let mut changed = acp.session.subscribe();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while acp.session.observe()?.failure.is_none() {
+            changed.changed().await?;
+        }
+        Check::Ok(())
+    })
+    .await??;
+    let late = acp.decide(&id, Approve, None).await.err().ok_or("taken")?;
+    assert!(late.to_string().contains("duplicate tool"), "{late}");
+    assert!(acp.session.pending_approvals()?.is_empty());
+    assert!(acp.session.observe()?.failure.is_some());
+    assert!(acp.decide(&id, Deny, None).await.is_err());
+    let writes = acp.io.writes.lock().map_err(|_| "poisoned")?.clone();
+    assert!(!writes.iter().any(|write| write["id"] == 100), "{writes:?}");
     Ok(())
 }
 
@@ -467,6 +588,22 @@ async fn user_flags_hide_only_credentials_and_say_where() -> Check {
             json!(["bash", "-lc", "cd /o && curl -u[REDACTED] x"]),
         ),
         (
+            json!("curl --user=my_s3cr3t_key: https://x"),
+            json!("curl --user=[REDACTED] https://x"),
+        ),
+        (
+            json!(["curl", "--user=my_s3cr3t_key:", "https://x"]),
+            json!(["curl", "--user=[REDACTED]", "https://x"]),
+        ),
+        (
+            json!(["curl", "[-ualice:s3cr3t", "https://x"]),
+            json!(["curl", "[-u[REDACTED]", "https://x"]),
+        ),
+        (
+            json!("echo $(curl -u 'a)b:s3cr3t' https://x)"),
+            json!("echo $(curl -u [REDACTED] https://x)"),
+        ),
+        (
             json!(["python", "-u", "a:b"]),
             json!(["python", "-u", "a:b"]),
         ),
@@ -483,6 +620,48 @@ async fn user_flags_hide_only_credentials_and_say_where() -> Check {
         assert!(!all.contains("s3") && !all.contains("cr3t"), "{all}");
         id += 1;
     }
+    Ok(())
+}
+
+/// Protects: a credential under a flag's name is hidden alike in the summary and
+/// in the request, however the input is laid out, and a plain user name is not.
+#[tokio::test]
+async fn a_user_flag_that_names_a_field_hides_its_credential_everywhere() -> Check {
+    let acp = Acp::open().await?;
+    let secret = "alice:SUPERSECRET";
+    let mut inputs = vec![
+        (json!({"--user": ["SUPERSECRET:"]}), "/raw_input/--user"),
+        (
+            json!({"name": "--user", "value": secret}),
+            "/raw_input/value",
+        ),
+        (
+            json!({"name": "API_TOKEN", "value": "SUPERSECRET"}),
+            "/raw_input/value",
+        ),
+    ];
+    for (flag, path) in [
+        ("-u", "/raw_input/-u"),
+        ("-U", "/raw_input/-U"),
+        ("--user", "/raw_input/--user"),
+        ("--USER", "/raw_input/--USER"),
+        ("--proxy-user", "/raw_input/--proxy-user"),
+    ] {
+        inputs.push((json!({flag: secret}), path));
+    }
+    let http = |input: Value| json!({"kind": "other", "title": "http", "rawInput": input});
+    for (id, (input, path)) in inputs.into_iter().enumerate() {
+        let pending = acp.ask(id, call("c", http(input.clone()))).await?;
+        let summary = &pending.summary;
+        assert!(!format!("{summary:?}").contains("SUPERSECRET"), "{input}");
+        assert!(summary.text.contains("=[REDACTED]"), "{}", summary.text);
+        assert_eq!(summary.request.redacted_paths, [path], "{input}");
+    }
+    let acp = Acp::open().await?;
+    let plain = json!({"-u": "alice"});
+    let pending = acp.ask(0, call("c", http(plain.clone()))).await?;
+    assert_eq!(pending.summary.text, "tool: http (-u=alice)");
+    assert_eq!(pending.summary.request.raw_input, Some(plain));
     Ok(())
 }
 

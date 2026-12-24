@@ -2,7 +2,7 @@
 //! permission approval prompts, and refusal / approval history records.
 use super::{
     coverage,
-    redact::{self, MAX_DETAIL_BYTES, cap_utf8, is_sensitive_key, sanitize_whole},
+    redact::{self, MAX_DETAIL_BYTES, cap_utf8, sanitize_whole},
     workspace_targets::{
         PATCH_KEYS_NORM, UniquePaths, eq_key_norm, inspect_target_paths, matches_any_norm,
     },
@@ -463,7 +463,7 @@ fn format_generic_raw_input(raw: &Map<String, Value>) -> Option<(String, bool)> 
             whole = false;
             continue;
         }
-        let formatted = if is_sensitive_key(key) {
+        let formatted = if redact::is_secret_field(raw, key, value) {
             "[REDACTED]".to_owned()
         } else {
             match value {

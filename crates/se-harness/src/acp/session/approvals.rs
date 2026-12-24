@@ -13,8 +13,13 @@ pub(super) struct Reply {
 }
 
 impl Session {
+    /// What waits for the Owner; nothing once the session failed, because it
+    /// takes no answer anymore.
     pub fn pending_approvals(&self) -> Result<Vec<PendingApproval>> {
         let state = self.lock()?;
+        if state.failure.is_some() {
+            return Ok(Vec::new());
+        }
         Ok(state
             .permissions
             .values()
@@ -90,6 +95,7 @@ impl Session {
 
 /// Choose the Owner's answer for a request that still waits for one.
 fn decide(state: &mut State, request: u64, answer: &ApprovalAnswer<'_>) -> Result<Reply> {
+    ready(state)?;
     let waiting = state.permissions.get_mut(&request);
     let permission = waiting
         .filter(|permission| !permission.view.response_uncertain)

@@ -285,11 +285,19 @@ impl Session {
         self.signal();
         self.send_replies(immediate.into_iter().collect()).await
     }
-    /// Take in one update and return the answers it forces.
+    /// Take in one update and return the answers it forces. A failure is
+    /// recorded under the same lock, so no approval is answered after it.
     fn update(&self, params: Value) -> Result<Vec<Reply>> {
-        let mut ended = Vec::new();
         let mut state = self.lock()?;
-        ready(&state)?;
+        let ended = Self::take_update(&mut state, params);
+        if let Err(error) = &ended {
+            state.fail(error.body.clone());
+        }
+        ended
+    }
+    fn take_update(state: &mut State, params: Value) -> Result<Vec<Reply>> {
+        let mut ended = Vec::new();
+        ready(state)?;
         let id = valid_id(
             params
                 .get("sessionId")
@@ -320,14 +328,14 @@ impl Session {
             }
             return Ok(ended);
         }
-        session_matches(&state, &params)?;
+        session_matches(state, &params)?;
         let kind = update.get("sessionUpdate").and_then(Value::as_str);
         match kind {
-            Some("current_mode_update") => update_mode(&mut state, update)?,
+            Some("current_mode_update") => update_mode(state, update)?,
             Some("config_option_update") => {
-                let _ = update_config_options(&mut state, update, ModeOptionPolicy::Enforce, true)?;
+                let _ = update_config_options(state, update, ModeOptionPolicy::Enforce, true)?;
             }
-            Some("usage_update") => update_usage(&mut state, update),
+            Some("usage_update") => update_usage(state, update),
             _ => {}
         }
         if matches!(
@@ -337,7 +345,7 @@ impl Session {
                 ..
             }
         ) {
-            update_history(&mut state, update)?;
+            update_history(state, update)?;
         } else if state.active.is_some() {
             let copilot_notice =
                 state.is_copilot_agent() && crate::acp::turn::is_copilot_ephemeral_notice(update);
@@ -348,7 +356,7 @@ impl Session {
                     active.update(update)?;
                 }
             }
-            ended = end_changed(&mut state, update)?;
+            ended = end_changed(state, update)?;
         } else if state.open.conversation().is_some() {
             let Some(kind) = kind else {
                 return Err(failure("ACP update", "variant is absent"));

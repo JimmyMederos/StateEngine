@@ -42,6 +42,11 @@ impl Acp {
     }
 
     pub async fn open_with(policy: PermissionPolicy) -> Check<Self> {
+        Self::open_attached(policy, vec![]).await
+    }
+
+    /// The same with these MCP servers attached to the session.
+    pub async fn open_attached(policy: PermissionPolicy, servers: Vec<Value>) -> Check<Self> {
         let io = FakeIo::new();
         let (conn, incoming) = Connection::open(
             io.clone(),
@@ -66,7 +71,7 @@ impl Acp {
         init?;
         reply?;
         let (opened, reply) =
-            tokio::join!(s.open("/work", vec![], None, "", false, cx()?), async {
+            tokio::join!(s.open("/work", servers, None, "", false, cx()?), async {
                 let request = io.write(1).await?;
                 io.emit(json!({"jsonrpc": "2.0", "id": request["id"],
                     "result": {"sessionId": "conv-1"}}))

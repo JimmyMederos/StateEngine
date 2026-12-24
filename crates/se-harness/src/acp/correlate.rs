@@ -4,6 +4,7 @@ use super::permission::{
     meta_mcp_verdict,
 };
 use crate::tool_capture::{
+    coverage::is_empty,
     summary::{has_raw_command_key, has_raw_command_key_map, raw_command_entry},
     workspace_targets::{TargetInspection, inspect_target_paths, inspect_target_paths_chain},
 };
@@ -25,7 +26,8 @@ const META_FIELD: (&str, &str) = ("_meta", "/metadata/_meta");
 const BLANK: [u8; 32] = [0; 32];
 
 /// What frames said about one call, field by field. Digests keep every value
-/// comparable, also text too long to retain.
+/// comparable, also text too long to retain. A field that is empty or only
+/// spaces says nothing; `{"command": ""}` is not empty.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CallFacts([Option<[u8; 32]>; CALL_FIELDS.len()]);
 
@@ -33,9 +35,10 @@ impl CallFacts {
     pub(super) fn of(frame: &Value) -> Self {
         Self(CALL_FIELDS.map(|(key, _)| match frame.get(key)? {
             Value::Null => None,
-            value if is_blank(value) => Some(BLANK),
+            value if is_empty(value) => Some(BLANK),
+            // Quoted as JSON, so the label "42" is never the number 42.
             Value::String(label) if matches!(key, "kind" | "title" | "name") => {
-                Some(Sha256::digest(label.trim()).into())
+                Some(Sha256::digest(Value::from(label.trim()).to_string()).into())
             }
             value => Some(Sha256::digest(value.to_string()).into()),
         }))
@@ -75,18 +78,6 @@ impl CallFacts {
             .filter(|((own, other), _)| differ(**own, **other))
             .map(|(_, (_, place))| place)
             .collect()
-    }
-}
-
-/// Empty in the way a frame leaves a field out. `{"command": ""}` is not: it
-/// is what the frame says.
-fn is_blank(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::String(text) => text.is_empty(),
-        Value::Array(items) => items.is_empty(),
-        Value::Object(fields) => fields.is_empty(),
-        Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
@@ -140,11 +131,16 @@ impl CorrelatedTool {
     pub(super) fn dispute(&mut self, own: &CallFacts, known: &CallFacts, prior_tools: &[Value]) {
         let disputed = own.disputes(known);
         let frames = matching_frames(&self.tool, prior_tools);
+        let drops_command = self.has_raw_command_key && !has_raw_command_key(&self.tool);
         for (key, place) in CALL_FIELDS.into_iter().chain([META_FIELD]) {
             let shown = self.tool.get(key);
             let said = frames.iter().rev().filter_map(|frame| frame.get(key));
-            let mut said = said.filter(|value| !is_blank(value));
-            let other = said.clone().find(|value| Some(*value) != shown);
+            let mut said = said.filter(|value| !is_empty(value));
+            // The latest other value, or the command the request leaves out.
+            let other = said.clone().find(|value| {
+                Some(*value) != shown
+                    && (key != "rawInput" || !drops_command || names_command(value))
+            });
             if !disputed.contains(&place) && !(self.conflicts.contains(&key) && other.is_some()) {
                 continue;
             }
@@ -203,7 +199,7 @@ impl SentRequest {
         };
         let unshortened = self.unshortened.iter().filter_map(Value::as_object);
         for (key, value) in unshortened.flatten() {
-            if matches!(key.as_str(), "rawInput" | "content") && !is_blank(value) {
+            if matches!(key.as_str(), "rawInput" | "content") && !is_empty(value) {
                 fields.insert(key.clone(), value.clone());
             }
         }
@@ -250,18 +246,6 @@ pub(crate) fn correlate_tool_call(
         return CorrelatedTool::from_uncorrelated(tool.clone());
     };
     let matching = matching_frames(tool, prior_tools);
-    if matching.is_empty() {
-        let mut out = CorrelatedTool::from_uncorrelated(tool.clone());
-        let dispatcher_conflict = frame_is_call_mcp(base)
-            && base
-                .get("rawInput")
-                .and_then(Value::as_object)
-                .is_some_and(|raw| call_mcp_tool_target(raw) == DispatcherTarget::Conflict);
-        if frame_label_claim(base, own) == Some(FrameLabel::Conflict) || dispatcher_conflict {
-            out.conflicting_evidence = true;
-        }
-        return out;
-    }
     let mut merged = base.clone();
     let kind_conflict = reconcile_kind(&mut merged, base, &matching);
     let label_conflict = reconcile_labels(&mut merged, base, &matching, own);
@@ -283,7 +267,7 @@ pub(crate) fn correlate_tool_call(
         (label_conflict, "title"),
         (label_conflict, "name"),
         (meta_conflict, META_FIELD.0),
-        (input.conflict || input.joined, "rawInput"),
+        (input.conflict || input.drops_command, "rawInput"),
     ];
     CorrelatedTool {
         tool: Value::Object(merged),
@@ -313,13 +297,32 @@ fn matching_frames<'a>(tool: &Value, prior_tools: &'a [Value]) -> Vec<&'a Map<St
 }
 
 fn lacks(frame: &Map<String, Value>, key: &str) -> bool {
-    frame.get(key).is_none_or(is_blank)
+    frame.get(key).is_none_or(is_empty)
+}
+
+/// Take over what earlier frames say about a field, only when the request
+/// itself says nothing there.
+fn fill(merged: &mut Map<String, Value>, key: &str, value: impl Into<Value>) {
+    if lacks(merged, key) {
+        merged.insert(key.to_owned(), value.into());
+    }
+}
+
+/// Whether a `kind`, `title` or `name` was sent as anything but text. Nothing
+/// can be concluded from such a label, so the policy never approves by it.
+fn is_no_text(frame: &Map<String, Value>, key: &str) -> bool {
+    let label = frame.get(key);
+    label.is_some_and(|label| !label.is_null() && !label.is_string())
+}
+
+fn names_command(input: &Value) -> bool {
+    input.as_object().is_some_and(has_raw_command_key_map)
 }
 
 /// The last value any frame gave this field.
 fn latest<'a>(frames: &[&'a Map<String, Value>], key: &str) -> Option<&'a Value> {
     let mut said = frames.iter().rev().filter_map(|frame| frame.get(key));
-    said.find(|value| !is_blank(value))
+    said.find(|value| !is_empty(value))
 }
 
 /// Return `None` when neither alias is present, `Some(Some(s))` when present
@@ -409,8 +412,11 @@ pub(crate) enum FrameLabel {
 
 /// Reconcile a frame's `title` and `name` claims, failing closed on intra-frame
 /// disagreement except Antigravity's `call_mcp_tool` dispatcher paired with a
-/// non-foreign human display title.
+/// non-foreign human display title, and on a label that is no text.
 pub(crate) fn frame_label_claim(obj: &Map<String, Value>, own: Option<&str>) -> Option<FrameLabel> {
+    if is_no_text(obj, "title") || is_no_text(obj, "name") {
+        return Some(FrameLabel::Conflict);
+    }
     let title = trimmed_map_str(obj, "title").map(|label| label_claim(label, own));
     let name = trimmed_map_str(obj, "name").map(|label| label_claim(label, own));
     match (title, name) {
@@ -433,6 +439,7 @@ fn reconcile_kind(
     let mut single: Option<&str> = None;
     let mut conflict = false;
     for obj in std::iter::once(base).chain(matching.iter().copied()) {
+        conflict |= is_no_text(obj, "kind");
         if let Some(k) = trimmed_map_str(obj, "kind") {
             match single {
                 None => single = Some(k),
@@ -441,11 +448,8 @@ fn reconcile_kind(
             }
         }
     }
-    if !conflict
-        && trimmed_map_str(merged, "kind").is_none()
-        && let Some(k) = single
-    {
-        merged.insert("kind".to_owned(), Value::String(k.to_owned()));
+    if !conflict && let Some(k) = single {
+        fill(merged, "kind", k);
     }
     conflict
 }
@@ -504,7 +508,7 @@ fn reconcile_labels(
             .rev()
             .find_map(|obj| trimmed_map_str(obj, key))
         {
-            merged.insert(key.to_owned(), Value::String(latest.to_owned()));
+            fill(merged, key, latest);
         }
     }
     false
@@ -541,8 +545,9 @@ struct ReconciledInput {
     /// Frames name different targets for the MCP dispatcher.
     conflict: bool,
     has_command: bool,
-    /// The shown input joins fields that no single frame sent together.
-    joined: bool,
+    /// An earlier frame named a command that the request's own input leaves
+    /// out, or that a request without one shows joined to a later input.
+    drops_command: bool,
 }
 
 fn reconcile_raw_input(
@@ -553,7 +558,7 @@ fn reconcile_raw_input(
     // Only a request that says nothing itself is described by earlier frames.
     let silent = lacks(base, "rawInput");
     if silent && let Some(input) = latest(matching, "rawInput") {
-        merged.insert("rawInput".to_owned(), input.clone());
+        fill(merged, "rawInput", input.clone());
     }
     let merged_has_cmd = merged
         .get("rawInput")
@@ -566,15 +571,16 @@ fn reconcile_raw_input(
     });
     let has_cmd = merged_has_cmd || prior_cmd_entry.is_some();
     let mut conflict = false;
-    let mut joined = false;
-    // A command that later frames no longer mention stays visible.
-    if silent
-        && !merged_has_cmd
-        && let Some((cmd_key, cmd_val)) = prior_cmd_entry
-        && let Some(input) = merged.get_mut("rawInput").and_then(Value::as_object_mut)
-    {
-        input.insert(cmd_key.to_owned(), cmd_val.clone());
-        joined = true;
+    let mut drops_command = false;
+    // A command that later frames no longer mention stays visible. What the
+    // request says itself stays as sent, with the command kept beside it.
+    if !merged_has_cmd && let Some((cmd_key, cmd_val)) = prior_cmd_entry {
+        if !silent {
+            drops_command = true;
+        } else if let Some(input) = merged.get_mut("rawInput").and_then(Value::as_object_mut) {
+            input.insert(cmd_key.to_owned(), cmd_val.clone());
+            drops_command = true;
+        }
     }
     if frame_is_call_mcp(merged) {
         let mut target: Option<(&str, &str)> = None;
@@ -595,7 +601,7 @@ fn reconcile_raw_input(
     ReconciledInput {
         conflict,
         has_command: has_cmd,
-        joined,
+        drops_command,
     }
 }
 
@@ -712,6 +718,31 @@ mod tests {
             ],
         );
         assert!(corr6.prior_non_stateengine_mcp && corr6.conflicting_evidence);
+    }
+
+    #[test]
+    fn a_label_is_compared_as_text_and_a_blank_one_says_nothing() {
+        for key in ["kind", "title", "name"] {
+            let frame = |label: Value| json!({"toolCallId": "l", key: label});
+            let facts = |label: Value| CallFacts::of(&frame(label));
+            for other in [json!(42), json!(true), json!(["a"]), json!({"a": 1})] {
+                let text = facts(json!(other.to_string()));
+                assert_eq!(text.disputes(&facts(other.clone())).len(), 1, "{other}");
+                assert_eq!(text.changed_by(&facts(other.clone())).len(), 1, "{other}");
+
+                let said = [frame(json!("read"))];
+                let kept = correlate(&frame(other.clone()), &said);
+                assert!(kept.conflicting_evidence && kept.tool[key] == other);
+                assert!(correlate(&frame(other.clone()), &[]).conflicting_evidence);
+                assert!(correlate(&said[0], &[frame(other)]).conflicting_evidence);
+            }
+            assert!(facts(json!(" a ")).disputes(&facts(json!("a"))).is_empty());
+
+            assert!(facts(json!(" ")).disputes(&facts(json!("a"))).is_empty());
+            let filled = correlate(&frame(json!(" ")), &[frame(json!("a"))]);
+            assert!(!filled.conflicting_evidence && filled.tool[key] == "a");
+            assert_eq!(filled.borrowed, [format!("/{key}")]);
+        }
     }
 
     #[test]
