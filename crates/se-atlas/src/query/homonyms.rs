@@ -72,7 +72,8 @@ pub(crate) fn bound_elsewhere(
     Ok(bound)
 }
 
-/// Other files declaring `name` at their top level. A Rust `impl` block names
+/// Other files declaring `name` at their top level, those of the target's
+/// language first, as they are who it is confused with. A Rust `impl` block names
 /// a type declared elsewhere, and a C header declares what its source defines,
 /// so neither is a definition of its own. Nor is a test, or anything in a test
 /// file, unless the target itself is declared only in test files.
@@ -87,7 +88,7 @@ fn rivals(snapshot: &ReadSnapshot<'_>, target: &TargetOf, name: &str) -> Result<
          WHERE v.tok=?1 AND s.parent IS NULL AND COALESCE(s.kind, 0) != ?2
            AND f.lang NOT IN ('c', 'cpp')
            AND (?3 OR (COALESCE(f.flags, 0) & ?4 = 0 AND COALESCE(s.kind, 0) != ?5))
-         ORDER BY f.path, s.line LIMIT ?6",
+         ORDER BY f.lang != ?7, f.path, s.line LIMIT ?6",
     )?;
     let limit = i64::try_from(MAX_RIVALS + own.len()).unwrap_or(i64::MAX);
     let rows = select.query_map(
@@ -97,7 +98,8 @@ fn rivals(snapshot: &ReadSnapshot<'_>, target: &TargetOf, name: &str) -> Result<
             among_tests,
             flags::TEST,
             SymbolKind::Test.code(),
-            limit
+            limit,
+            defining.first().map(|file| &file.lang)
         ],
         |row| {
             Ok((

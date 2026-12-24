@@ -524,3 +524,120 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
 
     Ok(())
 }
+
+/// Types, classes and constants that share a name with one in a module the
+/// file imports something else of, or merely stands beside.
+#[test]
+fn a_use_is_certain_only_where_the_name_itself_is_imported() -> TestResult {
+    let repo = TestRepo::build(
+        "refs-namesakes",
+        &[
+            (
+                "py/mail_cli.py",
+                "class Fixture:\n    pass\nLIMIT = 1\ndef helper():\n    pass\n",
+            ),
+            (
+                "py/review.py",
+                "from mail_cli import helper\nclass Fixture:\n    pass\nLIMIT = 2\nx = Fixture()\n",
+            ),
+            (
+                "py/named.py",
+                "from mail_cli import (\n    Fixture,\n    LIMIT as MOST,\n)\nf = Fixture()\nprint(MOST)\n",
+            ),
+            (
+                "py/both.py",
+                "import review\nfrom mail_cli import Fixture\ng = Fixture()\n",
+            ),
+            ("py/spaced.py", "import review\nh = review.Fixture()\n"),
+            ("py/open.py", "from mail_cli import *\nk = Fixture()\n"),
+            (
+                "py/beside.py",
+                "def made(Fixture):\n    pass\nmade(Fixture)\n",
+            ),
+            ("ts/a.ts", "export class Conf {}\n"),
+            ("ts/b.ts", "export class Conf {}\nexport function fb() {}\n"),
+            (
+                "ts/c.ts",
+                "import { Conf } from \"./a\"\nimport { fb } from \"./b\"\nfb()\nexport const c = new Conf()\n",
+            ),
+        ],
+    )?;
+    let reader = repo.reader()?;
+    let uses = |target: &str,
+                sure: bool|
+     -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
+        let request = RefsRequest::new(Target::Auto(target.into()));
+        let Answer::Found(found) = refs(&reader, &repo.root, &request)? else {
+            return Err(format!("{target} must resolve").into());
+        };
+        let groups = found.groups.iter();
+        let groups = groups.filter(|group| (group.accuracy == RefAccuracy::ImportedFile) == sure);
+        let mut lines: Vec<(String, u32)> = groups
+            .flat_map(|group| {
+                group
+                    .lines
+                    .iter()
+                    .map(|line| (group.path.clone(), line.line))
+            })
+            .collect();
+        lines.sort();
+        Ok(lines)
+    };
+    let at = |lines: &[(&str, u32)]| -> Vec<(String, u32)> {
+        let lines = lines.iter();
+        lines
+            .map(|(path, line)| ((*path).to_owned(), *line))
+            .collect()
+    };
+    assert_eq!(
+        uses("py/review.py:2", true)?,
+        at(&[("py/review.py", 5), ("py/spaced.py", 2)])
+    );
+    assert_eq!(
+        uses("py/mail_cli.py:1", true)?,
+        at(&[
+            ("py/both.py", 2),
+            ("py/both.py", 3),
+            ("py/named.py", 2),
+            ("py/named.py", 5),
+            ("py/open.py", 2),
+        ])
+    );
+    assert_eq!(uses("py/mail_cli.py:1", false)?, at(&[("py/beside.py", 3)]));
+    assert_eq!(uses("ts/b.ts:1", true)?, at(&[]));
+    assert_eq!(
+        uses("ts/a.ts:1", true)?,
+        at(&[("ts/c.ts", 1), ("ts/c.ts", 4)])
+    );
+    Ok(())
+}
+
+/// Many types of the name in another language leave no one in doubt.
+#[test]
+fn a_file_that_imports_a_namesake_is_no_possible_use_however_common_the_name() -> TestResult {
+    let rust: Vec<String> = (0..70).map(|n| format!("a/s{n:02}.rs")).collect();
+    let mut files: Vec<(&str, &str)> = rust
+        .iter()
+        .map(|path| (path.as_str(), "pub struct Fixture;\n"))
+        .collect();
+    files.extend([
+        ("py/mail_cli.py", "class Fixture:\n    pass\n"),
+        ("py/review.py", "class Fixture:\n    pass\nx = Fixture()\n"),
+        (
+            "py/user.py",
+            "from mail_cli import Fixture\nf = Fixture()\n",
+        ),
+    ]);
+    let repo = TestRepo::build("refs-common-namesake", &files)?;
+    let request = RefsRequest::new(Target::Auto("py/review.py:1".into()));
+    let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
+        return Err("the class must resolve".into());
+    };
+    let paths: Vec<&str> = found
+        .groups
+        .iter()
+        .map(|group| group.path.as_str())
+        .collect();
+    assert_eq!(paths, ["py/review.py"], "{found:?}");
+    Ok(())
+}

@@ -318,12 +318,15 @@ fn js_imports(text: &str, masked: &str, out: &mut ImportCollector) {
 }
 
 fn python_imports(masked: &str, out: &mut ImportCollector) {
-    for line in logical_lines(masked) {
+    let lines = logical_lines(masked);
+    for line in lines.iter().flat_map(|line| line.split(';')) {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("import ") {
-            for module in rest.split(',') {
-                let module = module.split(" as ").next().unwrap_or("").trim();
-                out.push_plain(module.to_owned(), ImportKind::Import, false);
+            for item in rest.split(',') {
+                let (module, local) = python_name(item);
+                // `a.b.name` is known by what stands right before the name.
+                let local = local.rsplit('.').next().unwrap_or(local);
+                out.push(module.to_owned(), ImportKind::Import, python_module(local));
             }
         } else if let Some(rest) = line.strip_prefix("from ") {
             let Some((module, names)) = rest.split_once(" import ") else {
@@ -333,17 +336,37 @@ fn python_imports(masked: &str, out: &mut ImportCollector) {
             if module == "__future__" {
                 continue;
             }
-            if module.trim_start_matches('.').is_empty() {
-                for name in names.trim_matches(['(', ')', ' ']).split(',') {
-                    let name = name.split(" as ").next().unwrap_or("").trim();
-                    if !name.is_empty() && name != "*" {
-                        out.push_plain(format!("{module}{name}"), ImportKind::Import, false);
-                    }
+            let relative = module.trim_start_matches('.').is_empty();
+            for item in names.trim_matches(['(', ')', ' ']).split(',') {
+                let (name, local) = python_name(item);
+                if name == "*" && !relative {
+                    out.push_plain(module.to_owned(), ImportKind::Import, false);
+                } else if !name.is_empty() && name != "*" {
+                    // `from . import name` takes a module beside this one, or
+                    // a name of the package.
+                    let (spelling, mut spec) = match relative {
+                        true => (format!("{module}{name}"), python_module(local)),
+                        false => (module.to_owned(), ReexportSpec::default()),
+                    };
+                    let names = (name.to_owned(), local.to_owned());
+                    spec.import_aliases.push(names);
+                    out.push(spelling, ImportKind::Import, spec);
                 }
-            } else {
-                out.push_plain(module.to_owned(), ImportKind::Import, false);
             }
         }
+    }
+}
+
+/// `name as local`; without the second it is known by its own.
+fn python_name(item: &str) -> (&str, &str) {
+    let (name, local) = item.split_once(" as ").unwrap_or((item, item));
+    (name.trim(), local.trim())
+}
+
+fn python_module(local: &str) -> ReexportSpec {
+    ReexportSpec {
+        import_namespaces: vec![local.to_owned()],
+        ..ReexportSpec::default()
     }
 }
 
