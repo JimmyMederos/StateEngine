@@ -118,6 +118,9 @@ struct Unfinished {
     start: usize,
 }
 
+/// Kinds a `;` ends, whatever blocks their value holds.
+const BOUND: [Option<SymbolKind>; 2] = [Some(SymbolKind::Const), Some(SymbolKind::Variable)];
+
 const MAX_HEADER_BYTES: usize = 4096;
 const MAX_HEADER_LINES: u32 = 32;
 const MAX_TYPED_HEADER_LINES: u32 = 128;
@@ -402,10 +405,9 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     /// The symbol a block belongs to though its header no longer names it:
     /// one whose header was cut off, or the next arm of an object-type union.
     fn adopted(&mut self, header: &str) -> Option<Unfinished> {
-        let bound = [Some(SymbolKind::Const), Some(SymbolKind::Variable)];
         if let Some(known) = self
             .unfinished
-            .filter(|known| !bound.contains(&self.kind_of(known.symbol)))
+            .filter(|known| !BOUND.contains(&self.kind_of(known.symbol)))
         {
             self.unfinished = None;
             return Some(known);
@@ -600,16 +602,24 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     }
 
     /// The header outgrew its cap at `at`: record the declaration it starts,
-    /// open until its statement or block ends, and read on.
+    /// open until its statement or block ends, and read on. In a block inside
+    /// parentheses no `;` is seen, so a value there ends at its own.
     fn cut_off(&mut self, at: usize) {
         if self.unfinished.is_none() {
             let (start, end) = self.header(at);
             let end = self
                 .masked
                 .floor_char_boundary(end.min(start + MAX_HEADER_BYTES));
-            self.unfinished = self
-                .classify_header((start, end), true)
-                .map(|symbol| Unfinished { symbol, start });
+            let symbol = self.classify_header((start, end), true);
+            let in_parens = self.stack.last().is_some_and(|frame| frame.outer.is_some());
+            let header = self.masked.get(start..end).filter(|_| in_parens);
+            let own_end = header.and_then(|header| header.find(';'));
+            match (symbol, own_end) {
+                (Some(symbol), Some(own)) if BOUND.contains(&self.kind_of(symbol)) => {
+                    self.builder.close(symbol, (start, start + own + 1));
+                }
+                _ => self.unfinished = symbol.map(|symbol| Unfinished { symbol, start }),
+            }
         }
         self.reset(at);
     }

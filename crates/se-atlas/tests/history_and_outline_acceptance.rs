@@ -117,6 +117,23 @@ fn js_ts_outline_default_params_callbacks_typed_arrows_and_header_cap() -> TestR
     Ok(())
 }
 
+/// No `;` is seen inside `$( ... )+`, so the text after the constant there
+/// outgrows its cap; the constant is still one line, not the whole `impl`.
+#[test]
+fn a_constant_in_a_macro_repetition_ends_at_its_own_semicolon() -> TestResult {
+    let methods: String = (0..40)
+        .map(|n| format!("            pub fn f{n}(&self) -> u8 {{ {n} }}\n"))
+        .collect();
+    let source = format!(
+        "macro_rules! ids {{\n    ($($name:ident),+) => {{ $(\n        impl $name {{\n            pub const PREFIX: u8 = 1;\n{methods}        }}\n    )+ }};\n}}\n"
+    );
+    let extracted = extract("src/id.rs", source.as_bytes(), false);
+    let prefix = extracted.symbols.iter().find(|s| s.name == "PREFIX");
+    let prefix = prefix.ok_or("PREFIX must be found")?;
+    assert_eq!((prefix.line, prefix.end_line), (4, 4));
+    Ok(())
+}
+
 #[test]
 fn extractor_v1_reopen_under_v2_preserves_history_and_records() -> TestResult {
     const { assert!(EXTRACTOR_VERSION > 1) };

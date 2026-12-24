@@ -777,3 +777,46 @@ fn ts_direct_caller_with_shorter_dependent_route_keeps_caller_label_and_rank() -
     );
     Ok(())
 }
+
+/// `ids!(AgentId, RoomId)` is no part of `RoomId`, so whoever changes what the
+/// macro calls is not sent to the users of the last name on that line.
+#[test]
+fn a_name_passed_to_a_macro_is_not_the_code_around_the_call() -> TestResult {
+    let repo = TestRepo::build(
+        "macro-names",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            (
+                "src/lib.rs",
+                "mod id;\nmod agents;\nmod rooms;\npub use id::*;\n",
+            ),
+            (
+                "src/id.rs",
+                "macro_rules! ids {\n    ($($name:ident),+) => { $(\n        pub struct $name(String);\n        const _: bool = known(stringify!($name));\n    )+ };\n}\nids!(AgentId, RoomId);\nconst fn known(text: &str) -> bool {\n    text.is_empty()\n}\n",
+            ),
+            (
+                "src/agents.rs",
+                "use crate::AgentId;\npub fn agent(id: AgentId) -> AgentId { id }\n",
+            ),
+            (
+                "src/rooms.rs",
+                "use crate::RoomId;\npub fn room(id: RoomId) -> RoomId { id }\n",
+            ),
+        ],
+    )?;
+    assert_eq!(
+        callers(&impact_of(&repo, Target::Auto("known".into()))?),
+        []
+    );
+    let found = refs_of(&repo, Target::Auto("ids".into()))?;
+    let lines: Vec<_> = found.groups.iter().flat_map(|g| &g.lines).collect();
+    assert!(lines.iter().any(|line| line.line == 7), "{lines:?}");
+    assert!(
+        lines.iter().all(|line| line.enclosing.is_none()),
+        "{lines:?}"
+    );
+    // The names themselves are still found, with their users.
+    let rooms = refs_of(&repo, Target::Auto("RoomId".into()))?;
+    assert!(files(&rooms).contains("src/rooms.rs"));
+    Ok(())
+}
