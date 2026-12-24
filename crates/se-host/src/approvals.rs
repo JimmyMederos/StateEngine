@@ -93,8 +93,9 @@ struct ApprovalEntry {
     parked: PendingApproval,
     notified: bool,
     in_flight: bool,
-    /// Its session ended while an answer was in flight; that answer closes it.
-    session_over: bool,
+    /// How its session or provider connection ended it while an answer was in
+    /// flight. That answer closes it, or this does if nothing was answered.
+    pruned_outcome: Option<ApprovalOutcome>,
 }
 
 impl ApprovalEntry {
@@ -235,7 +236,7 @@ impl ApprovalRegistry {
                         parked: pending.clone(),
                         notified: false,
                         in_flight: false,
-                        session_over: false,
+                        pruned_outcome: None,
                     },
                 );
                 self.live.publish(LiveChange::ApprovalRequested(requested));
@@ -280,7 +281,8 @@ impl ApprovalRegistry {
                 pruned(entry) && !entry.in_flight
             });
             for entry in guard.entries.values_mut().filter(|entry| pruned(entry)) {
-                entry.session_over = true;
+                // The first end is the one that took the request away.
+                entry.pruned_outcome.get_or_insert(outcome);
             }
         }
     }
@@ -409,13 +411,15 @@ impl ApprovalRegistry {
     }
 
     pub(crate) fn cancel_decision(&self, approval_id: &str) {
-        if let Ok(mut guard) = self.state.lock() {
-            if let Some(entry) = guard.entries.get_mut(approval_id) {
-                entry.in_flight = false;
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(entry) = guard.entries.get_mut(approval_id)
+        {
+            entry.in_flight = false;
+            if let Some(outcome) = entry.pruned_outcome {
+                self.close(&mut guard, outcome, |entry| {
+                    entry.view.approval_id == approval_id
+                });
             }
-            self.close(&mut guard, ApprovalOutcome::SessionEnded, |entry| {
-                entry.session_over && entry.view.approval_id == approval_id
-            });
         }
     }
 

@@ -293,7 +293,7 @@ fn each_approval_is_announced_once_and_closed_once() -> Result<()> {
             ApprovalOutcome::SessionEnded,
         );
     };
-    let cases: [(&str, Close); 6] = [
+    let cases: [(&str, Close); 7] = [
         ("approved", |registry, _, id| {
             registry.begin_decision(&decide(None, id))?;
             registry.finish_decision(id, ApprovalOutcome::Approved);
@@ -330,6 +330,15 @@ fn each_approval_is_announced_once_and_closed_once() -> Result<()> {
                 scope.session_id,
                 ApprovalOutcome::SessionEnded,
             );
+            registry.cancel_decision(id);
+            Ok(())
+        }),
+        ("cancelled", |registry, scope, id| {
+            registry.begin_decision(&decide(None, id))?;
+            // Its provider connection is replaced, and then the session ends.
+            for outcome in [ApprovalOutcome::Cancelled, ApprovalOutcome::SessionEnded] {
+                registry.prune_session(scope.project_id, scope.agent_id, scope.session_id, outcome);
+            }
             registry.cancel_decision(id);
             Ok(())
         }),

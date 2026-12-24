@@ -418,7 +418,7 @@ Registered: 88 operations (80 core, 8 Atlas), 44 MCP tools (40 core, 4 Atlas). P
 | `config.set` | config set | none | either | write |
 | `harness.add` | harness add | none | owner | write |
 | `config.delegation_set` | none — Run `se config set delegation.allow`, `delegation.remote_allow`, or `delegation.max_preset`; the owner CLI edits config.toml. | none | owner | write |
-| `harness.list` | harness list | none | either | read |
+| `harness.list` | harness list | none | owner | read |
 | `config.list` | config list | none | owner | read |
 
 `store.import_node` needs the optional `import` build feature; the standard release archive does not enable it.

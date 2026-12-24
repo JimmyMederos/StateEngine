@@ -19,7 +19,8 @@ pub enum LiveWork {
         agent: AgentId,
         claim: String,
     },
-    /// A seat being approved, revoked or settled at this moment.
+    /// A seat being approved, revoked or settled at this moment, or revoked
+    /// without a proved outcome.
     SeatChange { project: ProjectId, agent: AgentId },
     /// A recorded agent process whose exit is not proved.
     Unproved { lifecycle: LifecycleId },
@@ -167,15 +168,22 @@ fn snapshot<T>(
     super::executor::close_read(result, snapshot.close())
 }
 
-/// Everything live in this host. When that is nothing, the coordinator admits
-/// no new work from the same moment, so the stop this allows ends nothing.
+/// Everything live in this host. When that is nothing, neither the seat
+/// registry nor the coordinator takes on new work from the same moment, so the
+/// stop this allows ends nothing. After any other answer both go on.
 pub(super) fn close_if_idle(context: &ExecutionContext) -> Result<Vec<LiveWork>> {
-    let mut live = context
-        .external
-        .live_work(super::start::now_unix_micros()?)?;
-    if let Some(custody) = context.custody.get() {
-        live.extend(custody.live_work(live.is_empty())?);
+    let external = &context.external;
+    let mut live = external.close_if_idle(super::start::now_unix_micros()?)?;
+    let closed = live.is_empty();
+    let managed = match context.custody.get() {
+        Some(custody) => custody.live_work(closed),
+        None => Ok(Vec::new()),
+    };
+    // The coordinator's own close is final, so it is asked last.
+    if closed && !managed.as_ref().is_ok_and(Vec::is_empty) {
+        external.reopen()?;
     }
+    live.extend(managed?);
     live.sort();
     live.dedup();
     Ok(live)
@@ -193,4 +201,148 @@ pub(super) fn refusal(context: &ExecutionContext, live: &[LiveWork]) -> SeError 
         ),
         next_step: "Stop these agents, revoke these seats or let the requests finish, then try again. An unconditional se down ends all of them.".into(),
     }))
+}
+
+#[cfg(all(test, feature = "listener", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{
+        external::{
+            ActiveLease, activity,
+            registry::{ExternalRegistry, NewClaim},
+        },
+        runtime::test_support::*,
+    };
+    use std::sync::{Arc, Mutex};
+
+    /// A coordinator that gives one scripted answer, and otherwise is idle.
+    #[derive(Default)]
+    struct Scripted {
+        answer: Mutex<Option<Result<Vec<LiveWork>>>>,
+        asked_to_close: Mutex<Vec<bool>>,
+    }
+
+    fn poisoned() -> SeError {
+        SeError::invalid("fixture", "an unpoisoned script")
+    }
+
+    impl crate::CustodyExecutor for Scripted {
+        fn live_work(&self, close: bool) -> Result<Vec<LiveWork>> {
+            self.asked_to_close
+                .lock()
+                .map_err(|_| poisoned())?
+                .push(close);
+            let answer = self.answer.lock().map_err(|_| poisoned())?.take();
+            answer.unwrap_or_else(|| Ok(Vec::new()))
+        }
+        fn execute<'a>(
+            &'a self,
+            _: se_core::ports::CustodyPlan,
+            _: Admission,
+            _: &'a crate::client::lease::Deadline,
+        ) -> crate::HostFuture<'a, se_core::ops::AnyOutput> {
+            Box::pin(async { Err(SeError::invalid("fixture", "a live-work question")) })
+        }
+        fn shutdown<'a>(
+            &'a self,
+            _: &'a crate::client::lease::Deadline,
+        ) -> crate::HostFuture<'a, crate::CustodyShutdown> {
+            Box::pin(async { Ok(crate::CustodyShutdown::default()) })
+        }
+    }
+
+    /// Open a claim for the fixture agent, and drop it again if that worked.
+    fn claim(external: &ExternalRegistry, f: &Fixture) -> Result<()> {
+        let claim = external.open_claim(NewClaim {
+            project_id: f.project.clone(),
+            agent_id: f.a.clone(),
+            agent_name: "visitor".into(),
+            peer_binding: vec![1],
+            peer_pid: 1,
+            peer_executable: None,
+            peer_image_sha256: [1; 32],
+            connection_nonce: [1; 32],
+            host_generation: se_types::Generation::new(1)?,
+            now_us: super::super::start::now_unix_micros()?,
+            bridge: Arc::default(),
+        })?;
+        external.cancel_pending_claim(&claim.claim_id);
+        Ok(())
+    }
+
+    fn lease(f: &Fixture) -> std::result::Result<ActiveLease, Box<dyn std::error::Error>> {
+        Ok(ActiveLease {
+            project_id: f.project.clone(),
+            agent_id: f.a.clone(),
+            agent_name: "visitor".into(),
+            session_id: session::session()?,
+            credential_id: session::record()?,
+            lease_generation: 1,
+            peer_pid: 1,
+            peer_executable: None,
+            peer_image_sha256: [1; 32],
+            host_generation: se_types::Generation::new(1)?,
+            expires_at_us: i64::MAX,
+            reconcile_required: false,
+            pending_write: None,
+            approval_observer_lost: false,
+            retired: Arc::new(tokio::sync::watch::channel(false).0),
+            activity: activity::idle(),
+        })
+    }
+
+    /// Protects: an unsettled revocation blocks a conditional stop; a stop that
+    /// is refused, for whatever reason, leaves the host taking claims; and one
+    /// that is allowed takes no claim or seat from then on, while what is left
+    /// may still end.
+    #[test]
+    fn seats_and_agents_close_together_or_not_at_all() -> Check {
+        let f = Fixture::new()?;
+        seed(&f)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let context = host.execution_context();
+            let coordinator = Arc::new(Scripted::default());
+            let installed = context.custody.set(coordinator.clone());
+            installed.map_err(|_| "the fixture host already had a coordinator")?;
+            let external = &context.external;
+
+            let seat = session::session()?;
+            external.ensure_revoke_identity(&f.project, &f.a, &seat, true)?;
+            let changing = LiveWork::SeatChange {
+                project: f.project.clone(),
+                agent: f.a.clone(),
+            };
+            assert_eq!(close_if_idle(&context)?, [changing]);
+            claim(external, &f)?;
+            let writes = &context.pending_writes;
+            external.settle_pending_revocation(writes, &f.project, &f.a, &seat, false)?;
+
+            let busy = vec![LiveWork::Requests { count: 1 }];
+            *coordinator.answer.lock().map_err(|_| poisoned())? = Some(Ok(busy.clone()));
+            assert_eq!(close_if_idle(&context)?, busy);
+            claim(external, &f)?;
+            *coordinator.answer.lock().map_err(|_| poisoned())? = Some(Err(poisoned()));
+            assert!(close_if_idle(&context).is_err());
+            claim(external, &f)?;
+
+            assert!(close_if_idle(&context)?.is_empty());
+            let asked = coordinator.asked_to_close.lock().map(|asked| asked.clone());
+            assert_eq!(asked.map_err(|_| poisoned())?, [false, true, true, true]);
+            let refused = claim(external, &f).err().ok_or("a claim opened")?;
+            assert_eq!(refused.code(), se_types::Code::StateConflict, "{refused}");
+            assert!(external.approval_lock(&f.project, &f.a).is_err());
+            assert!(external.record_active_lease(lease(&f)?).is_err());
+            external.agent_lock(&f.project, &f.a)?;
+            external.record_active_lease(ActiveLease {
+                reconcile_required: true,
+                ..lease(&f)?
+            })?;
+            drop(context);
+            release_host(&f, host).await
+        })
+    }
 }

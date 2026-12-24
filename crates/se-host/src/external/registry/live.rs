@@ -1,37 +1,84 @@
-//! What the registry holds that a host stop would end.
+//! What the registry holds that a host stop would end, and the one moment it
+//! can promise to take on nothing more.
 use super::*;
 use crate::runtime::LiveWork;
 
-impl ExternalRegistry {
+impl RegistryState {
+    pub(super) fn agent_lock(
+        &mut self,
+        project: &ProjectId,
+        agent: &AgentId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let key = (project.clone(), agent.clone());
+        Arc::clone(self.agent_locks.entry(key).or_default())
+    }
+
+    pub(super) fn require_open(&self) -> Result<()> {
+        if !self.closing {
+            return Ok(());
+        }
+        Err(SeError::new(se_types::Detail::StateConflict(
+            se_types::details::StateConflict {
+                subject: "external seat".into(),
+                reason: "this host is stopping, so it takes no new claim or seat".into(),
+                next_step: "Wait a few seconds, start a host with `se up` if none runs, then connect the bridge again.".into(),
+            },
+        )))
+    }
+
     /// Every live seat and pending claim, and every agent whose seat is being
-    /// approved, revoked or settled now: a claim is consumed before its lease
-    /// is recorded, and only that agent's lock shows the step between.
-    pub(crate) fn live_work(&self, now_us: i64) -> Result<Vec<LiveWork>> {
-        let mut state = self.state.lock().map_err(|_| poisoned())?;
-        prune_expired(&mut state);
-        let seats = state
+    /// approved, revoked or settled: a claim is consumed before its lease is
+    /// recorded, and only that agent's lock shows the step between. A
+    /// revocation without a proved outcome stays until it is settled.
+    fn live_work(&self, now_us: i64) -> Vec<LiveWork> {
+        let seated =
+            |lease: &&ActiveLease| lease.reconcile_required || lease.expires_at_us > now_us;
+        let seats = self
             .active
             .values()
-            .filter(|lease| lease.reconcile_required || lease.expires_at_us > now_us)
+            .filter(seated)
             .map(|lease| LiveWork::ExternalSeat {
                 project: lease.project_id.clone(),
                 agent: lease.agent_id.clone(),
             });
-        let claims = state.pending.values().map(|claim| LiveWork::PendingClaim {
+        let claims = self.pending.values().map(|claim| LiveWork::PendingClaim {
             project: claim.project_id.clone(),
             agent: claim.agent_id.clone(),
             claim: claim.claim_id.clone(),
         });
-        let mut live: Vec<_> = seats.chain(claims).collect();
-        let changing = state
+        let held = self
             .agent_locks
             .iter()
-            .filter(|(key, lock)| !state.active.contains_key(key) && lock.try_lock().is_err())
-            .map(|((project, agent), _)| LiveWork::SeatChange {
-                project: project.clone(),
-                agent: agent.clone(),
-            });
-        live.extend(changing);
+            .filter(|(_, lock)| lock.try_lock().is_err())
+            .map(|(key, _)| key.clone());
+        let revoking = self
+            .pending_revocations
+            .values()
+            .map(|revocation| (revocation.project_id.clone(), revocation.agent_id.clone()));
+        let changing = held
+            .chain(revoking)
+            .filter(|key| self.active.get(key).filter(seated).is_none())
+            .map(|(project, agent)| LiveWork::SeatChange { project, agent });
+        seats.chain(claims).chain(changing).collect()
+    }
+}
+
+impl ExternalRegistry {
+    /// Everything live here. When that is nothing, new claims and seats are
+    /// refused from the same moment, until [`Self::reopen`].
+    pub(crate) fn close_if_idle(&self, now_us: i64) -> Result<Vec<LiveWork>> {
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        prune_expired(&mut state);
+        let live = state.live_work(now_us);
+        if live.is_empty() {
+            state.closing = true;
+        }
         Ok(live)
+    }
+
+    /// Take claims and seats again: the host that closed goes on after all.
+    pub(crate) fn reopen(&self) -> Result<()> {
+        self.state.lock().map_err(|_| poisoned())?.closing = false;
+        Ok(())
     }
 }

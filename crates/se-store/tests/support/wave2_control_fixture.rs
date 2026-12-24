@@ -63,7 +63,7 @@ pub(super) fn grant(agent: &AgentId, active: bool, expected: Expected) -> EventB
         expected,
     }
 }
-pub(super) fn helper(f: &Fixture, id: &AgentId, by: Option<&AgentId>) -> EventBody<InputText> {
+pub fn helper(f: &Fixture, id: &AgentId, by: Option<&AgentId>) -> EventBody<InputText> {
     EventBody::PrincipalRegistered {
         principal: Actor::Agent(id.clone()),
         kind: PrincipalKind::Agent,

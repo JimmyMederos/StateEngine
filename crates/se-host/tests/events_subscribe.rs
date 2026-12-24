@@ -649,3 +649,90 @@ fn an_external_session_follows_only_itself() -> Result<(), Box<dyn std::error::E
     );
     Ok(())
 }
+
+/// Protects: changes a stream leaves out still move its heartbeat cursor, so a
+/// client that reconnects with it after a busy hour elsewhere loses nothing and
+/// is not told that it did.
+#[test]
+fn a_heartbeat_cursor_passes_the_changes_its_stream_leaves_out()
+-> Result<(), Box<dyn std::error::Error>> {
+    let host = LiveHost::start()?;
+    let (_bridge, _approved) = host.approve_external_seat_a()?;
+    let follow = |after_cursor: Option<String>| -> Result<_, Box<dyn std::error::Error>> {
+        let mut connection = host.owner_conn(Duration::from_secs(10))?;
+        let options = host.owner_opts(Duration::from_secs(30));
+        let request = SubscribeRequest {
+            project_id: Some(host.home.project.clone()),
+            agent_id: Some(host.agent_b.clone()),
+            after_cursor,
+            filter: Some(vec![EventStreamKind::AgentChanged]),
+            ..Default::default()
+        };
+        let call = IpcEnvelope {
+            version: se_types::API_VERSION,
+            request_id: 1,
+            generation: host.endpoint.generation,
+            authority: None,
+            presence: None,
+            cli_selections: None,
+            request: IpcRequest::Subscribe(Box::new(request)),
+        };
+        let (send, frames) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Nobody listens once the test has read what it needs.
+            connection.subscribe_events(call, &options, |frame| Ok(send.send(frame).is_ok()))
+        });
+        Ok(frames)
+    };
+    let wait = Duration::from_secs(20);
+
+    let quiet = follow(None)?;
+    quiet.recv_timeout(wait)?;
+    let mut owner = host.owner_conn(Duration::from_secs(10))?;
+    let options = host.owner_opts(Duration::from_secs(60));
+    // More turns of the other agent than the live feed keeps.
+    for turn in 1..=600 {
+        let state = match turn % 2 {
+            1 => se_host::external::ActivityState::Busy,
+            _ => se_host::external::ActivityState::Idle,
+        };
+        let request = ExternalRequest::SessionActivity {
+            project: Some(host.home.project.clone()),
+            agent: Some(host.agent_a.as_str().to_owned()),
+            session_id: None,
+            state,
+        };
+        owner.exchange(
+            IpcEnvelope {
+                version: se_types::API_VERSION,
+                request_id: turn,
+                generation: host.endpoint.generation,
+                authority: None,
+                presence: Some(host.owner_presence()?),
+                cli_selections: None,
+                request: IpcRequest::External(Box::new(request)),
+            },
+            &options,
+        )?;
+    }
+    while quiet.try_recv().is_ok() {}
+    let SubscribeFrame::Control(ControlFrame::Heartbeat { head_cursor }) =
+        quiet.recv_timeout(wait)?
+    else {
+        return Err("the quiet stream carried something".into());
+    };
+
+    // A gap would be told between a replayed change and any later one.
+    host.rename(&host.agent_b, "one")?;
+    let resumed = follow(Some(head_cursor))?;
+    for name in ["one", "two"] {
+        match resumed.recv_timeout(wait)? {
+            SubscribeFrame::Event(event) => assert_eq!(event.payload["name"], name),
+            other => return Err(format!("expected {name}, found {other:?}").into()),
+        }
+        if name == "one" {
+            host.rename(&host.agent_b, "two")?;
+        }
+    }
+    Ok(())
+}

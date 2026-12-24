@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub(super) enum ProducerEvent {
     /// A frame, and the cursor a reader has reached once it has it.
     Frame(SubscribeFrame, String),
-    /// Stored events were passed that this stream does not carry.
+    /// Events were passed that this stream does not carry.
     Advance(String),
 }
 
@@ -54,6 +54,9 @@ pub(super) struct Producer {
     pub(super) info: StoreInfo,
     pub(super) position: Position,
     pub(super) live_expired: bool,
+    /// The queue was full when the stream passed events it does not carry, so
+    /// its reader still has to learn how far it came.
+    pub(super) advance_owed: bool,
     pub(super) max_scan_items: usize,
     pub(super) cancel_signal: Option<Arc<SubscriptionSignal>>,
     pub(super) shutdown: watch::Receiver<Option<Deadline>>,
@@ -104,6 +107,11 @@ impl Producer {
                     stored = true;
                 }
                 () = live_changed(&mut wakes.live) => {}
+                room = self.tx.reserve(), if self.advance_owed => {
+                    let Ok(room) = room else { return Ok(()) };
+                    room.send(ProducerEvent::Advance(self.cursor()?));
+                    self.advance_owed = false;
+                }
             }
         }
     }
@@ -128,13 +136,11 @@ impl Producer {
                 return Ok(ControlFlow::Break(()));
             }
         }
-        if !had_frames && outcome.next.seq > self.position.seq {
-            // A full queue already holds something newer to report.
-            let _ = self
-                .tx
-                .try_send(ProducerEvent::Advance(outcome.safe_cursor));
-        }
+        let passed = !had_frames && outcome.next.seq > self.position.seq;
         self.position = outcome.next;
+        if passed {
+            self.advance()?;
+        }
         Ok(ControlFlow::Continue(outcome.has_more))
     }
 
@@ -176,8 +182,21 @@ impl Producer {
                 return Ok(ControlFlow::Break(()));
             }
         }
-        self.position.live = Some(batch.head);
+        // Past the last frame, only changes this stream does not carry are left.
+        if self.position.live != Some(batch.head) {
+            self.position.live = Some(batch.head);
+            self.advance()?;
+        }
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// Tell the reader how far the stream came past events it does not carry,
+    /// so that its heartbeats never name a position the live feed has dropped.
+    fn advance(&mut self) -> Result<()> {
+        let sent = self.tx.try_send(ProducerEvent::Advance(self.cursor()?));
+        // A closed queue has no reader left to tell.
+        self.advance_owed = matches!(sent, Err(mpsc::error::TrySendError::Full(_)));
+        Ok(())
     }
 
     fn cursor(&self) -> Result<String> {
@@ -196,5 +215,89 @@ impl Producer {
                 Err(_) => ControlFlow::Break(()),
             }),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{
+        events::{
+            EventStreamKind,
+            admit::SubscribePrincipal,
+            live::{LiveChange, RETAINED},
+        },
+        runtime::test_support::*,
+    };
+
+    /// Protects: a reader too slow to be told at once how far the stream came
+    /// past changes it does not carry is told as soon as its queue has room.
+    #[test]
+    fn a_full_queue_still_learns_of_the_changes_it_passed() -> Check {
+        let f = Fixture::new()?;
+        seed(&f)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let router = host.router()?;
+            let sub = Arc::new(AdmittedSubscribe {
+                principal: SubscribePrincipal::Owner {
+                    human: f.owner.clone(),
+                },
+                project_filter: Some(f.project.clone()),
+                agent_filter: Some(f.b.clone()),
+                after_cursor: None,
+                filter: Some(vec![EventStreamKind::AgentChanged]),
+                max_batch_bytes: 65536,
+            });
+            let start = scan::resolve_start_cursor(&router, &sub).await?;
+            let info = start.info.clone();
+            let (tx, mut queue) = mpsc::channel(1);
+            tx.try_send(ProducerEvent::Advance("earlier".into()))
+                .map_err(|_| "the fixture queue was full")?;
+            let (stop, stop_rx) = oneshot::channel();
+            let (_shutdown, shutdown) = watch::channel(None);
+            let wakes = Wakes::subscribe(&router, &sub);
+            let producer = Producer {
+                router: router.clone(),
+                sub,
+                info: start.info,
+                position: start.position,
+                live_expired: false,
+                advance_owed: false,
+                max_scan_items: 1,
+                cancel_signal: None,
+                shutdown,
+                stop_rx,
+                tx,
+            };
+            let (fatal, _failure) = oneshot::channel();
+            let running = tokio::spawn(producer.run(wakes, fatal));
+            let passed = RETAINED + 1;
+            for _ in 0..passed {
+                router.execution.live.publish(LiveChange::SeatActivity {
+                    project: f.project.clone(),
+                    agent: f.a.clone(),
+                    session: session::session()?,
+                    state: "busy",
+                });
+                // The stream keeps up with the feed, whatever its reader does.
+                tokio::task::yield_now().await;
+            }
+            queue.recv().await.ok_or("the producer ended")?;
+            let told = tokio::time::timeout(std::time::Duration::from_secs(5), queue.recv());
+            let Some(ProducerEvent::Advance(cursor)) = told.await? else {
+                return Err("the reader was not told how far the stream came".into());
+            };
+            let generation = router.execution.generation;
+            let resumed = cursor::decode_and_verify(&cursor, &info, generation)?;
+            assert_eq!(resumed.position.live, Some(passed as u64));
+            let _ended = stop.send(());
+            running.await?;
+            drop(router);
+            release_host(&f, host).await
+        })
     }
 }

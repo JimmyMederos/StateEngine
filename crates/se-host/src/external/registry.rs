@@ -178,6 +178,9 @@ struct RegistryState {
     /// can still report `revoked: true` even if an intervening read failed or
     /// managed launch reconciled the pending entry first.
     settled_revocations: BTreeMap<(ProjectId, AgentId), (SessionId, Option<u64>)>,
+    /// Set while a stop asked for only if idle goes ahead: no claim opens and
+    /// no seat is given, though what is left may still end.
+    closing: bool,
 }
 
 impl Default for ExternalRegistry {
@@ -228,12 +231,19 @@ impl ExternalRegistry {
         agent_id: &AgentId,
     ) -> Result<Arc<tokio::sync::Mutex<()>>> {
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
-        Ok(Arc::clone(
-            guard
-                .agent_locks
-                .entry((project_id.clone(), agent_id.clone()))
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        ))
+        Ok(guard.agent_lock(project_id, agent_id))
+    }
+
+    /// The same lock, taken to give the agent a seat. Refused once this host
+    /// closes, while [`Self::agent_lock`] still lets a seat end.
+    pub(crate) fn approval_lock(
+        &self,
+        project_id: &ProjectId,
+        agent_id: &AgentId,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut guard = self.state.lock().map_err(|_| poisoned())?;
+        guard.require_open()?;
+        Ok(guard.agent_lock(project_id, agent_id))
     }
 
     pub(crate) fn allocate_lease_generation(&self) -> u64 {
@@ -255,6 +265,7 @@ impl ExternalRegistry {
             bridge,
         } = new;
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
+        guard.require_open()?;
         prune_expired(&mut guard);
         if guard.pending.len() >= MAX_PENDING_CLAIMS {
             return Err(SeError::invalid(
@@ -394,8 +405,13 @@ impl ExternalRegistry {
         receiver.rx.try_recv().ok()
     }
 
+    /// Record a seat that was given, or one left to reconcile. The latter is a
+    /// debt to settle, so it is kept even while this host closes.
     pub(crate) fn record_active_lease(&self, lease: ActiveLease) -> Result<()> {
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
+        if !lease.reconcile_required {
+            guard.require_open()?;
+        }
         let key = (lease.project_id.clone(), lease.agent_id.clone());
         let new_session = lease.session_id.clone();
         let new_gen = lease.lease_generation;

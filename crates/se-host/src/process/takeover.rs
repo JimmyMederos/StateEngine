@@ -1,7 +1,7 @@
 //! A live launch never silently stops work. Inspection precedes even credential
 //! revocation; explicit takeover reuses native stop, capture and outside witness.
 use super::supervisor::LaunchHandoff;
-use super::*;
+use super::{live_work::Operation, *};
 use crate::{client::lease::Deadline, harness::grapt_process::ImagePair};
 use se_core::ops::{
     AnyOutput, LaunchReply,
@@ -134,24 +134,39 @@ impl LaunchCoordinator {
         Ok(plan)
     }
 
+    /// Settle what ended sessions of this agent left behind, then refuse a
+    /// selection that this launch may not replace.
+    async fn settle_before_launch(
+        self: &Arc<Self>,
+        plan: LaunchPlan,
+        admission: &Admission,
+        deadline: &Deadline,
+    ) -> Result<LaunchPlan> {
+        // A confirmed selection skips startup-recovered exit settlement, and reconciliation
+        // retires only stale or expired external bindings. A live external
+        // seat is refused before the selection fence, so a confirmation
+        // answered after one bound never offers --force for it.
+        let plan = crate::reboot::after_recovered_exit(self, plan, admission, deadline).await?;
+        let plan = self
+            .reconcile_external_before_launch(plan, admission, deadline)
+            .await?;
+        selection::refuse_live_external_seat(&plan, &self.options.home)?;
+        self.require_force_selection(&plan)?;
+        Ok(plan)
+    }
+
     pub async fn launch(
         self: &Arc<Self>,
         mut plan: LaunchPlan,
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<LaunchReply> {
+        let _live = self.admit_operation(Operation::launch(&plan))?;
         self.harness_for(plan.profile.provider)?;
         if !plan.replayed {
-            // A confirmed selection skips startup-recovered exit settlement, and reconciliation
-            // retires only stale or expired external bindings. A live external
-            // seat is refused before the selection fence, so a confirmation
-            // answered after one bound never offers --force for it.
-            plan = crate::reboot::after_recovered_exit(self, plan, &admission, deadline).await?;
             plan = self
-                .reconcile_external_before_launch(plan, &admission, deadline)
+                .settle_before_launch(plan, &admission, deadline)
                 .await?;
-            selection::refuse_live_external_seat(&plan, &self.options.home)?;
-            self.require_force_selection(&plan)?;
         }
         if plan.replayed || (plan.control.processes.is_empty() && plan.control.sessions.is_empty())
         {

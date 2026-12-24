@@ -97,6 +97,7 @@ pub(crate) async fn serve_with_config(
             position: start.position,
             info: start.info,
             live_expired: start.live_expired,
+            advance_owed: false,
             max_scan_items: cap.min(MAX_SUBSCRIBER_QUEUE),
             cancel_signal: cancel_signal.clone(),
             shutdown: shutdown.clone(),

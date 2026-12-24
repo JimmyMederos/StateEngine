@@ -127,6 +127,7 @@ fn no_agent_session_gets_a_home_wide_answer() -> Check {
             probes.push(json!({ "args": args, "drop_session": drop_session }));
         }
     }
+    probes.push(json!({ "args": ["harness", "list"], "drop_session": false }));
     let probes = Value::from(probes);
     let stub = write_acp_stub(owner.root.path(), "probe.py", &probes, Some(&results))?;
     let command = stub.display().to_string();
@@ -139,7 +140,7 @@ fn no_agent_session_gets_a_home_wide_answer() -> Check {
             .ok()
             .and_then(|found| serde_json::from_str(&found).ok()))
     })?;
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     for row in rows {
         let refusal: Value = serde_json::from_str(&text(&row["stdout"])?)
             .or_else(|_| serde_json::from_str(row["stderr"].as_str().unwrap_or("")))?;

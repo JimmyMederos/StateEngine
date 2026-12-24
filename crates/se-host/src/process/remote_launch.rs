@@ -1,5 +1,5 @@
 //! A remote launch cannot take over existing work or broaden its saved profile.
-use super::{supervisor::LaunchHandoff, *};
+use super::{live_work::Operation, supervisor::LaunchHandoff, *};
 use crate::{client::lease::Deadline, remote::auth::AdmissionPermit};
 use se_core::ops::{LaunchReply, agent_launch::LaunchPlan, delegate::DelegateStartPlan};
 use se_store::{Actor, Admission, Scope};
@@ -13,6 +13,7 @@ impl LaunchCoordinator {
         permit: AdmissionPermit,
         deadline: &Deadline,
     ) -> Result<LaunchReply> {
+        let _live = self.admit_operation(Operation::launch(&plan))?;
         let stamp = plan
             .remote
             .as_ref()
@@ -57,6 +58,7 @@ impl LaunchCoordinator {
         permit: AdmissionPermit,
         deadline: &Deadline,
     ) -> Result<LaunchReply> {
+        let live = self.admit_operation(Operation::Delegation)?;
         let origin = plan
             .remote
             .clone()
@@ -76,7 +78,7 @@ impl LaunchCoordinator {
             .await?;
         let write = super::delegate::CreateWrite::Remote(permit.for_next_write());
         let (agent, _, newly_created) = self
-            .create_delegate(&plan, &admission, write, deadline)
+            .create_delegate(&plan, &admission, write, &live, deadline)
             .await?;
         let reply = match self
             .plan_delegate_launch(&plan, &agent, &admission, deadline)

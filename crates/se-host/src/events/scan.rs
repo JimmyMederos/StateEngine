@@ -34,7 +34,6 @@ const FRAME_BYTES: usize = 128;
 pub(crate) struct ScanOutcome {
     pub(crate) frames: Vec<EventPushFrame>,
     pub(crate) next: Position,
-    pub(crate) safe_cursor: String,
     pub(crate) has_more: bool,
 }
 
@@ -201,7 +200,6 @@ fn scan_events_blocking(
         return Ok(ScanOutcome {
             frames: Vec::new(),
             next: at(upper_seq),
-            safe_cursor: cursor::encode(&info, context.generation, at(upper_seq))?,
             has_more: false,
         });
     }
@@ -240,7 +238,6 @@ fn scan_events_blocking(
     Ok(ScanOutcome {
         frames,
         next: at(next_seq),
-        safe_cursor: cursor::encode(&info, context.generation, at(next_seq))?,
         has_more,
     })
 }

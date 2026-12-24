@@ -239,3 +239,65 @@ fn a_stopped_parent_names_the_helper_that_outlived_it() -> Check {
     );
     Ok(())
 }
+
+/// Protects: a delegation that has no agent yet, because its harness is still
+/// answering, blocks a conditional stop; once it is over the host stops.
+#[test]
+fn a_delegation_without_an_agent_yet_blocks_a_conditional_down() -> Check {
+    use std::os::unix::fs::PermissionsExt as _;
+    let owner = Owner::new("down-in-delegation")?;
+    let path = |name: &str| owner.root.path().join(name);
+    let (bin, asked, answer) = (path("bin"), path("asked"), path("answer"));
+    fs::create_dir_all(&bin)?;
+    let claude = bin.join("claude");
+    // It fails its version check, but only once it is allowed to answer.
+    let script = format!(
+        "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexit 1\n",
+        asked.display(),
+        answer.display()
+    );
+    fs::write(&claude, script)?;
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755))?;
+    let run = |args: &[&str]| {
+        run_se_with_path(
+            owner.root.path(),
+            &owner.home,
+            &owner.repo,
+            Some(&bin),
+            args,
+        )
+        .map_err(|error| error.to_string())
+    };
+    let (up, ..) = run(&["up", "--json"])?;
+    assert!(up);
+
+    let refused = std::thread::scope(|threads| -> Fallible<Value> {
+        let task = [
+            "delegate",
+            "--provider",
+            "claude",
+            "--task",
+            "wait",
+            "--json",
+        ];
+        let delegation = threads.spawn(move || run(&task));
+        let refused = eventually("the harness to be asked", || {
+            Ok(asked.exists().then_some(()))
+        })
+        .and_then(|()| owner.refused(&["down", "--if-idle"]));
+        fs::write(&answer, "")?;
+        let (made, out, err) = delegation.join().map_err(|_| "the delegation panicked")??;
+        assert!(!made, "{out}{err}");
+        refused
+    })?;
+    assert_eq!(refused["code"], "state-conflict", "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("1 unfinished stop, removal or delegation request"),
+        "{refused}"
+    );
+    let down = owner.json(&["down", "--if-idle"])?;
+    assert_ne!(down["result"], "already-stopped", "{down}");
+    Ok(())
+}

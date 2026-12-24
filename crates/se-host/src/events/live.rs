@@ -16,7 +16,7 @@ use std::{
 use tokio::sync::watch;
 
 /// Changes kept for a subscriber that falls behind or reconnects.
-const RETAINED: usize = 512;
+pub(super) const RETAINED: usize = 512;
 /// A tool name longer than this is shortened; the approval list has it whole.
 const TOOL_BYTES: usize = 200;
 
