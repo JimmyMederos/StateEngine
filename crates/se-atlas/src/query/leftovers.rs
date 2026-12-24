@@ -297,6 +297,10 @@ impl<'a> Judge<'a> {
             path != to && !package && (imports || beside && was != now)
         });
         let listed = Cell::new(false);
+        // Whether a line says the old module, looked up once a line: generated
+        // data says a name a million times in one.
+        let module = module_of(&self.delta.path).unwrap_or_default();
+        let known = Cell::new((0, false));
         let (uses, others) = each_line(path, bytes, &self.delta.name, |place, spot, line| {
             let mut meaning = None;
             let here = match &reach {
@@ -311,17 +315,21 @@ impl<'a> Judge<'a> {
                 }
                 Some(_) | None => !foreign,
             };
-            if !here || !self.means(place, line.of(place), spot) {
-                return false;
-            }
+            let means = || here && self.means(place, line.of(place), spot);
             let Some(to) = self.moved else {
-                return true;
+                return means();
             };
+            if known.get().0 != line.number {
+                let named = !find_words(line.quoted, module, true).is_empty();
+                known.set((line.number, named));
+            }
+            let named = known.get().1;
             // A moved name is still right wherever it is not imported.
-            let module = module_of(&self.delta.path).unwrap_or_default();
-            let named = !find_words(line.quoted, module, true).is_empty();
             if place != Place::Code || self.delta.container.is_some() {
-                return named && path != to;
+                return named && path != to && means();
+            }
+            if !means() {
+                return false;
             }
             if meaning.is_some_and(|known| known == spot::Meaning::Lost || named) {
                 // One line where the import does not name its module beside it.
@@ -401,8 +409,8 @@ impl<'a> Judge<'a> {
         if self.delta.kind == SymbolKind::Variant {
             return reached && named;
         }
-        let near = holder.is_some_and(|holder| !find_words(line, holder, true).is_empty());
-        reached && !after.starts_with('(') || (after.starts_with(':') && near)
+        let near = |holder: &str| !find_words(line, holder, true).is_empty();
+        reached && !after.starts_with('(') || after.starts_with(':') && holder.is_some_and(near)
     }
 }
 

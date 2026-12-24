@@ -595,3 +595,35 @@ fn a_name_that_its_barrel_or_package_still_gives_is_not_called_stale() -> TestRe
     );
     Ok(())
 }
+
+/// Generated data can say a field's name all along one line; reading it takes
+/// time that follows its length.
+#[test]
+fn a_huge_line_of_data_does_not_keep_a_moved_field_from_an_answer() -> TestResult {
+    let huge = format!("[{}0]\n", "{\"limit\":1},".repeat(90_000));
+    let repo = TestRepo::build(
+        "leftovers-huge-line",
+        &[
+            ("src/lib.rs", "mod bounds;\n"),
+            (
+                "src/bounds.rs",
+                "pub struct Bounds {\n    pub limit: u8,\n}\n",
+            ),
+            ("data/models.json", huge.as_str()),
+        ],
+    )?;
+    let field = NameDelta {
+        kind: SymbolKind::Field,
+        container: Some("Bounds".into()),
+        ..moved("src/decode.rs", "limit", "src/bounds.rs")
+    };
+    let start = Instant::now();
+    let found = left(&repo, &field, start + Duration::from_secs(60))?;
+    assert_eq!(places(&found), []);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
