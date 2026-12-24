@@ -188,7 +188,9 @@ pub(crate) fn by_name<'a>(
     let ids = symbols.iter().map(|symbol| symbol.id);
     let mut said = code.said(root, ids, told, budget)?;
     let mut lines = std::mem::take(&mut said.others);
-    lines.retain(|_| !told.1);
+    if told.1 {
+        lines.truncate(said.count.open);
+    }
     Ok(Uses {
         lines,
         reads: code.sources.reads,

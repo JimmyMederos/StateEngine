@@ -151,6 +151,18 @@ fn names_that_only_look_like_uses_are_not_certain() -> TestResult {
                 "class Gateway\n  def close\n    1\n  end\n  def stop\n    self.close\n  end\n  def write(path)\n    File.open(path).close\n  end\nend\n",
             ),
             (
+                "ph/Cart.php",
+                "<?php\nclass Cart {\n  public function total() { return 1; }\n  public function show() { return $this->total(); }\n}\n",
+            ),
+            (
+                "src/main/java/app/Money.java",
+                "package app;\npublic class Money {\n  public static int round() { return 1; }\n  public static int zero() { return 0; }\n}\n",
+            ),
+            (
+                "src/main/java/web/Page.java",
+                "package web;\nimport app.Money;\nimport static app.Money.zero;\npublic class Page {\n  int show() {\n    return Money.round() + zero();\n  }\n}\n",
+            ),
+            (
                 "lua/a.lua",
                 "local Door = {}\nfunction Door.shut() end\nDoor.shut()\nio.shut()\n",
             ),
@@ -171,7 +183,11 @@ fn names_that_only_look_like_uses_are_not_certain() -> TestResult {
         lines.map(|line| line.line).collect()
     };
     assert_eq!(at(&found(&repo, "R.Make")?), [2]);
-    assert_eq!(at(&found(&repo, "Gateway.close")?), [6]);
+    let close = found(&repo, "Gateway.close")?;
+    assert_eq!((at(&close), lines(&close)), (vec![6], (1, 1)), "{close:?}");
+    // The class itself, and a class imported beside one of its methods.
+    assert_eq!(at(&found(&repo, "Cart.total")?), [4]);
+    assert_eq!(at(&found(&repo, "Money.round")?), [6]);
     assert_eq!(at(&found(&repo, "lua/a.lua:2")?), [3]);
     // Asked by name too, a call on its own line is told of.
     let made = found(&repo, "remake")?;

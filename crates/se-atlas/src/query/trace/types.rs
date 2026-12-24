@@ -561,8 +561,8 @@ impl Code<'_> {
         }
         let bounds = self.bound(source.id, name)?;
         // Imported anew where the first is missing.
-        let one = bounds.len() < 2 || matches!(source.grammar, Grammar::Rust | Grammar::Go);
-        self.doubt |= !one;
+        let anew = script(source.grammar) || source.grammar == Grammar::Python;
+        self.doubt |= anew && bounds.len() > 1;
         for bound in bounds.iter() {
             let (file, real) = match bound {
                 Bound::Module { file } => return Ok(Value::Module(*file)),

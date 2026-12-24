@@ -121,7 +121,7 @@ struct Mention<'a> {
 /// Whether a receiver is the enclosing type itself.
 fn own(receiver: &str) -> bool {
     let words = ["self", "static", "parent", "super", "this", "__MODULE__"];
-    words.contains(&receiver)
+    words.contains(&receiver.trim_start_matches('$'))
 }
 
 impl Mention<'_> {

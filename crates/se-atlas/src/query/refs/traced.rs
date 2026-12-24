@@ -4,8 +4,9 @@ use super::{
     page_limit, proven,
 };
 use crate::{
-    index::{Result, custody::IndexSourceRoot, store::ReadSnapshot},
+    index::{Result, custody::IndexSourceRoot, extract::SymbolKind, store::ReadSnapshot},
     query::{
+        SymbolRef,
         trace::{self, Used},
         unfollowed,
     },
@@ -53,8 +54,9 @@ pub(super) fn traced(
 }
 
 /// Tell in `out`, which holds the uses of `target` found in text, how many
-/// lines say its name; with none certain among them, list those too. Groups
-/// before `past` were listed from elsewhere.
+/// lines say its name; with none certain among them, list those too. So are
+/// the calls of a method on something of unknown type, which may be another's.
+/// Groups before `past` were listed from elsewhere.
 pub(super) fn said(
     snapshot: &ReadSnapshot<'_>,
     root: &IndexSourceRoot,
@@ -70,11 +72,16 @@ pub(super) fn said(
         told.1 = true;
         (told.0).extend(group.lines.iter().map(|line| (Rc::clone(&path), line.line)));
     }
-    let uses = trace::by_name(snapshot, root, target.symbols(), &told, budget)?;
-    if told.1 {
+    let mut uses = trace::by_name(snapshot, root, target.symbols(), &told, budget)?;
+    let method = |symbol: &SymbolRef| symbol.kind == Some(SymbolKind::Method);
+    if told.1 && (out.next_cursor.is_some() || !target.symbols().iter().all(method)) {
         out.count(&uses);
         return Ok(out);
     }
+    uses.lines.retain(|used| {
+        let mut same = out.groups.iter().filter(|group| *group.path == *used.path);
+        !same.any(|group| group.lines.iter().any(|line| line.line == used.line))
+    });
     listed(out, target, uses, request, past)
 }
 
@@ -124,7 +131,7 @@ fn listed(
     out.count(&uses);
     out.type_read = uses.type_read.take();
     out.deadline_reached |= uses.late;
-    if groups.is_empty() && out.loose == 0 {
+    if groups.is_empty() && out.groups.is_empty() && out.loose == 0 {
         out.unfollowed = unfollowed(target.files());
     }
     out.keep_page(groups, request);
