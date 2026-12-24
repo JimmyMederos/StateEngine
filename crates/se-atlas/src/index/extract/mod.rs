@@ -30,7 +30,6 @@ use crate::index::decode;
 pub use declared::display_name;
 pub use generic::ImportSupport;
 pub use kind::{Accuracy, SymbolKind};
-pub(crate) use rust::impl_path;
 use std::{borrow::Cow, collections::HashMap, fmt, panic::AssertUnwindSafe};
 pub use symbols::{Symbol, find_word};
 pub(crate) use symbols::{find_words, parents_first};

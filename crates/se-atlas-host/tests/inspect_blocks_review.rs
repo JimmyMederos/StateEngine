@@ -7,7 +7,7 @@ mod support;
 
 use se_atlas_host::atlas_queries::{Surface, compact, execute};
 use se_core::ops::{AnyOutput, AtlasInspect, AtlasRead};
-use se_types::code::{AtlasFormat, AtlasPrincipal, BlockApart, InspectFocus};
+use se_types::code::{AtlasFormat, AtlasPrincipal, InspectFocus};
 use serde_json::json;
 use support::*;
 
@@ -50,11 +50,12 @@ fn a_type_is_one_choice_with_its_impl_blocks_under_it() -> TestResult {
             ("beta/Cargo.toml", "[package]\nname = \"beta\"\n"),
             (
                 "beta/src/lib.rs",
-                "mod show;\npub struct Session;\nimpl Default for Session {\n    fn default() -> Self { Self }\n}\n",
+                "mod error;\npub struct Session;\nimpl Default for Session {\n    fn default() -> Self { Self }\n}\n",
             ),
-            // Another crate's type: neither of the two above.
+            // Another crate's type, of the two above or neither.
+            ("gamma/Cargo.toml", "[package]\nname = \"gamma\"\n"),
             (
-                "beta/src/show.rs",
+                "gamma/src/show.rs",
                 "use outside::Session;\nimpl crate::Show for Session {\n    fn show(&self) {}\n}\n",
             ),
             // Members of the name are counted, never listed among the types.
@@ -78,7 +79,7 @@ fn a_type_is_one_choice_with_its_impl_blocks_under_it() -> TestResult {
         "\n  impl L5-7 · alpha/src/record.rs L2-4 · alpha/src/store/fork.rs L2-4\n",
         "beta/src/lib.rs:2: pub struct Session",
         "\n  impl L3-5\n",
-        "beta/src/show.rs:2-4: impl crate::Show for Session · of a type declared elsewhere\n",
+        "gamma/src/show.rs:2-4: impl crate::Show for Session · which type it adds to is unclear\n",
     ] {
         assert!(rendered.contains(said), "{said:?}: {rendered}");
     }
@@ -92,8 +93,7 @@ fn a_type_is_one_choice_with_its_impl_blocks_under_it() -> TestResult {
     assert!(!rendered.contains("error.rs"), "{rendered}");
     let blocks: Vec<usize> = items.iter().map(|item| item.blocks.len()).collect();
     assert_eq!(blocks.iter().sum::<usize>(), 4, "{items:?}");
-    let apart: Vec<_> = items.iter().filter_map(|item| item.apart).collect();
-    assert_eq!(apart, [BlockApart::DeclaredElsewhere]);
+    assert_eq!(items.iter().filter(|item| item.apart).count(), 1);
     live.stop(STOP_TIMEOUT)
 }
 

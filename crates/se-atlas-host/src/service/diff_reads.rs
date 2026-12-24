@@ -26,8 +26,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long finding the types that `impl` blocks belong to may take.
-const HOME_WORK: Duration = Duration::from_millis(150);
 /// How often a wait for the writer looks again.
 const SETTLE_POLL: Duration = Duration::from_millis(15);
 
@@ -97,10 +95,8 @@ impl Root {
 
     /// Which of `symbols` each block that reopens a type belongs to.
     pub(crate) fn block_homes(&self, symbols: &[SymbolRef], capped: bool) -> Result<Vec<Home>> {
-        self.shared.with_reader(|reader| {
-            let deadline = Instant::now() + HOME_WORK;
-            homes(reader, symbols, capped, deadline).map_err(|e| index_error(&e))
-        })
+        self.shared
+            .with_reader(|reader| homes(reader, symbols, capped).map_err(|e| index_error(&e)))
     }
 
     fn read_leftovers<T: Default>(

@@ -143,7 +143,7 @@ fn narrowed(
         uses: None,
         blocks: Vec::new(),
         more_blocks: 0,
-        apart: None,
+        apart: false,
     });
     scope.symbols.extend(listed);
     Ok(Some(targets))

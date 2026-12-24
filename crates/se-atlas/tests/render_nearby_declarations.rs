@@ -68,7 +68,7 @@ fn packet(value: Outline, lines: (u32, u32), surface: Surface) -> Outcome<String
         uses: None,
         blocks: Vec::new(),
         more_blocks: 0,
-        apart: None,
+        apart: false,
     };
     let answer = Answer {
         index: index.clone(),
