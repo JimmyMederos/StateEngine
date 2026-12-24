@@ -102,7 +102,7 @@ const BEFORE_NAME: &str = "if elif while until when return typeof keyof is in an
     del delete void await";
 const AFTER_NAME: &str = "if else is in and or as not for instanceof satisfies";
 
-pub(super) fn listed(list: &str, word: &str) -> bool {
+fn listed(list: &str, word: &str) -> bool {
     !word.is_empty() && list.split_ascii_whitespace().any(|known| known == word)
 }
 

@@ -7,9 +7,9 @@ use super::{
     names::Alias,
     patterns::{MAX_PATTERN, opener, taken_out},
     resolve::{Code, Hint},
-    site::{Form, How, Site, listed, may_use, names_other, qualifiers, uses_in, uses_of},
+    site::{Form, How, Site, may_use, names_other, qualifiers, uses_in, uses_of},
     source::{Source, runs},
-    text::{byte_before, pieces, trim_back},
+    text::{byte_before, trim_back},
 };
 use crate::index::{
     Result,
@@ -620,73 +620,6 @@ impl Code<'_> {
         Ok(out)
     }
 
-    /// The declarations of the same name that `def` stands in for: its
-    /// trait's, or a base class's.
-    fn overridden(&mut self, def: &Def) -> Result<Rc<[i64]>> {
-        if let Some(known) = self.overridden.get(&def.id) {
-            return Ok(Rc::clone(known));
-        }
-        let found: Rc<[i64]> = self.stands_in_for(def)?.into();
-        if !self.sources.expired() {
-            self.overridden.insert(def.id, Rc::clone(&found));
-        }
-        Ok(found)
-    }
-
-    /// What stands for `def` on other systems, in a file for each.
-    fn for_other_systems(&mut self, def: &Def) -> Result<Vec<i64>> {
-        let place = any_system(&def.path);
-        if place.len() == path_words(&def.path).count() {
-            return Ok(Vec::new());
-        }
-        let named = self.defs.named(&def.name)?;
-        let twins = named.iter().filter(|other| {
-            other.id != def.id && other.shown() == def.shown() && any_system(&other.path) == place
-        });
-        Ok(twins.map(|other| other.id).collect())
-    }
-
-    fn stands_in_for(&mut self, def: &Def) -> Result<Vec<i64>> {
-        let Some(owner) = def.owner.as_ref().filter(|_| !constructor(def)) else {
-            return Ok(Vec::new());
-        };
-        let named = self.defs.named(&def.name)?;
-        if named.len() < 2 {
-            return Ok(Vec::new());
-        }
-        let of_interface = |other: &Def, name: Option<&str>| {
-            let owner = other.owner.as_ref();
-            owner.is_some_and(|owner| {
-                owner.kind == SymbolKind::Interface && name.is_none_or(|name| owner.name == name)
-            })
-        };
-        let above = match def.grammar {
-            Grammar::Rust => match owner.implements() {
-                Some(name) => Some(name),
-                None => return Ok(Vec::new()),
-            },
-            // A Go type names no interface it satisfies: any that asks for
-            // such a method could be one.
-            Grammar::Go if owner.kind != SymbolKind::Interface => None,
-            _ => {
-                let Some(parent) = def.parent else {
-                    return Ok(Vec::new());
-                };
-                let class = self.defs.get(parent)?;
-                let above = self.inherited_by(&class, &def.name)?;
-                return Ok(above.into_iter().filter(|id| *id != def.id).collect());
-            }
-        };
-        let likewise = |other: &Def| match def.grammar {
-            Grammar::Go => other.grammar == Grammar::Go && same_count(def, other),
-            _ => true,
-        };
-        let above = named
-            .iter()
-            .filter(|other| of_interface(other, above) && likewise(other));
-        Ok(above.map(|other| other.id).collect())
-    }
-
     /// The name of `def` as its uses spell it. The index keeps a very long
     /// one in lower case only.
     fn spelled(&mut self, def: &Def) -> Result<String> {
@@ -769,15 +702,6 @@ pub(super) fn token_of(name: &str) -> String {
     word
 }
 
-/// Whether two functions declare as many parameters, as far as is known.
-fn same_count(one: &Def, other: &Def) -> bool {
-    let count = |def: &Def| def.parameters().map(|list| pieces(list).len());
-    match (count(one), count(other)) {
-        (Some(one), Some(other)) => one == other,
-        _ => true,
-    }
-}
-
 pub(super) fn link(how: How) -> Link {
     match how {
         How::Call { .. } | How::New | How::Macro => Link::Calls,
@@ -806,20 +730,6 @@ pub(super) fn could_mean(grammar: Grammar, text: &str, site: &Site, sought: &Sou
         (Grammar::TypeScript | Grammar::JavaScript | Grammar::Go, Form::Bare) => sought.free,
         _ => true,
     }
-}
-
-fn path_words(path: &str) -> impl Iterator<Item = &str> {
-    path.split(['/', '.', '_', '-'])
-        .filter(|word| *word != "mod")
-}
-
-/// The words of a path that name no system.
-fn any_system(path: &str) -> Vec<&str> {
-    const SYSTEMS: &str = "linux macos darwin windows win32 unix posix android ios wasm fallback \
-        unsupported other stub";
-    path_words(path)
-        .filter(|word| !listed(SYSTEMS, word))
-        .collect()
 }
 
 /// Whether the shape of a use alone proves what it cannot mean: elsewhere a
