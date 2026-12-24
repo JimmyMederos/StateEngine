@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "listener")]
-//! A page of guesses says how it ends: it promises no total and is never
-//! complete, so a caller that requires a complete answer is told, and its
-//! cursor leads to every match.
+//! An answer with guesses in it is never complete, on any of its pages, so a
+//! caller that requires a complete answer is told.
 mod support;
 
 use se_atlas::render;
@@ -45,7 +44,7 @@ fn ask(live: &LiveRoot, input: &serde_json::Value) -> Outcome<(AnyOutput, String
 }
 
 #[test]
-fn a_page_that_guesses_fill_promises_no_total_and_leads_to_every_match() -> TestResult {
+fn an_answer_with_guesses_is_never_complete_and_its_pages_reach_them_all() -> TestResult {
     let texts: Vec<(String, String)> = (0..12)
         .map(|n| {
             let text = format!(
@@ -55,7 +54,7 @@ fn a_page_that_guesses_fill_promises_no_total_and_leads_to_every_match() -> Test
             (format!("src/rule_{n:02}.rs"), text)
         })
         .chain((0..9).map(|n| {
-            let text = format!("let x{n} = \"is it safe to approve any removal\";\n");
+            let text = format!("let x{n} = \"approve: safe removal\";\n");
             (format!("src/use_{n}.rs"), text)
         }))
         .collect();
@@ -67,9 +66,9 @@ fn a_page_that_guesses_fill_promises_no_total_and_leads_to_every_match() -> Test
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
     let question = "approve safe removal";
     let (_, _, whole) = ask(&live, &json!({"query": question, "limit": 200}))?;
-    let total = whole.text.as_ref().ok_or("no counts")?.matches;
+    assert_eq!(whole.text.as_ref().ok_or("no counts")?.matches, 9);
     let mut asked = json!({"query": question, "limit": 5});
-    let (mut paged, mut floors) = (0, 0);
+    let mut paged = 0;
     loop {
         let (output, shown, found) = ask(&live, &asked)?;
         let stats = found.text.as_ref().ok_or("no counts")?;
@@ -77,22 +76,14 @@ fn a_page_that_guesses_fill_promises_no_total_and_leads_to_every_match() -> Test
         paged += items.len();
         assert_eq!(output.atlas_exit(false), Some(0));
         assert!(!shown.contains("partial"), "{shown}");
-        if stats.matches_at_least {
-            floors += 1;
-            assert!(!found.page.window().complete(), "{found:?}");
-            assert!(found.page.next().is_some(), "{found:?}");
-            assert!(shown.contains("more fit less well: --limit "), "{shown}");
-            assert_eq!(output.atlas_exit(true), Some(2), "{shown}");
-        } else {
-            assert_eq!(stats.matches, total, "{shown}");
-            assert_eq!(output.atlas_exit(true), Some(0), "{shown}");
-        }
+        assert_eq!((stats.matches, stats.guesses), (9, 12), "{shown}");
+        assert!(!found.page.window().complete(), "{found:?}");
+        assert_eq!(output.atlas_exit(true), Some(2), "{shown}");
         let Some(next) = found.page.next() else {
             break;
         };
         asked["cursor"] = next.as_str().into();
     }
-    assert!(floors > 0, "no page ended among the guesses");
     assert_eq!(paged, whole.page.items().len());
     live.stop(STOP_TIMEOUT)
 }

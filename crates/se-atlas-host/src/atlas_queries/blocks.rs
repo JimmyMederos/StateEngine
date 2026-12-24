@@ -50,12 +50,3 @@ pub(super) fn blocks_of(at: usize, symbols: &[SymbolRef], homes: &[Home]) -> (Ve
     let more = total.saturating_sub(listed.len());
     (listed, u32::try_from(more).unwrap_or(u32::MAX))
 }
-
-/// Why a block has no type to stand under, or nothing for a declaration.
-pub(super) fn apart(home: Home) -> Option<BlockApart> {
-    match home {
-        Home::Own | Home::Of(_) => None,
-        Home::Elsewhere => Some(BlockApart::DeclaredElsewhere),
-        Home::Unclear => Some(BlockApart::Unclear),
-    }
-}

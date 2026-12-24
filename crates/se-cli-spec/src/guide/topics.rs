@@ -294,7 +294,7 @@ for in the same call. Everything else returns the matching lines or definitions.
 part of an answer is complete unless that part says more, partial, cut or not read, so
 grep adds nothing. For the rest of a part, repeat the question with what it prints, such
 as --section refs or --cursor (tool: section, cursor). While the index is still being
-built, answers come from a live scan and say so.
+built, answers may miss some callers and tests, and say so.
 
 After an edit or rename, se atlas impact --diff (tool: query "impact --diff") lists leftover uses of old names, the callers to check, the tests to run and
 other agents' recent edits there. Files often changed together in Git history come last: a habit worth

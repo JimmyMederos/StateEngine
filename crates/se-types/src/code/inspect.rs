@@ -87,9 +87,10 @@ pub struct InspectCandidate {
     /// Blocks of this type past those listed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub more_blocks: u32,
-    /// This entry is such a block itself, listed alone for this reason.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apart: Option<BlockApart>,
+    /// This entry is such a block itself, listed alone because it could belong
+    /// to more than one type, or to one not listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub apart: bool,
 }
 
 /// One `impl` block or extension of a type.
@@ -100,16 +101,6 @@ pub struct TypeBlock {
     pub lines: (u32, u32),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig: Option<String>,
-}
-
-/// Why a block is not listed under a type.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum BlockApart {
-    /// None of the types listed is its own.
-    DeclaredElsewhere,
-    /// It could belong to more than one type, or to one not listed.
-    Unclear,
 }
 
 /// How many lines use something.
@@ -139,7 +130,7 @@ pub struct DiffScope {
     /// Symbols the base revision had in a changed file that are now gone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<RemovedSymbol>,
-    /// What the diff renamed, moved, removed or declared differently, and
+    /// What the diff renamed, moved or removed, and
     /// every line that still uses it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<ChangedName>,
@@ -185,14 +176,6 @@ pub struct ChangedName {
     /// elsewhere, or that could: counted, never listed.
     #[serde(default)]
     pub others: UseTotal,
-    /// Lines that only import a name declared differently: counted, never
-    /// listed, like its `text`. A lost name's imports are among its uses.
-    #[serde(default)]
-    pub imports: UseTotal,
-    /// Not every file was read to count the lines left out, so there may be
-    /// more of them.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub counts_cut: bool,
     /// Every indexed file that may hold the name was read whole.
     pub complete: bool,
 }
@@ -218,12 +201,6 @@ pub enum NameChange {
     Moved {
         path: RelativePath,
         line: u32,
-    },
-    /// Same name and place, but another signature or value.
-    Redeclared {
-        line: u32,
-        was: String,
-        now: String,
     },
 }
 

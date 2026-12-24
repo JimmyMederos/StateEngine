@@ -241,8 +241,8 @@ fn assemble(
     }
     // The last page is where files that no page reads have to be admitted.
     let short = outcome.files_beyond_best > 0 && !outcome.more_pages();
-    // Guesses alone are never the whole answer to what was asked.
-    let guessed = outcome.ideas.count > 0 && outcome.matches == 0 && !outcome.ideas.matches_later;
+    // With guesses in it, an answer is never the whole of what was asked.
+    let guessed = outcome.ideas.count > 0;
     let partly = outcome.stopped_early() || short || guessed;
     let shape = Shape {
         examined: Examined::of(partly, late),

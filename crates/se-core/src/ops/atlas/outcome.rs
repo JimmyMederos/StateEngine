@@ -5,9 +5,6 @@ use se_types::{Page, Read, code::*};
 
 pub(crate) fn find_facts(s: &SearchResults) -> (usize, bool) {
     let (hits, gap) = page_facts(&s.page);
-    // A page that guesses fill does not know yet how many matches there are.
-    let guessing = |text: &TextSearchStats| text.guesses > 0 && text.matches_at_least;
-    let gap = gap || s.text.as_ref().is_some_and(guessing);
     let loose = matches!(s.mode, SearchMode::Broad | SearchMode::Related);
     let guess = loose && s.fallback_from.is_some();
     (if guess { 0 } else { hits }, gap)

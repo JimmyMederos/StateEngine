@@ -188,7 +188,7 @@ impl Literal {
 /// lies inside one token, which the index stores in lowercase. A
 /// case-insensitive letter (`(?i)r`) counts as its lowercase spelling. Runs
 /// under [`MIN_PIECE`] bytes narrow too little to look up.
-fn regex_need(pattern: &str) -> Result<Need> {
+pub(crate) fn regex_need(pattern: &str) -> Result<Need> {
     let hir = regex_syntax::ParserBuilder::new()
         .build()
         .parse(pattern)

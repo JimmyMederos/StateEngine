@@ -185,7 +185,7 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
         uses: None,
         blocks: Vec::new(),
         more_blocks: 0,
-        apart: None,
+        apart: false,
     };
     fn unknown<T>() -> std::result::Result<Answer<Read<T>>, Box<dyn std::error::Error>> {
         answer(Read::Unknown {

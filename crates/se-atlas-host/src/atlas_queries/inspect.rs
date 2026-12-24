@@ -3,7 +3,7 @@
 //! target; without exactly one, they say why and the definition block lists
 //! the candidates instead, which is all a compact answer then needs. A
 //! `section` call answers that section alone.
-use super::blocks::{apart, blocks_of, homes_of};
+use super::blocks::{blocks_of, homes_of};
 use super::members;
 use crate::service::{
     RecordCheck, Root,
@@ -284,14 +284,14 @@ fn choices(
         .filter_map(|(at, (symbol, home))| {
             let mut item = candidate(symbol)?;
             (item.blocks, item.more_blocks) = blocks_of(at, symbols, homes);
-            item.apart = apart(*home);
+            item.apart = *home == Home::Unclear;
             // Not knowing its container leaves the choice as it was.
             item.container = engine.enclosing(&symbol.file.path, item.lines.0).ok()?;
             if item.container.is_some() {
                 // Its container already names a member's type.
                 item.sig = symbol.sig.as_deref().map(bounded);
             }
-            let own = item.apart.is_none();
+            let own = !item.apart;
             item.uses = uses.get(&symbol.file.path).copied().filter(|_| own);
             let member = symbol
                 .kind
@@ -390,7 +390,7 @@ pub(super) fn candidate(symbol: &SymbolRef) -> Option<InspectCandidate> {
         uses: None,
         blocks: Vec::new(),
         more_blocks: 0,
-        apart: None,
+        apart: false,
     })
 }
 
