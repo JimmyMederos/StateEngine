@@ -20,7 +20,6 @@ use se_atlas::index::{
     IndexError,
     custody::IndexSourceRoot,
     extract::{flags, imports::Resolver},
-    git::Repository,
     store::{BuildOptions, CompactPolicy, PathOutcome, Store, StoreIdentity},
     walk::{self, WalkOptions},
 };
@@ -112,8 +111,6 @@ struct Engine<'a> {
     unnamed_failed: u64,
     watcher: Option<Watcher>,
     pace: pace::Pace,
-    /// What Git said when the tree was last walked, by worktree folder.
-    repositories: BTreeMap<String, Arc<Repository>>,
     head: Option<Vec<u8>>,
     /// When a head change began waiting for Git's index lock.
     head_waiting: Option<Instant>,
@@ -177,7 +174,6 @@ impl<'a> Engine<'a> {
             unnamed_failed: 0,
             watcher: None,
             pace: pace::Pace::default(),
-            repositories: BTreeMap::new(),
             head: None,
             head_waiting: None,
             history: git::History::Settled,
@@ -275,7 +271,7 @@ impl<'a> Engine<'a> {
         let due = self.watch_due();
         let mut failure = match walk::discover_for_watch(&self.source, &WalkOptions::default()) {
             Ok(discovery) => {
-                self.repositories.clone_from(&discovery.repositories);
+                self.source.judge_by(&discovery.repositories);
                 return Ok(discovery);
             }
             Err(failure) => failure,

@@ -8,8 +8,7 @@
 //! the outcome never depends on their timing.
 use crate::index::{
     IndexError, Result,
-    custody::{self, IndexSourceRoot},
-    git::Repository,
+    custody::{self, IndexSourceRoot, Repositories},
     policy,
     rules::{self, Level, Neighbours, Verdict, Why},
 };
@@ -81,7 +80,7 @@ pub struct Discovery {
     /// certain to be wanted, so the rest is left out and coverage is partial.
     pub oversized_ignore_files: u32,
     /// What governed the walk, by the folder it starts in (empty for the root).
-    pub repositories: BTreeMap<String, Arc<Repository>>,
+    pub repositories: Repositories,
     /// Folders whose list of tracked files could not be read, and why.
     pub untold: Vec<(String, &'static str)>,
     /// False when a bound stopped the walk or any directory was skipped
@@ -446,6 +445,7 @@ impl Walk<'_> {
                 let above = above.as_ref();
                 above.is_some_and(|above| above.manifests.iter().any(|held| held == name))
             },
+            repository: &|| self.root.repository(&path),
         };
         let (level, notes) = Level::open(self.root, &levels, &path, next.verdict, &near)?;
         out.invalid_ignore_lines += notes.invalid_lines;
