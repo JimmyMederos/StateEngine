@@ -92,6 +92,10 @@ pub fn leftovers(
         out.complete = false;
         return Ok(out);
     };
+    if delta.alias.as_ref() == Some(&delta.name) {
+        // `default` is every file's word; those who import this one are known.
+        files.clear();
+    }
     // The changed file first.
     let own = &delta.path;
     files.sort_unstable_by(|a, b| (a.1 != *own, &a.1).cmp(&(b.1 != *own, &b.1)));

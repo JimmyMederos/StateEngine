@@ -328,6 +328,7 @@ fn a_default_export_taken_out_of_a_file_that_stays_names_who_imports_it() -> Tes
     let named = format!(
         "{kept}function Panel() {{\n  return size + 3;\n}}\nexport {{\n  Panel as default,\n}};\n"
     );
+    let both = format!("export const gap = 24;\n{kept}export default function Both() {{}}\n");
     let mut live = live_with(
         "names-default",
         &[
@@ -335,6 +336,11 @@ fn a_default_export_taken_out_of_a_file_that_stays_names_who_imports_it() -> Tes
             ("ui/wall.ts", tile.as_str()),
             ("ui/solo.tsx", lone.as_str()),
             ("ui/side.tsx", named.as_str()),
+            ("ui/both.ts", both.as_str()),
+            (
+                "ui/e.ts",
+                "import Two from \"./both\";\nexport const e = Two();\n",
+            ),
             (
                 "ui/a.tsx",
                 "import MyCard from \"./deck\";\nexport const a = MyCard();\n",
@@ -366,17 +372,26 @@ fn a_default_export_taken_out_of_a_file_that_stays_names_who_imports_it() -> Tes
             ),
         ],
     )?;
-    for path in ["ui/deck.tsx", "ui/wall.ts", "ui/solo.tsx", "ui/side.tsx"] {
+    for path in [
+        "ui/deck.tsx",
+        "ui/wall.ts",
+        "ui/solo.tsx",
+        "ui/side.tsx",
+        "ui/both.ts",
+    ] {
         live.repo.write(path, kept)?;
     }
     let (_, text) = after_edit(&live)?;
     let still = "removed, but the old file is still imported by";
     for told in [
         format!("{still} ui/a.tsx, ui/index.ts, ui/late.ts, ui/old.js: Card (ui/deck.tsx)\n"),
-        "[the old file is still imported by ui/b.ts]\n".to_owned(),
+        // The word `default` in `ui/index.ts` is of another file.
+        format!("{still} ui/b.ts: default (ui/wall.ts)\n"),
+        format!("{still} ui/e.ts: Both (ui/both.ts)\n"),
         format!("{still} ui/d.ts: Panel (ui/side.tsx)\n"),
         // Its other name is all that is imported.
-        "removed, no uses left: Lone (ui/solo.tsx)\n".to_owned(),
+        // The other name a file lost is nothing to who imports the default.
+        "removed, no uses left: gap (ui/both.ts), Lone (ui/solo.tsx)\n".to_owned(),
     ] {
         assert!(text.contains(&told), "{told}{text}");
     }
@@ -397,5 +412,101 @@ fn a_default_export_taken_out_of_a_file_that_stays_names_who_imports_it() -> Tes
     );
     // `default::wide` moved along; the default itself is not lost.
     assert!(!text.contains(": default "), "{text}");
+    live.stop(STOP_TIMEOUT)
+}
+
+/// A list may name what a file exports far below the word `export`, and give
+/// it another name, which is all that the importing files say.
+#[test]
+fn a_name_exported_by_a_list_of_several_lines_is_not_taken_for_private() -> TestResult {
+    let with = |name: &str, list: &str| {
+        format!(
+            "function {name}(d) {{\n  return {name}Help(d) * 2;\n}}\n\
+             function {name}Help(d) {{\n  return d + 7;\n}}\n{list}\n"
+        )
+    };
+    let (listed, given, renamed) = (
+        with("area", "export {\n  area,\n};"),
+        with("edge", "module.exports = {\n  edge,\n};"),
+        with("face", "export {\n  face as size,\n};"),
+    );
+    let mut live = live_with(
+        "names-list",
+        &[
+            ("ts/listed.ts", listed.as_str()),
+            ("ts/given.js", given.as_str()),
+            ("ts/renamed.ts", renamed.as_str()),
+            (
+                "ts/a.ts",
+                "import { area } from \"./listed\";\nexport const a = area(1);\n",
+            ),
+            (
+                "ts/b.js",
+                "const {\n  edge,\n} = require(\"./given\");\nexports.b = edge(1);\n",
+            ),
+            (
+                "ts/c.ts",
+                "import { size } from \"./renamed\";\nexport const c = size(1);\n",
+            ),
+        ],
+    )?;
+    for path in ["ts/listed.ts", "ts/given.js", "ts/renamed.ts"] {
+        live.repo.write(path, "export const other = 1;\n")?;
+    }
+    let (scope, text) = after_edit(&live)?;
+    for (name, user, at) in [("area", "ts/a.ts", [1, 2]), ("edge", "ts/b.js", [2, 4])] {
+        let lost = scope.names.iter().find(|one| one.name == name);
+        let expected = at.map(|line| (user, line, UsePlace::Code));
+        assert_eq!(
+            lines(lost.ok_or("the name is not listed")?),
+            expected,
+            "{text}"
+        );
+    }
+    for told in [
+        "removed, but the old file is still imported by ts/c.ts: face (ts/renamed.ts)\n",
+        // These are private in truth.
+        "removed, no uses left: edgeHelp (ts/given.js), areaHelp (ts/listed.ts), \
+         faceHelp (ts/renamed.ts)\n",
+    ] {
+        assert!(text.contains(told), "{told}{text}");
+    }
+    // Another function goes by that name now, so its importers are served.
+    live.repo
+        .write("ts/renamed.ts", &renamed.replace("face", "side"))?;
+    let (_, text) = after_edit(&live)?;
+    let done = "renamed, no uses of the old name left: face → side, faceHelp → sideHelp";
+    assert!(text.contains(done), "{text}");
+    live.stop(STOP_TIMEOUT)
+}
+
+/// A mock names the old path in a string, which is no import, so a moved name
+/// is never said to be followed by everything.
+#[test]
+fn a_move_speaks_only_of_the_imports_that_were_found() -> TestResult {
+    let format = "export function shown(d) {\n  return `${d}`;\n}\n";
+    let mut live = live_with(
+        "names-mock",
+        &[
+            ("ts/format.ts", format),
+            (
+                "ts/user.ts",
+                "import { shown } from \"./format\";\nexport const u = shown(1);\n",
+            ),
+            (
+                "ts/user.test.ts",
+                "jest.mock(\"./format\");\ntest(\"a\", () => {});\n",
+            ),
+        ],
+    )?;
+    std::fs::remove_file(live.repo.path().join("ts/format.ts"))?;
+    live.repo.write("ts/dates.ts", format)?;
+    live.repo.write(
+        "ts/user.ts",
+        "import { shown } from \"./dates\";\nexport const u = shown(1);\n",
+    )?;
+    let (_, text) = after_edit(&live)?;
+    let moved = "moved, every import found follows: shown → ts/dates.ts:1 (ts/format.ts)";
+    assert!(text.contains(moved), "{text}");
     live.stop(STOP_TIMEOUT)
 }

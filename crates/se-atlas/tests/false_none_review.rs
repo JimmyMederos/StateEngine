@@ -38,7 +38,7 @@ fn a_renamed_function_still_called_after_a_minus_sign_is_a_leftover() -> TestRes
         kind: SymbolKind::Function,
         container: None,
         private: false,
-        default: false,
+        alias: None,
         change: Change::Removed,
     };
     let soon = Instant::now() + Duration::from_secs(20);

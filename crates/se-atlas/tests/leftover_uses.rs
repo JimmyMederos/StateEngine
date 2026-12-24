@@ -23,7 +23,7 @@ fn removed(path: &str, name: &str, kind: SymbolKind, container: Option<&str>) ->
         kind,
         container: container.map(str::to_owned),
         private: false,
-        default: false,
+        alias: None,
         change: Change::Removed,
     }
 }

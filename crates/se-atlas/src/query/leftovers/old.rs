@@ -84,21 +84,24 @@ impl OldImports {
     }
 
     /// The files whose import of the old one, now gone, may take the lost
-    /// name: all but those that name only others. Of one that stays without its
-    /// default export, those that take that. A Go package outlives a file.
+    /// name: all but those that name only others. Of one that stays, those that
+    /// take it by its alias, which they alone say. A Go package outlives a file.
     pub(super) fn importers(&self, delta: &NameDelta) -> BTreeSet<&str> {
         let lost = delta.container.as_ref().unwrap_or(&delta.name);
         let takes = |import: &ImportSpec| {
             let spec = &import.reexport_spec;
             let mut names = spec.import_aliases.iter().chain(&spec.bindings).peekable();
-            let open = spec.import_defaults.len() + spec.import_namespaces.len() > 0
-                || spec.dynamic_default
-                || spec.import_wildcard;
             let gone = self.home.is_none();
-            open || gone && (spec.wildcard || names.peek().is_none())
-                || names.any(|(of, _)| gone && of == lost || of == "default")
+            let by = |of: &str| delta.alias.as_deref() == Some(of);
+            let default = !spec.import_defaults.is_empty() || spec.dynamic_default;
+            !spec.import_namespaces.is_empty()
+                || spec.import_wildcard
+                || default && (gone || by("default"))
+                || spec.wildcard && (gone || !by("default"))
+                || gone && names.peek().is_none()
+                || names.any(|(of, _)| by(of) || gone && (of == lost || of == "default"))
         };
-        let lost = (self.home.is_none() || delta.default) && !delta.private;
+        let lost = (self.home.is_none() || delta.alias.is_some()) && !delta.private;
         let files = self.files.values().filter(|_| lost);
         files
             .filter(|(path, all)| !path.ends_with(".go") && all.iter().any(takes))
