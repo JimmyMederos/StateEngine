@@ -39,6 +39,8 @@ pub enum CoverageGap {
     Missing,
     /// A submodule that is not checked out.
     Submodule,
+    /// Another worktree of the same repository, which has its own index.
+    Worktree,
     /// Private and ignored by Git.
     PrivateIgnored,
     /// Untracked dependency or build output.
@@ -66,6 +68,7 @@ impl CoverageGap {
                 | Self::AtlasIgnored
                 | Self::GitIgnored
                 | Self::BuildOutput
+                | Self::Worktree
         )
     }
 }

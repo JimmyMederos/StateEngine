@@ -367,6 +367,51 @@ fn worktrees_submodules_and_index_formats_are_all_read() -> TestResult {
     Ok(())
 }
 
+/// Agents keep worktrees inside the project. Their files are the project's own
+/// over again, unlike those of a submodule or any other repository.
+#[test]
+fn another_worktree_of_the_repository_is_not_part_of_the_project() -> TestResult {
+    let repo = TempDir::new("whole-agents")?;
+    let at = repo.path();
+    git(at, &["init", "-q"])?;
+    repo.write("src/lib.rs", "pub fn once() {}\n")?;
+    git(at, &["add", "."])?;
+    git(at, &["commit", "-qm", "main"])?;
+    repo.write("other/lib.rs", "pub fn of_its_own() {}\n")?;
+    git(&repo.join("other"), &["init", "-q"])?;
+    for tree in ["agents/one", "agents/two"] {
+        git(at, &["worktree", "add", "-q", "--detach", tree])?;
+    }
+    let paths =
+        |built: &Built| -> TestResult<Vec<String>> { Ok(built.paths()?.into_iter().collect()) };
+
+    let mut built = Built::new(&repo)?;
+    assert_eq!(paths(&built)?, ["other/lib.rs", "src/lib.rs"]);
+    let found = built.coverage()?;
+    assert!(found.full, "{found:?}");
+    let left = names(&found, CoverageGap::Worktree);
+    assert_eq!(left, ["agents/one/", "agents/two/"]);
+
+    // Each is a project of its own, also with another one inside it.
+    let one = repo.join("agents/one");
+    git(&one, &["worktree", "add", "-q", "--detach", "inner"])?;
+    let built = Built::of(IndexSourceRoot::open(&one)?)?;
+    assert_eq!(paths(&built)?, ["src/lib.rs"]);
+    // `.atlasignore` has the last word.
+    repo.write(".atlasignore", "!/agents/two\n")?;
+    let built = Built::new(&repo)?;
+    assert!(built.paths()?.contains("agents/two/src/lib.rs"));
+    assert!(!built.paths()?.contains("agents/one/src/lib.rs"));
+
+    // A repository without files of its own is there for its worktrees.
+    let bare = TempDir::new("whole-bare")?;
+    let source = at.to_string_lossy().into_owned();
+    git(bare.path(), &["clone", "-q", "--bare", &source, ".git"])?;
+    git(bare.path(), &["worktree", "add", "-q", "--detach", "tree"])?;
+    assert_eq!(paths(&Built::new(&bare)?)?, ["tree/src/lib.rs"]);
+    Ok(())
+}
+
 /// A project may be one folder of a repository; the rules above it hold.
 #[test]
 fn a_project_inside_a_repository_follows_the_rules_above_it() -> TestResult {

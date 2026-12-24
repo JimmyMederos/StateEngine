@@ -4,7 +4,7 @@
 mod support;
 
 use se_atlas_host::service::Root;
-use se_types::code::{RepoCoverage, SearchKind};
+use se_types::code::{CoverageGap, RepoCoverage, SearchKind};
 use std::{path::Path, process::Command, time::Instant};
 use support::*;
 
@@ -187,5 +187,42 @@ fn ignore_files_outside_the_folder_are_followed_while_running() -> TestResult {
     wait_found(root, "in_parent", &["parent/f.py"])?;
     top.write("svc/parent/f.py", "after_an_edit = 1\n")?;
     wait_found(root, "after_an_edit", &["parent/f.py"])?;
+    live.stop(STOP_TIMEOUT)
+}
+
+/// An agent's worktree made inside the project never enters its index.
+#[test]
+fn a_worktree_made_inside_the_project_stays_out_while_running() -> TestResult {
+    let repo = TempDir::new("agents-live-repo")?;
+    git(repo.path(), &["init", "-q"])?;
+    repo.write("src/lib.rs", "pub fn said_once() {}\n")?;
+    git(repo.path(), &["add", "."])?;
+    let user = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    git(
+        repo.path(),
+        &[&user[..], &["commit", "-qm", "base"]].concat(),
+    )?;
+    let mut live = LiveRoot::start_in(repo, TempDir::new("agents-live-state")?)?;
+    let root = live.root()?;
+    wait_full(root, 1)?;
+
+    let add = ["worktree", "add", "-q", "--detach", "agents/one"];
+    git(live.repo.path(), &add)?;
+    live.repo
+        .write("agents/one/src/new.rs", "pub fn in_the_worktree() {}\n")?;
+    // Seen after the worktree, so by then that was looked at too.
+    live.repo
+        .write("src/after.rs", "pub fn made_after() {}\n")?;
+    wait_found(root, "made_after", &["src/after.rs"])?;
+    let coverage = wait_full(root, 2)?;
+    assert!(
+        coverage
+            .groups
+            .iter()
+            .any(|group| group.why == CoverageGap::Worktree),
+        "{coverage:?}"
+    );
+    wait_found(root, "said_once", &["src/lib.rs"])?;
+    assert_eq!(found(root, "in_the_worktree")?, Vec::<String>::new());
     live.stop(STOP_TIMEOUT)
 }

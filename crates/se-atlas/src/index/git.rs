@@ -63,6 +63,13 @@ impl GitDir {
         resolve(&self.path, self.read("commondir")?.trim())
     }
 
+    /// The directory every worktree of this repository shares, by its real
+    /// name.
+    fn home(&self) -> Option<PathBuf> {
+        let shared = self.shared().unwrap_or_else(|| self.path.clone());
+        se_proc::canonicalize_path(shared).ok()
+    }
+
     pub fn read(&self, path: &str) -> Option<String> {
         read_text(&self.root, path, MAX_FILE)
     }
@@ -101,6 +108,8 @@ pub struct Repository {
     /// The tracked names below the folder, or why they are unknown.
     pub tracked: Result<Tracked, &'static str>,
     index: Stamp,
+    /// The same for every worktree of one repository.
+    home: Option<PathBuf>,
     /// Git's ignore files kept outside the folder, highest rank first: each
     /// `.gitignore` above it, `info/exclude`, then the user's own list.
     files: Vec<RuleFile>,
@@ -128,6 +137,15 @@ impl Repository {
     /// and tracks nothing of was opened by someone who wants it read.
     pub(crate) fn governs(&self) -> bool {
         !self.ignored || self.tracked().is_some_and(|tracked| !tracked.is_empty())
+    }
+
+    /// Whether `folder` is another worktree of this repository. One without
+    /// files of its own here, such as a bare one, leaves them to the project.
+    pub(crate) fn repeats(&self, folder: &Path) -> bool {
+        self.tracked().is_none_or(|tracked| !tracked.is_empty())
+            && GitDir::of(folder)
+                .and_then(|git| git.home())
+                .is_some_and(|home| self.home == Some(home))
     }
 
     /// The repository that holds `folder` (empty for the root), parsed again
@@ -162,6 +180,7 @@ impl Repository {
             .take_while(|at| at.starts_with(top))
             .map(|at| (at.to_path_buf(), rule_bytes(&at.join(".gitignore"))))
             .collect();
+        let home = git.home();
         let exclude = git.shared().unwrap_or(git.path).join("info/exclude");
         let lists = std::iter::once(exclude).chain(list);
         files.extend(lists.map(|list| (top.to_path_buf(), linked_rules(&top.join(list)))));
@@ -185,6 +204,7 @@ impl Repository {
         Some(Arc::new(Self {
             tracked: read_index(&git.root, &within),
             index,
+            home,
             files,
             outside,
             notes,

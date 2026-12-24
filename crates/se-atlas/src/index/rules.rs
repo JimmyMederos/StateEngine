@@ -69,6 +69,8 @@ pub enum Why {
     RulesTooLarge,
     /// An untracked dependency or build folder.
     BuildOutput,
+    /// Another worktree of the same repository, which has its own index.
+    Worktree,
     AtlasIgnored,
     GitIgnored,
 }
@@ -172,7 +174,15 @@ impl Level {
         verdict: Verdict,
         near: &Neighbours<'_>,
     ) -> Result<(std::result::Result<Self, Why>, RuleNotes)> {
-        let repository = (path.is_empty() || (near.inside)(".git"))
+        let starts = (near.inside)(".git");
+        let absolute = root.physical_root().join(path);
+        if starts
+            && home(above).is_some_and(|(_, home)| home.repeats(&absolute))
+            && atlas_said(above, &absolute, true) != Some(false)
+        {
+            return Ok((Err(Why::Worktree), RuleNotes::default()));
+        }
+        let repository = (path.is_empty() || starts)
             .then(|| (near.repository)())
             .flatten();
         let mut notes = repository
