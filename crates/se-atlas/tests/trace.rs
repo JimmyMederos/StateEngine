@@ -5,8 +5,9 @@ mod support;
 
 use se_atlas::query::{
     Target,
-    trace::{Call, Role, Trace, TraceRequest, Traced, Ways, trace},
+    trace::{Trace, TraceRequest, Traced, trace},
 };
+use se_types::code::{AtlasText, TraceCall, TraceRole, TraceWays};
 use std::time::Duration;
 use support::{TestRepo, TestResult};
 
@@ -34,17 +35,22 @@ fn asked(repo: &TestRepo, ask: &Ask<'_>) -> Outcome<Trace> {
 }
 
 /// `path:line caller>callee`, led by `?` when only possible.
-fn shown(found: &Trace, call: &Call) -> String {
-    let place = |at: usize| found.places.get(at);
+fn shown(found: &Trace, call: &TraceCall) -> String {
+    let place = |at: u32| found.told.places.get(at as usize);
     let path = place(call.from).map_or("", |from| from.path.as_str());
-    let name = |at: usize| place(at).map_or("", |place| place.name.as_str());
+    let name = |at: u32| place(at).map_or("", |place| place.name.as_str());
     let doubt = if call.certain { "" } else { "?" };
     let (from, to) = (name(call.from), name(call.to));
     format!("{doubt}{path}:{} {from}>{to}", call.line)
 }
 
 fn listed(found: &Trace) -> Vec<String> {
-    let mut calls: Vec<String> = found.calls.iter().map(|call| shown(found, call)).collect();
+    let mut calls: Vec<String> = found
+        .told
+        .calls
+        .iter()
+        .map(|call| shown(found, call))
+        .collect();
     calls.sort();
     calls
 }
@@ -80,13 +86,22 @@ fn between(repo: &TestRepo, from: &str, to: &str) -> Outcome<Trace> {
 
 /// Each way as the functions it passes through.
 fn ways(found: &Trace) -> Vec<Vec<&str>> {
-    let Some(Ways::Found(ways)) = &found.ways else {
+    let Some(TraceWays::Found(ways)) = &found.told.ways else {
         return Vec::new();
     };
-    let name = |at: usize| found.places.get(at).map_or("", |place| place.name.as_str());
+    let name = |at: u32| {
+        found
+            .told
+            .places
+            .get(at as usize)
+            .map_or("", |place| place.name.as_str())
+    };
     ways.iter()
         .map(|way| {
-            let calls: Vec<&Call> = way.iter().filter_map(|at| found.calls.get(*at)).collect();
+            let calls: Vec<&TraceCall> = way
+                .iter()
+                .filter_map(|at| found.told.calls.get(*at as usize))
+                .collect();
             let first = calls.first().map(|call| name(call.from));
             first
                 .into_iter()
@@ -244,19 +259,20 @@ fn a_tree_follows_callers_marks_entry_points_and_shows_a_cycle_once() -> TestRes
         ]
     );
     let role = |name: &str| {
-        let place = found.places.iter().find(|place| place.name == name);
+        let place = found.told.places.iter().find(|place| place.name == name);
         place.and_then(|place| place.role.clone())
     };
-    assert_eq!(role("main"), Some(Role::Main));
-    assert_eq!(role("steps"), Some(Role::Test));
+    assert_eq!(role("main"), Some(TraceRole::Main));
+    assert_eq!(role("steps"), Some(TraceRole::Test));
     let cut = asked(&repo, &Ask { depth: 1, ..ask })?;
-    assert_eq!(cut.calls.len(), 3);
+    assert_eq!(cut.told.calls.len(), 3);
     assert!(
-        cut.places
+        cut.told
+            .places
             .iter()
             .any(|place| place.name == "serve" && place.unfollowed),
         "a caller at the depth asked for says it was not followed: {:?}",
-        cut.places
+        cut.told.places
     );
     Ok(())
 }
@@ -525,10 +541,10 @@ fn ends_that_share_a_function_look_for_ways_from_the_rest() -> TestResult {
     let within = between(&repo, "src/lib.rs", "goal")?;
     assert_eq!(ways(&within).first(), Some(&vec!["left", "goal"]));
     let same = between(&repo, "goal", "goal")?;
-    let Some(Ways::None { from, .. }) = &same.ways else {
+    let Some(TraceWays::None(gap)) = &same.told.ways else {
         return Err("one function is no way to itself".into());
     };
-    assert_eq!(from.places, 0);
+    assert_eq!(gap.from.places, 0);
     Ok(())
 }
 
@@ -536,20 +552,16 @@ fn ends_that_share_a_function_look_for_ways_from_the_rest() -> TestResult {
 fn no_way_says_how_far_it_looked_and_when_the_other_direction_has_one() -> TestResult {
     let repo = TestRepo::build("trace", &[CARGO, ("src/lib.rs", LADDER)])?;
     let found = between(&repo, "goal", "top")?;
-    let Some(Ways::None { from, reversed, .. }) = &found.ways else {
+    let Some(TraceWays::None(gap)) = &found.told.ways else {
         return Err("goal calls nothing".into());
     };
-    assert!(from.whole, "goal has no calls left to follow: {from:?}");
-    assert_eq!(reversed.len(), 2, "top does reach goal in two calls");
+    assert!(gap.from.whole, "goal has no calls left to follow: {gap:?}");
+    assert_eq!(gap.reversed.len(), 2, "top does reach goal in two calls");
     let apart = between(&repo, "island", "goal")?;
-    let Some(Ways::None {
-        nearest, reversed, ..
-    }) = &apart.ways
-    else {
+    let Some(TraceWays::None(gap)) = &apart.told.ways else {
         return Err("nothing joins them".into());
     };
-    assert!(nearest.is_some(), "both ends are in one file");
-    assert!(reversed.is_empty());
+    assert!(gap.reversed.is_empty());
     Ok(())
 }
 
@@ -573,7 +585,7 @@ fn a_spent_deadline_and_unreadable_sources_are_said() -> TestResult {
         depth: 2,
     };
     let gone = asked(&repo, &ask)?;
-    assert_eq!(gone.calls, []);
+    assert_eq!(gone.told.calls, []);
     assert!(
         gone.reads.unreadable + gone.reads.moved > 0,
         "{:?}",

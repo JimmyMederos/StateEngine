@@ -14,7 +14,7 @@ use crate::index::{
     Result,
     extract::{Grammar, SymbolKind, flags, is_prose_or_data, same_family, tokens::MAX_TOKEN_BYTES},
 };
-use se_types::code::ReferenceKind;
+use se_types::code::{ReferenceKind, TraceLink as Link};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
@@ -36,16 +36,6 @@ const MAX_WEIGHED: usize = 1_000;
 pub(super) enum Node {
     Symbol(i64),
     File(i64),
-}
-
-/// How the caller's code uses the callee.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Link {
-    Calls,
-    /// Renders it as a component.
-    Renders,
-    /// Hands it to something that may call it.
-    Passes,
 }
 
 /// One caller and callee, however many times the one names the other.

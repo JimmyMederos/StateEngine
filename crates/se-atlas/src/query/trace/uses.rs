@@ -3,7 +3,8 @@
 //! mean it, which are told apart and never dropped in silence.
 use super::{
     Reads,
-    calls::{Link, Node, Sites, Sought, Use, could_mean, kind, link},
+    calls::{Node, Sites, Sought, Use, could_mean, kind, link},
+    defs::only,
     names::renamed_to,
     resolve::Code,
     site::{How, uses_of},
@@ -20,7 +21,7 @@ use crate::{
     query::SymbolRef,
     search::{Budget, hit_text},
 };
-use se_types::code::ReferenceKind;
+use se_types::code::{ReferenceKind, TraceLink as Link};
 use std::{collections::BTreeSet, rc::Rc};
 
 /// One line that uses the functions asked about, or may.
@@ -177,7 +178,7 @@ impl Code<'_> {
         if bound.is_empty() {
             // `export { name }` passes on what the file itself declares.
             let named = self.defs.named(name)?;
-            found.extend(named.iter().filter(|def| def.file == source.id).cloned());
+            found.extend(only(&named, |def| def.file == source.id));
         }
         let ids = found.iter().map(|def| def.id);
         Ok(ids.filter(|id| sought.targets.contains(id)).collect())

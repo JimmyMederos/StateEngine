@@ -48,13 +48,36 @@ pub use target::{FileRef, Resolved, SymbolRef, Target, resolve};
 
 use crate::index::{
     Result,
-    extract::imports_unknown,
+    extract::{SymbolKind, imports_unknown},
     store::{ReadSnapshot, Reader},
 };
+use se_types::code;
 use std::{
     collections::{HashMap, HashSet},
     time::Instant,
 };
+
+/// The kind of a declaration as answers name it.
+pub fn wire_kind(kind: SymbolKind) -> code::SymbolKind {
+    match kind {
+        SymbolKind::Module | SymbolKind::Section | SymbolKind::Table | SymbolKind::Stage => {
+            code::SymbolKind::Module
+        }
+        SymbolKind::Function | SymbolKind::Target | SymbolKind::Test => code::SymbolKind::Function,
+        SymbolKind::Method => code::SymbolKind::Method,
+        SymbolKind::Struct => code::SymbolKind::Struct,
+        SymbolKind::Enum => code::SymbolKind::Enum,
+        SymbolKind::Interface => code::SymbolKind::Interface,
+        SymbolKind::Impl | SymbolKind::Namespace => code::SymbolKind::Namespace,
+        SymbolKind::Class => code::SymbolKind::Class,
+        SymbolKind::Type => code::SymbolKind::TypeAlias,
+        SymbolKind::Const => code::SymbolKind::Constant,
+        SymbolKind::Variable => code::SymbolKind::Variable,
+        SymbolKind::Macro => code::SymbolKind::Macro,
+        SymbolKind::Variant => code::SymbolKind::EnumVariant,
+        SymbolKind::Key | SymbolKind::Item | SymbolKind::Field => code::SymbolKind::Field,
+    }
+}
 
 /// A query's answer about its target. `Refused` (the private-file policy)
 /// and `NotFound` (nothing indexed answers to the name) are distinct facts,

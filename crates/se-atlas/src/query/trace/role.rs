@@ -11,24 +11,11 @@ use crate::index::{
     Result,
     extract::{Grammar, SymbolKind},
 };
+use se_types::code::TraceRole as Role;
 
 /// Lines above a declaration read for its attributes.
 const MAX_ABOVE: u32 = 24;
 const MAX_REASON: usize = 80;
-
-/// Why a function can run without a caller in the repository.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Role {
-    /// The program starts here.
-    Main,
-    Test,
-    /// An attribute or decorator registers it; as written.
-    Registered(String),
-    /// A trait or interface declared outside the repository calls it.
-    Implements(String),
-    /// Exported, so code outside the repository may call it.
-    Exported,
-}
 
 /// Attributes and decorators that change how a function is built, not who
 /// calls it.

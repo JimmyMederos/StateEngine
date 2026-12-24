@@ -52,11 +52,11 @@ pub(super) fn available<T>(value: &Read<T>) -> std::result::Result<&T, String> {
 }
 /// Where a page's continuation goes and how many bytes it may take.
 #[derive(Clone, Copy)]
-struct Fit {
-    max: usize,
-    surface: Surface,
+pub(super) struct Fit {
+    pub max: usize,
+    pub surface: Surface,
 }
-fn finish(
+pub(super) fn finish(
     mut output: String,
     index: &IndexSummary,
     complete: bool,

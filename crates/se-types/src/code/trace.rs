@@ -14,7 +14,7 @@ pub struct TraceQuery {
     pub budget: QueryBudget,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Trace {
     /// Where the calls start; absent when asked who calls `to`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,7 +123,9 @@ pub struct TraceCall {
     pub more: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TraceLink {
     Calls,
@@ -146,9 +148,6 @@ pub enum TraceWays {
 pub struct TraceGap {
     pub from: TraceLooked,
     pub to: TraceLooked,
-    /// The nearest place each end reached, in one file or folder.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nearest: Option<(u32, u32)>,
     /// A way in the other direction, when there is one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reversed: Vec<u32>,

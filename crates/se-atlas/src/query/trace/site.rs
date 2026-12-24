@@ -207,12 +207,7 @@ fn judge(grammar: Grammar, text: &str, at: usize, end: usize) -> Option<Site> {
     if grammar == Grammar::Rust && byte_at(text, end) == b'!' {
         let open = skip_ws(text, end + 1);
         let macro_call = matches!(byte_at(text, open), b'(' | b'[' | b'{');
-        return macro_call.then_some(Site {
-            at,
-            end,
-            form,
-            how: How::Macro,
-        });
+        return macro_call.then_some(How::Macro).and_then(site);
     }
     if let Some(open) = call_opens(grammar, text, end) {
         if form == Form::Bare && word == "new" {
@@ -229,12 +224,8 @@ fn judge(grammar: Grammar, text: &str, at: usize, end: usize) -> Option<Site> {
     if handed_on(grammar, text, at, end) {
         return site(How::Value);
     }
-    mentioned(grammar, text, at, end).then_some(Site {
-        at,
-        end,
-        form,
-        how: How::Named,
-    })
+    let mentioned = mentioned(grammar, text, at, end);
+    mentioned.then_some(How::Named).and_then(site)
 }
 
 fn form(grammar: Grammar, text: &str, at: usize) -> Option<Form> {
@@ -272,7 +263,7 @@ fn renders(text: &str, at: usize, end: usize) -> bool {
 }
 
 /// A shell word where a command is expected.
-fn commands(text: &str, at: usize, end: usize) -> bool {
+pub(crate) fn commands(text: &str, at: usize, end: usize) -> bool {
     const LEADS: &str = "then do else elif if while until time exec command eval trap";
     let line = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
     // `log::name` is one word, and so is `re-name`.

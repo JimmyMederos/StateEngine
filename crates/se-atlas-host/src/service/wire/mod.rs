@@ -8,14 +8,15 @@ pub(crate) mod outline;
 pub(crate) mod records;
 pub(crate) mod trace;
 
-use se_atlas::index::extract::{LanguageTag, SymbolKind as V5Kind, file_key};
+use se_atlas::index::extract::{LanguageTag, file_key};
+pub(crate) use se_atlas::query::wire_kind as kind;
 use se_types::code::AtlasText as _;
 use se_types::{
     Cursor, Omission, OmissionReason, Page, Read, Result, SeError, Sequence, Source, StopReason,
     Window, WindowFields,
     code::{
         Answer, AtlasCursor, CodePointer, ContentHash, FileId, IndexState, IndexSummary, Language,
-        Position, QueryBudget, RelativePath, SearchScope, SnapshotFreshness, Span, SymbolKind,
+        Position, QueryBudget, RelativePath, SearchScope, SnapshotFreshness, Span,
     },
 };
 use std::num::{NonZeroU32, NonZeroU64};
@@ -71,25 +72,6 @@ pub(crate) fn pointer(
 
 pub(crate) fn hash(blob: Option<Vec<u8>>) -> Option<[u8; 32]> {
     blob.and_then(|bytes| bytes.try_into().ok())
-}
-
-pub(crate) fn kind(kind: V5Kind) -> SymbolKind {
-    match kind {
-        V5Kind::Module | V5Kind::Section | V5Kind::Table | V5Kind::Stage => SymbolKind::Module,
-        V5Kind::Function | V5Kind::Target | V5Kind::Test => SymbolKind::Function,
-        V5Kind::Method => SymbolKind::Method,
-        V5Kind::Struct => SymbolKind::Struct,
-        V5Kind::Enum => SymbolKind::Enum,
-        V5Kind::Interface => SymbolKind::Interface,
-        V5Kind::Impl | V5Kind::Namespace => SymbolKind::Namespace,
-        V5Kind::Class => SymbolKind::Class,
-        V5Kind::Type => SymbolKind::TypeAlias,
-        V5Kind::Const => SymbolKind::Constant,
-        V5Kind::Variable => SymbolKind::Variable,
-        V5Kind::Macro => SymbolKind::Macro,
-        V5Kind::Variant => SymbolKind::EnumVariant,
-        V5Kind::Key | V5Kind::Item | V5Kind::Field => SymbolKind::Field,
-    }
 }
 
 /// The closed wire language for an open v5 tag, when it has one.
