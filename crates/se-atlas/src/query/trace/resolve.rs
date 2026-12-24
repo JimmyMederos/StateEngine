@@ -166,6 +166,8 @@ pub(super) struct Code<'a> {
     /// What each interface method runs, and what each method stands in for.
     pub(super) implementers: HashMap<i64, Rc<[i64]>>,
     pub(super) overridden: HashMap<i64, Rc<[i64]>>,
+    /// Where a name was judged and cannot mean what is asked about.
+    pub(super) meant: HashSet<(i64, usize)>,
     /// Files that hold a name followed, but no outline: minified, or past
     /// what is parsed.
     pub unparsed: BTreeMap<Rc<str>, i64>,
@@ -200,6 +202,7 @@ impl<'a> Code<'a> {
             doubt: false,
             implementers: HashMap::new(),
             overridden: HashMap::new(),
+            meant: HashSet::new(),
             unparsed: BTreeMap::new(),
             cut: false,
             unfollowed: None,

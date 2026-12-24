@@ -13,7 +13,6 @@ mod rows;
 mod trace;
 mod uses;
 use crate::errors::{AtlasResult, capacity};
-use crate::query::trace::MANY;
 use crate::search::Signal;
 pub use coverage::coverage;
 pub use diff::{Beside, fit_report, impact_report};
@@ -113,8 +112,7 @@ fn none(complete: bool) -> &'static str {
         "no matches in what was read; there may be more\n"
     }
 }
-/// What an answer about uses cannot promise, to be said once: how far it
-/// read, and how many lines say the name with nothing that ties them to what
+/// How far an answer about uses read, and how many lines say the name of what
 /// was asked about.
 struct Caveat<'a> {
     read: bool,
@@ -122,64 +120,60 @@ struct Caveat<'a> {
 }
 
 impl<'a> Caveat<'a> {
-    /// `complete` is false too when some of the lines are tied to nothing.
+    /// `complete` is false too when some of the lines may be uses.
     fn new(complete: bool, coverage: &'a Coverage) -> Self {
-        let read = coverage.untied_lines.is_some() && coverage.reasons.is_empty();
+        let counted = coverage.untied_lines.is_some() || coverage.said_lines.is_some();
         Self {
-            read: complete || read,
+            read: complete || counted && coverage.reasons.is_empty(),
             coverage,
         }
     }
 
     /// Whether every file that can hold a use was read.
     fn sees_all(&self) -> bool {
-        self.read || self.coverage.type_read.is_some()
+        self.read || matches!(self.coverage.type_read, Some((_, 0)))
     }
 
     /// How far it read, when that was not everywhere.
     fn reach(&self) -> Option<String> {
         match &self.coverage.type_read {
             _ if self.read => None,
-            Some(name) => Some(format!("every file that names {} was read", escape(name))),
-            None => Some("not every file was read".to_owned()),
+            Some((_, 0)) | None => Some("not every file was read".to_owned()),
+            Some((ty, 1)) => Some(format!("1 file that names {} was not read", escape(ty))),
+            Some((ty, n)) => Some(format!("{n} files that name {} were not read", escape(ty))),
         }
     }
 
-    /// `82 lines`, `100+ other lines`: a floor when some file was not read.
-    fn lines(&self, lines: u64, word: &str) -> String {
-        let floor = !self.read || lines >= MANY as u64;
-        let lines = lines.min(MANY as u64);
-        match (lines, floor) {
-            (1, false) => format!("1 {word}line"),
-            (_, false) => format!("{lines} {word}lines"),
-            (_, true) => format!("{lines}+ {word}lines"),
-        }
+    /// How many lines say the name: in all beside certain uses, and without
+    /// any how many others than its declaration.
+    fn said(&self) -> Option<String> {
+        let coverage = self.coverage;
+        let (lines, more, other, all) = match (coverage.said_lines, coverage.untied_lines) {
+            (Some((lines, more)), _) => (lines, more, "", " in all"),
+            (None, lines) => (lines?, !self.read, "other ", ""),
+        };
+        let lines = many(lines, more, other);
+        Some(format!("the name stands on {lines}{all}"))
     }
 
-    /// All of it on a line of its own, then what is `further` left out; empty
-    /// when there is nothing to say.
-    fn line(&self, further: &[&str]) -> String {
-        let mut parts: Vec<String> = self.reach().into_iter().collect();
-        match self.coverage.untied_lines {
-            Some(lines) => {
-                let (lines, says) = (self.lines(lines, "other "), lines == 1 && self.read);
-                let says = if says { "says" } else { "say" };
-                parts.push(format!("{lines} {says} this name, not tied to it"));
-            }
-            None if self.read => {}
-            None => parts.push("there may be more uses".to_owned()),
-        }
-        if let Some(lines) = self.coverage.said_lines {
-            let lines = self.lines(lines, "");
-            parts.push(format!(
-                "the name also stands on {lines} in a string, a template or settings, or as a parameter"
-            ));
-        }
-        parts.extend(further.iter().map(|part| (*part).to_owned()));
+    /// What was not read, and what is `further` left out; empty when there is
+    /// nothing to say.
+    fn line(&self, further: &[String]) -> String {
+        let reach = self.reach().filter(|_| !self.sees_all());
+        let parts: Vec<String> = reach.into_iter().chain(further.iter().cloned()).collect();
         match parts.is_empty() {
             true => String::new(),
             false => format!("[{}]\n", parts.join("; ")),
         }
+    }
+}
+
+/// `1 other line`, `12+ lines`.
+fn many(lines: u64, more: bool, word: &str) -> String {
+    match (lines, more) {
+        (1, false) => format!("1 {word}line"),
+        (_, false) => format!("{lines} {word}lines"),
+        (_, true) => format!("{lines}+ {word}lines"),
     }
 }
 const UNFOLLOWED: &str = "Atlas does not follow what uses this kind of file";

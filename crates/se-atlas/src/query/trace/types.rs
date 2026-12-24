@@ -15,7 +15,8 @@ use super::{
         word_end,
     },
     written::{
-        OUT, SAME, Value, WRAPS, Written, content, head, head_path, listed, mentions_self, plain,
+        OUT, SAME, Value, WRAPS, Written, content, either, head, head_path, listed, mentions_self,
+        plain, present,
     },
 };
 use crate::index::{
@@ -83,6 +84,7 @@ impl Code<'_> {
         let Some(path) = head_path(&written.text) else {
             return Ok(Receiver::Unknown);
         };
+        self.doubt |= present(plain(&written.text)).len() > 1;
         let outside = |name: &str| match source.grammar {
             Grammar::Rust => Receiver::Foreign(name.to_owned()),
             _ => Receiver::Outside,
@@ -277,6 +279,7 @@ impl Code<'_> {
         if name.is_empty() || start == end || leads {
             // A parenthesised expression, perhaps with a cast in it.
             let inner = text.get(open + 1..close).unwrap_or("");
+            self.doubt |= either(source.grammar, inner);
             if let Some(at) = top_level(inner, " as ") {
                 return Ok(Value::of(&inner[at + 4..], source.id));
             }
@@ -492,7 +495,8 @@ impl Code<'_> {
             // Once asked for, its type may be another than it was given.
             let since = text.get(local.at..start).unwrap_or("");
             self.doubt |= since.contains(&format!("{name} instanceof "))
-                || since.contains(&format!("isinstance({name},"));
+                || since.contains(&format!("isinstance({name},"))
+                || self.may_differ(source, start, name, &local);
             return self.bound_value(source, &local.binding, fuel);
         }
         if source.grammar == Grammar::Rust
@@ -555,7 +559,11 @@ impl Code<'_> {
         if source.has_inline(name) {
             return Ok(Value::of(name, source.id));
         }
-        for bound in self.bound(source.id, name)?.iter() {
+        let bounds = self.bound(source.id, name)?;
+        // Imported anew where the first is missing.
+        let anew = script(source.grammar) || source.grammar == Grammar::Python;
+        self.doubt |= anew && bounds.len() > 1;
+        for bound in bounds.iter() {
             let (file, real) = match bound {
                 Bound::Module { file } => return Ok(Value::Module(*file)),
                 Bound::Outside => return Ok(Value::Outside),

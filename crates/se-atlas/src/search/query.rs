@@ -41,6 +41,8 @@ pub(crate) enum Need {
     Any,
     /// Lowercase text that lies inside one indexed token.
     Piece(String),
+    /// Lowercase text that is an indexed token of its own.
+    Token(String),
     All(Vec<Need>),
     OneOf(Vec<Need>),
 }
@@ -101,9 +103,17 @@ impl Need {
         )
     }
 
+    /// The name `text` itself, found much faster than inside longer words.
+    pub fn name(text: &str) -> Self {
+        match Self::runs(text) {
+            Self::Piece(run) if run.len() < MAX_TOKEN_BYTES => Self::Token(run),
+            other => other,
+        }
+    }
+
     pub fn pieces<'n>(&'n self, out: &mut Vec<&'n str>) {
         match self {
-            Self::Any => {}
+            Self::Any | Self::Token(_) => {}
             Self::Piece(piece) => {
                 if !out.contains(&piece.as_str()) {
                     out.push(piece);

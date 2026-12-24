@@ -4,14 +4,18 @@ use super::{
     bindings::{declares_field, expression_end, typed},
     defs::{Def, script},
     methods::bases,
+    patterns::opener,
     resolve::Code,
     source::Source,
     text::{byte_at, byte_before, close_of, ident_byte, pieces, skip_ws, word_before},
     types::Receiver,
-    written::Value,
+    written::{NOTHING, Value, either, listed},
 };
 use crate::index::{Result, extract::find_word};
 use std::rc::Rc;
+
+/// Bytes of a class looked back through for where it opens.
+const MAX_BODY: usize = 20_000;
 
 impl Code<'_> {
     /// The field or attribute `name` of the value ending at `base`.
@@ -87,7 +91,8 @@ impl Code<'_> {
             Some(Given::Typed(from, to)) => {
                 Ok(Some(Value::of(text.get(from..to).unwrap_or(""), source.id)))
             }
-            Some(Given::Assigned(end)) => {
+            Some(Given::Assigned(end, sure)) => {
+                self.doubt |= !sure;
                 Ok(Some(self.value(&source, end, fuel.saturating_sub(1))?))
             }
             None => Ok(None),
@@ -98,7 +103,8 @@ impl Code<'_> {
     fn given(&self, source: &Source, (start, end): (usize, usize), name: &str) -> Option<Given> {
         let text = source.masked();
         let body = text.get(start..end)?;
-        let mut assigned = None;
+        let mut assigned: Option<(usize, &str, bool)> = None;
+        let level = start + body.find('{').unwrap_or(0);
         for (found, _) in body.match_indices(name) {
             if self.sources.expired() {
                 break;
@@ -120,12 +126,19 @@ impl Code<'_> {
             }
             let equals = skip_ws(text, stop);
             let single = byte_at(text, equals) == b'=' && byte_at(text, equals + 1) != b'=';
-            if single && (after_dot || script(source.grammar)) && assigned.is_none() {
+            // `name = ..` in the class itself, not in one of its methods.
+            let field = || script(source.grammar) && opener(text, at, MAX_BODY) == Some(level);
+            if single && (after_dot || field()) {
                 let end = expression_end(source.grammar, text, equals + 1);
-                assigned = Some(Given::Assigned(end));
+                let value = text.get(equals + 1..end).unwrap_or("").trim();
+                assigned = match assigned {
+                    known if listed(NOTHING, value) => known,
+                    Some((end, first, sure)) => Some((end, first, sure && value == first)),
+                    None => Some((end, value, !either(source.grammar, value))),
+                };
             }
         }
-        assigned
+        assigned.map(|(end, _, sure)| Given::Assigned(end, sure))
     }
 }
 
@@ -134,8 +147,9 @@ impl Code<'_> {
 pub(super) enum Given {
     /// The bytes of the type written for it.
     Typed(usize, usize),
-    /// Where the expression ends that it is given first.
-    Assigned(usize),
+    /// Where the expression ends that it is given first, and whether it is
+    /// never given another.
+    Assigned(usize, bool),
 }
 
 /// The type of field `place` of a Rust tuple struct.

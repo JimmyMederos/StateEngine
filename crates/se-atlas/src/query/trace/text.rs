@@ -130,6 +130,10 @@ pub(super) fn generic_end(text: &str, open: usize) -> Option<usize> {
 /// The `<` opening the generic list that closes at `close`.
 pub(super) fn generic_start(text: &str, close: usize) -> Option<usize> {
     let bytes = text.as_bytes();
+    // `Type<T> name => call(..)`.
+    if matches!(byte_before(text, close), b'-' | b'=') {
+        return None;
+    }
     let mut depth = 0usize;
     let from = close.saturating_sub(GENERIC_REACH);
     for at in (from..=close).rev() {

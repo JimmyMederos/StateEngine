@@ -11,7 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -59,12 +59,10 @@ pub(super) async fn turn(
     Ok(Some((Waiting(stop), turn)))
 }
 
-/// Run `read` as long as someone waits for it.
-pub(super) fn run<T>(turn: Option<Turn>, read: impl FnOnce() -> T) -> T {
-    match &turn {
-        Some(turn) => stoppable(Arc::clone(&turn.stop), read),
-        None => read(),
-    }
+/// Run `read` as long as someone waits for it, until its deadline at most.
+pub(super) fn run<T>((turn, until): (Option<Turn>, Instant), read: impl FnOnce() -> T) -> T {
+    let stop = turn.as_ref().map(|turn| Arc::clone(&turn.stop));
+    stoppable(stop.unwrap_or_default(), until, read)
 }
 
 fn busy() -> SeError {
@@ -119,9 +117,10 @@ mod tests {
             assert!(turn(&pool, false, &deadline).await?.is_none());
             let (waiting, taken) = turn(&pool, true, &deadline).await?.ok_or("no turn")?;
             let left = Arc::clone(&taken.stop);
+            let until = deadline.at();
             let job = pool.run_owned(&deadline, move || {
                 let since = Instant::now();
-                run(Some(taken), || {
+                run((Some(taken), until), || {
                     while !left.load(Ordering::Acquire) && since.elapsed().as_secs() < 20 {
                         std::thread::sleep(Duration::from_millis(1));
                     }

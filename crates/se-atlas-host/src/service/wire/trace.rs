@@ -111,10 +111,16 @@ fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) -> bool 
     let reads = found.reads;
     let own = &found.own;
     index.coverage.type_read.clone_from(&own.type_read);
-    index.coverage.untied_lines = Some(own.loose as u64).filter(|lines| *lines > 0);
-    let mut limited = own.loose > 0;
+    let said = &found.said;
+    index.coverage.untied_lines = Some(said.left as u64).filter(|lines| *lines > 0);
+    let certain = said.left > 0 && found.told.calls.iter().any(|call| call.certain);
+    index.coverage.said_lines = certain.then_some((said.total as u64, said.cut));
+    let mut limited = said.open > 0;
     for (met, reason) in [
-        (found.deadline_reached, CoverageReason::TimeLimit),
+        (
+            found.deadline_reached || said.cut,
+            CoverageReason::TimeLimit,
+        ),
         (reads.unreadable > 0, CoverageReason::ReadFailure),
         (reads.partly > 0, CoverageReason::SourceBytesLimit),
         (

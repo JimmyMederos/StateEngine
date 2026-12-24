@@ -81,7 +81,7 @@ fn so_far(coverage: &Coverage, value: &Trace) -> &'static str {
         " so far: the latest edits are not indexed yet"
     } else if value.unparsed.is_some() {
         " so far: not every file that holds the name is understood"
-    } else if value.unclear_uses > 0 || coverage.untied_lines.is_some() {
+    } else if value.unclear_uses > 0 {
         " for certain"
     } else {
         ""
@@ -112,6 +112,13 @@ struct Branch<'a> {
 impl<'a> Shown<'a> {
     fn place(&self, at: u32) -> Option<&'a TracePlace> {
         self.value.places.get(at as usize)
+    }
+
+    fn caveat(&self) -> Caveat<'a> {
+        Caveat {
+            read: self.value.own_read != Some(false),
+            coverage: self.coverage,
+        }
     }
 
     fn is_test(&self, at: u32) -> bool {
@@ -178,12 +185,18 @@ impl<'a> Shown<'a> {
         };
         let place = self.place(at)?;
         let known = understood(place.path.as_str());
+        // The lines that say the name; those that declare a namesake do too.
+        let ends = self.value.to.as_ref().map_or(0, |end| end.declarations);
+        let namesake = (ends > 1).then(|| "other declarations share the name".to_owned());
+        let said = self.caveat().said().or(namesake).filter(|_| callers);
         let mut listed = self.under(at, callers).peekable();
         Some(if listed.peek().is_none() {
             // The calls found of it were cut to fit.
             let near = |call: &TraceCall| if callers { call.to } else { call.from };
             if place.unfollowed || self.value.calls.iter().any(|call| near(call) == at) {
                 format!("{what} found but cut to fit")
+            } else if known && let Some(said) = said {
+                format!("no certain callers; {said}")
             } else if known {
                 format!("no {what} found{}", self.so_far)
             } else {
@@ -192,7 +205,8 @@ impl<'a> Shown<'a> {
         } else if !callers || listed.any(|call| !self.is_test(call.from)) {
             return None;
         } else if known {
-            format!("no callers outside tests{}", self.so_far)
+            let certain = if said.is_some() { "certain " } else { "" };
+            format!("no {certain}callers outside tests{}", self.so_far)
         } else {
             "only tests are known to call it".to_owned()
         })
@@ -335,7 +349,11 @@ impl<'a> Shown<'a> {
         }
         let names = quiet.iter().filter_map(|at| self.place(*at));
         let names = names.map(|place| escape(&place.name));
-        let _ = writeln!(out, "{what} for {}", listed(names, quiet.len()));
+        let names = listed(names, quiet.len());
+        let _ = match what.split_once("; ") {
+            Some((what, why)) => writeln!(out, "{what} for {names}; {why}"),
+            None => writeln!(out, "{what} for {names}"),
+        };
     }
 
     /// Every test met, in one line, the nearest first.
@@ -479,8 +497,11 @@ impl<'a> Shown<'a> {
             let further = read && left && !self.calls.is_empty();
             let further = further.then_some("callers further up may be missing");
             let unsure = unsure.then_some("? = maybe");
-            let further: Vec<&str> = unsure.into_iter().chain(further).collect();
-            out.push_str(&Caveat { read, coverage }.line(&further));
+            let further = unsure.into_iter().chain(further).map(str::to_owned);
+            let caveat = self.caveat();
+            let said = caveat.said().filter(|_| !self.calls.is_empty());
+            let further: Vec<String> = said.into_iter().chain(further).collect();
+            out.push_str(&caveat.line(&further));
         } else if value.unclear_uses > 0 {
             let _ = match value.unclear_uses {
                 1 => writeln!(out, "left out: 1 place says the name, not tied to it"),

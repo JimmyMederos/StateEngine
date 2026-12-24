@@ -160,7 +160,7 @@ pub(crate) fn refs(
         || refs.files_read_failed > 0
         || refs.files_partly_read > 0
         || refs.unfollowed.is_some()
-        || refs.untied > 0
+        || refs.open > 0
         || pending;
     let mut index = index.clone();
     note_refs_coverage(&mut index, &refs, pending);
@@ -498,7 +498,7 @@ fn note_impact_coverage(
 fn note_refs_coverage(index: &mut IndexSummary, refs: &se_atlas::query::refs::Refs, pending: bool) {
     index.coverage.type_read.clone_from(&refs.type_read);
     index.coverage.untied_lines = Some(refs.loose as u64).filter(|lines| *lines > 0);
-    index.coverage.said_lines = Some(refs.said as u64).filter(|lines| *lines > 0);
+    index.coverage.said_lines = refs.said;
     if refs.deadline_reached {
         index.note(CoverageReason::TimeLimit);
     }

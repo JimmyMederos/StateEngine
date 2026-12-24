@@ -55,6 +55,7 @@ pub use fuzzy::spellings;
 pub(crate) use fuzzy::{max_distance, osa_distance};
 pub use idea::Ideas;
 pub use rank::Signal;
+pub(crate) use run::words;
 use std::{
     sync::{
         Arc,
@@ -419,7 +420,7 @@ impl Budget {
     pub fn start(deadline: Duration) -> Self {
         Self {
             until: Instant::now().checked_add(deadline),
-            stop: stop::current(),
+            stop: stop::current().map(|(stop, _)| stop),
         }
     }
 

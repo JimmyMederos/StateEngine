@@ -13,8 +13,12 @@ use super::{
         byte_at, byte_before, close_of, generic_end, ident_byte, skip_ws, top_level, trim_back,
         word_before, word_end,
     },
+    written::either,
 };
-use crate::{index::extract::Grammar, search::Budget};
+use crate::{
+    index::extract::{Grammar, find_words},
+    search::Budget,
+};
 use std::rc::Rc;
 
 /// Functions around one another that a name is looked for in.
@@ -68,6 +72,47 @@ impl Code<'_> {
         before
             .find(|local| local.from <= at && at < local.until)
             .copied()
+    }
+
+    /// Whether a script's `name` may be another value at `at` than the one it
+    /// has from `local`: one of two, or given another on some way there.
+    pub(super) fn may_differ(
+        &mut self,
+        source: &Rc<Source>,
+        at: usize,
+        name: &str,
+        local: &Local,
+    ) -> bool {
+        let (grammar, text) = (source.grammar, source.masked());
+        let Binding::Assigned(end) = local.binding else {
+            return false;
+        };
+        let within = |from, to| text.get(from..to).unwrap_or("");
+        if either(grammar, within(local.at, end)) {
+            return true;
+        }
+        if script(grammar) {
+            // `let name = ..; if (..) name = ..`
+            let scope = within(end, local.until);
+            return find_words(scope, name, true).iter().any(|&(from, to)| {
+                let next = skip_ws(scope, to);
+                byte_at(scope, next) == b'='
+                    && !matches!(byte_at(scope, next + 1), b'=' | b'>')
+                    && byte_before(scope, from) != b'.'
+                    && !matches!(word_before(scope, from).0, "let" | "const" | "var")
+            });
+        }
+        let found = self.locals(source, at, name);
+        let known = found
+            .iter()
+            .filter(|other| other.at < at && at < other.until);
+        // Every line from there on stands as far in: no way leads past it.
+        let line = within(0, local.at).rfind('\n').map_or(0, |line| line + 1);
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let passed = within(line, at + name.len());
+        let mut lines = passed.lines().filter(|line| !line.trim().is_empty());
+        let out = lines.any(|line| indent(line) < indent(passed));
+        grammar == Grammar::Python && known.count() > 1 && out
     }
 
     /// Whether the name standing at `at` is being bound there, not used.

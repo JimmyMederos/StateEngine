@@ -118,6 +118,12 @@ struct Mention<'a> {
     spaced: bool,
 }
 
+/// Whether a receiver is the enclosing type itself.
+fn own(receiver: &str) -> bool {
+    let words = ["self", "static", "parent", "super", "this", "__MODULE__"];
+    words.contains(&receiver.trim_start_matches('$'))
+}
+
 impl Mention<'_> {
     fn kind(&self, env: &LineEnv<'_>, scan: &RefScanSpec<'_>) -> Option<K> {
         let callable = matches!(scan.profile, TargetProfile::Callable(_));
@@ -133,8 +139,11 @@ impl Mention<'_> {
             return None;
         }
         let receiver = self.receiver();
+        // A method called on something of unknown type may be another's.
+        let method = scan.profile == TargetProfile::Callable(false) || self.spec.tag == "lua";
         if let Some(receiver) = receiver
-            && self.foreign(receiver, env, scan)
+            && (self.foreign(receiver, env, scan)
+                || method && !env.name_only && !own(receiver) && !self.expects(receiver, scan))
         {
             return None;
         }
@@ -179,13 +188,9 @@ impl Mention<'_> {
         let named = self.before.ends_with("::")
             || receiver.starts_with(|c: char| c.is_uppercase())
             || self.spec.tag == "erlang";
-        let own = matches!(
-            receiver,
-            "" | "self" | "static" | "parent" | "super" | "this" | "__MODULE__"
-        );
         let expected = &scan.expected_qualifiers;
         named
-            && !own
+            && !(receiver.is_empty() || own(receiver))
             && !expected.is_empty()
             && !expected.contains(&norm_segment(receiver))
             && (env.name_only || self.before.ends_with("::"))

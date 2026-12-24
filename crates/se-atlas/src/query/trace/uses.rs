@@ -3,22 +3,20 @@
 //! mean it, which are told apart and never dropped in silence.
 use super::{
     Reads,
-    calls::{MANY, Node, Sites, Sought, Use, could_mean, kind, link, token_of},
+    calls::{Node, Sites, Sought, Use, token_of},
     defs::{only, script},
     imports::Bound,
     names::renamed_to,
     resolve::{Code, package_of},
-    site::uses_of,
+    said::{Places, Said, Told},
     source::Source,
-    symbol_ends,
-    text::{byte_before, trim_back},
-    understood,
+    symbol_ends, understood,
 };
 use crate::{
     index::{
         Result,
         custody::IndexSourceRoot,
-        extract::{Grammar, SymbolKind, find_word, find_words, lex, same_family},
+        extract::{Grammar, SymbolKind, find_word},
         store::ReadSnapshot,
     },
     query::{
@@ -31,7 +29,11 @@ use se_types::code::{ReferenceKind, TraceLink as Link};
 use std::{
     collections::{BTreeSet, HashSet},
     rc::Rc,
+    time::{Duration, Instant},
 };
+
+/// The least time the lines that say the name are counted in.
+const COUNTING: Duration = Duration::from_millis(50);
 
 /// One line that uses the functions asked about, or may.
 pub(crate) struct Used {
@@ -42,8 +44,11 @@ pub(crate) struct Used {
     pub certain: bool,
     /// The files declaring what it can mean, among those asked about.
     pub reaches: BTreeSet<Rc<str>>,
-    /// Where it stands in which file, and in which function.
-    place: (i64, usize, Node),
+    /// Its file, and the byte of its line where the name stands.
+    pub file: i64,
+    pub column: usize,
+    /// What the line says, where the trace has not read it.
+    pub text: String,
 }
 
 /// The uses found, with what was read to find them.
@@ -53,19 +58,18 @@ pub(crate) struct Uses<'a> {
     /// Time ran out before every line was judged.
     pub late: bool,
     /// The type of the method asked about, once every file naming it was read.
-    pub type_read: Option<String>,
-    /// How many lines say the name with nothing to tie them to it or to show
-    /// that they mean something else; any that may use it where no code outside
-    /// tests is certain to.
-    pub untied: usize,
-    /// What [`said`] counts, when no code outside tests uses it.
-    pub said: usize,
+    pub type_read: Option<(String, u64)>,
+    /// Whether a line is certain to use it, and not just to bring it in.
+    pub settled: bool,
+    /// The lines that say the name, by the word search. When it is not
+    /// `settled`, all of them are among `lines`.
+    pub said: Said,
     code: Code<'a>,
 }
 
 /// Where a use ranks in an answer: whether it is unsettled, no more than its
-/// name, tied to nothing, how far its file is, and its place.
-pub(super) type Rank = (bool, bool, bool, u8, bool, Rc<str>, u32);
+/// name, how far its file is, and its place.
+pub(super) type Rank = (bool, bool, (bool, bool), bool, Rc<str>, u32);
 
 /// Whether what `symbols` name is code whose calls are followed.
 pub(crate) fn followed(symbols: &[SymbolRef]) -> bool {
@@ -90,8 +94,10 @@ pub(super) struct Near {
     types: Vec<String>,
     homes: Vec<Rc<str>>,
     files: HashSet<i64>,
-    /// All of those were judged before time ran out.
-    judged: bool,
+    /// How many of those were not judged before time ran out.
+    left: Option<usize>,
+    /// No other file is looked through.
+    pub only: bool,
     pub late: bool,
 }
 
@@ -100,106 +106,110 @@ pub(crate) fn uses<'a>(
     snapshot: &'a ReadSnapshot<'a>,
     root: &'a IndexSourceRoot,
     symbols: &[SymbolRef],
-    (clock, last): (&'a Budget, &'a Budget),
+    (clock, last, more): (&'a Budget, &'a Budget, &'a Budget),
 ) -> Result<Uses<'a>> {
     let mut code = Code::new(snapshot, root, clock);
     let mut nodes = Vec::new();
     symbol_ends(&mut code, symbols, &mut nodes)?;
-    let mut places = code.places(&nodes, symbols, last)?;
+    let mut places = code.places(&nodes, symbols)?;
+    let settled = code.near.left == Some(0) || places.iter().any(|(rank, _)| !rank.0);
+    if code.near.late && !settled && !more.expired() {
+        // Anew: nothing worked out as time ran out may be built on.
+        code = Code::new(snapshot, root, more);
+        code.near.only = true;
+        places = code.places(&nodes, symbols)?;
+    }
     // A line that does several things is told once, by the surest of them.
     let mut seen = BTreeSet::new();
     places.retain(|(_, site)| seen.insert((site.file, site.line)));
-    let untied = places.iter().filter(|(rank, _)| rank.2).count();
     let mut lines = Vec::new();
     for ((unsettled, .., path, line), site) in places {
         let mut reaches = BTreeSet::new();
         for (target, _) in &site.hits {
             reaches.insert(Rc::clone(&code.defs.get(*target)?.path));
         }
+        let source = code.sources.get(site.file)?;
+        let start = source.map_or(site.at, |source| source.start_of(line));
         lines.push(Used {
             path,
             line,
             kind: site.kind,
             certain: !unsettled,
             reaches,
-            place: (site.file, site.at, site.from),
+            file: site.file,
+            column: site.at - start,
+            text: String::new(),
         });
     }
     let mut out = Uses {
         lines,
-        untied,
         reads: code.sources.reads,
         late: code.near.late,
         type_read: code.type_read(),
-        said: 0,
+        settled: false,
+        said: Said::default(),
         code,
     };
     out.reads.unread += usize::from(out.code.cut);
-    if out.untied == 0 && !out.settled()? {
-        out.untied = out.lines.iter().filter(|used| !used.certain).count();
-        if out.untied == 0 {
-            out.said = said(snapshot, root, symbols, last)?;
-        }
+    let imports = |used: &Used| matches!(used.kind, ReferenceKind::Import | ReferenceKind::Export);
+    out.settled = (out.lines.iter()).any(|used| used.certain && !imports(used));
+    let told = (out.places(true).collect(), out.settled);
+    // All the time left, so that it can read even the largest files.
+    let left = last.until().map_or(COUNTING, |until| {
+        until
+            .saturating_duration_since(Instant::now())
+            .max(COUNTING)
+    });
+    out.code.sources.go_on(last);
+    let ids = symbols.iter().map(|symbol| symbol.id);
+    out.said = (out.code).said(root, ids, &told, &Budget::start(left))?;
+    if !out.settled {
+        let doubts: Places = out.places(false).collect();
+        let others = std::mem::take(&mut out.said.others).into_iter();
+        let others = others.filter(|used| !doubts.contains(&(used.path.clone(), used.line)));
+        out.lines.extend(others);
     }
     Ok(out)
 }
 
-/// How many lines hold the name of `symbols` where no code uses it, though
-/// something may find it by that name: in a string, a template or settings,
-/// or as a parameter, which a test framework fills by its name.
-pub(crate) fn said(
-    snapshot: &ReadSnapshot<'_>,
-    root: &IndexSourceRoot,
+/// The lines that say the name of `symbols`, which are no code whose calls are
+/// followed, listed when what is `told` already does not settle it.
+pub(crate) fn by_name<'a>(
+    snapshot: &'a ReadSnapshot<'a>,
+    root: &'a IndexSourceRoot,
     symbols: &[SymbolRef],
-    budget: &Budget,
-) -> Result<usize> {
+    told: &Told,
+    budget: &'a Budget,
+) -> Result<Uses<'a>> {
     let mut code = Code::new(snapshot, root, budget);
-    let Some((name, home)) = symbols.first().map(|s| (&*s.name, &*s.file.path)) else {
-        return Ok(0);
-    };
-    let Some(token) = snapshot.token_id(&token_of(name))? else {
-        return Ok(0);
-    };
-    let mut lines = 0;
-    for (file, _) in snapshot.read_postings(token)? {
-        let path = code.defs.path(file)?;
-        let language = Grammar::detect(&path);
-        // Prose tells of a function without using it.
-        if matches!(language, Grammar::Markdown | Grammar::Text) || lines >= MANY {
-            continue;
-        }
-        let Some(source) = code.sources.get(file)? else {
-            continue;
-        };
-        let settings = matches!(
-            language,
-            Grammar::Listed(_) | Grammar::Toml | Grammar::Json | Grammar::Yaml
-        ) && !same_family(&path, home);
-        let (told, text) = (
-            lex::mask_comments_for(language, source.raw()),
-            source.masked(),
-        );
-        let mut found = find_words(&told, name, true);
-        found.retain(|&(at, end)| {
-            let quoted = text.get(at..end) != Some(name);
-            let listed = matches!(byte_before(text, trim_back(text, at)), b'(' | b',');
-            settings || quoted || listed && code.is_bound_at(&source, at, name)
-        });
-        found.dedup_by_key(|(at, _)| source.line_of(*at));
-        lines += found.len();
+    for symbol in symbols {
+        code.note_near(symbol)?;
     }
-    Ok(lines)
+    let ids = symbols.iter().map(|symbol| symbol.id);
+    let mut said = code.said(root, ids, told, budget)?;
+    let mut lines = std::mem::take(&mut said.others);
+    if told.1 {
+        lines.truncate(said.count.open);
+    }
+    Ok(Uses {
+        lines,
+        reads: code.sources.reads,
+        late: said.count.cut,
+        type_read: None,
+        settled: told.1,
+        said,
+        code,
+    })
 }
 
 impl Uses<'_> {
-    /// Whether a line outside tests is certain to use it.
-    fn settled(&mut self) -> Result<bool> {
-        for used in self.lines.iter().filter(|used| used.certain) {
-            if !told(&mut self.code, used)?.0 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    /// Where the lines stand that are `certain` uses, or that are not.
+    fn places(&self, certain: bool) -> impl Iterator<Item = (Rc<str>, u32)> {
+        let lines = self
+            .lines
+            .iter()
+            .filter(move |used| used.certain == certain);
+        lines.map(|used| (used.path.clone(), used.line))
     }
 
     /// Fill in what `line` of the file at `path` says, and where it stands.
@@ -215,15 +225,13 @@ impl Uses<'_> {
 
 /// Whether a line is test code, its text, and the function it stands in.
 fn told(code: &mut Code<'_>, used: &Used) -> Result<(bool, String, Option<EnclosingSymbol>)> {
-    let (file, at, from) = used.place;
-    let source = code.sources.get(file)?;
-    let text = source.as_ref().map(|source| {
-        let column = at.saturating_sub(source.start_of(used.line));
-        hit_text(source.line(used.line), column)
-    });
-    let text = text.unwrap_or_default();
-    let Node::Symbol(id) = from else {
-        return Ok((source.is_some_and(|source| source.test), text, None));
+    let Some(source) = code.sources.get(used.file)? else {
+        return Ok((false, used.text.clone(), None));
+    };
+    let text = hit_text(source.line(used.line), used.column);
+    let at = source.start_of(used.line) + used.column;
+    let (Node::Symbol(id), _) = code.caller_at(&source, at) else {
+        return Ok((source.test, text, None));
     };
     let def = code.defs.get(id)?;
     let (key, name) = (def.key.clone(), def.shown());
@@ -237,14 +245,12 @@ fn told(code: &mut Code<'_>, used: &Used) -> Result<(bool, String, Option<Enclos
 impl<'a> Code<'a> {
     /// The places that use `symbols`: the settled ones first, those of the
     /// defining files ahead, then the ones that may, the likelier before what
-    /// has only the name, and the nearer files before the others. Once the
-    /// clock ran out nothing more is settled, and what is left is a
-    /// possibility until `last`.
+    /// has only the name, and the nearer files before the others, as far as
+    /// the clock allows.
     pub(super) fn places(
         &mut self,
         nodes: &[Node],
         symbols: &[SymbolRef],
-        last: &'a Budget,
     ) -> Result<Vec<(Rank, Use)>> {
         for symbol in symbols {
             self.note_near(symbol)?;
@@ -254,32 +260,18 @@ impl<'a> Code<'a> {
             ..Sites::default()
         };
         self.look(nodes, &mut sites)?;
-        self.near.judged = sites.near_judged;
-        if self.sources.expired() {
-            self.sources.go_on(last);
-            self.holders.clear();
-            (sites.late, self.near.late) = (true, true);
-            self.look(nodes, &mut sites)?;
-        }
-        let tied = sites.found.len();
+        self.near.left = sites.near_left;
+        self.near.late = self.sources.expired() || self.near.only;
         let mut found = Vec::new();
-        for (at, site) in sites.found.into_iter().chain(sites.untied).enumerate() {
+        for site in sites.found {
             let certain = !site.weak && site.hits.iter().any(|(_, certain)| *certain);
             let path = self.defs.path(site.file)?;
             let away = !symbols.iter().any(|symbol| symbol.file.id == site.file);
             let distance = match certain {
-                true => 0,
+                true => (false, false),
                 false => self.distance(site.file)?,
             };
-            let rank = (
-                !certain,
-                site.weak,
-                at >= tied,
-                distance,
-                away,
-                path,
-                site.line,
-            );
+            let rank = (!certain, site.weak, distance, away, path, site.line);
             found.push((rank, site));
         }
         found.sort_by(|(a, one), (b, other)| a.cmp(b).then_with(|| one.link.cmp(&other.link)));
@@ -287,12 +279,13 @@ impl<'a> Code<'a> {
     }
 
     /// The type of the method whose places were looked for, when every file
-    /// naming it was read and judged.
-    pub(super) fn type_read(&self) -> Option<String> {
+    /// naming it was read and judged, or how many were not in the time added.
+    pub(super) fn type_read(&self) -> Option<(String, u64)> {
         let (near, reads) = (&self.near, self.sources.reads);
-        let whole = near.judged && !near.untyped;
-        let whole = whole && reads.unreadable + reads.refused + reads.partly == 0;
-        near.types.last().filter(|_| whole).cloned()
+        let left = near.left.filter(|left| *left == 0 || near.only)?;
+        let told = !near.untyped && reads.unreadable + reads.refused + reads.partly == 0;
+        let name = near.types.last().filter(|_| told)?;
+        Some((name.clone(), left as u64))
     }
 
     /// Whether the files judged so far are all that can use the script
@@ -303,8 +296,8 @@ impl<'a> Code<'a> {
             return Ok(false);
         };
         let def = self.defs.get(id)?;
-        let mut places = sites.found.iter().chain(&sites.untied);
-        let handed = places.any(|used| used.link == Link::Passes);
+        let passes = |used: &Use| used.link == Link::Passes;
+        let handed = sites.untied > 0 || sites.found.iter().any(passes);
         if handed || !sites.all || !script(def.grammar) || def.exported != 0 || def.member() {
             return Ok(false);
         }
@@ -336,31 +329,23 @@ impl<'a> Code<'a> {
         Ok(())
     }
 
-    /// How likely `file` uses what is asked about, the likeliest first: it
-    /// can name it, then it shares a folder or a package with it.
-    pub(super) fn distance(&mut self, file: i64) -> Result<u8> {
-        if self.near.files.contains(&file) {
-            return Ok(0);
-        }
+    /// How unlikely `file` is to use what is asked about: whether it cannot
+    /// name it, then whether it shares no folder or package with it.
+    pub(super) fn distance(&mut self, file: i64) -> Result<(bool, bool)> {
         let path = self.defs.path(file)?;
         let shares =
             |home: &Rc<str>| dir_of(home) == dir_of(&path) || package_of(home) == package_of(&path);
-        Ok(if self.near.homes.iter().any(shares) {
-            1
-        } else {
-            2
-        })
+        let named = self.near.files.contains(&file);
+        Ok((!named, !self.near.homes.iter().any(shares)))
     }
 
     /// The import statements that bring a target into `source` as `name`.
-    /// The places of those known to bring in something are dropped from the
-    /// second of `out`.
     pub(super) fn imported(
         &mut self,
         source: &Rc<Source>,
         name: &str,
         sought: &Sought,
-        out: (&mut Vec<Use>, &mut BTreeSet<usize>),
+        out: &mut Vec<Use>,
     ) -> Result<()> {
         for (start, statement) in source.imports() {
             let mut from = 0;
@@ -370,14 +355,14 @@ impl<'a> Code<'a> {
                 let rest = statement.get(from..).unwrap_or("");
                 if source.grammar == Grammar::Rust && rest.starts_with("::") {
                     // `use name::Other;` names a module.
-                    out.1.remove(&(start + at));
+                    self.meant.insert((source.id, start + at));
                     continue;
                 }
                 let other = renamed_to(statement, from);
                 let local = if other.is_empty() { name } else { other };
                 let (hits, open, known) = self.brought(source, name, local, sought)?;
-                if known {
-                    out.1.remove(&(start + at));
+                if known && !open {
+                    self.meant.insert((source.id, start + at));
                 }
                 if hits.is_empty() && !open {
                     continue;
@@ -386,7 +371,7 @@ impl<'a> Code<'a> {
                 let passes = ["pub", "export"]
                     .iter()
                     .any(|word| statement.starts_with(word));
-                out.0.push(Use {
+                out.push(Use {
                     from,
                     file: source.id,
                     at: start + at,
@@ -432,27 +417,6 @@ impl<'a> Code<'a> {
         let hits = ids.filter(|id| sought.targets.contains(id)).collect();
         Ok((hits, open, open || module || !found.is_empty()))
     }
-
-    /// The places of `source` that may use a target, with no time to tell.
-    pub(super) fn unjudged(&self, source: &Source, name: &str, sought: &Sought, sites: &mut Sites) {
-        let places = uses_of(source, name, self.sources.budget());
-        let places =
-            places.filter(|site| could_mean(source.grammar, source.masked(), site, sought));
-        sites.found.extend(places.map(|site| {
-            let (from, line) = self.caller_at(source, site.at);
-            Use {
-                from,
-                file: source.id,
-                at: site.at,
-                line,
-                link: link(site.how),
-                kind: kind(site.how),
-                hits: Vec::new(),
-                choices: 0,
-                weak: true,
-            }
-        }));
-    }
 }
 
 #[cfg(test)]
@@ -490,10 +454,10 @@ mod tests {
             let lines = found.lines.iter();
             lines.map(|used| (used.line, used.certain)).collect()
         };
-        let found = uses(&snapshot, &repo.root, &symbols, (&late, &late))?;
+        let found = uses(&snapshot, &repo.root, &symbols, (&late, &late, &late))?;
         assert_eq!(lines(&found), [(1, true), (2, true), (3, true)]);
-        let found = uses(&snapshot, &repo.root, &symbols, (&early, &late))?;
-        assert_eq!(lines(&found), [(2, false), (3, false)]);
+        let found = uses(&snapshot, &repo.root, &symbols, (&early, &late, &early))?;
+        assert_eq!(lines(&found), [(1, false), (2, false), (3, false)]);
         Ok(())
     }
 }

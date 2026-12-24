@@ -8,7 +8,7 @@
 //! callers rank the files that name the type before the ones that do not.
 use super::{
     confirm::{FileRead, hit_text, read_masked_lines_with},
-    ref_lines::{RefScanSpec, first_spot, import_state, names_package, pick},
+    ref_lines::{RefScanSpec, first_spot, import_state, pick},
     ref_listed::mentions,
     ref_scope::{ImplTracker, prev_ident},
 };
@@ -62,7 +62,7 @@ pub(super) fn scan_member_file(
                 None => import_state(code, &mut import_block),
             };
             let mut best = None;
-            if !spec.declarations.contains(&(file_id, line)) && !names_package(code) {
+            if !spec.declares((file_id, line), code) {
                 for (start, end) in names.iter().flat_map(|(name, exact)| match listed {
                     Some(row) => {
                         let exact = *exact && !row.is(trait_of::FOLDS_CASE);

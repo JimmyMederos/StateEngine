@@ -54,6 +54,14 @@ pub(crate) struct RefScanSpec<'a> {
     pub kinds: &'a [K],
 }
 
+impl RefScanSpec<'_> {
+    /// Whether a line declares the target, or only names its own package.
+    pub fn declares(&self, place: (i64, u32), code: &str) -> bool {
+        let file = self.profile == TargetProfile::File;
+        self.declarations.contains(&place) || !file && names_package(code)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LocalEntry {
     depth: i32,
@@ -120,7 +128,7 @@ fn scan_declared_file(
                 }
                 None => import_state(code, &mut imp_block),
             };
-            let kind = if spec.declarations.contains(&(file_id, line)) {
+            let kind = if spec.declares((file_id, line), code) {
                 None
             } else if is_file {
                 let has = |s: &str| {
@@ -187,7 +195,7 @@ fn scan_declared_file(
 
 /// Whether a line only names a package: `package a.notes` uses no field
 /// `notes`. Swift opens declarations with the same word.
-pub(super) fn names_package(line: &str) -> bool {
+fn names_package(line: &str) -> bool {
     let mut words = line.split_whitespace();
     matches!(words.next(), Some("package" | "namespace"))
         && words.next().is_some_and(|name| !name.contains(['(', '=']))

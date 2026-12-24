@@ -172,9 +172,11 @@ fn uses_that_are_no_calls_are_kept() -> TestResult {
             "src/far.ts:2",
             "src/index.ts:1",
             "?src/loose.js:1",
-            "?src/loose.js:2",
         ]
     );
+    // A member of something else is only counted, as is every other line that
+    // says the name.
+    assert_eq!(uses.said, Some((13, false)));
     let kind_at = |path: &str, line: u32| {
         let group = uses.groups.iter().find(|group| group.path == path)?;
         let line = group.lines.iter().find(|found| found.line == line)?;
@@ -319,8 +321,6 @@ const VALUES: &[Case] = &[
             "?src/lib.ts:4",
             "?src/lost.ts:1",
             "?src/lost.ts:2",
-            "?src/lib.ts:1",
-            "?src/lib.ts:3",
         ],
     ),
     (
@@ -397,7 +397,7 @@ const VALUES: &[Case] = &[
                 "export { loadIt } from \"#loader\";\nexport const loaded = { loadIt: 1 };\n",
             ),
         ],
-        &["?src/entry.ts:1"],
+        &["?src/entry.ts:1", "?src/entry.ts:2"],
     ),
     (
         "rust-unread-imports",
@@ -415,7 +415,8 @@ const VALUES: &[Case] = &[
         ],
         &["?crates/one/src/lib.rs:3"],
     ),
-    // A method is not imported by its name.
+    // A method is not imported by its name: with no certain use these lines are
+    // listed all the same, as they say it.
     (
         "rust-imported-namesake",
         "Read.absent",
@@ -429,7 +430,7 @@ const VALUES: &[Case] = &[
                 "use crate::read::Read;\nuse super::{absent, other};\npub fn unix(one: Read) { absent(one) }\n",
             ),
         ],
-        &[],
+        &["?src/unix.rs:2", "?src/unix.rs:3"],
     ),
     (
         "rust-held-self",
@@ -612,7 +613,7 @@ const VALUES: &[Case] = &[
                 "export const one = (link) => link.href();\n",
             ),
         ],
-        &["src/page.ts:4", "?src/other.ts:1"],
+        &["src/page.ts:4"],
     ),
     // Asked for another type, it is one no longer sure to be a `Store`.
     (

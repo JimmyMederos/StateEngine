@@ -59,6 +59,8 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
                     "    list.iter().copied().map(double).collect()\n",
                     "}\n",
                     "pub fn idle() {}\n",
+                    "// spare is kept for later.\n",
+                    "pub fn spare() {}\n",
                 ),
             ),
             (
@@ -87,28 +89,29 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
     assert!(value.contains("L3 "), "{value}");
     // Named without a call, on something of an unknown type.
     let named = text(&asked(&live, "Store.persist")?)?;
-    assert!(named.contains("# no certain uses\n"), "{named}");
-    assert!(named.contains("maybe, 1 line "), "{named}");
+    let one = "; the name stands on 1 other line\n";
+    let none = format!("# no certain uses{one}");
+    assert!(named.contains(&none), "{named}");
     assert!(named.contains("const kept = box.persist;"), "{named}");
     // The only line that may use it is a test's.
     let tested = text(&asked(&live, "Store.tilt")?)?;
-    assert!(
-        tested.contains("# no uses found outside tests\n"),
-        "{tested}"
-    );
-    assert!(tested.contains("maybe, 1 line "), "{tested}");
+    assert!(tested.contains(&none), "{tested}");
     assert!(tested.contains("box.tilt();"), "{tested}");
-    // Only the list says how many there are.
     let both = text(&asked(&live, "Store.shift")?)?;
-    assert!(both.contains("# no certain uses\n"), "{both}");
-    assert!(both.contains("maybe, 2 lines "), "{both}");
+    let two = "# no certain uses; the name stands on 2 other lines\n";
+    assert!(both.contains(two), "{both}");
     // A language whose calls are matched by name.
     let matched = text(&asked(&live, "warm_up")?)?;
     assert!(!matched.contains("no uses found"), "{matched}");
     assert!(matched.contains("tools/more.lua"), "{matched}");
-    // Nothing uses it, and everything was read.
+    // The name stands nowhere else.
     let idle = text(&asked(&live, "idle")?)?;
     assert!(idle.contains("# no uses found\n"), "{idle}");
+    // A comment is told of, and leaves nothing open.
+    let spare = asked(&live, "spare")?;
+    assert_eq!(spare.atlas_exit(true), Some(0));
+    assert!(text(&spare)?.contains(&none));
+    assert_eq!(asked(&live, "Store.persist")?.atlas_exit(true), Some(2));
     live.stop(STOP_TIMEOUT)
 }
 
@@ -146,29 +149,68 @@ fn lines_left_out_for_want_of_proof_are_counted_and_make_the_answer_incomplete()
         depth: Some(1),
         options: options(),
     };
-    let counted = "maybe, 1 line (the same name; nothing ties it to this definition):\n";
+    let in_all = "# used by 1 line in 1 file (the name stands on 3 lines in all)\n";
+    let other = "no certain uses; the name stands on 1 other line";
     for (output, wanted) in [
-        (asked(&live, "double")?, "# used by 1 line in 1 file\n"),
-        (asked(&live, "double")?, counted),
-        (asked(&live, "double")?, "L7 "),
-        (refs("double")?, counted),
-        (refs("double")?, "L7 "),
-        (asked(&live, "lone")?, "# no certain uses\n"),
-        (asked(&live, "lone")?, counted),
+        (asked(&live, "double")?, in_all),
+        (refs("double")?, "[the name stands on 3 lines in all]\n"),
+        (asked(&live, "lone")?, other),
+        (asked(&live, "lone")?, "L11 "),
+        (refs("lone")?, other),
         (refs("lone")?, "L11 "),
         (
-            run(&live, &AtlasRead::Trace(callers.clone()))?,
-            "no callers found for certain",
-        ),
-        (
             run(&live, &AtlasRead::Trace(callers))?,
-            "[1 other line says this name, not tied to it]\n",
+            "no certain callers; the name stands on 1 other line",
         ),
     ] {
         let text = text(&output)?;
         assert!(text.contains(wanted), "{wanted}: {text}");
         assert_eq!(output.atlas_exit(true), Some(2), "{text}");
     }
+    live.stop(STOP_TIMEOUT)
+}
+
+/// A namesake says the name too, so none of them is told to have no use.
+#[test]
+fn of_several_declarations_none_is_told_to_have_no_uses() -> TestResult {
+    let unix = "#include \"plat.h\"\n\nint plat_open(int n) {\n  return n;\n}\n";
+    let mut live = LiveRoot::start(
+        "function-uses-namesakes",
+        &[
+            ("include/plat.h", "#pragma once\nint plat_open(int n);\n"),
+            ("src/unix/plat.c", unix),
+            ("src/win/plat.c", unix),
+            ("py/tools.py", "def helper():\n    pass\n"),
+            ("py/app.py", "from tools import helper\n"),
+            (
+                "src/app.c",
+                "#include \"plat.h\"\n\nint main(void) {\n  return plat_open(1);\n}\n",
+            ),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let listed = text(&asked(&live, "plat_open")?)?;
+    assert!(listed.contains(" · 1 use\n"), "{listed}");
+    assert!(listed.contains(" · no certain uses\n"), "{listed}");
+    let callers = |target: &str| {
+        let input = AtlasTrace {
+            from: None,
+            to: Some(Box::new(AtlasTarget::Auto(QueryText::new(target)?))),
+            depth: Some(1),
+            options: options(),
+        };
+        run(&live, &AtlasRead::Trace(input))
+    };
+    // An import alone calls nothing, and leaves nothing open.
+    let imported = callers("helper")?;
+    assert_eq!(imported.atlas_exit(true), Some(0));
+    let imported = text(&imported)?;
+    let only = "no certain callers; the name stands on 1 other line";
+    assert!(imported.contains(only), "{imported}");
+    let callers = text(&callers("plat_open")?)?;
+    assert!(callers.contains("src/app.c:4 main"), "{callers}");
+    let quiet = "no certain callers for plat_open, plat_open; other declarations share the name";
+    assert!(callers.contains(quiet), "{callers}");
     live.stop(STOP_TIMEOUT)
 }
 
@@ -187,13 +229,13 @@ fn out_of_time(answer: AnyOutput, type_read: &str) -> Outcome<AnyOutput> {
         );
     found.data = serde_json::from_str(&cut)?;
     let coverage = &mut found.index.coverage;
-    coverage.type_read = Some(type_read.to_owned());
+    coverage.type_read = Some((type_read.to_owned(), 0));
     coverage.reasons.push(CoverageReason::TimeLimit);
     Ok(AnyOutput::AtlasInspect(late))
 }
 
 /// The name, `refs`, `inspect --section refs` and `callers` list the same
-/// lines and say the same once about the rest.
+/// lines and say the same once about how many say its name.
 #[test]
 fn every_way_to_ask_who_uses_it_gives_the_same_answer() -> TestResult {
     let names = ["a", "b", "c", "d", "e"];
@@ -236,26 +278,20 @@ fn every_way_to_ask_who_uses_it_gives_the_same_answer() -> TestResult {
         options: options(),
     };
     let named = asked(&live, "Store::keep")?;
-    let listed = "maybe, 5 lines (";
-    for (output, caveat) in [
-        (named.clone(), listed),
-        (run(&live, &AtlasRead::Refs(refs.clone()))?, listed),
-        (run(&live, &AtlasRead::Inspect(section))?, listed),
-        (
-            run(&live, &AtlasRead::Trace(callers))?,
-            "[5 other lines say this name, not tied to it; ? = maybe]\n",
-        ),
+    for (output, unsure) in [
+        (named.clone(), "maybe ("),
+        (run(&live, &AtlasRead::Refs(refs.clone()))?, "maybe ("),
+        (run(&live, &AtlasRead::Inspect(section))?, "maybe ("),
+        (run(&live, &AtlasRead::Trace(callers))?, "; ? = maybe]\n"),
     ] {
         let shown = text(&output)?;
         for certain in ["7", "10"] {
             let line = [format!("L{certain} "), format!(":{certain} ")];
             assert!(line.iter().any(|at| shown.contains(at)), "{shown}");
         }
-        assert_eq!(shown.matches(caveat).count(), 1, "{shown}");
-        assert_eq!(
-            shown.matches("this name").count() + shown.matches("same name").count(),
-            1
-        );
+        assert_eq!(shown.matches(unsure).count(), 1, "{shown}");
+        let in_all = "the name stands on 8 lines in all";
+        assert_eq!(shown.matches(in_all).count(), 1, "{shown}");
         assert!(
             !shown.contains("lines+") && !shown.contains("+ lines"),
             "{shown}"
@@ -269,11 +305,8 @@ fn every_way_to_ask_who_uses_it_gives_the_same_answer() -> TestResult {
     assert!(shown.contains("  the rest: --section refs\n"), "{shown}");
     // Out of time once all that can name the type was read, it says so there.
     let late = text(&out_of_time(named, "Store")?)?;
-    assert!(late.contains("# used by 2 lines in 1 file\n"), "{late}");
-    assert!(
-        late.contains("this definition; every file that names Store was read):\n"),
-        "{late}"
-    );
+    let used = "# used by 2 lines in 1 file (the name stands on 8 lines in all)\n";
+    assert!(late.contains(used), "{late}");
     assert!(
         !late.contains("not every") && !late.contains("deadline"),
         "{late}"
@@ -290,7 +323,7 @@ fn every_way_to_ask_who_uses_it_gives_the_same_answer() -> TestResult {
     let proven = text(&run(&live, &AtlasRead::Refs(proven))?)?;
     assert!(!proven.contains("more: "), "{proven}");
     assert!(
-        proven.contains("[5 other lines say this name, not tied to it]\n"),
+        proven.contains("[the name stands on 8 lines in all]\n"),
         "{proven}"
     );
     live.stop(STOP_TIMEOUT)
@@ -324,11 +357,22 @@ fn an_answer_that_ran_out_of_time_says_it_cannot_tell() -> TestResult {
             .checked()?,
         })?,
     );
+    let none = "# no certain uses; the name stands on 1+ other lines\n";
     let late = text(&output)?;
+    assert!(late.contains(none), "{late}");
+    assert!(late.contains("[not every file was read]\n"), "{late}");
+    // The files that name its type were read on for, and some are left.
+    let AnyOutput::AtlasInspect(inspected) = &mut output else {
+        return Err("not an inspect answer".into());
+    };
+    let refs = inspected.value.refs.as_mut().ok_or("no uses")?;
+    refs.index.coverage.type_read = Some(("Store".to_owned(), 5));
+    let left = text(&output)?;
+    assert!(left.contains(none), "{left}");
     assert!(
-        late.contains("# cannot tell who uses it: not every file was read\n"),
-        "{late}"
+        left.contains("[5 files that name Store were not read]\n"),
+        "{left}"
     );
-    assert!(!late.contains("no uses found"), "{late}");
+    assert_eq!(left.matches("not read").count(), 1, "{left}");
     live.stop(STOP_TIMEOUT)
 }

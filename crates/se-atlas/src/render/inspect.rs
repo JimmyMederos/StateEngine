@@ -201,12 +201,12 @@ fn choices(items: &[InspectCandidate], capped: bool, members: u32, room: usize) 
         line.push_str(&format!(": {kind}{sig}"));
         if let Some(uses) = item.uses {
             let floor = if uses.at_least { "+" } else { "" };
-            let s = if uses.lines == 1 && !uses.at_least {
-                ""
-            } else {
-                "s"
-            };
-            line.push_str(&format!(" · {}{floor} use{s}", uses.lines));
+            line.push_str(&match (uses.lines, uses.at_least) {
+                // Its namesakes say the name too.
+                (0, _) => " · no certain uses".to_owned(),
+                (1, false) => " · 1 use".to_owned(),
+                (lines, _) => format!(" · {lines}{floor} uses"),
+            });
         }
         if item.apart && types > 0 {
             line.push_str(" · which type it adds to is unclear");

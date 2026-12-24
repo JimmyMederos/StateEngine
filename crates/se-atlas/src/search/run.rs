@@ -15,7 +15,7 @@ use crate::index::{
     store::ReadSnapshot,
 };
 use crate::search::{
-    Budget, HitField, HitSource, KindFilter, PageEnd, ScanReason, Scope, SearchOutcome,
+    Budget, HitField, HitSource, KindFilter, PageEnd, QueryMode, ScanReason, Scope, SearchOutcome,
     SearchRequest, Slice,
     confirm::Covers,
     idea,
@@ -28,7 +28,7 @@ use crate::search::{
     scan::{Best, Content, Scan, ScanFile},
     symbols,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Files put in path order together, so that siblings share directory
 /// handles while the most promising files are still read first.
@@ -61,11 +61,42 @@ pub(crate) fn regex(
     budget: &Budget,
     slice: Slice,
 ) -> Result<SearchOutcome> {
-    let progress = live::progress(snapshot.connection())?;
     let plan = Plan::regex(need);
     let mut search = Search::new(snapshot, root, request, budget, &plan, &[]);
     search.slice = slice;
-    search.run(progress)
+    search.run(live::progress(snapshot.connection())?)
+}
+
+/// The lines holding one of `names` as a word of its own, spelled the same:
+/// how many, and at most `limit` of them.
+pub(crate) fn words(
+    snapshot: &ReadSnapshot<'_>,
+    root: &IndexSourceRoot,
+    names: &BTreeSet<String>,
+    limit: usize,
+    budget: &Budget,
+) -> Result<SearchOutcome> {
+    let word = |name: &String| {
+        let name_char = |c: char| c.is_alphanumeric() || c == '_';
+        let edge = |stands: bool| if stands { r"\b" } else { "" };
+        let (from, to) = (name.starts_with(name_char), name.ends_with(name_char));
+        format!("{}{}{}", edge(from), regex_syntax::escape(name), edge(to))
+    };
+    let request = SearchRequest {
+        mode: QueryMode::Regex,
+        kind: KindFilter::Text,
+        ..SearchRequest::new(names.iter().map(word).collect::<Vec<_>>().join("|"))
+    };
+    let need = Need::one_of(names.iter().map(|name| Need::name(name)).collect());
+    let plan = Plan::regex(need);
+    let mut search = Search::new(snapshot, root, &request, budget, &plan, &[]);
+    search.lines_only = true;
+    search.slice = Slice {
+        offset: 0,
+        limit,
+        max_bytes: usize::MAX,
+    };
+    search.run(live::progress(snapshot.connection())?)
 }
 
 /// The hits for words and literals: as spelled first, then, for a
@@ -110,6 +141,9 @@ struct Search<'a, 's> {
     /// Hits that need no reading: symbols and paths.
     found: Candidates,
     slice: Slice,
+    /// No hit is asked whether it declares something, which costs a lookup
+    /// for every file.
+    lines_only: bool,
 }
 
 /// Files that may hold at most `terms` of the query's terms, in the order to
@@ -140,6 +174,7 @@ impl<'a, 's> Search<'a, 's> {
             outcome: SearchOutcome::default(),
             found: Candidates::default(),
             slice: request.slice(),
+            lines_only: false,
         }
     }
 
@@ -469,7 +504,10 @@ impl<'a, 's> Search<'a, 's> {
                 self.outcome.files_passed_over = left();
                 break;
             }
-            let declared = read::declared_lines(self.snapshot.connection(), &tier.files)?;
+            let declared = match self.lines_only {
+                true => HashMap::new(),
+                false => read::declared_lines(self.snapshot.connection(), &tier.files)?,
+            };
             let scan = Scan {
                 root: self.root,
                 scope: &self.scope,

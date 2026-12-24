@@ -4,27 +4,28 @@
 use std::{
     cell::RefCell,
     sync::{Arc, atomic::AtomicBool},
+    time::Instant,
 };
 
 thread_local! {
-    static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static STOP: RefCell<Option<(Arc<AtomicBool>, Instant)>> = const { RefCell::new(None) };
 }
 
 /// Run `read` so that what it asks of the index ends soon after `stop` is
-/// set, as it would at its own deadline.
-pub fn stoppable<T>(stop: Arc<AtomicBool>, read: impl FnOnce() -> T) -> T {
-    struct Before(Option<Arc<AtomicBool>>);
+/// set, as it would at its own deadline. The caller waits until `until`.
+pub fn stoppable<T>(stop: Arc<AtomicBool>, until: Instant, read: impl FnOnce() -> T) -> T {
+    struct Before(Option<(Arc<AtomicBool>, Instant)>);
     impl Drop for Before {
         fn drop(&mut self) {
             STOP.set(self.0.take());
         }
     }
-    let _before = Before(STOP.replace(Some(stop)));
+    let _before = Before(STOP.replace(Some((stop, until))));
     read()
 }
 
-/// The flag of the read this thread is making.
-pub(super) fn current() -> Option<Arc<AtomicBool>> {
+/// Who waits for the read this thread is making, when that is known.
+pub(crate) fn current() -> Option<(Arc<AtomicBool>, Instant)> {
     STOP.with_borrow(Clone::clone)
 }
 
@@ -38,7 +39,7 @@ mod tests {
     fn a_budget_ends_when_its_caller_leaves_and_no_other_does() {
         let left = Arc::new(AtomicBool::new(false));
         let far = Duration::from_secs(3_600);
-        stoppable(Arc::clone(&left), || {
+        stoppable(Arc::clone(&left), Instant::now() + far, || {
             let budget = Budget::start(far);
             assert!(!budget.expired());
             left.store(true, Ordering::Release);
