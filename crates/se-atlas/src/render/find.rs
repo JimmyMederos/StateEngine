@@ -56,7 +56,8 @@ fn results(
 ) -> AtlasResult<()> {
     let items = value.page.items();
     let loose = matches!(value.mode, SearchMode::Broad | SearchMode::Related);
-    let guesses = items.iter().any(|hit| hit.reason.related);
+    let offered = |stats: &TextSearchStats| stats.guesses > 0;
+    let guesses = value.text.as_ref().is_some_and(offered);
     match value.fallback_from {
         _ if items.is_empty() => output.push_str(none(value.page.window().complete())),
         // Loose words are suggestions; they never count as matches.
@@ -103,18 +104,13 @@ fn results(
             "[partial: {}; narrow the query or its paths]\n",
             unread.join(", ")
         ));
-    } else if gap && !items.is_empty() && !guesses_only(value.text.as_ref()) {
+    } else if gap && !items.is_empty() && !guesses {
         output.push_str("[partial: not every file was read; narrow the query or its paths]\n");
     }
     if explain {
         output.push_str(&explain_summary(value));
     }
     Ok(())
-}
-
-/// Whether nothing holds the words and the answer is guesses alone.
-fn guesses_only(stats: Option<&TextSearchStats>) -> bool {
-    stats.is_some_and(|stats| stats.matches == 0 && stats.guesses > 0)
 }
 
 /// Every match counted, how many are shown, and files with no text to match.

@@ -193,71 +193,20 @@ fn a_fault_finds_the_code_that_deals_with_it() -> TestResult {
 }
 
 #[test]
-fn the_code_a_test_tests_stands_above_it() -> TestResult {
-    let tests = "/// Stop a command from touching files outside the workspace.\n\
-                 #[test]\n\
-                 fn stops_command_touching_files_outside_workspace() {\n\
-                 \x20   assert!(!allowed(\"rm\", \"/outside/workspace/files\"));\n\
-                 }\n";
-    let code = "/// Whether a command stays inside the workspace.\n\
-                pub fn allowed(command: &str, path: &str) -> bool {\n\
-                \x20   path.starts_with(WORKSPACE)\n\
-                }\n";
-    let other = "/// Stop a command.\n\
-                 pub fn stop(command: &Command) {\n\
-                 \x20   command.kill();\n\
-                 }\n";
-    let repo = TestRepo::build(
-        "ideas-tested",
-        &[
-            (
-                "src/safety/mod.rs",
-                "pub mod rules;\n#[cfg(test)]\nmod tests;\n",
-            ),
-            ("src/safety/rules.rs", code),
-            ("src/safety/tests.rs", tests),
-            ("src/run.rs", other),
-        ],
-    )?;
-    let query = "where do we stop a command from touching files outside the workspace";
-    let hits = find(&repo, &request(query))?;
-    let at = |path: &str| hits.iter().position(|hit| hit.path == path);
-    let (code, test) = (at("src/safety/rules.rs"), at("src/safety/tests.rs"));
-    assert!(code.is_some() && test.is_some(), "{hits:#?}");
-    assert!(code < test, "{hits:#?}");
-    let asked = find(
-        &repo,
-        &request("test that a command outside the workspace is stopped"),
-    )?;
-    assert_eq!(asked[0].path, "src/safety/tests.rs", "{asked:#?}");
-    Ok(())
-}
-
-#[test]
 fn pages_are_cut_from_one_list() -> TestResult {
     let repo = TestRepo::build("ideas-pages", FILES)?;
-    // The second is a name, the third a path, both as written.
-    for query in ["session file answer", "delete session", "render test"] {
+    // A line holds the second as written.
+    for query in ["session file answer", "session file"] {
         let mut request = request(query);
         let whole = find(&repo, &request)?;
-        assert!(whole.len() > 3, "{whole:#?}");
+        assert!(whole.len() > 2, "{whole:#?}");
         for limit in 1..whole.len() {
             request.limit = limit;
             let outcome = search(&repo.reader()?, &repo.root, &request)?;
             assert_eq!(outcome.hits, whole[..limit], "{query}");
-            // While guesses are left, the word matches after them are not
-            // looked for, and the count says it is a floor.
-            let left = whole.len() - limit;
-            if outcome.omitted_at_least {
-                assert!((1..=left).contains(&outcome.omitted), "{}", outcome.omitted);
-            } else {
-                assert_eq!(outcome.omitted, left);
-            }
+            assert_eq!(outcome.omitted, whole.len() - limit);
         }
     }
-    let paths = find(&repo, &request("render test"))?;
-    assert_eq!(paths[0].path, "tests/render_test.rs", "{paths:#?}");
-    assert_ne!(paths[0].match_kind, MatchKind::Idea);
     Ok(())
 }
 

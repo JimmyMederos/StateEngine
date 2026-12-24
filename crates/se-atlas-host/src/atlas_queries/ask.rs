@@ -421,7 +421,7 @@ impl Asked<'_> {
         if words.is_empty() {
             return Ok((ReadAs::Text, exact.into_reply()));
         }
-        let loose = self.find(&words, None, false)?;
+        let loose = self.find(&words, Some(SearchMode::Broad), false)?;
         if loose.found() {
             return Ok((ReadAs::MissingText, loose.into_reply()));
         }
@@ -438,7 +438,7 @@ impl Asked<'_> {
     }
 
     fn search(&self, text: &str, mode: Option<SearchMode>, regex: bool) -> AtlasResult<AtlasFind> {
-        let guess = mode.is_none() && !regex;
+        let guess = mode != Some(SearchMode::Phrase) && !regex;
         let limit = self.options.limit.or(guess.then_some(GUESS_ROWS));
         Ok(AtlasFind {
             query: QueryText::new(text)?,

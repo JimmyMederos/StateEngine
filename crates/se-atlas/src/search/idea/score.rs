@@ -159,8 +159,6 @@ pub(super) struct Fit {
     pub covered: f64,
     /// Per word of the description, the closest word found for it.
     pub found: Vec<Option<(Kinship, usize)>>,
-    /// A test, which the description did not ask for.
-    pub test: bool,
 }
 
 /// Whether a name of several words is said in full when `said` of them are.
@@ -230,7 +228,6 @@ pub(super) fn fit(
         score,
         covered,
         found: tally.found,
-        test,
     }
 }
 

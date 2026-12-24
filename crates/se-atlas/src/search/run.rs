@@ -22,7 +22,7 @@ use crate::search::{
     index::Plan,
     live::{self, Progress},
     narrow::{self, Files, Tokens},
-    query::{Literal, Parsed, Word},
+    query::{Literal, Need, Parsed, Word},
     rank::{self, Candidates, Origin, to_hit},
     read::{self, FileRows, tf_points},
     scan::{Best, Content, Scan, ScanFile},
@@ -45,18 +45,30 @@ pub(crate) fn run(
     budget: &Budget,
 ) -> Result<SearchOutcome> {
     match parsed {
-        Parsed::Regex(need) => {
-            let progress = live::progress(snapshot.connection())?;
-            let plan = Plan::regex(need);
-            Search::new(snapshot, root, request, budget, &plan, &[]).run(progress)
-        }
+        Parsed::Regex(need) => regex(snapshot, root, request, need, budget, request.slice()),
         Parsed::Text { words, literals } => {
             idea::text(snapshot, root, request, &words, &literals, budget)
         }
     }
 }
 
-/// The hits of `slice` for words and literals: as spelled first, then, for a
+/// The lines of `slice` that the request's regex, which needs `need`, matches.
+pub(crate) fn regex(
+    snapshot: &ReadSnapshot<'_>,
+    root: &IndexSourceRoot,
+    request: &SearchRequest,
+    need: Need,
+    budget: &Budget,
+    slice: Slice,
+) -> Result<SearchOutcome> {
+    let progress = live::progress(snapshot.connection())?;
+    let plan = Plan::regex(need);
+    let mut search = Search::new(snapshot, root, request, budget, &plan, &[]);
+    search.slice = slice;
+    search.run(progress)
+}
+
+/// The hits for words and literals: as spelled first, then, for a
 /// single one spelled so nowhere, by close spellings and inside longer words.
 pub(crate) fn text(
     snapshot: &ReadSnapshot<'_>,
@@ -65,7 +77,6 @@ pub(crate) fn text(
     words: &[Word],
     literals: &[Literal],
     budget: &Budget,
-    slice: Slice,
 ) -> Result<SearchOutcome> {
     let progress = live::progress(snapshot.connection())?;
     let plan = if progress == Progress::Cold {
@@ -73,11 +84,8 @@ pub(crate) fn text(
     } else {
         Plan::text(snapshot, &request.query, words, literals)?
     };
-    let search = |plan: &Plan| {
-        let mut search = Search::new(snapshot, root, request, budget, plan, literals);
-        search.slice = slice;
-        search.run(progress)
-    };
+    let search =
+        |plan: &Plan| Search::new(snapshot, root, request, budget, plan, literals).run(progress);
     let spelled = plan.as_spelled();
     let outcome = search(spelled.as_ref().unwrap_or(&plan))?;
     // Without close spellings, a word no file may hold is nowhere at all.
