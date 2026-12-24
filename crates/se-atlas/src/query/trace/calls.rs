@@ -364,10 +364,11 @@ impl Code<'_> {
             let choices = reached.defs.len();
             let weak = reached.guess || (!reached.certain && choices > MAX_CHOICES);
             let unknown = sites.all && reached.unknown && sought.free;
-            // The name alone, where it is not even called, says nothing.
-            if (hits.is_empty() && !unknown) || (named && !reached.certain) {
+            if hits.is_empty() && !unknown {
                 continue;
             }
+            // One that is not even called is no more than a possibility.
+            let weak = weak || unknown || (named && !reached.certain);
             let (from, line) = self.caller_at(source, site.at);
             sites.found.push(Use {
                 from,
@@ -378,7 +379,7 @@ impl Code<'_> {
                 kind: kind(site.how),
                 hits,
                 choices,
-                weak: weak || unknown,
+                weak,
             });
         }
         if sites.all && self.sources.expired() {

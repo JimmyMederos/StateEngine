@@ -185,12 +185,17 @@ impl<'a> Lines<'a> {
             } else {
                 " outside tests"
             };
-            let unread = match whole(found) && !more {
-                true => "",
-                false => " (not every file was read)",
+            let missing = match (whole(found), more) {
+                (true, false) => None,
+                (true, true) => Some("not every use was listed"),
+                (false, _) => Some("not every file was read"),
             };
+            let unread = missing.map_or(String::new(), |missing| format!(" ({missing})"));
             out.push_str(&match (self.unsettled, more) {
-                (0, _) => format!("# no uses found{place}{unread}\n"),
+                (0, _) => match missing {
+                    None => format!("# no uses found{place}\n"),
+                    Some(missing) => format!("# cannot tell who uses it{place}: {missing}\n"),
+                },
                 (1, false) => format!("# no certain uses{place}; 1 line may be one{unread}\n"),
                 (lines, more) => {
                     let floor = if more { "+" } else { "" };

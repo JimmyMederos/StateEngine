@@ -7,7 +7,7 @@ use super::{
     defs::only,
     names::renamed_to,
     resolve::Code,
-    site::{How, uses_of},
+    site::uses_of,
     source::Source,
     symbol_ends, understood,
 };
@@ -188,8 +188,7 @@ impl Code<'_> {
     pub(super) fn unjudged(&self, source: &Source, name: &str, sought: &Sought, sites: &mut Sites) {
         let places = uses_of(source, name, self.sources.budget());
         let places = places.filter(|site| could_mean(source.grammar, site, sought));
-        let called = places.filter(|site| site.how != How::Named);
-        sites.found.extend(called.map(|site| {
+        sites.found.extend(places.map(|site| {
             let (from, line) = self.caller_at(source, site.at);
             Use {
                 from,
@@ -203,5 +202,47 @@ impl Code<'_> {
                 weak: true,
             }
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::{
+        fixture::{Repo, TestResult},
+        target::{Resolved, Target, resolve_in},
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn uses_found_after_the_clock_ran_out_are_all_possible() -> TestResult {
+        let repo = Repo::build(&[
+            (
+                "src/save.ts",
+                "export function save(n: number) { return n; }\n",
+            ),
+            (
+                "src/app.ts",
+                "import { save } from './save';\nsave(1);\nconst kept = save;\n",
+            ),
+        ])?;
+        let reader = repo.reader()?;
+        let snapshot = reader.snapshot()?;
+        let wanted = Target::Symbol("save".into());
+        let Resolved::Symbols { symbols, .. } = resolve_in(&snapshot, &wanted)? else {
+            return Err("save must resolve".into());
+        };
+        let (early, late) = (
+            Budget::start(Duration::ZERO),
+            Budget::start(Duration::from_secs(30)),
+        );
+        let lines = |used: &[Used]| -> Vec<(u32, bool)> {
+            used.iter().map(|used| (used.line, used.certain)).collect()
+        };
+        let (found, _) = uses(&snapshot, &repo.root, &symbols, (&late, &late))?;
+        assert_eq!(lines(&found), [(1, true), (2, true), (3, true)]);
+        let (found, _) = uses(&snapshot, &repo.root, &symbols, (&early, &late))?;
+        assert_eq!(lines(&found), [(2, false), (3, false)]);
+        Ok(())
     }
 }
