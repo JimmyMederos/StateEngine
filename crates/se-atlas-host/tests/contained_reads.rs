@@ -86,8 +86,6 @@ fn a_question_that_panics_leaves_the_others_their_answers() -> TestResult {
     ] {
         assert!(shown.contains(part), "{part} is missing:\n{shown}");
     }
-    let log = std::fs::read_to_string(live.state.join("failures.log"))?;
-    assert_eq!(log.lines().count(), 1, "{log}");
     let later = ask(&live, &DenyAllRecords, &["src/odd.rs", "ledger"])?;
     assert!(!later.contains("Atlas failed"), "{later}");
     Ok(())

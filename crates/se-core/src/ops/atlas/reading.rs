@@ -329,7 +329,6 @@ fn code_like(word: &str) -> bool {
     joined || humps > 0 || call || name.contains("::") || path_like(&name)
 }
 
-/// `dir/file`, `file.ext` or either with a line.
 /// Parts of a name joined by one of `marks`: the scope in `s:save`,
 /// `shop/pay` and `notes#open`, or the dash in `get-item`.
 fn joined_by(word: &str, marks: &str) -> bool {
@@ -337,6 +336,7 @@ fn joined_by(word: &str, marks: &str) -> bool {
     let mut parts = name.split(|c| marks.contains(c));
     name.contains(|c| marks.contains(c)) && parts.all(|part| part.starts_with(char::is_alphabetic))
 }
+
 /// Whether `name` is spelled like a file: `lib.rs`, `src/bin/main`.
 pub fn path_like(name: &str) -> bool {
     let path = name.split_once(':').map_or(name, |(path, _)| path);

@@ -156,14 +156,6 @@ fn answer_admitted<R: Snapshot>(
         ));
     }
     if !readable(&summary) {
-        if let se_core::ops::AtlasRead::Ask(input) = request
-            && let Ok(engine) = owner.engine(project, root)
-        {
-            let scanned = engine.contained(&asked::asked(request), || {
-                Ok(ask::scan(&engine, input, &summary).into())
-            })?;
-            return within_budget(request.options(), scanned);
-        }
         return within_budget(request.options(), unavailable(request, summary));
     }
     let engine = owner.engine(project, root)?;
@@ -311,7 +303,7 @@ fn answer(
         ImpactPlan,
     };
     let request = target::settled(engine, request)?;
-    Ok(match &*request {
+    Ok(match &request {
         AtlasRead::Ask(input) => ask::ask(engine, input, records, viewer).into(),
         AtlasRead::Find(input) => {
             let query = input.query()?;
@@ -366,7 +358,6 @@ fn answer(
         }
         .into(),
         AtlasRead::Trace(input) => {
-            // Its ends are known by now: one it refuses is nothing that calls.
             let next = "`se atlas refs NAME` lists the uses of any name; `se atlas NAME` shows what it is.";
             let answer = engine.trace(&input.query()?);
             AtlasTraceOutput {

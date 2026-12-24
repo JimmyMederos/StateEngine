@@ -79,8 +79,6 @@ pub(super) fn scope(
         let current = read.get(at).and_then(Option::as_deref);
         let targets = match (hunks, current) {
             (Some(hunks), Some(current)) => narrowed(path, hunks, current, &outlines, &mut scope)?,
-            // Nothing is left to walk from, and what named it is listed.
-            _ if scope.names.settles(path.as_str()) => Some(Vec::new()),
             _ => None,
         };
         if at < IMPACT_DIFF_PATHS
@@ -145,7 +143,7 @@ fn narrowed(
         uses: None,
         blocks: Vec::new(),
         more_blocks: 0,
-        apart: None,
+        apart: false,
     });
     scope.symbols.extend(listed);
     Ok(Some(targets))

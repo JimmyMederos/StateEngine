@@ -14,20 +14,19 @@ pub(super) fn asked(request: &AtlasRead) -> String {
         AtlasRead::Find(input) => ("find", input.query.as_str().to_owned()),
         AtlasRead::Inspect(input) => ("inspect", target(&input.target)),
         AtlasRead::Refs(input) => ("refs", target(&input.target)),
-        AtlasRead::Impact(input) => {
-            let changes = || format!("--diff {}", input.diff.as_deref().unwrap_or_default());
-            ("impact", input.target.as_ref().map_or_else(changes, target))
-        }
+        AtlasRead::Impact(input) => (
+            "impact",
+            input.target.as_ref().map_or_else(String::new, target),
+        ),
         AtlasRead::Changes(_) => ("changes", String::new()),
         AtlasRead::Outline(input) => ("outline", input.path.as_str().to_owned()),
         AtlasRead::Map(_) => ("map", String::new()),
         AtlasRead::Trace(input) => {
-            let ends = [("from", &input.from), ("to", &input.to)];
-            let ends = ends.into_iter().filter_map(|(word, end)| {
-                let end = target(end.as_deref()?);
-                Some(format!("{word} {end}"))
-            });
-            ("trace", ends.collect::<Vec<_>>().join(" "))
+            let ends = [&input.from, &input.to].into_iter().flatten();
+            (
+                "trace",
+                ends.map(|end| target(end)).collect::<Vec<_>>().join(" to "),
+            )
         }
         AtlasRead::Coverage(_) => ("coverage", String::new()),
     };

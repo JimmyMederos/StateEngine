@@ -346,10 +346,6 @@ pub struct Offered {
     /// The deadline left files unread that are worth a guess. What is said of
     /// the matches does not depend on it.
     pub cut: bool,
-    /// The page ends among the guesses, and the matches that come after them
-    /// were not looked for yet: the page they are on does that. Those counted
-    /// are only the ones that lead.
-    pub matches_later: bool,
 }
 
 /// Why a search read every file in scope.
@@ -378,22 +374,18 @@ impl SearchOutcome {
             || self.files_read_failed > 0
             || self.files_partly_read > 0
             || self.scan_incomplete
-            || (self.omitted_at_least && !self.ideas.matches_later)
+            || self.omitted_at_least
     }
 
     /// Whether [`Self::matches`] may be short of the true count: the search
-    /// stopped early, left out files that hold only some of the words, or has
-    /// shown guesses alone so far.
+    /// stopped early or left out files that hold only some of the words.
     pub fn matches_at_least(&self) -> bool {
-        self.stopped_early()
-            || self.ideas.matches_later
-            || self.files_passed_over > 0
-            || self.files_beyond_best > 0
+        self.stopped_early() || self.files_passed_over > 0 || self.files_beyond_best > 0
     }
 
     /// Whether a later page may hold more than this one.
     pub fn more_pages(&self) -> bool {
-        self.omitted > 0 || self.files_passed_over > 0 || self.ideas.matches_later
+        self.omitted > 0 || self.files_passed_over > 0
     }
 }
 

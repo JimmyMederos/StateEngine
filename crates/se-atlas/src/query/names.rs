@@ -1,30 +1,23 @@
-//! What a diff did to the names its files declare: removed, renamed, moved to
-//! another changed file, or declared differently. Read from the two texts of
-//! each file alone, whatever lines the diff touched, so a rename is seen even
-//! beside an edit that makes the whole file count as changed.
+//! What a diff did to the names its files declare: removed, renamed or moved
+//! to another changed file. Read from the two texts of each file alone,
+//! whatever lines the diff touched, so a rename is seen even beside an edit
+//! that makes the whole file count as changed.
 use super::{
     made::{Judge, settled_symbol},
     outlines::Outlines,
 };
 use crate::index::{
     Result, decode,
-    extract::{
-        Extracted, Grammar, Symbol, SymbolKind, find_words, flags, is_module_source,
-        tokens::split_parts,
-    },
+    extract::{Extracted, Grammar, Symbol, SymbolKind, find_words, flags, is_module_source},
     store::Reader,
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{HashMap, HashSet},
 };
 
 /// Vanished names compared with new ones; past it the answer says so.
 const MAX_GONE: usize = 200;
-/// Lines of a declaration read for its header.
-const HEADER_LINES: usize = 16;
-/// Bytes of a header shown around what changed in it.
-const SHOWN_BYTES: usize = 160;
 /// The least two declarations must share to be one that was renamed.
 const SAME: f64 = 0.5;
 
@@ -41,7 +34,6 @@ pub enum Change {
     Removed,
     Renamed { to: String, path: String, line: u32 },
     Moved { path: String, line: u32 },
-    Redeclared { line: u32, was: String, now: String },
 }
 
 /// One name the base revision declared in `path` and what became of it.
@@ -104,57 +96,11 @@ struct Declared<'a> {
     line: u32,
     /// Its place among the declarations of its container.
     place: usize,
-    header: String,
-    sig: String,
-    sig_hash: i64,
     /// Its own lines, trimmed, with its name and container blanked.
     lines: Vec<String>,
 }
 
-type Id = (Option<String>, String);
-
-/// A changed file the working tree no longer has, and the new one it became.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GoneFile {
-    pub path: String,
-    pub to: Option<String>,
-}
-
-/// The deleted files, each paired with the new file that reads most like it.
-pub fn gone_files(files: &[Texts<'_>]) -> Vec<GoneFile> {
-    let lines = |bytes: &[u8]| -> Vec<u64> {
-        let lines = bytes.split(|byte| *byte == b'\n').map(<[u8]>::trim_ascii);
-        lines
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                let mut hasher = std::hash::DefaultHasher::new();
-                std::hash::Hash::hash(line, &mut hasher);
-                std::hash::Hasher::finish(&hasher)
-            })
-            .collect()
-    };
-    let new: Vec<(&str, Vec<u64>)> = files
-        .iter()
-        .filter(|file| file.base.is_none())
-        .filter_map(|file| Some((file.path, lines(file.current?))))
-        .collect();
-    let gone = files.iter().filter(|file| file.current.is_none());
-    gone.filter_map(|file| {
-        let old = lines(file.base?);
-        let to = new
-            .iter()
-            .map(|(path, new)| (shared(&old, new), *path))
-            .filter(|(alike, _)| *alike >= SAME && !old.is_empty())
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-        Some(GoneFile {
-            path: file.path.to_owned(),
-            to: to.map(|(_, path)| path.to_owned()),
-        })
-    })
-    .collect()
-}
-
-/// The names that vanished or changed between the two sides, in file order,
+/// The names that vanished between the two sides, in file order,
 /// and whether more vanished than were compared.
 /// A name passed to a macro call counts only when the index knows the macro
 /// to declare it: taking `Name` out of `impl_display!(Name)` removes nothing.
@@ -197,7 +143,7 @@ fn changed_among(
         ) else {
             continue;
         };
-        split(base, current, &mut out, &mut gone, &mut fresh);
+        split(base, current, &mut gone, &mut fresh);
     }
     let more = gone.len() > MAX_GONE;
     gone.truncate(MAX_GONE);
@@ -211,55 +157,18 @@ fn changed_among(
     (out.into_iter().map(|(_, delta)| delta).collect(), more)
 }
 
-/// Pair one file's sides: what both declare is compared here, the rest waits
-/// for the other files.
+/// What only one of a file's sides declares; it waits for the other files.
 fn split<'a>(
     base: Vec<Declared<'a>>,
     current: Vec<Declared<'a>>,
-    out: &mut Vec<(u32, NameDelta)>,
     gone: &mut Vec<Declared<'a>>,
     fresh: &mut Vec<Declared<'a>>,
 ) {
-    let mut now: BTreeMap<Id, Vec<Declared<'a>>> = BTreeMap::new();
-    for one in current {
-        let id = (one.container.clone(), one.name.clone());
-        now.entry(id).or_default().push(one);
-    }
-    let mut was: BTreeMap<Id, Vec<Declared<'a>>> = BTreeMap::new();
-    for one in base {
-        let id = (one.container.clone(), one.name.clone());
-        was.entry(id).or_default().push(one);
-    }
-    for (id, before) in was {
-        let Some(after) = now.remove(&id) else {
-            gone.extend(before);
-            continue;
-        };
-        // Several of one name (overloads, platform variants) are the same
-        // while any of them still reads as it did.
-        let ([before], [after]) = (before.as_slice(), after.as_slice()) else {
-            continue;
-        };
-        if let Some((was, now)) = redeclared(before, after) {
-            let line = after.line;
-            out.push((
-                before.line,
-                delta(before, Change::Redeclared { line, was, now }),
-            ));
-        }
-    }
-    fresh.extend(now.into_values().flatten());
-}
-
-fn delta(one: &Declared<'_>, change: Change) -> NameDelta {
-    NameDelta {
-        path: one.path.to_owned(),
-        name: one.name.clone(),
-        kind: one.kind,
-        container: one.container.clone(),
-        private: one.private,
-        change,
-    }
+    let id = |one: &Declared<'_>| (one.container.clone(), one.name.clone());
+    let was: HashSet<_> = base.iter().map(id).collect();
+    let now: HashSet<_> = current.iter().map(id).collect();
+    gone.extend(base.into_iter().filter(|one| !now.contains(&id(one))));
+    fresh.extend(current.into_iter().filter(|one| !was.contains(&id(one))));
 }
 
 /// Give each vanished name the new one it most likely became.
@@ -313,45 +222,36 @@ fn pair(gone: Vec<Declared<'_>>, fresh: Vec<Declared<'_>>, out: &mut Vec<(u32, N
                 line: new.line,
             },
         };
-        out.push((old.line, delta(old, change)));
+        let delta = NameDelta {
+            path: old.path.to_owned(),
+            name: old.name.clone(),
+            kind: old.kind,
+            container: old.container.clone(),
+            private: old.private,
+            change,
+        };
+        out.push((old.line, delta));
     }
 }
 
 /// How alike a vanished and a new declaration are, when that is enough to
-/// call them one: mostly by what they hold, then by name and place.
+/// call them one: by the lines they hold, then by their place.
 fn likeness(old: &Declared<'_>, new: &Declared<'_>) -> Option<f64> {
     if old.family != new.family {
         return None;
     }
     let same_file = old.path == new.path;
-    let same_holder = same_file && old.container == new.container;
-    let name = shared(&parts(&old.name), &parts(&new.name));
-    let one_line = old.lines.len().max(new.lines.len()) <= 1;
-    let (words_old, words_new);
-    let body = if one_line {
-        (words_old, words_new) = (words(&old.lines), words(&new.lines));
-        shared(&words_old, &words_new)
-    } else {
-        shared(&old.lines, &new.lines)
+    let same_place = same_file && old.container == new.container && old.place == new.place;
+    let body = shared(&old.lines, &new.lines);
+    let alike = match old.family {
+        // The same name elsewhere moved there.
+        _ if old.name == new.name => body >= SAME || old.lines.len() <= 1,
+        // An enum value or field has little but its name and its place.
+        Family::Member => same_place,
+        _ => body >= SAME,
     };
-    let bare = |one: &Declared<'_>| words(&one.lines).len() <= 1;
-    let alike = if old.name == new.name {
-        // The same name elsewhere moved there; nothing else is a safe guess.
-        body >= SAME || one_line
-    } else if bare(old) && bare(new) {
-        // An enum value has nothing but its name and its place.
-        same_holder && (old.place == new.place || name >= SAME)
-    } else if one_line {
-        body >= SAME && (name > 0.0 || old.lines == new.lines) && (same_file || name >= SAME)
-    } else {
-        body >= SAME || (name >= SAME && body > 0.2) || (same_holder && name >= SAME)
-    };
-    alike.then_some(
-        body * 0.5
-            + name * 0.3
-            + if same_holder { 0.15 } else { 0.0 }
-            + if same_file { 0.05 } else { 0.0 },
-    )
+    let bonus = |fact: bool| if fact { 0.2 } else { 0.0 };
+    alike.then_some(body + bonus(old.name == new.name) + bonus(same_file) + bonus(same_place))
 }
 
 /// The share of items two lists have in common, counting repeats.
@@ -375,77 +275,12 @@ fn shared<T: std::hash::Hash + Eq>(a: &[T], b: &[T]) -> f64 {
     2.0 * common.count() as f64 / (a.len() + b.len()) as f64
 }
 
-fn parts(name: &str) -> Vec<String> {
-    let parts = split_parts(name).into_iter();
-    parts.map(str::to_lowercase).collect()
-}
-
-fn words(lines: &[String]) -> Vec<&str> {
-    lines
-        .iter()
-        .flat_map(|line| line.split(|c: char| !c.is_alphanumeric() && c != '_'))
-        .filter(|word| !word.is_empty())
-        .collect()
-}
-
-/// A changed header as its users see it: another signature or value, not a
-/// wider visibility, an attribute or a line break.
-fn redeclared(before: &Declared<'_>, after: &Declared<'_>) -> Option<(String, String)> {
-    if before.sig_hash == after.sig_hash {
-        return None;
-    }
-    let pick = |full: bool| match full {
-        true => (before.header.as_str(), after.header.as_str()),
-        false => (before.sig.as_str(), after.sig.as_str()),
-    };
-    let (was, now) = if before.header == after.header {
-        pick(false)
-    } else {
-        pick(true)
-    };
-    let (seen, bare) = (visible(now), visible(was));
-    if was == now || (seen.1 == bare.1 && seen.0 && !bare.0) {
-        return None;
-    }
-    Some(around(was, now))
-}
-
-/// Whether a header starts with a visibility word, and the rest of it.
-fn visible(header: &str) -> (bool, &str) {
-    for word in ["pub", "export default", "export", "public"] {
-        let Some(rest) = header.strip_prefix(word) else {
-            continue;
-        };
-        let rest = match rest.strip_prefix('(') {
-            Some(scope) => scope.split_once(')').map_or(rest, |(_, rest)| rest),
-            None => rest,
-        };
-        if let Some(rest) = rest.strip_prefix(' ') {
-            return (true, rest);
-        }
-    }
-    (false, header)
-}
-
-/// Both headers cut to the part around their first difference.
-fn around(was: &str, now: &str) -> (String, String) {
-    let same = was
-        .char_indices()
-        .zip(now.chars())
-        .find(|((_, a), b)| a != b)
-        .map_or(was.len().min(now.len()), |((at, _), _)| at);
-    let start = if was.len().max(now.len()) <= SHOWN_BYTES {
-        0
-    } else {
-        was.floor_char_boundary(same.saturating_sub(SHOWN_BYTES / 4))
-    };
-    let cut = |text: &str| {
-        let end = text.floor_char_boundary(start.saturating_add(SHOWN_BYTES));
-        let head = if start > 0 { "…" } else { "" };
-        let tail = if end < text.len() { "…" } else { "" };
-        format!("{head}{}{tail}", text.get(start..end).unwrap_or_default())
-    };
-    (cut(was), cut(now))
+/// Whether a header starts with a visibility word.
+fn visible(header: &str) -> bool {
+    ["pub", "export", "public"].iter().any(|word| {
+        let rest = header.strip_prefix(word);
+        rest.is_some_and(|rest| rest.starts_with([' ', '(']))
+    })
 }
 
 /// Every declaration of one side that other code can name, or `None` when the
@@ -480,7 +315,7 @@ fn declared<'a>(
         let first = (symbol.line as usize).saturating_sub(1);
         let last = (symbol.end_line as usize).min(lines.len());
         let own = lines.get(first..last).unwrap_or_default();
-        let header = header(own);
+        let header = own.first().map_or("", |line| line.trim());
         out.push(Declared {
             path,
             name: symbol.name.clone(),
@@ -488,10 +323,7 @@ fn declared<'a>(
             family,
             line: symbol.line,
             place: *place,
-            private: container.is_none() && private(path, &text, symbol, &header),
-            header,
-            sig: symbol.sig.clone(),
-            sig_hash: symbol.sig_hash,
+            private: container.is_none() && private(path, &text, symbol, header),
             lines: masked(own, &symbol.name, container.as_deref()),
             container,
         });
@@ -514,7 +346,7 @@ fn private(path: &str, text: &str, symbol: &Symbol, header: &str) -> bool {
             | SymbolKind::Interface
             | SymbolKind::Class
     );
-    if !free || visible(header).0 {
+    if !free || visible(header) {
         return false;
     }
     match Grammar::detect(path) {
@@ -557,23 +389,6 @@ fn in_tests(symbols: &[Symbol], symbol: &Symbol) -> bool {
         at = one.parent.and_then(|parent| symbols.get(parent));
     }
     false
-}
-
-/// A declaration up to where its body opens, on one line.
-fn header(lines: &[&str]) -> String {
-    let mut out = String::new();
-    for line in lines.iter().take(HEADER_LINES) {
-        let line = line.trim();
-        let end = line.find('{').map_or(line, |at| &line[..at]).trim_end();
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(end);
-        if end.len() < line.len() || line.ends_with([';', ':']) || line.ends_with("=>") {
-            break;
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The non-empty lines of a declaration without the names a rename changes.
@@ -672,27 +487,9 @@ mod tests {
         assert_eq!(deltas(path, BASE, &BASE[..cut]), expected);
         let swapped = format!("{}pub fn unrelated() {{\n    loop {{}}\n}}\n", &BASE[..cut]);
         assert_eq!(deltas(path, BASE, &swapped), expected);
-    }
-
-    #[test]
-    fn a_new_signature_or_value_shows_both_and_a_wider_visibility_is_neither() {
-        let path = "src/a.rs";
-        let edited = BASE.replace("text: &str) -> u32", "text: &str, max: usize) -> u32");
-        let expected = Change::Redeclared {
-            line: 8,
-            was: "pub fn count(text: &str) -> u32".into(),
-            now: "pub fn count(text: &str, max: usize) -> u32".into(),
-        };
-        assert_eq!(deltas(path, BASE, &edited), [("count".into(), expected)]);
-        let value = deltas(path, BASE, &BASE.replace("= 25", "= 50"));
-        assert!(
-            matches!(&value[..], [(name, Change::Redeclared { now, .. })] if name == "LIMIT" && now.contains("50")),
-            "{value:?}"
-        );
-        let private = BASE.replace("pub fn count", "fn count");
-        assert_eq!(deltas(path, &private, BASE), []);
-        assert_eq!(deltas(path, BASE, &private).len(), 1);
-        assert_eq!(deltas(path, BASE, &BASE.replace("len()", "chars()")), []);
+        for edit in [("text: &str)", "text: &str, max: usize)"), ("= 25", "= 50")] {
+            assert_eq!(deltas(path, BASE, &BASE.replace(edit.0, edit.1)), []);
+        }
     }
 
     #[test]
@@ -708,20 +505,15 @@ mod tests {
             let units = text.encode_utf16().flat_map(u16::to_le_bytes);
             [0xff, 0xfe].into_iter().chain(units).collect()
         };
-        let (base, current) = (wide(BASE), wide(&BASE.replace("= 25", "= 50")));
+        let (base, current) = (wide(BASE), wide(&BASE.replace("LIMIT", "MOST")));
         let file = Texts {
             path: "src/a.rs",
             base: Some(&base),
             current: Some(&current),
         };
         let found = names_of(&[file]);
-        let [NameDelta { change, .. }] = &found[..] else {
-            panic!("{found:?}");
-        };
-        assert!(
-            matches!(change, Change::Redeclared { was, .. } if was.contains("LIMIT: usize = 25")),
-            "{change:?}"
-        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].change, renamed("MOST", "src/a.rs", 1));
     }
 
     #[test]

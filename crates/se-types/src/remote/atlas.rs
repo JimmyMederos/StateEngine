@@ -110,30 +110,6 @@ pub enum RemoteAtlasKind {
     Coverage,
 }
 
-impl std::fmt::Display for RemoteAtlasKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Find => "find",
-            Self::Inspect => "inspect",
-            Self::Refs => "refs",
-            Self::Impact => "impact",
-            Self::Outline => "outline",
-            Self::Map => "map",
-            Self::Changes => "changes",
-            Self::Trace => "trace",
-            Self::Coverage => "coverage",
-        })
-    }
-}
-
-impl RemoteAtlasKind {
-    /// Kinds a paired host may be too old to read. It cannot say so: a host
-    /// drops the connection of a request it cannot decode.
-    pub fn may_be_unknown(self) -> bool {
-        matches!(self, Self::Trace | Self::Coverage)
-    }
-}
-
 fn diff_flag<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {

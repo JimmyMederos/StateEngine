@@ -10,10 +10,9 @@
 //! comment, signature, text and code ([`score`]).
 //!
 //! These hits are guesses and say so: they are [`MatchKind::Idea`] and list
-//! the words each one matched. Lines and names that hold the query exactly as
-//! written still come first, and the plain word matches follow the guesses.
+//! the words each one matched. Lines that hold the query as written still come
+//! first.
 mod files;
-mod order;
 mod parts;
 mod score;
 mod words;
@@ -27,10 +26,10 @@ use crate::index::{
 };
 use crate::query::made::{Judge, settled};
 use crate::search::{
-    Budget, Hit, HitField, HitSource, KindFilter, MAX_LIMIT, MatchKind, PageEnd, Scope,
+    Budget, Hit, HitField, HitSource, KindFilter, MAX_LIMIT, MatchKind, PageEnd, QueryMode, Scope,
     SearchOutcome, SearchRequest, Slice,
     live::{self, Progress},
-    query::{Literal, Word},
+    query::{Literal, Word, regex_need},
     rank, run,
 };
 use files::{Allowance, Choice, Chosen, Term};
@@ -46,7 +45,7 @@ use words::Kinship;
 /// Whether a search may answer with definitions that fit a description.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Ideas {
-    /// Only for a query of several plain words, after the exact matches.
+    /// Only for a query of several plain words, after the lines that hold it.
     #[default]
     Auto,
     /// Nothing else, whatever the query.
@@ -57,25 +56,20 @@ pub enum Ideas {
 
 /// Definitions offered for one description.
 const MAX_IDEAS: usize = 40;
-/// Definitions kept until the code of a test has been looked for among them.
-const KEPT: usize = 3 * MAX_IDEAS;
-/// Exact lines shown before the guesses; a definition named exactly always is.
+/// Lines that hold the query as written shown before the guesses.
 const LEADING_LINES: usize = 3;
-/// Matches among which the exact ones are looked for: the same for every
-/// page, however far down the list it is.
-const LEADING_HITS: usize = MAX_LIMIT;
 const MAX_WORKERS: usize = 8;
 /// Files one worker is worth starting for.
 const FILES_PER_WORKER: usize = 8;
-/// The share of the deadline guesses may spend when exact matches are looked
-/// for too, so a slow disk never costs those.
+/// The share of the deadline guesses may spend when lines are looked for too,
+/// so a slow disk never costs those.
 const DEADLINE_SHARE: f64 = 0.6;
 /// The share of a description, by how telling its words are, that a
 /// definition must speak of to be offered at all.
 const LEAST_COVERED: f64 = 0.3;
 
-/// A text search: matches of the words, and definitions that fit them when
-/// the query reads as a description.
+/// A text search: matches of the words or, when the query reads as a
+/// description, the lines that hold it as written and definitions that fit.
 pub(crate) fn text(
     snapshot: &ReadSnapshot<'_>,
     root: &IndexSourceRoot,
@@ -84,95 +78,56 @@ pub(crate) fn text(
     literals: &[Literal],
     budget: &Budget,
 ) -> Result<SearchOutcome> {
-    let ideas = if describes(request) {
+    let auto = request.ideas == Ideas::Auto;
+    // An index still being built has few definitions to offer.
+    let ideas = if describes(request)
+        && !(auto && live::progress(snapshot.connection())? != Progress::Built)
+    {
         words::ideas(&request.query)
     } else {
         Vec::new()
     };
-    let enough = match request.ideas {
-        Ideas::Auto => 2,
-        Ideas::Only | Ideas::Off => 1,
-    };
-    if ideas.len() < enough {
-        let page = request.slice();
-        return run::text(snapshot, root, request, words, literals, budget, page);
+    if ideas.len() < if auto { 2 } else { 1 } {
+        return run::text(snapshot, root, request, words, literals, budget);
     }
+    let share = if auto { DEADLINE_SHARE } else { 1.0 };
+    let share = Budget::start(request.deadline.mul_f64(share));
     let mut looked = SearchOutcome::default();
-    if request.ideas == Ideas::Only {
-        let guesses = guess(snapshot, root, request, &ideas, budget, &mut looked)?;
-        // The words themselves were not looked for.
-        looked.omitted_at_least = true;
-        return Ok(merge(request, guesses, looked, 0));
-    }
-    let share = Budget::start(request.deadline.mul_f64(DEADLINE_SHARE));
     let guesses = guess(snapshot, root, request, &ideas, &share, &mut looked)?;
-    // Every page is cut from the same list, so a later page never repeats or
-    // skips a hit of an earlier one: what leads, the guesses, the other
-    // matches as an ordinary search ranks them.
-    let list = |limit: usize| Slice {
-        offset: 0,
-        limit,
-        max_bytes: usize::MAX,
+    let lines = if auto && request.kind == KindFilter::All {
+        let mut lines = as_written(snapshot, root, request, budget)?;
+        lines.files_read += looked.files_read;
+        lines.ideas.cut = looked.deadline_reached;
+        lines
+    } else {
+        // No line was looked for.
+        looked.omitted_at_least = true;
+        looked
     };
-    let all = list(request.slice().reach().max(LEADING_HITS));
-    let find = |request: &SearchRequest, list: Slice| {
-        run::text(snapshot, root, request, words, literals, budget, list)
-    };
-    let query = (request.query.as_str(), ideas.as_slice());
-    let Some(paths) = leading_files(snapshot, root, query, request, budget)? else {
-        let mut matched = find(request, all)?;
-        matched.ideas.cut = looked.deadline_reached;
-        return Ok(merge(request, guesses, matched, LEADING_HITS));
-    };
-    let mut lead = SearchOutcome::default();
-    if !paths.is_empty() {
-        let mut narrow = request.clone();
-        narrow.in_paths = paths;
-        lead = find(&narrow, list(LEADING_HITS))?;
-    }
-    let leading = lead.hits.len();
-    // The other matches are most of the work, so they are looked for once the
-    // guesses run out.
-    if first(request, &lead.hits, &guesses, leading) > request.slice().reach() {
-        lead.files_read += looked.files_read;
-        lead.ideas.cut = looked.deadline_reached;
-        lead.ideas.matches_later = true;
-        return Ok(merge(request, guesses, lead, leading));
-    }
-    let mut matched = find(request, all)?;
-    matched.ideas.cut = looked.deadline_reached;
-    // What leads is among the matches, and already counted there.
-    let listed: HashSet<(&str, u32)> = places(&matched.hits).collect();
-    let unlisted = places(&lead.hits).filter(|place| !listed.contains(place));
-    matched.omitted = matched.omitted.saturating_sub(unlisted.count());
-    matched.hits.splice(0..0, lead.hits);
-    Ok(merge(request, guesses, matched, leading))
+    Ok(merge(request, guesses, lines))
 }
 
-/// The files to look in for what leads the guesses: those holding the query as
-/// written, and those the index has not caught up with. `None` when they are
-/// too many or not known, so that only a search of every file tells.
-fn leading_files(
+/// The lines that hold the whole query, but for its case and what stands
+/// between its words. They are ranked from the first one on, so every page is
+/// cut from the same list.
+fn as_written(
     snapshot: &ReadSnapshot<'_>,
     root: &IndexSourceRoot,
-    query: (&str, &[words::Idea]),
     request: &SearchRequest,
     budget: &Budget,
-) -> Result<Option<Vec<String>>> {
-    if request.unsettled || live::progress(snapshot.connection())? != Progress::Built {
-        return Ok(None);
-    }
-    let scope = Scope::new(request);
-    let mut paths = order::holding_whole(snapshot, root, query, &scope, budget)?;
-    if let Some(paths) = &mut paths {
-        let changed = request.changed.iter().filter(|path| scope.may_admit(path));
-        paths.extend(changed.cloned());
-    }
-    Ok(paths)
-}
-
-fn places(hits: &[Hit]) -> impl Iterator<Item = (&str, u32)> {
-    hits.iter().map(|hit| (hit.path.as_str(), hit.line))
+) -> Result<SearchOutcome> {
+    let words = request.query.split(|c: char| !c.is_alphanumeric());
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    let mut whole = request.clone();
+    whole.mode = QueryMode::Regex;
+    whole.query = format!("(?i){}", words.join("[[:punct:][:blank:]]*"));
+    let slice = Slice {
+        offset: 0,
+        limit: request.slice().reach().max(MAX_LIMIT),
+        max_bytes: usize::MAX,
+    };
+    let need = regex_need(&whole.query)?;
+    run::regex(snapshot, root, &whole, need, budget, slice)
 }
 
 /// Whether the query may be a description: plain words, with no more
@@ -193,46 +148,22 @@ fn describes(request: &SearchRequest) -> bool {
     request.ideas == Ideas::Only || (tokens.clone().count() >= 2 && tokens.all(plain))
 }
 
-/// Whether each of `hits` leads the guesses: among the first `leading`, those
-/// that hold the whole query, but only a few of them lines.
-fn leads(request: &SearchRequest, hits: &[Hit], leading: usize) -> Vec<bool> {
-    let whole = squash(&request.query);
-    let mut lines = 0usize;
-    let first = hits.iter().take(leading).map(|hit| {
-        let exact = hit.terms_matched == hit.terms && squash(&hit.text).contains(&whole);
-        let line = exact && hit.field != HitField::Symbol;
-        lines += usize::from(line);
-        exact && (!line || lines <= LEADING_LINES)
-    });
-    first.collect()
-}
-
-/// How many places come before the other matches.
-fn first(request: &SearchRequest, hits: &[Hit], guesses: &[Hit], leading: usize) -> usize {
-    let leads = leads(request, hits, leading);
-    let lead = places(hits).zip(leads).filter(|(_, leads)| *leads);
-    let seen: HashSet<_> = lead
-        .map(|(place, _)| place)
-        .chain(places(guesses))
-        .collect();
-    seen.len()
-}
-
-/// The page of what leads, then the guesses, then the other matches.
-/// `outcome` holds the matches from the first one on, and counts them all.
-fn merge(
-    request: &SearchRequest,
-    guesses: Vec<Hit>,
-    mut outcome: SearchOutcome,
-    leading: usize,
-) -> SearchOutcome {
-    let mut leads = leads(request, &outcome.hits, leading).into_iter();
-    let (lead, rest): (Vec<Hit>, Vec<Hit>) = outcome
-        .hits
-        .drain(..)
-        .partition(|_| leads.next().unwrap_or(false));
+/// The page of a few lines, then the guesses, then the other lines. `outcome`
+/// holds the lines from the first one on, and counts them all.
+fn merge(request: &SearchRequest, guesses: Vec<Hit>, mut outcome: SearchOutcome) -> SearchOutcome {
+    let mut lines = std::mem::take(&mut outcome.hits);
+    // A line that declares what fits is that definition.
+    for line in &mut lines {
+        let here = |guess: &&Hit| guess.line == line.line && guess.path == line.path;
+        if let Some(guess) = guesses.iter().find(here) {
+            line.field = guess.field;
+            line.symbol_kind = guess.symbol_kind;
+            line.text.clone_from(&guess.text);
+        }
+    }
+    let rest = lines.split_off(lines.len().min(LEADING_LINES));
     let mut seen = HashSet::new();
-    let ranked: Vec<Hit> = lead
+    let ranked: Vec<Hit> = lines
         .into_iter()
         .chain(guesses)
         .chain(rest)
@@ -240,9 +171,6 @@ fn merge(
         .collect();
     let guessed = |hit: &&Hit| hit.match_kind == MatchKind::Idea;
     outcome.ideas.count = ranked.iter().filter(guessed).count();
-    if !ranked.is_empty() {
-        outcome.guesses.clear();
-    }
     let (total, slice) = (ranked.len(), request.slice());
     let (hits, end) = rank::page(ranked, slice);
     outcome.omitted += total.saturating_sub(slice.offset.saturating_add(hits.len()));
@@ -251,17 +179,8 @@ fn merge(
         end => end,
     };
     outcome.hits = hits;
-    outcome.omitted_at_least |= outcome.ideas.matches_later || outcome.stopped_early();
+    outcome.omitted_at_least |= outcome.stopped_early();
     outcome
-}
-
-/// Letters and digits alone, lowercase: `Delete session` and
-/// `delete_session` are the same.
-fn squash(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 /// One file with the definitions to weigh in it.
@@ -304,8 +223,6 @@ struct Task<'a> {
 /// A definition that fits, and how well.
 struct Guess {
     score: f64,
-    /// A test, which the description did not ask for.
-    test: bool,
     hit: Hit,
 }
 
@@ -355,8 +272,6 @@ fn guess(
     // Each worker kept as many of its own, so these are the best of all,
     // whichever worker had which file.
     keep_best(&mut guesses);
-    order::code_before_tests(snapshot, &mut guesses)?;
-    guesses.truncate(MAX_IDEAS);
     Ok(guesses.into_iter().map(|guess| guess.hit).collect())
 }
 
@@ -368,7 +283,7 @@ fn keep_best(guesses: &mut Vec<Guess>) {
             .then_with(|| a.hit.path.cmp(&b.hit.path))
             .then(a.hit.line.cmp(&b.hit.line))
     });
-    guesses.truncate(KEPT);
+    guesses.truncate(MAX_IDEAS);
 }
 
 fn meanings(terms: &[Term]) -> Meanings {
@@ -603,8 +518,7 @@ impl Task<'_> {
         let page = Page::read(path, text, &self.meanings, dictionary);
         let standing = Standing::of(path);
         for definition in &definitions(&work.rows, work.file.headings) {
-            let (shares, least) = (&self.shares, LEAST_COVERED);
-            if !page.may_cover(definition, shares, least, &self.meanings, dictionary)
+            if !page.may_cover(definition, &self.shares, LEAST_COVERED, dictionary)
                 || !page.holds(definition)
             {
                 continue;
@@ -624,7 +538,6 @@ impl Task<'_> {
             let words = self.words(&fit, dictionary);
             guesses.push(Guess {
                 score: fit.score,
-                test: fit.test,
                 hit: Hit {
                     path: path.to_owned(),
                     line: definition.line,

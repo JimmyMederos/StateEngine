@@ -13,15 +13,13 @@ use std::collections::{HashMap, HashSet};
 /// repositories, 97 in 100 had theirs among these; half as many files again
 /// held one more.
 const MAX_FILES: usize = 200;
+/// Close spellings taken for a word the index does not hold.
+const TYPO_WORDS: usize = 3;
 /// Source bytes read for one description.
 const MAX_BYTES: u64 = 8 << 20;
 /// A file larger than this, mostly generated, is read only with the bytes
 /// the others leave.
 const LARGE: u64 = 512 << 10;
-/// Close spellings taken for a word the index does not hold.
-const TYPO_WORDS: usize = 3;
-/// A stem this short says little about the word it was cut from.
-const SHORT_STEM: usize = 3;
 
 /// A word of the description as the index knows it.
 #[derive(Clone, Debug)]
@@ -29,8 +27,6 @@ pub(super) struct Term {
     pub word: String,
     /// How telling the word is: its inverse document frequency.
     pub idf: f64,
-    /// How much it counts beside the other words, see [`Idea::worth`].
-    pub worth: f64,
     /// Every stem that may stand for it, with how much it counts: its
     /// kinship, and at most 1 for a word commoner than the one asked for.
     pub stems: Vec<(String, Kinship, f64)>,
@@ -101,7 +97,7 @@ const RARITY: f64 = 0.7;
 fn weight(kinship: Kinship) -> f64 {
     match kinship {
         Kinship::Own => 1.0,
-        Kinship::Same | Kinship::Remedy => 0.3,
+        Kinship::Same => 0.3,
         Kinship::Close => 0.05,
     }
 }
@@ -143,7 +139,7 @@ pub(super) fn choose(
             }
         }
         for (at, tf) in tf {
-            scores[at] += term.worth * term.idf.powf(RARITY) * tf / (K + tf);
+            scores[at] += term.idf.powf(RARITY) * tf / (K + tf);
         }
         terms.push(term);
     }
@@ -251,25 +247,15 @@ impl Counts<'_, '_> {
         if self.cut {
             return Ok(None);
         }
-        // `sesion` is no form of `ses`: a word the index lacks, cut down to a
-        // few letters, is as likely a slip.
-        let slip = first.len() <= SHORT_STEM
-            && idea.word.len() >= first.len() + SHORT_STEM
-            && fuzzy::live_token_id(self.snapshot, &idea.word)?.is_none();
-        if own == 0 || slip {
+        if own == 0 {
             for close in fuzzy::resolve(self.snapshot, &idea.word)?
                 .matches
                 .into_iter()
                 .filter(|found| found.text.bytes().all(|b| b.is_ascii_alphanumeric()))
                 .take(TYPO_WORDS)
             {
-                let stem = super::words::stem(&close.text);
-                if !stems.iter().any(|(known, _)| *known == stem) {
-                    stems.push((stem, Kinship::Same));
-                }
+                stems.push((super::words::stem(&close.text), Kinship::Same));
             }
-        }
-        if own == 0 {
             let mut rarest = None;
             for (stem, _) in stems.iter().skip(1) {
                 let df = self.of(stem)?.len();
@@ -299,7 +285,6 @@ impl Counts<'_, '_> {
         Ok(Some(Term {
             word: idea.word.clone(),
             idf,
-            worth: idea.worth,
             stems: kept,
         }))
     }

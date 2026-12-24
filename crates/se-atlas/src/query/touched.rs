@@ -333,7 +333,7 @@ fn classify(grammar: Grammar, text: &str) -> Vec<Line> {
 /// Whether a line, as written and masked, starts an import that stays private
 /// to its file. A C `#include` and a Rust `pub use` reach the files that use
 /// this one.
-pub(super) fn imports(grammar: Grammar, raw: &str, bare: &str) -> bool {
+fn imports(grammar: Grammar, raw: &str, bare: &str) -> bool {
     let words: &[&str] = match grammar.base() {
         Grammar::Listed(spec) => return generic::imports::is_import(spec, raw, bare),
         Grammar::Rust => &["use "],

@@ -4,16 +4,14 @@
 use crate::service::Root;
 use se_atlas::{errors::AtlasResult, query::Resolved};
 use se_core::ops::{AtlasRead, Missing, Reading, path_like, read};
-use se_types::{Detail, SeError, code::*, details, terminal};
-use std::{borrow::Cow, collections::BTreeSet};
+use se_types::code::*;
+use std::collections::BTreeSet;
 
 /// Files or places listed when a target stands for several, unless the call
 /// says otherwise.
 pub(super) const LISTED: usize = 20;
 /// Files looked into for a name that more places define than are listed.
 const SEARCHED: usize = 200;
-/// Most of a target or path repeated in a refusal.
-const SHOWN: usize = 160;
 
 /// What a typed target turned out to be.
 pub(super) enum Meant {
@@ -35,7 +33,6 @@ pub(super) enum Meant {
     /// The file it was said to be in has no such name; other files do.
     Elsewhere {
         name: String,
-        file: String,
         found: Resolved,
     },
     /// A file Atlas never opens, under the spelling that is refused.
@@ -57,39 +54,6 @@ impl Unknown {
             missing: Missing { name, file, close },
             path: false,
         }
-    }
-
-    fn refusal(self, engine: &Root) -> SeError {
-        let Missing { name, file, close } = self.missing;
-        let near = match close.as_slice() {
-            [] => String::new(),
-            close => format!("Close names: {}. ", close.join(", ")),
-        };
-        let name = shown(&name);
-        if !self.path {
-            let next_step = format!("{near}`se atlas \"{name}\"` searches the files for it.");
-            let place = file.map_or_else(|| "here".into(), |file| format!("in {}", shown(&file)));
-            return SeError::new(Detail::AtlasSymbolUnknown(details::AtlasSymbolUnknown {
-                symbol: name,
-                place,
-                close,
-                next_step,
-            }));
-        }
-        let (place, next_step) = if engine.has_file(&name).unwrap_or(false) {
-            let next = "Open it directly; `se atlas coverage` says what is left out and why.";
-            ("in the index, though it is on disk", next.into())
-        } else {
-            let file = name.rsplit(['/', '\\']).next().unwrap_or(&name);
-            let next = format!("{near}`se atlas {file}` looks for it in every folder.");
-            ("here", next)
-        };
-        SeError::new(Detail::AtlasPathUnknown(details::AtlasPathUnknown {
-            path: name,
-            place: place.into(),
-            close,
-            next_step,
-        }))
     }
 }
 
@@ -175,7 +139,6 @@ fn within(
     match engine.resolve(&auto(name)?)? {
         found @ Resolved::Symbols { .. } => Ok(Meant::Elsewhere {
             name: name.to_owned(),
-            file: file.unwrap_or_else(|| path.to_owned()),
             found,
         }),
         Resolved::NotFound { suggestions } => {
@@ -275,56 +238,38 @@ pub(super) fn relative(engine: &Root, text: &str) -> String {
         .to_owned()
 }
 
-/// `request` with each target spelled as the index knows it, or why none
-/// could be. What an unfinished index lacks is left to the query, which says
-/// what is still missing.
-pub(super) fn settled<'a>(
-    engine: &Root,
-    request: &'a AtlasRead,
-) -> AtlasResult<Cow<'a, AtlasRead>> {
-    let mut request = Cow::Borrowed(request);
-    let read = |target: &AtlasTarget| settle(engine, target);
-    match &*request {
-        AtlasRead::Inspect(input) => {
-            if let Some(target) = read(&input.target)? {
-                let mut input = input.clone();
-                input.target = target;
-                request = Cow::Owned(AtlasRead::Inspect(input));
+/// `request` with each typed target spelled as the index knows it. One that
+/// stands for nothing, or for several things, is left to the query to refuse.
+pub(super) fn settled(engine: &Root, request: &AtlasRead) -> AtlasResult<AtlasRead> {
+    let mut request = request.clone();
+    let settle = |target: &mut AtlasTarget| -> AtlasResult<()> {
+        let AtlasTarget::Auto(text) = target else {
+            return Ok(());
+        };
+        match meant(engine, text.as_str(), 1)? {
+            Meant::Known { target, .. } => *text = QueryText::new(target)?,
+            // Only one file declares it, so a wrong file is no matter.
+            Meant::Elsewhere { name, found } if home(&found).is_some() => {
+                *text = QueryText::new(name)?;
             }
+            _ => {}
         }
-        AtlasRead::Refs(input) => {
-            if let Some(target) = read(&input.target)? {
-                let mut input = input.clone();
-                input.target = target;
-                request = Cow::Owned(AtlasRead::Refs(input));
-            }
-        }
-        AtlasRead::Impact(input) => {
-            if let Some(target) = input.target.as_ref().map(read).transpose()?.flatten() {
-                let mut input = input.clone();
-                input.target = Some(target);
-                request = Cow::Owned(AtlasRead::Impact(input));
-            }
-        }
+        Ok(())
+    };
+    match &mut request {
+        AtlasRead::Inspect(input) => settle(&mut input.target)?,
+        AtlasRead::Refs(input) => settle(&mut input.target)?,
+        AtlasRead::Impact(input) => input.target.iter_mut().try_for_each(settle)?,
         AtlasRead::Trace(input) => {
-            let end = |end: &Option<Box<AtlasTarget>>| {
-                let read = end.as_deref().map(read).transpose();
-                read.map(|read| read.flatten().map(Box::new))
-            };
-            let (from, to) = (end(&input.from)?, end(&input.to)?);
-            if from.is_some() || to.is_some() {
-                let mut input = input.clone();
-                input.from = from.or(input.from);
-                input.to = to.or(input.to);
-                request = Cow::Owned(AtlasRead::Trace(input));
-            }
+            let ends = input.from.iter_mut().chain(&mut input.to);
+            ends.map(Box::as_mut).try_for_each(settle)?;
         }
         AtlasRead::Outline(input) => {
-            let path = outlined(engine, input.path.as_str())?;
-            if path != input.path.as_str() {
-                let mut input = input.clone();
+            if let Meant::Known { found, .. } | Meant::Elsewhere { found, .. } =
+                meant(engine, input.path.as_str(), 1)?
+                && let Some(path) = home(&found)
+            {
                 input.path = QueryText::new(path)?;
-                request = Cow::Owned(AtlasRead::Outline(input));
             }
         }
         AtlasRead::Ask(_)
@@ -336,185 +281,18 @@ pub(super) fn settled<'a>(
     Ok(request)
 }
 
-/// The better spelling of one target, `None` to take it as it is.
-fn settle(engine: &Root, target: &AtlasTarget) -> AtlasResult<Option<AtlasTarget>> {
-    Ok(match target {
-        AtlasTarget::Auto(text) => one(engine, text.as_str())?
-            .map(|target| auto(&target))
-            .transpose()?,
-        AtlasTarget::File(path) => file(engine, path, None)?.map(AtlasTarget::File),
-        AtlasTarget::Symbol(SymbolSelector::At { path, position }) => file(engine, path, None)?
-            .map(|path| {
-                AtlasTarget::Symbol(SymbolSelector::At {
-                    path,
-                    position: *position,
-                })
-            }),
-        AtlasTarget::Symbol(SymbolSelector::Name {
-            name,
-            path,
-            container,
-            kind,
-            line,
-        }) => {
-            let found = match path {
-                Some(path) => file(engine, path, Some(name.as_str()))?,
-                None => None,
-            };
-            let better = found.is_some().then(|| {
-                AtlasTarget::Symbol(SymbolSelector::Name {
-                    name: name.clone(),
-                    path: found.clone(),
-                    container: container.clone(),
-                    kind: *kind,
-                    line: *line,
-                })
-            });
-            let resolved = engine.resolve(better.as_ref().unwrap_or(target))?;
-            if matches!(resolved, Resolved::NotFound { .. })
-                && engine.summary()?.negative_complete()
-            {
-                let place = found.as_ref().or(path.as_ref()).map(|path| path.as_str());
-                let container = container.as_ref().map(|container| container.as_str());
-                return Err(undeclared(engine, name.as_str(), container, place)?);
-            }
-            better
+/// The one file that `found` is, or that holds every definition of it.
+fn home(found: &Resolved) -> Option<&str> {
+    match found {
+        Resolved::File(file) => Some(&file.path),
+        Resolved::Symbols {
+            symbols,
+            capped: false,
+        } => {
+            let first = symbols.first()?.file.path.as_str();
+            let same = symbols.iter().all(|symbol| symbol.file.path == first);
+            same.then_some(first)
         }
-        AtlasTarget::Symbol(SymbolSelector::Id(_)) => None,
-    })
-}
-
-/// The refusal of a tagged `name` that its file, or the index, does not have.
-fn undeclared(
-    engine: &Root,
-    name: &str,
-    container: Option<&str>,
-    file: Option<&str>,
-) -> AtlasResult<SeError> {
-    let name = container.map_or_else(|| name.to_owned(), |scope| format!("{scope}::{name}"));
-    let close = match (engine.resolve(&auto(&name)?)?, file) {
-        (found @ Resolved::Symbols { .. }, Some(file)) => {
-            return Ok(elsewhere(&name, file, &found));
-        }
-        (Resolved::NotFound { suggestions }, _) => suggestions,
-        _ => Vec::new(),
-    };
-    Ok(Unknown::name(&name, file.map(str::to_owned), close).refusal(engine))
-}
-
-/// The file a tagged target means by the end of its path: with a `name`, the
-/// one that declares it.
-fn file(
-    engine: &Root,
-    path: &RelativePath,
-    name: Option<&str>,
-) -> AtlasResult<Option<RelativePath>> {
-    let whole = AtlasTarget::File(path.clone());
-    if !matches!(engine.resolve(&whole)?, Resolved::NotFound { .. }) {
-        return Ok(None);
+        Resolved::Symbols { .. } | Resolved::Refused { .. } | Resolved::NotFound { .. } => None,
     }
-    if let Some(name) = name
-        && let [home] = homes(engine, path.as_str(), name)?.as_slice()
-    {
-        return Ok(Some(RelativePath::new(home.as_str())?));
-    }
-    one(engine, path.as_str())?
-        .map(RelativePath::new)
-        .transpose()
-}
-
-/// The one thing `text` means, else the refusal that says what it could be.
-fn one(engine: &Root, text: &str) -> AtlasResult<Option<String>> {
-    match meant(engine, text, LISTED)? {
-        // The query itself refuses a private file, in one line.
-        Meant::Known { target, .. } | Meant::Private(target) => Ok(Some(target)),
-        Meant::Files { paths, more } => Err(several(text, "more than one file", paths, more)),
-        Meant::Folder { paths, more } => Err(several(text, "a folder", paths, more)),
-        Meant::Elsewhere { name, file, found } => match only(&found) {
-            true => Ok(Some(name)),
-            false => Err(elsewhere(&name, &file, &found)),
-        },
-        Meant::Unknown(_) if !engine.summary()?.negative_complete() => Ok(None),
-        Meant::Unknown(unknown) => Err(unknown.refusal(engine)),
-    }
-}
-
-/// The file `text` is, ends or names something in.
-fn outlined(engine: &Root, text: &str) -> AtlasResult<String> {
-    let Some(target) = one(engine, text)? else {
-        return Ok(relative(engine, text));
-    };
-    let symbols = match engine.resolve(&auto(&target)?)? {
-        Resolved::File(file) => return Ok(file.path),
-        Resolved::Symbols { symbols, .. } => symbols,
-        Resolved::Refused { .. } | Resolved::NotFound { .. } => return Ok(target),
-    };
-    let files: BTreeSet<String> = symbols.into_iter().map(|symbol| symbol.file.path).collect();
-    let more = files.len() > LISTED;
-    let mut files: Vec<String> = files.into_iter().take(LISTED).collect();
-    match (files.pop(), files.is_empty()) {
-        (Some(file), true) => Ok(file),
-        (last, _) => {
-            files.extend(last);
-            Err(several(text, "defined in more than one file", files, more))
-        }
-    }
-}
-
-/// Whether one file holds every definition found.
-fn only(found: &Resolved) -> bool {
-    let Resolved::Symbols {
-        symbols,
-        capped: false,
-    } = found
-    else {
-        return false;
-    };
-    let mut files = symbols.iter().map(|symbol| &symbol.file.path);
-    let first = files.next();
-    first.is_some() && files.all(|file| Some(file) == first)
-}
-
-fn several(asked: &str, what: &str, files: Vec<String>, more: bool) -> SeError {
-    let and_more = if more { " and more" } else { "" };
-    let next_step = format!("Ask for one of them: {}{and_more}.", files.join(", "));
-    SeError::new(Detail::AtlasPathAmbiguous(details::AtlasPathAmbiguous {
-        path: shown(asked),
-        what: what.into(),
-        files,
-        next_step,
-    }))
-}
-
-fn elsewhere(name: &str, file: &str, found: &Resolved) -> SeError {
-    let (symbols, capped) = match found {
-        Resolved::Symbols { symbols, capped } => (symbols.as_slice(), *capped),
-        Resolved::File(_) | Resolved::Refused { .. } | Resolved::NotFound { .. } => {
-            (&[][..], false)
-        }
-    };
-    let places = symbols.iter().take(LISTED);
-    let places: Vec<String> = places
-        .map(|symbol| format!("{}:{}", symbol.file.path, symbol.line))
-        .collect();
-    let more = if capped || symbols.len() > LISTED {
-        " and more"
-    } else {
-        ""
-    };
-    let next_step = format!(
-        "It is defined at {}{more}; ask for one of them.",
-        places.join(", ")
-    );
-    SeError::new(Detail::AtlasSymbolUnknown(details::AtlasSymbolUnknown {
-        symbol: shown(name),
-        place: format!("in {}", shown(file)),
-        close: places,
-        next_step,
-    }))
-}
-
-/// `text` as a refusal repeats it: on one line, and no longer than a name is.
-fn shown(text: &str) -> String {
-    terminal::preview_line(text, SHOWN, "…")
 }
