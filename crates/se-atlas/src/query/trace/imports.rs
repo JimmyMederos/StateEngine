@@ -2,7 +2,12 @@
 //! says which file every module spelling reaches; Rust and Python statements
 //! are read again from the source for the exact name each binds, which the
 //! index keeps only as "something from there".
-use super::{defs::script, modules::inline_depth, source::Source, text::pieces};
+use super::{
+    defs::script,
+    modules::inline_depth,
+    source::Source,
+    text::{close_of, pieces, trim_back, word_before, word_end},
+};
 use crate::index::{
     Result,
     extract::{
@@ -103,6 +108,7 @@ impl Imports {
             Grammar::Rust => out.rust(source, &edges),
             Grammar::Python => out.python(source),
             grammar if script(grammar) => out.script(source, &edges),
+            Grammar::Zig => out.zig(source),
             Grammar::C | Grammar::Cpp => out.globs.extend(edges.iter().filter_map(|e| e.file)),
             _ => out.packages(&edges),
         }
@@ -290,6 +296,29 @@ impl Imports {
             if spec.wildcard {
                 self.export_globs.extend(edge.file);
             }
+        }
+    }
+
+    /// `const a = @import("a.zig");`, or one name of it: `@import(..).b`.
+    fn zig(&mut self, source: &Source) {
+        let text = source.masked();
+        for (at, call) in text.match_indices("@import(") {
+            let from = at + call.len();
+            let head = text.get(..trim_back(text, at)).unwrap_or("");
+            let (Some(close), Some(left)) = (close_of(text, from - 1), head.strip_suffix('='))
+            else {
+                continue;
+            };
+            let (local, _) = word_before(text, trim_back(text, left.len()));
+            let rest = text.get(close + 1..).unwrap_or("");
+            let item = rest.strip_prefix('.').unwrap_or("");
+            let item = item.get(..word_end(item, 0)).unwrap_or("");
+            let file = self.module(source.written(from, close).trim().trim_matches('"'));
+            let bound = file.map_or(Bound::Outside, |file| match item {
+                "" => Bound::Module { file },
+                item => Bound::named(file, item),
+            });
+            self.bind(local, bound);
         }
     }
 

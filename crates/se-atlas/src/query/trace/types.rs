@@ -285,7 +285,8 @@ impl Code<'_> {
         let member = text
             .get(..before)
             .is_some_and(|head| head.ends_with('.') && !head.ends_with(".."));
-        if !member && script(source.grammar) && matches!(name, "require" | "import") {
+        let loads = script(source.grammar) || source.grammar == Grammar::Zig;
+        if !member && loads && matches!(name, "require" | "import") {
             return self.loaded(source.id, source.written(open + 1, close));
         }
         if member && listed(SAME, name) {
@@ -575,7 +576,18 @@ impl Code<'_> {
                 return Ok(Value::Module(module));
             }
         }
-        Ok(Value::Unknown)
+        // `Type.name()`, with no import where both share a package.
+        let shared = matches!(
+            source.grammar,
+            Grammar::Java | Grammar::Kotlin | Grammar::CSharp
+        );
+        let typed = shared && name.starts_with(char::is_uppercase);
+        Ok(
+            match typed && !self.types_named(name, source.id)?.is_empty() {
+                true => Value::of(name, source.id),
+                false => Value::Unknown,
+            },
+        )
     }
 
     /// The type of a constant or static `name` declared in `file`.

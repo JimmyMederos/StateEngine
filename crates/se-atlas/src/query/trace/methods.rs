@@ -233,7 +233,8 @@ impl Code<'_> {
     fn likely(&mut self, source: &Source, name: &str, count: Option<usize>) -> Result<Reached> {
         let named = self.defs.named(name)?;
         let far = only(&named, |def| {
-            def.owner.is_some()
+            // A Zig file is itself a type, its functions the methods.
+            (def.owner.is_some() || def.grammar == Grammar::Zig)
                 && same_family(&def.path, &source.path)
                 && !def.associated()
                 && count.is_none_or(|count| def.accepts(count, false))

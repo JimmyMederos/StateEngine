@@ -232,7 +232,7 @@ fn form(grammar: Grammar, text: &str, at: usize) -> Option<Form> {
     let before = trim_back(text, at);
     let head = text.get(..before)?;
     if head.ends_with("::") {
-        return Some(Form::Path);
+        return Some(path_form(grammar, text, before - 2));
     }
     if head.ends_with("->") && matches!(grammar, Grammar::C | Grammar::Cpp) {
         return Some(Form::Member {
@@ -250,6 +250,22 @@ fn form(grammar: Grammar, text: &str, at: usize) -> Option<Form> {
         });
     }
     (!head.ends_with('@') || grammar == Grammar::Python).then_some(Form::Bare)
+}
+
+/// What stands before the `::` at `cut`: a module or type; nothing, as in
+/// Kotlin's `::name`; or a value whose method Java and Kotlin hand on.
+fn path_form(grammar: Grammar, text: &str, cut: usize) -> Form {
+    let receiver_end = trim_back(text, cut);
+    let (word, _) = word_before(text, receiver_end);
+    let last = byte_before(text, receiver_end);
+    let value = word.starts_with(char::is_lowercase) || last == b')';
+    if value && matches!(grammar, Grammar::Java | Grammar::Kotlin) {
+        return Form::Member { receiver_end };
+    }
+    match word.is_empty() && last != b'>' && grammar != Grammar::Rust {
+        true => Form::Bare,
+        false => Form::Path,
+    }
 }
 
 /// `<Name` opening a component.
@@ -377,6 +393,8 @@ fn handed_on(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
         };
         let (word, word_at) = word_before(text, cut);
         if word.is_empty() {
+            // `::name` in Kotlin and C++.
+            start = if head.ends_with("::") { cut } else { start };
             break;
         }
         start = word_at;
