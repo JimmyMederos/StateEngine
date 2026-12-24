@@ -376,15 +376,15 @@ fn refs_phase_ordering_and_hyphenated_crate_matching() -> TestResult {
     else {
         return Err("Dispatch must resolve".into());
     };
-    assert_eq!(p1.imported_candidates, 3);
+    assert_eq!(p1.imported_candidates, 2);
     assert_eq!(p1.files_read, MAX_SCAN_FILES);
     assert_eq!(p1.next_cursor, Some(MAX_SCAN_FILES));
     assert_eq!(p1.groups[0].path, "z/importer.js");
     assert_eq!(p1.groups[0].accuracy, RefAccuracy::ImportedFile);
+    // Beside the definition, but nothing in it imports the name.
     assert_eq!(p1.groups[1].path, "lib/sibling.js");
-    assert_eq!(p1.groups[1].accuracy, RefAccuracy::ImportedFile);
     assert!(
-        p1.groups[2..]
+        p1.groups[1..]
             .iter()
             .all(|g| g.accuracy == RefAccuracy::NameOnly)
     );

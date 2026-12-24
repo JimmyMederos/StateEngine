@@ -8,7 +8,7 @@ use super::{
 };
 use crate::index::{
     Result, decode,
-    extract::{Extracted, Grammar, Symbol, SymbolKind, find_words, flags, is_module_source},
+    extract::{Extracted, Grammar, Symbol, SymbolKind, find_words, flags, is_module_source, lex},
     store::Reader,
 };
 use std::{
@@ -46,6 +46,9 @@ pub struct NameDelta {
     pub container: Option<String>,
     /// Its header lets no code outside its own module name it.
     pub private: bool,
+    /// The name others import it by where that is not its own, and that its
+    /// file gives nothing by any more: `size` in `export { area as size }`.
+    pub alias: Option<String>,
     pub change: Change,
 }
 
@@ -93,6 +96,7 @@ struct Declared<'a> {
     family: Family,
     container: Option<String>,
     private: bool,
+    alias: Option<String>,
     line: u32,
     /// Its place among the declarations of its container.
     place: usize,
@@ -137,12 +141,24 @@ fn changed_among(
             None => Some(Vec::new()),
         };
         // A side that cannot be outlined whole says nothing about its names.
-        let (Some(base), Some(current)) = (
+        let (Some(mut base), Some(current)) = (
             side(file.base, &outlines.base),
             side(file.current, &outlines.current),
         ) else {
             continue;
         };
+        if base.iter().any(|one| one.alias.is_some()) {
+            let now = file.current.and_then(decode::text).unwrap_or_default();
+            let (open, default) = (exports(&now), gives_default(file.path, &now));
+            // Whatever it is now, what others import by that name is still there.
+            base.retain(|one| !default || one.name != "default" || one.alias.is_none());
+            for one in &mut base {
+                one.alias.take_if(|alias| match alias.as_str() {
+                    "default" => default,
+                    alias => open.iter().any(|line| says(line, alias)),
+                });
+            }
+        }
         split(base, current, &mut gone, &mut fresh);
     }
     let more = gone.len() > MAX_GONE;
@@ -228,6 +244,7 @@ fn pair(gone: Vec<Declared<'_>>, fresh: Vec<Declared<'_>>, out: &mut Vec<(u32, N
             kind: old.kind,
             container: old.container.clone(),
             private: old.private,
+            alias: old.alias.clone(),
             change,
         };
         out.push((old.line, delta));
@@ -298,6 +315,13 @@ fn declared<'a>(
     let text = decode::text(bytes)?;
     let lines: Vec<&str> = text.lines().collect();
     let symbols = &extracted.symbols;
+    let js = matches!(
+        Grammar::detect(path).base(),
+        Grammar::JavaScript | Grammar::TypeScript
+    );
+    let exports = if js { exports(&text) } else { Vec::new() };
+    let renames = exports.iter().filter(|line| line.contains(" as "));
+    let renames: Vec<&str> = renames.copied().collect();
     let mut places: HashMap<Option<usize>, usize> = HashMap::new();
     let mut out = Vec::new();
     for symbol in symbols {
@@ -323,7 +347,11 @@ fn declared<'a>(
             family,
             line: symbol.line,
             place: *place,
-            private: container.is_none() && private(path, &text, symbol, header),
+            private: container.is_none() && private(path, (&text, &exports), symbol, header),
+            alias: match container {
+                None if js => alias(&renames, symbol),
+                _ => None,
+            },
             lines: masked(own, &symbol.name, container.as_deref()),
             container,
         });
@@ -331,10 +359,60 @@ fn declared<'a>(
     Some(out)
 }
 
+fn says(line: &str, name: &str) -> bool {
+    !find_words(line, name, true).is_empty()
+}
+
+/// The lines of a JavaScript file that say what it exports: each `export` or
+/// `exports` down to where the list or call it opens is closed, without the
+/// body of a function or type.
+fn exports(text: &str) -> Vec<&str> {
+    const BODY: [&str; 4] = ["function", "class", "interface", "enum"];
+    let (mut out, mut open) = (Vec::new(), 0);
+    for line in text.lines() {
+        if open == 0 && !line.contains("export") {
+            continue;
+        }
+        out.push(line);
+        let body = line.contains("=>") || BODY.iter().any(|word| says(line, word));
+        let ends = open == 0 && body || line.starts_with(['}', ')', ']']);
+        open += line.matches(['{', '(', '[']).count();
+        open = open.saturating_sub(line.matches(['}', ')', ']']).count());
+        open = if ends { 0 } else { open };
+    }
+    out
+}
+
+/// The name others import `symbol` by, where its file gives it another in one
+/// of `renames`.
+fn alias(renames: &[&str], symbol: &Symbol) -> Option<String> {
+    if symbol.default_export || symbol.name == "default" {
+        return Some("default".to_owned());
+    }
+    renames.iter().find_map(|line| {
+        let mut spots = find_words(line, &symbol.name, true).into_iter();
+        spots.find_map(|(_, end)| {
+            let after = line.get(end..)?.trim_start().strip_prefix("as ")?;
+            let mut words = after.split([' ', ',', '}']);
+            words.find(|word| !word.is_empty()).map(str::to_owned)
+        })
+    })
+}
+
+/// Whether a JavaScript file exports a default, in any spelling.
+fn gives_default(path: &str, text: &str) -> bool {
+    let code = lex::mask_for(Grammar::detect(path), text);
+    let parts: Vec<&str> = code.split("default").map(str::trim).collect();
+    parts.windows(2).any(|pair| {
+        let listed = [" as", "{", ","].iter().any(|end| pair[0].ends_with(end));
+        pair[0].ends_with("export") || listed && pair[1].starts_with([',', '}'])
+    })
+}
+
 /// Whether a declaration that stands on its own is closed to other modules:
 /// in Rust without `pub`, in a JavaScript module without an `export` of it.
 /// Where a language does not say so on the declaration, it is open.
-fn private(path: &str, text: &str, symbol: &Symbol, header: &str) -> bool {
+fn private(path: &str, (text, exports): (&str, &[&str]), symbol: &Symbol, header: &str) -> bool {
     let free = matches!(
         symbol.kind,
         SymbolKind::Function
@@ -352,12 +430,9 @@ fn private(path: &str, text: &str, symbol: &Symbol, header: &str) -> bool {
     match Grammar::detect(path) {
         Grammar::Rust => true,
         Grammar::JavaScript | Grammar::TypeScript if !path.ends_with(".d.ts") => {
-            let exports = |line: &str| line.contains("export");
-            text.lines()
-                .any(|line| exports(line) || line.starts_with("import "))
-                && !text
-                    .lines()
-                    .any(|line| exports(line) && !find_words(line, &symbol.name, true).is_empty())
+            let module = |line: &str| line.starts_with("import ");
+            (!exports.is_empty() || text.lines().any(module))
+                && !exports.iter().any(|line| says(line, &symbol.name))
         }
         _ => false,
     }
@@ -514,6 +589,40 @@ mod tests {
         let found = names_of(&[file]);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].change, renamed("MOST", "src/a.rs", 1));
+    }
+
+    /// `area` goes out by a list, `pull` only helps it.
+    #[test]
+    fn a_name_in_an_export_list_of_several_lines_is_open_to_other_files() {
+        let own = "function area(d) {\n  return pull(d)\n}\nfunction pull(d) {\n  return d\n}\n";
+        for (exports, alias) in [
+            ("export { area }", None),
+            ("export {\n  area,\n}", None),
+            ("export type {\r\n  area\r\n}", None),
+            ("export {\n  exportAll,\n  area as size,\n}", Some("size")),
+            ("export {\n  area as default,\n}", Some("default")),
+            ("module.exports = {\n  size: { wide: 1 },\n  area,\n}", None),
+            ("module.exports = { wide: 1,\n  area }", None),
+            ("export const classes = {\n  area,\n}", None),
+            ("export default connect(\n  size,\n)(area)", None),
+        ] {
+            let after = "export const go = ({\n  a,\n}) => {\n  pull(a)\n}\n";
+            let base = format!("{own}{exports}\n{after}");
+            let file = Texts {
+                path: "ts/shape.ts",
+                base: Some(base.as_bytes()),
+                current: Some(b"export const other = 1\n"),
+            };
+            let found = names_of(&[file]);
+            let one = |name: &str| found.iter().find(|delta| delta.name == name);
+            assert_eq!(
+                one("pull").map(|delta| delta.private),
+                Some(true),
+                "{exports}"
+            );
+            let area = one("area").map(|delta| (delta.private, delta.alias.as_deref()));
+            assert_eq!(area, Some((false, alias)), "{exports}");
+        }
     }
 
     #[test]

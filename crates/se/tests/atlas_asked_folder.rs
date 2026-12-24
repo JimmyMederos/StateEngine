@@ -179,3 +179,35 @@ fn a_question_is_about_the_checkout_it_is_asked_from() -> Case<()> {
     })?;
     Ok(())
 }
+
+/// A project may be one folder of a repository. Its worktrees hold the whole
+/// repository, which nobody registered: they are never answered for in
+/// silence.
+#[test]
+fn a_worktree_around_a_project_in_a_subfolder_is_told_apart() -> Case<()> {
+    let (root, _host, _scratch) = scratch("inside")?;
+    let whole = root.join("whole");
+    fs::create_dir_all(whole.join("part/src"))?;
+    fs::write(whole.join("part/src/lib.rs"), "pub fn shared() {}\n")?;
+    git(&whole, &["init", "-q", "-b", "main"])?;
+    git(&whole, &["add", "-A"])?;
+    git(&whole, &["commit", "-q", "-m", "one"])?;
+    let part = whole.join("part");
+    let made = se(&root, &part).args(["init", "--name", "part"]).output()?;
+    assert!(made.status.success(), "{made:?}");
+    until("src/lib.rs", || command(&root, &part, &[], "shared"))?;
+
+    git(&whole, &["worktree", "add", "-q", "-b", "side", "../side"])?;
+    let side = root.join("side/part");
+    fs::write(side.join("src/new.rs"), "pub fn only_in_side() {}\n")?;
+    for folder in [root.join("side"), side.clone(), side.join("src")] {
+        let answer = command(&root, &folder, &[], "only_in_side")?;
+        let (part, at) = (part.display(), folder.display());
+        let first = format!("[this answer is about {part}; {at} is not in this index, so");
+        assert!(answer.starts_with(&first), "{answer}");
+        assert!(!answer.contains("new.rs"), "{answer}");
+        let refused = guest(&root, &folder, "shared")?;
+        assert!(refused.contains("a registered project"), "{refused}");
+    }
+    Ok(())
+}

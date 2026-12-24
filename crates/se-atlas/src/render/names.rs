@@ -11,6 +11,8 @@ use std::fmt::Write as _;
 const NAME_BYTES: usize = 96;
 /// Lines shown with their code under one name, and under one file there.
 const ROWS: usize = 60;
+/// Files named that still import a gone one.
+const IMPORTERS: usize = 8;
 /// The least room worth starting another name in.
 const LEAST: usize = 160;
 /// Bytes kept to say what did not fit.
@@ -70,8 +72,8 @@ fn unfinished(name: &&ChangedName) -> bool {
 }
 
 /// Names with nothing left over, by what happened to them and in which file.
-fn finished(done: &[&ChangedName]) -> Vec<(&'static str, Vec<String>)> {
-    let mut kinds: Vec<(&'static str, Vec<String>)> = Vec::new();
+fn finished(done: &[&ChangedName]) -> Vec<(String, Vec<String>)> {
+    let mut kinds: Vec<(String, Vec<String>)> = Vec::new();
     for file in done.chunk_by(|a, b| a.path == b.path && end(a) == end(b)) {
         let Some(first) = file.first() else { continue };
         let names: Vec<String> = file.iter().map(|name| outcome(name)).collect();
@@ -84,12 +86,31 @@ fn finished(done: &[&ChangedName]) -> Vec<(&'static str, Vec<String>)> {
     kinds
 }
 
-fn end(name: &ChangedName) -> &'static str {
-    match name.change {
-        NameChange::Renamed { .. } => "renamed, no uses of the old name left",
-        NameChange::Removed => "removed, no uses left",
-        NameChange::Moved { .. } => "moved, every import follows",
+fn end(name: &ChangedName) -> String {
+    let (what, rest) = match name.change {
+        NameChange::Renamed { .. } => ("renamed", "no uses of the old name left"),
+        NameChange::Removed => ("removed", "no uses found"),
+        NameChange::Moved { .. } if name.others.lines > 0 => {
+            ("moved", "not every import could be judged")
+        }
+        NameChange::Moved { .. } => ("moved", "every import found follows"),
+    };
+    match importers(name) {
+        Some(files) => format!("{what}, but {files}"),
+        None => format!("{what}, {rest}"),
     }
+}
+
+/// The files that still import the old one.
+fn importers(name: &ChangedName) -> Option<String> {
+    let files = name.importers.iter().map(path_name).take(IMPORTERS);
+    let more = if name.importers.len() > IMPORTERS {
+        " and more"
+    } else {
+        ""
+    };
+    let files = files.collect::<Vec<_>>().join(", ");
+    (!files.is_empty()).then(|| format!("the old file is still imported by {files}{more}"))
 }
 
 /// `old`, with what it became and what else is called the same.
@@ -126,7 +147,8 @@ fn title(name: &ChangedName) -> String {
 /// even its heading fits.
 fn block(name: &ChangedName, room: usize) -> Option<String> {
     let mut out = heading(name);
-    let note = unlisted(name).map_or_else(String::new, |text| format!("  [{text}]\n"));
+    let notes = [unlisted(name), importers(name)].into_iter().flatten();
+    let note: String = notes.map(|text| format!("  [{text}]\n")).collect();
     let unread = if name.complete {
         ""
     } else {
@@ -203,7 +225,11 @@ fn heading(name: &ChangedName) -> String {
 fn unlisted(name: &ChangedName) -> Option<String> {
     let UseTotal { lines, files } = name.others;
     let said = count(lines.into(), files.into(), false);
-    (lines > 0).then(|| format!("{said} use another {}", short(&name.name)))
+    let what = match name.change {
+        NameChange::Moved { .. } => "may still take the old",
+        NameChange::Renamed { .. } | NameChange::Removed => "use another",
+    };
+    (lines > 0).then(|| format!("{said} {what} {}", short(&name.name)))
 }
 
 fn use_row(one: &NameUse) -> Row<'_> {

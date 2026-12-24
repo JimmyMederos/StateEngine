@@ -12,7 +12,7 @@ use crate::index::{
 use crate::query::{
     SymbolRef,
     blocks::package_of,
-    leftovers::{declares, module_of},
+    leftovers::{declares, module_of, old::OldImports},
 };
 use std::{
     cell::RefCell,
@@ -54,14 +54,15 @@ impl Supply {
         &mut self,
         snapshot: &ReadSnapshot<'_>,
         name: &str,
-        (home, path): (i64, &str),
+        (home, path): (Option<i64>, &str),
         deadline: Instant,
     ) -> Result<bool> {
-        self.homes.insert(home);
         self.modules.extend(module_of(path).map(str::to_owned));
         let package = package_of(snapshot, path)?;
         let package = package.rsplit('/').next().unwrap_or_default();
         self.packages.insert(package.to_owned());
+        let Some(home) = home else { return Ok(true) };
+        self.homes.insert(home);
         self.pass_on(snapshot, name, home, path, deadline)
     }
 
@@ -107,6 +108,7 @@ impl Supply {
 pub(super) struct Sources<'a> {
     snapshot: &'a ReadSnapshot<'a>,
     root: &'a IndexSourceRoot,
+    old: &'a OldImports,
     name: &'a str,
     lost: Supply,
     others: Supply,
@@ -135,7 +137,7 @@ impl Leads {
     }
 }
 
-/// One import of the file being read.
+/// One import of the file being read, or `require` in it.
 struct Way {
     spelling: String,
     spec: ReexportSpec,
@@ -170,17 +172,18 @@ impl<'a> Sources<'a> {
     pub(super) fn read(
         (snapshot, root): (&'a ReadSnapshot<'a>, &'a IndexSourceRoot),
         name: &'a str,
-        home: (i64, &str),
+        old: &'a OldImports,
         others: &[&SymbolRef],
         holders: HashSet<i64>,
         deadline: Instant,
     ) -> Result<Option<Self>> {
         let (mut lost, mut all) = (Supply::default(), Supply::default());
+        let home = (old.home, old.path.as_str());
         if others.len() > MAX_RIVALS || !lost.follow(snapshot, name, home, deadline)? {
             return Ok(None);
         }
         for one in others {
-            let file = (one.file.id, one.file.path.as_str());
+            let file = (Some(one.file.id), one.file.path.as_str());
             if !all.follow(snapshot, name, file, deadline)? {
                 return Ok(None);
             }
@@ -204,6 +207,7 @@ impl<'a> Sources<'a> {
         Ok(Some(Self {
             snapshot,
             root,
+            old,
             name,
             lost,
             others: all,
@@ -237,10 +241,11 @@ impl<'a> Sources<'a> {
             return Ok(None);
         }
         let mut select = self.snapshot.connection().prepare_cached(
-            "SELECT spelling, target_file, reexport, reexport_names FROM imp
-             WHERE file=?1 AND kind=?2",
+            "SELECT spelling, target_file, reexport, reexport_names, kind=?3 FROM imp
+             WHERE file=?1 AND kind IN (?2, ?3)",
         )?;
-        let mut rows = select.query(rusqlite::params![id, ImportKind::Import as i64])?;
+        let (import, call) = (ImportKind::Import as i64, ImportKind::Dynamic as i64);
+        let mut rows = select.query([id, import, call])?;
         let mut ways = Vec::new();
         while let Some(row) = rows.next()? {
             let spelling: String = row.get(0)?;
@@ -254,7 +259,12 @@ impl<'a> Sources<'a> {
                 outside: target.is_none() && !own,
                 spelling,
             };
+            if row.get(4)? && required(text, &way.spelling, self.name) {
+                let name = self.name.to_owned();
+                way.spec.import_aliases.push((name.clone(), name));
+            }
             way.leads = match target {
+                _ if self.old.meant(id, &way.spelling) => Leads::Lost,
                 Some(target) => self.leads(target)?,
                 None if way.outside && way.names(self.name) => self.by_package(&way.spelling),
                 None => Leads::Unknown,
@@ -539,6 +549,19 @@ impl Reach<'_> {
                 || after.starts_with(':') && !after.starts_with("::")
         })
     }
+}
+
+/// Whether `text` takes `name` out of what it requires as `spelling`. The
+/// index keeps no names of `const { name } = require("./x")`.
+fn required(text: &str, spelling: &str, name: &str) -> bool {
+    text.match_indices(spelling).any(|(at, _)| {
+        let before = text.get(..at).unwrap_or_default();
+        let (left, call) = before.rsplit_once('=').unwrap_or_default();
+        let list = left.trim_end().strip_suffix('}');
+        let list = list.and_then(|left| left.rsplit('{').next());
+        list.is_some_and(|list| !find_words(list, name, true).is_empty())
+            && !call.contains(['\n', ';'])
+    })
 }
 
 /// What imports that agree say; those that do not agree say nothing.

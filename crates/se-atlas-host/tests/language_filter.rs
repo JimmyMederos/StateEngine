@@ -2,7 +2,10 @@
 //! refuses a name no file could carry instead of answering "no matches".
 mod support;
 
-use se_types::code::{AtlasText, HitTarget, Language, SearchKind};
+use se_types::{
+    StopReason,
+    code::{AtlasText, HitTarget, Language, SearchKind},
+};
 use support::*;
 
 #[test]
@@ -28,7 +31,16 @@ fn any_language_filters_by_its_name_and_a_misspelt_one_is_refused() -> TestResul
         for name in names {
             query.scope.languages.push(Language::parse(name)?);
         }
-        let results = present(live.root()?.find(&query, &DenyAllRecords)?.data)?;
+        // A busy machine may cut a search short, which is then asked again.
+        let results = wait_until(SETTLE_TIMEOUT, "a whole search", || {
+            let found = present(live.root()?.find(&query, &DenyAllRecords)?.data)?;
+            let stop = found
+                .page
+                .window()
+                .fields()
+                .map(|window| window.stop_reason);
+            Ok((stop != Some(StopReason::Deadline)).then_some(found))
+        })?;
         let mut paths: Vec<String> = results
             .page
             .items()

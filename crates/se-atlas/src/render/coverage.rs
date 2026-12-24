@@ -73,12 +73,14 @@ fn percent(found: &RepoCoverage) -> String {
 }
 
 fn count(group: &CoverageGroup, gap: bool) -> String {
-    match group.files {
+    let named = group.names.len() as u64 + group.more;
+    let files = match group.why {
+        CoverageGap::LeftOver => named,
+        _ => group.files,
+    };
+    match files {
         0 if gap => "files unknown".to_owned(),
-        0 => format!(
-            "{}, nothing more to index",
-            grouped(group.names.len() as u64 + group.more)
-        ),
+        0 => format!("{}, nothing more to index", grouped(named)),
         1 => "1 file".to_owned(),
         files => format!("{} files", grouped(files)),
     }
@@ -119,6 +121,7 @@ fn grouped(number: u64) -> String {
 fn heading(why: CoverageGap) -> &'static str {
     match why {
         CoverageGap::NotIndexed => "not in the index yet",
+        CoverageGap::LeftOver => "in the index, but no longer belongs here",
         CoverageGap::Cut => "indexed in part",
         CoverageGap::LongWords => "indexed except inside very long unbroken text",
         CoverageGap::Private => "private, never opened",
@@ -201,6 +204,12 @@ mod tests {
         };
         found.groups = vec![
             CoverageGroup {
+                why: CoverageGap::LeftOver,
+                files: 0,
+                names: vec![name("gen/table.rs", None, None)],
+                more: 0,
+            },
+            CoverageGroup {
                 why: CoverageGap::Cut,
                 files: 1,
                 names: vec![name("dump.sql", Some(40 << 20), Some(32 << 20))],
@@ -224,6 +233,8 @@ mod tests {
         assert_eq!(
             text,
             "Indexed 1,000 of 1,002 files in full (99.8%), counted against a fresh walk and Git's own list\n\
+             # in the index, but no longer belongs here · 1 file\n\
+             gen/table.rs\n\
              # indexed in part · 1 file\n\
              dump.sql (first 32.0 MiB of 40.0 MiB indexed)\n\
              # private, never opened · 1 file\n\

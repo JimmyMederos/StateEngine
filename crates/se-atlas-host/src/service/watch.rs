@@ -365,7 +365,6 @@ impl Thread<'_> {
             return false;
         }
         if as_file == Reported::Tracked {
-            self.ignores.clear();
             self.shared.send(Msg::Tracked);
             return false;
         }

@@ -381,6 +381,29 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_that_is_gone_names_the_one_to_call() -> Result<()> {
+        for old in [
+            "find", "inspect", "refs", "impact", "changes", "map", "outline",
+        ] {
+            let name = format!("stateengine_atlas_{old}");
+            let Err(refused) = decode_tool(&name, json!({"query":"a_b"})) else {
+                return Err(SeError::invalid("test", "a refusal"));
+            };
+            let said = refused.to_string();
+            assert!(
+                said.contains("`stateengine_atlas` with a `query`"),
+                "{said}"
+            );
+            assert!(
+                crate::ops::mcp_tools()?
+                    .iter()
+                    .all(|tool| tool.name != name)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn the_words_of_the_diff_command_ask_for_its_report() -> Result<()> {
         for (query, base) in [
             ("impact --diff", "HEAD"),

@@ -5,7 +5,7 @@ use se_atlas::{
     index::extract::SymbolKind,
     query::{
         Answer, Target,
-        leftovers::leftovers,
+        leftovers::{OldImports, leftovers},
         names::{Change, NameDelta},
         refs::refs,
     },
@@ -38,10 +38,13 @@ fn a_renamed_function_still_called_after_a_minus_sign_is_a_leftover() -> TestRes
         kind: SymbolKind::Function,
         container: None,
         private: false,
+        alias: None,
         change: Change::Removed,
     };
     let soon = Instant::now() + Duration::from_secs(20);
-    let found = leftovers(&repo.reader()?, &repo.root, &delta, soon)?;
+    let reader = repo.reader()?;
+    let old = &mut OldImports::default();
+    let found = leftovers(&reader, &repo.root, &delta, old, soon)?;
     assert!(
         found.code.lines == 1 || !found.complete,
         "said there is nothing left: {found:?}"

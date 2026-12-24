@@ -15,7 +15,7 @@ use se_atlas::{
         SymbolRef,
         blocks::{Home, homes},
         cochange::{Companions, companions},
-        leftovers::{Leftovers, leftovers},
+        leftovers::{Leftovers, OldImports, leftovers},
         names::{NameDelta, Texts, changed_names},
         outlines::Outlines,
     },
@@ -89,8 +89,13 @@ impl Root {
     }
 
     /// What still says a name the diff took from its file, by `deadline`.
-    pub(crate) fn leftovers(&self, delta: &NameDelta, deadline: Instant) -> Result<Leftovers> {
-        self.read_leftovers(|reader, source| leftovers(reader, source, delta, deadline))
+    pub(crate) fn leftovers(
+        &self,
+        delta: &NameDelta,
+        old: &mut OldImports,
+        deadline: Instant,
+    ) -> Result<Leftovers> {
+        self.read_leftovers(|reader, source| leftovers(reader, source, delta, old, deadline))
     }
 
     /// Which of `symbols` each block that reopens a type belongs to.

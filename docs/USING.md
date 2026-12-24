@@ -221,9 +221,10 @@ a text file is searched, also when it is generated, minified or in UTF-16 or an 
 and links, are found by their path; a link is never followed. An untracked folder is left
 out when a tool wrote it (`node_modules`, a Python environment, a folder with a
 `CACHEDIR.TAG`), and `.atlasignore` leaves out whatever you list in it, tracked or not.
-Private files such as `.env` and keys are never opened. `se atlas coverage` counts the
-project again, sets the index against that count and against Git's own list, and names
-each file that is not indexed in full with the reason:
+Private files such as `.env`, `.pgpass`, `*.tfvars` and keys are never opened. `se atlas
+coverage` counts the project again, sets the index against that count and against Git's own
+list, and names each file that is not indexed in full with the reason, and each file that
+is still in the index but no longer belongs there:
 
 ```
 Indexed 2,394 of 2,396 files in full (99.9%), counted against a fresh walk and Git's own list
@@ -233,7 +234,8 @@ data/dump.sql (first 32.0 MiB of 40.1 MiB indexed)
 .env
 ```
 
-It says 100% only when nothing is missing and nothing kept that from being checked.
+It says 100% only when nothing is missing, nothing is left over and nothing kept that from
+being checked.
 
 Declarations, callers and imports are read in every common language, and in one Atlas has
 no rules for by the shape of its code. A name with a scope answers to both spellings, such

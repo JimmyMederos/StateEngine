@@ -211,7 +211,17 @@ pub fn decode_tool(name: &str, arguments: serde_json::Value) -> Result<AnyOp> {
     let meta = CATALOGUE
         .iter()
         .find(|meta| matches!(meta.mcp,McpExposure::Tool {name:registered,..} if registered==name))
-        .ok_or_else(|| SeError::invalid("tool", "an exposed registered StateEngine tool name"))?;
+        .ok_or_else(|| match name.strip_prefix("stateengine_atlas_") {
+            // Each command was a tool of its own once, and agents remember it.
+            Some(_) => SeError::invalid(
+                "tool",
+                "`stateengine_atlas` with a `query`, the one Atlas tool",
+            )
+            .advise(
+                "Call `stateengine_atlas` with the name, path, text or question as its `query`.",
+            ),
+            None => SeError::invalid("tool", "an exposed registered StateEngine tool name"),
+        })?;
     match decode_registered(meta, arguments)? {
         AnyOp::AtlasAsk(input) => input.routed(),
         operation => Ok(operation),

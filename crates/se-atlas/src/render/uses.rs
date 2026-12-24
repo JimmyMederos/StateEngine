@@ -331,10 +331,10 @@ fn further(
         0 if floor.is_empty() => None,
         0 => Some(format!("more files may depend on it ({ask})")),
         1 => Some(format!(
-            "1{floor} more file depends on it or tests it through others ({ask})"
+            "1{floor} more file may depend on it or test it through others ({ask})"
         )),
         _ => Some(format!(
-            "{beyond}{floor} more files depend on it or test it, mostly through others ({ask})"
+            "{beyond}{floor} more files may depend on it or test it, mostly through others ({ask})"
         )),
     }
 }
