@@ -6,10 +6,10 @@
 //! it as if it stood alone, and every offset and line number is the file's.
 //! The markup around the parts is kept only where it uses code: component
 //! tags, bound attributes and `{expressions}`.
-use super::{Grammar, Spec, by_tag, sniff, trait_of};
+use super::{Grammar, Spec, by_tag, first_word, sniff, special::attribute, trait_of};
 use crate::index::extract::{
     MAX_MEMBERS, MAX_SYMBOLS, Symbol, SymbolKind, lex, markup,
-    outline::{self, Builder, Decl},
+    outline::{self, Builder, Decl, skip_group},
 };
 
 /// One language's text inside a file of another.
@@ -197,15 +197,13 @@ impl Parts {
             "ejs" => parts.islands(text, ("<%", "%>"), inner),
             "mdx" => {
                 let body = parts.module_lines(text);
-                parts.markup(&body, Style::BRACES);
+                parts.markup(&body, true);
             }
             "astro" => {
                 let from = parts.front_matter(text);
-                parts.markup(&hidden(text, &[(0, from)]), Style::BRACES);
+                parts.markup(&hidden(text, &[(0, from)]), true);
             }
-            "svelte" => parts.markup(text, Style::BRACES),
-            "vue" => parts.markup(text, Style::BOUND),
-            _ => parts.markup(text, Style::PAGE),
+            tag => parts.markup(text, tag == "svelte"),
         }
         parts
     }
@@ -276,14 +274,97 @@ impl Parts {
         hidden(text, &hide)
     }
 
-    fn markup(&mut self, text: &str, style: Style) {
-        Markup {
-            text,
-            style,
-            parts: self,
+    /// Scripts and styles, what `{{ }}` hold and, where `braces` says so,
+    /// `{ }` too, and tags with the attributes that name or bind something.
+    fn markup(&mut self, text: &str, braces: bool) {
+        let mut at = 0;
+        while let Some(from) = text[at..].find(['<', '{']).map(|found| at + found) {
+            let rest = &text[from..];
+            let tag = |c: char| c.is_ascii_alphabetic() || c == '/';
+            at = if rest.starts_with("<!--") {
+                from + rest.find("-->").map_or(rest.len(), |end| end + 3)
+            } else if rest.starts_with("{{") || braces && rest.starts_with('{') {
+                self.expression(text, from)
+            } else if rest[1..].starts_with(tag) {
+                self.tag(text, from + 1, braces)
+            } else {
+                from + 1
+            };
         }
-        .read();
     }
+
+    /// The code in the braces at `at`; returns the offset after them.
+    fn expression(&mut self, text: &str, at: usize) -> usize {
+        let end = text.len() - skip_group(&text[at..], b'{', b'}').len();
+        let mut code = &text[at + 1..end];
+        // Svelte's `{#if x}`, `{:else if y}` and `{@html z}`.
+        if let Some(rest) = code.strip_prefix(['#', ':', '@', '/']) {
+            code = &rest[first_word(rest).len()..];
+        }
+        self.using.push((end - code.len(), end));
+        end
+    }
+
+    /// The tag whose name or `/` stands at `from`; a script or a style takes
+    /// its content with it. Returns the offset after what was read.
+    fn tag(&mut self, text: &str, from: usize, braces: bool) -> usize {
+        let end = tag_end(text.as_bytes(), from);
+        let marks = if braces {
+            &['"', '\'', '{'][..]
+        } else {
+            &['"', '\'']
+        };
+        let mut at = from;
+        while let Some(open) = text[at..end].find(marks).map(|found| at + found) {
+            self.kept.push((at, open));
+            let name = text[at..open].trim_end_matches('=');
+            let name = name.rsplit(char::is_whitespace).next().unwrap_or("");
+            let quote = &text[open..=open];
+            if quote == "{" {
+                at = self.expression(text, open).min(end);
+                continue;
+            }
+            let close = text[open + 1..end].find(quote);
+            let close = close.map_or(end, |len| open + 1 + len);
+            let binds = [":", "@", "#", "(", "v-", "x-", "on"];
+            if binds.iter().any(|lead| name.starts_with(lead)) {
+                self.using.push((open + 1, close));
+            } else if matches!(name, "class" | "id" | "for") {
+                self.kept.push((open + 1, close));
+            }
+            at = (close + 1).min(end);
+        }
+        self.kept.push((at, end));
+        let tag = &text[from..end];
+        let name = first_word(tag).to_ascii_lowercase();
+        if !matches!(name.as_str(), "script" | "style") || tag.ends_with("/>") {
+            return end;
+        }
+        let content = find_ignoring_case(&text[end..], &format!("</{name}"));
+        let content = content.map_or(text.len(), |len| end + len);
+        let kind = attribute(tag, "lang").or_else(|| attribute(tag, "type"));
+        if let Some(grammar) = embedded(&name, kind.unwrap_or("")) {
+            self.declaring.push((grammar, (end, content)));
+        }
+        content
+    }
+}
+
+/// Where the tag at `from` ends, past what its quotes and braces hold.
+fn tag_end(bytes: &[u8], from: usize) -> usize {
+    let (mut quote, mut depth) = (None, 0usize);
+    for (at, byte) in bytes.iter().enumerate().skip(from) {
+        match (quote, byte) {
+            (Some(open), _) => quote = Some(open).filter(|open| *open != byte),
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'{') => depth += 1,
+            (None, b'}') => depth = depth.saturating_sub(1),
+            (None, b'>') if depth == 0 => return at + 1,
+            (None, b'<') if depth == 0 => return at,
+            _ => {}
+        }
+    }
+    bytes.len()
 }
 
 /// `text` with each of `spans` blank.
@@ -297,188 +378,6 @@ fn hidden(text: &str, spans: &[Span]) -> String {
         }
     }
     String::from_utf8(out).unwrap_or_default()
-}
-
-/// Where markup writes expressions.
-#[derive(Clone, Copy)]
-struct Style {
-    /// `{expression}` anywhere.
-    braces: bool,
-    /// Attributes such as `:title`, `@click` and `v-if` hold code.
-    bound: bool,
-}
-
-impl Style {
-    const BRACES: Self = Self {
-        braces: true,
-        bound: false,
-    };
-    const BOUND: Self = Self {
-        braces: false,
-        bound: true,
-    };
-    const PAGE: Self = Self {
-        braces: false,
-        bound: false,
-    };
-}
-
-struct Markup<'a> {
-    text: &'a str,
-    style: Style,
-    parts: &'a mut Parts,
-}
-
-impl Markup<'_> {
-    fn read(mut self) {
-        let bytes = self.text.as_bytes();
-        let mut at = 0;
-        while at < bytes.len() {
-            let rest = &self.text[at..];
-            at = if rest.starts_with("<!--") {
-                at + rest.find("-->").map_or(rest.len(), |end| end + 3)
-            } else if rest.starts_with("{{") {
-                let end = rest.find("}}").map_or(rest.len(), |end| end + 2);
-                self.parts
-                    .using
-                    .push((at + 2, (at + end).saturating_sub(2).max(at + 2)));
-                at + end
-            } else if bytes[at] == b'{' && self.style.braces {
-                self.expression(at)
-            } else if bytes[at] == b'<'
-                && bytes
-                    .get(at + 1)
-                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/')
-            {
-                self.tag(at)
-            } else {
-                at + rest.chars().next().map_or(1, char::len_utf8)
-            };
-        }
-    }
-
-    /// The `{...}` at `at`; returns the offset after it.
-    fn expression(&mut self, at: usize) -> usize {
-        let bytes = self.text.as_bytes();
-        let (mut depth, mut end) = (0usize, at);
-        while end < bytes.len() {
-            match bytes[end] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            end += 1;
-        }
-        // Svelte's `{#if x}`, `{:else if y}` and `{@html z}`.
-        let mut from = at + 1;
-        if bytes.get(from).is_some_and(|b| b"#:@/".contains(b)) {
-            from += 1 + self.text[from + 1..]
-                .bytes()
-                .take_while(u8::is_ascii_alphabetic)
-                .count();
-        }
-        self.parts.using.push((from.min(end), end));
-        (end + 1).min(bytes.len())
-    }
-
-    /// The tag at `at` with its attributes; a script or a style takes its
-    /// content with it. Returns the offset after what was read.
-    fn tag(&mut self, at: usize) -> usize {
-        let bytes = self.text.as_bytes();
-        let from = at + 1 + usize::from(bytes.get(at + 1) == Some(&b'/'));
-        let name = |b: &u8| b.is_ascii_alphanumeric() || b"-_.:".contains(b);
-        let end = from + bytes[from..].iter().take_while(|b| name(b)).count();
-        self.parts.kept.push((from, end));
-        let tag = self.text[from..end].to_ascii_lowercase();
-        let (close, kind) = self.attributes(end);
-        if bytes.get(at + 1) == Some(&b'/') || !matches!(tag.as_str(), "script" | "style") {
-            return close;
-        }
-        let rest = &self.text[close.min(self.text.len())..];
-        let content = find_ignoring_case(rest, &format!("</{tag}"))
-            .map_or(self.text.len(), |len| close + len);
-        if self.text[..close].ends_with("/>") {
-            return close;
-        }
-        if let Some(grammar) = embedded(&tag, &kind) {
-            self.parts.declaring.push((grammar, (close, content)));
-        }
-        content
-    }
-
-    /// Read attributes from `at` to the tag's `>`; returns the offset after
-    /// it and what `lang` or `type` said.
-    fn attributes(&mut self, mut at: usize) -> (usize, String) {
-        let bytes = self.text.as_bytes();
-        let mut kind = String::new();
-        while at < bytes.len() {
-            match bytes[at] {
-                b'>' => return (at + 1, kind),
-                b'<' => return (at, kind),
-                b'{' if self.style.braces => at = self.expression(at),
-                b if b.is_ascii_whitespace() || b == b'/' => at += 1,
-                _ => {
-                    let stop = |b: &u8| b.is_ascii_whitespace() || b"=>/{\"'".contains(b);
-                    let len = bytes[at..].iter().take_while(|b| !stop(b)).count().max(1);
-                    let end = (at + len).min(bytes.len());
-                    let Some(name) = self.text.get(at..end) else {
-                        at = end;
-                        continue;
-                    };
-                    self.parts.kept.push((at, end));
-                    at = end;
-                    if bytes.get(at) == Some(&b'=') {
-                        let (after, value) = self.value(name, at + 1);
-                        if matches!(name, "lang" | "type") {
-                            kind.push_str(value);
-                        }
-                        at = after;
-                    }
-                }
-            }
-        }
-        (at, kind)
-    }
-
-    /// The value at `at`, which is code when its attribute binds one.
-    fn value(&mut self, name: &str, at: usize) -> (usize, &str) {
-        let bytes = self.text.as_bytes();
-        match bytes.get(at) {
-            Some(b'{') if self.style.braces => (self.expression(at), ""),
-            Some(quote @ (b'"' | b'\'')) => {
-                let from = at + 1;
-                let len = self.text[from..].find(char::from(*quote));
-                let end = len.map_or(self.text.len(), |len| from + len);
-                let bound = self.style.bound
-                    && (name.starts_with([':', '@', '#']) || name.starts_with("v-"))
-                    || name.starts_with("on") && !self.style.braces
-                    || name.starts_with("x-")
-                    || name.starts_with('(');
-                if bound {
-                    self.parts.using.push((from, end));
-                } else if matches!(name, "class" | "id" | "for") {
-                    self.parts.kept.push((from, end));
-                } else if matches!(name, "src" | "href") {
-                    self.parts.kept.push((at, from));
-                    self.parts.kept.push((end, (end + 1).min(self.text.len())));
-                }
-                ((end + 1).min(self.text.len()), &self.text[from..end])
-            }
-            _ => {
-                let stop = |b: &u8| b.is_ascii_whitespace() || *b == b'>';
-                let len = bytes[at.min(bytes.len())..]
-                    .iter()
-                    .take_while(|b| !stop(b))
-                    .count();
-                (at + len, self.text.get(at..at + len).unwrap_or(""))
-            }
-        }
-    }
 }
 
 /// What a script or a style is written in; data blocks are neither.
