@@ -7,14 +7,12 @@ use super::{
     patterns::{MAX_PATTERN, opener},
     site::is_use,
     source::{FileSymbol, holds, runs},
-    text::{
-        byte_at, byte_before, close_of, generic_end, skip_ws, trim_back, word_before, word_end,
-    },
+    text::{byte_at, byte_before, close_of, generic_end, skip_ws, trim_back, word_before},
 };
-use crate::index::extract::Grammar;
+use crate::index::extract::{Grammar, find_words};
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
 };
 
 /// The code of one read file and what the index says it declares.
@@ -54,12 +52,9 @@ pub(super) struct Spans {
     stretches: Vec<Stretch>,
     /// The end of each symbol's code, by its place in the listing.
     ends: Vec<usize>,
-    /// Lines on which more than one declaration starts or ends.
-    crowded: HashSet<u32>,
-    /// Where such a line names what it declares.
-    named: HashSet<usize>,
-    /// The crowded lines whose declarations could not be told apart.
-    blurred: HashSet<u32>,
+    /// Where each line that declarations share names them; `None` when they
+    /// could not be told apart.
+    shared: HashMap<u32, Option<Vec<usize>>>,
 }
 
 impl Spans {
@@ -67,9 +62,7 @@ impl Spans {
         let mut out = Self {
             stretches: Vec::new(),
             ends: Vec::new(),
-            crowded: crowded(listing.symbols),
-            named: HashSet::new(),
-            blurred: HashSet::new(),
+            shared: shared(listing.symbols),
         };
         let extents = out.extents(listing);
         out.stretches = stretches(listing, &extents);
@@ -92,130 +85,97 @@ impl Spans {
 
     /// Whether the declarations on `line` could be told apart.
     pub fn clear(&self, line: u32) -> bool {
-        !self.blurred.contains(&line)
+        self.shared.get(&line).is_none_or(Option::is_some)
     }
 
-    /// On a crowded line that could be told apart, whether `at` is where one
-    /// of its declarations is named.
+    /// On a shared line whose declarations could be told apart, whether `at`
+    /// is where one of them is named.
     pub fn names(&self, at: usize, line: u32) -> Option<bool> {
-        let known = self.crowded.contains(&line) && self.clear(line);
-        known.then(|| self.named.contains(&at))
+        let named = self.shared.get(&line)?.as_ref()?;
+        Some(named.contains(&at))
     }
 
     /// The bytes of every symbol's code, in the listing's order.
     fn extents(&mut self, listing: Listing<'_>) -> Vec<(usize, usize)> {
-        let mut words: HashMap<u32, HashMap<&str, Vec<usize>>> = HashMap::new();
-        let mut taken = HashSet::new();
         let mut out = Vec::with_capacity(listing.symbols.len());
         for symbol in listing.symbols {
-            let whole = (
+            let (from, to) = (
                 listing.start_of(symbol.line),
                 listing.end_of(symbol.end_line),
             );
-            let starts = self.crowded.contains(&symbol.line);
-            let ends = self.crowded.contains(&symbol.end_line);
-            if !(starts || ends) || !(runs(symbol.kind) || holds(symbol.kind)) {
-                out.push(whole);
+            let lines = [symbol.line, symbol.end_line];
+            let [starts, ends] = lines.map(|line| self.shared.contains_key(&line));
+            let code = runs(symbol.kind) || holds(symbol.kind);
+            if !(starts || ends) || !code {
+                out.push((from, to));
                 continue;
             }
-            let on_line = words
-                .entry(symbol.line)
-                .or_insert_with(|| words_of(listing, symbol.line));
-            let places = on_line.get(symbol.name.as_str());
-            let places = places.map_or(&[][..], Vec::as_slice);
-            let name = named_at(listing, places, &taken, symbol.name.len());
-            let found = name.and_then(|name| {
-                taken.insert(name);
-                let from = name + symbol.name.len();
-                // Of `const { a, b } = made(..)` one holds the lines of it.
-                let to = match unpacked_end(listing, name) {
-                    Some(end) if end > listing.end_of(symbol.line) => {
-                        let alone = symbol.end_line == symbol.line;
-                        if alone { from } else { end.min(whole.1) }
-                    }
-                    _ => code_end(listing, from, whole.1)?,
-                };
-                Some((name, to))
+            let named = self.shared.get_mut(&symbol.line).and_then(Option::as_mut);
+            let before = named.as_ref().and_then(|named| named.last());
+            let name = named_at(listing, symbol, before.map_or(from, |at| at + 1));
+            // Of `const { a, b } = made(..)` one holds the lines of it.
+            let end = name.and_then(|(at, end)| match unpacked_end(listing, at) {
+                Some(value) if value > listing.end_of(symbol.line) => {
+                    let alone = symbol.end_line == symbol.line;
+                    Some(if alone { end } else { value })
+                }
+                _ => code_end(listing, end, to),
             });
-            match found {
-                Some((name, to)) => {
-                    self.named.insert(name);
-                    out.push((if starts { name } else { whole.0 }, to));
+            let (Some((at, _)), Some(end)) = (name, end) else {
+                for line in lines {
+                    self.shared.entry(line).and_modify(|named| *named = None);
                 }
-                None => {
-                    let lines = [(starts, symbol.line), (ends, symbol.end_line)];
-                    let shared = lines.iter().filter(|(shared, _)| *shared);
-                    self.blurred.extend(shared.map(|(_, line)| *line));
-                    out.push(whole);
-                }
+                out.push((from, to));
+                continue;
+            };
+            if let Some(named) = named {
+                named.push(at);
             }
+            out.push((if starts { at } else { from }, end.min(to)));
         }
         out
     }
 }
 
 /// Lines another declaration starts on than the one that starts or ends there.
-fn crowded(symbols: &[FileSymbol]) -> HashSet<u32> {
+fn shared(symbols: &[FileSymbol]) -> HashMap<u32, Option<Vec<usize>>> {
     let mut starts: HashMap<u32, usize> = HashMap::new();
     let code = || symbols.iter().filter(|s| runs(s.kind) || holds(s.kind));
     for symbol in code() {
         *starts.entry(symbol.line).or_default() += 1;
     }
-    let ends = code()
-        .filter(|symbol| symbol.end_line > symbol.line && starts.contains_key(&symbol.end_line));
-    let mut out: HashSet<u32> = ends.map(|symbol| symbol.end_line).collect();
-    out.extend(
+    let ends = code().filter(|symbol| symbol.end_line > symbol.line);
+    for symbol in ends {
         starts
-            .iter()
-            .filter(|(_, count)| **count > 1)
-            .map(|(line, _)| *line),
-    );
-    out
+            .entry(symbol.end_line)
+            .and_modify(|count| *count += 1);
+    }
+    starts.retain(|_, count| *count > 1);
+    starts
+        .into_keys()
+        .map(|line| (line, Some(Vec::new())))
+        .collect()
 }
 
-/// Every identifier of a line with the places it stands.
-fn words_of<'a>(listing: Listing<'a>, line: u32) -> HashMap<&'a str, Vec<usize>> {
-    let (mut at, end) = (listing.start_of(line), listing.end_of(line));
-    let mut out: HashMap<&str, Vec<usize>> = HashMap::new();
-    while at < end {
-        let stop = word_end(listing.masked, at);
-        if stop == at {
-            at += 1;
-            continue;
-        }
-        if let Some(word) = listing.masked.get(at..stop) {
-            out.entry(word).or_default().push(at);
-        }
-        at = stop;
+/// Where `symbol` is named on its line at or past `from`: the first place
+/// that declares the name rather than using it.
+fn named_at(listing: Listing<'_>, symbol: &FileSymbol, from: usize) -> Option<(usize, usize)> {
+    let line = listing.masked.get(from..listing.end_of(symbol.line))?;
+    let places = find_words(line, &symbol.name, true);
+    let mut places = places.iter().map(|(at, end)| (from + at, from + end));
+    if places.len() == 1 {
+        return places.next();
     }
-    out
-}
-
-/// The first of `places` that declares the name rather than using it.
-fn named_at(
-    listing: Listing<'_>,
-    places: &[usize],
-    taken: &HashSet<usize>,
-    length: usize,
-) -> Option<usize> {
-    if let [only] = places {
-        return (!taken.contains(only)).then_some(*only);
-    }
-    let free = places.iter().copied().filter(|at| !taken.contains(at));
-    let mut declared = free.filter(|at| !is_use(listing.grammar, listing.masked, *at, at + length));
-    declared.next()
+    places.find(|(at, end)| !is_use(listing.grammar, listing.masked, *at, *end))
 }
 
 /// Where the value ends that the pattern naming something at `at` takes
 /// apart: `const { a, b: name } = value`.
 fn unpacked_end(listing: Listing<'_>, at: usize) -> Option<usize> {
     let (grammar, text) = (listing.grammar, listing.masked);
-    if !script(grammar) {
-        return None;
-    }
     let mut place = at;
     for _ in 0..MAX_NESTED {
-        let open = opener(text, place, MAX_PATTERN)?;
+        let open = opener(text, place, MAX_PATTERN).filter(|_| script(grammar))?;
         if matches!(word_before(text, open).0, "const" | "let" | "var") {
             let next = skip_ws(text, close_of(text, open)? + 1);
             return (byte_at(text, next) == b'=').then(|| expression_end(grammar, text, next + 1));
