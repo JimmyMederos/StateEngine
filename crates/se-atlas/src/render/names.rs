@@ -93,7 +93,7 @@ fn end(name: &ChangedName) -> String {
         NameChange::Moved { .. } if name.others.lines > 0 => {
             ("moved", "not every import could be judged")
         }
-        NameChange::Moved { .. } => ("moved", "every import follows"),
+        NameChange::Moved { .. } => ("moved", "every import found follows"),
     };
     match importers(name) {
         Some(files) => format!("{what}, but {files}"),
