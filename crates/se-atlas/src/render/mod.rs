@@ -112,6 +112,9 @@ fn none(complete: bool) -> &'static str {
         "no matches in what was read; there may be more\n"
     }
 }
+/// What a search for a name cannot see: `getTitle` made from a field `title`,
+/// or a call of `"on" + event`.
+const UNSEEN: &str = " (generated or computed names do not show)";
 /// How far an answer about uses read, and how many lines say the name of what
 /// was asked about.
 struct Caveat<'a> {

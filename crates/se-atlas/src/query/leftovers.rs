@@ -10,7 +10,7 @@ use super::{
     names::{Change, NameDelta},
     symbol_importers,
     target::{file_by_path, file_symbols, symbols_named, tightest_enclosing},
-    trace::vue_tag,
+    trace::other_name,
 };
 use crate::index::{
     Result,
@@ -18,7 +18,7 @@ use crate::index::{
     decode,
     extract::{
         Grammar, SymbolKind, find_words, flags, generic, is_module_source, lex, same_family,
-        tokens::{MAX_TOKEN_BYTES, split_parts},
+        tokens::{MAX_TOKEN_BYTES, is_name_char, split_parts},
     },
     store::{ReadSnapshot, Reader},
 };
@@ -91,8 +91,8 @@ pub fn leftovers(
     let judge = Judge::new(&snapshot, root, (delta, old), deadline)?;
     let mut importers = old.importers(delta);
     let mut out = Leftovers {
-        // Tags of it are not looked for.
-        complete: vue_tag(&delta.path, &delta.name).is_none(),
+        // What else it may be written as is not looked for.
+        complete: other_name(&delta.path, &delta.name).is_none(),
         ..Leftovers::default()
     };
     let Some(mut files) = holders(&snapshot, &delta.name)? else {
@@ -464,8 +464,9 @@ fn each_line(
     meaning: impl Fn(Place, (usize, usize), Masks<'_>) -> Meaning,
 ) -> (Vec<(Meaning, Use)>, u32) {
     let name = delta.name.as_str();
-    let Some(raw) = decode::text(bytes).filter(|raw| !find_words(raw, name, true).is_empty())
-    else {
+    let says =
+        |raw: &str| !find_words(raw, name, true).is_empty() || with_dollar(raw, name).is_some();
+    let Some(raw) = decode::text(bytes).filter(|raw| says(raw)) else {
         return (Vec::new(), 0);
     };
     let grammar = Grammar::detect_in(path, &raw);
@@ -488,11 +489,13 @@ fn each_line(
             _ if records(grammar, path) => Place::Config,
             _ if !find_words(bare, name, true).is_empty() => Place::Code,
             _ if !find_words(quoted, name, true).is_empty() => Place::String,
+            _ if with_dollar(quoted, name).is_some() => Place::String,
             _ => Place::Comment,
         };
         let spots = said_at(line.of(place), name, delta.kind.is_member());
         let said = spots.iter().map(|at| (meaning(place, *at, line), at.0));
-        let Some((meant, at)) = said.min() else {
+        let value = || with_dollar(raw, name).map(|at| (Meaning::Unclear, at));
+        let Some((meant, at)) = said.min().or_else(value) else {
             continue;
         };
         others = others.saturating_add(u32::from(meant != Meaning::Lost));
@@ -509,6 +512,18 @@ fn each_line(
         }
     }
     (out, others)
+}
+
+/// Where a line says `$name`, which is `name` in the strings of Kotlin, Dart
+/// and shells and a name of its own in JavaScript.
+fn with_dollar(line: &str, name: &str) -> Option<usize> {
+    let named = format!("${name}");
+    let mut places = line.match_indices(&named).map(|(at, _)| at);
+    let ends = |at: &usize| {
+        let rest = line.get(at + named.len()..).unwrap_or_default();
+        !rest.starts_with(is_name_char)
+    };
+    places.find(ends).map(|at| at + 1)
 }
 
 /// A file's module name as an import spells it.

@@ -1,7 +1,7 @@
 //! Import discovery and in-repository resolution. Spellings come from masked
 //! code (so commented-out imports never count) with literal module names read
 //! back from the source at the same offsets.
-pub(crate) mod python;
+mod python;
 
 use super::{
     Grammar, ImportKind, ImportSpec, generic,
@@ -583,19 +583,55 @@ impl Resolver {
         if Grammar::detect(from) == Grammar::Go {
             return self.go_all(from, spelling);
         }
-        let mut out: Vec<String> = self.resolve_any(from, spec).into_iter().collect();
-        if Grammar::detect(from) == Grammar::Python {
-            // `from package import module` takes that file too; `from . import
-            // module` is spelled with it.
-            let names = spec.reexport_spec.import_aliases.iter();
-            let names = names.map(|(name, _)| name.as_str());
-            let spelled = |name: &&str| spelling.starts_with('.') && spelling.ends_with(name);
-            let names = names.filter(|name| !spelled(name));
-            let files = names.filter_map(|name| self.python(from, &format!("{spelling}.{name}")));
-            out.extend(files);
+        self.resolve_any(from, spec)
+            .filter(|target| target != from)
+            .into_iter()
+            .collect()
+    }
+
+    /// Settles what a Python file's imports are, which takes more than its
+    /// text. `from package import module` is `import package.module as module`
+    /// too, and a package hands on every name its `__init__.py` takes.
+    pub fn settle_imports(&self, from: &str, imports: &mut Vec<ImportSpec>) {
+        let known: HashSet<String> = imports.iter().map(|one| one.spelling.clone()).collect();
+        let more: Vec<ImportSpec> = imports
+            .iter()
+            .flat_map(|import| self.modules(from, import))
+            .filter(|module| !known.contains(&module.spelling))
+            .collect();
+        if from == "__init__.py" || from.ends_with("/__init__.py") {
+            for import in imports.iter_mut() {
+                let spec = &mut import.reexport_spec;
+                spec.bindings.extend(spec.import_aliases.iter().cloned());
+                spec.wildcard |= spec.import_wildcard;
+                import.reexport = spec.has_reexport();
+            }
         }
-        out.retain(|target| target != from);
-        out
+        imports.extend(more);
+    }
+
+    /// The modules one import takes from a package, each as its own import.
+    pub fn modules(&self, from: &str, import: &ImportSpec) -> Vec<ImportSpec> {
+        if Grammar::detect(from) != Grammar::Python {
+            return Vec::new();
+        }
+        let package = import.spelling.as_str();
+        // `from . import module` is spelled with it already.
+        let spelled = |name: &str| package.starts_with('.') && package.ends_with(name);
+        let taken = import.reexport_spec.import_aliases.iter();
+        let taken = taken.filter(|(name, _)| !spelled(name));
+        taken
+            .filter_map(|(name, local)| {
+                let spelling = format!("{package}.{name}");
+                self.python(from, &spelling)?;
+                Some(ImportSpec {
+                    spelling,
+                    kind: ImportKind::Import,
+                    reexport: false,
+                    reexport_spec: python::module_as(local),
+                })
+            })
+            .collect()
     }
 
     fn resolve_any(&self, from: &str, spec: &ImportSpec) -> Option<String> {
@@ -714,11 +750,13 @@ impl Resolver {
             vec![dir]
         } else {
             let mut roots = vec![String::new(), "src/".to_owned(), dir_of(from).to_owned()];
-            // A project in a folder of its own; a lone `logging` is no file there.
+            // A project in a folder of its own starts above its packages.
             let mut above = dir_of(from).to_owned();
             while module.contains('/') && !above.is_empty() {
                 above = parent_dir(&above);
-                roots.extend([above.clone(), format!("{above}src/")]);
+                if !self.contains(&format!("{above}__init__.py")) {
+                    roots.extend([above.clone(), format!("{above}src/")]);
+                }
             }
             roots
         };

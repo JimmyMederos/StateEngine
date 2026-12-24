@@ -118,7 +118,10 @@ pub fn refs(
             let end = if loose.is_empty() { "" } else { ":" };
             output.push_str(&format!("no certain uses; {said}{end}\n"));
         }
-        None if value.items().is_empty() && known => output.push_str(none(caveat.read)),
+        None if value.items().is_empty() && known => match caveat.read {
+            true => output.push_str(&format!("no matches{UNSEEN}\n")),
+            false => output.push_str(none(false)),
+        },
         _ => {}
     }
     list(&mut output, &certain, Limits::ALL);
@@ -264,6 +267,10 @@ fn target_reach(answer: &Answer<Read<Impact>>, value: &Impact) -> String {
                 wanted == Some(DependentRelation::PossibleCaller),
             );
         }
+    }
+    if value.dependents.is_empty() && !unfollowed(&answer.index) {
+        // A name can stand where neither an import nor a call leads.
+        output.push_str("dependents: none by import or call; refs lists every line that says it\n");
     }
     if !value.tests.is_empty() {
         output.push_str("possible tests:\n");

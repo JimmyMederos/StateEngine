@@ -106,7 +106,7 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
     assert!(matched.contains("tools/more.lua"), "{matched}");
     // The name stands nowhere else.
     let idle = text(&asked(&live, "idle")?)?;
-    assert!(idle.contains("# no uses found\n"), "{idle}");
+    assert!(idle.contains("# no uses found (generated"), "{idle}");
     // A comment is told of, and leaves nothing open.
     let spare = asked(&live, "spare")?;
     assert_eq!(spare.atlas_exit(true), Some(0));

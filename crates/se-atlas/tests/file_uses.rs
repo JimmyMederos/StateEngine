@@ -97,6 +97,27 @@ const SPOKEN_OF: &[(&str, &str, &str, &str, u32)] = &[
         2,
     ),
     (
+        "Setup.cs",
+        "static class Setup {\n  public static void AddBilling(this Services s) { }\n}\n",
+        "Program.cs",
+        "class Program {\n  void Go(Services s) { s.AddBilling(); }\n}\n",
+        2,
+    ),
+    (
+        "orders/_line_row.html.erb",
+        "<p></p>\n",
+        "orders/show.html.erb",
+        "<b></b>\n<%= render \"line_row\" %>\n",
+        2,
+    ),
+    (
+        ".eslintrc.js",
+        "module.exports = {}\n",
+        "build.sh",
+        "echo hi\neslint -c .eslintrc.js\n",
+        2,
+    ),
+    (
         "mail/hello.html",
         "<p>hi</p>\n",
         "send.py",
@@ -179,6 +200,67 @@ fn a_python_module_is_used_by_whoever_takes_it_from_its_package() -> TestResult 
     Ok(())
 }
 
+/// `from shop import cart, total` takes the module `cart` and what the package
+/// itself calls `total`, not the `total` in that module.
+#[test]
+fn a_module_taken_beside_a_name_does_not_give_that_name() -> TestResult {
+    let own = "def total(x):\n    return x\n\nclass Row:\n    pass\n";
+    let user = "from shop import cart, total, Row\ncart.total(1)\ntotal(1)\nRow()\n";
+    let files = [
+        ("shop/__init__.py", "from .money import total, Row\n"),
+        ("shop/money.py", own),
+        ("shop/cart.py", own),
+        ("use.py", user),
+    ];
+    let certain = |target: &str| -> Outcome<Vec<String>> {
+        let found = uses(&files, target)?;
+        let mut lines = lines(&found, true);
+        lines.retain(|line| line.starts_with("use.py") && line != "use.py:1");
+        Ok(lines)
+    };
+    assert_eq!(certain("shop/cart.py:1")?, ["use.py:2"]);
+    assert_eq!(certain("shop/cart.py:4")?, [""; 0]);
+    assert_eq!(certain("shop/money.py:1")?, ["use.py:3"]);
+    assert_eq!(certain("shop/money.py:4")?, ["use.py:4"]);
+    Ok(())
+}
+
+/// Module, function and package may all have one name.
+#[test]
+fn a_function_named_like_its_module_keeps_its_uses() -> TestResult {
+    let user = "from config import config\n\ndef go():\n    return config()\n";
+    let files = [
+        ("config/__init__.py", "from .config import config\n"),
+        ("config/config.py", "def config():\n    return 1\n"),
+        ("use.py", user),
+    ];
+    let found = uses(&files, "config/config.py:1")?;
+    assert!(
+        lines(&found, true).contains(&"use.py:4".to_owned()),
+        "{found:?}"
+    );
+    Ok(())
+}
+
+/// `email` is Python's own, though the package has a folder of that name.
+#[test]
+fn a_folder_inside_a_package_is_no_library_of_the_same_name() -> TestResult {
+    let files = [
+        ("app/__init__.py", ""),
+        ("app/email/__init__.py", ""),
+        ("app/email/message.py", "class EmailMessage:\n    pass\n"),
+        ("app/notify/__init__.py", ""),
+        (
+            "app/notify/send.py",
+            "from email.message import EmailMessage\nEmailMessage()\n",
+        ),
+    ];
+    let found = uses(&files, "app/email/message.py")?;
+    assert_eq!(lines(&found, true), [""; 0], "{found:?}");
+    assert_eq!(found.loose, 2);
+    Ok(())
+}
+
 /// A name taken from a package that has a module of another name is the
 /// package's own.
 #[test]
@@ -205,5 +287,28 @@ fn who_imports_a_file_comes_before_who_takes_it_on() -> TestResult {
     files.push(("z/leaf.ts", "export function go() {}\n"));
     let found = uses(&files, "z/leaf.ts")?;
     assert_eq!(lines(&found, true), ["z/all.ts:1"]);
+    Ok(())
+}
+
+/// Files the index links to while it is being built are not there yet.
+#[test]
+fn a_file_the_index_does_not_hold_yet_is_unread_and_no_error() -> TestResult {
+    let files = [
+        ("a.ts", "export function go() {}\n"),
+        ("b.ts", "import { go } from './a'\ngo()\n"),
+        (
+            "c.ts",
+            "import { stay } from './d'\nimport { go } from './a'\ngo()\n",
+        ),
+        ("d.ts", "export function stay() {}\n"),
+    ];
+    let repo = TestRepo::build("not-yet", &files)?;
+    let gone = "DELETE FROM files WHERE path = 'c.ts'";
+    repo.store.connection().execute(gone, [])?;
+    let request = refs_request(Target::Auto("a.ts:1".into()));
+    let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
+        return Err("go must resolve".into());
+    };
+    assert_eq!(lines(&found, true), ["b.ts:1", "b.ts:2"]);
     Ok(())
 }
