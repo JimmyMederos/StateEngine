@@ -84,22 +84,27 @@ impl OldImports {
     }
 
     /// The files whose import of the old one, now gone, may take the lost
-    /// name: all but those that name only others. A Go package outlives a file.
+    /// name: all but those that name only others. Of one that stays, those that
+    /// take it by its alias, which they alone say. A Go package outlives a file.
     pub(super) fn importers(&self, delta: &NameDelta) -> BTreeSet<&str> {
         let lost = delta.container.as_ref().unwrap_or(&delta.name);
         let takes = |import: &ImportSpec| {
             let spec = &import.reexport_spec;
             let mut names = spec.import_aliases.iter().chain(&spec.bindings).peekable();
-            let open = spec.import_defaults.len() + spec.import_namespaces.len() > 0
-                || spec.wildcard
-                || spec.import_wildcard;
-            open || names.peek().is_none() || names.any(|(of, _)| of == lost || of == "default")
+            let gone = self.home.is_none();
+            let by = |of: &str| delta.alias.as_deref() == Some(of);
+            let default = !spec.import_defaults.is_empty() || spec.dynamic_default;
+            !spec.import_namespaces.is_empty()
+                || spec.import_wildcard
+                || default && (gone || by("default"))
+                || spec.wildcard && (gone || !by("default"))
+                || gone && names.peek().is_none()
+                || names.any(|(of, _)| by(of) || gone && (of == lost || of == "default"))
         };
-        let gone = self
-            .files
-            .values()
-            .filter(|_| self.home.is_none() && !delta.private);
-        gone.filter(|(path, all)| !path.ends_with(".go") && all.iter().any(takes))
+        let lost = (self.home.is_none() || delta.alias.is_some()) && !delta.private;
+        let files = self.files.values().filter(|_| lost);
+        files
+            .filter(|(path, all)| !path.ends_with(".go") && all.iter().any(takes))
             .map(|(path, _)| path.as_str())
             .collect()
     }
