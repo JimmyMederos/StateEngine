@@ -614,6 +614,16 @@ const VALUES: &[Case] = &[
         ],
         &["src/page.ts:4", "?src/other.ts:1"],
     ),
+    // Asked for another type, it is one no longer sure to be a `Store`.
+    (
+        "script-asked-types",
+        "Store.fetch",
+        &[(
+            "src/use.ts",
+            "class Cache { fetch() {} }\nclass Store { fetch() {} }\nexport function one(x: Store) {\n  x.fetch()\n}\nexport function two(x: Store) {\n  if (x instanceof Cache) x.fetch()\n}\n",
+        )],
+        &["src/use.ts:4", "?src/use.ts:7"],
+    ),
     (
         "csharp-values",
         "Calc.Twice",

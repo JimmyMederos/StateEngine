@@ -102,7 +102,7 @@ const CASES: &[Case] = &[
         &[
             ("on_text", &["?src/uses.rs:3"]),
             ("on_list", &["?src/uses.rs:4"]),
-            ("lent", &["src/uses.rs:1", "?src/uses.rs:5"]),
+            ("lent", &["src/uses.rs:1", "src/uses.rs:5"]),
             ("picked", &["src/uses.rs:1", "?src/uses.rs:6"]),
             ("Backend::begin", &["?src/uses.rs:7"]),
         ],
@@ -195,11 +195,11 @@ const CASES: &[Case] = &[
         ],
         &[
             ("showToast", &["src/page.ts:1", "?src/page.ts:2"]),
-            ("chosen", &["src/page.ts:1", "?src/page.ts:3"]),
-            ("sealed", &["src/page.ts:1", "?src/page.ts:4"]),
+            ("chosen", &["src/page.ts:1", "src/page.ts:3"]),
+            ("sealed", &["src/page.ts:1", "src/page.ts:4"]),
             ("#priv", &["?src/page.ts:7"]),
             ("makeOld", &["src/page.ts:1", "?src/page.ts:9"]),
-            ("given", &["src/page.ts:1", "?src/page.ts:11"]),
+            ("given", &["src/page.ts:1", "src/page.ts:11"]),
         ],
     ),
 ];

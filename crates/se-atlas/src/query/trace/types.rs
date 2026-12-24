@@ -489,6 +489,10 @@ impl Code<'_> {
             return Ok(Value::Bases);
         }
         if let Some(local) = self.local(source, start, name) {
+            // Once asked for, its type may be another than it was given.
+            let since = text.get(local.at..start).unwrap_or("");
+            self.doubt |= since.contains(&format!("{name} instanceof "))
+                || since.contains(&format!("isinstance({name},"));
             return self.bound_value(source, &local.binding, fuel);
         }
         if source.grammar == Grammar::Rust

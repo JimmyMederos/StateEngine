@@ -373,7 +373,8 @@ fn tidy(word: &str) -> String {
     if let Some((path, line)) = word.split_once("#L") {
         return located(path, line);
     }
-    let word = word.replace('#', "::");
+    // `Class.#name` is a private member, `Class#name` any.
+    let word = word.replace(".#", ".").replace('#', "::");
     match line_of(&word) {
         Some((path, line)) => located(path, line),
         None => word,
@@ -429,6 +430,7 @@ mod tests {
             ("Store::open", "Store::open"),
             ("Store.open(path)", "Store.open"),
             ("Store#open", "Store::open"),
+            ("Store.#open", "Store.open"),
             ("Vec<T>", "Vec"),
             ("fn exact_host", "exact_host"),
             ("class HostRoute", "HostRoute"),

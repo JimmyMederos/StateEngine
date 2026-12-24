@@ -223,7 +223,8 @@ fn judge(grammar: Grammar, text: &str, at: usize, end: usize) -> Option<Site> {
     let form = form(grammar, text, at)?;
     let site = |how| Some(Site { at, end, form, how });
     let (word, word_at) = word_before(text, at);
-    if form == Form::Bare && word_at < at && listed(DECLARES, word) {
+    let lent = word == "mut" && byte_before(text, trim_back(text, word_at)) == b'&';
+    if form == Form::Bare && word_at < at && listed(DECLARES, word) && !lent {
         return None;
     }
     if script(grammar) && renders(text, at, end) {
@@ -278,7 +279,8 @@ fn form(grammar: Grammar, text: &str, at: usize) -> Option<Form> {
             receiver_end: receiver.len(),
         });
     }
-    (!head.ends_with('@') || grammar == Grammar::Python).then_some(Form::Bare)
+    let decorates = grammar == Grammar::Python || script(grammar);
+    (!head.ends_with('@') || decorates).then_some(Form::Bare)
 }
 
 /// What stands before the `::` at `cut`: a module or type; nothing, as in
@@ -439,7 +441,7 @@ fn handed_on(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
         }
         b'=' => !matches!(byte_before(text, before - 1), b'=' | b'!' | b'<' | b'>'),
         b'>' => byte_before(text, before - 1) == b'=',
-        b'@' => grammar == Grammar::Python,
+        b'@' => true,
         _ => listed(BEFORE_VALUE, word),
     };
     let mut after = end;
@@ -450,6 +452,8 @@ fn handed_on(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
         byte_at(text, after),
         0 | b')' | b',' | b']' | b'}' | b';' | b'\n' | b'\r'
     ) || text.get(after..).unwrap_or("").starts_with("||")
+        // `ready ? name : other`.
+        || (byte_at(text, after) == b':' && byte_before(text, before) == b'?')
         || (byte_at(text, after) == b'.' && grammar == Grammar::Rust);
     led && ends
 }
