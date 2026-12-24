@@ -7,11 +7,13 @@
 //! method of that name as a possibility, and one name with several equal
 //! candidates stays several: nothing is picked by guess.
 use super::{
-    defs::{Def, Defs, overloaded},
+    defs::{Def, Defs, only, overloaded},
     fields::Given,
     imports::{Bound, Imports},
     locals::Local,
     modules::Modules,
+    patterns::taken_out,
+    role::inside_test,
     site::{Form, How, Site, qualifiers},
     source::{Source, Sources, runs},
     types::Receiver,
@@ -26,12 +28,12 @@ use crate::index::{
 use crate::query::dir_of;
 use crate::search::Budget;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
 };
 
 /// Declarations around a use that are looked in.
-const MAX_AROUND: usize = 16;
+pub(super) const MAX_AROUND: usize = 16;
 /// Steps from a file to the one that really declares a name it passes on.
 pub(super) const MAX_PASSES: usize = 8;
 /// Nested receiver, return and field types followed for one call.
@@ -43,17 +45,32 @@ pub(super) struct Reached {
     pub defs: Vec<Rc<Def>>,
     /// The scope, import or receiver settles it, rather than the name alone.
     pub certain: bool,
+    pub hint: Hint,
+}
+
+/// What is known of a use beside the declarations it can mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Hint {
+    /// It may mean others too, or any when there are none.
+    #[default]
+    Open,
+    /// It means one of them, or something the index does not hold.
+    Closed,
     /// The receiver's type is unknown and standard types have the name too:
     /// too weak to list.
-    pub guess: bool,
+    Guess,
     /// Nothing here but this one has the name, which proves nothing about a
     /// receiver whose type is unknown.
-    pub sole: bool,
+    Sole,
 }
 
 impl Reached {
-    pub(super) fn none() -> Self {
-        Self::default()
+    /// It means something the index does not hold, such as a variable.
+    pub(super) fn elsewhere() -> Self {
+        Self {
+            hint: Hint::Closed,
+            ..Self::default()
+        }
     }
 
     /// What a scope or type settled on. Several declarations at one place are
@@ -72,8 +89,11 @@ impl Reached {
             .all(|pair| pair[0].file == pair[1].file && pair[0].owner == pair[1].owner);
         Self {
             certain: !defs.is_empty() && one_place,
+            hint: match defs.is_empty() {
+                true => Hint::Open,
+                false => Hint::Closed,
+            },
             defs,
-            ..Self::default()
         }
     }
 
@@ -90,11 +110,9 @@ impl Reached {
         if !many && !overloads {
             return;
         }
-        let exact = |def: &&Rc<Def>| overloads && def.takes_exactly(count);
-        let mut fitting: Vec<_> = self.defs.iter().filter(exact).cloned().collect();
+        let mut fitting = only(&self.defs, |def| overloads && def.takes_exactly(count));
         if fitting.is_empty() {
-            let accepts = |def: &&Rc<Def>| def.accepts(count, through_path);
-            fitting = self.defs.iter().filter(accepts).cloned().collect();
+            fitting = only(&self.defs, |def| def.accepts(count, through_path));
         }
         if fitting.is_empty() {
             // An overload the index does not hold, or a count misread.
@@ -138,7 +156,9 @@ pub(super) struct Code<'a> {
     pub(super) overridden: HashMap<i64, Rc<[i64]>>,
     /// Files that hold a name followed, but no outline: minified, or past
     /// what is parsed.
-    pub unparsed: BTreeSet<Rc<str>>,
+    pub unparsed: BTreeMap<Rc<str>, i64>,
+    /// Names passed on through more files than are followed.
+    pub cut: bool,
     /// The first file followed whose language's imports are not understood.
     pub unfollowed: Option<String>,
 }
@@ -167,7 +187,8 @@ impl<'a> Code<'a> {
             doubt: false,
             implementers: HashMap::new(),
             overridden: HashMap::new(),
-            unparsed: BTreeSet::new(),
+            unparsed: BTreeMap::new(),
+            cut: false,
             unfollowed: None,
         }
     }
@@ -185,6 +206,9 @@ impl<'a> Code<'a> {
         let mut reached = self.resolve_within(source, site, FUEL)?;
         // Nor is a call settled that a guess about another one led to.
         reached.certain &= !self.doubt && source.clear(site.at);
+        if self.doubt && reached.hint == Hint::Closed {
+            reached.hint = Hint::Open;
+        }
         Ok(reached)
     }
 
@@ -209,11 +233,11 @@ impl<'a> Code<'a> {
                 }
                 Receiver::Bases => match self.owner_at(source, site.at)? {
                     Some(def) => self.inherited(&def, name, 0)?,
-                    None => Reached::none(),
+                    None => Reached::default(),
                 },
                 Receiver::Module(file) => Reached::settled(self.passed_on(file, name)?.to_vec()),
                 Receiver::Foreign(owner) => self.method_of_foreign(&owner, name)?,
-                Receiver::Outside => Reached::none(),
+                Receiver::Outside => Reached::elsewhere(),
                 Receiver::Unknown => self.by_name_alone(source, site, name)?,
             },
         };
@@ -242,13 +266,12 @@ impl<'a> Code<'a> {
     /// class.
     fn in_namespace(&mut self, owner: &str, file: i64, name: &str) -> Result<Reached> {
         let Some(home) = self.namespace(file, owner)? else {
-            return Ok(Reached::none());
+            return Ok(Reached::default());
         };
         let named = self.defs.named(name)?;
-        let own = named
-            .iter()
-            .filter(|def| def.file == home && def.scope.as_deref() == Some(owner));
-        Ok(Reached::settled(own.cloned().collect()))
+        Ok(Reached::settled(only(&named, |def| {
+            def.file == home && def.scope.as_deref() == Some(owner)
+        })))
     }
 
     pub fn imports_of(&mut self, file: i64) -> Result<Option<Rc<Imports>>> {
@@ -266,27 +289,42 @@ impl<'a> Code<'a> {
     fn bare(&mut self, source: &Rc<Source>, site: &Site, name: &str) -> Result<Reached> {
         let named = self.defs.named(name)?;
         if site.how == How::Macro {
-            let macros = named.iter().filter(|def| def.kind == SymbolKind::Macro);
-            return Ok(self.nearest(&source.path, macros.cloned().collect()));
+            let macros = only(&named, |def| def.kind == SymbolKind::Macro);
+            return Ok(self.nearest(&source.path, macros));
         }
-        if site.how == How::Value && self.is_bound_at(source, site.at, name) {
-            return Ok(Reached::none());
+        if site.how.is_value() && self.is_bound_at(source, site.at, name) {
+            return Ok(match taken_out(source, site.at) {
+                true => Reached::default(),
+                false => Reached::elsewhere(),
+            });
         }
-        let here: Vec<Rc<Def>> = named
-            .iter()
-            .filter(|def| def.file == source.id && def.owner.is_none())
-            .cloned()
-            .collect();
+        let line = source.line_of(site.at);
+        let here = only(&named, |def| {
+            def.file == source.id && def.owner.is_none() && !inside_test(source, def, line)
+        });
         let local = self.local(source, site.at, name);
         let (found, until) = nested(source, site.at, &here);
         // Whichever of the two reaches less far is the nearer one.
         if !found.is_empty() && local.is_none_or(|local| local.until >= until) {
             return Ok(Reached::settled(found));
         }
+        // A Python class body names its own methods alone.
+        let class = source
+            .enclosing(site.at)
+            .filter(|_| source.grammar == Grammar::Python);
+        if let Some(class) = class.filter(|class| class.kind == SymbolKind::Class) {
+            let own = only(&named, |def| def.parent == Some(class.id));
+            if !own.is_empty() {
+                return Ok(Reached::settled(own));
+            }
+        }
         // A Java variable is never what a call names.
-        let apart = source.grammar == Grammar::Java && site.how != How::Value;
-        if local.is_some() && !apart {
-            return Ok(Reached::none());
+        let apart = source.grammar == Grammar::Java && !site.how.is_value();
+        if let Some(local) = local.filter(|_| !apart) {
+            return Ok(match taken_out(source, local.at) {
+                true => Reached::default(),
+                false => Reached::elsewhere(),
+            });
         }
         if implicit_this(source.grammar)
             && site.how != How::New
@@ -299,12 +337,15 @@ impl<'a> Code<'a> {
         }
         let script = super::defs::script(source.grammar);
         for scope in scopes(source, site.at).into_iter().map(Some).chain([None]) {
-            let found = in_scope(&here, scope);
+            let found = only(&here, |def| def.parent == scope);
             if !found.is_empty() && !script {
                 return Ok(Reached::settled(found));
             }
         }
         let bound = self.bound(source.id, name)?;
+        if !bound.is_empty() && bound.iter().all(|bound| *bound == Bound::Outside) {
+            return Ok(Reached::elsewhere());
+        }
         if !bound.is_empty() {
             return Ok(Reached::settled(self.follow(&bound)?));
         }
@@ -326,23 +367,17 @@ impl<'a> Code<'a> {
             source.grammar,
             Grammar::Rust | Grammar::TypeScript | Grammar::JavaScript | Grammar::Python
         ) {
-            return Reached::none();
+            return Reached::default();
         }
-        let free: Vec<Rc<Def>> = named
-            .iter()
-            .filter(|def| def.owner.is_none() && same_family(&def.path, &source.path))
-            .cloned()
-            .collect();
-        let beside: Vec<Rc<Def>> = free
-            .iter()
-            .filter(|def| dir_of(&def.path) == dir_of(&source.path))
-            .cloned()
-            .collect();
+        let free = only(named, |def| {
+            def.owner.is_none() && same_family(&def.path, &source.path)
+        });
+        let beside = only(&free, |def| dir_of(&def.path) == dir_of(&source.path));
         if !beside.is_empty() {
             return Reached::settled(beside);
         }
         if source.grammar == Grammar::Go {
-            return Reached::none();
+            return Reached::elsewhere();
         }
         let package = package_of(&source.path);
         let far = free.iter().all(|def| package_of(&def.path) != package);
@@ -358,28 +393,27 @@ impl<'a> Code<'a> {
     /// in the same package; otherwise all stay possible.
     fn nearest(&self, path: &str, defs: Vec<Rc<Def>>) -> Reached {
         let package = package_of(path);
-        let near: Vec<Rc<Def>> = defs
-            .iter()
-            .filter(|def| package_of(&def.path) == package)
-            .cloned()
-            .collect();
+        let near = only(&defs, |def| package_of(&def.path) == package);
         if near.is_empty() || defs.len() == 1 {
             return Reached::settled(defs);
         }
-        Reached::settled(near)
+        Reached {
+            hint: Hint::Open,
+            ..Reached::settled(near)
+        }
     }
 
     fn qualified(&mut self, source: &Rc<Source>, site: &Site, name: &str) -> Result<Reached> {
         let text = source.masked();
         let path = qualifiers(text, site.at);
         let Some(&last) = path.last() else {
-            return Ok(Reached::none());
+            return Ok(Reached::default());
         };
         if last == "Self" {
             let owner = self.owner_at(source, site.at)?;
             return match owner {
                 Some(owner) => self.method_on(&owner.name, source.id, name),
-                None => Ok(Reached::none()),
+                None => Ok(Reached::default()),
             };
         }
         if last.starts_with(|c: char| c.is_uppercase()) {
@@ -391,39 +425,36 @@ impl<'a> Code<'a> {
         }
         let head = self.bound(source.id, path.first().copied().unwrap_or(last))?;
         if *head == [Bound::Outside] {
-            return Ok(Reached::none());
+            return Ok(Reached::elsewhere());
         }
         let named = self.defs.named(name)?;
-        let inline: Vec<Rc<Def>> = named
-            .iter()
-            .filter(|def| def.file == source.id && def.scope.as_deref() == Some(last))
-            .cloned()
-            .collect();
+        let inline = only(&named, |def| {
+            def.file == source.id && def.scope.as_deref() == Some(last)
+        });
         if !inline.is_empty() {
             return Ok(Reached::settled(inline));
         }
         if matches!(last, "self" | "super" | "crate") {
-            let here = named.iter().filter(|def| {
+            return Ok(Reached::settled(only(&named, |def| {
                 def.owner.is_none()
-                    && (last != "crate" || package_of(&def.path) == package_of(&source.path))
-            });
-            let same_file = here.clone().filter(|def| def.file == source.id).cloned();
-            let same_file: Vec<_> = same_file.collect();
-            if last != "crate" {
-                return Ok(Reached::settled(same_file));
-            }
-            return Ok(Reached::settled(here.cloned().collect()));
+                    && match last {
+                        "crate" => package_of(&def.path) == package_of(&source.path),
+                        _ => def.file == source.id,
+                    }
+            })));
         }
-        let matching: Vec<Rc<Def>> = named
-            .iter()
-            .filter(|def| def.owner.is_none() && same_family(&def.path, &source.path))
-            .filter(|def| {
-                let scope: Vec<String> = def.scope.clone().into_iter().collect();
-                qualifiers_match(&path, &def.path, &scope).is_some()
-            })
-            .cloned()
-            .collect();
-        Ok(self.nearest(&source.path, matching))
+        let matching = only(&named, |def| {
+            let scope: Vec<String> = def.scope.clone().into_iter().collect();
+            def.owner.is_none()
+                && same_family(&def.path, &source.path)
+                && qualifiers_match(&path, &def.path, &scope).is_some()
+        });
+        let named = source.grammar == Grammar::Rust && !self.unnamed_crate();
+        let library = path[0] == "std" || (named && self.foreign(source.id, &path)?);
+        Ok(match library && matching.is_empty() {
+            true => Reached::elsewhere(),
+            false => self.nearest(&source.path, matching),
+        })
     }
 
     /// `Type::name(..)`, the type possibly renamed by an import or inside a
@@ -436,7 +467,7 @@ impl<'a> Code<'a> {
         name: &str,
     ) -> Result<Reached> {
         let Some((&last, modules)) = path.split_last() else {
-            return Ok(Reached::none());
+            return Ok(Reached::default());
         };
         if modules.is_empty()
             && let Some(bound) = self.bound_of(source, at, last)
@@ -448,8 +479,8 @@ impl<'a> Code<'a> {
             if let Some(&home) = homes.first() {
                 return self.method_on(last, home, name);
             }
-            if self.foreign(source.id, modules)? {
-                return Ok(Reached::none());
+            if self.foreign(source.id, modules)? && !self.unnamed_crate() {
+                return Ok(Reached::elsewhere());
             }
         }
         let bound = self.bound(source.id, last)?;
@@ -462,7 +493,13 @@ impl<'a> Code<'a> {
                 return self.method_on(real, *file, name);
             }
         }
-        self.method_on(last, source.id, name)
+        let found = self.method_on(last, source.id, name)?;
+        // A type nothing here declares or brings in is a library's.
+        let library = found.defs.is_empty() && self.types_named(last, source.id)?.is_empty();
+        Ok(match library {
+            true => Reached::elsewhere(),
+            false => found,
+        })
     }
 
     /// The type a path in `file` names, and the file to look its name up in.
@@ -530,13 +567,8 @@ fn fits(def: &Def, site: &Site) -> bool {
         How::Macro => def.kind == SymbolKind::Macro,
         How::New => matches!(def.kind, SymbolKind::Class | SymbolKind::Struct),
         How::Render => def.callable(),
-        How::Value => def.function() && def.kind != SymbolKind::Macro,
+        How::Value | How::Named => def.function() && def.kind != SymbolKind::Macro,
     }
-}
-
-fn in_scope(defs: &[Rc<Def>], scope: Option<i64>) -> Vec<Rc<Def>> {
-    let inside = defs.iter().filter(|def| def.parent == scope);
-    inside.cloned().collect()
 }
 
 /// The declarations around byte `at`, innermost first.
@@ -564,7 +596,7 @@ pub(super) fn nested(source: &Source, at: usize, here: &[Rc<Def>]) -> (Vec<Rc<De
     for scope in scopes(source, at) {
         let function = source.symbol(scope).is_some_and(|scope| runs(scope.kind));
         let found = match function {
-            true => in_scope(here, Some(scope)),
+            true => only(here, |def| def.parent == Some(scope)),
             false => Vec::new(),
         };
         if !found.is_empty() {

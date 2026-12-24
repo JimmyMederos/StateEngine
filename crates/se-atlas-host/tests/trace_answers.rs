@@ -109,9 +109,9 @@ fn a_small_budget_counts_what_it_cut_and_a_wrong_target_says_why() -> TestResult
     let text = render::trace(&cut, 2_048, Surface::Cli)?;
     assert!(text.len() <= 2_048);
     let kept = text.matches(": wide::goal();").count();
-    // Callers with none of their own are listed as every answer lists lines.
+    // The file is named once, for the callers that follow it.
     assert!(
-        text.contains("\nsrc/main.rs\n  L3 in caller_0: wide::goal();\n  L6 in caller_1: "),
+        text.contains("\nsrc/main.rs:3 caller_0: wide::goal();\nL6 caller_1: "),
         "{text}"
     );
     let cut = found(cut)?;

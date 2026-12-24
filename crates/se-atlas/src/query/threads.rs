@@ -67,4 +67,23 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn an_item_whose_thread_died_is_told_from_one_that_was_done() {
+        // On one processor the caller's own thread does the work.
+        if thread::available_parallelism().map_or(1, usize::from) < 2 {
+            return;
+        }
+        let done = in_order(&[0, 1, 2, 3], 2, 2, |item| {
+            assert_ne!(*item, 3, "an item no thread survives");
+            *item
+        });
+        assert_eq!(done.len(), 4);
+        assert_eq!(done[3], None);
+        assert!(
+            done.iter()
+                .zip(0..)
+                .all(|(got, at)| got.is_none_or(|got| got == at))
+        );
+    }
 }

@@ -52,11 +52,11 @@ pub(super) fn available<T>(value: &Read<T>) -> std::result::Result<&T, String> {
 }
 /// Where a page's continuation goes and how many bytes it may take.
 #[derive(Clone, Copy)]
-struct Fit {
-    max: usize,
-    surface: Surface,
+pub(super) struct Fit {
+    pub max: usize,
+    pub surface: Surface,
 }
-fn finish(
+pub(super) fn finish(
     mut output: String,
     index: &IndexSummary,
     complete: bool,
@@ -111,7 +111,7 @@ pub fn refs(
     list(&mut output, &sites(true), Limits::ALL);
     let loose = sites(false);
     if !loose.is_empty() {
-        output.push_str(SAME_NAME);
+        output.push_str(&maybe(loose.len(), value.next().is_some()));
         list(&mut output, &loose, Limits::ALL);
     }
     for hit in value.items() {
@@ -134,8 +134,15 @@ pub fn refs(
     )
 }
 
-/// Over rows found by their name alone.
-pub(super) const SAME_NAME: &str = "maybe (the same name; nothing ties it to this definition):\n";
+/// Over the `lines` found by their name alone, on a page that may not hold
+/// all there are.
+pub(super) fn maybe(lines: usize, more: bool) -> String {
+    let (s, floor) = (
+        if lines == 1 { "" } else { "s" },
+        if more { "+" } else { "" },
+    );
+    format!("maybe, {lines}{floor} line{s} (the same name; nothing ties it to this definition):\n")
+}
 
 /// Whether everything a page looked through was read: rows left for the next
 /// page are not missing.

@@ -5,6 +5,7 @@ use super::{
     resolve::Code,
 };
 use crate::index::Result;
+use se_types::code::TraceLink;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Functions one walk visits at most.
@@ -310,7 +311,7 @@ impl<'c, 'a> Graph<'c, 'a> {
         }
         ways.sort_by_key(|way| {
             let unsure = way.iter().filter(|edge| !edge.certain).count();
-            let passes = way.iter().filter(|edge| edge.link != super::Link::Calls);
+            let passes = way.iter().filter(|edge| edge.link != TraceLink::Calls);
             (way.len(), unsure, passes.count())
         });
         distinct(ways, count)

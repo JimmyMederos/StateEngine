@@ -1,7 +1,7 @@
 //! Who uses an inspect target: its callers' lines, then the tests that name
 //! it, then the tests that only reach it, and one count for everything
 //! further off. A file listed by its lines is never listed again by name.
-use super::pages::{SAME_NAME, available, covered, record, row, whole};
+use super::pages::{available, covered, maybe, record, row, whole};
 use super::reach::{NEAR, Tests, hops};
 use super::rows::{Limits, Row, count, list};
 use super::*;
@@ -39,6 +39,8 @@ pub(super) struct Uses<'a> {
     pub home: Option<&'a RelativePath>,
     /// A file target: which of its names an import takes is worth its line.
     pub file: bool,
+    /// Its calls are traced: when all were, a file without one makes none.
+    pub traced: bool,
 }
 
 /// The uses and tests, and what the packet's closing line adds for the rest.
@@ -77,10 +79,12 @@ pub(super) fn uses(parts: &Uses<'_>, surface: Surface, shrink: u32) -> (String, 
     let known = lines.loose.iter().map(|row| row.path);
     let known: BTreeSet<&str> = seen.iter().copied().chain(known).collect();
     let told = lines.all && lines.all().next().is_some();
-    let more = further(impact, (&known, told), &mut out, surface);
+    let whole = parts.traced && lines.all;
+    let more = further(impact, (&known, told, whole), &mut out, surface);
     lines.tests(&mut out, parts.impact, impact, &seen, shrink);
     if !lines.loose.is_empty() {
-        out.push_str(SAME_NAME);
+        let more = found.is_some_and(|found| found.next().is_some());
+        out.push_str(&maybe(lines.loose.len(), more));
         let listed = list(&mut out, &lines.loose, LOOSE_USES.shrunk(shrink));
         left(&mut out, lines.loose.len() - listed.total(), surface);
     }
@@ -98,6 +102,8 @@ struct Lines<'a> {
     tests: Vec<Row<'a>>,
     /// Same name, nothing more.
     loose: Vec<Row<'a>>,
+    /// How many of those are outside tests.
+    unsettled: usize,
     /// The file and line of each import that only brings the name in.
     imports: BTreeMap<&'a str, u32>,
     /// Every line that uses the target was read, so a file without one
@@ -115,7 +121,11 @@ impl<'a> Lines<'a> {
             .map(|test| test.pointer.path.as_str())
             .filter(|path| Some(*path) != home)
             .collect();
-        let is_test = |path: &str| is_test_path(path) || tests.contains(path);
+        let is_test = |site: &Reference| {
+            let path = site.site.path.as_str();
+            let by_path = is_test_path(path) || tests.contains(path);
+            site.in_test.unwrap_or(by_path)
+        };
         let mut out = Self {
             all: whole(found) && found.next().is_none(),
             ..Self::default()
@@ -126,11 +136,12 @@ impl<'a> Lines<'a> {
             };
             let row = row(site);
             if site.accuracy == Accuracy::NameOnly {
+                out.unsettled += usize::from(!is_test(site));
                 out.loose.push(row);
             } else if site.kind == ReferenceKind::Import && !parts.file {
                 let line = row.line.unwrap_or_default();
                 out.imports.entry(row.path).or_insert(line);
-            } else if is_test(row.path) {
+            } else if is_test(site) {
                 out.tests.push(row);
             } else {
                 out.code.push(row);
@@ -150,7 +161,7 @@ impl<'a> Lines<'a> {
                 && !used.contains(site.site.path.as_str())
             {
                 let row = row(site);
-                let rows = if is_test(row.path) {
+                let rows = if is_test(site) {
                     &mut out.tests
                 } else {
                     &mut out.code
@@ -173,20 +184,28 @@ impl<'a> Lines<'a> {
         };
         let more = found.next().is_some();
         if self.code.is_empty() {
-            let place = if self.tests.is_empty() {
+            let place = if self.tests.is_empty() && self.loose.len() == self.unsettled {
                 ""
             } else {
                 " outside tests"
             };
-            let sure = whole(found) && !more;
-            out.push_str(&format!(
-                "# no uses found{place}{}\n",
-                if sure {
-                    ""
-                } else {
-                    " (not every file was read)"
+            let missing = match (whole(found), more) {
+                (true, false) => None,
+                (true, true) => Some("not every use was listed"),
+                (false, _) => Some("not every file was read"),
+            };
+            let unread = missing.map_or(String::new(), |missing| format!(" ({missing})"));
+            out.push_str(&match (self.unsettled, more) {
+                (0, _) => match missing {
+                    None => format!("# no uses found{place}\n"),
+                    Some(missing) => format!("# cannot tell who uses it{place}: {missing}\n"),
+                },
+                (1, false) => format!("# no certain uses{place}; 1 line may be one{unread}\n"),
+                (lines, more) => {
+                    let floor = if more { "+" } else { "" };
+                    format!("# no certain uses{place}; {lines}{floor} lines may be{unread}\n")
                 }
-            ));
+            });
             return;
         }
         let total = count(self.code.len() as u64, files(&self.code), more);
@@ -220,7 +239,10 @@ impl<'a> Lines<'a> {
         let mut tests = Tests::default();
         for test in &impact.tests {
             if hops(test) == 0 {
-                tests.inline.push(test);
+                let path = test.pointer.path.as_str();
+                if self.tests.iter().all(|row| row.path != path) {
+                    tests.inline.push(test);
+                }
             } else if !seen.contains(test.pointer.path.as_str()) {
                 // Every line that uses the target was read, and this file
                 // has none.
@@ -255,10 +277,11 @@ impl<'a> Lines<'a> {
 /// Files that call the target but whose lines the page did not reach, then
 /// how many more are only connected to it. When every line that uses the
 /// target was `told`, those reach it through the callers shown and are not
-/// worth another question.
+/// worth another question; when the `whole` of its calls was traced, no file
+/// has one that is not listed.
 fn further(
     impact: &Impact,
-    (seen, told): (&BTreeSet<&str>, bool),
+    (seen, told, whole): (&BTreeSet<&str>, bool, bool),
     out: &mut String,
     surface: Surface,
 ) -> Option<String> {
@@ -274,7 +297,7 @@ fn further(
         if seen.contains(path) {
             continue;
         }
-        if direct {
+        if direct && !whole {
             callers.push(path);
         } else {
             beyond += 1;

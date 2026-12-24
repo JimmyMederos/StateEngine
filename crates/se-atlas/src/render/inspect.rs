@@ -7,6 +7,7 @@
 use super::pages::{available, changes, declarations, impact, outline, refs};
 use super::uses::{Uses, section, uses};
 use super::*;
+use crate::query::trace::understood;
 use se_types::{Page, terminal};
 
 /// Where compact text is read, so its next-step hints use that surface.
@@ -365,6 +366,10 @@ fn packet(head: &str, sections: &InspectSections<'_>, surface: Surface, shrink: 
             impact,
             home,
             file,
+            traced: sections.definition.is_some_and(|at| {
+                let called = matches!(at.kind, Some(SymbolKind::Function | SymbolKind::Method));
+                called && understood(at.path.as_str())
+            }),
         };
         let (text, more) = uses(&parts, surface, shrink);
         // An index that cannot answer yet says so once, not per section.

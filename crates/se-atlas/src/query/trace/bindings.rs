@@ -7,7 +7,7 @@ use super::{
         byte_at, byte_before, close_of, generic_start, ident_byte, skip_ws, top_level, trim_back,
         word_before, word_end,
     },
-    written::head,
+    written::{head, listed, plain},
 };
 use crate::index::extract::Grammar;
 
@@ -108,6 +108,9 @@ pub(super) fn binds(grammar: Grammar, text: &str, at: usize, end: usize) -> Opti
     if word == "as" && grammar == Grammar::Python {
         return Some(Binding::Assigned(trim_back(text, word_at)));
     }
+    if let Some(held) = each(grammar, text, before, after) {
+        return Some(Binding::Held(held));
+    }
     let untyped = next == b':'
         && byte_at(text, after + 1) != b':'
         && grammar == Grammar::Rust
@@ -118,6 +121,31 @@ pub(super) fn binds(grammar: Grammar, text: &str, at: usize, end: usize) -> Opti
         || destructured(grammar, text, at, next)
         || parameter(grammar, text, at, before, next);
     bound.then_some(Binding::Opaque)
+}
+
+/// Where the collection ends that hands its values to a function's first
+/// parameter one by one: `items.iter().find(|name| ..)`, `items.map(name => ..)`.
+fn each(grammar: Grammar, text: &str, before: usize, after: usize) -> Option<usize> {
+    const TAKES_EACH: &str = "map filter find any all for_each filter_map find_map flat_map \
+        position is_some_and take_while skip_while max_by_key min_by_key \
+        forEach some every flatMap findIndex findLast then";
+    let arrow = |at: usize| {
+        text.get(skip_ws(text, at)..)
+            .is_some_and(|rest| rest.starts_with("=>"))
+    };
+    let mut open = before.checked_sub(1)?;
+    let piped =
+        grammar == Grammar::Rust && byte_at(text, open) == b'|' && byte_at(text, after) == b'|';
+    let listed_in = || close_of(text, open).is_some_and(|close| arrow(close + 1));
+    if piped || script(grammar) && !arrow(after) && byte_at(text, open) == b'(' && listed_in() {
+        open = trim_back(text, open).checked_sub(1)?;
+    } else if !script(grammar) || !arrow(after) {
+        return None;
+    }
+    let (method, start) = word_before(text, open);
+    let dot = trim_back(text, start).checked_sub(1)?;
+    let taken = byte_at(text, open) == b'(' && byte_at(text, dot) == b'.';
+    (taken && listed(TAKES_EACH, method)).then_some(dot)
 }
 
 /// Whether the name stands in a pattern that takes a value apart, so it is
@@ -438,7 +466,8 @@ pub(super) fn typed(grammar: Grammar, text: &str, at: usize, end: usize) -> Opti
                 .filter_map(|stop| top_level(rest, stop))
                 .min()
                 .unwrap_or(rest.len());
-            head(&rest[..to])
+            // A slice or an array is told by what it holds.
+            head(plain(&rest[..to]).trim_start_matches('['))
                 .is_some_and(|name| name.starts_with(|c: char| c.is_uppercase()))
                 .then_some((from, from + to))
         }

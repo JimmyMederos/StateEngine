@@ -3,17 +3,19 @@
 //! Both directions judge each use with the same resolver, so an edge seen
 //! from one end is the edge seen from the other.
 use super::{
-    defs::{Def, Owner},
+    defs::{Def, Owner, script},
     names::Alias,
-    resolve::Code,
-    site::{Form, How, Site, may_use, uses_in, uses_of},
+    patterns::{MAX_PATTERN, opener},
+    resolve::{Code, Hint},
+    site::{Form, How, Site, may_use, qualifiers, uses_in, uses_of},
     source::{Source, runs},
-    text::pieces,
+    text::{byte_before, pieces, trim_back},
 };
 use crate::index::{
     Result,
     extract::{Grammar, SymbolKind, flags, is_prose_or_data, same_family, tokens::MAX_TOKEN_BYTES},
 };
+use se_types::code::{ReferenceKind, TraceLink as Link};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
@@ -25,6 +27,8 @@ pub(super) const MAX_CHOICES: usize = 6;
 const MAX_RENAMES: usize = 8;
 /// The longest piece the index keeps of a word.
 const LONGEST: usize = 2 * MAX_TOKEN_BYTES;
+/// Files a name may be in before `Type::name` is looked for instead.
+const MAX_PLAIN: usize = 100;
 /// Files counted when the cheaper end of a search is chosen.
 const MAX_WEIGHED: usize = 1_000;
 
@@ -33,16 +37,6 @@ const MAX_WEIGHED: usize = 1_000;
 pub(super) enum Node {
     Symbol(i64),
     File(i64),
-}
-
-/// How the caller's code uses the callee.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Link {
-    Calls,
-    /// Renders it as a component.
-    Renders,
-    /// Hands it to something that may call it.
-    Passes,
 }
 
 /// One caller and callee, however many times the one names the other.
@@ -95,10 +89,38 @@ impl Edges {
     }
 }
 
+/// One place that uses a target, or may.
+pub(super) struct Use {
+    pub from: Node,
+    pub file: i64,
+    pub at: usize,
+    pub line: u32,
+    pub link: Link,
+    pub kind: ReferenceKind,
+    /// The targets it can mean, and whether it is settled that it does.
+    pub hits: Vec<(i64, bool)>,
+    /// Declarations the name could mean there.
+    pub choices: usize,
+    /// Too many of them, or nothing but the name: too weak to follow.
+    pub weak: bool,
+}
+
+/// The places found so far, and how they are looked for.
+#[derive(Default)]
+pub(super) struct Sites {
+    pub found: Vec<Use>,
+    /// Those too that import a target or name it without calling.
+    pub all: bool,
+    /// Time ran out to judge what is left: each is a possibility.
+    pub late: bool,
+    /// The names already looked for in a file, kept when `all` are wanted.
+    pub judged: HashSet<(String, i64)>,
+}
+
 /// What callers of one name are looked for as.
 #[derive(Clone, Default)]
-struct Sought {
-    targets: HashSet<i64>,
+pub(super) struct Sought {
+    pub targets: HashSet<i64>,
     /// Declarations the targets override: a call to one may run a target.
     above: HashMap<i64, Vec<i64>>,
     free: bool,
@@ -130,6 +152,33 @@ impl Code<'_> {
 
     /// Every use of the functions in `targets`, as edges into them.
     pub fn callers_of(&mut self, targets: &[Node], unclear: &mut Unclear) -> Result<Vec<Edge>> {
+        let mut edges = Edges::default();
+        let mut sites = Sites::default();
+        self.look(targets, &mut sites)?;
+        for used in sites.found {
+            if used.weak {
+                unclear.uses += 1;
+                continue;
+            }
+            for &(target, certain) in &used.hits {
+                edges.add(Edge {
+                    from: used.from,
+                    to: Node::Symbol(target),
+                    file: used.file,
+                    line: used.line,
+                    link: used.link,
+                    certain,
+                    choices: used.choices,
+                    more: 0,
+                });
+            }
+        }
+        Ok(edges.into_vec())
+    }
+
+    /// Look through every file that may use the functions in `targets`,
+    /// except for what `sites` has judged already.
+    pub(super) fn look(&mut self, targets: &[Node], sites: &mut Sites) -> Result<()> {
         let mut sought: BTreeMap<String, Sought> = BTreeMap::new();
         let mut aliases = Vec::new();
         for target in targets {
@@ -152,7 +201,7 @@ impl Code<'_> {
             let entry = sought.entry(name.clone()).or_default();
             entry.targets.insert(id);
             entry.free |= def.owner.is_none();
-            entry.members |= def.owner.is_some();
+            entry.members |= def.member() || self.in_object(&def)?;
             entry.files.extend(holders.iter());
             for up in above.iter() {
                 entry.above.entry(*up).or_default().push(id);
@@ -164,7 +213,7 @@ impl Code<'_> {
         for (name, sought) in &sought {
             waiting.extend(sought.files.iter().map(|file| (name.clone(), *file)));
         }
-        let mut edges = Edges::default();
+        let all = sites.all;
         for _ in 0..=MAX_RENAMES {
             waiting.extend(self.also_called(&mut sought, std::mem::take(&mut aliases))?);
             let mut files: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -175,7 +224,7 @@ impl Code<'_> {
             let used = |grammar: Grammar, text: &str, name: &str| {
                 sought.get(name).is_some_and(|sought| {
                     may_use(grammar, text, name, budget, |site| {
-                        could_mean(grammar, site, sought)
+                        could_mean(grammar, text, site, sought) && (all || site.how != How::Named)
                     })
                 })
             };
@@ -191,7 +240,7 @@ impl Code<'_> {
                 if let Some(sought) = sought.get(&name).filter(|_| worth)
                     && let Some(source) = self.sources.get(file)?
                 {
-                    self.uses(&source, &name, sought, &mut edges, unclear)?;
+                    self.uses(&source, &name, sought, sites)?;
                 }
                 aliases.extend(self.renamed(file, &name));
             }
@@ -199,7 +248,16 @@ impl Code<'_> {
                 break;
             }
         }
-        Ok(edges.into_vec())
+        if sites.all {
+            for file in std::mem::take(&mut self.unparsed).into_values() {
+                if let Some(source) = self.sources.get(file)? {
+                    for (name, sought) in &sought {
+                        self.unjudged(&source, name, sought, sites);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The other names the imports of `file` give `name`.
@@ -275,48 +333,104 @@ impl Code<'_> {
         source: &Rc<Source>,
         name: &str,
         sought: &Sought,
-        edges: &mut Edges,
-        unclear: &mut Unclear,
+        sites: &mut Sites,
     ) -> Result<()> {
+        let judged = (name.to_owned(), source.id);
+        if sites.judged.contains(&judged) {
+            return Ok(());
+        }
+        if sites.late {
+            self.unjudged(source, name, sought, sites);
+            return Ok(());
+        }
+        let before = sites.found.len();
+        if sites.all && sought.free {
+            self.imported(source, name, sought, &mut sites.found)?;
+        }
         let budget = self.sources.budget();
         for site in uses_of(source, name, budget) {
-            if !could_mean(source.grammar, &site, sought) {
+            let named = site.how == How::Named;
+            if !could_mean(source.grammar, source.masked(), &site, sought) || (named && !sites.all)
+            {
                 continue;
             }
             let reached = self.resolve(source, &site)?;
+            let mut hits = Vec::new();
+            for def in &reached.defs {
+                if sought.targets.contains(&def.id) {
+                    hits.push((def.id, reached.certain));
+                }
+                let below = sought.above.get(&def.id).into_iter().flatten();
+                hits.extend(below.map(|below| (*below, false)));
+            }
             let choices = reached.defs.len();
-            let hits = |def: &&Rc<Def>| sought.targets.contains(&def.id);
-            if reached.guess || (!reached.certain && choices > MAX_CHOICES) {
-                unclear.uses += usize::from(reached.defs.iter().any(|def| hits(&def)));
+            let weak = reached.hint == Hint::Guess || (!reached.certain && choices > MAX_CHOICES);
+            let open = sites.all
+                && reached.hint != Hint::Closed
+                && self.still_open(source, &site, sought)?;
+            if hits.is_empty() && !open {
                 continue;
             }
-            let (from, line) = self.caller_at(source, &site);
-            let edge = |to: i64, certain: bool| Edge {
+            // One that is not even called is no more than a possibility.
+            let weak = weak || hits.is_empty() || (named && !reached.certain);
+            let (from, line) = self.caller_at(source, site.at);
+            sites.found.push(Use {
                 from,
-                to: Node::Symbol(to),
                 file: source.id,
+                at: site.at,
                 line,
                 link: link(site.how),
-                certain,
+                kind: kind(site.how),
+                hits,
                 choices,
-                more: 0,
-            };
-            for def in &reached.defs {
-                if hits(&def) {
-                    edges.add(edge(def.id, reached.certain));
-                }
-                for &below in sought.above.get(&def.id).into_iter().flatten() {
-                    edges.add(edge(below, false));
-                }
-            }
+                weak,
+            });
+        }
+        if sites.all && self.sources.expired() {
+            // Nothing told as the clock ran out can be trusted.
+            sites.found.truncate(before);
+        } else if sites.all {
+            sites.judged.insert(judged);
         }
         Ok(())
     }
 
-    fn caller_at(&self, source: &Source, site: &Site) -> (Node, u32) {
-        let line = source.line_of(site.at);
+    /// Whether a use that resolves to nothing can still mean a target: a
+    /// method by its type or a value, a function by its module or alone.
+    fn still_open(&mut self, source: &Source, site: &Site, sought: &Sought) -> Result<bool> {
+        Ok(match site.form {
+            Form::Bare => sought.free || source.grammar == Grammar::Rust,
+            // A Zig file is itself a type.
+            Form::Member { .. } if sought.members || source.grammar == Grammar::Zig => true,
+            // `load().then((module) => module.name())`.
+            Form::Member { .. } => {
+                let imports = self.imports_of(source.id)?;
+                let homes = sought.targets.iter().map(|id| self.defs.get(*id));
+                let homes = homes.collect::<Result<Vec<_>>>()?;
+                imports.is_some_and(|known| homes.iter().any(|def| known.reaches(def.file)))
+            }
+            Form::Path => {
+                let path = qualifiers(source.masked(), site.at);
+                let typed = path
+                    .last()
+                    .is_none_or(|last| last.starts_with(char::is_uppercase) || *last == "Self");
+                if typed { sought.members } else { sought.free }
+            }
+        })
+    }
+
+    /// Whether a script declares it in an object: `{ name: () => .. }`.
+    fn in_object(&mut self, def: &Def) -> Result<bool> {
+        let Some(parent) = def.parent.filter(|_| script(def.grammar)) else {
+            return Ok(false);
+        };
+        Ok(!self.defs.get(parent)?.function())
+    }
+
+    pub(super) fn caller_at(&self, source: &Source, at: usize) -> (Node, u32) {
+        let line = source.line_of(at);
         let node = source
-            .enclosing(site.at)
+            .enclosing(at)
             .map_or(Node::File(source.id), |symbol| Node::Symbol(symbol.id));
         (node, line)
     }
@@ -339,7 +453,8 @@ impl Code<'_> {
         let budget = self.sources.budget();
         let mut unknown: HashSet<&str> = HashSet::new();
         for (first, last) in bodies {
-            for site in uses_in(&source, source.range(first, last), budget) {
+            let sites = uses_in(&source, source.range(first, last), budget);
+            for site in sites.filter(|site| site.how != How::Named) {
                 let name = source.masked().get(site.at..site.end).unwrap_or("");
                 let line = source.line_of(site.at);
                 // A nested function's calls are its own.
@@ -366,7 +481,7 @@ impl Code<'_> {
                     continue;
                 }
                 let choices = reached.defs.len();
-                if reached.guess || (!reached.certain && choices > MAX_CHOICES) {
+                if reached.hint == Hint::Guess || (!reached.certain && choices > MAX_CHOICES) {
                     unclear.uses += 1;
                     continue;
                 }
@@ -512,8 +627,9 @@ impl Code<'_> {
             && (def.owner.as_ref().is_some_and(of_trait) || !self.overridden(def)?.is_empty());
         let tokens = match &def.owner {
             // `Type::name` is a token of its own, so a common `new` does not
-            // read every file that makes anything.
-            Some(owner) if def.associated() && !behind_trait => vec![
+            // read every file that makes anything. One that is not common is
+            // found where the type goes by another name too.
+            Some(owner) if def.associated() && !behind_trait && self.common(&name)? => vec![
                 format!(".{}.{name}", owner.name.to_lowercase()),
                 format!(".self.{name}"),
             ],
@@ -522,6 +638,12 @@ impl Code<'_> {
         let found: Rc<[i64]> = self.holding(&tokens, &def.path)?.into();
         self.holders.insert(def.id, Rc::clone(&found));
         Ok(found)
+    }
+
+    fn common(&self, token: &str) -> Result<bool> {
+        let id = self.snapshot.token_id(token)?;
+        let held = id.map(|id| self.snapshot.read_postings(id)).transpose()?;
+        Ok(held.is_some_and(|files| files.len() > MAX_PLAIN))
     }
 
     /// Code files of the language family of `path` that hold any of `tokens`.
@@ -542,7 +664,7 @@ impl Code<'_> {
                     continue;
                 }
                 if self.defs.flags(file)? & (flags::MINIFIED | flags::EXTRACT_FAILED) != 0 {
-                    self.unparsed.insert(held);
+                    self.unparsed.insert(held, file);
                     continue;
                 }
                 out.push(file);
@@ -569,25 +691,39 @@ fn same_count(one: &Def, other: &Def) -> bool {
     }
 }
 
-fn link(how: How) -> Link {
+pub(super) fn link(how: How) -> Link {
     match how {
         How::Call { .. } | How::New | How::Macro => Link::Calls,
         How::Render => Link::Renders,
-        How::Value => Link::Passes,
+        How::Value | How::Named => Link::Passes,
+    }
+}
+
+pub(super) fn kind(how: How) -> ReferenceKind {
+    match how.is_value() {
+        true => ReferenceKind::ValueUse,
+        false => ReferenceKind::Call,
     }
 }
 
 /// Whether the shape of a use can mean one of the targets, before anything
 /// is looked up.
-fn could_mean(grammar: Grammar, site: &Site, sought: &Sought) -> bool {
+pub(super) fn could_mean(grammar: Grammar, text: &str, site: &Site, sought: &Sought) -> bool {
     match (grammar, site.form) {
-        (Grammar::Rust, Form::Bare) => sought.free,
-        (Grammar::Rust, Form::Member { .. }) => sought.members,
-        (Grammar::Python | Grammar::TypeScript | Grammar::JavaScript | Grammar::Go, Form::Bare) => {
-            sought.free
+        // `forward!(self, name(..))` may put any receiver before it.
+        (Grammar::Rust, Form::Bare) => {
+            let called = matches!(site.how, How::Call { .. });
+            sought.free || (called && macro_argument(text, site.at))
         }
+        (Grammar::Rust, Form::Member { .. }) => sought.members,
+        (Grammar::TypeScript | Grammar::JavaScript | Grammar::Go, Form::Bare) => sought.free,
         _ => true,
     }
+}
+
+fn macro_argument(text: &str, at: usize) -> bool {
+    let open = opener(text, at, MAX_PATTERN);
+    open.is_some_and(|open| byte_before(text, trim_back(text, open)) == b'!')
 }
 
 /// A method that runs when its class is instantiated.

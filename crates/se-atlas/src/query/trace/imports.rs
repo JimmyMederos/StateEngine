@@ -2,7 +2,12 @@
 //! says which file every module spelling reaches; Rust and Python statements
 //! are read again from the source for the exact name each binds, which the
 //! index keeps only as "something from there".
-use super::{defs::script, modules::inline_depth, source::Source, text::pieces};
+use super::{
+    defs::script,
+    modules::inline_depth,
+    source::Source,
+    text::{close_of, pieces, trim_back, word_before, word_end},
+};
 use crate::index::{
     Result,
     extract::{
@@ -26,6 +31,13 @@ pub(super) enum Bound {
     Module { file: i64 },
     /// Something the index does not hold, such as a library.
     Outside,
+}
+
+impl Bound {
+    fn named(file: i64, name: &str) -> Self {
+        let name = name.to_owned();
+        Self::Name { file, name }
+    }
 }
 
 /// Rust's `use path::*`.
@@ -95,7 +107,8 @@ impl Imports {
         match source.grammar {
             Grammar::Rust => out.rust(source, &edges),
             Grammar::Python => out.python(source),
-            grammar if script(grammar) => out.script(&edges),
+            grammar if script(grammar) => out.script(source, &edges),
+            Grammar::Zig => out.zig(source),
             Grammar::C | Grammar::Cpp => out.globs.extend(edges.iter().filter_map(|e| e.file)),
             _ => out.packages(&edges),
         }
@@ -132,6 +145,11 @@ impl Imports {
         self.spelled.get(spelling).copied()
     }
 
+    /// Whether the file imports anything of `file`.
+    pub fn reaches(&self, file: i64) -> bool {
+        self.spelled.values().any(|reached| *reached == Some(file))
+    }
+
     /// The file a module path written here reaches.
     pub fn module(&self, spelling: &str) -> Option<i64> {
         self.spelled.get(spelling).copied().flatten()
@@ -142,6 +160,10 @@ impl Imports {
         if !known.contains(&bound) {
             known.push(bound);
         }
+    }
+
+    fn pass_on(&mut self, name: &str, bound: Bound) {
+        self.exports.entry(name.to_owned()).or_default().push(bound);
     }
 
     /// Rust paths are kept as written; [`super::modules`] follows them when
@@ -222,34 +244,50 @@ impl Imports {
                 let package = self.module(module);
                 let bound = match (self.module(&format!("{module}{name}")), package) {
                     (Some(file), _) => Bound::Module { file },
-                    (None, Some(file)) => Bound::Name {
-                        file,
-                        name: name.to_owned(),
-                    },
+                    (None, Some(file)) => Bound::named(file, name),
                     (None, None) => Bound::Outside,
                 };
                 self.bind(local, bound);
             } else {
-                let name = name.to_owned();
-                let bound = self
-                    .module(module)
-                    .map_or(Bound::Outside, |file| Bound::Name { file, name });
-                self.bind(local, bound);
+                let home = self.module(module);
+                // One of its own the index could not find.
+                if home.is_none() && module.starts_with('.') {
+                    continue;
+                }
+                self.bind(
+                    local,
+                    home.map_or(Bound::Outside, |file| Bound::named(file, name)),
+                );
             }
         }
     }
 
-    fn script(&mut self, edges: &[Edge]) {
-        for edge in edges {
+    fn script(&mut self, source: &Source, edges: &[Edge]) {
+        for (_, statement) in source.imports() {
+            // `export { name as other };` names the file's own.
+            let list = statement.strip_prefix("export").map(str::trim);
+            let list =
+                list.and_then(|list| list.trim_end_matches(';').trim_end().strip_suffix('}'));
+            let list = list.and_then(|list| list.strip_prefix('{')).unwrap_or("");
+            for item in pieces(list) {
+                if let (name, Some(other)) = renamed(item) {
+                    self.pass_on(other, Bound::named(source.id, name));
+                }
+            }
+        }
+        // One of the repository's own files the index could not find says
+        // nothing of the names it gives.
+        let own = |edge: &&Edge| edge.spelling.starts_with(['.', '#', '~']);
+        for edge in edges
+            .iter()
+            .filter(|edge| edge.file.is_some() || !own(edge))
+        {
             let spec = ReexportSpec::decode(edge.reexport, edge.names.as_deref());
             let bound = |to: fn(i64) -> Bound| edge.file.map_or(Bound::Outside, to);
             let named = |name: &str| {
                 edge.file.map_or(Bound::Outside, |file| match name {
                     "default" => Bound::Default { file },
-                    _ => Bound::Name {
-                        file,
-                        name: name.to_owned(),
-                    },
+                    _ => Bound::named(file, name),
                 })
             };
             for (name, local) in &spec.import_aliases {
@@ -265,16 +303,37 @@ impl Imports {
                 self.globs.extend(edge.file);
             }
             for (name, exported) in &spec.bindings {
-                let known = self.exports.entry(exported.clone()).or_default();
-                known.push(named(name));
+                self.pass_on(exported, named(name));
             }
             for namespace in &spec.namespaces {
-                let known = self.exports.entry(namespace.clone()).or_default();
-                known.push(bound(|file| Bound::Module { file }));
+                self.pass_on(namespace, bound(|file| Bound::Module { file }));
             }
             if spec.wildcard {
                 self.export_globs.extend(edge.file);
             }
+        }
+    }
+
+    /// `const a = @import("a.zig");`, or one name of it: `@import(..).b`.
+    fn zig(&mut self, source: &Source) {
+        let text = source.masked();
+        for (at, call) in text.match_indices("@import(") {
+            let from = at + call.len();
+            let head = text.get(..trim_back(text, at)).unwrap_or("");
+            let (Some(close), Some(left)) = (close_of(text, from - 1), head.strip_suffix('='))
+            else {
+                continue;
+            };
+            let (local, _) = word_before(text, trim_back(text, left.len()));
+            let rest = text.get(close + 1..).unwrap_or("");
+            let item = rest.strip_prefix('.').unwrap_or("");
+            let item = item.get(..word_end(item, 0)).unwrap_or("");
+            let file = self.module(source.written(from, close).trim().trim_matches('"'));
+            let bound = file.map_or(Bound::Outside, |file| match item {
+                "" => Bound::Module { file },
+                item => Bound::named(file, item),
+            });
+            self.bind(local, bound);
         }
     }
 
@@ -297,8 +356,7 @@ impl Imports {
                 self.bind(local, Bound::Module { file });
             }
             self.bind(&last, Bound::Module { file });
-            let name = last.clone();
-            self.bind(&last, Bound::Name { file, name });
+            self.bind(&last, Bound::named(file, &last));
         }
     }
 }

@@ -428,6 +428,9 @@ pub struct Reference {
     pub enclosing_name: Option<String>,
     pub resolved_target: Option<SymbolId>,
     pub accuracy: Accuracy,
+    /// Whether the line is test code, where its calls were traced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_test: Option<bool>,
     /// The one defining file this reaches, when the target names several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<RelativePath>,

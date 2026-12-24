@@ -2,6 +2,7 @@
 //! field of the struct it is taken from, read where that type is declared.
 use super::{
     bindings::typed,
+    defs::script,
     resolve::Code,
     site::qualifiers,
     source::Source,
@@ -9,7 +10,7 @@ use super::{
         byte_at, byte_before, close_of, ident_byte, pieces, skip_ws, trim_back, word_before,
         word_end,
     },
-    written::{Value, Written},
+    written::Value,
 };
 use crate::index::{Result, extract::Grammar};
 use std::rc::Rc;
@@ -55,6 +56,28 @@ pub(super) fn matched(text: &str, at: usize) -> Option<usize> {
     (!ident_byte(byte_before(head, keyword))).then(|| trim_back(text, open))
 }
 
+/// The bytes of the type of the field `name` that an attribute uses at `at`,
+/// as `#[error("{}", name.label())]` does, declared right below it.
+pub(super) fn attributed(text: &str, at: usize, name: &str) -> Option<(usize, usize)> {
+    let mut open = opener(text, at, MAX_PATTERN)?;
+    while byte_at(text, open) == b'(' {
+        open = opener(text, open, MAX_PATTERN)?;
+    }
+    if byte_at(text, open) != b'[' {
+        return None;
+    }
+    while byte_before(text, open) == b'#' {
+        let below = skip_ws(text, close_of(text, open)? + 1);
+        if !text.get(below..)?.starts_with("#[") {
+            let body = below + text.get(below..)?.find(['{', '(', ',', ';'])?;
+            let fields = byte_at(text, body) == b'{';
+            return fields.then(|| held(text, body, Some(name), 0)).flatten();
+        }
+        open = below + 1;
+    }
+    None
+}
+
 /// The bracket open around `at`.
 pub(super) fn opener(text: &str, at: usize, most: usize) -> Option<usize> {
     let bytes = text.as_bytes();
@@ -68,6 +91,17 @@ pub(super) fn opener(text: &str, at: usize, most: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether a script takes the name at `at` out of a value: `const { name } =`
+/// or a parameter `{ name }`.
+pub(super) fn taken_out(source: &Source, at: usize) -> bool {
+    let text = source.masked();
+    let first = matches!(byte_before(text, trim_back(text, at)), b'{' | b',' | b':');
+    let open = opener(text, at, MAX_PATTERN).filter(|open| byte_at(text, *open) == b'{');
+    let close = open.and_then(|open| close_of(text, open));
+    let next = close.map(|close| byte_at(text, skip_ws(text, close + 1)));
+    script(source.grammar) && first && matches!(next, Some(b'=' | b')' | b':' | b','))
 }
 
 /// What stands for the name at `at` in the brackets opening at `open`: its
@@ -169,10 +203,7 @@ impl Code<'_> {
             let (from, to) = home.range(def.line, def.end_line);
             let body = home.masked().get(from..to).unwrap_or("");
             if let Some((from, to)) = payload(body, last, field, place) {
-                return Ok(Value::Written(Written {
-                    text: body.get(from..to).unwrap_or("").to_owned(),
-                    file: def.file,
-                }));
+                return Ok(Value::of(body.get(from..to).unwrap_or(""), def.file));
             }
         }
         Ok(Value::Unknown)

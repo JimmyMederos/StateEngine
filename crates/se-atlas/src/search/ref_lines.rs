@@ -12,6 +12,7 @@ use crate::index::{
     custody::IndexSourceRoot,
     extract::{Grammar, declared::norm_segment, find_words, generic},
 };
+use crate::query::trace::commands;
 use se_types::code::ReferenceKind as K;
 use std::collections::HashSet;
 
@@ -418,8 +419,9 @@ fn classify_use(site: &UseSite<'_>, env: &LineEnv<'_>, spec: &RefScanSpec<'_>) -
         || site.after.starts_with("::<")
         || site.after.starts_with("!(");
     let callable = matches!(spec.profile, TargetProfile::Callable(_));
-    if env.grammar == Grammar::Shell && callable && runs_command(site) {
-        let (code, start) = (site.code, site.start);
+    let (code, start) = (site.code, site.start);
+    let end = start + site.name.len();
+    if env.grammar == Grammar::Shell && callable && commands(code, start, end) {
         let (quals, tracker) = (spec.expected_qualifiers, env.impl_tracker);
         let other = bad_qual(
             code,
@@ -489,24 +491,6 @@ fn classify_use(site: &UseSite<'_>, env: &LineEnv<'_>, spec: &RefScanSpec<'_>) -
             (!(site.shadowed && env.name_only)).then_some(K::ValueUse)
         }
     }
-}
-
-/// Whether a shell function's name stands where a command does.
-fn runs_command(site: &UseSite<'_>) -> bool {
-    if site.after.starts_with('=') {
-        return false;
-    }
-    let scope = |c: char| c.is_alphanumeric() || "_-:.".contains(c);
-    let before = match site.before.ends_with("::") {
-        true => site.before.trim_end_matches(scope).trim_end(),
-        false => site.before,
-    };
-    let word = before.rsplit(char::is_whitespace).next().unwrap_or("");
-    before.is_empty()
-        || before.ends_with([';', '|', '&', '(', ')', '{', '`', '!'])
-        || kw("then do else elif if while until time exec command eval", word)
-        // `LANG=C sort_names`.
-        || word.contains('=') && !word.ends_with('=')
 }
 
 fn bad_qual(

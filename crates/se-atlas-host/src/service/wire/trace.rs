@@ -1,6 +1,6 @@
 //! Call traces on the wire: the engine's functions and calls with their
 //! evidence, cut to the byte budget from the far end inwards and counted.
-use super::{answer, checked, kind, nav, size, unknown};
+use super::{answer, checked, nav, size, unknown};
 use crate::service::{
     error::index_error,
     read::STARTING,
@@ -8,20 +8,14 @@ use crate::service::{
 };
 use se_atlas::query::{
     Answer as Found,
-    trace::{
-        self as engine, Call, DEFAULT_DEADLINE, End, Link, Looked, Place, Role, TraceRequest,
-        Traced, Ways, Which,
-    },
+    trace::{self as engine, DEFAULT_DEADLINE, TraceRequest, Traced, Which},
 };
 use se_types::{
     Read, Result, SeError,
-    code::{
-        Answer, AtlasTarget, CoverageReason, IndexSummary, RelativePath, Trace, TraceCall,
-        TraceEnd, TraceGap, TraceLink, TraceLooked, TracePlace, TraceQuery, TraceRole,
-        TraceUnparsed, TraceWays,
-    },
+    code::{Answer, AtlasTarget, CoverageReason, IndexSummary, Trace, TraceQuery},
     terminal::line,
 };
+use std::collections::BTreeSet;
 
 pub(crate) fn trace(
     shared: &Shared,
@@ -97,30 +91,22 @@ pub(crate) fn trace(
     };
     let mut index = index.clone();
     let pending = !dirty.paths.is_empty() || dirty.overflowed;
-    note(&mut index, &found, pending);
-    let mut value = wire(&found)?;
+    let limited = note(&mut index, &found, pending);
     let most = usize::from(query.budget.max_results);
-    fit(&index, &mut value, most, query.budget.max_bytes as usize);
-    value.complete = value.omitted_calls == 0
+    let mut value = fit(&index, &found.told, most, query.budget.max_bytes as usize);
+    let mut ends = value.from.iter().chain(&value.to);
+    value.complete = !limited
+        && value.omitted_calls == 0
         && value.unclear_uses == 0
-        && !found.capped
-        && !found.deadline_reached
-        && !pending
-        && found.unfollowed.is_none()
-        && found.unparsed.is_empty()
-        && value
-            .from
-            .iter()
-            .chain(&value.to)
-            .all(|end| end.omitted == 0)
-        && found.reads.unreadable + found.reads.unread + found.reads.partly + found.reads.moved
-            == 0
+        && ends.all(|end| end.omitted == 0)
         && value.places.iter().all(|place| !place.unfollowed);
     checked(answer(&index, Read::Present { value }), query.budget)
 }
 
-fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) {
+/// Say in `index` what kept the trace from being whole, if anything did.
+fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) -> bool {
     let reads = found.reads;
+    let mut limited = false;
     for (met, reason) in [
         (found.deadline_reached, CoverageReason::TimeLimit),
         (reads.unreadable > 0, CoverageReason::ReadFailure),
@@ -131,222 +117,81 @@ fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) {
         ),
         (pending || reads.moved > 0, CoverageReason::StaleSnapshot),
         (found.unfollowed.is_some(), CoverageReason::UnresolvedImport),
-        (!found.unparsed.is_empty(), CoverageReason::ParseErrors),
+        (found.told.unparsed.is_some(), CoverageReason::ParseErrors),
     ] {
         if met {
             index.note(reason);
+            limited = true;
         }
     }
-}
-
-fn count(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-
-fn wire(found: &engine::Trace) -> Result<Trace> {
-    let end = |end: &Option<End>| {
-        end.as_ref().map(|end| TraceEnd {
-            name: end.shown.clone(),
-            places: end.places.iter().copied().map(count).collect(),
-            declarations: count(end.declarations),
-            omitted: 0,
-        })
-    };
-    let unparsed = found.unparsed.first().map(|first| {
-        Ok::<_, SeError>(TraceUnparsed {
-            files: found.unparsed.len() as u64,
-            first: RelativePath::new(first)?,
-        })
-    });
-    Ok(Trace {
-        from: end(&found.from),
-        to: end(&found.to),
-        places: found.places.iter().map(place).collect::<Result<_>>()?,
-        calls: found.calls.iter().map(call).collect(),
-        ways: found.ways.as_ref().map(ways),
-        depth: u8::try_from(found.depth).unwrap_or(u8::MAX),
-        omitted_calls: 0,
-        unclear_uses: found.unclear.uses as u64,
-        outside_names: found.unclear.outside as u64,
-        files_read: found.reads.read as u64,
-        unparsed: unparsed.transpose()?,
-        complete: false,
-    })
-}
-
-fn place(place: &Place) -> Result<TracePlace> {
-    Ok(TracePlace {
-        path: RelativePath::new(&place.path)?,
-        name: place.name.clone(),
-        kind: place.kind.map(kind),
-        lines: (place.line, place.end_line),
-        role: place.role.as_ref().map(|role| match role {
-            Role::Main => TraceRole::Main,
-            Role::Test => TraceRole::Test,
-            Role::Registered(mark) => TraceRole::Registered(mark.clone()),
-            Role::Implements(name) => TraceRole::Implements(name.clone()),
-            Role::Exported => TraceRole::Exported,
-        }),
-        level: place.level,
-        unfollowed: place.unfollowed,
-    })
-}
-
-fn call(call: &Call) -> TraceCall {
-    TraceCall {
-        from: count(call.from),
-        to: count(call.to),
-        line: call.line,
-        text: call.text.clone(),
-        link: match call.link {
-            Link::Calls => TraceLink::Calls,
-            Link::Renders => TraceLink::Renders,
-            Link::Passes => TraceLink::Passes,
-        },
-        certain: call.certain,
-        choices: count(call.choices),
-        more: count(call.more),
-    }
-}
-
-fn ways(ways: &Ways) -> TraceWays {
-    let looked = |looked: &Looked| TraceLooked {
-        depth: looked.depth,
-        places: count(looked.places),
-        whole: looked.whole,
-    };
-    match ways {
-        Ways::Found(found) => {
-            let list = |way: &Vec<usize>| way.iter().copied().map(count).collect();
-            TraceWays::Found(found.iter().map(list).collect())
-        }
-        Ways::None {
-            from,
-            to,
-            nearest,
-            reversed,
-        } => TraceWays::None(TraceGap {
-            from: looked(from),
-            to: looked(to),
-            nearest: nearest.map(|(from, to)| (count(from), count(to))),
-            reversed: reversed.iter().copied().map(count).collect(),
-        }),
-    }
+    limited
 }
 
 /// Keep the calls nearest the function asked about: at most `most`, and as
 /// many as `max_bytes` holds. Functions with nothing to list go before calls
 /// do, down to [`QUIET`] of them. Ways are never cut; they are few and short.
-fn fit(index: &IndexSummary, value: &mut Trace, most: usize, max_bytes: usize) {
-    let total = value.calls.len();
-    let tree = value.ways.is_none();
-    let mut kept = if tree { total.min(most) } else { total };
+fn fit(index: &IndexSummary, whole: &Trace, most: usize, max_bytes: usize) -> Trace {
+    let tree = whole.ways.is_none();
+    let mut kept = whole.calls.len().min(if tree { most } else { usize::MAX });
     let mut quiet = usize::MAX;
     loop {
-        keep(value, kept, quiet);
-        if size(&answer(index, Read::Present { value: &*value })) <= max_bytes {
-            break;
-        }
-        let idle = [&value.from, &value.to]
-            .into_iter()
-            .flatten()
-            .map(|end| end.places.len())
-            .sum::<usize>();
+        let value = keep(whole, kept, quiet);
+        let fits = size(&answer(index, Read::Present { value: &value })) <= max_bytes;
+        let ends = value.from.iter().chain(&value.to);
         match quiet {
-            usize::MAX => quiet = idle / 2,
-            quiet_now if quiet_now > QUIET => quiet = quiet_now / 2,
+            _ if fits => return value,
+            usize::MAX => quiet = ends.map(|end| end.places.len()).sum::<usize>() / 2,
+            now if now > QUIET => quiet = now / 2,
             _ if tree && kept > 0 => kept = kept * 3 / 4,
-            1.. => quiet /= 2,
-            0 => break,
+            0 => return value,
+            now => quiet = now / 2,
         }
     }
-    value.omitted_calls = (total - kept) as u64;
 }
 
 /// Functions with nothing to list that are still named when calls are cut.
 const QUIET: usize = 8;
 
-/// Drop every call after the first `kept`, all but `quiet` of each end's
-/// functions no call names, then the places nothing names. A place whose own
-/// calls went is no longer followed.
-fn keep(value: &mut Trace, kept: usize, quiet: usize) {
-    let dropped = value.calls.split_off(kept.min(value.calls.len()));
-    let downwards = value.from.is_some();
-    for call in &dropped {
-        let near = if downwards { call.from } else { call.to };
-        if let Some(place) = value.places.get_mut(near as usize) {
+/// The first `kept` calls of `whole`, the functions they name and `quiet` of
+/// each end's that none does. One whose own calls went is not followed.
+fn keep(whole: &Trace, kept: usize, quiet: usize) -> Trace {
+    let (calls, dropped) = whole.calls.split_at(kept.min(whole.calls.len()));
+    let mut named: BTreeSet<u32> = calls.iter().flat_map(|call| [call.from, call.to]).collect();
+    let mut out = Trace {
+        calls: calls.to_vec(),
+        omitted_calls: dropped.len() as u64,
+        ..whole.clone()
+    };
+    for call in dropped {
+        let near = if whole.from.is_some() {
+            call.from
+        } else {
+            call.to
+        };
+        if let Some(place) = out.places.get_mut(near as usize) {
             place.unfollowed = true;
         }
     }
-    let mut named = vec![false; value.places.len()];
-    let mut name = |place: u32| {
-        let slot = named.get_mut(place as usize);
-        slot.is_some_and(|named| !std::mem::replace(named, true))
-    };
-    let calls = value.calls.iter();
-    for place in calls.flat_map(|call| [call.from, call.to]) {
-        name(place);
-    }
-    if let Some(TraceWays::None(TraceGap {
-        nearest: Some((from, to)),
-        ..
-    })) = &value.ways
-    {
-        name(*from);
-        name(*to);
-    }
-    for end in value.from.iter_mut().chain(&mut value.to) {
+    for end in out.from.iter_mut().chain(&mut out.to) {
         let (before, mut left) = (end.places.len(), quiet);
-        end.places.retain(|place| {
-            let idle = name(*place);
-            let stays = !idle || left > 0;
-            left = left.saturating_sub(usize::from(idle));
+        end.places.retain(|at| {
+            let stays = named.contains(at) || left > 0;
+            left -= usize::from(stays && named.insert(*at));
             stays
         });
-        end.omitted += count(before - end.places.len());
+        end.omitted = (before - end.places.len()) as u32;
     }
-    renumber(value);
-}
-
-/// Drop the places nothing names, and count the rest anew.
-fn renumber(value: &mut Trace) {
-    let mut named = vec![false; value.places.len()];
-    numbers(value, |place| {
-        if let Some(named) = named.get_mut(*place as usize) {
-            *named = true;
-        }
-    });
-    let mut moved = Vec::with_capacity(named.len());
-    let mut next = 0;
-    for named in &named {
-        moved.push(next);
-        next += u32::from(*named);
+    // What nothing names goes, and the rest are counted anew.
+    let named: Vec<u32> = named.into_iter().collect();
+    let anew = |at: &mut u32| *at = named.partition_point(|known| known < at) as u32;
+    for call in &mut out.calls {
+        anew(&mut call.from);
+        anew(&mut call.to);
     }
-    let mut at = 0;
-    value.places.retain(|_| {
-        at += 1;
-        named.get(at - 1).copied().unwrap_or(false)
-    });
-    numbers(value, |place| {
-        if let Some(moved) = moved.get(*place as usize) {
-            *place = *moved;
-        }
-    });
-}
-
-/// Every number in the answer that stands for a place.
-fn numbers(value: &mut Trace, mut each: impl FnMut(&mut u32)) {
-    for call in &mut value.calls {
-        each(&mut call.from);
-        each(&mut call.to);
+    for end in out.from.iter_mut().chain(&mut out.to) {
+        end.places.iter_mut().for_each(anew);
     }
-    for end in value.from.iter_mut().chain(&mut value.to) {
-        end.places.iter_mut().for_each(&mut each);
-    }
-    if let Some(TraceWays::None(gap)) = &mut value.ways
-        && let Some((from, to)) = &mut gap.nearest
-    {
-        each(from);
-        each(to);
-    }
+    let places = named.iter().map(|at| out.places.get(*at as usize).cloned());
+    out.places = places.flatten().collect();
+    out
 }

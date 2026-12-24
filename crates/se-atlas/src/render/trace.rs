@@ -4,12 +4,11 @@
 use super::{
     escape, footer,
     inspect::Surface,
-    pages::{available, fewest_dropped},
-    rows::{Limits, Note, Row, list},
+    pages::{Fit, available, fewest_dropped, finish},
     unfollowed,
 };
 use crate::{
-    errors::{AtlasResult, capacity},
+    errors::AtlasResult,
     query::trace::{MAX_DEPTH, understood},
 };
 use se_types::{Read, code::*};
@@ -22,10 +21,12 @@ const CODE: usize = 110;
 const NAMED: usize = 4;
 
 pub fn trace(answer: &Answer<Read<Trace>>, max: usize, surface: Surface) -> AtlasResult<String> {
+    let fit = Fit { max, surface };
     let value = match available(&answer.data) {
         Ok(value) => value,
-        Err(text) => return bounded(text + &footer(&answer.index), max),
+        Err(text) => return finish(text, &answer.index, true, None, fit),
     };
+    let room = max.saturating_sub(footer(&answer.index).len());
     let text = |cut: usize| {
         let mut out = String::new();
         let shown = Shown {
@@ -41,18 +42,18 @@ pub fn trace(answer: &Answer<Read<Trace>>, max: usize, surface: Surface) -> Atla
             None => shown.tree(&mut out),
         }
         shown.limits(&mut out, cut as u64 + value.omitted_calls);
-        out + &footer(&answer.index)
+        out
     };
     // Ways are few and short; only a tree is cut, from its far end inwards.
     let total = match value.ways {
         Some(_) => 0,
         None => value.calls.len(),
     };
-    let cut = match text(0).len() <= max {
+    let cut = match text(0).len() <= room {
         true => 0,
-        false => fewest_dropped(total, |cut| text(cut).len() <= max),
+        false => fewest_dropped(total, |cut| text(cut).len() <= room),
     };
-    bounded(text(cut), max)
+    finish(text(cut), &answer.index, true, None, fit)
 }
 
 /// What ends a "none found" that is only so far.
@@ -75,17 +76,6 @@ fn so_far(reasons: &[CoverageReason], value: &Trace) -> &'static str {
     } else {
         ""
     }
-}
-
-fn bounded(text: String, max: usize) -> AtlasResult<String> {
-    if text.len() > max {
-        return Err(capacity(
-            "Atlas compact response bytes",
-            text.len() as u64,
-            max as u64,
-        ));
-    }
-    Ok(text)
 }
 
 struct Shown<'a> {
@@ -139,25 +129,15 @@ impl<'a> Shown<'a> {
                 end.declarations
             );
         }
-        let (mut quiet, mut tested) = (Vec::new(), Vec::new());
-        let mut cut = Vec::new();
+        let mut idle: Vec<(String, Vec<u32>)> = Vec::new();
         let mut branch = Branch::default();
         branch.opened.extend(&end.places);
-        let flat = callers && self.flat(end);
         for &root in &end.places {
-            if self.under(root, callers).next().is_none() {
-                match self.lost(root, callers) {
-                    true => cut.push(root),
-                    false => quiet.push(root),
+            if let Some(why) = self.idle(root, callers) {
+                match idle.iter_mut().find(|(known, _)| *known == why) {
+                    Some((_, roots)) => roots.push(root),
+                    None => idle.push((why, vec![root])),
                 }
-                continue;
-            }
-            if callers && self.under(root, true).all(|call| self.is_test(call.from)) {
-                tested.push(root);
-                continue;
-            }
-            if flat {
-                self.listed(out);
                 continue;
             }
             let mut depth = 0;
@@ -170,42 +150,41 @@ impl<'a> Shown<'a> {
             self.children(out, root, callers, depth, &mut branch);
             branch.open.pop();
         }
-        let known = |at: &u32| {
-            self.place(*at)
-                .is_none_or(|place| understood(place.path.as_str()))
-        };
-        let (quiet, untold): (Vec<u32>, Vec<u32>) = quiet.into_iter().partition(known);
-        let what = if callers { "callers" } else { "calls" };
-        let none = format!("no {what} found{}", self.so_far);
-        self.quiet(out, &none, &quiet, end);
-        self.quiet(out, &format!("{what} found but cut to fit"), &cut, end);
-        let what = if callers {
-            "who calls it"
-        } else {
-            "what it calls"
-        };
-        self.quiet(
-            out,
-            &format!("cannot tell {what}: {UNFOLLOWED}"),
-            &untold,
-            end,
-        );
-        let (tested, untold): (Vec<u32>, Vec<u32>) = tested.into_iter().partition(known);
-        self.quiet(out, "no callers outside tests", &tested, end);
-        self.quiet(out, "only tests are known to call it", &untold, end);
+        for (why, roots) in &idle {
+            self.quiet(out, why, roots, end);
+        }
         if callers {
             self.tests(out);
         }
         self.further(out, end);
     }
 
-    /// Whether calls of `at` were found and then cut to fit.
-    fn lost(&self, at: u32, callers: bool) -> bool {
-        self.place(at).is_some_and(|place| place.unfollowed)
-            || self.value.calls.iter().any(|call| {
-                let near = if callers { call.to } else { call.from };
-                near == at
-            })
+    /// Why nothing is listed under one of the end's own functions.
+    fn idle(&self, at: u32, callers: bool) -> Option<String> {
+        let (what, unknown) = match callers {
+            true => ("callers", "who calls it"),
+            false => ("calls", "what it calls"),
+        };
+        let place = self.place(at)?;
+        let known = understood(place.path.as_str());
+        let mut listed = self.under(at, callers).peekable();
+        Some(if listed.peek().is_none() {
+            // The calls found of it were cut to fit.
+            let near = |call: &TraceCall| if callers { call.to } else { call.from };
+            if place.unfollowed || self.value.calls.iter().any(|call| near(call) == at) {
+                format!("{what} found but cut to fit")
+            } else if known {
+                format!("no {what} found{}", self.so_far)
+            } else {
+                format!("cannot tell {unknown}: {UNFOLLOWED}")
+            }
+        } else if !callers || listed.any(|call| !self.is_test(call.from)) {
+            return None;
+        } else if known {
+            "no callers outside tests".to_owned()
+        } else {
+            "only tests are known to call it".to_owned()
+        })
     }
 
     /// The end's own functions that did not fit.
@@ -218,53 +197,6 @@ impl<'a> Shown<'a> {
                 end.omitted,
                 escape(&end.name)
             );
-        }
-    }
-
-    /// Whether every caller listed calls the one end itself.
-    fn flat(&self, end: &TraceEnd) -> bool {
-        let ([root], 0) = (end.places.as_slice(), end.omitted) else {
-            return false;
-        };
-        let mut listed = self.calls.iter().filter(|call| !self.is_test(call.from));
-        listed.all(|call| call.to == *root)
-    }
-
-    /// Callers with none of their own to show, under one header per file as
-    /// every other answer lists lines of code.
-    fn listed(&self, out: &mut String) {
-        for certain in [true, false] {
-            let wanted = |call: &&TraceCall| call.certain == certain && !self.is_test(call.from);
-            let mut lines: Vec<_> = self
-                .calls
-                .iter()
-                .filter(wanted)
-                .filter_map(|call| {
-                    let from = self.place(call.from)?;
-                    let within = format!("{}{}", from.name, self.entry(from, call.from));
-                    Some((from.path.as_str(), call, within, shortened(call)))
-                })
-                .collect();
-            lines.sort_by_key(|(path, call, ..)| (*path, call.line));
-            if lines.is_empty() {
-                continue;
-            }
-            if !certain {
-                out.push_str("maybe (the name fits; the receiver's type is not proven):\n");
-            }
-            let rows: Vec<Row<'_>> = lines
-                .iter()
-                .map(|(path, call, within, text)| Row {
-                    path,
-                    line: Some(call.line),
-                    within: Some(within),
-                    tag: how(call),
-                    text,
-                    note: Note::default(),
-                    more: 0,
-                })
-                .collect();
-            list(out, &rows, Limits::ALL);
         }
     }
 
@@ -481,9 +413,6 @@ impl<'a> Shown<'a> {
                 looked.depth, looked.places
             );
         }
-        if let Some((from, to)) = gap.nearest {
-            let _ = writeln!(out, "  nearest: {} and {}", self.at(from), self.at(to));
-        }
         if !gap.reversed.is_empty() {
             out.push_str("the other direction has one:\n");
             self.steps(out, &gap.reversed);
@@ -493,9 +422,7 @@ impl<'a> Shown<'a> {
     /// What the answer leaves out, each only when there is some.
     fn limits(&self, out: &mut String, cut: u64) {
         let value = self.value;
-        let flat = value.to.as_ref().is_some_and(|end| self.flat(end));
-        let marked = value.ways.is_some() || !flat;
-        if marked && self.calls.iter().any(|call| !call.certain) {
+        if self.calls.iter().any(|call| !call.certain) {
             out.push_str("? = maybe: the name fits, the receiver's type is not proven\n");
         }
         if !self.told && !out.contains(UNFOLLOWED) {

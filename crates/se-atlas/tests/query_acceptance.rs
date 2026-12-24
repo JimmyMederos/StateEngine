@@ -344,16 +344,13 @@ fn typo_suggestions_cap_at_three_and_skip_dead_compact_tokens() -> TestResult {
 #[test]
 fn refs_phase_ordering_and_hyphenated_crate_matching() -> TestResult {
     let mut owned: Vec<(String, String)> = (0..MAX_SCAN_FILES + 4)
-        .map(|i| (format!("a/noise{i:02}.js"), "dispatch();\n".into()))
+        .map(|i| (format!("a/noise{i:02}.js"), "new Dispatch();\n".into()))
         .collect();
-    owned.push((
-        "lib/core.js".into(),
-        "export function dispatch() {}\n".into(),
-    ));
-    owned.push(("lib/sibling.js".into(), "dispatch();\n".into()));
+    owned.push(("lib/core.js".into(), "export class Dispatch {}\n".into()));
+    owned.push(("lib/sibling.js".into(), "new Dispatch();\n".into()));
     owned.push((
         "z/importer.js".into(),
-        "import { dispatch } from '../lib/core.js';\ndispatch();\n".into(),
+        "import { Dispatch } from '../lib/core.js';\nnew Dispatch();\n".into(),
     ));
     owned.push((
         "crates/foo-bar/src/lib.rs".into(),
@@ -373,10 +370,10 @@ fn refs_phase_ordering_and_hyphenated_crate_matching() -> TestResult {
     let Answer::Found(p1) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("dispatch".into())),
+        &RefsRequest::new(Target::Symbol("Dispatch".into())),
     )?
     else {
-        return Err("dispatch must resolve".into());
+        return Err("Dispatch must resolve".into());
     };
     assert_eq!(p1.imported_candidates, 3);
     assert_eq!(p1.files_read, MAX_SCAN_FILES);
@@ -391,7 +388,7 @@ fn refs_phase_ordering_and_hyphenated_crate_matching() -> TestResult {
             .all(|g| g.accuracy == RefAccuracy::NameOnly)
     );
 
-    let mut req2 = RefsRequest::new(Target::Symbol("dispatch".into()));
+    let mut req2 = RefsRequest::new(Target::Symbol("Dispatch".into()));
     req2.cursor = p1.next_cursor;
     let Answer::Found(p2) = refs(&reader, &repo.root, &req2)? else {
         return Err("page 2 must resolve".into());

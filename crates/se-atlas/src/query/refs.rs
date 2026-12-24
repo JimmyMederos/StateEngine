@@ -15,9 +15,15 @@
 //! outside the target is no candidate, and when the target names several
 //! defining files each group says which one it reaches.
 //!
+//! Uses of functions and methods are not looked for this way: the call trace
+//! says what each line means ([`super::trace`]), so a method is not credited
+//! with calls of another type's. What it cannot settle is name-only.
+//!
 //! Each page reads at most [`MAX_SCAN_FILES`] files or [`MAX_SCAN_BYTES`]
 //! through [`IndexSourceRoot`] custody and keeps only lines where the name
 //! stands as a whole identifier. Declaration lines are not references.
+mod traced;
+
 use super::{
     Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of,
     homonyms::bound_elsewhere,
@@ -25,6 +31,7 @@ use super::{
     profile::{declaring_lines, owner_holders, scan_profile},
     symbol_importers_with_chains,
     target::{file_symbols, resolve_in, tightest_enclosing},
+    trace,
 };
 use crate::index::{
     Result,
@@ -52,9 +59,10 @@ pub const MAX_SCAN_BYTES: u64 = 4 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefAccuracy {
     /// The file defines the target, imports a defining file, or is module
-    /// source in a defining file's directory; it holds the name.
+    /// source in a defining file's directory; it holds the name. For a
+    /// function, scope, import or the receiver's type settles each line.
     ImportedFile,
-    /// The file only holds the name.
+    /// The file only holds the name, or nothing settles whose it is.
     NameOnly,
 }
 
@@ -97,6 +105,8 @@ pub struct RefLine {
     pub line: u32,
     pub text: String,
     pub kind: ReferenceKind,
+    /// Whether it is test code, where that is known.
+    pub in_test: Option<bool>,
     pub enclosing: Option<EnclosingSymbol>,
 }
 
@@ -211,6 +221,11 @@ fn refs_with_hook(
         Ok(target) => target,
         Err(answer) => return Ok(answer),
     };
+    if trace::followed(target.symbols()) {
+        return Ok(Answer::Found(traced::traced(
+            &snapshot, root, &target, request,
+        )?));
+    }
     let cand = candidates(&snapshot, &target, &budget)?;
     let (name, candidates, walk_stop) = (cand.name, cand.candidates, cand.walk_stop);
     let (profile, expected_qualifiers) = scan_profile(&snapshot, &target)?;
@@ -284,12 +299,15 @@ fn refs_with_hook(
         }
     }
     attach_enclosing(&snapshot, &group_files, &mut out.groups)?;
-    let proven = |group: &RefGroup| group.accuracy == RefAccuracy::ImportedFile;
     if request.cursor.is_none() && !out.groups.iter().any(proven) {
         out.unfollowed = super::unfollowed(target.files());
     }
     out.name = name;
     Ok(Answer::Found(out))
+}
+
+fn proven(group: &RefGroup) -> bool {
+    group.accuracy == RefAccuracy::ImportedFile
 }
 
 struct ScanContext<'a> {
@@ -373,6 +391,7 @@ fn scan_candidate(
                     line,
                     text,
                     kind,
+                    in_test: None,
                     enclosing: None,
                 });
             }
@@ -692,7 +711,7 @@ mod tests {
     fn importers_are_read_before_name_only_files_under_the_scan_cap() -> TestResult {
         let noise: Vec<(String, String)> = (0..MAX_SCAN_FILES + 5)
             .map(|n| {
-                let text = format!("run();\nexport const n{n} = 1;\n");
+                let text = format!("new Run();\nexport const n{n} = 1;\n");
                 (format!("a/noise{n:02}.js"), text)
             })
             .collect();
@@ -700,15 +719,15 @@ mod tests {
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_str()))
             .collect();
-        files.push(("lib/def.js", "export function run() {}\n"));
+        files.push(("lib/def.js", "export class Run {}\n"));
         files.push((
             "z/user.js",
-            "import { run } from '../lib/def.js';\nrun();\n",
+            "import { Run } from '../lib/def.js';\nnew Run();\n",
         ));
         let repo = Repo::build(&files)?;
-        let request = RefsRequest::new(Target::Symbol("run".into()));
+        let request = RefsRequest::new(Target::Symbol("Run".into()));
         let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
-            return Err("run must resolve".into());
+            return Err("Run must resolve".into());
         };
         assert_eq!(found.candidates, MAX_SCAN_FILES + 7);
         assert_eq!(

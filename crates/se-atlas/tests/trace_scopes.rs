@@ -5,8 +5,9 @@ mod support;
 
 use se_atlas::query::{
     Target,
-    trace::{Call, Trace, TraceRequest, Traced, trace},
+    trace::{Trace, TraceRequest, Traced, trace},
 };
+use se_types::code::{AtlasText, TraceCall};
 use std::time::Duration;
 use support::{TestRepo, TestResult};
 
@@ -28,15 +29,15 @@ fn asked(repo: &TestRepo, from: Option<&str>, to: Option<&str>) -> Outcome<Trace
 
 /// `path:line caller>callee`, led by `?` when only possible.
 fn listed(found: &Trace) -> Vec<String> {
-    let show = |call: &Call| {
-        let place = |at: usize| found.places.get(at);
+    let show = |call: &TraceCall| {
+        let place = |at: u32| found.told.places.get(at as usize);
         let path = place(call.from).map_or("", |from| from.path.as_str());
-        let name = |at: usize| place(at).map_or("", |place| place.name.as_str());
+        let name = |at: u32| place(at).map_or("", |place| place.name.as_str());
         let doubt = if call.certain { "" } else { "?" };
         let (from, to) = (name(call.from), name(call.to));
         format!("{doubt}{path}:{} {from}>{to}", call.line)
     };
-    let mut calls: Vec<String> = found.calls.iter().map(show).collect();
+    let mut calls: Vec<String> = found.told.calls.iter().map(show).collect();
     calls.sort();
     calls
 }
@@ -47,8 +48,14 @@ fn only_marked(api: (&str, &str), path: &str, text: &str) -> TestResult {
     let repo = TestRepo::build("trace-scopes", &[api, (path, text)])?;
     let found = asked(&repo, None, Some(&format!("{}:1", api.0)))?;
     let mut lines: Vec<u32> = Vec::new();
-    for call in &found.calls {
-        if call.certain && found.places.get(call.from).is_some_and(|p| p.path == path) {
+    for call in &found.told.calls {
+        if call.certain
+            && found
+                .told
+                .places
+                .get(call.from as usize)
+                .is_some_and(|p| p.path.as_str() == path)
+        {
             lines.push(call.line);
         }
     }
@@ -291,7 +298,7 @@ export function user() { return load(1) }
         ["web/a.ts:6 user>load"]
     );
     let by_name = asked(&repo, None, Some("load"))?;
-    assert_eq!(by_name.to.map(|end| end.declarations), Some(1));
+    assert_eq!(by_name.told.to.map(|end| end.declarations), Some(1));
     Ok(())
 }
 
