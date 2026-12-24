@@ -27,7 +27,7 @@ mod traced;
 
 use super::{
     Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of,
-    homonyms::bound_elsewhere,
+    homonyms::{bound_elsewhere, named_elsewhere},
     importers, imports_by_name, match_qualifiers, matched_symbol_entries, name_postings,
     page_limit,
     profile::{declaring_lines, owner_holders, scan_profile},
@@ -489,6 +489,8 @@ struct SymbolImporters<'a> {
     files: Vec<i64>,
     /// Importers of a defining file that do not import the symbol.
     rejected: HashSet<i64>,
+    /// Those that import the name itself from somewhere else.
+    unsure: HashSet<i64>,
     names: HashMap<i64, BTreeSet<String>>,
     quals: HashMap<i64, HashSet<String>>,
     /// The defining files each importer reaches.
@@ -524,16 +526,24 @@ fn symbol_import_sites<'a>(
             super::WalkBounds::new(Some(budget)),
         )?;
         out.walk_stop.merge(stop);
-        for (importer, match_chains) in sym_imps {
+        for (&importer, match_chains) in &sym_imps {
             if budget.expired() {
                 out.walk_stop.deadline_reached = true;
                 break;
             }
-            let entries =
-                matched_symbol_entries(snapshot, &mut postings_cache, importer, &match_chains)?;
+            let mut entries =
+                matched_symbol_entries(snapshot, &mut postings_cache, importer, match_chains)?;
             if entries.is_empty() {
                 out.rejected.insert(importer);
                 continue;
+            }
+            let gives = |from| from == file.id || sym_imps.contains_key(&from);
+            if named_elsewhere(snapshot, importer, &symbol.name, gives)? {
+                entries.retain(|(one, _)| one.encoded_scan() != symbol.name);
+                if entries.is_empty() {
+                    out.unsure.insert(importer);
+                    continue;
+                }
             }
             out.files.push(importer);
             out.origins.entry(importer).or_default().insert(&file.path);
@@ -564,13 +574,15 @@ fn symbol_candidates(
     let SymbolImporters {
         files: imported,
         rejected,
+        unsure,
         names: mut imported_names,
         quals: mut imported_quals,
         origins,
         walk_stop,
     } = symbol_import_sites(snapshot, symbol, defining, &postings, budget)?;
     let mut seen: HashSet<i64> = imported.iter().copied().chain(rejected).collect();
-    seen.extend(bound_elsewhere(snapshot, target, &postings, budget)?);
+    let bound = bound_elsewhere(snapshot, target, &postings, budget)?;
+    seen.extend(bound.difference(&unsure));
     let mut rest = paths(snapshot, postings.into_iter().filter(|f| !seen.contains(f)))?;
     rest.sort_unstable();
     let dirs: HashSet<&str> = defining.iter().map(|file| dir_of(&file.path)).collect();

@@ -641,3 +641,44 @@ fn a_file_that_imports_a_namesake_is_no_possible_use_however_common_the_name() -
     assert_eq!(paths, ["py/review.py"], "{found:?}");
     Ok(())
 }
+
+/// A path in the code to one item of a module brings no other name of it, so
+/// an import by name from elsewhere is what the bare name means.
+#[test]
+fn an_import_by_name_beats_a_path_to_something_beside_a_namesake() -> TestResult {
+    let user = |from: &str| {
+        format!(
+            "use crate::{from}::Outline;\npub fn r(o: Outline) {{\n    crate::outline::draw();\n}}\n"
+        )
+    };
+    let (wire, prelude) = (user("wire"), user("prelude"));
+    let repo = TestRepo::build(
+        "refs-named-elsewhere",
+        &[
+            (
+                "src/lib.rs",
+                "mod outline;\nmod prelude;\nmod wire;\nmod a;\nmod b;\n",
+            ),
+            ("src/outline.rs", "pub struct Outline;\npub fn draw() {}\n"),
+            ("src/wire.rs", "pub struct Outline;\n"),
+            ("src/prelude.rs", "pub use crate::outline::Outline;\n"),
+            ("src/a.rs", wire.as_str()),
+            ("src/b.rs", prelude.as_str()),
+        ],
+    )?;
+    let request = RefsRequest::new(Target::Auto("src/outline.rs:1".into()));
+    let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
+        return Err("the struct must resolve".into());
+    };
+    let sure = |path: &str| {
+        let mut groups = found.groups.iter().filter(|group| group.path == path);
+        groups.next().map(|group| group.accuracy)
+    };
+    assert_eq!(sure("src/a.rs"), Some(RefAccuracy::NameOnly), "{found:?}");
+    assert_eq!(
+        sure("src/b.rs"),
+        Some(RefAccuracy::ImportedFile),
+        "{found:?}"
+    );
+    Ok(())
+}

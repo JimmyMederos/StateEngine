@@ -72,6 +72,34 @@ pub(crate) fn bound_elsewhere(
     Ok(bound)
 }
 
+/// Whether `file` imports `name` by name, and never from a file that `gives`
+/// the one asked about. That beats whatever an open import may bring, or a
+/// path in its code to something beside it.
+pub(crate) fn named_elsewhere(
+    snapshot: &ReadSnapshot<'_>,
+    file: i64,
+    name: &str,
+    gives: impl Fn(i64) -> bool,
+) -> Result<bool> {
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT target_file, reexport, reexport_names FROM imp
+         WHERE file=?1 AND instr(reexport_names, ?2) > 0",
+    )?;
+    let mut rows = select.query(rusqlite::params![file, name])?;
+    let mut elsewhere = false;
+    while let Some(row) = rows.next()? {
+        let names: Option<String> = row.get(2)?;
+        let spec = ReexportSpec::decode(row.get(1)?, names.as_deref());
+        if spec.import_aliases.iter().any(|(_, local)| local == name) {
+            if row.get::<_, Option<i64>>(0)?.is_some_and(&gives) {
+                return Ok(false);
+            }
+            elsewhere = true;
+        }
+    }
+    Ok(elsewhere)
+}
+
 /// Other files declaring `name` at their top level, those of the target's
 /// language first, as they are who it is confused with. A Rust `impl` block names
 /// a type declared elsewhere, and a C header declares what its source defines,
