@@ -242,7 +242,7 @@ fn a_new_signature_counts_the_imports_prose_and_namesakes_it_leaves_out() -> Tes
 }
 
 #[test]
-fn a_removed_function_and_a_deleted_file_say_what_still_needs_them() -> TestResult {
+fn a_removed_function_and_those_of_a_deleted_file_say_what_still_needs_them() -> TestResult {
     let mut live = live("diff-names-removed")?;
     let at = GUARD.find("pub fn unused_helper").ok_or("no helper")?;
     live.repo.write("src/guard.rs", &GUARD[..at])?;
@@ -257,14 +257,9 @@ fn a_removed_function_and_a_deleted_file_say_what_still_needs_them() -> TestResu
         let found = scope.names.iter().find(|name| name.name == wanted);
         found.ok_or_else(|| format!("{wanted} is not told: {:?}", scope.names))
     };
-    let file = [
-        ("src/lib.rs", 1, UsePlace::Code),
-        ("src/user.rs", 1, UsePlace::Code),
-    ];
-    assert_eq!(lines(of("guard.rs")?), file);
     assert_eq!(of("exact_host")?.code.lines, 2);
     assert!(
-        text.contains("removed: guard.rs (src/guard.rs)\n"),
+        text.contains("removed: exact_host (src/guard.rs)\n"),
         "{text}"
     );
     live.stop(STOP_TIMEOUT)

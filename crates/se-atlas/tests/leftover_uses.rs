@@ -5,7 +5,7 @@ mod support;
 use se_atlas::{
     index::extract::SymbolKind,
     query::{
-        leftovers::{Leftovers, Place, file_leftovers, leftovers},
+        leftovers::{Leftovers, Place, leftovers},
         names::{Change, NameDelta},
     },
 };
@@ -190,36 +190,6 @@ fn a_private_function_is_sought_only_in_its_own_module() -> TestResult {
     ];
     assert_eq!(places(&found), lines, "{found:?}");
     assert_eq!(found.others.lines, 1, "{found:?}");
-    Ok(())
-}
-
-#[test]
-fn a_lost_file_is_found_by_its_module_and_by_its_name() -> TestResult {
-    let mut repo = TestRepo::build(
-        "leftovers-file",
-        &[
-            ("src/lib.rs", "pub mod parse_diagnostic;\npub mod user;\n"),
-            ("src/parse_diagnostic.rs", "pub fn show() {}\n"),
-            (
-                "src/user.rs",
-                "use crate::parse_diagnostic::show;\npub fn go() { show() }\n",
-            ),
-            ("docs/map.md", "See src/parse_diagnostic.rs for errors.\n"),
-            ("docs/prose.md", "A parse_diagnostic word alone.\n"),
-        ],
-    )?;
-    repo.remove_and_index("src/parse_diagnostic.rs")?;
-    let reader = repo.reader()?;
-    let found = file_leftovers(&reader, &repo.root, "src/parse_diagnostic.rs", soon())?;
-    assert_eq!(
-        places(&found),
-        [
-            ("src/lib.rs", 1, Place::Code),
-            ("src/user.rs", 1, Place::Code),
-            ("docs/map.md", 1, Place::Docs),
-        ],
-        "{found:?}"
-    );
     Ok(())
 }
 

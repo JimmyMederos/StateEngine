@@ -113,47 +113,6 @@ struct Declared<'a> {
 
 type Id = (Option<String>, String);
 
-/// A changed file the working tree no longer has, and the new one it became.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GoneFile {
-    pub path: String,
-    pub to: Option<String>,
-}
-
-/// The deleted files, each paired with the new file that reads most like it.
-pub fn gone_files(files: &[Texts<'_>]) -> Vec<GoneFile> {
-    let lines = |bytes: &[u8]| -> Vec<u64> {
-        let lines = bytes.split(|byte| *byte == b'\n').map(<[u8]>::trim_ascii);
-        lines
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                let mut hasher = std::hash::DefaultHasher::new();
-                std::hash::Hash::hash(line, &mut hasher);
-                std::hash::Hasher::finish(&hasher)
-            })
-            .collect()
-    };
-    let new: Vec<(&str, Vec<u64>)> = files
-        .iter()
-        .filter(|file| file.base.is_none())
-        .filter_map(|file| Some((file.path, lines(file.current?))))
-        .collect();
-    let gone = files.iter().filter(|file| file.current.is_none());
-    gone.filter_map(|file| {
-        let old = lines(file.base?);
-        let to = new
-            .iter()
-            .map(|(path, new)| (shared(&old, new), *path))
-            .filter(|(alike, _)| *alike >= SAME && !old.is_empty())
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-        Some(GoneFile {
-            path: file.path.to_owned(),
-            to: to.map(|(_, path)| path.to_owned()),
-        })
-    })
-    .collect()
-}
-
 /// The names that vanished or changed between the two sides, in file order,
 /// and whether more vanished than were compared.
 /// A name passed to a macro call counts only when the index knows the macro

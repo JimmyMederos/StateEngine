@@ -5,7 +5,7 @@
 mod spot;
 
 use super::{
-    SymbolRef, WalkBounds, dir_of,
+    SymbolRef, WalkBounds,
     names::{Change, NameDelta},
     symbol_importers,
     target::{file_by_path, file_symbols, symbols_named, tightest_enclosing},
@@ -151,28 +151,6 @@ pub fn mentions(
     })
 }
 
-/// What still names a file that is gone from `path`: imports of its module,
-/// and its file name in scripts, docs and configuration.
-pub fn file_leftovers(
-    reader: &Reader,
-    root: &IndexSourceRoot,
-    path: &str,
-    deadline: Instant,
-) -> Result<Leftovers> {
-    let snapshot = reader.snapshot()?;
-    let named = NamedFile::new(&snapshot, path)?;
-    let scan = Scan {
-        snapshot: &snapshot,
-        root,
-        own: path,
-        deadline,
-    };
-    // One word of the name finds the files; the whole name is checked there.
-    let words = split_words(named.module.unwrap_or(named.stem));
-    let word = words.max_by_key(|word| word.len()).unwrap_or_default();
-    scan.run(word, |_, path, bytes| Ok((named.read(path, bytes), 0)))
-}
-
 /// One bounded read of every indexed file that holds a word.
 struct Scan<'a> {
     snapshot: &'a ReadSnapshot<'a>,
@@ -254,12 +232,6 @@ impl Scan<'_> {
         }
         Ok(())
     }
-}
-
-/// The parts of a file name the index keeps as words.
-fn split_words(name: &str) -> impl Iterator<Item = &str> {
-    name.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
 }
 
 /// `(id, path)` of every indexed file that holds `name`, or may because its
@@ -573,89 +545,6 @@ fn each_line(
         }
     }
     (uses, others)
-}
-
-/// How other files spell one that is gone.
-struct NamedFile<'a> {
-    /// The file name with its extension.
-    name: &'a str,
-    stem: &'a str,
-    /// What an import calls it, for source code.
-    module: Option<&'a str>,
-    dir: &'a str,
-    /// Other files answer to the same module name, so only an import that
-    /// names this one's folder too, or stands in it, is surely this one.
-    shared: bool,
-}
-
-impl<'a> NamedFile<'a> {
-    fn new(snapshot: &ReadSnapshot<'_>, path: &'a str) -> Result<Self> {
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let module = is_module_source(path).then(|| module_of(path)).flatten();
-        let mut shared = false;
-        if let Some(module) = module {
-            let mut paths = snapshot
-                .connection()
-                .prepare_cached("SELECT path FROM files WHERE path LIKE '%' || ?1 || '%'")?;
-            let mut rows = paths.query([module])?;
-            while let Some(row) = rows.next()? {
-                let other: String = row.get(0)?;
-                shared |= other != path && module_of(&other) == Some(module);
-            }
-        }
-        Ok(Self {
-            name,
-            stem: name.split('.').next().unwrap_or(name),
-            module,
-            dir,
-            shared,
-        })
-    }
-
-    fn read(&self, path: &str, bytes: &[u8]) -> Vec<Use> {
-        let near = dir_of(path) == self.dir;
-        let folder = self.dir.rsplit('/').next().unwrap_or_default();
-        let (mut uses, _) = each_line(path, bytes, self.stem, |_, (start, _), line| {
-            // The spot is in one of three masks, all as long as the line.
-            let rest = line.raw.get(start..).unwrap_or_default();
-            rest.starts_with(self.name)
-                && (!self.shared
-                    || near
-                    || folder.is_empty()
-                    || !find_words(line.raw, folder, true).is_empty())
-        });
-        let Some(module) = self.module else {
-            return uses;
-        };
-        let grammar = Grammar::detect(path);
-        let (imports, _) = each_line(path, bytes, module, |place, (start, end), line| {
-            let text = line.quoted;
-            let before = text.get(..start).unwrap_or_default();
-            let after = text.get(end..).unwrap_or_default();
-            let quoted = place == Place::String
-                && before.ends_with('/')
-                && after.starts_with(['"', '\'', '.', '/']);
-            let coded = place == Place::Code
-                && (after.starts_with("::")
-                    || before.trim_end().ends_with("mod")
-                    || super::touched::imports(grammar, line.raw, line.bare));
-            (quoted || coded)
-                && (!self.shared || near || !find_words(text, folder, true).is_empty())
-        });
-        for mut one in imports {
-            let says = |word| !find_words(&one.text, word, true).is_empty();
-            if ["import", "from", "require", "export"]
-                .into_iter()
-                .any(says)
-            {
-                one.place = Place::Code;
-            }
-            if !uses.iter().any(|known| known.line == one.line) {
-                uses.push(one);
-            }
-        }
-        uses
-    }
 }
 
 /// A file's module name as an import spells it.

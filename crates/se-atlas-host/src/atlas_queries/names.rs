@@ -11,7 +11,7 @@ use se_atlas::{
     query::{
         Resolved,
         leftovers::{Leftovers, Place, Total},
-        names::{Change, NameDelta, Texts, gone_files},
+        names::{Change, NameDelta, Texts},
         outlines::Outlines,
     },
 };
@@ -45,28 +45,19 @@ impl Names {
         !self.more && self.found.iter().filter(lost).all(|name| name.complete)
     }
 
-    /// Whether `path` is a deleted file whose every use is known.
-    pub fn settles(&self, path: &str) -> bool {
-        let file = |name: &ChangedName| {
-            name.kind == Some(SymbolKind::Module) && name.path.as_str() == path
-        };
-        self.found.iter().any(file) && self.checked(path)
-    }
-
     /// The names that are gone, as older readers know them.
     pub fn removed(&self) -> Vec<RemovedSymbol> {
         let gone = self.found.iter().filter(|name| is_lost(name));
-        gone.filter(|name| name.kind != Some(SymbolKind::Module))
-            .map(|name| RemovedSymbol {
-                path: name.path.clone(),
-                name: name.name.clone(),
-                named_elsewhere: name.others.lines > 0
-                    || !name.complete
-                    || (name.uses.len() as u64)
-                        < u64::from(name.code.lines) + u64::from(name.text.lines)
-                    || name.uses.iter().any(|one| one.path != name.path),
-            })
-            .collect()
+        gone.map(|name| RemovedSymbol {
+            path: name.path.clone(),
+            name: name.name.clone(),
+            named_elsewhere: name.others.lines > 0
+                || !name.complete
+                || (name.uses.len() as u64)
+                    < u64::from(name.code.lines) + u64::from(name.text.lines)
+                || name.uses.iter().any(|one| one.path != name.path),
+        })
+        .collect()
     }
 
     /// Add each unchanged file whose code still says a lost name to what the
@@ -118,39 +109,11 @@ pub(super) fn names(
     outlines: &Outlines<'_>,
 ) -> AtlasResult<Names> {
     let deadline = Instant::now() + NAME_WORK;
-    let files = gone_files(texts);
-    let (mut deltas, more) = engine.changed_names(texts, outlines)?;
-    // A file that moved whole took its names along.
-    deltas.retain(|delta| {
-        let Change::Moved { path, .. } = &delta.change else {
-            return true;
-        };
-        !files
-            .iter()
-            .any(|file| file.path == delta.path && file.to.as_ref() == Some(path))
-    });
+    let (deltas, more) = engine.changed_names(texts, outlines)?;
     let mut out = Names {
-        found: Vec::with_capacity(files.len() + deltas.len()),
+        found: Vec::with_capacity(deltas.len()),
         more,
     };
-    for file in files {
-        let found = engine.file_leftovers(&file.path, deadline)?;
-        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-        let change = match file.to {
-            Some(to) => NameChange::Renamed {
-                to: to.rsplit('/').next().unwrap_or(&to).to_owned(),
-                path: RelativePath::new(to)?,
-                line: 1,
-            },
-            None => NameChange::Removed,
-        };
-        out.found.push(ChangedName {
-            name: name.to_owned(),
-            kind: Some(SymbolKind::Module),
-            change,
-            ..named(&file.path, found)?
-        });
-    }
     for delta in deltas {
         if Instant::now() >= deadline {
             out.more = true;

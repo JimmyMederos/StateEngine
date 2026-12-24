@@ -15,7 +15,7 @@ use se_atlas::{
         SymbolRef,
         blocks::{Home, homes},
         cochange::{Companions, companions},
-        leftovers::{Leftovers, Mentions, file_leftovers, leftovers, mentions},
+        leftovers::{Leftovers, Mentions, leftovers, mentions},
         names::{NameDelta, Texts, changed_names},
         outlines::Outlines,
     },
@@ -93,11 +93,6 @@ impl Root {
     /// What still says a name the diff took from its file, by `deadline`.
     pub(crate) fn leftovers(&self, delta: &NameDelta, deadline: Instant) -> Result<Leftovers> {
         self.read_leftovers(|reader, source| leftovers(reader, source, delta, deadline))
-    }
-
-    /// What still names a file that is gone from `path`, by `deadline`.
-    pub(crate) fn file_leftovers(&self, path: &str, deadline: Instant) -> Result<Leftovers> {
-        self.read_leftovers(|reader, source| file_leftovers(reader, source, path, deadline))
     }
 
     /// How many lines besides the `known` ones say a name that `delta`
