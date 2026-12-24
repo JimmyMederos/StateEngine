@@ -242,6 +242,18 @@ pub struct EphemeralAgentRecord {
     pub lifetime_from_us: Option<i64>,
     pub latest_session: Option<SessionId>,
 }
+/// Which of a project's agents a roster page selects. The page limit applies
+/// after the selection, so a filtered page is short only at the end.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AgentSelection {
+    /// Include retired temporary agents.
+    pub include_retired: bool,
+    /// Only temporary agents.
+    pub only_temporary: bool,
+    /// Only agents with an active session, or a process whose exit is not
+    /// recorded. An agent whose stop is unproved is kept, never hidden.
+    pub only_active: bool,
+}
 /// Exact retained registration selector; active project lists remain separate.
 #[derive(Clone, Debug)]
 pub enum RemovedProjectQuery {

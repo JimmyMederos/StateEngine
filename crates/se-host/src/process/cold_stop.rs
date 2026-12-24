@@ -216,6 +216,7 @@ pub(super) fn empty_row(target: ControlAgent, home: &std::path::Path) -> AgentSt
         ownership_release: None,
         remaining: Vec::new(),
         enumeration: "unavailable".into(),
+        remaining_descendants: Vec::new(),
         capture: StopCapture {
             flushed: false,
             last_event_id: None,
@@ -284,7 +285,7 @@ pub(crate) fn fill_stopped(
     Ok(())
 }
 /// Append `text` to a stop detail, separating it from any earlier note.
-fn note(detail: &mut Option<String>, text: &str) {
+pub(super) fn note(detail: &mut Option<String>, text: &str) {
     match detail {
         Some(earlier) if !earlier.is_empty() => {
             earlier.push_str("; ");

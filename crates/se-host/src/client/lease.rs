@@ -46,6 +46,13 @@ impl ClientCredential {
         })
     }
 }
+/// One `se.runtime.stop/v1` request before the channel binds it to this peer.
+pub struct StopRequest {
+    pub key: se_types::IdempotencyKey,
+    pub deadline_at: se_types::UnixMicros,
+    /// Refuse, naming each one, while anything is live in the host.
+    pub if_idle: bool,
+}
 /// Observable transport progress for keyed callers. A validated error reply is
 /// authoritative too; only a post-send failure without a reply is uncertain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -389,6 +396,24 @@ impl crate::client::BlockingIpcClient {
         deadline_at: se_types::UnixMicros,
         options: &ClientOptions,
     ) -> Result<super::endpoint::RuntimeStopReply> {
+        let request = StopRequest {
+            key,
+            deadline_at,
+            if_idle: false,
+        };
+        Self::request_stop(endpoint, machine_key, request, options)
+    }
+    /// Ask the host to stop, or with `if_idle` to refuse while anything is live.
+    pub fn request_stop(
+        endpoint: &crate::EndpointRecord,
+        machine_key: &se_types::Secret,
+        StopRequest {
+            key,
+            deadline_at,
+            if_idle,
+        }: StopRequest,
+        options: &ClientOptions,
+    ) -> Result<super::endpoint::RuntimeStopReply> {
         use super::{auth, endpoint as codec, wire};
         if options
             .expected_generation
@@ -426,6 +451,7 @@ impl crate::client::BlockingIpcClient {
             deadline_at,
             nonce,
             mac,
+            if_idle,
         };
         let writing = deadline.stage(WRITE_TIMEOUT)?;
         stream.set_bound(writing.native_bound());

@@ -1,7 +1,7 @@
 //! Saved identity and known session absence from the caller's store snapshot.
 use super::{AgentRow, AgentShow, AgentStatusOutput};
 use crate::{commit::Cx, scope, store_error::store_error};
-use se_store::{Actor, EventBody, ProjectionRecord, Snapshot};
+use se_store::{Actor, AgentSelection, EventBody, ProjectionRecord, Snapshot};
 use se_types::{
     AgentId,
     OmissionReason::{Budget, Limit},
@@ -13,15 +13,15 @@ pub fn page<R: Snapshot>(
     budget: se_store::ReadBudget,
     cx: &mut Cx<'_, R>,
 ) -> Result<se_types::Page<AgentRow>> {
-    page_with_temp(budget, false, cx)
+    select(budget, AgentSelection::default(), cx)
 }
 
-/// Agents in a finite principal page; hides retired ephemeral agents unless `include_temp` is set.
+/// The agents `selection` names, in a finite principal page.
 /// Principals are read in short chunks, each record once. A chunk's last row keeps the store
 /// cursor after the chunk, so this page and its observed rows can be cut at their final bytes.
-pub fn page_with_temp<R: Snapshot>(
+pub fn select<R: Snapshot>(
     budget: se_store::ReadBudget,
-    include_temp: bool,
+    selection: AgentSelection,
     cx: &mut Cx<'_, R>,
 ) -> Result<se_types::Page<AgentRow>> {
     let (limit, max) = (budget.page.limit, u64::from(budget.page.max_bytes.get()));
@@ -33,7 +33,10 @@ pub fn page_with_temp<R: Snapshot>(
         let chunk = u32::try_from(rest).unwrap_or(CHUNK).clamp(1, CHUNK);
         request.page.limit =
             std::num::NonZeroU32::new(chunk.min(limit.get() - read)).unwrap_or(limit);
-        let page = principals(request.clone(), include_temp, cx)?;
+        let page = cx
+            .read
+            .agents(selection, request.clone())
+            .map_err(|e| store_error(&e))?;
         let mut fields = page.window().fields().cloned().ok_or_else(|| {
             scope::unreadable(
                 "agent status page",
@@ -114,19 +117,6 @@ fn record_agent(record: &ProjectionRecord) -> Option<AgentId> {
         } => Some(agent.clone()),
         _ => None,
     }
-}
-
-fn principals<R: Snapshot>(
-    budget: se_store::ReadBudget,
-    include_temp: bool,
-    cx: &mut Cx<'_, R>,
-) -> Result<se_types::Page<ProjectionRecord>> {
-    if include_temp {
-        cx.read.principals(budget)
-    } else {
-        cx.read.active_principals(budget)
-    }
-    .map_err(|e| store_error(&e))
 }
 
 pub fn show<R: Snapshot>(input: AgentShow, cx: &mut Cx<'_, R>) -> Result<AgentStatusOutput> {
@@ -362,6 +352,7 @@ fn external_seat_view(
                 .then(|| session.session_id.clone())
                 .flatten(),
             lease_generation: None,
+            activity: None,
             expires_at: None,
             revocation_reason: matches!(state, "revoked" | "expired")
                 .then(|| session.end_reason.clone())
@@ -557,10 +548,30 @@ fn published_context<R: Snapshot>(
         return Ok(None);
     };
     let usage = value.usage;
-    let used = usage
-        .input_tokens
-        .saturating_add(usage.cache_read_tokens)
-        .saturating_add(usage.cache_write_tokens);
+    let parts = [
+        ("input_tokens", usage.input_tokens),
+        ("cache_read_tokens", usage.cache_read_tokens),
+        ("cache_write_tokens", usage.cache_write_tokens),
+    ];
+    let missing: Vec<&str> = parts
+        .iter()
+        .filter(|(_, count)| count.is_none())
+        .map(|(name, _)| *name)
+        .collect();
+    // A sum without one of its parts would understate how full the window is.
+    if !missing.is_empty() {
+        return Ok(Some(Read::Unknown {
+            what: format!(
+                "{}{}, so its context size is unknown",
+                super::outputs::UNREPORTED_COUNTS,
+                missing.join(", ")
+            ),
+        }));
+    }
+    let used = parts
+        .iter()
+        .filter_map(|(_, count)| *count)
+        .fold(0_u64, u64::saturating_add);
     // A time this platform's clock cannot hold is reported as unknown.
     let observed = u64::try_from(value.occurred_at_us)
         .ok()

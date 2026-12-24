@@ -7,7 +7,10 @@ use crate::bootstrap::Bootstrap;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::config::Origin;
 use se_core::{ops::*, scope};
-use se_host::client::{BlockingIpcClient, lease::Deadline};
+use se_host::client::{
+    BlockingIpcClient,
+    lease::{Deadline, StopRequest},
+};
 use se_types::{Result, SeError};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::num::NonZeroU32;
@@ -16,6 +19,8 @@ mod already_down;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "runtime/completion.rs"]
 mod completion;
+#[path = "runtime/conditional.rs"]
+mod conditional;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "runtime/discovery.rs"]
 mod discovery;
@@ -37,8 +42,12 @@ pub fn up(
     // A pending schema migration backs the store up before the host is ready.
     options.timeout = se_host::lifecycle_bound::startup_timeout(options.timeout, &cx.home);
     let bound = Deadline::from_lifecycle_options(&options)?;
-    let (endpoint, endpoint_recovery, process) =
-        rendezvous(cx, files, &mut options, &bound, diagnostic)?;
+    let Rendezvoused {
+        endpoint,
+        endpoint_recovery,
+        process,
+        started,
+    } = rendezvous(cx, files, &mut options, &bound, diagnostic)?;
     #[cfg(feature = "remote")]
     if let Some(notice) = se_host::remote::startup_notice(files, &cx.home)? {
         diagnostic(&notice).map_err(|error| {
@@ -54,6 +63,7 @@ pub fn up(
         process,
         generation: endpoint.generation.get(),
         endpoint: status::endpoint_name(&endpoint)?,
+        started,
         endpoint_recovery,
     }
     .into())
@@ -63,6 +73,16 @@ pub fn up(
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 struct Rendezvous {
     recovery: Option<se_core::ops::EndpointRecovery>,
+    /// Whether any attempt of this request started a host.
+    started: bool,
+}
+/// The authenticated host `se up` reports.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+struct Rendezvoused {
+    endpoint: se_host::EndpointRecord,
+    endpoint_recovery: Option<se_core::ops::EndpointRecovery>,
+    process: ProcessView,
+    started: bool,
 }
 /// Preserve the failed phase before rendering retention as `state-conflict`.
 /// Startup and deadline failures cannot authorize another bootstrap.
@@ -78,7 +98,10 @@ enum Phase {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl Rendezvous {
     fn new() -> Self {
-        Self { recovery: None }
+        Self {
+            recovery: None,
+            started: false,
+        }
     }
     /// Route and authenticate, absorbing a receipt before any error is read.
     fn attempt(
@@ -103,7 +126,9 @@ impl Rendezvous {
         if routed.is_some() {
             self.recovery = routed;
         }
-        let endpoint = endpoint.map_err(Phase::Startup)?;
+        let super::autostart::RunningHost { endpoint, started } =
+            endpoint.map_err(Phase::Startup)?;
+        self.started |= started;
         options.timeout = bound.remaining().map_err(Phase::Deadline)?;
         let process =
             discovery::authenticate(cx, files, &endpoint, options, bound).map_err(|error| {
@@ -132,11 +157,7 @@ fn rendezvous(
     options: &mut se_host::client::ClientOptions,
     bound: &Deadline,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
-) -> Result<(
-    se_host::EndpointRecord,
-    Option<se_core::ops::EndpointRecovery>,
-    ProcessView,
-)> {
+) -> Result<Rendezvoused> {
     let mut rendezvous = Rendezvous::new();
     let first = rendezvous.attempt(cx, files, options, bound, diagnostic);
     let (endpoint, process) = match first {
@@ -184,7 +205,12 @@ fn rendezvous(
             return Err(rendezvous.refuse(cx, phase));
         }
     };
-    Ok((endpoint, rendezvous.recovery, process))
+    Ok(Rendezvoused {
+        endpoint,
+        endpoint_recovery: rendezvous.recovery,
+        process,
+        started: rendezvous.started,
+    })
 }
 /// The public CLI keeps its original process as the sole standalone host.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -239,6 +265,7 @@ pub fn foreground(
                 process: process::observe(endpoint, &bound)?,
                 generation: endpoint.generation.get(),
                 endpoint: status::endpoint_name(endpoint)?,
+                started: true,
                 endpoint_recovery: listener
                     .endpoint_recovery()
                     .cloned()
@@ -307,6 +334,9 @@ pub fn down<R: se_store::ReadStore>(
                             &format!("Unresolved owned process or session cleanup, including private services, remains in this home{}. Run se down with this same --home to reconcile the retained custody, then retry se uninstall; this uninstall has not started a recovery host or changed durable history.", auxiliary.as_ref().err().map(|error| format!(": {error}")).unwrap_or_default()),
                         ));
                     }
+                    if input.is_conditional() {
+                        return Err(conditional::unresolved(auxiliary.as_ref().err()));
+                    }
                     // A failed launch can leave exact cleanup debt after its
                     // host exits. Reuse startup's native reconciliation, then
                     // the authenticated stop protocol within this one clock.
@@ -320,7 +350,8 @@ pub fn down<R: se_store::ReadStore>(
                         },
                         crate::runtime::host::StartupOrigin::Explicit,
                         &mut None,
-                    )?;
+                    )?
+                    .endpoint;
                     let mut options = options;
                     options.timeout = bound.remaining()?;
                     down_live(files, reader, &endpoint, input, options)
@@ -374,12 +405,18 @@ fn down_live<R: se_store::ReadStore>(
     // Retain a bounded inventory before sending stop: loss of the control
     // channel must not discard the identities that may still own providers.
     let bound = se_host::client::lease::Deadline::from_lifecycle_options(&options)?;
+    conditional::admit(files, endpoint, &input, &options)?;
+    let conditional = input.is_conditional();
     let mut budget = super::owner::budget()?;
     budget.deadline = budget.deadline.min(bound.remaining()?);
     let inventory = reader.owner_guard(files, budget);
     let mut options = options;
     options.timeout = bound.remaining()?;
     down_endpoint(files, endpoint, input, &options).map_err(|mut error| {
+        // The host answered: it is still running, with its reason and next step.
+        if conditional && error.code() == se_types::Code::StateConflict {
+            return error;
+        }
         let identities = match &inventory {
             Ok(inventory) => inventory.processes.iter().map(|process| {
                 format!("project {} principal {:?} session {:?} lifecycle {}", process.project,
@@ -423,11 +460,14 @@ pub(super) fn down_endpoint(
         .ok_or_else(|| SeError::invalid("stop deadline", "representable microseconds"))?;
     options.timeout = bound.remaining()?;
     let original_key = input.idempotency_key.clone();
-    let reply = BlockingIpcClient::stop(
+    let reply = BlockingIpcClient::request_stop(
         endpoint,
         &super::credential::require(files)?,
-        input.idempotency_key,
-        se_types::UnixMicros::new(deadline as u64)?,
+        StopRequest {
+            key: input.idempotency_key,
+            deadline_at: se_types::UnixMicros::new(deadline as u64)?,
+            if_idle: input.if_idle,
+        },
         &options,
     )?;
     match reply.outcome {

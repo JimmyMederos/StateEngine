@@ -331,6 +331,8 @@ fn input_command_project(name: &str, c: Command) -> Command {
                 ),
             ),
         "project.status" => c.arg(toggle("all").help("Also summarize every registered project, with its owner-mail counts"))
+            .arg(value("cursor").requires("all").help("With --all, continue from a previous page of this read"))
+            .arg(value("limit").requires("all").help("With --all, maximum projects in this page, 1 to 100 [default: 100]"))
             .arg(toggle("fresh").help("Scan the working tree now instead of using watched status"))
             .arg(toggle("include-temp").help("Include retired temporary agents in the status roster")),
         "project.remove" => c
@@ -361,7 +363,9 @@ fn input_command_agent(name: &str, c: Command) -> Command {
         "agent.list" => c
             .arg(value("limit").default_value("20").help("Maximum agents in this page"))
             .arg(value("cursor").help("Cursor from a previous page of this same read"))
-            .arg(toggle("include-temp").help("Include retired temporary agents in this page")),
+            .arg(toggle("include-temp").help("Include retired temporary agents in this page"))
+            .arg(toggle("only-temp").help("List only temporary agents; add --include-temp for retired ones too"))
+            .arg(toggle("only-active").help("List only agents with an open session or a process not known to have exited")),
         "agent.create" => c
             .arg(value("harness").help(format!("Choose {} or a configured protocol harness", harness_list())))
             .arg(positional("name", 1, true).help("Name for the new saved agent"))
@@ -659,6 +663,15 @@ fn input_command_continuity(name: &str, c: Command) -> Command {
         "runtime.up" => c.arg(
             toggle("foreground").help("Run the runtime in this terminal instead of detaching"),
         ),
+        "runtime.down" => c
+            .arg(
+                value("expected-generation")
+                    .value_parser(clap::value_parser!(u64))
+                    .help("Stop only the host with this generation, as se status reports it"),
+            )
+            .arg(toggle("if-idle").help(
+                "Refuse, naming each one, while an agent, external seat or pending claim is live",
+            )),
         "installation.uninstall" => c.arg(toggle("yes").help(
             "Confirm unattended removal; OS ownership and agent ancestry checks still apply",
         )),

@@ -87,31 +87,17 @@ fn count(row: &rusqlite::Row<'_>, name: &str) -> StoreResult<Option<u64>> {
         .map(|v| u64::try_from(v).map_err(|_| invalid("negative published turn count")))
         .transpose()
 }
-/// Usage is all four counts or none; a partial row is unreadable, never zero.
-fn usage(row: &rusqlite::Row<'_>) -> StoreResult<Option<TurnUsage>> {
-    Ok(
-        match (
-            count(row, "input_tokens")?,
-            count(row, "output_tokens")?,
-            count(row, "cache_read_tokens")?,
-            count(row, "cache_write_tokens")?,
-        ) {
-            (
-                Some(input_tokens),
-                Some(output_tokens),
-                Some(cache_read_tokens),
-                Some(cache_write_tokens),
-            ) => Some(TurnUsage {
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                cost_usd: row.get("cost_usd").map_err(sql)?,
-            }),
-            (None, None, None, None) => None,
-            _ => return Err(invalid("partial published turn usage")),
-        },
-    )
+/// Each count the caller reported. One left out stays absent, never zero, and
+/// a row with none of them carries no usage.
+pub(crate) fn usage(row: &rusqlite::Row<'_>) -> StoreResult<Option<TurnUsage>> {
+    let usage = TurnUsage {
+        input_tokens: count(row, "input_tokens")?,
+        output_tokens: count(row, "output_tokens")?,
+        cache_read_tokens: count(row, "cache_read_tokens")?,
+        cache_write_tokens: count(row, "cache_write_tokens")?,
+        cost_usd: row.get("cost_usd").map_err(sql)?,
+    };
+    Ok(usage.is_reported().then_some(usage))
 }
 fn diff(row: &rusqlite::Row<'_>) -> StoreResult<Option<DiffCounts>> {
     Ok(

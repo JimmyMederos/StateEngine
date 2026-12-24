@@ -24,6 +24,8 @@ pub struct RuntimeStart {
     pub process: ProcessView,
     pub generation: u64,
     pub endpoint: String,
+    /// Whether this command started the host; false when it found one running.
+    pub started: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_recovery: Option<EndpointRecovery>,
 }

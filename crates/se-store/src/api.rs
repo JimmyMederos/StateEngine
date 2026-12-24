@@ -362,6 +362,12 @@ pub trait Snapshot {
     fn principals(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>>;
     /// Non-retired project principals (hiding retired ephemeral agents on schema >= 17).
     fn active_principals(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>>;
+    /// The admitted project's agents that match `selection`, in creation order.
+    fn agents(
+        &mut self,
+        selection: AgentSelection,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<ProjectionRecord>>;
     /// A remote caller's live temporary workers across every project in this
     /// store: the per-machine worker bound counts these.
     fn remote_active_workers(&mut self) -> StoreResult<u32>;

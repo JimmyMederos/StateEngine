@@ -166,6 +166,7 @@ impl LaunchCoordinator {
             &work.meta.project.id,
             &work.meta.agent.id,
             &work.meta.session,
+            crate::events::live::ApprovalOutcome::Cancelled,
         );
         work.binding = Some(binding);
         #[cfg(feature = "remote")]

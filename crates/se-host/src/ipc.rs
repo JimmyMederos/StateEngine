@@ -95,6 +95,17 @@ pub const CAPABILITY_TOOL_APPROVALS: &str = "tool_approvals";
 /// without its own action is incomplete, approvals carry `grant`, and
 /// `tool_approval_decide` accepts `exact_id`.
 pub const CAPABILITY_TOOL_APPROVALS_BOUND: &str = "tool_approvals.bound";
+/// The host answers `project.status` with `all`, paged by `cursor` and `limit`, and
+/// `harness.list` for the Owner, whose rows describe each harness's launch and whether
+/// this host can start it.
+pub const CAPABILITY_IPC_OWNER_QUERIES: &str = "ipc.owner_queries";
+/// `agent.list` accepts `only_temp` and `only_active`, applied before the page limit, and
+/// `state` follows an external agent's seat.
+pub const CAPABILITY_AGENT_LIST_FILTERS: &str = "agent.list_filters";
+/// The host refuses a stop marked `if_idle` while anything is live, reports temporary
+/// agents that outlived a stopped parent, accepts turns with some usage counts missing,
+/// and lets an Owner connect while an agent launch is being recorded.
+pub const CAPABILITY_HOST_ALWAYS_ON: &str = "host.always_on";
 /// The host resolves built-in harness names on `project.init` and accepts per-agent
 /// `profile`, `external`, and `no_provider_mcp`.
 pub const CAPABILITY_PROJECT_INIT_OPTIONS: &str = "project.init_options";
@@ -134,6 +145,10 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_SESSION_PROVENANCE,
     CAPABILITY_MCP_MSG_WAIT,
     CAPABILITY_DELEGATION_HARNESS_ALLOW,
+    CAPABILITY_IPC_OWNER_QUERIES,
+    crate::events::EVENTS_LIVE_UPDATES_CAPABILITY,
+    CAPABILITY_AGENT_LIST_FILTERS,
+    CAPABILITY_HOST_ALWAYS_ON,
 ];
 
 pub struct ClientHello {

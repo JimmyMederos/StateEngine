@@ -250,7 +250,10 @@ pub(super) fn dispatch(
     let defer_git = pending.is_some() && matches!(op, AnyOp::ProjectStatus(input) if !input.fresh);
     #[cfg(not(any(windows, target_os = "macos")))]
     let defer_git = false;
-    let include_temp = matches!(op, AnyOp::ProjectStatus(input) if input.include_temp);
+    let request = match op {
+        AnyOp::ProjectStatus(input) => input.clone(),
+        _ => Default::default(),
+    };
     let result = super::status::observe_snapshot_watched(
         cx,
         &mut snapshot,
@@ -260,7 +263,7 @@ pub(super) fn dispatch(
         super::status::ObserveOptions {
             watched: None,
             defer_git,
-            include_temp,
+            request,
         },
     );
     #[cfg(any(windows, target_os = "macos"))]

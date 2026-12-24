@@ -21,6 +21,9 @@ fn configured_harness_renders_single_configured_tag() -> Result<(), Box<dyn std:
                 arguments: Vec::new(),
                 reason: None,
                 setup_url: None,
+                launch: Default::default(),
+                host_supported: true,
+                unsupported_reason: None,
             },
             HarnessListEntry {
                 name: "opencode".into(),
@@ -34,6 +37,9 @@ fn configured_harness_renders_single_configured_tag() -> Result<(), Box<dyn std:
                 arguments: vec!["acp".into()],
                 reason: None,
                 setup_url: Some("https://opencode.ai/docs/cli/acp/".into()),
+                launch: Default::default(),
+                host_supported: true,
+                unsupported_reason: None,
             },
             HarnessListEntry {
                 name: "gemini".into(),
@@ -47,6 +53,9 @@ fn configured_harness_renders_single_configured_tag() -> Result<(), Box<dyn std:
                 arguments: vec!["--acp".into()],
                 reason: Some("not found".into()),
                 setup_url: Some("https://geminicli.com/docs/cli/acp-mode/".into()),
+                launch: Default::default(),
+                host_supported: true,
+                unsupported_reason: None,
             },
         ],
     }

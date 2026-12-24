@@ -56,6 +56,12 @@ impl Supervisor {
             http: Backoff::new(),
         }
     }
+    pub(super) fn spawn(
+        &mut self,
+        task: impl Future<Output = Result<ConnectionEnd>> + Send + 'static,
+    ) {
+        self.tasks.spawn_on(task, &self.runtime);
+    }
     pub(super) fn handle(
         &mut self,
         host: &mut HostedRuntime,
@@ -164,7 +170,7 @@ impl Supervisor {
         joined: std::result::Result<Result<ConnectionEnd>, tokio::task::JoinError>,
     ) -> Option<End> {
         match joined {
-            Ok(Ok(ConnectionEnd::Stop(stop))) => return Some((None, Some(stop))),
+            Ok(Ok(ConnectionEnd::Stop(stop))) => return self.stop(host, stop),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Ok(Ok(ConnectionEnd::Atlas(result))) => {
                 if let Err(error) = result {

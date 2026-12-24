@@ -36,7 +36,7 @@ pub(super) fn list(cx: &Bootstrap) -> Result<AnyOutput> {
         Origin::File(path) => Some(path.as_path()),
         Origin::BuiltIn => None,
     };
-    Ok(se_host::harness_setup::live::list_harnesses(&cx.config.value, config_file)?.into())
+    Ok(se_host::harness_setup::listing::list_harnesses(&cx.config.value, config_file)?.into())
 }
 
 pub(super) fn prepare_direct_agent_harness(

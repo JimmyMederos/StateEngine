@@ -135,6 +135,11 @@ pub struct ExternalSeatView {
     pub session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_generation: Option<u64>,
+    /// `busy` or `idle`, as the seat's client last reported its turn; `idle`
+    /// before its first report. Only the host holding the seat's live
+    /// connection knows it, so it is absent everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,11 +280,19 @@ pub struct ContextWindowView {
     pub observed_at: Option<String>,
 }
 
+/// Starts the reason a published turn gives for an unknown context size.
+pub(crate) const UNREPORTED_COUNTS: &str = "The latest published turn did not report ";
+
 impl AgentRow {
-    /// A runtime's live reading wins. Usage a harness published for this
-    /// session stands in only while the runtime has no reading of its own.
+    /// A runtime's live reading wins. What a harness published for this session
+    /// stands in, also as the reason its size is unknown, only while the
+    /// runtime has no reading of its own.
     pub fn merge_context(&mut self, live: Read<ContextWindowView>) {
-        let published = matches!(self.context, Some(Read::Present { .. }));
+        let published = match &self.context {
+            Some(Read::Present { .. }) => true,
+            Some(Read::Unknown { what }) => what.starts_with(UNREPORTED_COUNTS),
+            Some(Read::Absent { .. } | Read::Unreadable { .. }) | None => false,
+        };
         if !published || matches!(live, Read::Present { .. }) {
             self.context = Some(live);
         }

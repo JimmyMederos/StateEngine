@@ -147,19 +147,52 @@ impl ProjectInit {
 fn main_agent() -> String {
     "main".into()
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Whether a status answers for its selected project or for the whole home; a
+/// boolean on the wire.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
 pub enum StatusScope {
     #[default]
     Selected,
     All,
 }
+impl From<bool> for StatusScope {
+    fn from(all: bool) -> Self {
+        match all {
+            true => Self::All,
+            false => Self::Selected,
+        }
+    }
+}
+impl From<StatusScope> for bool {
+    fn from(scope: StatusScope) -> Self {
+        scope == StatusScope::All
+    }
+}
+impl StatusScope {
+    fn is_selected(&self) -> bool {
+        *self == Self::Selected
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectStatus {
-    #[serde(skip)]
-    #[schemars(skip)]
+    /// Summarize every registered project, a page at a time. Owner only, and
+    /// without a project selector.
+    #[serde(
+        default,
+        rename = "all",
+        skip_serializing_if = "StatusScope::is_selected"
+    )]
+    #[schemars(with = "bool")]
     pub scope: StatusScope,
+    /// With `all`: continue after the page whose `next` this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Cursor>,
+    /// With `all`: most projects in this page, 1 to 100 (the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
     /// Re-scan the working tree instead of using a watched observation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh: bool,
@@ -171,8 +204,8 @@ pub struct ProjectStatus {
     pub include_temp: bool,
 }
 impl ProjectStatus {
-    pub const fn is_all(&self) -> bool {
-        matches!(self.scope, StatusScope::All)
+    pub fn is_all(&self) -> bool {
+        self.scope == StatusScope::All
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -235,6 +268,27 @@ pub struct RuntimeUp {
 #[serde(deny_unknown_fields)]
 pub struct RuntimeDown {
     pub idempotency_key: IdempotencyKey,
+    /// Refuse with `state-conflict` unless the running host has this
+    /// generation, so a host started since the caller looked is left alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+    /// Refuse with `state-conflict`, naming each one, while any agent,
+    /// external seat or pending claim is live in the host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_idle: bool,
+}
+impl RuntimeDown {
+    /// Stop whatever host runs, and everything in it.
+    pub fn unconditional(idempotency_key: IdempotencyKey) -> Self {
+        Self {
+            idempotency_key,
+            expected_generation: None,
+            if_idle: false,
+        }
+    }
+    pub fn is_conditional(&self) -> bool {
+        self.if_idle || self.expected_generation.is_some()
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -273,9 +327,23 @@ impl Validate for MetaSchema {
 }
 impl Validate for ProjectStatus {
     fn validate(&self) -> Result<()> {
+        if !self.is_all() && (self.cursor.is_some() || self.limit.is_some()) {
+            return Err(SeError::invalid(
+                "status page",
+                "cursor and limit page through every project, so add --all (\"all\": true)",
+            ));
+        }
+        if self
+            .limit
+            .is_some_and(|limit| !(1..=MAX_STATUS_PROJECTS).contains(&limit))
+        {
+            return Err(SeError::invalid("limit", "1..100 projects per page"));
+        }
         Ok(())
     }
 }
+/// Most projects one all-project status page summarizes, and its default.
+pub const MAX_STATUS_PROJECTS: u32 = 100;
 impl Validate for WorkingStateGet {
     fn validate(&self) -> Result<()> {
         Ok(())

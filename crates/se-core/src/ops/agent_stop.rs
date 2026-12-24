@@ -88,6 +88,9 @@ pub struct StopWitness {
     pub observed_at: Option<String>,
     pub detail: Option<String>,
 }
+/// Opens every note in `StopWitness::detail` about temporary agents that a
+/// stopped agent had started, at any depth.
+pub const DESCENDANTS_NOTE: &str = "temporary agents it started ";
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AgentStopResult {
     pub target: StopTarget,
@@ -100,6 +103,10 @@ pub struct AgentStopResult {
     pub ownership_release: Option<OwnershipRelease>,
     pub remaining: Vec<ProcessView>,
     pub enumeration: String,
+    /// Temporary agents this one started, at any depth, that were told to stop
+    /// with it and still run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_descendants: Vec<se_types::Named<se_types::AgentId>>,
     pub capture: StopCapture,
     pub resume: StopResume,
 }
@@ -119,6 +126,9 @@ pub struct StopResult {
     pub ownership_release: Option<OwnershipRelease>,
     pub remaining: Option<Vec<ProcessView>>,
     pub enumeration: Option<String>,
+    /// As on each agent's own result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_descendants: Vec<se_types::Named<se_types::AgentId>>,
     pub capture: Option<StopCapture>,
     pub resume: Option<StopResume>,
     pub stops: Option<Vec<AgentStopResult>>,

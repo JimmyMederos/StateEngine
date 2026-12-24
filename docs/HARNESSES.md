@@ -415,6 +415,14 @@ and catalogue presets with executable detection status. You can also add an agen
 any catalogue preset directly via `se agent add helper --harness gemini` without
 re-running `se init`.
 
+With `--json`, each entry also describes how the harness is launched: its `driver`,
+`model_arguments` or `model_environment`, and what each permission profile adds.
+Environment variables are listed by name (`environment_keys`), never with a value.
+`host_supported` says whether this machine's StateEngine can launch the harness at all,
+installed or not; when it is `false`, `unsupported_reason` says why and what to use
+instead. Headless Grapt, for example, is not supported on Windows. An owner client can
+read the same list over local IPC; see [IPC.md](IPC.md#owner-queries-ipcowner_queries).
+
 For any other installed protocol agent, register it live from your own terminal
 without stopping the runtime or editing `config.toml` by hand:
 

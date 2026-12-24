@@ -36,17 +36,20 @@ pub struct PublishedModel {
     pub model: String,
 }
 
-/// Token counts the harness reported. Include `cost_usd` only when the harness
-/// reported a cost; StateEngine never estimates one.
+/// Token counts the harness reported. Leave out a count the harness did not
+/// report: it stays unknown and is never read as zero. Include `cost_usd` only
+/// when the harness reported a cost; StateEngine never estimates one.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PublishedUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    #[serde(default)]
-    pub cache_read_tokens: u64,
-    #[serde(default)]
-    pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
 }
@@ -220,7 +223,7 @@ impl Validate for PublishTurnRequest {
                 usage.cache_read_tokens,
                 usage.cache_write_tokens,
             ];
-            if counts.iter().any(|n| *n > i64::MAX as u64)
+            if counts.iter().flatten().any(|n| *n > i64::MAX as u64)
                 || usage
                     .cost_usd
                     .is_some_and(|c| !c.is_finite() || c.is_sign_negative())
@@ -335,6 +338,13 @@ fn canonical_intent(input: &PublishTurnRequest, turn: &PublishedTurn) -> Result<
     fields.insert("session_id".into(), turn.session.as_str().into());
     if turn.content_sha256.is_none() {
         fields.remove("content_sha256");
+    }
+    // Hosts once read an absent cache count as zero, and bound keys to that. A
+    // retry of such a request must still name the same one.
+    if let Some(usage) = fields.get_mut("usage").and_then(|u| u.as_object_mut()) {
+        for count in ["cache_read_tokens", "cache_write_tokens"] {
+            usage.entry(count).or_insert_with(|| 0.into());
+        }
     }
     Ok(intent)
 }

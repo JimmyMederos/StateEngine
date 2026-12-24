@@ -16,6 +16,22 @@ use std::{
 use tokio::sync::watch;
 #[derive(Default)]
 pub(super) struct Controls(Mutex<BTreeMap<String, Arc<Control>>>);
+impl Controls {
+    /// Run `with` on the number of unfinished requests while none is admitted.
+    pub(super) fn while_held(&self, with: impl FnOnce(usize)) -> Result<()> {
+        let controls = self
+            .0
+            .lock()
+            .map_err(|_| error("process request registry", "poisoned registry"))?;
+        with(
+            controls
+                .values()
+                .filter(|control| control.ready.borrow().is_none())
+                .count(),
+        );
+        Ok(())
+    }
+}
 /// Each attempt receives the boundary permit of the request that starts it, so
 /// a retry needing a new admission never reuses an earlier, revoked permit.
 type Retry = dyn Fn(Deadline, StopFence) -> Pin<Box<dyn Future<Output = Result<AnyOutput>> + Send>>

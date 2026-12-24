@@ -23,6 +23,23 @@ pub(crate) struct AdmittedSubscribe {
     pub(crate) max_batch_bytes: u32,
 }
 
+impl AdmittedSubscribe {
+    /// The kinds this stream carries.
+    pub(crate) fn kinds(&self) -> &[EventStreamKind] {
+        match self.filter.as_deref() {
+            Some(kinds) if !kinds.is_empty() => kinds,
+            _ => EventStreamKind::UNFILTERED,
+        }
+    }
+    pub(crate) fn wants(&self, kind: EventStreamKind) -> bool {
+        self.kinds().contains(&kind)
+    }
+    /// Whether any of them can come from the host's memory.
+    pub(crate) fn wants_live(&self) -> bool {
+        self.kinds().iter().any(|kind| kind.is_live())
+    }
+}
+
 pub(crate) enum SubscribePrincipal {
     Owner {
         human: HumanId,
@@ -176,6 +193,15 @@ fn admit_session_subscribe(
         filter,
         max_batch_bytes,
     } = params;
+    if let Some(kind) = filter.iter().flatten().find(|kind| kind.is_owner_only()) {
+        let name = serde_json::to_value(kind)
+            .map_err(|e| se_core::scope::unreadable("event stream kind", &e.to_string()))?;
+        return Err(SeError::new(se_types::Detail::OwnerRequired(
+            se_types::details::OwnerRequired {
+                op: format!("events.subscribe {}", name.as_str().unwrap_or_default()),
+            },
+        )));
+    }
     let secret = Arc::new(Secret::new(secret.expose().to_vec())?);
     let (admission, external_peer) = if purpose == EXTERNAL_SESSION_CAPABILITY {
         (

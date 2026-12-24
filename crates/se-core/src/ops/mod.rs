@@ -360,6 +360,7 @@ impl AnyOp {
                 self,
                 Self::ClientWatch(_)
                     | Self::HarnessAdd(_)
+                    | Self::HarnessList(_)
                     | Self::DelegationSet(_)
                     | Self::ConfigList(_)
                     | Self::MessageWait(_)

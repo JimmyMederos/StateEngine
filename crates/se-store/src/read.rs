@@ -8,9 +8,11 @@ type ResumeRow = (
     u64,
 );
 mod access;
+mod agents;
 mod assignment;
 mod atlas_resume;
 mod capture;
+mod changes;
 mod channel;
 mod continuity;
 mod control;
@@ -40,6 +42,7 @@ mod transcript;
 use crate::creator::Control;
 use crate::{codec, connection, error::*, identity::*, open::SqliteReader, *};
 use access::{PointReader, hidden};
+pub use changes::{Changes, ChangesQuery, StoredChange};
 use rusqlite::{Connection, OptionalExtension};
 use se_types::{
     AgentId, Cursor, EventId, Omission, OmissionReason, Page, ProjectId, Read, Sequence, Source,

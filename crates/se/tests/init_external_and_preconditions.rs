@@ -5,100 +5,21 @@
 //! - `agent.launch` with `expected_harness` / `expected_model` / `expected_profile` (mismatches refuse with `state-conflict`; match launches cleanly)
 #![cfg(target_os = "linux")]
 
-#[path = "../../test-support/provider_home.rs"]
-mod provider_home;
+#[path = "support/owner_ipc.rs"]
+mod owner_ipc;
 
-use se_host::{
-    IpcEnvelope, IpcRequest, RawOperation,
-    client::{
-        BlockingConnection, BlockingIpcClient, ClientOptions, endpoint::decode_endpoint,
-        lease::ClientCredential, presence::OwnerPresence, wire::DEFAULT_REPLY_BYTES,
-    },
-    external::{
-        ExternalApproveOutput, ExternalClaimBootstrap, ExternalClaimOpenOutput, ExternalRequest,
-    },
-};
-use se_types::{Code, IdempotencyKey, NativePath, ProjectId, Secret, SessionId};
+use owner_ipc::*;
+use se_host::external::ExternalRequest;
+use se_types::{Code, ProjectId, SessionId};
 use serde_json::{Value, json};
 use std::{
     fs,
-    num::NonZeroU32,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::{Path, PathBuf},
-    process::Command,
-    sync::{Arc, atomic::AtomicBool},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::{Duration, Instant},
 };
 
 type Check = Result<(), Box<dyn std::error::Error>>;
-
-struct TempRoot(PathBuf);
-impl TempRoot {
-    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!("se-{label}-{}-{nonce}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
-        cmd.args(["--home", &self.0.join("home").display().to_string(), "down"]);
-        provider_home::isolate(&mut cmd, &self.0);
-        let _ = cmd.output();
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run_se_with_path(
-    root: &Path,
-    home: &Path,
-    cwd: &Path,
-    extra_bin: Option<&Path>,
-    args: &[&str],
-) -> Result<(bool, String, String), Box<dyn std::error::Error>> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
-    cmd.current_dir(cwd)
-        .env_remove("SE_SESSION")
-        .env_remove("SE_HOME")
-        .env_remove("STATEENGINE_HOME")
-        .arg("--home")
-        .arg(home)
-        .args(args);
-    provider_home::isolate(&mut cmd, root);
-    if let Some(dir) = extra_bin {
-        let current = std::env::var_os("PATH").unwrap_or_default();
-        let mut paths = vec![dir.to_path_buf()];
-        paths.extend(std::env::split_paths(&current));
-        cmd.env("PATH", std::env::join_paths(paths)?);
-    }
-    let out = cmd.output()?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
-}
-
-fn run_se_json(
-    root: &Path,
-    home: &Path,
-    cwd: &Path,
-    extra_bin: Option<&Path>,
-    args: &[&str],
-) -> Result<Value, Box<dyn std::error::Error>> {
-    let mut full = args.to_vec();
-    full.push("--json");
-    let (ok, stdout, stderr) = run_se_with_path(root, home, cwd, extra_bin, &full)?;
-    if !ok {
-        return Err(format!("se {args:?} failed:\nstdout={stdout}\nstderr={stderr}").into());
-    }
-    Ok(serde_json::from_str(&stdout)?)
-}
 
 fn write_mcp_trap_shim(
     bin: &Path,
@@ -113,214 +34,6 @@ fn write_mcp_trap_shim(
     fs::write(&script, body)?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
     Ok(())
-}
-
-fn write_acp_stub(
-    dir: &Path,
-    name: &str,
-    probes: &Value,
-    results: Option<&Path>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let script = dir.join(name);
-    let results_str = results.map(|p| p.display().to_string()).unwrap_or_default();
-    let body = format!(
-        r#"#!/usr/bin/env python3
-import json, os, subprocess, sys
-from pathlib import Path
-
-SE_BIN = {se_bin:?}
-RESULTS = {results_str:?}
-COMMANDS = json.loads({commands:?})
-
-def reply(mid, result):
-    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
-
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    msg = json.loads(raw)
-    mid, method = msg.get("id"), msg.get("method")
-    if method == "initialize":
-        reply(mid, {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": False}},
-                     "agentInfo": {{"name": "stub-acp", "version": "0.1.0"}}}})
-    elif method == "session/new":
-        reply(mid, {{"sessionId": "stub-sess-1"}})
-    elif method == "session/prompt":
-        if COMMANDS and RESULTS:
-            out = []
-            for probe in COMMANDS:
-                env = dict(os.environ)
-                if probe["drop_session"]:
-                    env.pop("SE_SESSION", None)
-                proc = subprocess.run([SE_BIN, "--home", os.environ["SE_HOME"], *probe["args"], "--json"],
-                                      capture_output=True, text=True, timeout=30, env=env)
-                out.append({{"args": probe["args"], "session": "SE_SESSION" in env,
-                             "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}})
-            Path(RESULTS).write_text(json.dumps(out))
-        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "stub-sess-1",
-            "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "ready"}}}}}}}}), flush=True)
-        reply(mid, {{"stopReason": "end_turn"}})
-    elif mid is not None:
-        reply(mid, {{}})
-"#,
-        se_bin = env!("CARGO_BIN_EXE_se"),
-        results_str = results_str,
-        commands = probes.to_string(),
-    );
-    fs::write(&script, body)?;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
-    Ok(script)
-}
-
-fn ipc_owner_exchange(
-    home: &Path,
-    stdin_console: bool,
-    cli_selections: Option<Value>,
-    request: IpcRequest,
-) -> se_types::Result<se_host::OperationOutput> {
-    let endpoint = decode_endpoint(
-        &fs::read(home.join("endpoint.json"))
-            .map_err(|e| se_core::scope::unreadable("endpoint.json", &e.to_string()))?,
-    )?;
-    let cred = Secret::new(
-        fs::read(home.join("credential"))
-            .map_err(|e| se_core::scope::unreadable("credential", &e.to_string()))?,
-    )?;
-    let opts = ClientOptions {
-        expected_generation: Some(endpoint.generation),
-        timeout: Duration::from_secs(20),
-        cancelled: Arc::new(AtomicBool::new(false)),
-    };
-    let reply_limit = NonZeroU32::new(DEFAULT_REPLY_BYTES)
-        .ok_or_else(|| se_types::SeError::invalid("reply_limit", "non-zero"))?;
-    let mut conn = BlockingIpcClient::connect_authenticated(
-        &endpoint,
-        ClientCredential::Machine(cred),
-        reply_limit,
-        &opts,
-    )?;
-    let peer = se_proc::native_ipc::observe_ipc_self()
-        .map_err(|e| se_core::scope::unreadable("native peer", &e.to_string()))?;
-    let owner = match peer.principal() {
-        se_proc::native_ipc::IpcPrincipal::Unix { uid } => uid.to_string(),
-        se_proc::native_ipc::IpcPrincipal::Windows { sid } => sid.clone(),
-    };
-    let presence: OwnerPresence = serde_json::from_value(json!({
-        "os_owner": owner,
-        "stdin_console": stdin_console,
-        "stdout_console": stdin_console,
-        "session_present": false,
-        "provider_marker_present": false,
-        "outside_agent_tree": true,
-    }))
-    .map_err(|e| se_core::scope::unreadable("presence", &e.to_string()))?;
-    conn.exchange(
-        IpcEnvelope {
-            version: se_types::API_VERSION,
-            request_id: 1,
-            generation: endpoint.generation,
-            authority: None,
-            presence: Some(presence),
-            cli_selections,
-            request,
-        },
-        &opts,
-    )
-}
-
-fn ipc_owner_op(
-    home: &Path,
-    project_id: Option<&str>,
-    name: &str,
-    arguments: Value,
-    key: Option<&str>,
-) -> se_types::Result<se_host::OperationOutput> {
-    ipc_owner_exchange(
-        home,
-        false,
-        project_id.map(|id| json!({ "project": id })),
-        IpcRequest::Operation(RawOperation {
-            name: name.into(),
-            arguments,
-            key: key.map(IdempotencyKey::new).transpose()?,
-        }),
-    )
-}
-
-fn ipc_owner_external(
-    home: &Path,
-    request: ExternalRequest,
-) -> se_types::Result<se_host::OperationOutput> {
-    ipc_owner_exchange(home, true, None, IpcRequest::External(Box::new(request)))
-}
-
-fn open_external_seat_on_home(
-    home: &Path,
-    project: &ProjectId,
-    agent_name: &str,
-) -> Result<(BlockingConnection, SessionId), Box<dyn std::error::Error>> {
-    let endpoint = decode_endpoint(&fs::read(home.join("endpoint.json"))?)?;
-    let opts = ClientOptions {
-        expected_generation: Some(endpoint.generation),
-        timeout: Duration::from_secs(20),
-        cancelled: Arc::new(AtomicBool::new(false)),
-    };
-    let reply_limit = NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or("reply limit")?;
-    let mut witness = BlockingIpcClient::connect_authenticated(
-        &endpoint,
-        ClientCredential::ExternalClaim(Box::new(ExternalClaimBootstrap {
-            project: Some(project.clone()),
-            cwd: NativePath::from_local(home.to_path_buf())?,
-            agent: agent_name.into(),
-            connection_nonce: [0x5a; 32],
-        })),
-        reply_limit,
-        &opts,
-    )?;
-    let opened: ExternalClaimOpenOutput = serde_json::from_value(
-        witness
-            .exchange(
-                IpcEnvelope {
-                    version: se_types::API_VERSION,
-                    request_id: 1,
-                    generation: endpoint.generation,
-                    authority: None,
-                    presence: None,
-                    cli_selections: None,
-                    request: IpcRequest::External(Box::new(ExternalRequest::ClaimOpen)),
-                },
-                &opts,
-            )?
-            .value,
-    )?;
-    let claim_id = opened.claim_id.clone();
-    let home_bg = home.to_path_buf();
-    let approve_thread = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(80));
-        ipc_owner_external(&home_bg, ExternalRequest::Approve { claim_id })
-    });
-    let _wait_out = witness.exchange(
-        IpcEnvelope {
-            version: se_types::API_VERSION,
-            request_id: 2,
-            generation: endpoint.generation,
-            authority: None,
-            presence: None,
-            cli_selections: None,
-            request: IpcRequest::External(Box::new(ExternalRequest::ClaimWait {
-                claim_id: opened.claim_id,
-            })),
-        },
-        &opts,
-    )?;
-    let approved: ExternalApproveOutput = serde_json::from_value(
-        approve_thread
-            .join()
-            .map_err(|_| "approve thread panicked")??
-            .value,
-    )?;
-    Ok((witness, approved.session_id))
 }
 
 #[test]
@@ -961,8 +674,8 @@ fn verify_external_stop_after_managed(
         &["config", "set", "agent.worker.external", "true"],
     )?;
     let parsed_project: ProjectId = project_id.parse()?;
-    let (witness, ext_session) = open_external_seat_on_home(home, &parsed_project, "worker")?;
-    let ext_session_str = ext_session.to_string();
+    let (witness, seat) = open_external_seat_on_home(home, &parsed_project, "worker")?;
+    let ext_session_str = seat.session_id.to_string();
     assert_ne!(ext_session_str, s2);
 
     // While live external seat matches expected_session_id, stop must NOT falsely refuse with

@@ -177,6 +177,11 @@ fn decode_meta(name: &str, m: &ArgMatches, path: &[String]) -> Result<Option<Any
     };
     Ok(Some(op))
 }
+/// A paging flag of `se status`; bare `se`, which also reads status, has none.
+fn status_page(m: &ArgMatches, path: &[String], name: &str) -> Option<String> {
+    (!path.is_empty()).then(|| text(m, name)).flatten()
+}
+
 fn decode_project(
     name: &str,
     m: &ArgMatches,
@@ -188,11 +193,17 @@ fn decode_project(
             fresh: !path.is_empty() && flag(m, "fresh"),
             watch_only: false,
             include_temp: !path.is_empty() && flag(m, "include-temp"),
-            scope: if !path.is_empty() && flag(m, "all") {
-                StatusScope::All
-            } else {
-                StatusScope::Selected
-            },
+            scope: StatusScope::from(!path.is_empty() && flag(m, "all")),
+            cursor: status_page(m, path, "cursor")
+                .map(Cursor::new)
+                .transpose()?,
+            limit: status_page(m, path, "limit")
+                .map(|limit| {
+                    limit
+                        .parse()
+                        .map_err(|_| SeError::invalid("limit", "1..100"))
+                })
+                .transpose()?,
         }),
         "project.init" => AnyOp::ProjectInit(ProjectInit {
             harness: text(m, "harness"),
@@ -513,6 +524,8 @@ fn decode_runtime(
             }),
             "runtime.down" => AnyOp::RuntimeDown(RuntimeDown {
                 idempotency_key: key()?,
+                expected_generation: m.get_one::<u64>("expected-generation").copied(),
+                if_idle: flag(m, "if-idle"),
             }),
             "installation.uninstall" => AnyOp::Uninstall(Uninstall {
                 idempotency_key: key()?,

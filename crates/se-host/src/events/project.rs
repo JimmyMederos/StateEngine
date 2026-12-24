@@ -5,11 +5,8 @@
 //! frames likewise carry ONLY IDs and transition metadata — NEVER statement or
 //! rationale bodies. Clients fetch bodies via bounded read operations so
 //! `se forget` remains authoritative.
-use super::{EventPushFrame, EventStreamKind, cursor};
-use se_store::{
-    Actor, EventBody, EventKind, RecordId, RecordIdentity, Scope, StoreInfo, StoredEvent,
-};
-use se_types::{Generation, Result};
+use super::{EventPushFrame, EventStreamKind};
+use se_store::{Actor, EventBody, EventKind, RecordId, RecordIdentity, Scope, StoredEvent};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -19,13 +16,9 @@ fn record_id_string(id: &RecordId) -> String {
         .to_string()
 }
 
-/// Map an optional `EventStreamKind` filter to the exact SQLite `EventKind` set
-/// queried by `Snapshot::history`.
-pub(crate) fn event_kinds_for_filter(filter: Option<&[EventStreamKind]>) -> Vec<EventKind> {
-    let selected = match filter {
-        Some(kinds) if !kinds.is_empty() => kinds,
-        _ => EventStreamKind::ALL,
-    };
+/// The exact SQLite `EventKind` set `Snapshot::history` reads for the selected
+/// kinds. Empty when each of them is read elsewhere.
+pub(crate) fn event_kinds(selected: &[EventStreamKind]) -> Vec<EventKind> {
     let mut out = Vec::new();
     for kind in selected {
         match kind {
@@ -61,6 +54,11 @@ pub(crate) fn event_kinds_for_filter(filter: Option<&[EventStreamKind]>) -> Vec<
             EventStreamKind::SessionRevoke => {
                 out.extend_from_slice(&[EventKind::SessionRevoked, EventKind::CredentialRevoked])
             }
+            // `changes` and the live feed supply these.
+            EventStreamKind::ProjectChanged
+            | EventStreamKind::AgentChanged
+            | EventStreamKind::ApprovalRequested
+            | EventStreamKind::ApprovalDecided => {}
         }
     }
     out
@@ -103,41 +101,31 @@ fn session_scope_allows(event: &StoredEvent, scope: &SessionScope<'_>) -> bool {
 }
 
 /// Project one authorized `StoredEvent` into an `EventPushFrame` if its kind
-/// belongs to the stream catalogue (and passes `filter` and exact-session scope).
+/// belongs to the stream catalogue (and is `selected` and in exact-session scope).
+/// The stream sets its cursor.
 pub(crate) fn project_event(
     event: &StoredEvent,
-    info: &StoreInfo,
-    generation: Generation,
-    filter: Option<&[EventStreamKind]>,
+    selected: &[EventStreamKind],
     session_scope: Option<&SessionScope<'_>>,
-) -> Result<Option<EventPushFrame>> {
+) -> Option<EventPushFrame> {
     if let Some(scope) = session_scope
         && !session_scope_allows(event, scope)
     {
-        return Ok(None);
+        return None;
     }
     let project_id = match &event.header.scope {
         Scope::Project(id) => Some(id.as_str()),
         Scope::Registry => None,
     };
     let seq = event.position.sequence();
-    let Some((kind, payload)) = project_body(event, project_id, seq) else {
-        return Ok(None);
-    };
-    if let Some(allowed) = filter
-        && !allowed.is_empty()
-        && !allowed.contains(&kind)
-    {
-        return Ok(None);
-    }
-    let cur = cursor::encode(info, generation, seq)?;
-    Ok(Some(EventPushFrame {
-        cursor: cur,
+    let (kind, payload) = project_body(event, project_id, seq)?;
+    selected.contains(&kind).then(|| EventPushFrame {
+        cursor: String::new(),
         event_id: event.header.event.clone(),
         kind,
         occurred_at_us: event.header.occurred_at_us,
         payload,
-    }))
+    })
 }
 
 fn dedupe_digest(event_id: &se_types::EventId, subject_id: &str, seq: u64) -> String {

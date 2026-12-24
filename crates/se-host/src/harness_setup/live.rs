@@ -12,11 +12,7 @@ use se_config::config_policy::harness::{Driver, PermissionChoice};
 use se_config::config_policy::{ConfigFile, harness::HarnessDescriptor};
 #[cfg(feature = "listener")]
 use se_core::ops::{HarnessAdd, HarnessAddOutput, inputs::Validate};
-use se_core::{
-    harness_selection::catalog,
-    ops::{HarnessAvailability, HarnessEntryKind, HarnessListEntry, HarnessListOutput},
-    scope,
-};
+use se_core::{harness_selection::catalog, scope};
 #[cfg(feature = "listener")]
 use se_store::{Actor, Admission, Scope};
 use se_types::{Detail, Provider, Result, SeError};
@@ -100,97 +96,6 @@ pub fn prepare_preset(
     updated.harnesses.insert(name.into(), descriptor.clone());
     updated.validate()?;
     Ok(Some((updated, descriptor)))
-}
-
-/// List built-in providers, configured harnesses, and unconfigured catalog
-/// presets with executable detection status.
-pub fn list_harnesses(
-    configuration: &ConfigFile,
-    config_file: Option<&Path>,
-) -> Result<HarnessListOutput> {
-    configuration.validate()?;
-    let presets = catalog::presets()?;
-    let mut harnesses = Vec::new();
-    for reg in se_types::HARNESS_REGISTRY {
-        if !reg.selectable || (!cfg!(feature = "grapt") && reg.provider == Provider::Grapt) {
-            continue;
-        }
-        let (status, executable, reason) =
-            probe_provider(configuration, reg.provider, config_file, None);
-        harnesses.push(HarnessListEntry {
-            name: reg.provider.id().into(),
-            title: reg.selection_title.into(),
-            kind: HarnessEntryKind::Builtin,
-            provider: reg.provider,
-            configured: true,
-            status,
-            executable,
-            command: Some(configuration.provider_command(reg.provider).into()),
-            arguments: Vec::new(),
-            reason,
-            setup_url: None,
-        });
-    }
-    for (name, desc) in &configuration.harnesses {
-        let preset = presets.get(name);
-        let (status, executable, reason) =
-            probe_provider(configuration, Provider::Acp, config_file, Some(name));
-        harnesses.push(HarnessListEntry {
-            name: name.clone(),
-            title: preset.map_or_else(|| name.clone(), |p| p.title.clone()),
-            kind: HarnessEntryKind::Configured,
-            provider: Provider::Acp,
-            configured: true,
-            status,
-            executable,
-            command: Some(desc.command.clone()),
-            arguments: desc.arguments.clone(),
-            reason,
-            setup_url: preset.map(|p| p.setup_url.clone()),
-        });
-    }
-    for (name, preset) in presets {
-        if configuration.harnesses.contains_key(name) {
-            continue;
-        }
-        let (status, executable, reason) = probe_preset(configuration, name, preset);
-        harnesses.push(HarnessListEntry {
-            name: name.clone(),
-            title: preset.title.clone(),
-            kind: HarnessEntryKind::Preset,
-            provider: Provider::Acp,
-            configured: false,
-            status,
-            executable,
-            command: Some(preset.descriptor.command.clone()),
-            arguments: preset.descriptor.arguments.clone(),
-            reason,
-            setup_url: Some(preset.setup_url.clone()),
-        });
-    }
-    if configuration.acp.harness.is_none()
-        && !configuration.provider_command(Provider::Acp).is_empty()
-    {
-        let (status, executable, reason) =
-            probe_provider(configuration, Provider::Acp, config_file, None);
-        harnesses.push(HarnessListEntry {
-            name: Provider::Acp.id().into(),
-            title: Provider::Acp.registration().selection_title.into(),
-            kind: HarnessEntryKind::Configured,
-            provider: Provider::Acp,
-            configured: true,
-            status,
-            executable,
-            command: Some(configuration.provider_command(Provider::Acp).into()),
-            arguments: Vec::new(),
-            reason,
-            setup_url: None,
-        });
-    }
-    Ok(HarnessListOutput {
-        configuration: config_file.map(|path| path.display().to_string()),
-        harnesses,
-    })
 }
 
 /// Append `[harnesses.NAME]` after existing config bytes.
@@ -483,7 +388,7 @@ fn resolve_preset_for_setup(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
-fn resolve_preset(
+pub(super) fn resolve_preset(
     c: &ConfigFile,
     name: &str,
     preset: &catalog::Preset,
@@ -579,7 +484,7 @@ fn resolve_preset_for_setup(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
 )))]
-fn resolve_preset(
+pub(super) fn resolve_preset(
     _: &ConfigFile,
     _: &str,
     _: &catalog::Preset,
@@ -621,70 +526,6 @@ fn resolve_command(
 ))]
 fn resolve_command(_: &ConfigFile, _: &str, _: Option<&Path>) -> Result<()> {
     Ok(())
-}
-
-fn probe_outcome(result: Result<PathBuf>) -> (HarnessAvailability, Option<String>, Option<String>) {
-    match result {
-        Ok(path) => (
-            HarnessAvailability::Available,
-            Some(path.display().to_string()),
-            None,
-        ),
-        Err(e) if matches!(e.body.detail(), Detail::ProviderCliNotFound(_)) => {
-            (HarnessAvailability::NotFound, None, Some(e.body.message()))
-        }
-        Err(e) => (
-            HarnessAvailability::Unavailable,
-            None,
-            Some(e.body.message()),
-        ),
-    }
-}
-
-#[cfg(all(
-    feature = "listener",
-    any(target_os = "linux", target_os = "macos", windows)
-))]
-fn probe_provider(
-    configuration: &ConfigFile,
-    provider: Provider,
-    config_file: Option<&Path>,
-    harness: Option<&str>,
-) -> (HarnessAvailability, Option<String>, Option<String>) {
-    probe_outcome(crate::resolve_provider_executable(
-        configuration,
-        provider,
-        config_file,
-        harness,
-    ))
-}
-
-#[cfg(not(all(
-    feature = "listener",
-    any(target_os = "linux", target_os = "macos", windows)
-)))]
-fn probe_provider(
-    _: &ConfigFile,
-    _: Provider,
-    _: Option<&Path>,
-    _: Option<&str>,
-) -> (HarnessAvailability, Option<String>, Option<String>) {
-    (
-        HarnessAvailability::Unavailable,
-        None,
-        Some("native harness detection is not supported on this platform".into()),
-    )
-}
-
-fn probe_preset(
-    base: &ConfigFile,
-    name: &str,
-    preset: &catalog::Preset,
-) -> (HarnessAvailability, Option<String>, Option<String>) {
-    let mut temp = base.clone();
-    temp.harnesses
-        .insert(name.into(), preset.descriptor.clone());
-    probe_outcome(resolve_preset(&temp, name, preset, None).map(|(exe, _)| exe))
 }
 
 fn descriptor_identity(descriptor: &HarnessDescriptor) -> Result<serde_json::Value> {

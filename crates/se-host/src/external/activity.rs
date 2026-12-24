@@ -14,6 +14,17 @@ pub(crate) enum Phase {
     TurnEnded,
 }
 
+impl Phase {
+    /// The turn as the runner last reported it. A turn that ended is idle; how
+    /// the next wait treats it is internal.
+    pub(crate) fn reported(self) -> ActivityState {
+        match self {
+            Self::Busy => ActivityState::Busy,
+            Self::Idle | Self::TurnEnded => ActivityState::Idle,
+        }
+    }
+}
+
 /// The reported phase plus the number of the turn it belongs to, so a wait
 /// consumes exactly the turn end it observed and never a later one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

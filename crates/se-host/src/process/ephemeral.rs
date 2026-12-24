@@ -1,5 +1,6 @@
 //! Host-owned cascade stop and TTL expiry sweeps for ephemeral agents.
 mod parents;
+pub(super) use parents::HelpersLeft;
 
 use super::*;
 use crate::client::lease::Deadline;

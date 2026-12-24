@@ -13,6 +13,7 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
+mod live;
 mod orphans;
 pub(crate) use orphans::SeatWatch;
 
@@ -661,14 +662,16 @@ impl ExternalRegistry {
     /// Apply a turn report to exactly this healthy, unexpired lease under the
     /// registry lock, so a lease retired after admission is never acknowledged.
     /// Returns the replaced phase, or `None` when that lease is no longer active.
+    /// A turn that began or ended goes to `live` in the order it was applied.
     pub(crate) fn report_activity(
         &self,
         lease: &ActiveLease,
         state: ActivityState,
         now_us: i64,
+        live: &crate::events::live::LiveFeed,
     ) -> Result<Option<super::activity::Phase>> {
         let guard = self.state.lock().map_err(|_| poisoned())?;
-        Ok(guard
+        let previous = guard
             .active
             .get(&(lease.project_id.clone(), lease.agent_id.clone()))
             .filter(|active| {
@@ -677,7 +680,16 @@ impl ExternalRegistry {
                     && !active.reconcile_required
                     && active.expires_at_us > now_us
             })
-            .map(|active| super::activity::report(&active.activity, state)))
+            .map(|active| super::activity::report(&active.activity, state));
+        if previous.is_some_and(|phase| phase.reported() != state) {
+            live.publish(crate::events::live::LiveChange::SeatActivity {
+                project: lease.project_id.clone(),
+                agent: lease.agent_id.clone(),
+                session: lease.session_id.clone(),
+                state: state.as_str(),
+            });
+        }
+        Ok(previous)
     }
 
     /// Returns the healthy unexpired active lease for `(project_id, agent_id)`, if any.

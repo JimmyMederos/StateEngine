@@ -7,9 +7,10 @@
 //! and in-progress writes on revocation/shutdown, and terminates cleanly on peer
 //! EOF, session/lease revocation or expiry, or host shutdown.
 use super::{
-    ControlFrame, DEFAULT_HEARTBEAT_SECS, EVENT_STREAM_SCHEMA, EventPushFrame,
-    MAX_SUBSCRIBER_QUEUE, SubscribeFrame,
+    ControlFrame, DEFAULT_HEARTBEAT_SECS, EVENT_STREAM_SCHEMA, MAX_SUBSCRIBER_QUEUE,
+    SubscribeFrame,
     admit::{AdmittedSubscribe, SubscribePrincipal},
+    producer::{Producer, ProducerEvent, Wakes},
     scan,
 };
 use crate::{
@@ -21,11 +22,6 @@ use crate::{
 use se_types::{Result, SeError};
 use std::{pin::pin, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
-
-enum ProducerEvent {
-    Frame(EventPushFrame, String),
-    Advance(String),
-}
 
 struct PumpContext<'a> {
     router: &'a HostedRouter,
@@ -47,19 +43,6 @@ impl PumpContext<'_> {
         }
         Ok(cancelled)
     }
-}
-
-struct ProducerConfig {
-    router: HostedRouter,
-    sub: Arc<AdmittedSubscribe>,
-    start_seq: u64,
-    max_scan_items: usize,
-    commits: watch::Receiver<u64>,
-    cancel_signal: Option<Arc<crate::http::mail::SubscriptionSignal>>,
-    shutdown: watch::Receiver<Option<Deadline>>,
-    stop_rx: oneshot::Receiver<()>,
-    tx: mpsc::Sender<ProducerEvent>,
-    fatal_tx: oneshot::Sender<SeError>,
 }
 
 pub(crate) async fn serve(
@@ -89,12 +72,12 @@ pub(crate) async fn serve_with_config(
 ) -> Result<()> {
     let _work = router.execution.mail_waits.client_work()?;
     let session_wait = register_session_wait(router, &sub)?;
-    let mut commits = router.execution.mail_waits.commits.subscribe();
-    commits.borrow_and_update();
+    // Before the start is read, so nothing between the two goes unseen.
+    let wakes = Wakes::subscribe(router, &sub);
 
     let sub = Arc::new(sub);
-    let (start_seq, initial_cursor) = match scan::resolve_start_cursor(router, &sub).await {
-        Ok(pair) => pair,
+    let start = match scan::resolve_start_cursor(router, &sub).await {
+        Ok(start) => start,
         Err(err) => {
             send_error(exchange, err, sub.max_batch_bytes, shutdown).await?;
             return Ok(());
@@ -106,18 +89,22 @@ pub(crate) async fn serve_with_config(
     let (fatal_tx, mut fatal_rx) = oneshot::channel::<SeError>();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let cancel_signal = session_wait.as_ref().map(|w| Arc::clone(&w.signal));
-    let producer = spawn_producer(ProducerConfig {
-        router: router.clone(),
-        sub: Arc::clone(&sub),
-        start_seq,
-        max_scan_items: cap.min(MAX_SUBSCRIBER_QUEUE),
-        commits,
-        cancel_signal: cancel_signal.clone(),
-        shutdown: shutdown.clone(),
-        stop_rx,
-        tx,
-        fatal_tx,
-    });
+    let initial_cursor = start.cursor.clone();
+    let producer = tokio::spawn(
+        Producer {
+            router: router.clone(),
+            sub: Arc::clone(&sub),
+            position: start.position,
+            info: start.info,
+            live_expired: start.live_expired,
+            max_scan_items: cap.min(MAX_SUBSCRIBER_QUEUE),
+            cancel_signal: cancel_signal.clone(),
+            shutdown: shutdown.clone(),
+            stop_rx,
+            tx,
+        }
+        .run(wakes, fatal_tx),
+    );
 
     let pump = PumpContext {
         router,
@@ -228,7 +215,7 @@ async fn wait_optional<T>(
     }
 }
 
-async fn wait_for_cancel(signal: &Option<Arc<crate::http::mail::SubscriptionSignal>>) {
+pub(super) async fn wait_for_cancel(signal: &Option<Arc<crate::http::mail::SubscriptionSignal>>) {
     let Some(sig) = signal else {
         std::future::pending::<()>().await;
         return;
@@ -251,8 +238,7 @@ async fn handle_producer_item(
             if pump.refuse_cancelled(exchange, shutdown).await? {
                 return Ok(false);
             }
-            let wrapped = SubscribeFrame::Event(frame);
-            if !send_cancellable(pump, exchange, shutdown, &wrapped, false).await? {
+            if !send_cancellable(pump, exchange, shutdown, &frame, false).await? {
                 return Ok(false);
             }
             *head_cursor = cur;
@@ -320,88 +306,11 @@ fn register_session_wait(
     }
 }
 
-fn spawn_producer(cfg: ProducerConfig) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let ProducerConfig {
-            router,
-            sub,
-            start_seq,
-            max_scan_items,
-            mut commits,
-            cancel_signal,
-            mut shutdown,
-            mut stop_rx,
-            tx,
-            fatal_tx,
-        } = cfg;
-        let mut last_seq = start_seq;
-        let mut drain = sub.after_cursor.is_some();
-        loop {
-            if is_cancelled(&cancel_signal) {
-                let _ = fatal_tx.send(revoked_error());
-                return;
-            }
-            if drain {
-                commits.borrow_and_update();
-                match scan::scan_events(&router, Arc::clone(&sub), last_seq, max_scan_items).await {
-                    Ok(outcome) => {
-                        let had_frames = !outcome.frames.is_empty();
-                        for frame in outcome.frames {
-                            let cur = frame.cursor.clone();
-                            tokio::select! {
-                                biased;
-                                _ = &mut stop_rx => return,
-                                _ = shutdown.changed() => return,
-                                _ = wait_for_cancel(&cancel_signal) => {
-                                    let _ = fatal_tx.send(revoked_error());
-                                    return;
-                                }
-                                res = tx.send(ProducerEvent::Frame(frame, cur)) => {
-                                    if res.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        if !had_frames && outcome.next_seq > last_seq {
-                            let _ = tx.try_send(ProducerEvent::Advance(outcome.safe_cursor));
-                        }
-                        last_seq = outcome.next_seq;
-                        drain = outcome.has_more;
-                        if drain {
-                            continue;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = fatal_tx.send(err);
-                        return;
-                    }
-                }
-            }
-            tokio::select! {
-                biased;
-                _ = &mut stop_rx => return,
-                _ = shutdown.changed() => return,
-                _ = wait_for_cancel(&cancel_signal) => {
-                    let _ = fatal_tx.send(revoked_error());
-                    return;
-                }
-                changed = commits.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    drain = true;
-                }
-            }
-        }
-    })
-}
-
-fn is_cancelled(signal: &Option<Arc<crate::http::mail::SubscriptionSignal>>) -> bool {
+pub(super) fn is_cancelled(signal: &Option<Arc<crate::http::mail::SubscriptionSignal>>) -> bool {
     signal.as_ref().is_some_and(|sig| sig.is_cancelled())
 }
 
-fn revoked_error() -> SeError {
+pub(super) fn revoked_error() -> SeError {
     SeError::new(se_types::Detail::CapabilityInvalid(
         se_types::details::CapabilityInvalid {
             subject: "events.subscribe".into(),

@@ -28,16 +28,11 @@ pub(super) fn execute(
     }
     diagnostic("Uninstall: stop this home's runtime with ordinary se down; installation removal waits for verified shutdown.\n")
         .map_err(|e| scope::unreadable("uninstall shutdown diagnostic", &e.to_string()))?;
-    let stopped = route::execute::stop_for_uninstall(
-        cx,
-        RuntimeDown {
-            idempotency_key: key.clone(),
-        },
-        diagnostic,
-    )
-    .map_err(|error| {
-        refusal(format!("Ordinary runtime shutdown failed: {error}")).with_cause(error)
-    })?;
+    let stopped =
+        route::execute::stop_for_uninstall(cx, RuntimeDown::unconditional(key.clone()), diagnostic)
+            .map_err(|error| {
+                refusal(format!("Ordinary runtime shutdown failed: {error}")).with_cause(error)
+            })?;
     let AnyOutput::RuntimeDown(report) = &stopped else {
         return Err(refusal(
             "Ordinary down returned an unexpected result".into(),

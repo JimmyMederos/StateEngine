@@ -369,6 +369,9 @@ pub fn harness_list(
         if let Some(reason) = &entry.reason {
             writeln!(out, "    Status: {}", terminal::line(reason))?;
         }
+        if let Some(reason) = &entry.unsupported_reason {
+            writeln!(out, "    Not launchable here: {}", terminal::line(reason))?;
+        }
         if let Some(url) = &entry.setup_url {
             writeln!(out, "    Setup: {}", terminal::line(url))?;
         }

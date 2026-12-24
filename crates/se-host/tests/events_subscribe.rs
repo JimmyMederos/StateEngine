@@ -250,6 +250,46 @@ impl LiveHost {
         Ok((bridge, approved))
     }
 
+    fn owner_call(&self, request: IpcRequest) -> Result<(), Box<dyn std::error::Error>> {
+        let opts = self.owner_opts(Duration::from_secs(10));
+        let _ = self.owner_conn(Duration::from_secs(10))?.exchange(
+            IpcEnvelope {
+                version: se_types::API_VERSION,
+                request_id: 1,
+                generation: self.endpoint.generation,
+                authority: None,
+                presence: Some(self.owner_presence()?),
+                cli_selections: Some(serde_json::json!({ "project": self.home.project })),
+                request,
+            },
+            &opts,
+        )?;
+        Ok(())
+    }
+
+    fn rename(&self, agent: &AgentId, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.owner_call(IpcRequest::Operation(RawOperation {
+            name: "agent.rename".into(),
+            key: Some(name.parse::<IdempotencyKey>()?),
+            arguments: serde_json::json!({
+                "agent": agent,
+                "name": name,
+                "idempotency_key": name,
+            }),
+        }))
+    }
+
+    fn report_busy(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.owner_call(IpcRequest::External(Box::new(
+            ExternalRequest::SessionActivity {
+                project: Some(self.home.project.clone()),
+                agent: Some(self.agent_a.as_str().to_owned()),
+                session_id: None,
+                state: se_host::external::ActivityState::Busy,
+            },
+        )))
+    }
+
     fn revoke_external_seat_a(&self) -> Result<(), Box<dyn std::error::Error>> {
         let mut owner = self.owner_conn(Duration::from_secs(10))?;
         let presence = self.owner_presence()?;
@@ -518,5 +558,94 @@ fn external_session_subscribe_enforces_scope_and_closes_on_revoke()
         .err()
         .ok_or("expected revoked stream to terminate with error")?;
     assert_eq!(err.code(), se_types::Code::CapabilityInvalid, "{err}");
+    Ok(())
+}
+
+/// Protects: an external session is refused every Owner-only kind, and its `agent.changed` stream holds its own changes and no others.
+#[test]
+fn an_external_session_follows_only_itself() -> Result<(), Box<dyn std::error::Error>> {
+    let host = LiveHost::start()?;
+    let (_bridge, approved) = host.approve_external_seat_a()?;
+    let opts = host.owner_opts(Duration::from_secs(10));
+    let connect = || -> Result<BlockingConnection, Box<dyn std::error::Error>> {
+        let secret = Secret::new(approved.capability.clone().into_bytes())?;
+        let credential = ClientCredential::ExternalSession(secret);
+        Ok(BlockingIpcClient::connect_authenticated(
+            &host.endpoint,
+            credential,
+            reply_limit()?,
+            &opts,
+        )?)
+    };
+    let envelope = |request| IpcEnvelope {
+        version: se_types::API_VERSION,
+        request_id: 1,
+        generation: host.endpoint.generation,
+        authority: None,
+        presence: None,
+        cli_selections: None,
+        request,
+    };
+    let subscribe = |kinds: &[EventStreamKind]| {
+        envelope(IpcRequest::Subscribe(Box::new(SubscribeRequest {
+            filter: Some(kinds.to_vec()),
+            ..Default::default()
+        })))
+    };
+
+    for kind in EventStreamKind::ALL
+        .iter()
+        .filter(|kind| kind.is_owner_only())
+    {
+        let kinds = [EventStreamKind::AgentChanged, *kind];
+        let refused = connect()?.subscribe_events(subscribe(&kinds), &opts, |_| Ok(false));
+        let refused = refused
+            .err()
+            .ok_or_else(|| format!("{kind:?} was admitted"))?;
+        assert_eq!(refused.code(), se_types::Code::OwnerRequired, "{refused}");
+    }
+
+    let mut own = connect()?;
+    let call = subscribe(&[EventStreamKind::AgentChanged]);
+    let (ready, started) = std::sync::mpsc::channel();
+    let follow_opts = host.owner_opts(Duration::from_secs(10));
+    let reader = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let ended = own.subscribe_events(call, &follow_opts, |frame| {
+            match frame {
+                SubscribeFrame::Control(_) => {
+                    let _already_started = ready.send(());
+                }
+                SubscribeFrame::Event(event) => seen.push(event),
+            }
+            Ok(seen.len() < 2)
+        });
+        ended.map(|()| seen)
+    });
+    started.recv_timeout(Duration::from_secs(5))?;
+    // The other agent changes first, so its change would arrive first.
+    for (agent, name) in [(&host.agent_b, "other"), (&host.agent_a, "own")] {
+        host.rename(agent, name)?;
+    }
+    host.report_busy()?;
+    let seen = reader.join().map_err(|_| "reader panicked")??;
+    let changes: Vec<_> = seen
+        .iter()
+        .map(|event| {
+            (
+                event.kind,
+                &event.payload["agent_id"],
+                &event.payload["change"],
+            )
+        })
+        .collect();
+    let own = serde_json::json!(host.agent_a);
+    assert_eq!(
+        changes,
+        [
+            (EventStreamKind::AgentChanged, &own, &"renamed".into()),
+            (EventStreamKind::AgentChanged, &own, &"activity".into()),
+        ]
+    );
     Ok(())
 }

@@ -72,9 +72,7 @@ fn finish<R: ReadStore>(
     let stopped = super::runtime_control::down_endpoint(
         files,
         target,
-        RuntimeDown {
-            idempotency_key: se_types::IdempotencyKey::new(key)?,
-        },
+        RuntimeDown::unconditional(se_types::IdempotencyKey::new(key)?),
         &options,
     )?;
     let AnyOutput::RuntimeDown(stopped) = stopped else {

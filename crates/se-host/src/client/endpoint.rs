@@ -173,6 +173,10 @@ struct StopRef<'a> {
     nonce: &'a [u8; 32],
     #[serde(serialize_with = "super::auth::secret_bytes::serialize")]
     mac: &'a se_types::Secret,
+    /// Sent only when set: a host that predates it refuses the request rather
+    /// than stopping what the caller asked it to spare.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    if_idle: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,6 +190,8 @@ struct StopWire {
     nonce: [u8; 32],
     #[serde(deserialize_with = "super::auth::secret_bytes::deserialize")]
     mac: se_types::Secret,
+    #[serde(default)]
+    if_idle: bool,
 }
 pub fn encode_stop(request: &RuntimeStopRequest) -> Result<super::wire::WireBytes> {
     super::wire::encode_frame(
@@ -197,6 +203,7 @@ pub fn encode_stop(request: &RuntimeStopRequest) -> Result<super::wire::WireByte
             deadline_at: request.deadline_at,
             nonce: &request.nonce,
             mac: &request.mac,
+            if_idle: request.if_idle,
         },
         MAX_ENDPOINT_BYTES,
     )
@@ -214,6 +221,7 @@ pub fn decode_stop(bytes: &[u8]) -> Result<RuntimeStopRequest> {
         deadline_at: wire.deadline_at,
         nonce: wire.nonce,
         mac: wire.mac,
+        if_idle: wire.if_idle,
     })
 }
 #[derive(Serialize)]
@@ -279,6 +287,8 @@ pub struct RuntimeStopRequest {
     pub deadline_at: se_types::UnixMicros,
     pub nonce: [u8; 32],
     pub mac: Secret,
+    /// Refuse, naming each one, while anything is live in the host.
+    pub if_idle: bool,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

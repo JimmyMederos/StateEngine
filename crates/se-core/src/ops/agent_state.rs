@@ -190,7 +190,14 @@ fn derive(row: &AgentRow, now_us: i64) -> Result<AgentStateView> {
         (_, Some(Read::Unreadable { .. })) => (None, None, true),
         _ => (None, None, false),
     };
-    let (state, elapsed) = match row.session.state.as_str() {
+    // A managed runtime observes no turns of an external seat; its client
+    // reports them.
+    let (activity, activity_unreadable) = match external_turn(row) {
+        Some(turn) => (Some(turn), false),
+        None => (activity, activity_unreadable),
+    };
+    let external = external_life(row);
+    let (state, elapsed) = match external.unwrap_or(row.session.state.as_str()) {
         "stopped" | "never-launched" => ("stopped", None),
         "starting" => ("starting", None),
         "stopping" => ("stopping", None),
@@ -254,6 +261,34 @@ fn derive(row: &AgentRow, now_us: i64) -> Result<AgentStateView> {
         waiting_on,
         review,
     })
+}
+
+/// Whether an external seat's latest session still runs. StateEngine observes
+/// no process for one: the host's live lease proves it connected, and its
+/// recorded end proves it is not. A recorded seat that no host has confirmed
+/// is neither, so it is left to the session's own (unverified) state.
+fn external_life(row: &AgentRow) -> Option<&'static str> {
+    if row.session.surface.as_deref() != Some("external") {
+        return None;
+    }
+    let seat = row.external_seat.as_ref()?;
+    match (seat.state.as_str(), &seat.activity) {
+        ("active", Some(_)) => Some("running"),
+        ("revoked" | "expired" | "ended", _) => Some("stopped"),
+        ("pending", _) => Some("starting"),
+        _ => None,
+    }
+}
+
+/// The turn an external seat's client last reported, in the words a managed
+/// agent's own turn uses.
+fn external_turn(row: &AgentRow) -> Option<&'static str> {
+    external_life(row).filter(|life| *life == "running")?;
+    match row.external_seat.as_ref()?.activity.as_deref() {
+        Some("busy") => Some("working"),
+        Some("idle") => Some("idle"),
+        _ => None,
+    }
 }
 
 /// A text's first non-empty line, at most `NOTE_CHARS` characters, and

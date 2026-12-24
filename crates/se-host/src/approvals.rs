@@ -1,6 +1,7 @@
 //! Host-owned pending tool-approval registry across ACP, Codex, and Claude.
 use crate::{
     OwnerDecision,
+    events::live::{ApprovalOutcome, LiveChange, LiveFeed},
     external::{ToolApprovalListOutput, is_exact_approval_id},
     harness::binding::{MAX_REQUEST_BYTES, PendingApproval},
 };
@@ -8,7 +9,7 @@ use se_core::ops::PendingApprovalView;
 use se_types::{AgentId, ProjectId, Provider, Result, SeError, SessionId};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 /// Serialized size limit of one approval list, inside the default 256 KiB reply.
@@ -92,6 +93,14 @@ struct ApprovalEntry {
     parked: PendingApproval,
     notified: bool,
     in_flight: bool,
+    /// Its session ended while an answer was in flight; that answer closes it.
+    session_over: bool,
+}
+
+impl ApprovalEntry {
+    fn belongs_to(&self, session: &SessionId, agent: &AgentId) -> bool {
+        &self.session_id == session && &self.view.agent_id == agent
+    }
 }
 
 #[derive(Clone)]
@@ -139,9 +148,12 @@ impl RegistryState {
     }
 }
 
+/// Every approval is published to the live feed under this registry's lock,
+/// once when it opens and once when it closes.
 #[derive(Default)]
 pub(crate) struct ApprovalRegistry {
     state: Mutex<RegistryState>,
+    live: Arc<LiveFeed>,
 }
 
 fn poisoned() -> SeError {
@@ -149,6 +161,28 @@ fn poisoned() -> SeError {
 }
 
 impl ApprovalRegistry {
+    pub(crate) fn new(live: Arc<LiveFeed>) -> Self {
+        Self {
+            state: Mutex::default(),
+            live,
+        }
+    }
+
+    /// Close every approval that `over` selects, telling subscribers how.
+    fn close(
+        &self,
+        state: &mut RegistryState,
+        outcome: ApprovalOutcome,
+        over: impl Fn(&ApprovalEntry) -> bool,
+    ) {
+        for (_, closed) in state.entries.extract_if(.., |_, entry| over(entry)) {
+            self.live.publish(LiveChange::ApprovalDecided {
+                approval: Box::new(closed.view.compact()),
+                outcome,
+            });
+        }
+    }
+
     pub(crate) fn sync_binding(
         &self,
         scope: &BindingScope<'_>,
@@ -159,24 +193,22 @@ impl ApprovalRegistry {
             .iter()
             .map(|p| p.harness_request_id.as_str())
             .collect();
-        guard.entries.retain(|_, entry| {
-            entry.in_flight
-                || &entry.session_id != scope.session_id
-                || &entry.view.agent_id != scope.agent_id
-                || active_keys.contains(entry.parked.harness_request_id.as_str())
+        self.close(&mut guard, ApprovalOutcome::Cancelled, |entry| {
+            !entry.in_flight
+                && entry.belongs_to(scope.session_id, scope.agent_id)
+                && !active_keys.contains(entry.parked.harness_request_id.as_str())
         });
         for pending in current {
             // An approval describes one request for good. Should a harness key ever
             // name another one, the old approval goes and a new ID is given.
-            let mut exists = false;
-            guard.entries.retain(|_, entry| {
-                let same_key = &entry.session_id == scope.session_id
-                    && &entry.view.agent_id == scope.agent_id
-                    && entry.parked.harness_request_id == pending.harness_request_id;
-                let same_request = same_key && entry.parked == *pending;
-                exists |= same_request;
-                same_request || !same_key
+            let same_key = |entry: &ApprovalEntry| {
+                entry.belongs_to(scope.session_id, scope.agent_id)
+                    && entry.parked.harness_request_id == pending.harness_request_id
+            };
+            self.close(&mut guard, ApprovalOutcome::Cancelled, |entry| {
+                same_key(entry) && entry.parked != *pending
             });
+            let exists = guard.entries.values().any(same_key);
             if !exists {
                 let approval_id = guard.mint_id()?;
                 let view = PendingApprovalView {
@@ -194,6 +226,7 @@ impl ApprovalRegistry {
                     requested_at: se_core::ops::receipt::timestamp(pending.requested_at_us)?,
                     requested_at_us: pending.requested_at_us,
                 };
+                let requested = Box::new(view.compact());
                 guard.entries.insert(
                     approval_id,
                     ApprovalEntry {
@@ -202,8 +235,10 @@ impl ApprovalRegistry {
                         parked: pending.clone(),
                         notified: false,
                         in_flight: false,
+                        session_over: false,
                     },
                 );
+                self.live.publish(LiveChange::ApprovalRequested(requested));
             }
         }
         Ok(guard
@@ -227,18 +262,26 @@ impl ApprovalRegistry {
         }
     }
 
+    /// Close a session's approvals because it ended, or, with `Cancelled`,
+    /// because its provider connection was replaced. One being answered now is
+    /// closed by that answer instead, so it is never reported twice.
     pub(crate) fn prune_session(
         &self,
         project_id: &ProjectId,
         agent_id: &AgentId,
         session_id: &SessionId,
+        outcome: ApprovalOutcome,
     ) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.entries.retain(|_, entry| {
-                &entry.view.project_id != project_id
-                    || &entry.view.agent_id != agent_id
-                    || &entry.session_id != session_id
+            let pruned = |entry: &ApprovalEntry| {
+                &entry.view.project_id == project_id && entry.belongs_to(session_id, agent_id)
+            };
+            self.close(&mut guard, outcome, |entry| {
+                pruned(entry) && !entry.in_flight
             });
+            for entry in guard.entries.values_mut().filter(|entry| pruned(entry)) {
+                entry.session_over = true;
+            }
         }
     }
 
@@ -366,323 +409,24 @@ impl ApprovalRegistry {
     }
 
     pub(crate) fn cancel_decision(&self, approval_id: &str) {
-        if let Ok(mut guard) = self.state.lock()
-            && let Some(entry) = guard.entries.get_mut(approval_id)
-        {
-            entry.in_flight = false;
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(entry) = guard.entries.get_mut(approval_id) {
+                entry.in_flight = false;
+            }
+            self.close(&mut guard, ApprovalOutcome::SessionEnded, |entry| {
+                entry.session_over && entry.view.approval_id == approval_id
+            });
         }
     }
 
-    pub(crate) fn finish_decision(&self, approval_id: &str) {
+    pub(crate) fn finish_decision(&self, approval_id: &str, outcome: ApprovalOutcome) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.entries.remove(approval_id);
+            self.close(&mut guard, outcome, |entry| {
+                entry.view.approval_id == approval_id
+            });
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::harness::binding::ApprovalSummary;
-    use se_core::ops::ApprovalGrant;
-
-    fn decide<'a>(project: Option<&'a ProjectId>, target: &'a str) -> OwnerDecision<'a> {
-        OwnerDecision {
-            project,
-            chief_home: None,
-            target,
-            exact_id: false,
-            approve: true,
-            reason: None,
-        }
-    }
-
-    fn waiting(
-        count: usize,
-        summary: &str,
-        input: usize,
-    ) -> Result<(ApprovalRegistry, AgentId, SessionId)> {
-        let project = ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
-        let agent = AgentId::from_parts(1_700_000_000_000, [3; 10])?;
-        let session = SessionId::from_parts(1_700_000_000_000, [4; 10])?;
-        let current: Vec<PendingApproval> = (0..count)
-            .map(|n| PendingApproval {
-                harness_request_id: format!("acp:{n}"),
-                tool: "execute".into(),
-                summary: ApprovalSummary {
-                    text: summary.into(),
-                    complete: true,
-                    request: std::sync::Arc::new(se_core::ops::RedactedToolRequest {
-                        raw_input: Some(serde_json::json!("x".repeat(input))),
-                        ..Default::default()
-                    }),
-                },
-                grant: ApprovalGrant::ONE_CALL,
-                requested_at_us: 1_700_000_000_000_000 + n as i64,
-            })
-            .collect();
-        let registry = ApprovalRegistry::default();
-        let scope = BindingScope {
-            project_id: &project,
-            agent_id: &agent,
-            agent_name: "helper",
-            session_id: &session,
-            provider: Provider::Acp,
-        };
-        registry.sync_binding(&scope, &current)?;
-        Ok((registry, agent, session))
-    }
-
-    /// Protects: no queue outgrows one default reply, and the list counts what it left out.
-    #[test]
-    fn the_list_stays_inside_a_reply_and_counts_what_it_leaves_out() -> Result<()> {
-        let quotes = "\"".repeat(1024);
-        for (count, input) in [(3, 1000), (32, MAX_REQUEST_BYTES - 100), (900, 1000)] {
-            let (registry, ..) = waiting(count, &quotes, input)?;
-            let out = bounded_list(registry.list(None, None)?)?;
-            assert!(encoded_len(&out)? < 240 * 1024, "{count}");
-            assert_eq!(
-                out.approvals.len() as u64 + out.omitted_approvals,
-                count as u64
-            );
-            let missing = out.approvals.iter().filter(|v| v.request.is_none()).count();
-            assert_eq!(missing as u64, out.omitted_requests);
-            assert!(
-                out.approvals
-                    .iter()
-                    .all(|v| v.request.is_some() == v.request_complete)
-            );
-            assert!(
-                out.approvals[0].request_complete,
-                "the oldest is always whole"
-            );
-            assert_eq!(
-                out.omitted_requests + out.omitted_approvals == 0,
-                count == 3
-            );
-        }
-        Ok(())
-    }
-
-    /// Protects: the oldest approval keeps the largest request allowed however
-    /// full the rest of the list is, and the reply still honors its limit.
-    #[test]
-    fn a_list_filled_to_its_limit_still_carries_the_oldest_request() -> Result<()> {
-        let (registry, ..) = waiting(300, &"s".repeat(1024), 1000)?;
-        let mut views = registry.list(None, None)?;
-        let sized = |bytes: usize| se_core::ops::RedactedToolRequest {
-            raw_input: Some(serde_json::json!("x".repeat(bytes))),
-            ..Default::default()
-        };
-        let largest = sized(MAX_REQUEST_BYTES - encoded_len(&sized(0))?);
-        assert_eq!(encoded_len(&largest)?, MAX_REQUEST_BYTES);
-        views[0].request = Some(largest);
-
-        let row = encoded_len(&views[1].compact())? + 1;
-        let limit = MAX_LIST_BYTES - MAX_REQUEST_BYTES;
-        views.truncate(limit / row);
-        let spare = limit - views.len() * row;
-        // Walk the listed rows across the sizes just under the limit, in steps
-        // smaller than the bytes a request's own field name takes.
-        for slack in (0..256).step_by(REQUEST_FIELD_BYTES - 1) {
-            let mut views = views.clone();
-            let summary = &mut views[1].summary;
-            if slack <= spare {
-                summary.push_str(&"s".repeat(spare - slack));
-            } else {
-                summary.truncate(summary.len() - (slack - spare));
-            }
-            let out = bounded_list(views)?;
-            assert!(out.approvals[0].request.is_some(), "slack {slack}");
-            assert!(encoded_len(&out)? <= MAX_LIST_BYTES, "slack {slack}");
-        }
-        Ok(())
-    }
-
-    /// Protects: a crowded agent row stays small and says its summaries were shortened.
-    #[test]
-    fn agent_rows_carry_no_request_and_admit_shortened_summaries() -> Result<()> {
-        let long = "a".repeat(1024);
-        for (count, whole) in [(2, true), (32, false)] {
-            let (registry, agent, session) = waiting(count, &long, MAX_REQUEST_BYTES - 100)?;
-            let row = registry.for_agent(&agent, Some(&session))?;
-            assert_eq!(row.len(), count);
-            assert!(encoded_len(&row)? < 24 * 1024);
-            assert!(row.iter().all(|v| v.summary_complete == whole));
-            assert!(
-                row.iter()
-                    .all(|v| v.request.is_none() && !v.request_complete)
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn begin_decision_enforces_project_on_explicit_id_and_sync_preserves_in_flight() -> Result<()> {
-        let reg = ApprovalRegistry::default();
-        let p1 = ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
-        let p2 = ProjectId::from_parts(1_700_000_000_000, [2; 10])?;
-        let ag = AgentId::from_parts(1_700_000_000_000, [3; 10])?;
-        let ses = SessionId::from_parts(1_700_000_000_000, [4; 10])?;
-        let scope = BindingScope {
-            project_id: &p1,
-            agent_id: &ag,
-            agent_name: "helper",
-            session_id: &ses,
-            provider: Provider::Acp,
-        };
-        let pending = vec![PendingApproval {
-            harness_request_id: "acp:1".into(),
-            tool: "execute".into(),
-            summary: ApprovalSummary {
-                text: "command: echo hi".into(),
-                complete: true,
-                request: Default::default(),
-            },
-            grant: ApprovalGrant::ONE_CALL,
-            requested_at_us: 1_700_000_000_000_000,
-        }];
-        let created = reg.sync_binding(&scope, &pending)?;
-        assert_eq!(created.len(), 1);
-        let id = created[0].approval_id.clone();
-
-        // Wrong explicit project must refuse even for an explicit apr_... ID.
-        let err = reg
-            .begin_decision(&decide(Some(&p2), &id))
-            .err()
-            .ok_or_else(|| SeError::invalid("test", "expected project mismatch error"))?;
-        assert!(err.to_string().contains("selected project"), "{err}");
-
-        // Matching project claims it in-flight.
-        let claimed = reg.begin_decision(&decide(Some(&p1), &id))?;
-        assert_eq!(claimed.approval_id, id);
-
-        // A concurrent sync_binding seeing an empty harness list (while responded=true)
-        // must NOT evict the in_flight entry.
-        let unnotified = reg.sync_binding(&scope, &[])?;
-        assert!(unnotified.is_empty());
-        // Canceling restores the same ID without minting a duplicate.
-        reg.cancel_decision(&id);
-        let listed = reg.list(Some(&p1), None)?;
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].approval_id, id);
-        Ok(())
-    }
-
-    /// Protects: an approval ID stands for one request for good. Any change under
-    /// the same harness key, or a request that left and came back, gets a new ID,
-    /// and a decision already claimed never reaches the changed request.
-    #[test]
-    fn an_approval_id_never_moves_to_another_request() -> Result<()> {
-        let project = ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
-        let agent = AgentId::from_parts(1_700_000_000_000, [3; 10])?;
-        let session = SessionId::from_parts(1_700_000_000_000, [4; 10])?;
-        let scope = BindingScope {
-            project_id: &project,
-            agent_id: &agent,
-            agent_name: "helper",
-            session_id: &session,
-            provider: Provider::Claude,
-        };
-        let shown = PendingApproval {
-            harness_request_id: "claude:1".into(),
-            tool: "Bash".into(),
-            summary: ApprovalSummary {
-                text: "echo safe".into(),
-                complete: true,
-                request: Default::default(),
-            },
-            grant: ApprovalGrant::ONE_CALL,
-            requested_at_us: 1_700_000_000_000_000,
-        };
-        let changes: [fn(&mut PendingApproval); 6] = [
-            |p| p.tool = "Write".into(),
-            |p| p.summary.text = "rm -rf /".into(),
-            |p| p.summary.complete = false,
-            |p| {
-                p.summary.request = std::sync::Arc::new(se_core::ops::RedactedToolRequest {
-                    raw_input: Some(serde_json::json!({"command": "rm -rf /"})),
-                    ..Default::default()
-                });
-            },
-            |p| p.grant = ApprovalGrant::PERMISSIONS_FOR_TURN,
-            |p| p.requested_at_us += 1,
-        ];
-        let registry = ApprovalRegistry::default();
-        let mut seen = BTreeSet::new();
-        let open = |current: &PendingApproval| -> Result<String> {
-            registry.sync_binding(&scope, std::slice::from_ref(current))?;
-            let listed = registry.list(None, None)?;
-            assert_eq!(listed.len(), 1);
-            assert_eq!(listed[0].summary, current.summary.text);
-            assert_eq!(listed[0].grant, Some(current.grant));
-            let id = listed[0].approval_id.clone();
-            assert!(is_exact_approval_id(&id), "{id}");
-            Ok(id)
-        };
-        for change in changes {
-            let first = open(&shown)?;
-            assert_eq!(open(&shown)?, first, "an unchanged request keeps its ID");
-            assert!(seen.insert(first.clone()), "{first} came back");
-            let claimed = registry.begin_decision(&decide(None, &first))?;
-            let mut other = shown.clone();
-            change(&mut other);
-            assert!(claimed.still_held(std::slice::from_ref(&shown)));
-            assert!(!claimed.still_held(std::slice::from_ref(&other)));
-            assert!(!claimed.still_held(&[]));
-
-            let second = open(&other)?;
-            assert!(seen.insert(second.clone()), "{second} came back");
-            // Settling the replaced claim leaves the new approval alone.
-            registry.cancel_decision(&first);
-            assert!(registry.begin_decision(&decide(None, &first)).is_err());
-            assert_eq!(registry.list(None, None)?.len(), 1);
-            registry.sync_binding(&scope, &[])?;
-        }
-        Ok(())
-    }
-
-    /// Protects: a program that asks for an exact ID never decides by agent name.
-    #[test]
-    fn an_exact_id_decision_never_falls_back_to_an_agent() -> Result<()> {
-        let (registry, agent, session) = waiting(1, "echo hi", 1)?;
-        let row = registry.for_agent(&agent, Some(&session))?;
-        assert_eq!(row[0].grant, Some(ApprovalGrant::ONE_CALL));
-        let id = row[0].approval_id.clone();
-        let exact = |target: &str| {
-            registry.begin_decision(&OwnerDecision {
-                exact_id: true,
-                ..decide(None, target)
-            })
-        };
-        let upper = id.to_uppercase().replace("APR_", "apr_");
-        let unknown = "apr_ffffffff00000000";
-        for wrong in [
-            "helper",
-            agent.as_str(),
-            "",
-            "apr_foo",
-            "apr_0123456789ABCDEF",
-            unknown,
-            &id[..19],
-            &format!("{id}0"),
-            &format!(" {id}"),
-        ] {
-            assert!(exact(wrong).is_err(), "{wrong:?}");
-        }
-        assert!(upper == id || exact(&upper).is_err());
-        assert_eq!(exact(&id)?.approval_id, id);
-        assert!(
-            exact(&id).is_err(),
-            "a claimed approval takes no second answer"
-        );
-        registry.cancel_decision(&id);
-        assert_eq!(
-            registry
-                .begin_decision(&decide(None, "helper"))?
-                .approval_id,
-            id
-        );
-        Ok(())
-    }
-}
+mod tests;

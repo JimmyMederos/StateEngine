@@ -78,38 +78,33 @@ async fn refuse_raced_stop(runtime: &mut HostedRuntime, stop: Box<AuthorizedStop
         "runtime stop",
         "the already admitted shutdown result; preserve this original key and rediscover",
     );
-    let request = match stop.request() {
-        Ok(request) => request,
-        Err(error) => {
-            runtime.failed_connection(error);
-            return;
-        }
-    };
-    let reply = crate::client::endpoint::RuntimeStopReply {
-        epoch: request.expected_epoch.clone(),
-        generation: request.generation,
-        key: request.key.clone(),
-        outcome: crate::client::endpoint::RuntimeStopOutcome::Refused {
-            error: match se_types::ErrorEnvelope::new(error.body, &se_types::RenderCx::default()) {
-                Ok(envelope) => envelope,
-                Err(error) => {
-                    runtime.failed_connection(error);
-                    return;
-                }
-            },
-        },
-    };
-    match runtime
+    let refused = match runtime
         .shutdown_deadline
         .as_ref()
         .cloned()
         .map_or_else(|| options(CALL_TIMEOUT), Ok)
     {
-        Ok(deadline) => {
-            if let Err(error) = stop.reply(&reply, &deadline).await {
-                runtime.failed_connection(error);
-            }
-        }
-        Err(error) => runtime.failed_connection(error),
+        Ok(deadline) => refuse_stop(stop, error, &deadline).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = refused {
+        runtime.failed_connection(error);
     }
+}
+/// Answer one authorized stop with the reason it did not happen.
+pub(super) async fn refuse_stop(
+    stop: Box<AuthorizedStop>,
+    error: SeError,
+    deadline: &Deadline,
+) -> Result<()> {
+    let request = stop.request()?;
+    let reply = crate::client::endpoint::RuntimeStopReply {
+        epoch: request.expected_epoch.clone(),
+        generation: request.generation,
+        key: request.key.clone(),
+        outcome: crate::client::endpoint::RuntimeStopOutcome::Refused {
+            error: se_types::ErrorEnvelope::new(error.body, &se_types::RenderCx::default())?,
+        },
+    };
+    stop.reply(&reply, deadline).await
 }

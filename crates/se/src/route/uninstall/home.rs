@@ -23,9 +23,7 @@ pub(super) fn execute(
         .map_err(|e| scope::unreadable("initialized-home cleanup diagnostic", &e.to_string()))?;
     let stopped = route::execute::stop_for_uninstall(
         cx,
-        RuntimeDown {
-            idempotency_key: input.idempotency_key.clone(),
-        },
+        RuntimeDown::unconditional(input.idempotency_key.clone()),
         diagnostic,
     );
     let mut issues = Vec::new();

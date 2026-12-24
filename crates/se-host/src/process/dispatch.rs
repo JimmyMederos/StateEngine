@@ -25,6 +25,10 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         })
     }
 
+    fn live_work(&self, close: bool) -> se_types::Result<Vec<crate::runtime::LiveWork>> {
+        LaunchCoordinator::live_work(self, close)
+    }
+
     fn schedule_ephemeral_expiry(&self, ttl: std::time::Duration) {
         self.arm_ephemeral_ttl(ttl);
     }
@@ -75,12 +79,17 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         deadline: &Deadline,
     ) -> se_types::Result<()> {
         if matches!(output, AnyOutput::ProjectStatus(_)) {
-            if let AnyOutput::ProjectStatus(status) = &mut *output
-                && let Some(input) = status.value.repository_request.take()
-            {
+            let request = match &mut *output {
+                AnyOutput::ProjectStatus(status) => status.value.repository_request.take(),
+                _ => None,
+            };
+            if let Some(input) = &request {
                 self.observe_repository(output, input.fresh, input.watch_only, deadline)?;
             }
             self.observe_status(output, admission, deadline)?;
+            if let Some(input) = request.filter(|input| input.is_all()) {
+                self.observe_projects(output, input, admission, deadline)?;
+            }
         }
         Ok(())
     }
@@ -422,6 +431,7 @@ impl LaunchCoordinator {
         answer: &crate::OwnerDecision<'_>,
         deadline: &Deadline,
     ) -> Result<se_core::ops::PendingApprovalView> {
+        use crate::events::live::ApprovalOutcome;
         use std::sync::atomic::Ordering;
         struct InFlightGuard<'a> {
             registry: &'a crate::approvals::ApprovalRegistry,
@@ -429,9 +439,9 @@ impl LaunchCoordinator {
             committed: bool,
         }
         impl InFlightGuard<'_> {
-            fn commit(mut self) {
+            fn commit(mut self, outcome: ApprovalOutcome) {
                 self.committed = true;
-                self.registry.finish_decision(&self.id);
+                self.registry.finish_decision(&self.id, outcome);
             }
         }
         impl Drop for InFlightGuard<'_> {
@@ -462,7 +472,7 @@ impl LaunchCoordinator {
                 .cloned()
         };
         let Some(job) = job else {
-            guard.commit();
+            guard.commit(ApprovalOutcome::SessionEnded);
             return Err(se_types::SeError::invalid(
                 "approval session",
                 "a still-running session for this approval; the agent has already exited",
@@ -473,7 +483,7 @@ impl LaunchCoordinator {
             state.binding.clone()
         };
         let Some(binding) = binding else {
-            guard.commit();
+            guard.commit(ApprovalOutcome::SessionEnded);
             return Err(se_types::SeError::invalid(
                 "approval binding",
                 "an active provider binding for this session",
@@ -482,7 +492,7 @@ impl LaunchCoordinator {
         // A binding never reuses a request key, so a request found here is the one
         // answered below or, if it settles in between, none is.
         if !chosen.still_held(&binding.pending_approvals()?) {
-            guard.commit();
+            guard.commit(ApprovalOutcome::Cancelled);
             job.wake.event.notify_one();
             return Err(se_types::SeError::invalid(
                 "approval",
@@ -509,7 +519,12 @@ impl LaunchCoordinator {
                 .pending_approvals()
                 .is_ok_and(|items| chosen.still_held(&items));
         if !still_pending {
-            guard.commit();
+            guard.commit(match (&result, answer.approve) {
+                (Ok(_), true) => ApprovalOutcome::Approved,
+                (Ok(_), false) => ApprovalOutcome::Denied,
+                // The request is gone and nothing confirms it was answered.
+                (Err(_), _) => ApprovalOutcome::Cancelled,
+            });
         }
         job.wake.event.notify_one();
         result?;

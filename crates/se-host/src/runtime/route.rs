@@ -16,6 +16,8 @@ use crate::{
 use se_types::{ErrorEnvelope, RenderCx, Result, SeError};
 use std::time::Instant;
 
+mod greeting;
+
 pub enum AcceptedPeer {
     Operation(Box<HostedConnection>),
     Stop(Box<AuthorizedStop>),
@@ -126,7 +128,7 @@ impl HostedRouter {
     }
     pub async fn authenticate(
         &self,
-        mut pending: PendingIpcHandshake,
+        pending: PendingIpcHandshake,
         deadline: &Deadline,
     ) -> Result<AcceptedPeer> {
         self.check_open()?;
@@ -191,15 +193,7 @@ impl HostedRouter {
                 }
             }
         }
-        let context = self.context.clone();
-        let (pending, grant) = self
-            .execution
-            .blocking
-            .run_owned(deadline, move || {
-                let grant = context.handshake(&mut pending);
-                Ok((pending, grant))
-            })
-            .await?;
+        let (pending, grant) = self.greet(pending, deadline).await?;
         let grant = match grant {
             Ok(grant) => grant,
             Err(error) => {

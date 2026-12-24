@@ -57,6 +57,7 @@ fn wire_mac_binding_domains_and_cross_connection_replay_are_enforced() -> Check 
                                 deadline_at: se_types::UnixMicros::new(1_800_000_000_000_000)?,
                                 nonce,
                                 mac,
+                                if_idle: false,
                             })?
                         } else {
                             auth::encode_client_hello(&ClientHello {

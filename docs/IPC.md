@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on"]
 }
 ```
 
@@ -189,6 +189,10 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"session.provenance"`: Agents and events name the session that made them, `delegate.cancel` accepts `expected_creator_session_id`, and a caller whose session ended starts nothing (see [Session provenance](#session-provenance-sessionprovenance)).
     - `"mcp.msg_wait"`: The long-poll exchange carries `message.wait`, so `stateengine_msg_wait` works for a seat connected through `se mcp --stdio`. The `se` binary that runs the bridge must have this too.
     - `"delegation.harness_allow"`: Delegation allowlists take named ACP harnesses, and `config.get` tells an unset list from an empty one (see [Delegation allowlists](#delegation-allowlists-delegationharness_allow)).
+    - `"ipc.owner_queries"`: `project.status` pages through every project with `all`, `cursor` and `limit`, and `harness.list` answers over this connection with each harness's launch descriptor and whether this host can launch it (see [Owner queries](#owner-queries-ipcowner_queries)).
+    - `"events.live_updates"`: `events.subscribe` accepts the kinds `project.changed`, `agent.changed`, `approval.requested` and `approval.decided`, and may send a `live_gap` control frame (see [Live updates](#live-updates-eventslive_updates)).
+    - `"agent.list_filters"`: `agent.list` accepts `only_temp` and `only_active`, and external seats report a derived `state` (see [Agent list filters and seat states](#agent-list-filters-and-seat-states-agentlist_filters)).
+    - `"host.always_on"`: The host can be stopped only if idle, waits for a launch in progress before it refuses an Owner's connection, names helpers that outlived `agent.stop`, and accepts published turns with unknown token counts (see [An always-on host](#an-always-on-host-hostalways_on)).
 
 ---
 
@@ -315,11 +319,51 @@ When `ServerHello.capabilities` includes `"events.subscribe"`, an authenticated 
 - **Authorization & scope:** Owner connections may filter by `project_id` / `agent_id` or subscribe across all registered projects (`project_id: null`). Managed and external session connections are pinned to their authenticated `(project_id, agent_id, session_id)` and refuse cross-project or cross-agent selectors; session-owned events (`agent.state`, `session.hold`, `session.revoke`) are gated to that exact session/credential.
 - **Effective byte cap:** `min(max_batch_bytes, ServerHello.maximum_reply_bytes)` must be at least `4096` bytes (`MIN_BATCH_BYTES`) and at most `1,048,576` bytes (`MAX_FRAME_BYTES`). Ordinary output frames and terminal error envelopes both stay within this effective cap: an oversized event emits a terminal `input-too-large` error carrying the exact serialized byte count, and an oversized terminal error envelope falls back to a short bounded `input-too-large` envelope preserving the original error code.
 - **Streamed frames:** Each pushed output `IpcResponse` carries `result.state = "output"` with `schema = "se.event-stream/v1"` (terminal errors use `result.state = "error"` with `schema = "se.error/v1"`). Clients MUST verify `schema == "se.event-stream/v1"` before parsing output `value`, which is one of:
-  - **Event frame:** `{ "cursor": "evcur_v1_...", "event_id": "ev_...", "kind": "<kind>", "occurred_at_us": i64, "payload": { ... } }`, where `kind` is one of `"mail.notice"`, `"agent.state"`, `"assignment"`, `"decision"`, `"session.hold"`, or `"session.revoke"`. `credential_id` on `session.revoke` is encoded as a canonical hyphenated UUID string.
+  - **Event frame:** `{ "cursor": "evcur_v1_...", "event_id": "ev_...", "kind": "<kind>", "occurred_at_us": i64, "payload": { ... } }`, where `kind` is one of `"mail.notice"`, `"agent.state"`, `"assignment"`, `"decision"`, `"session.hold"`, or `"session.revoke"`, or one of the four [live update](#live-updates-eventslive_updates) kinds when `filter` asks for them. `credential_id` on `session.revoke` is encoded as a canonical hyphenated UUID string.
     - **Erasure invariant:** `"mail.notice"` and `"decision"` payloads carry IDs, routing metadata, and body-free dedupe digests only—never message or decision text bodies.
   - **Heartbeat control frame:** `{ "kind": "heartbeat", "head_cursor": "evcur_v1_..." }` emitted immediately when subscribing without `after_cursor` and periodically (default 10s) for liveness, never advancing `head_cursor` ahead of covered/delivered replay.
   - **Lagged control frame (terminal):** `{ "kind": "lagged", "missed_through_cursor": "evcur_v1_..." }` reserved for unrecoverable retention/compaction gaps (backlog catch-up applies bounded channel backpressure instead of disconnecting).
 - **Cursor verification & termination:** Cursors (`evcur_v1_...`) are bound to `(store_id, incarnation, event_seq)` and survive host restarts cleanly across the same store incarnation. Malformed, reset/restored, or ahead-of-head cursors refuse with `code = "cursor-invalid"`. Session/seat revocation fences queued frames and terminates with `code = "capability-invalid"` (or closes the connection cleanly if a frame write was interrupted mid-frame).
+
+### Live updates (`events.live_updates`)
+
+Check for `"events.live_updates"`, then name the kinds you want in `filter`. A subscription without a `filter` receives the six kinds above and never one of these, so an older client does not meet a kind it cannot read. Older hosts refuse a `filter` that names one.
+
+| `kind` | Who may ask | Payload |
+|---|---|---|
+| `project.changed` | Owner | `project_id`, `action`, `name` |
+| `agent.changed` | Owner; a session for its own agent | `project_id`, `agent_id`, `change`, and the fields of that change |
+| `approval.requested` | Owner | `approval_id`, `project_id`, `agent_id`, `agent_name`, `provider`, `tool`, `requested_at_us`, `grant` |
+| `approval.decided` | Owner | `approval_id`, `project_id`, `agent_id`, `outcome` |
+
+A session that names an Owner-only kind is refused with `owner-required`. A session's `agent.changed` holds changes to its own agent and its own session only.
+
+`project.changed` has the `action` `created`, `updated`, `moved`, `removed` or `captain_changed`. `name` is the project's name after the change. For `removed` and `captain_changed` it is the name the project was registered under, or `null` when that cannot be read. A project can only be moved while no host runs, so `moved` reaches a client when it resumes by cursor. The Chief of Staff's coordination home is not a project, so an all-projects stream leaves out its stored changes.
+
+`agent.changed` has one of these `change` values:
+
+| `change` | Other fields | When |
+|---|---|---|
+| `created` | `name`, `temporary` | an agent was created |
+| `renamed` | `name` | its display name changed |
+| `config` | none | a saved setting, profile or grant changed; read the agent for the new values |
+| `retired` | `reason`, `session_id` (may be `null`) | a temporary agent finished, was cancelled or expired |
+| `seat_changed` | `session_id`, `state`: `connected`, `ended` or `revoked` | an external seat connected or ended |
+| `activity` | `session_id`, `state`: `busy` or `idle` | an external seat reported a new turn state |
+
+The process of a managed agent is not reported here; follow `agent.state` for it.
+
+`approval.requested` is a notice, not the request. `tool` is shortened to 200 bytes; call `tool_approval_list` for what is asked. `approval.decided` follows once for each requested approval. Its `outcome` is:
+
+- `approved` or `denied`: the harness received that answer.
+- `cancelled`: the harness withdrew or replaced the request, or it closed without a confirmed answer.
+- `session_ended`: the agent's session ended first.
+
+Approvals that were open before you subscribed are not announced. Subscribe, wait for the first `heartbeat`, then call `tool_approval_list`; an approval may appear in both, under one `approval_id`.
+
+- **Two sources:** projects, agents and seats come from the store, so their events survive a host restart. Approvals and `activity` live in the running host, which keeps the newest 512 of them. Their `event_id` names the frame only; `history` has no such event. Order is kept within each source, not between them, so a resumed stream may bring all missed stored events first.
+- **Resuming:** a cursor carries a position in both. When the live part cannot be resumed, because another host issued it or more than 512 changes followed, the host sends `{ "kind": "live_gap", "head_cursor": "evcur_v1_..." }` and the stream goes on. Read the open approvals and seat states again when you see it. Stored events are still replayed whole, and may come before the `live_gap`.
+- **Shared cursors:** a frame's cursor may repeat the position before its event when that event has more frames to come. A client that stops there may receive the first of them again, so drop a frame whose `event_id` and `kind` you already hold.
 
 ---
 
@@ -331,6 +375,68 @@ Exact JSON Schemas for every registered operation's input and output are exporte
 se schema                          # list all registered operations and their schemas
 se schema project.status --json    # exact input/output JSON schema for one operation
 ```
+
+### Owner queries (`ipc.owner_queries`)
+
+Both need an Owner's connection: an `owner_proof` caller outside every StateEngine-managed agent tree. Managed sessions, external seats and `act_as` are refused with `owner-required`, or with `capability-invalid` when a session asks for a scope wider than its project. Check for `"ipc.owner_queries"` first; older hosts refuse both and ask for the CLI.
+
+**`project.status` for every project.** Send no project selection.
+
+```json
+{ "kind": "operation", "input": { "name": "project.status", "arguments": { "all": true, "limit": 50, "cursor": null }, "key": null } }
+```
+
+- `all` *(`bool`, default `false`)*: adds `projects`, one page of registered projects, to the output. Each row has `id`, `name`, `root`, `agents_running`, `owner_unread` and `errors`. A count that cannot be read is `null` and says why in `errors`; it is never `0`.
+- `limit` *(`1..=100`, default `100`)*: the most projects in this page.
+- `cursor`: the `next` of the previous page. `next` is `null` on the last page.
+- `limit` outside its range, and `limit` or `cursor` without `all`, are refused with `usage-invalid-value`. A malformed cursor, or one from another read or data home, is refused with `cursor-invalid`; the list never silently starts over.
+- `se status --all --limit N --cursor C` is the same read.
+
+**`harness.list`** takes no arguments and returns built-in providers, configured harnesses and catalogue presets. Beside `name`, `title`, `kind`, `provider`, `configured`, `status`, `executable`, `command`, `arguments`, `reason` and `setup_url`, each row has:
+
+- `host_supported` *(`bool`)*: whether a host of this build on this operating system can launch it at all, installed or not. `status` says whether it is installed. When `false`, `unsupported_reason` says why and what to use instead. Read both before you offer a harness.
+- `driver`: the protocol StateEngine speaks to it. Absent for built-in providers, which have no descriptor, and so none of the fields below.
+- `model_arguments`: arguments added when the agent has a saved model. Omitted when empty.
+- `model_environment`: the variable that carries the saved model instead. Omitted when there is none.
+- `environment_keys`: sorted names of the variables the harness may read from the Owner's environment. Omitted when empty.
+- `permissions`: for each mapped permission profile, its `arguments`, `environment_keys` and the native `mode` the harness must report. Omitted when empty, as is each field in it.
+
+Environment **values** are never returned, only names: a value written into a permission mapping may be a credential. Arguments are returned as configured, so keep credentials out of them. The CLI's own `se harness list` reads the configuration file itself, without a host, and shows the same fields.
+
+### Agent list filters and seat states (`agent.list_filters`)
+
+`agent.list` takes two more filters, and the CLI has `se agent list --only-temp` and `--only-active`. Both default to `false`, both may be set, and both apply before `limit`: a page counts only matching agents, and is short only when it is the last one or reaches its byte limit. A `cursor` belongs to the filters that made it; with others it is refused with `cursor-invalid`.
+
+| `only_temp` | `include_temp` | Agents listed |
+|---|---|---|
+| `false` | `false` | all except retired temporary agents |
+| `false` | `true` | all |
+| `true` | `false` | temporary agents that are not retired |
+| `true` | `true` | temporary agents, retired ones too |
+
+`only_active` keeps agents with an open session or with a process that is not recorded as exited. An agent whose stop could not be proved therefore stays listed.
+
+The derived `state` of an external seat (`state.state` on a row of `agent.list`, `agent.show` or `project.status`) now says what the seat does. `external_seat` stays as it was and gains `activity`.
+
+| `state.state` | The seat |
+|---|---|
+| `working` | is connected, and its client last reported `busy` |
+| `idle` | is connected, and its client reported `idle` or nothing yet |
+| `stopped` | was revoked, expired or ended |
+
+Only the host that holds the connection knows that a seat is live. When no host runs, a seat that has no recorded end stays unverified (`unreachable`) and `activity` is absent; a running host that does not hold its connection reports it `stopped`.
+
+### An always-on host (`host.always_on`)
+
+- **Starting:** `se up --json` reports `started`: `true` when this command started the host, `false` when it found one running.
+- **Connecting during a launch:** while any agent launch is recording its process, the host cannot yet tell every managed process from the Owner's. An `owner_proof` greeting now waits for that record, until two seconds before the greeting's own deadline, instead of refusing at once. The check that keeps managed agents out is unchanged and runs in full after the wait. If the launch takes longer, or one begins while a request is already being checked, the retryable `state-conflict` can still arrive, so keep handling it.
+- **Stopping conditionally:** `se down` takes two conditions. If one fails, the command is refused with `state-conflict` and nothing is stopped.
+  - `--expected-generation N` (`expected_generation`): stop only the host with this generation.
+  - `--if-idle` (`if_idle`): stop only while nothing is live. A managed agent that starts, runs or is being cleaned up, a live external seat, a pending claim, a seat change in progress, the Chief of Staff, a process whose exit is not proved, and an unfinished stop, removal or delegation request each block it. The refusal names every one. From the moment the host finds nothing, it admits no new agent work.
+  - When no host runs, both conditions hold and the command succeeds. If an earlier host left cleanup behind, a conditional `down` refuses instead of starting a host to finish it.
+  - `--if-idle` against a host without `"host.always_on"` is refused with `feature-unavailable`, because that host would ignore the condition.
+- **Helpers that outlive a stop:** when `agent.stop` ends an agent but cannot stop its temporary descendants within 15 seconds, the receipt lists those still running in `remaining_descendants` (`[{ "id", "name" }]`, omitted when empty) and says so in `witness.detail`. `result` still describes the agent you stopped. The helpers stay managed: stop them, or cancel them with `delegate.cancel`.
+- **Unknown token counts:** see `usage` under [Publishing turns](#publishing-turns).
 
 ### Publishing turns
 
@@ -362,6 +468,7 @@ A harness that runs its own conversations records each completed turn with `sess
 
 - An agent session publishes only for its own agent and session, so it omits `target_agent_id` and `session_id`. An owner client names both.
 - `body_text`, `usage`, `diff_summary`, `decision` and `nesting` are optional. A shortened body reports the bytes it left out in `body_omitted_bytes`. The serialized body, decision and paths together stay within 1 MiB, and the decision and paths alone within 64 KiB.
+- With `host.always_on`, each count in `usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`) is optional. Leave out a count the harness did not report; it is stored and shown as unknown, never as `0`. An agent whose latest turn lacks `input_tokens`, `cache_read_tokens` or `cache_write_tokens` shows an unknown context size that names them. Older hosts require `input_tokens` and `output_tokens`.
 - `content_sha256` is checked when the whole body is supplied, and recorded as reported when it is not. It is kept only when prose is stored, so `se forget` erases the two together.
 - `occurred_at_us` runs from 0 through 253402300799999999 (the end of year 9999).
 - The key is bound to the resolved agent and session, so one key never replays across sessions. Replaying it returns the original `event_id` and `cursor`. Reusing a `vendor_turn_id` for the same session and harness under a new key is refused with `state-conflict`.

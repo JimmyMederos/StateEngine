@@ -140,6 +140,15 @@ pub enum ActivityState {
     Busy,
     Idle,
 }
+#[cfg(feature = "listener")]
+impl ActivityState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Idle => "idle",
+        }
+    }
+}
 
 impl ExternalRequest {
     pub fn validate(&self) -> Result<()> {
