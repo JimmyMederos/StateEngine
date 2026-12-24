@@ -3,11 +3,34 @@
 //! host rest. A file that was slow to index therefore rests for a multiple of
 //! that time. Until then it stays listed as changed: the status says so, and
 //! a query reads it live as far as its own budget goes.
-use crate::service::dirty::{Change, DirtyPath, DirtySet};
+//!
+//! Worktrees, whose first questions often come together, are built in turn.
+use crate::service::{
+    dirty::{Change, DirtyPath, DirtySet},
+    root::Shared,
+};
 use std::{
     collections::BTreeMap,
+    sync::{Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
+
+/// Held by the one worktree, of all projects, whose index is being built.
+pub(super) static WORKTREE_BUILD: Mutex<()> = Mutex::new(());
+
+/// Wait until no other worktree is being built, or this one is to stop. A
+/// project's own folder never waits.
+pub(super) fn worktree_turn(shared: &Shared) -> Option<MutexGuard<'static, ()>> {
+    shared.spec.worktree.as_ref()?;
+    loop {
+        match WORKTREE_BUILD.try_lock() {
+            Ok(turn) => return Some(turn),
+            Err(TryLockError::Poisoned(turn)) => return Some(turn.into_inner()),
+            Err(TryLockError::WouldBlock) if shared.stopping() => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(super::DEBOUNCE),
+        }
+    }
+}
 
 /// Files below this size never rest.
 pub(super) const LARGE: i64 = 1 << 20;

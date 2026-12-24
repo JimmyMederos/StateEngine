@@ -112,6 +112,21 @@ fn none(complete: bool) -> &'static str {
         "no matches in what was read; there may be more\n"
     }
 }
+/// How many lines an answer about uses left out because nothing ties them to
+/// what was asked about.
+fn untied(index: &IndexSummary) -> String {
+    match index.coverage.untied_lines {
+        None | Some(0) => String::new(),
+        Some(1) => "[1 more line says this name; not tied to it]\n".to_owned(),
+        Some(lines) => format!("[{lines} more lines say this name; not tied to it]\n"),
+    }
+}
+/// Whether every file was read for an answer about uses, though it may not be
+/// `complete` as some of the lines are tied to nothing.
+fn all_read(complete: bool, index: &IndexSummary) -> bool {
+    let coverage = &index.coverage;
+    complete || (coverage.untied_lines.is_some() && coverage.reasons.is_empty())
+}
 const UNFOLLOWED: &str = "Atlas does not follow what uses this kind of file";
 /// Whether an answer about uses is empty because of the kind of file it is
 /// about, which reading more or asking again cannot change.

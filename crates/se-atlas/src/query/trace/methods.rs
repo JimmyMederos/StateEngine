@@ -35,7 +35,7 @@ impl Code<'_> {
             }
         }
         Ok(match own.is_empty() {
-            true => Reached::elsewhere(),
+            true => Reached::outside(),
             false => Reached::settled(own),
         })
     }

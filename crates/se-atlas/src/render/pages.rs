@@ -114,6 +114,7 @@ pub fn refs(
         output.push_str(&maybe(loose.len(), value.next().is_some()));
         list(&mut output, &loose, Limits::ALL);
     }
+    output.push_str(&untied(&answer.index));
     for hit in value.items() {
         if let ReferenceHit::Record(hit) = hit {
             output.push_str(&record(hit));
@@ -123,7 +124,7 @@ pub fn refs(
     finish(
         output,
         &answer.index,
-        whole(value),
+        all_read(whole(value), &answer.index),
         value
             .next()
             .map(|c| c.as_str())

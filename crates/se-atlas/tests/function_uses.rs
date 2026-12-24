@@ -316,11 +316,11 @@ const VALUES: &[Case] = &[
         ],
         &[
             "src/use.ts:3",
+            "?src/use.ts:2",
             "?src/lib.ts:2",
             "?src/lib.ts:4",
             "?src/lost.ts:1",
             "?src/lost.ts:2",
-            "?src/use.ts:2",
         ],
     ),
     (
@@ -331,6 +331,105 @@ const VALUES: &[Case] = &[
             ("src/use.ts", "await window.api.shut();\n"),
         ],
         &["?src/use.ts:1"],
+    ),
+    (
+        "vue-templates",
+        "src/orders.ts::saveOrder",
+        &[
+            (
+                "src/orders.ts",
+                "export function saveOrder() { return 1; }\n",
+            ),
+            (
+                "src/Order.vue",
+                "<template>\n  <button :title=\"label\" @click=\"saveOrder\">a</button>\n  <button @click.prevent=\"saveOrder\" class=\"b\">b</button>\n  <form v-on:submit=\"saveOrder\"><i>c</i></form>\n  <Child :on-save=\"saveOrder\" :done=\"label\" />\n</template>\n<script setup lang=\"ts\">\nimport { saveOrder } from './orders';\nconst label = 'x';\n</script>\n",
+            ),
+        ],
+        &[
+            "src/Order.vue:2",
+            "src/Order.vue:3",
+            "src/Order.vue:4",
+            "src/Order.vue:5",
+            "src/Order.vue:8",
+        ],
+    ),
+    (
+        "vue-own-handlers",
+        "saveOrder",
+        &[(
+            "src/Order.vue",
+            "<template>\n  <button :title=\"label\" @click=\"saveOrder\">a</button>\n</template>\n<script setup>\nfunction saveOrder() { return 1 }\nconst label = 'x'\n</script>\n",
+        )],
+        &["src/Order.vue:2"],
+    ),
+    (
+        "vue-component-methods",
+        "saveOrder",
+        &[(
+            "src/Order.vue",
+            "<template>\n  <button @click=\"saveOrder\">a</button>\n</template>\n<script>\nexport default {\n  methods: {\n    saveOrder() { return 1 },\n  },\n}\n</script>\n",
+        )],
+        &["?src/Order.vue:2"],
+    ),
+    (
+        "svelte-templates",
+        "saveCart",
+        &[(
+            "src/Cart.svelte",
+            "<script>\n  function saveCart() { return 1 }\n</script>\n<button on:click={saveCart}>a</button>\n<button class=\"b\" onclick={saveCart} title=\"b\">b</button>\n<form use:action={saveCart}><i>c</i></form>\n<Child {saveCart} />\n<div use:saveCart>d</div>\n",
+        )],
+        &[
+            "src/Cart.svelte:4",
+            "src/Cart.svelte:5",
+            "src/Cart.svelte:6",
+            "src/Cart.svelte:7",
+            "src/Cart.svelte:8",
+        ],
+    ),
+    // Nothing says what these paths lead to, so they may lead to it.
+    (
+        "unread-imports",
+        "src/node.ts::loadIt",
+        &[
+            ("src/node.ts", "export function loadIt() { return 1; }\n"),
+            (
+                "src/entry.ts",
+                "export { loadIt } from \"#loader\";\nexport const loaded = { loadIt: 1 };\n",
+            ),
+        ],
+        &["?src/entry.ts:1"],
+    ),
+    (
+        "rust-unread-imports",
+        "deep::walk_all",
+        &[
+            (
+                "crates/one/Cargo.toml",
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "crates/one/src/lib.rs",
+                "mod store {\n    pub use elsewhere::deep::{\n        other, walk_all,\n    };\n}\n",
+            ),
+            ("crates/one/src/store/deep.rs", "pub fn walk_all() {}\n"),
+        ],
+        &["?crates/one/src/lib.rs:3"],
+    ),
+    // A method is not imported by its name.
+    (
+        "rust-imported-namesake",
+        "Read.absent",
+        &[
+            (
+                "src/read.rs",
+                "pub struct Read;\nimpl Read {\n    pub fn absent() -> Self { Read }\n}\n",
+            ),
+            (
+                "src/unix.rs",
+                "use crate::read::Read;\nuse super::{absent, other};\npub fn unix(one: Read) { absent(one) }\n",
+            ),
+        ],
+        &[],
     ),
     (
         "rust-held-self",
@@ -481,6 +580,49 @@ const VALUES: &[Case] = &[
         &["cs/Use.cs:3", "cs/Use.cs:4"],
     ),
 ];
+
+#[test]
+fn the_likeliest_files_are_read_first_when_time_is_short() -> TestResult {
+    let far =
+        "pub fn show(id: &Unknown) {\n    id.as_str();\n    id.other().as_str();\n}\n".repeat(8);
+    let far: Vec<(String, &str)> = (0..400)
+        .map(|n| (format!("crates/api/src/far{n}.rs"), far.as_str()))
+        .collect();
+    let mut files: Vec<(&str, &str)> = far.iter().map(|(path, text)| (&**path, *text)).collect();
+    files.extend([
+        (
+            "crates/tools/src/value.rs",
+            "pub struct Tool(String);\nimpl Tool {\n    pub fn as_str(&self) -> &str { &self.0 }\n}\n",
+        ),
+        (
+            "crates/tools/src/pin.rs",
+            "use crate::value::Tool;\npub fn pin(tool: &Tool) {\n    tool.as_str();\n}\n",
+        ),
+    ]);
+    let repo = TestRepo::build("short-of-time", &files)?;
+    let near = |found: &Refs| {
+        let group = found.groups.first();
+        group.is_some_and(|group| group.path == "crates/tools/src/pin.rs")
+    };
+    let mut cut = 0;
+    for wait in [1, 2, 5, 10, 20, 50, 100, 30_000] {
+        let request = RefsRequest {
+            deadline: Duration::from_millis(wait),
+            ..asked("Tool.as_str")
+        };
+        let found = found(&repo, &request)?;
+        assert!(
+            found.groups.is_empty() || near(&found),
+            "{wait} ms: {found:?}"
+        );
+        let certain = found.imported_candidates > 0;
+        assert!(certain || found.type_read.is_none(), "{wait} ms: {found:?}");
+        assert!(certain || found.deadline_reached, "{wait} ms: {found:?}");
+        cut += usize::from(found.deadline_reached);
+    }
+    assert!(cut > 0, "no wait was short enough to tell anything");
+    Ok(())
+}
 
 #[test]
 fn a_function_handed_on_as_a_value_is_used_in_every_language() -> TestResult {

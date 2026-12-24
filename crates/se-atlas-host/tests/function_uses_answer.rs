@@ -5,34 +5,38 @@
 mod support;
 
 use se_atlas_host::atlas_queries::{Surface, compact, execute};
-use se_core::ops::{AnyOutput, AtlasInspect, AtlasOptions, AtlasRead};
+use se_core::ops::{AnyOutput, AtlasInspect, AtlasOptions, AtlasRead, AtlasRefs, AtlasTrace};
 use se_types::code::{AtlasFormat, AtlasPrincipal, AtlasTarget, QueryBudget, QueryText, RefsQuery};
 use std::time::Duration;
 use support::*;
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
+fn options() -> AtlasOptions {
+    AtlasOptions {
+        root: None,
+        cursor: None,
+        limit: None,
+        byte_budget: 16384,
+        format: AtlasFormat::Compact,
+        explain: false,
+        require_complete: false,
+    }
+}
+
+fn run(live: &LiveRoot, read: &AtlasRead) -> Outcome<AnyOutput> {
+    let guest = AtlasPrincipal::Guest;
+    Ok(execute(live.root()?, read, &DenyAllRecords, &guest)?)
+}
+
 fn asked(live: &LiveRoot, target: &str) -> Outcome<AnyOutput> {
     let input = AtlasInspect {
         target: AtlasTarget::Auto(QueryText::new(target)?),
         section: None,
         include_body: true,
-        options: AtlasOptions {
-            root: None,
-            cursor: None,
-            limit: None,
-            byte_budget: 16384,
-            format: AtlasFormat::Compact,
-            explain: false,
-            require_complete: false,
-        },
+        options: options(),
     };
-    Ok(execute(
-        live.root()?,
-        &AtlasRead::Inspect(input),
-        &DenyAllRecords,
-        &AtlasPrincipal::Guest,
-    )?)
+    run(live, &AtlasRead::Inspect(input))
 }
 
 fn text(output: &AnyOutput) -> Outcome<String> {
@@ -56,15 +60,15 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
             ),
             (
                 "web/store.ts",
-                "export class Store { persist() { return 1; } tilt() {} }\n",
+                "export class Store { persist() { return 1; } tilt() {} shift() {} }\n",
             ),
             (
                 "web/app.ts",
-                "export function go(box) {\n  const kept = box.persist;\n  return kept;\n}\n",
+                "export function go(box) {\n  const kept = box.persist;\n  return kept;\n}\nexport const slide = (box) => box.shift();\n",
             ),
             (
                 "web/app.test.ts",
-                "it('tilts', (box) => {\n  box.tilt();\n});\n",
+                "it('tilts', (box) => {\n  box.tilt();\n  box.shift();\n});\n",
             ),
             (
                 "tools/run.lua",
@@ -94,6 +98,13 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
     );
     assert!(tested.contains("maybe, 1 line "), "{tested}");
     assert!(tested.contains("box.tilt();"), "{tested}");
+    // The headline counts the lines the list below it holds.
+    let both = text(&asked(&live, "Store.shift")?)?;
+    assert!(
+        both.contains("# no certain uses; 2 lines may be\n"),
+        "{both}"
+    );
+    assert!(both.contains("maybe, 2 lines "), "{both}");
     // A language whose calls are matched by name.
     let matched = text(&asked(&live, "warm_up")?)?;
     assert!(!matched.contains("no uses found"), "{matched}");
@@ -101,6 +112,67 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
     // Nothing uses it, and everything was read.
     let idle = text(&asked(&live, "idle")?)?;
     assert!(idle.contains("# no uses found\n"), "{idle}");
+    live.stop(STOP_TIMEOUT)
+}
+
+/// `double` is called here and, as far as anyone can tell, by its name in a
+/// module the index does not hold.
+#[test]
+fn lines_left_out_for_want_of_proof_are_counted_and_make_the_answer_incomplete() -> TestResult {
+    let mut live = LiveRoot::start(
+        "function-uses-untied",
+        &[(
+            "app.py",
+            concat!(
+                "import other\n",
+                "def double(n):\n    return n * 2\n",
+                "def four():\n    return double(2)\n",
+                "def six():\n    return other.double(3)\n",
+                "def lone():\n    return 1\n",
+                "def far():\n    return other.lone()\n",
+            ),
+        )],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let refs = |target: &str| -> Outcome<AnyOutput> {
+        let input = AtlasRefs {
+            target: AtlasTarget::Auto(QueryText::new(target)?),
+            kinds: Vec::new(),
+            include_name_only: true,
+            options: options(),
+        };
+        run(&live, &AtlasRead::Refs(input))
+    };
+    let callers = AtlasTrace {
+        from: None,
+        to: Some(Box::new(AtlasTarget::Auto(QueryText::new("lone")?))),
+        depth: Some(1),
+        options: options(),
+    };
+    let counted = "[1 more line says this name; not tied to it]\n";
+    for (output, wanted) in [
+        (asked(&live, "double")?, "# used by 1 line in 1 file\n"),
+        (asked(&live, "double")?, counted),
+        (refs("double")?, counted),
+        // With nothing certain, the line itself is shown.
+        (
+            asked(&live, "lone")?,
+            "# no certain uses; 1 line may be one\n",
+        ),
+        (refs("lone")?, "L11 "),
+        (
+            run(&live, &AtlasRead::Trace(callers.clone()))?,
+            "no callers found for certain",
+        ),
+        (
+            run(&live, &AtlasRead::Trace(callers))?,
+            "left out: 1 place says the name",
+        ),
+    ] {
+        let text = text(&output)?;
+        assert!(text.contains(wanted), "{wanted}: {text}");
+        assert_eq!(output.atlas_exit(true), Some(2), "{text}");
+    }
     live.stop(STOP_TIMEOUT)
 }
 

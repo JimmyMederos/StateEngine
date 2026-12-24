@@ -23,8 +23,8 @@ const SECRET_DIRS: &[&str] = &[
     ".env",
 ];
 
-/// Dot names that always hold credentials or repository internals, matched as
-/// the file name.
+/// Names that always hold credentials or repository internals, matched as the
+/// file name.
 const SECRET_NAMES: &[&str] = &[
     ".git",
     ".stateengine",
@@ -38,11 +38,46 @@ const SECRET_NAMES: &[&str] = &[
     ".pypirc",
     ".git-credentials",
     ".env",
+    ".pgpass",
+    "pgpass.conf",
+    ".my.cnf",
+    ".mylogin.cnf",
+    "_netrc",
+    ".htpasswd",
+    ".vault-token",
+    ".vault_pass",
+    ".terraformrc",
+    "terraform.rc",
+    ".s3cfg",
+    ".boto",
+    ".dockercfg",
+    ".smbcredentials",
+    "rclone.conf",
+    "local.settings.json",
+    "key.properties",
+    "keystore.properties",
+    "application_default_credentials.json",
 ];
 
-/// Key, certificate and password-store containers, denied whatever the name.
+/// Key, certificate, password-store and login containers, denied whatever the
+/// name.
 const KEY_EXTENSIONS: &[&str] = &[
-    "pem", "key", "p12", "pfx", "p8", "jks", "keystore", "ppk", "kdbx",
+    "pem",
+    "key",
+    "p12",
+    "pfx",
+    "p8",
+    "jks",
+    "keystore",
+    "ppk",
+    "kdbx",
+    "pkcs12",
+    "jceks",
+    "keytab",
+    "ovpn",
+    "kubeconfig",
+    "tfvars",
+    "tfstate",
 ];
 
 /// Default private-key names written by SSH key generation.
@@ -62,6 +97,7 @@ const SECRET_PREFIXES: &[&str] = &[
     "credentials",
     "service-account",
     "service_account",
+    "kubeconfig",
 ];
 
 /// Data and configuration formats a secret-named file may store values in.
@@ -146,6 +182,13 @@ fn secret_file_name(name: &str) -> bool {
         return true;
     }
     let extension = extension(name);
+    // Terraform also writes `*.tfvars.json` and `*.tfstate.backup`.
+    let terraform = |part| contains_ci(&["tfvars", "tfstate"], part);
+    if extension.is_some_and(|ext| contains_ci(&["json", "backup"], ext))
+        && name.split('.').skip(1).any(terraform)
+    {
+        return true;
+    }
     let code = extension.is_some_and(|ext| contains_ci(CODE_EXTENSIONS, ext));
     let stem = name.split('.').next().unwrap_or(name);
     if !code && contains_ci(SSH_KEY_STEMS, stem) {
@@ -191,6 +234,21 @@ mod tests {
             "secrets.yaml",
             "deploy/service-account-prod.json",
             "credentials",
+            ".pgpass",
+            "home/pgpass.conf",
+            "prod.tfvars",
+            "infra/prod.auto.TFVARS",
+            "prod.tfvars.json",
+            "terraform.tfstate",
+            "terraform.tfstate.1700000000.backup",
+            "kubeconfig",
+            "ops/kubeconfig-prod.yaml",
+            "ops/prod.kubeconfig",
+            ".kube/config",
+            "android/key.properties",
+            "vpn/office.ovpn",
+            ".vault_pass",
+            "db/.my.cnf",
         ] {
             assert!(file_denied(path), "{path} must be denied");
         }
@@ -207,6 +265,13 @@ mod tests {
             "src/secret_store.rs",
             ".docker/README.md",
             ".envrc",
+            "main.tf",
+            "docs/tfvars.md",
+            "pkg/tfstate.json",
+            "pkg/kubeconfig.go",
+            "kubeconfig/load.py",
+            "src/pgpass.rs",
+            "locales/en/key.json",
         ] {
             assert!(!file_denied(path), "{path} must be allowed");
         }
