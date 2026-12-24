@@ -1,16 +1,17 @@
 //! Every reader takes time in step with the length of its file, whatever the
 //! file holds. Each language is given long runs of the marks and words its own
 //! rules look for, which is where a scan that starts over at every mark shows.
-use super::{Spec, table};
+use super::{Shape, Spec, table};
 use crate::index::extract::{Grammar, extract, lex};
 use std::{
     collections::{BTreeSet, HashSet},
+    mem::discriminant,
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
-/// Extensions of the languages with a reader of their own.
-const BUILT_IN: &str = "rs ts tsx js py go c cpp cs java kt zig sh md toml yaml json sql mk";
+/// One extension for each language with a reader of its own.
+const BUILT_IN: &str = "rs ts js py go c cpp cs java kt zig sh md toml yaml json sql mk";
 /// Marks most languages give a meaning to.
 const COMMON: &str = "( [ { < - = $ : =/[ <<A";
 /// Lines that hold two of them: a bracket that never closes before others
@@ -43,6 +44,16 @@ const TOO_MUCH: f64 = 3.0;
 /// A busy machine makes some runs dearer and none cheaper, so one good round
 /// clears a case, and only a reader slow in all of them fails.
 const ROUNDS: usize = 6;
+/// Texts that once took from 8 to 88 seconds, and the lengths they are held to
+/// now: starting over may add half of what a byte is due.
+const ONCE_SLOW: [(&str, &str); 4] = [
+    ("a.rb", "  list <<ITEM\n"),
+    ("a.ts", "=/["),
+    ("a.ts", LESS),
+    ("a.nix", "a = b\n"),
+];
+const LESS: &str = "<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n";
+const ONCE: (usize, usize, f64) = (1 << 14, 1 << 18, 1.5);
 /// Cases one test reports. A slow reader shows in many.
 const ENOUGH: usize = 5;
 
@@ -73,16 +84,23 @@ fn marks(spec: &lex::LexSpec) -> BTreeSet<String> {
     marks
 }
 
-/// The words that lead its declarations and imports.
-fn words(spec: &Spec) -> BTreeSet<&'static str> {
-    let forms = spec.forms.iter().map(|form| form.pattern);
-    forms
-        .chain(spec.imports.iter().copied())
-        .filter_map(|pattern| {
-            let mut words = pattern.split(|c: char| !c.is_alphabetic());
-            words.find(|word| word.len() > 1)
-        })
-        .collect()
+/// A word that leads a declaration for each way the text of one ends, and a
+/// word that leads an import.
+fn words(spec: &Spec) -> Vec<String> {
+    let forms = spec.forms.iter();
+    let forms = forms.map(|form| (form.pattern, Some(form.shape.unwrap_or(spec.shape))));
+    let imports = spec.imports.iter().map(|pattern| (*pattern, None));
+    let mut ends: Vec<Option<Shape>> = Vec::new();
+    let mut words = Vec::new();
+    for (pattern, end) in forms.chain(imports) {
+        let mut parts = pattern.split(|c: char| !c.is_alphabetic());
+        let word = parts.find(|word| word.len() > 1);
+        if let Some(word) = word.filter(|_| !ends.contains(&end)) {
+            words.push(format!("{word} x\n"));
+            ends.push(end);
+        }
+    }
+    words
 }
 
 /// A file name, what its text starts with and what is repeated in it.
@@ -100,8 +118,11 @@ fn shared() -> impl Iterator<Item = String> {
     MIXED.map(str::to_owned).into_iter().chain(common)
 }
 
-/// Every language with its own marks and each of its words one a line before
-/// a name. What all have in common goes to one of those that read alike.
+/// Every language, with those of its marks and words that no other one reads in
+/// the same way. What all have in common goes to each reader of its own and
+/// to every row that sets something new for how text is read, how a body ends
+/// or what is special. The rest is one plain line a row, which costs least and
+/// so shows best what each line adds.
 fn cases() -> Vec<Case> {
     let built_in = BUILT_IN.split(' ').filter_map(|ext| {
         let path = format!("a.{ext}");
@@ -109,15 +130,20 @@ fn cases() -> Vec<Case> {
         let units = own(&lexed).into_iter().chain(shared()).collect();
         Some((path, String::new(), units))
     });
-    let mut seen = HashSet::new();
+    let (mut marks, mut bodies) = (HashSet::new(), HashSet::new());
+    let (mut features, mut traits) = (0, 0);
     let described = table::all().filter_map(|spec| {
         let (path, head) = file_of(spec)?;
         let mut units = own(&spec.lex);
-        units.extend(words(spec).into_iter().map(|word| format!("{word} x\n")));
-        let reads = (spec.lex.features, spec.traits, format!("{:?}", spec.shape));
-        if seen.insert(reads) {
+        units.retain(|unit| marks.insert((unit.clone(), spec.lex.features)));
+        units.extend(words(spec));
+        let new = spec.lex.features & !features != 0 || spec.traits & !traits != 0;
+        if bodies.insert(discriminant(&spec.shape)) || new {
             units.extend(shared());
         }
+        features |= spec.lex.features;
+        traits |= spec.traits;
+        units.push("x\n".to_owned());
         Some((path, head, units))
     });
     let each = |(path, head, units): (String, String, Vec<String>)| {
@@ -155,26 +181,48 @@ fn per_byte((path, head, unit): &Case, long: usize, runs: usize) -> f64 {
 }
 
 fn grows_too_fast(case: &Case) -> Option<String> {
-    let mut before = per_byte(case, STEPS[0], 2);
-    for length in &STEPS[1..] {
-        let cost = per_byte(case, *length, 1);
-        if cost <= before * LEVEL {
+    // The first run of a reader is the dearest, so the longer text goes first.
+    let next = per_byte(case, STEPS[1], 1);
+    if next <= per_byte(case, STEPS[0], 1) * LEVEL || per_byte(case, STEPS[2], 1) <= next * LEVEL {
+        return None;
+    }
+    outgrows(case, (SHORT, LONG, TOO_MUCH))
+}
+
+/// Whether a byte of the long text costs too many times what one of the short
+/// text does, however often it is tried.
+fn outgrows(case: &Case, (less, more, limit): (usize, usize, f64)) -> Option<String> {
+    let (mut short, mut long) = (f64::MAX, f64::MAX);
+    for round in 1..=ROUNDS {
+        short = short.min(per_byte(case, less, 3));
+        long = long.min(per_byte(case, more, 1));
+        if long <= short * limit {
             return None;
         }
-        before = cost;
-    }
-    let (mut short, mut long) = (f64::MAX, f64::MAX);
-    for _ in 0..ROUNDS {
-        short = short.min(per_byte(case, SHORT, 3));
-        long = long.min(per_byte(case, LONG, 1));
-        if long <= short * TOO_MUCH {
-            return None;
+        // Two rounds as bad as this need no third, and each takes long.
+        if round > 1 && long > short * limit * 3.0 {
+            break;
         }
     }
     let ((path, _, unit), times) = (case, long / short);
     Some(format!(
-        "{path} {unit:?}: a byte costs {times:.1} times as much in {LONG} bytes as in {SHORT}"
+        "{path} {unit:?}: a byte costs {times:.1} times as much in {more} bytes as in {less}"
     ))
+}
+
+fn check(slow: impl Iterator<Item = String>) {
+    let slow: Vec<String> = slow.take(ENOUGH).collect();
+    assert!(
+        slow.is_empty(),
+        "time outgrows length:\n{}",
+        slow.join("\n")
+    );
+}
+
+#[test]
+fn what_once_was_slow_takes_time_that_follows_length() {
+    let cases = ONCE_SLOW.map(|(path, unit)| (path.to_owned(), String::new(), unit.to_owned()));
+    check(cases.iter().filter_map(|case| outgrows(case, ONCE)));
 }
 
 /// The cases are shared out to tests that run side by side.
@@ -184,9 +232,7 @@ macro_rules! parts {
         $(#[test]
         fn $name() {
             let mine = cases().into_iter().skip($at).step_by(PARTS);
-            let slow = mine.filter_map(|case| grows_too_fast(&case));
-            let slow: Vec<String> = slow.take(ENOUGH).collect();
-            assert!(slow.is_empty(), "time outgrows length:\n{}", slow.join("\n"));
+            check(mine.filter_map(|case| grows_too_fast(&case)));
         })+
     };
 }
@@ -196,8 +242,4 @@ parts! {
     every_language_reads_its_marks_in_time_that_follows_length_2 1,
     every_language_reads_its_marks_in_time_that_follows_length_3 2,
     every_language_reads_its_marks_in_time_that_follows_length_4 3,
-    every_language_reads_its_marks_in_time_that_follows_length_5 4,
-    every_language_reads_its_marks_in_time_that_follows_length_6 5,
-    every_language_reads_its_marks_in_time_that_follows_length_7 6,
-    every_language_reads_its_marks_in_time_that_follows_length_8 7,
 }

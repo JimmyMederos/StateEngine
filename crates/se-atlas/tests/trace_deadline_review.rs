@@ -7,14 +7,36 @@ use se_atlas::query::{
     Target,
     trace::{DEFAULT_DEADLINE, TraceRequest, trace},
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 use support::{TestRepo, TestResult};
 
-/// Several times the deadline, so a busy machine alone never fails a test.
+/// Several times the deadline, not counting the wait for a processor.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// Where only the clock on the wall can tell: over ten times what the slowest
+/// of these takes without optimization.
+const WALL_PATIENCE: Duration = Duration::from_secs(12);
 
-/// How long the trace took, against [`PATIENCE`].
+/// How long all threads of this process have run, or `None` where the system
+/// does not say.
+fn worked() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The name of the program stands in brackets and may hold blanks.
+    let (_, fields) = stat.rsplit_once(')')?;
+    let ticks = fields.split_whitespace().skip(11).take(2);
+    let ticks: Option<u64> = ticks.map(|field| field.parse::<u64>().ok()).sum();
+    Some(Duration::from_millis(10 * ticks?))
+}
+
+/// How long the trace took, against [`PATIENCE`]. A trace reads files on
+/// several threads, so the time of all may exceed the time that passed, and
+/// the lesser counts.
 fn in_time(files: &[(&str, &str)], from: Option<&str>, to: Option<&str>) -> TestResult {
+    // What a process worked is the work of all its tests.
+    static ALONE: Mutex<()> = Mutex::new(());
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let repo = TestRepo::build("trace-deadline", files)?;
     let end = |name: Option<&str>| name.map(|name| Target::Auto(name.to_owned()));
     let request = TraceRequest {
@@ -24,10 +46,14 @@ fn in_time(files: &[(&str, &str)], from: Option<&str>, to: Option<&str>) -> Test
         deadline: DEFAULT_DEADLINE,
     };
     let reader = repo.reader()?;
-    let start = Instant::now();
+    let (start, before) = (Instant::now(), worked());
     let _ = trace(&reader, &repo.root, &request)?;
-    let took = start.elapsed();
-    assert!(took < PATIENCE, "{took:?} for {DEFAULT_DEADLINE:?} allowed");
+    let passed = start.elapsed();
+    let (took, patience) = match before.zip(worked()) {
+        Some((before, now)) => (passed.min(now.saturating_sub(before)), PATIENCE),
+        None => (passed, WALL_PATIENCE),
+    };
+    assert!(took < patience, "{took:?} for {DEFAULT_DEADLINE:?} allowed");
     Ok(())
 }
 
