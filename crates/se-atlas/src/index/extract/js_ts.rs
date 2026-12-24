@@ -336,14 +336,7 @@ fn parse_js_dynamic_binding(
         spec.import_wildcard = true;
         return (spec, None);
     };
-    let lhs = lhs.trim_end();
-    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    let id_start = lhs
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !is_id(*c))
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let ident = &lhs[id_start..];
+    let ident = trailing_word(lhs.trim_end()).map_or("", |(word, _)| word);
     if !ident.is_empty() && ident != "default" {
         spec.import_namespaces.push(ident.to_owned());
     } else {
@@ -353,17 +346,6 @@ fn parse_js_dynamic_binding(
 }
 
 const MAX_SCAN_WINDOW: usize = 4096;
-
-fn tail_window(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut start = text.len() - max_bytes;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    &text[start..]
-}
 
 fn matching_close_paren(masked: &str, start: usize) -> Option<usize> {
     let mut depth = 1usize;
@@ -396,30 +378,24 @@ fn skip_ascii_ws(text: &str, mut pos: usize) -> usize {
     pos
 }
 
+/// Whether the `(` after `before_open` groups an expression rather than calls
+/// what stands before it. `of (x)` and `>> (x)` are told from `of(x)` and
+/// `wrap<T>(x)` by the blank people write there.
 fn is_grouping_paren(before_open: &str) -> bool {
     let trimmed = before_open.trim_end();
+    let glued = trimmed.len() == before_open.len();
     let Some(last) = trimmed.chars().next_back() else {
         return true;
     };
-    if last == ')' {
-        return is_control_header_close(trimmed);
+    match last {
+        ')' => return is_control_header_close(trimmed),
+        ']' | '\'' | '"' | '`' | '.' => return false,
+        '>' if glued && !trimmed.ends_with("=>") => return false,
+        _ => {}
     }
-    if matches!(last, ']' | '\'' | '"' | '`' | '.') {
-        return false;
-    }
-    if last == '>' && !trimmed.ends_with("=>") && is_ts_type_args(trimmed) {
-        return false;
-    }
-    let Some((word, after_dot)) = trailing_word(trimmed) else {
-        return true;
-    };
-    if after_dot {
-        return false;
-    }
-    if is_expr_prefix_keyword(word) {
-        return true;
-    }
-    word == "of" && is_for_of_header(&trimmed[..trimmed.len() - word.len()])
+    trailing_word(trimmed).is_none_or(|(word, after_dot)| {
+        !after_dot && (is_expr_prefix_keyword(word) || word == "of" && !glued)
+    })
 }
 
 fn is_expr_prefix_keyword(word: &str) -> bool {
@@ -455,220 +431,23 @@ fn trailing_word(trimmed: &str) -> Option<(&str, bool)> {
     Some((&trimmed[at..], after_dot))
 }
 
+/// Whether the `)` that ends `trimmed` closes the head of a statement.
 fn is_control_header_close(trimmed: &str) -> bool {
-    let trimmed = tail_window(trimmed, MAX_SCAN_WINDOW);
+    let near = trimmed.len().saturating_sub(MAX_SCAN_WINDOW);
+    let near = &trimmed[trimmed.ceil_char_boundary(near)..];
     let mut depth = 0usize;
-    let mut open_at = None;
-    for (i, b) in trimmed.bytes().enumerate().rev() {
-        match b {
+    let open = near.bytes().rposition(|byte| {
+        match byte {
             b')' => depth += 1,
-            b'(' => {
-                depth -= 1;
-                if depth == 0 {
-                    open_at = Some(i);
-                    break;
-                }
-            }
+            b'(' => depth = depth.saturating_sub(1),
             _ => {}
         }
-    }
-    let Some(open) = open_at else {
-        return false;
-    };
-    let head = trimmed[..open].trim_end();
-    let Some((word, after_dot)) = trailing_word(head) else {
-        return false;
-    };
-    if after_dot {
-        return false;
-    }
-    if matches!(word, "if" | "while" | "for" | "with") {
-        return true;
-    }
-    if word == "await" {
-        let before_await = head[..head.len() - word.len()].trim_end();
-        return matches!(trailing_word(before_await), Some(("for", false)));
-    }
-    false
-}
-
-fn is_for_of_header(before_of: &str) -> bool {
-    let before_of = tail_window(before_of, MAX_SCAN_WINDOW);
-    let (mut paren_depth, mut brace_depth, mut bracket_depth) = (0usize, 0usize, 0usize);
-    let mut open_at = None;
-    for (i, b) in before_of.bytes().enumerate().rev() {
-        match b {
-            b')' => paren_depth += 1,
-            b'(' if paren_depth > 0 => paren_depth -= 1,
-            b'(' if brace_depth == 0 && bracket_depth == 0 => {
-                open_at = Some(i);
-                break;
-            }
-            b'}' => brace_depth += 1,
-            b'{' if brace_depth > 0 => brace_depth -= 1,
-            b']' => bracket_depth += 1,
-            b'[' if bracket_depth > 0 => bracket_depth -= 1,
-            b';' | b'{' | b'[' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    let Some(open) = open_at else {
-        return false;
-    };
-    let head = before_of[..open].trim_end();
-    let is_for = match trailing_word(head) {
-        Some(("for", false)) => true,
-        Some(("await", false)) => {
-            let before_await = head[..head.len() - "await".len()].trim_end();
-            matches!(trailing_word(before_await), Some(("for", false)))
-        }
-        _ => false,
-    };
-    is_for && is_for_of_lhs(before_of[open + 1..].trim())
-}
-
-fn is_for_of_lhs(lhs: &str) -> bool {
-    let mut rest = lhs;
-    for kw in ["const", "let", "var", "using"] {
-        if let Some(tail) = rest.strip_prefix(kw)
-            && tail
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'[' | b'{'))
-        {
-            rest = tail.trim_start();
-            break;
-        }
-    }
-    if rest.is_empty() {
-        return false;
-    }
-    let Some(mut tail) = consume_lhs_head(rest) else {
-        return false;
-    };
-    loop {
-        tail = tail.trim_start();
-        if let Some(after_dot) = tail.strip_prefix('.') {
-            let after_dot = after_dot.trim_start();
-            let Some(next) = consume_ident(after_dot) else {
-                return false;
-            };
-            tail = next;
-        } else if tail.starts_with('[') {
-            let Some(next) = consume_balanced(tail, b'[', b']') else {
-                return false;
-            };
-            tail = next;
-        } else {
-            return tail.is_empty();
-        }
-    }
-}
-
-fn consume_lhs_head(text: &str) -> Option<&str> {
-    if text.starts_with('[') {
-        consume_balanced(text, b'[', b']')
-    } else if text.starts_with('{') {
-        consume_balanced(text, b'{', b'}')
-    } else {
-        consume_ident(text)
-    }
-}
-
-fn consume_ident(text: &str) -> Option<&str> {
-    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    let end = text
-        .char_indices()
-        .find(|(_, c)| !is_id(*c))
-        .map_or(text.len(), |(i, _)| i);
-    (end > 0).then(|| &text[end..])
-}
-
-fn consume_balanced(text: &str, open: u8, close: u8) -> Option<&str> {
-    let mut depth = 0usize;
-    for (i, &b) in text.as_bytes().iter().enumerate() {
-        if b == open {
-            depth += 1;
-        } else if b == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(&text[i + 1..]);
-            }
-        }
-    }
-    None
-}
-
-fn is_ts_type_args(trimmed: &str) -> bool {
-    let trimmed = tail_window(trimmed, MAX_SCAN_WINDOW);
-    let bytes = trimmed.as_bytes();
-    let mut angle_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut open_at = None;
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        match bytes[i] {
-            b')' => paren_depth += 1,
-            b'(' if paren_depth > 0 => paren_depth -= 1,
-            b'(' => return false,
-            _ if paren_depth > 0 => {}
-            b'>' if i > 0 && bytes[i - 1] == b'=' => {
-                i -= 1;
-            }
-            b'>' => angle_depth += 1,
-            b'<' if i > 0 && bytes[i - 1] == b'<' && !is_generic_fn_type_open(trimmed, i) => {
-                return false;
-            }
-            b'<' => {
-                angle_depth -= 1;
-                if angle_depth == 0 {
-                    open_at = Some(i);
-                    break;
-                }
-            }
-            b';' | b'=' => return false,
-            b'&' if i > 0 && bytes[i - 1] == b'&' => return false,
-            b'|' if i > 0 && bytes[i - 1] == b'|' => return false,
-            _ => {}
-        }
-    }
-    let Some(open) = open_at else {
-        return false;
-    };
-    let before_open = trimmed[..open].trim_end();
-    let callee = before_open
-        .strip_suffix('.')
-        .and_then(|r| r.trim_end().strip_suffix('?'))
-        .map_or(before_open, str::trim_end);
-    if callee.ends_with([')', ']']) {
-        return true;
-    }
-    matches!(
-        trailing_word(callee),
-        Some((word, after_dot)) if after_dot || !is_expr_prefix_keyword(word)
-    )
-}
-
-fn is_generic_fn_type_open(trimmed: &str, open: usize) -> bool {
-    let bytes = trimmed.as_bytes();
-    let mut depth = 0usize;
-    for (rel, &b) in bytes.get(open..).unwrap_or_default().iter().enumerate() {
-        match b {
-            b'<' => depth += 1,
-            b'>' => {
-                depth -= 1;
-                if depth == 0 {
-                    let next = skip_ascii_ws(trimmed, open + rel + 1);
-                    return bytes.get(next) == Some(&b'(');
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+        depth == 0
+    });
+    let head = open.and_then(|open| trailing_word(near[..open].trim_end()));
+    head.is_some_and(|(word, after_dot)| {
+        !after_dot && matches!(word, "if" | "while" | "for" | "with" | "await")
+    })
 }
 
 fn dot_default_offset(masked: &str, pos: usize) -> Option<usize> {

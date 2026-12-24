@@ -167,8 +167,8 @@ pub(crate) async fn run(
     if let HostedInput::Operation(se_core::ops::AnyOp::AtlasAsk(input)) = &admitted.input
         && let se_store::Scope::Project(project) = &admitted.admission.scope
     {
-        let root = input.options.root.as_ref();
-        crate::atlas_queries::settle(&context.atlas, project, root).await;
+        let root = admitted.asked_root(&context.atlas, project, input.options.root.as_ref());
+        crate::atlas_queries::settle(&context.atlas, project, root.as_ref()).await;
     }
     let reader = context.reads.clone();
     let generation = context.generation;
@@ -641,7 +641,7 @@ fn plan_operation(
     admission: &Admission,
 ) -> Result<Step> {
     let PlanResources { atlas, status_home } = resources;
-    if let Some(selections) = selections {
+    if let Some(selections) = &selections {
         selections.apply(&mut operation, cx)?;
     }
     let context_bytes = match &operation {
@@ -693,7 +693,7 @@ fn plan_operation(
                 &request,
                 cx.read,
                 admission,
-                super::start::now_unix_micros()? / 1000,
+                selections.as_ref().and_then(|s| s.folder.as_ref()),
             )?))
         }
         step => Ok(step),

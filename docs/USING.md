@@ -392,6 +392,21 @@ schema atlas.inspect --json`; without `--json` it prints only the operation name
   did not read. Remote watch's `measure` reports
   producer age at release, not a guaranteed delivery-latency bound.
 
+### Asking from a Git worktree or another folder
+
+`se atlas`, and an MCP server a harness starts without a StateEngine session, answer for
+the folder they run in. In a worktree made with `git worktree add` from a registered
+project, that is the worktree: its first question starts an index of it, and until that is
+ready lines are read live. Each answer names the worktree. The index is deleted within
+about a minute of the folder going away, after 20 minutes without a question, and when the
+host restarts. Six such worktrees are indexed at once; a seventh is not indexed until one
+of them ends. `--project` or `--root` selects a checkout yourself. An MCP server keeps the
+folder it was started in, whatever folder the agent moves to, and a launched agent's tools
+keep the checkout it was launched for.
+
+In any other folder the first line says which folder the answer is about and that this one
+is not indexed; such an answer never counts as complete.
+
 ## Getting help
 
 Run `se --help`, then a command's own help, such as `se launch --help` or

@@ -289,7 +289,9 @@ impl AskReply {
         match self {
             Self::Inspect(v) => inspect_exit(v, required),
             Self::Find(v) => super::exit(&v.answer, required, super::find_facts),
-            Self::Files(v) => u8::from(required && !v.complete) * 2,
+            Self::Files(v) => {
+                u8::from(required && !(v.complete && v.index.negative_complete())) * 2
+            }
             Self::Trace(v) => super::exit(&v.answer, required, super::trace::facts),
             Self::Refused(error) => error.class().exit_code(),
         }

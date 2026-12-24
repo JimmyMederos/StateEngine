@@ -53,6 +53,22 @@ pub fn forward_owned(
     exchange(endpoint, credential, call, &expected, options, budget)
 }
 
+/// As an MCP bridge's own seat; an Atlas question also says its `folder`.
+pub fn forward_seat(
+    endpoint: &EndpointRecord,
+    capability: &se_types::Secret,
+    op: AnyOp,
+    folder: Option<&se_types::NativePath>,
+    options: &ClientOptions,
+) -> Result<AnyOutput> {
+    let seat = ClientCredential::ExternalSession(clone_secret(capability)?);
+    let selections = CliSelections {
+        folder: folder.filter(|_| op.atlas_options().is_some()).cloned(),
+        ..Default::default()
+    };
+    forward_owned(endpoint, seat, op, &selections, None, options)
+}
+
 fn one_shot_envelope(
     generation: se_types::Generation,
     presence: Option<OwnerPresence>,

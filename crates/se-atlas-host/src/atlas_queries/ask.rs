@@ -522,7 +522,7 @@ mod tests {
         let heading = "[no definition of `save` here; close names: safe; ";
         assert!(current.starts_with(heading), "{current}");
         let opening = said(IndexState::Opening)?;
-        let heading = "[no definition of `save` in what is indexed so far; ";
+        let heading = "[no definition of `save` in what is indexed; ";
         assert!(opening.starts_with(heading), "{opening}");
         Ok(())
     }

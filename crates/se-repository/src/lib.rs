@@ -14,6 +14,7 @@ mod worktree_guard;
 mod worktree_types;
 pub use diff::hunks::{FileHunks, Hunks};
 pub use history::{CommitFiles, History, HistoryLimits, recent_history};
+pub use managed_worktree::linked::{linked, linked_at, nearness};
 pub use registered_root::registered_worktree;
 #[cfg(any(windows, target_os = "macos"))]
 mod watch_inventory;

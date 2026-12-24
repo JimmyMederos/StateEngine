@@ -145,6 +145,9 @@ pub struct Envelope<T> {
     /// Failed maintenance after a known commit; healthy scheduled work is omitted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maintenance_pending: bool,
+    /// The question came from a folder this answer is not about; says which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elsewhere: Option<String>,
     #[serde(flatten)]
     pub value: T,
 }
@@ -154,6 +157,7 @@ impl<T> Envelope<T> {
             schema: family.schema(),
             diagnostics: None,
             maintenance_pending: false,
+            elsewhere: None,
             value,
         }
     }

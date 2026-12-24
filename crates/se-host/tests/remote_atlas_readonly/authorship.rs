@@ -156,7 +156,6 @@ fn assert_owner_sees_authorship(
         explain: false,
         require_complete: false,
     };
-    let now_ms = support::now()? / 1000;
     let mut snap = reader.snapshot(owner_scope)?;
     let local_changes = se_host::atlas_queries::owner_read(
         dest_atlas,
@@ -169,7 +168,7 @@ fn assert_owner_sees_authorship(
         }),
         &mut snap,
         &owner_adm,
-        now_ms,
+        None,
     )?;
     let local_changes_json = serde_json::to_string(&local_changes)?;
     for expected in [
@@ -197,7 +196,7 @@ fn assert_owner_sees_authorship(
         }),
         &mut snap,
         &owner_adm,
-        now_ms,
+        None,
     )?;
     let local_diff_json = serde_json::to_string(&local_diff)?;
     require(

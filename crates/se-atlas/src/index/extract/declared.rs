@@ -1,7 +1,7 @@
 //! The declared spelling of a symbol name. Names are indexed lowercase; the
 //! signature still shows the name as written, so its spelling is read back
 //! from the identifier at the declaration site.
-use super::outline::find_word;
+use super::outline::{find_word, skip_group};
 
 /// Lowercase words that may follow a declared name: `class A extends B`,
 /// `type A struct`, `impl A for B`.
@@ -103,8 +103,8 @@ fn leads(sig: &str, end: usize) -> bool {
     loop {
         match bytes.get(at) {
             Some(b' ' | b'\t' | b'*' | b'&' | b'?' | b'!') => at += 1,
-            Some(b'<') => at = close_of(bytes, at, b'<', b'>'),
-            Some(b'[') => at = close_of(bytes, at, b'[', b']'),
+            Some(b'<') => at = sig.len() - skip_group(&sig[at..], b'<', b'>').len(),
+            Some(b'[') => at = sig.len() - skip_group(&sig[at..], b'[', b']').len(),
             Some(b) if ident_byte(*b) => {
                 let word = &sig[at..word_end(bytes, at)];
                 return !FOLLOWERS.contains(&word);
@@ -112,22 +112,6 @@ fn leads(sig: &str, end: usize) -> bool {
             _ => return false,
         }
     }
-}
-
-/// The index past the bracket that closes the one opening at `open`.
-fn close_of(bytes: &[u8], open: usize, left: u8, right: u8) -> usize {
-    let mut depth = 0u32;
-    for (at, b) in bytes.iter().enumerate().skip(open) {
-        if *b == left {
-            depth += 1;
-        } else if *b == right {
-            depth -= 1;
-            if depth == 0 {
-                return at + 1;
-            }
-        }
-    }
-    bytes.len()
 }
 
 /// Parse `A::b`, `a::b::C::d`, `module.symbol`, or `Type#method` into

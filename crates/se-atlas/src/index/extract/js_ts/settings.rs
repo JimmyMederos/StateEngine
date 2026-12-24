@@ -1,6 +1,7 @@
 //! What the settings files of JavaScript and TypeScript projects say about
 //! imports, as written: `tsconfig.json` and what it extends, `package.json`
 //! and `pnpm-workspace.yaml`.
+use crate::index::extract::{Grammar, lex};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -19,6 +20,8 @@ const CONDITIONS: [&str; 9] = [
     "node",
     "require",
 ];
+/// How a dependency says it is not from a registry.
+const LOCAL: [&str; 4] = ["workspace:", "file:", "link:", "portal:"];
 /// Conditions and lists inside one another in one entry.
 const MAX_NESTED: usize = 8;
 
@@ -31,24 +34,15 @@ pub(super) struct Config {
     pub paths: Option<BTreeMap<String, Vec<String>>>,
 }
 
-/// Where a package gets one it depends on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Source {
-    /// `file:`, `link:` or `portal:` and a folder.
-    Folder(String),
-    /// `workspace:`, always a package of the same repository.
-    Workspace,
-    /// A version, tag or address.
-    Registry,
-}
-
 /// A `package.json`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Package {
     pub name: Option<String>,
     /// Folder patterns of the workspace this is the root of.
     pub workspaces: Vec<String>,
-    pub dependencies: BTreeMap<String, Source>,
+    /// What it depends on, and how it says where that is in the repository.
+    /// Empty for a version of a registry, so that a new one changes nothing.
+    pub dependencies: BTreeMap<String, String>,
     exports: Value,
     imports: Value,
     /// Where the package starts, for one without `exports`.
@@ -90,10 +84,12 @@ impl Package {
             "dependencies",
         ] {
             for (name, from) in file[field].as_object().into_iter().flatten() {
-                let from = Source::of(from.as_str().unwrap_or_default());
+                let from = from.as_str().unwrap_or_default();
+                let local = LOCAL.iter().any(|lead| from.starts_with(lead));
                 // A peer is also listed where it comes from.
-                if from != Source::Registry || !dependencies.contains_key(name) {
-                    dependencies.insert(name.clone(), from);
+                if local || !dependencies.contains_key(name) {
+                    let from = if local { from } else { "" };
+                    dependencies.insert(name.clone(), from.to_owned());
                 }
             }
         }
@@ -142,19 +138,6 @@ impl Package {
     }
 }
 
-impl Source {
-    fn of(version: &str) -> Self {
-        let folder = ["file:", "link:", "portal:"]
-            .iter()
-            .find_map(|lead| version.strip_prefix(lead));
-        match folder {
-            Some(folder) => Self::Folder(folder.to_owned()),
-            None if version.starts_with("workspace:") => Self::Workspace,
-            None => Self::Registry,
-        }
-    }
-}
-
 /// The `packages:` of a `pnpm-workspace.yaml`.
 pub(super) fn pnpm_folders(bytes: &[u8]) -> Option<Vec<String>> {
     let text = String::from_utf8_lossy(bytes.get(..MAX_BYTES).unwrap_or(bytes));
@@ -184,21 +167,8 @@ pub(super) fn pnpm_folders(bytes: &[u8]) -> Option<Vec<String>> {
 /// with the longest text before its `*`.
 fn entry(map: &Map<String, Value>, spelling: &str) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(exact) = map.get(spelling) {
-        chosen(exact, MAX_NESTED, &mut out);
-        return out;
-    }
-    let before = |pattern: &str| pattern.find('*').unwrap_or(0);
-    let mut best: Option<(&str, &str, &Value)> = None;
-    for (pattern, to) in map {
-        if let Some(middle) = fits(pattern, spelling)
-            && best.is_none_or(|(known, ..)| before(pattern) > before(known))
-        {
-            best = Some((pattern, middle, to));
-        }
-    }
-    if let Some((_, middle, to)) = best {
-        chosen(to, MAX_NESTED, &mut out);
+    if let Some((pattern, middle)) = closest(map.keys(), spelling) {
+        chosen(&map[pattern], MAX_NESTED, &mut out);
         for path in &mut out {
             *path = path.replace('*', middle);
         }
@@ -206,10 +176,21 @@ fn entry(map: &Map<String, Value>, spelling: &str) -> Vec<String> {
     out
 }
 
-/// What the `*` of `pattern` stands for in `text`.
-pub(super) fn fits<'t>(pattern: &str, text: &'t str) -> Option<&'t str> {
-    let (before, after) = pattern.split_once('*')?;
-    text.strip_prefix(before)?.strip_suffix(after)
+/// The pattern closest to `text`, and what its `*` stands for.
+pub(super) fn closest<'a>(
+    patterns: impl Iterator<Item = &'a String>,
+    text: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let fits = patterns.filter_map(|pattern| match pattern.split_once('*') {
+        _ if pattern == text => Some((usize::MAX, pattern, "*")),
+        Some((lead, tail)) => {
+            let middle = text.strip_prefix(lead)?.strip_suffix(tail)?;
+            Some((lead.len(), pattern, middle))
+        }
+        None => None,
+    });
+    let (_, pattern, middle) = fits.max_by_key(|(lead, ..)| *lead)?;
+    Some((pattern, middle))
 }
 
 /// The paths of one entry, the conditions that name source first.
@@ -221,15 +202,12 @@ fn chosen(value: &Value, left: usize, out: &mut Vec<String>) {
         Value::String(path) => out.push(path.clone()),
         Value::Array(list) => list.iter().for_each(|item| chosen(item, left - 1, out)),
         Value::Object(map) => {
-            for condition in CONDITIONS {
-                if let Some(to) = map.get(condition) {
-                    chosen(to, left - 1, out);
-                }
-            }
-            for (condition, to) in map {
-                if !CONDITIONS.contains(&condition.as_str()) {
-                    chosen(to, left - 1, out);
-                }
+            let known = CONDITIONS.iter().filter_map(|one| map.get(*one));
+            let other = map
+                .iter()
+                .filter(|(one, _)| !CONDITIONS.contains(&one.as_str()));
+            for to in known.chain(other.map(|(_, to)| to)) {
+                chosen(to, left - 1, out);
             }
         }
         _ => {}
@@ -262,38 +240,12 @@ fn parsed(bytes: &[u8]) -> Option<Value> {
 
 /// `text` without its comments and trailing commas.
 fn strict(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut quoted = false;
-    while let Some(c) = chars.next() {
-        match (quoted, c, chars.peek()) {
-            (true, '\\', _) => {
-                out.push(c);
-                out.extend(chars.next());
-                continue;
-            }
-            (_, '"', _) => quoted = !quoted,
-            (false, '/', Some('/')) => {
-                while chars.next_if(|c| *c != '\n').is_some() {}
-                continue;
-            }
-            (false, '/', Some('*')) => {
-                let mut last = ' ';
-                for c in chars.by_ref().skip(1) {
-                    if last == '*' && c == '/' {
-                        break;
-                    }
-                    last = c;
-                }
-                continue;
-            }
-            (false, '}' | ']', _) => {
-                let kept = out.trim_end().trim_end_matches(',').len();
-                out.truncate(kept);
-            }
-            _ => {}
+    let mut out = lex::mask_comments_for(Grammar::Json, text);
+    let code = lex::mask_for(Grammar::Json, text);
+    for (at, _) in code.match_indices(',') {
+        if code[at + 1..].trim_start().starts_with(['}', ']']) {
+            out.replace_range(at..=at, " ");
         }
-        out.push(c);
     }
     out
 }

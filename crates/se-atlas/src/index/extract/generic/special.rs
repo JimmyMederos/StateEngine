@@ -437,7 +437,7 @@ fn elements(source: &Source<'_>, found: &mut Vec<Found>) {
     }
 }
 
-fn attribute<'x>(attributes: &'x str, key: &str) -> Option<&'x str> {
+pub(super) fn attribute<'x>(attributes: &'x str, key: &str) -> Option<&'x str> {
     attributes.match_indices(key).find_map(|(at, _)| {
         let bounded = attributes[..at].ends_with(|c: char| c.is_whitespace());
         let rest = attributes[at + key.len()..]

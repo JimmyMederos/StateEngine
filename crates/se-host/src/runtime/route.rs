@@ -654,7 +654,13 @@ fn route(
             selections: wire.cli_selections,
             presence: wire.presence,
         },
-        |phase, admitted| {
+        |phase, mut admitted| {
+            // A guest's folder chose its project; it says the checkout too.
+            if let PresentedAuthority::GuestBootstrap(folder) =
+                connection.connection.connection_authority()
+            {
+                admitted.selections.get_or_insert_default().folder = Some(folder.clone());
+            }
             prepare_route(planner, phase, admitted, hook, Some(admitted_at), deadline)
         },
     )?;
