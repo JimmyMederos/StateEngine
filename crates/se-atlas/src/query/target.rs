@@ -335,14 +335,14 @@ pub(crate) struct FileSymbol {
     pub exported: bool,
 }
 
-/// Load every declaration with a known span in `file_id`. Fields and enum
-/// values enclose nothing, so the type around them does.
+/// Load every declaration with a known span in `file_id`. Fields, enum values
+/// and names passed to a macro enclose nothing, so what is around them does.
 pub(crate) fn file_symbols(snapshot: &ReadSnapshot<'_>, file_id: i64) -> Result<Vec<FileSymbol>> {
     let mut select = snapshot.connection().prepare_cached(&format!(
         "SELECT s.id, s.parent, s.key, v.tok, s.sig, s.line, s.end_line, COALESCE(s.exported, 0)
          FROM sym s JOIN vocab v ON v.id = s.name
          WHERE s.file=?1 AND s.line IS NOT NULL AND s.end_line IS NOT NULL
-           AND COALESCE(s.kind, 0) NOT IN {MEMBER_KINDS}"
+           AND COALESCE(s.kind, 0) NOT IN {MEMBER_KINDS} AND COALESCE(s.accuracy, 0) < 16"
     ))?;
     let rows = select.query_map([file_id], |row| {
         let lower: String = row.get(3)?;
