@@ -5,10 +5,7 @@ use super::{Spec, table};
 use crate::index::extract::{Grammar, extract, lex};
 use std::{
     collections::{BTreeSet, HashSet},
-    sync::{
-        OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -29,14 +26,25 @@ const MIXED: [&str; 9] = [
     "-",
     "_",
 ];
-const WORKERS: usize = 4;
-const LONG: usize = 16 << 10;
-/// One long file takes as long as this many short ones that add up to it, and
-/// this many times longer when each mark costs a pass over the rest.
-const PARTS: usize = 8;
-const TOO_MUCH: u32 = 3;
-/// Time for `LONG` bytes that is not looked at further.
-const QUICK: Duration = Duration::from_millis(20);
+/// Every case is read at these lengths in turn, until a byte of one text costs
+/// no more than `LEVEL` of what it does in the text a quarter as long. Nearly
+/// all stop at the second. Nested blocks cost more up to the depth they are
+/// followed to, and stop at the third.
+const STEPS: [usize; 3] = [1 << 10, 1 << 12, 1 << 14];
+const LEVEL: f64 = 1.2;
+/// What is left is decided between texts this far apart. A byte of the long
+/// one costs up to 16 times as much in a reader that starts over at every
+/// mark, and at least 4 times in the mildest that comes this far. The most in
+/// any reader as it should be is 1.9, for elements left open, which look a
+/// fixed distance back.
+const SHORT: usize = 1 << 12;
+const LONG: usize = 1 << 16;
+const TOO_MUCH: f64 = 3.0;
+/// A busy machine makes some runs dearer and none cheaper, so one good round
+/// clears a case, and only a reader slow in all of them fails.
+const ROUNDS: usize = 6;
+/// Cases one test reports. A slow reader shows in many.
+const ENOUGH: usize = 5;
 
 /// A file name the row claims, and what its text must start with.
 fn file_of(spec: &Spec) -> Option<(String, String)> {
@@ -78,7 +86,7 @@ fn words(spec: &Spec) -> BTreeSet<&'static str> {
 }
 
 /// A file name, what its text starts with and what is repeated in it.
-type Case = (String, String, Vec<String>);
+type Case = (String, String, String);
 
 /// The language's own marks on one line and one a line after a name.
 fn own(spec: &lex::LexSpec) -> Vec<String> {
@@ -112,62 +120,84 @@ fn cases() -> Vec<Case> {
         }
         Some((path, head, units))
     });
-    let mut cases: Vec<Case> = built_in.collect();
-    cases.extend(described);
-    cases
+    let each = |(path, head, units): (String, String, Vec<String>)| {
+        let units = units.into_iter();
+        units.map(move |unit| (path.clone(), head.clone(), unit))
+    };
+    built_in.chain(described).flat_map(each).collect()
 }
 
 /// How long this thread has run. Where the system tells, the time it waited
-/// for a processor does not count: a busy machine must not fail the test.
+/// for a processor does not count.
 fn clock() -> Duration {
     static START: OnceLock<Instant> = OnceLock::new();
     let start = START.get_or_init(Instant::now);
+    // Adding up the whole process brings this thread's own count up to date,
+    // which is otherwise a millisecond behind.
+    let _ = std::fs::read("/proc/self/stat");
     std::fs::read_to_string("/proc/thread-self/schedstat")
         .ok()
         .and_then(|text| text.split(' ').next()?.parse().ok())
         .map_or_else(|| start.elapsed(), Duration::from_nanos)
 }
 
-/// The time to read `LONG` bytes of `unit`, cut into `parts` files.
-fn time(path: &str, head: &str, unit: &str, parts: usize) -> Duration {
+/// What a byte costs in `long` bytes of `unit`, the least of `runs`.
+fn per_byte((path, head, unit): &Case, long: usize, runs: usize) -> f64 {
     let lines = "x\n".repeat(60);
-    let text = format!("{head}{lines}{}", unit.repeat(LONG / parts / unit.len()));
-    let start = clock();
-    for _ in 0..parts {
+    let text = format!("{head}{lines}{}", unit.repeat(long / unit.len()));
+    let run = |_| {
+        let start = clock();
         let _ = extract(path, text.as_bytes(), false);
-    }
-    clock().saturating_sub(start)
-}
-
-fn grows_too_fast(path: &str, head: &str, unit: &str) -> Option<String> {
-    if time(path, head, unit, 1) < QUICK {
-        return None;
-    }
-    // A shared processor can slow one run, so the best of three counts.
-    let best = |parts| (0..3).map(|_| time(path, head, unit, parts)).min();
-    let (short, long) = (best(PARTS)?, best(1)?);
-    (long > QUICK && long > short * TOO_MUCH)
-        .then(|| format!("{path} {unit:?}: {PARTS} parts {short:?}, whole {long:?}"))
-}
-
-#[test]
-fn every_language_reads_its_own_marks_in_time_that_follows_length() {
-    let (cases, next) = (cases(), AtomicUsize::new(0));
-    let slow = || {
-        let mut slow = Vec::new();
-        while let Some((path, head, units)) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let units = units.iter();
-            slow.extend(units.filter_map(|unit| grows_too_fast(path, head, unit)));
-        }
-        slow
+        clock().saturating_sub(start)
     };
-    let found: Vec<String> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..WORKERS).map(|_| scope.spawn(slow)).collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().unwrap_or_else(|_| vec!["panicked".into()]))
-            .collect()
-    });
-    let count = found.len();
-    assert!(found.is_empty(), "{count} slow:\n{}", found.join("\n"));
+    let least = (0..runs).map(run).min().unwrap_or_default();
+    least.as_secs_f64() / text.len() as f64
+}
+
+fn grows_too_fast(case: &Case) -> Option<String> {
+    let mut before = per_byte(case, STEPS[0], 2);
+    for length in &STEPS[1..] {
+        let cost = per_byte(case, *length, 1);
+        if cost <= before * LEVEL {
+            return None;
+        }
+        before = cost;
+    }
+    let (mut short, mut long) = (f64::MAX, f64::MAX);
+    for _ in 0..ROUNDS {
+        short = short.min(per_byte(case, SHORT, 3));
+        long = long.min(per_byte(case, LONG, 1));
+        if long <= short * TOO_MUCH {
+            return None;
+        }
+    }
+    let ((path, _, unit), times) = (case, long / short);
+    Some(format!(
+        "{path} {unit:?}: a byte costs {times:.1} times as much in {LONG} bytes as in {SHORT}"
+    ))
+}
+
+/// The cases are shared out to tests that run side by side.
+macro_rules! parts {
+    ($($name:ident $at:literal,)+) => {
+        const PARTS: usize = [$($at),+].len();
+        $(#[test]
+        fn $name() {
+            let mine = cases().into_iter().skip($at).step_by(PARTS);
+            let slow = mine.filter_map(|case| grows_too_fast(&case));
+            let slow: Vec<String> = slow.take(ENOUGH).collect();
+            assert!(slow.is_empty(), "time outgrows length:\n{}", slow.join("\n"));
+        })+
+    };
+}
+
+parts! {
+    every_language_reads_its_marks_in_time_that_follows_length_1 0,
+    every_language_reads_its_marks_in_time_that_follows_length_2 1,
+    every_language_reads_its_marks_in_time_that_follows_length_3 2,
+    every_language_reads_its_marks_in_time_that_follows_length_4 3,
+    every_language_reads_its_marks_in_time_that_follows_length_5 4,
+    every_language_reads_its_marks_in_time_that_follows_length_6 5,
+    every_language_reads_its_marks_in_time_that_follows_length_7 6,
+    every_language_reads_its_marks_in_time_that_follows_length_8 7,
 }
