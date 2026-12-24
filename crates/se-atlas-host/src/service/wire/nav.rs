@@ -318,7 +318,7 @@ pub(crate) fn impact(
         || found.incomplete.any()
         || found.unfollowed.is_some()
         || linked.limited
-        || building(index)
+        || building(&index)
         || pending;
     let mut value = Impact {
         dependents,
