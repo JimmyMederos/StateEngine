@@ -289,3 +289,26 @@ fn who_imports_a_file_comes_before_who_takes_it_on() -> TestResult {
     assert_eq!(lines(&found, true), ["z/all.ts:1"]);
     Ok(())
 }
+
+/// Files the index links to while it is being built are not there yet.
+#[test]
+fn a_file_the_index_does_not_hold_yet_is_unread_and_no_error() -> TestResult {
+    let files = [
+        ("a.ts", "export function go() {}\n"),
+        ("b.ts", "import { go } from './a'\ngo()\n"),
+        (
+            "c.ts",
+            "import { stay } from './d'\nimport { go } from './a'\ngo()\n",
+        ),
+        ("d.ts", "export function stay() {}\n"),
+    ];
+    let repo = TestRepo::build("not-yet", &files)?;
+    let gone = "DELETE FROM files WHERE path = 'c.ts'";
+    repo.store.connection().execute(gone, [])?;
+    let request = refs_request(Target::Auto("a.ts:1".into()));
+    let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
+        return Err("go must resolve".into());
+    };
+    assert_eq!(lines(&found, true), ["b.ts:1", "b.ts:2"]);
+    Ok(())
+}

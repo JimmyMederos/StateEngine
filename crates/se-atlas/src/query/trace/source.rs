@@ -17,6 +17,7 @@ use crate::index::{
     store::ReadSnapshot,
 };
 use crate::{query::threads::in_order, search::Budget};
+use rusqlite::OptionalExtension;
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 /// Files one trace reads at most.
@@ -545,8 +546,11 @@ impl<'a> Sources<'a> {
                         hash: row.get(1)?,
                         flags: row.get(2)?,
                     })
-                })?;
-            wanted.push(row);
+                })
+                .optional()?;
+            // An index being built links to files it does not hold yet.
+            self.reads.unread += usize::from(row.is_none());
+            wanted.extend(row);
         }
         let texts = read_all(self.root, &wanted, used, self.budget);
         let mut unused = HashMap::new();

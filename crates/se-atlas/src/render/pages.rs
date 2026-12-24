@@ -268,6 +268,10 @@ fn target_reach(answer: &Answer<Read<Impact>>, value: &Impact) -> String {
             );
         }
     }
+    if value.dependents.is_empty() && !unfollowed(&answer.index) {
+        // A name can stand where neither an import nor a call leads.
+        output.push_str("dependents: none by import or call; refs lists every line that says it\n");
+    }
     if !value.tests.is_empty() {
         output.push_str("possible tests:\n");
         for dependent in &value.tests {
