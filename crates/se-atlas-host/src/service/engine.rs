@@ -353,9 +353,14 @@ impl<'a> Engine<'a> {
         let d = discovery.map_or_else(|| self.discover_watched(false), Ok)?;
         let listing = Listing::of(&d);
         set_phase(self.shared, cold(listing.files));
+        let turn = pace::worktree_turn(self.shared);
+        if self.shared.stopping() {
+            return Ok(());
+        }
         let report =
             self.store
                 .cold_build_with_discovery(&self.source, &BuildOptions::default(), d)?;
+        drop(turn);
         self.resolver = self.indexed_resolver()?;
         self.failed.clear();
         self.unnamed_failed = report.read_failed as u64;
