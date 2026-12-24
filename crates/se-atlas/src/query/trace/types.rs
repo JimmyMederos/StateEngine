@@ -4,7 +4,7 @@
 //! counts. Anything else is unknown, and the caller treats it as such.
 use super::{
     bindings::Binding,
-    defs::{Def, cut_short, returned, script},
+    defs::{Def, cut_short, only, returned, script},
     imports::Bound,
     patterns::{MAX_ARMS, attributed, matched, opener},
     resolve::{Code, last_name, nested},
@@ -44,6 +44,12 @@ pub(super) enum Receiver {
 pub(super) struct TypeName {
     pub name: String,
     pub file: i64,
+}
+
+impl Receiver {
+    fn of(name: String, file: i64) -> Self {
+        Self::Type(TypeName { name, file })
+    }
 }
 
 /// Bytes of a function looked through for its generic parameters.
@@ -91,10 +97,7 @@ impl Code<'_> {
         };
         if name == "Self" {
             return Ok(match self.owner_at(source, at)? {
-                Some(owner) => Receiver::Type(TypeName {
-                    name: owner.name.clone(),
-                    file: owner.file,
-                }),
+                Some(owner) => Receiver::of(owner.name.clone(), owner.file),
                 None => Receiver::Unknown,
             });
         }
@@ -114,18 +117,12 @@ impl Code<'_> {
         for bound in imported.iter() {
             match bound {
                 Bound::Name { file, name } => {
-                    return Ok(Receiver::Type(TypeName {
-                        name: name.clone(),
-                        file: *file,
-                    }));
+                    return Ok(Receiver::of(name.clone(), *file));
                 }
                 Bound::Default { file } => {
                     let found = self.passed_on(*file, "default")?;
                     if let Some(def) = found.first() {
-                        return Ok(Receiver::Type(TypeName {
-                            name: def.name.clone(),
-                            file: def.file,
-                        }));
+                        return Ok(Receiver::of(def.name.clone(), def.file));
                     }
                 }
                 Bound::Outside => return Ok(outside(&name)),
@@ -141,10 +138,7 @@ impl Code<'_> {
             let namespace =
                 script(source.grammar) && self.namespace(written.file, &name)?.is_some();
             return Ok(match namespace {
-                true => Receiver::Type(TypeName {
-                    name,
-                    file: written.file,
-                }),
+                true => Receiver::of(name, written.file),
                 false => outside(&name),
             });
         };
@@ -159,10 +153,7 @@ impl Code<'_> {
             };
             return self.named_type(source, at, written, fuel - 1);
         }
-        Ok(Receiver::Type(TypeName {
-            name,
-            file: written.file,
-        }))
+        Ok(Receiver::of(name, written.file))
     }
 
     /// Whether the crate, package or module before the type in `path` is one
@@ -286,10 +277,7 @@ impl Code<'_> {
             // A parenthesised expression, perhaps with a cast in it.
             let inner = text.get(open + 1..close).unwrap_or("");
             if let Some(at) = top_level(inner, " as ") {
-                return Ok(Value::Written(Written {
-                    text: inner[at + 4..].to_owned(),
-                    file: source.id,
-                }));
+                return Ok(Value::of(&inner[at + 4..], source.id));
             }
             return self.value(source, close, fuel);
         }
@@ -298,7 +286,7 @@ impl Code<'_> {
             .get(..before)
             .is_some_and(|head| head.ends_with('.') && !head.ends_with(".."));
         if !member && script(source.grammar) && matches!(name, "require" | "import") {
-            return self.loaded(source, open + 1, close);
+            return self.loaded(source.id, source.written(open + 1, close));
         }
         if member && listed(SAME, name) {
             return self.value(source, before - 1, fuel);
@@ -370,10 +358,9 @@ impl Code<'_> {
         {
             return Ok(match self.value(source, close, fuel)? {
                 // `Arc::clone(&held)` gives what it is given.
-                Value::Written(held) if name == "new" => Value::Written(Written {
-                    text: format!("{wrapper}<{}>", held.text),
-                    file: held.file,
-                }),
+                Value::Written(held) if name == "new" => {
+                    Value::of(format!("{wrapper}<{}>", held.text), held.file)
+                }
                 other => other,
             });
         }
@@ -381,12 +368,7 @@ impl Code<'_> {
             How::New => Some(name),
             _ => last.filter(|last| last.starts_with(|c: char| c.is_uppercase())),
         };
-        Ok(written.map_or(Value::Unknown, |name| {
-            Value::Written(Written {
-                text: name.to_owned(),
-                file: source.id,
-            })
-        }))
+        Ok(written.map_or(Value::Unknown, |name| Value::of(name, source.id)))
     }
 
     /// `given` with the callee's own generic parameter replaced by what the
@@ -424,10 +406,10 @@ impl Code<'_> {
                 let Value::Written(found) = value else {
                     return Ok(value);
                 };
-                return Ok(Value::Written(Written {
-                    text: replace_word(&written.text, &generic, plain(&found.text)),
-                    file: found.file,
-                }));
+                return Ok(Value::of(
+                    replace_word(&written.text, &generic, plain(&found.text)),
+                    found.file,
+                ));
             }
             end += 1;
         }
@@ -436,14 +418,8 @@ impl Code<'_> {
 
     /// The type `def` gives when it is called.
     fn returned_by(&mut self, def: &Rc<Def>) -> Result<Value> {
-        let written = |text: &str| {
-            Value::Written(Written {
-                text: text.to_owned(),
-                file: def.file,
-            })
-        };
         if def.is_type() {
-            return Ok(written(&def.name));
+            return Ok(Value::of(def.name.as_str(), def.file));
         }
         if !def.function() {
             return Ok(Value::Unknown);
@@ -462,8 +438,8 @@ impl Code<'_> {
             return Ok(Value::Unknown);
         };
         Ok(match (&def.owner, mentions_self(text)) {
-            (Some(owner), true) => written(&text.replace("Self", &owner.name)),
-            _ => written(text),
+            (Some(owner), true) => Value::of(text.replace("Self", &owner.name), def.file),
+            _ => Value::of(text, def.file),
         })
     }
 
@@ -492,20 +468,14 @@ impl Code<'_> {
             let path = super::site::qualifiers(text, start);
             let owner = path.last().copied().unwrap_or("");
             return Ok(if owner.starts_with(|c: char| c.is_uppercase()) {
-                Value::Written(Written {
-                    text: owner.to_owned(),
-                    file: source.id,
-                })
+                Value::of(owner, source.id)
             } else {
                 self.constant(source.id, name)?
             });
         }
         if matches!(name, "self" | "this" | "cls") {
             return Ok(match self.owner_at(source, start)? {
-                Some(owner) => Value::Written(Written {
-                    text: owner.name.clone(),
-                    file: source.id,
-                }),
+                Some(owner) => Value::of(owner.name.clone(), source.id),
                 None => Value::Unknown,
             });
         }
@@ -518,23 +488,20 @@ impl Code<'_> {
         if source.grammar == Grammar::Rust
             && let Some((from, to)) = attributed(text, start, name)
         {
-            return Ok(Value::Written(Written {
-                text: text.get(from..to).unwrap_or("").to_owned(),
-                file: source.id,
-            }));
+            return Ok(Value::of(text.get(from..to).unwrap_or(""), source.id));
         }
         self.imported_value(source, start, name)
     }
 
-    /// The module whose name stands in quotes between `from` and `to`:
-    /// `require('./name')` or `import('./name')`.
-    fn loaded(&mut self, source: &Rc<Source>, from: usize, to: usize) -> Result<Value> {
-        let quoted = source.written(from, to).trim();
+    /// The module `quoted` names in `file`: `require('./name')` or
+    /// `import('./name')`.
+    fn loaded(&mut self, file: i64, quoted: &str) -> Result<Value> {
+        let quoted = quoted.trim();
         let spelling = quoted.trim_matches(['\'', '"', '`']);
         if spelling.len() + 2 != quoted.len() {
             return Ok(Value::Unknown);
         }
-        let imports = self.imports_of(source.id)?;
+        let imports = self.imports_of(file)?;
         Ok(
             match imports.and_then(|imports| imports.reached(spelling)) {
                 Some(Some(file)) => Value::Module(file),
@@ -547,10 +514,7 @@ impl Code<'_> {
     fn bound_value(&mut self, source: &Rc<Source>, binding: &Binding, fuel: u8) -> Result<Value> {
         let text = source.masked();
         Ok(match *binding {
-            Binding::Typed(start, end) => Value::Written(Written {
-                text: text.get(start..end).unwrap_or("").to_owned(),
-                file: source.id,
-            }),
+            Binding::Typed(start, end) => Value::of(text.get(start..end).unwrap_or(""), source.id),
             Binding::Assigned(end) => self.value(source, end, fuel)?,
             Binding::Held(end) => content(self.value(source, end, fuel)?),
             Binding::Part(index, end) => match self.value(source, end, fuel)? {
@@ -565,28 +529,21 @@ impl Code<'_> {
 
     /// A name no function binds: an import, a class, or a file's constant.
     fn imported_value(&mut self, source: &Rc<Source>, at: usize, name: &str) -> Result<Value> {
-        let as_type = |name: &str, file| {
-            Value::Written(Written {
-                text: name.to_owned(),
-                file,
-            })
-        };
         let named = self.defs.named(name)?;
-        let here = |def: &&Rc<Def>| def.file == source.id && def.owner.is_none();
-        let mut here: Vec<Rc<Def>> = named.iter().filter(here).cloned().collect();
+        let mut here = only(&named, |def| def.file == source.id && def.owner.is_none());
         if script(source.grammar) {
             // A constant of another block is not this one.
             here.retain(|def| def.is_type() || !nested(source, at, &[Rc::clone(def)]).0.is_empty());
         }
         if let Some(def) = here.first() {
             return if def.is_type() {
-                Ok(as_type(name, source.id))
+                Ok(Value::of(name, source.id))
             } else {
                 self.constant(source.id, name)
             };
         }
         if source.has_inline(name) {
-            return Ok(as_type(name, source.id));
+            return Ok(Value::of(name, source.id));
         }
         for bound in self.bound(source.id, name)?.iter() {
             let (file, real) = match bound {
@@ -603,12 +560,12 @@ impl Code<'_> {
             if script(source.grammar)
                 && let Some(home) = self.namespace(file, real)?
             {
-                return Ok(as_type(real, home));
+                return Ok(Value::of(real, home));
             }
             let found = self.passed_on(file, real)?;
             if let Some(def) = found.first() {
                 return if def.is_type() {
-                    Ok(as_type(&def.name, def.file))
+                    Ok(Value::of(def.name.as_str(), def.file))
                 } else {
                     self.constant(def.file, &def.name)
                 };
@@ -629,40 +586,21 @@ impl Code<'_> {
         let Some(def) = outer.or_else(|| here.next()) else {
             return Ok(Value::Unknown);
         };
-        let written = |text: &str| {
-            Value::Written(Written {
-                text: text.to_owned(),
-                file,
-            })
-        };
         let after = def
             .sig
             .split_once(name)
             .map_or("", |(_, after)| after.trim_start());
         if let Some(text) = after.strip_prefix(':') {
             let end = top_level(text, "=").unwrap_or(text.len());
-            return Ok(written(&text[..end]));
+            return Ok(Value::of(&text[..end], file));
         }
         let value = after.strip_prefix('=').unwrap_or("").trim_start();
         let loads = value.strip_prefix("await ").unwrap_or(value).trim_start();
         if script(def.grammar)
-            && let Some((_, quoted)) = loads.split_once('(')
-            && matches!(loads.split('(').next(), Some("require" | "import"))
-            && let Some(quote) = quoted.chars().next()
-            && let Some((spelling, rest)) = quoted.get(1..).and_then(|rest| rest.split_once(quote))
-            && rest
-                .trim_start_matches(')')
-                .trim_matches([';', ' '])
-                .is_empty()
+            && let Some(("require" | "import", rest)) = loads.split_once('(')
+            && let Some(quoted) = rest.trim_end_matches([';', ' ']).strip_suffix(')')
         {
-            let imports = self.imports_of(file)?;
-            return Ok(
-                match imports.and_then(|imports| imports.reached(spelling)) {
-                    Some(Some(file)) => Value::Module(file),
-                    Some(None) => Value::Outside,
-                    None => Value::Unknown,
-                },
-            );
+            return self.loaded(file, quoted);
         }
         let made = value.strip_prefix("new ").unwrap_or(value);
         let made_type = made.get(..word_end(made, 0)).unwrap_or("");
@@ -670,7 +608,7 @@ impl Code<'_> {
             || (def.grammar == Grammar::Python
                 && made_type.starts_with(|c: char| c.is_uppercase()));
         Ok(if constructed && !made_type.is_empty() {
-            written(made_type)
+            Value::of(made_type, file)
         } else {
             Value::Unknown
         })
@@ -728,10 +666,7 @@ fn part_of(whole: &Written, index: usize) -> Value {
         .and_then(|rest| rest.strip_suffix([')', ']']));
     let parts = pieces(list.unwrap_or(text));
     match parts.get(index) {
-        Some(part) if parts.len() > 1 => Value::Written(Written {
-            text: part.trim().to_owned(),
-            file: whole.file,
-        }),
+        Some(part) if parts.len() > 1 => Value::of(part.trim(), whole.file),
         _ => Value::Unknown,
     }
 }
@@ -772,10 +707,7 @@ fn literal(source: &Source, close: usize) -> Value {
     }
     let (name, _) = word_before(text, end);
     if name.starts_with(|c: char| c.is_uppercase()) && !script(source.grammar) {
-        return Value::Written(Written {
-            text: name.to_owned(),
-            file: source.id,
-        });
+        return Value::of(name, source.id);
     }
     Value::Unknown
 }

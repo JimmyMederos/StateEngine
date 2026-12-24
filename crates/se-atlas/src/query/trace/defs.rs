@@ -219,6 +219,11 @@ impl Def {
     }
 }
 
+/// The declarations of `defs` that `keep` accepts.
+pub(super) fn only(defs: &[Rc<Def>], keep: impl Fn(&Def) -> bool) -> Vec<Rc<Def>> {
+    defs.iter().filter(|def| keep(def)).cloned().collect()
+}
+
 /// Languages that tell functions of one name apart by what they take.
 pub(super) fn overloaded(grammar: Grammar) -> bool {
     matches!(
@@ -385,35 +390,28 @@ impl<'a> Defs<'a> {
     /// The declarations nested directly in `parent`, and in every other block
     /// that adds to the same type.
     pub fn members(&mut self, of: &Def) -> Result<Vec<Rc<Def>>> {
-        let sql = format!(
-            "{COLUMNS} WHERE (s.parent=?1 OR s.parent IN (
+        let sql = "(s.parent=?1 OR s.parent IN (
                SELECT o.id FROM sym o WHERE o.name=(SELECT name FROM sym WHERE id=?1) AND o.kind=?2))
-               AND COALESCE(s.accuracy, 0) < 16
-             ORDER BY f.path, s.line, s.id"
-        );
-        let mut select = self.snapshot.connection().prepare_cached(&sql)?;
-        let rows = select.query_map([of.id, SymbolKind::Impl.code()], def_row)?;
-        let found: Vec<Def> = rows.collect::<rusqlite::Result<_>>()?;
-        Ok(found
-            .into_iter()
-            .filter(|def| def.function() && def.grammar == of.grammar)
-            .map(|def| self.keep(def))
-            .collect())
+             AND COALESCE(s.accuracy, 0) < 16 ORDER BY f.path, s.line, s.id";
+        let mut found = self.select(sql, [of.id, SymbolKind::Impl.code()])?;
+        found.retain(|def| def.function() && def.grammar == of.grammar);
+        Ok(found)
     }
 
     /// What in a file runs code, in order.
     pub fn code_of(&mut self, file: i64) -> Result<Vec<Rc<Def>>> {
-        let sql = format!(
-            "{COLUMNS} WHERE s.file=?1 AND COALESCE(s.accuracy, 0) < 16 ORDER BY s.line, s.id"
-        );
+        let sql = "s.file=?1 AND COALESCE(s.accuracy, 0) < 16 ORDER BY s.line, s.id";
+        let mut found = self.select(sql, [file])?;
+        found.retain(|def| def.runs_code());
+        Ok(found)
+    }
+
+    fn select(&mut self, wanted: &str, given: impl rusqlite::Params) -> Result<Vec<Rc<Def>>> {
+        let sql = format!("{COLUMNS} WHERE {wanted}");
         let mut select = self.snapshot.connection().prepare_cached(&sql)?;
-        let rows = select.query_map([file], def_row)?;
+        let rows = select.query_map(given, def_row)?;
         let found: Vec<Def> = rows.collect::<rusqlite::Result<_>>()?;
-        Ok(found
-            .into_iter()
-            .filter(Def::runs_code)
-            .map(|def| self.keep(def))
-            .collect())
+        Ok(found.into_iter().map(|def| self.keep(def)).collect())
     }
 
     pub fn file_at(&self, path: &str) -> Result<Option<i64>> {

@@ -3,7 +3,7 @@
 //! method it is.
 use super::{
     common::standard,
-    defs::{Def, Owner},
+    defs::{Def, Owner, only},
     resolve::{Code, MAX_PASSES, Reached, last_name, package_of},
     site::{How, Site},
     source::Source,
@@ -73,11 +73,9 @@ impl Code<'_> {
         // An import may have renamed it.
         let renamed = types.first().filter(|def| !def.folded());
         let real = renamed.map_or(owner, |def| def.name.as_str());
-        let own: Vec<Rc<Def>> = named
-            .iter()
-            .filter(|def| def.owner.as_ref().is_some_and(|o| o.name == real))
-            .cloned()
-            .collect();
+        let own = only(&named, |def| {
+            def.owner.as_ref().is_some_and(|o| o.name == real)
+        });
         if !own.is_empty() {
             let places: HashSet<i64> = own.iter().map(|def| def.file).collect();
             if places.len() == 1 || homes.is_empty() {
@@ -117,11 +115,10 @@ impl Code<'_> {
         if let Some(asked) = interface.filter(|def| def.grammar == Grammar::Go) {
             // Whatever has such a method satisfies it, and names it nowhere.
             let path = Rc::clone(&asked.path);
-            let methods = named.iter().filter(|def| {
+            return Ok(Reached::possible(only(&named, |def| {
                 let told = !def.in_test_file || def.path == path;
                 def.owner.is_some() && def.grammar == Grammar::Go && told
-            });
-            return Ok(Reached::possible(methods.cloned().collect()));
+            })));
         }
         // A generic parameter named by its bound, or a type of another crate.
         self.provided(real, name)
@@ -141,11 +138,7 @@ impl Code<'_> {
             }
             let named = self.defs.named(name)?;
             for home in self.base_types(of, &base)? {
-                let own: Vec<Rc<Def>> = named
-                    .iter()
-                    .filter(|def| def.parent == Some(home.id))
-                    .cloned()
-                    .collect();
+                let own = only(&named, |def| def.parent == Some(home.id));
                 if !own.is_empty() {
                     return Ok(Reached::settled(own));
                 }
@@ -177,12 +170,9 @@ impl Code<'_> {
     fn provided(&mut self, owner: &str, name: &str) -> Result<Reached> {
         let traits = self.traits_of(owner)?;
         let named = self.defs.named(name)?;
-        let own = named.iter().filter(|def| {
-            def.owner
-                .as_ref()
-                .is_some_and(|o| o.kind == SymbolKind::Interface && traits.contains(&o.name))
-        });
-        Ok(Reached::settled(own.cloned().collect()))
+        let gives = |o: &Owner| o.kind == SymbolKind::Interface && traits.contains(&o.name);
+        let own = only(&named, |def| def.owner.as_ref().is_some_and(gives));
+        Ok(Reached::settled(own))
     }
 
     /// The traits a Rust type implements or a trait builds on.
@@ -242,28 +232,22 @@ impl Code<'_> {
 
     fn likely(&mut self, source: &Source, name: &str, count: Option<usize>) -> Result<Reached> {
         let named = self.defs.named(name)?;
-        let defs: Vec<Rc<Def>> = named
-            .iter()
-            .filter(|def| def.owner.is_some() && same_family(&def.path, &source.path))
-            .filter(|def| !def.associated())
-            .filter(|def| count.is_none_or(|count| def.accepts(count, false)))
-            .cloned()
-            .collect();
+        let far = only(&named, |def| {
+            def.owner.is_some()
+                && same_family(&def.path, &source.path)
+                && !def.associated()
+                && count.is_none_or(|count| def.accepts(count, false))
+        });
         let near = self.packages_used(source)?;
-        let far = defs.clone();
-        let defs: Vec<Rc<Def>> = defs
-            .into_iter()
-            .filter(|def| {
-                let home = package_of(&def.path);
-                let own = home == package_of(&source.path);
-                let tests = !def.in_test_file || (own && source.test);
-                def.file == source.id || (tests && (own || near.contains(home)))
-            })
-            .collect();
-        if standard(source.grammar, name) {
+        let defs = only(&far, |def| {
+            let home = package_of(&def.path);
+            let own = home == package_of(&source.path);
+            let tests = !def.in_test_file || (own && source.test);
+            def.file == source.id || (tests && (own || near.contains(home)))
+        });
+        if standard(name) {
             // Only a type of the same file is likelier than a standard one.
-            let here = |def: &&Rc<Def>| def.file == source.id;
-            let near: Vec<Rc<Def>> = defs.iter().filter(here).cloned().collect();
+            let near = only(&defs, |def| def.file == source.id);
             return Ok(match near.is_empty() {
                 true => Reached {
                     guess: true,

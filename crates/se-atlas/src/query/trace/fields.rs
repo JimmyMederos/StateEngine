@@ -8,7 +8,7 @@ use super::{
     source::Source,
     text::{byte_at, byte_before, close_of, ident_byte, pieces, skip_ws, word_before},
     types::Receiver,
-    written::{Value, Written},
+    written::Value,
 };
 use crate::index::{Result, extract::find_word};
 use std::rc::Rc;
@@ -28,10 +28,7 @@ impl Code<'_> {
                 let found = self.passed_on(file, name)?;
                 if let Some(def) = found.first() {
                     return if def.is_type() {
-                        Ok(Value::Written(Written {
-                            text: def.name.clone(),
-                            file: def.file,
-                        }))
+                        Ok(Value::of(def.name.clone(), def.file))
                     } else {
                         self.constant(def.file, &def.name)
                     };
@@ -73,12 +70,9 @@ impl Code<'_> {
         let text = source.masked();
         let body = text.get(start..end).unwrap_or("");
         if let Ok(place) = name.parse::<usize>() {
-            return Ok(unnamed_field(body, &owner.name, place).map(|text| {
-                Value::Written(Written {
-                    text: text.to_owned(),
-                    file: source.id,
-                })
-            }));
+            return Ok(
+                unnamed_field(body, &owner.name, place).map(|text| Value::of(text, source.id))
+            );
         }
         let key = (owner.id, name.to_owned());
         let given = match self.fields.get(&key) {
@@ -90,10 +84,9 @@ impl Code<'_> {
             }
         };
         match given {
-            Some(Given::Typed(from, to)) => Ok(Some(Value::Written(Written {
-                text: text.get(from..to).unwrap_or("").to_owned(),
-                file: source.id,
-            }))),
+            Some(Given::Typed(from, to)) => {
+                Ok(Some(Value::of(text.get(from..to).unwrap_or(""), source.id)))
+            }
             Some(Given::Assigned(end)) => {
                 Ok(Some(self.value(&source, end, fuel.saturating_sub(1))?))
             }

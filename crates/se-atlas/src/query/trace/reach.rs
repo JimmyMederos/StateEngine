@@ -1,7 +1,7 @@
 //! What a name means across files: the types in reach of a file, and the
 //! declarations a file offers under a name, its own or passed on from others.
 use super::{
-    defs::{Def, opening},
+    defs::{Def, only, opening},
     imports::Bound,
     resolve::{Code, MAX_PASSES, Reached, package_of},
     text::{byte_at, close_of},
@@ -19,7 +19,7 @@ impl Code<'_> {
     /// The type declarations `name` can mean in `file`.
     pub(super) fn types_named(&mut self, name: &str, file: i64) -> Result<Vec<Rc<Def>>> {
         let named = self.defs.named(name)?;
-        let types: Vec<Rc<Def>> = named.iter().filter(|def| def.is_type()).cloned().collect();
+        let types = only(&named, Def::is_type);
         // These languages use no name they did not import.
         let imports_all = {
             let grammar = Grammar::detect(&self.defs.path(file)?).base();
@@ -28,9 +28,9 @@ impl Code<'_> {
         if types.len() == 1 && !imports_all {
             return Ok(types);
         }
-        let here = |def: &&Rc<Def>| def.file == file;
-        if types.iter().any(|def| here(&def)) {
-            return Ok(types.iter().filter(here).cloned().collect());
+        let here = only(&types, |def| def.file == file);
+        if !here.is_empty() {
+            return Ok(here);
         }
         let bound = self.bound(file, name)?;
         let mut found = self.follow(&bound)?;
@@ -45,11 +45,7 @@ impl Code<'_> {
             return Ok(Vec::new());
         }
         let path = self.defs.path(file)?;
-        let near: Vec<Rc<Def>> = types
-            .iter()
-            .filter(|def| package_of(&def.path) == package_of(&path))
-            .cloned()
-            .collect();
+        let near = only(&types, |def| package_of(&def.path) == package_of(&path));
         Ok(if near.is_empty() { types } else { near })
     }
 
@@ -61,7 +57,7 @@ impl Code<'_> {
                 Bound::Default { file } => self.passed_on(*file, "default")?,
                 Bound::Module { .. } | Bound::Outside => continue,
             };
-            out.extend(found.iter().cloned());
+            out.extend_from_slice(&found);
         }
         Ok(out)
     }
@@ -139,7 +135,7 @@ impl Code<'_> {
             self.defaults_of(file)?
         } else {
             let named = self.defs.named(name)?;
-            let declared = named.iter().filter(|def| {
+            only(&named, |def| {
                 let same_package = grammar == Grammar::Go && dir_of(&def.path) == dir_of(&path);
                 // `export default function name` offers no `name`.
                 let by_default = super::defs::script(grammar) && def.exported == 2;
@@ -147,15 +143,10 @@ impl Code<'_> {
                     && (def.file == file || same_package)
                     && (inside || !def.keeps_private())
                     && !by_default
-            });
-            declared.cloned().collect()
+            })
         };
         if !own.is_empty() {
-            let outer: Vec<Rc<Def>> = own
-                .iter()
-                .filter(|def| def.scope.is_none())
-                .cloned()
-                .collect();
+            let outer = only(&own, |def| def.scope.is_none());
             return Ok(if outer.is_empty() { own } else { outer });
         }
         if left == 0 {
@@ -175,11 +166,8 @@ impl Code<'_> {
                 Bound::Default { file } => (*file, "default"),
                 Bound::Module { .. } | Bound::Outside => continue,
             };
-            out.extend(
-                self.passed_within(from, name, left - 1, true)?
-                    .iter()
-                    .cloned(),
-            );
+            let found = self.passed_within(from, name, left - 1, true)?;
+            out.extend_from_slice(&found);
         }
         if name == "default" || !out.is_empty() {
             return Ok(out);
@@ -188,13 +176,9 @@ impl Code<'_> {
             return self.globbed(file, name, left, inside);
         }
         for &from in &imports.export_globs {
-            out.extend(
-                self.passed_within(from, name, left - 1, true)?
-                    .iter()
-                    .cloned(),
-            );
-            if !out.is_empty() {
-                break;
+            let found = self.passed_within(from, name, left - 1, true)?;
+            if !found.is_empty() {
+                return Ok(found.to_vec());
             }
         }
         Ok(out)

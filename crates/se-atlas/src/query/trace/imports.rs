@@ -28,6 +28,13 @@ pub(super) enum Bound {
     Outside,
 }
 
+impl Bound {
+    fn named(file: i64, name: &str) -> Self {
+        let name = name.to_owned();
+        Self::Name { file, name }
+    }
+}
+
 /// Rust's `use path::*`.
 #[derive(Debug)]
 pub(super) struct GlobUse {
@@ -144,6 +151,10 @@ impl Imports {
         }
     }
 
+    fn pass_on(&mut self, name: &str, bound: Bound) {
+        self.exports.entry(name.to_owned()).or_default().push(bound);
+    }
+
     /// Rust paths are kept as written; [`super::modules`] follows them when
     /// a name is looked up.
     fn rust(&mut self, source: &Source, edges: &[Edge]) {
@@ -222,19 +233,16 @@ impl Imports {
                 let package = self.module(module);
                 let bound = match (self.module(&format!("{module}{name}")), package) {
                     (Some(file), _) => Bound::Module { file },
-                    (None, Some(file)) => Bound::Name {
-                        file,
-                        name: name.to_owned(),
-                    },
+                    (None, Some(file)) => Bound::named(file, name),
                     (None, None) => Bound::Outside,
                 };
                 self.bind(local, bound);
             } else {
-                let name = name.to_owned();
-                let bound = self
-                    .module(module)
-                    .map_or(Bound::Outside, |file| Bound::Name { file, name });
-                self.bind(local, bound);
+                let home = self.module(module);
+                self.bind(
+                    local,
+                    home.map_or(Bound::Outside, |file| Bound::named(file, name)),
+                );
             }
         }
     }
@@ -248,11 +256,7 @@ impl Imports {
             let list = list.and_then(|list| list.strip_prefix('{')).unwrap_or("");
             for item in pieces(list) {
                 if let (name, Some(other)) = renamed(item) {
-                    let known = self.exports.entry(other.to_owned()).or_default();
-                    known.push(Bound::Name {
-                        file: source.id,
-                        name: name.to_owned(),
-                    });
+                    self.pass_on(other, Bound::named(source.id, name));
                 }
             }
         }
@@ -262,10 +266,7 @@ impl Imports {
             let named = |name: &str| {
                 edge.file.map_or(Bound::Outside, |file| match name {
                     "default" => Bound::Default { file },
-                    _ => Bound::Name {
-                        file,
-                        name: name.to_owned(),
-                    },
+                    _ => Bound::named(file, name),
                 })
             };
             for (name, local) in &spec.import_aliases {
@@ -281,12 +282,10 @@ impl Imports {
                 self.globs.extend(edge.file);
             }
             for (name, exported) in &spec.bindings {
-                let known = self.exports.entry(exported.clone()).or_default();
-                known.push(named(name));
+                self.pass_on(exported, named(name));
             }
             for namespace in &spec.namespaces {
-                let known = self.exports.entry(namespace.clone()).or_default();
-                known.push(bound(|file| Bound::Module { file }));
+                self.pass_on(namespace, bound(|file| Bound::Module { file }));
             }
             if spec.wildcard {
                 self.export_globs.extend(edge.file);
@@ -313,8 +312,7 @@ impl Imports {
                 self.bind(local, Bound::Module { file });
             }
             self.bind(&last, Bound::Module { file });
-            let name = last.clone();
-            self.bind(&last, Bound::Name { file, name });
+            self.bind(&last, Bound::named(file, &last));
         }
     }
 }

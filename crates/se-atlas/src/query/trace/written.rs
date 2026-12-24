@@ -22,6 +22,14 @@ pub(super) enum Value {
     Unknown,
 }
 
+impl Value {
+    /// A value of the type `text` says, as `file` spells it.
+    pub fn of(text: impl Into<String>, file: i64) -> Self {
+        let text = text.into();
+        Self::Written(Written { text, file })
+    }
+}
+
 /// Wrappers whose methods are, for this purpose, their content's.
 const SEE_THROUGH: &str = "Box Arc Rc Pin Ref RefMut MutexGuard RwLockReadGuard RwLockWriteGuard \
     ManuallyDrop Cow Weak State Readonly Partial Required NonNullable Awaited Optional Annotated \
@@ -67,10 +75,7 @@ pub(super) fn content(value: Value) -> Value {
             let list = &text[name_end + 1..text.rfind('>').unwrap_or(text.len()).max(name_end + 1)];
             let held = pieces(list).last().map(|piece| (*piece).to_owned());
             return match held {
-                Some(text) => content(Value::Written(Written {
-                    text,
-                    file: written.file,
-                })),
+                Some(text) => content(Value::of(text, written.file)),
                 None => Value::Unknown,
             };
         }
@@ -81,10 +86,7 @@ pub(super) fn content(value: Value) -> Value {
         _ => None,
     };
     match inner {
-        Some(text) if !text.is_empty() => Value::Written(Written {
-            text,
-            file: written.file,
-        }),
+        Some(text) if !text.is_empty() => Value::of(text, written.file),
         // An alias that names what it holds elsewhere.
         _ if matches!(name, "Result" | "Option") => Value::Unknown,
         // Something that already is its content.

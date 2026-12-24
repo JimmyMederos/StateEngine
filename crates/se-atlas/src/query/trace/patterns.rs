@@ -9,7 +9,7 @@ use super::{
         byte_at, byte_before, close_of, ident_byte, pieces, skip_ws, trim_back, word_before,
         word_end,
     },
-    written::{Value, Written},
+    written::Value,
 };
 use crate::index::{Result, extract::Grammar};
 use std::rc::Rc;
@@ -191,10 +191,7 @@ impl Code<'_> {
             let (from, to) = home.range(def.line, def.end_line);
             let body = home.masked().get(from..to).unwrap_or("");
             if let Some((from, to)) = payload(body, last, field, place) {
-                return Ok(Value::Written(Written {
-                    text: body.get(from..to).unwrap_or("").to_owned(),
-                    file: def.file,
-                }));
+                return Ok(Value::of(body.get(from..to).unwrap_or(""), def.file));
             }
         }
         Ok(Value::Unknown)

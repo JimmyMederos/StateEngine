@@ -7,7 +7,7 @@
 //! method of that name as a possibility, and one name with several equal
 //! candidates stays several: nothing is picked by guess.
 use super::{
-    defs::{Def, Defs, overloaded},
+    defs::{Def, Defs, only, overloaded},
     fields::Given,
     imports::{Bound, Imports},
     locals::Local,
@@ -93,11 +93,9 @@ impl Reached {
         if !many && !overloads {
             return;
         }
-        let exact = |def: &&Rc<Def>| overloads && def.takes_exactly(count);
-        let mut fitting: Vec<_> = self.defs.iter().filter(exact).cloned().collect();
+        let mut fitting = only(&self.defs, |def| overloads && def.takes_exactly(count));
         if fitting.is_empty() {
-            let accepts = |def: &&Rc<Def>| def.accepts(count, through_path);
-            fitting = self.defs.iter().filter(accepts).cloned().collect();
+            fitting = only(&self.defs, |def| def.accepts(count, through_path));
         }
         if fitting.is_empty() {
             // An overload the index does not hold, or a count misread.
@@ -251,10 +249,9 @@ impl<'a> Code<'a> {
             return Ok(Reached::none());
         };
         let named = self.defs.named(name)?;
-        let own = named
-            .iter()
-            .filter(|def| def.file == home && def.scope.as_deref() == Some(owner));
-        Ok(Reached::settled(own.cloned().collect()))
+        Ok(Reached::settled(only(&named, |def| {
+            def.file == home && def.scope.as_deref() == Some(owner)
+        })))
     }
 
     pub fn imports_of(&mut self, file: i64) -> Result<Option<Rc<Imports>>> {
@@ -272,19 +269,16 @@ impl<'a> Code<'a> {
     fn bare(&mut self, source: &Rc<Source>, site: &Site, name: &str) -> Result<Reached> {
         let named = self.defs.named(name)?;
         if site.how == How::Macro {
-            let macros = named.iter().filter(|def| def.kind == SymbolKind::Macro);
-            return Ok(self.nearest(&source.path, macros.cloned().collect()));
+            let macros = only(&named, |def| def.kind == SymbolKind::Macro);
+            return Ok(self.nearest(&source.path, macros));
         }
         if site.how.is_value() && self.is_bound_at(source, site.at, name) {
             return Ok(Reached::none());
         }
         let line = source.line_of(site.at);
-        let here: Vec<Rc<Def>> = named
-            .iter()
-            .filter(|def| def.file == source.id && def.owner.is_none())
-            .filter(|def| !inside_test(source, def, line))
-            .cloned()
-            .collect();
+        let here = only(&named, |def| {
+            def.file == source.id && def.owner.is_none() && !inside_test(source, def, line)
+        });
         let local = self.local(source, site.at, name);
         let (found, until) = nested(source, site.at, &here);
         // Whichever of the two reaches less far is the nearer one.
@@ -307,7 +301,7 @@ impl<'a> Code<'a> {
         }
         let script = super::defs::script(source.grammar);
         for scope in scopes(source, site.at).into_iter().map(Some).chain([None]) {
-            let found = in_scope(&here, scope);
+            let found = only(&here, |def| def.parent == scope);
             if !found.is_empty() && !script {
                 return Ok(Reached::settled(found));
             }
@@ -339,16 +333,10 @@ impl<'a> Code<'a> {
                 ..Reached::none()
             };
         }
-        let free: Vec<Rc<Def>> = named
-            .iter()
-            .filter(|def| def.owner.is_none() && same_family(&def.path, &source.path))
-            .cloned()
-            .collect();
-        let beside: Vec<Rc<Def>> = free
-            .iter()
-            .filter(|def| dir_of(&def.path) == dir_of(&source.path))
-            .cloned()
-            .collect();
+        let free = only(named, |def| {
+            def.owner.is_none() && same_family(&def.path, &source.path)
+        });
+        let beside = only(&free, |def| dir_of(&def.path) == dir_of(&source.path));
         if !beside.is_empty() {
             return Reached::settled(beside);
         }
@@ -369,11 +357,7 @@ impl<'a> Code<'a> {
     /// in the same package; otherwise all stay possible.
     fn nearest(&self, path: &str, defs: Vec<Rc<Def>>) -> Reached {
         let package = package_of(path);
-        let near: Vec<Rc<Def>> = defs
-            .iter()
-            .filter(|def| package_of(&def.path) == package)
-            .cloned()
-            .collect();
+        let near = only(&defs, |def| package_of(&def.path) == package);
         if near.is_empty() || defs.len() == 1 {
             return Reached::settled(defs);
         }
@@ -405,35 +389,27 @@ impl<'a> Code<'a> {
             return Ok(Reached::none());
         }
         let named = self.defs.named(name)?;
-        let inline: Vec<Rc<Def>> = named
-            .iter()
-            .filter(|def| def.file == source.id && def.scope.as_deref() == Some(last))
-            .cloned()
-            .collect();
+        let inline = only(&named, |def| {
+            def.file == source.id && def.scope.as_deref() == Some(last)
+        });
         if !inline.is_empty() {
             return Ok(Reached::settled(inline));
         }
         if matches!(last, "self" | "super" | "crate") {
-            let here = named.iter().filter(|def| {
+            return Ok(Reached::settled(only(&named, |def| {
                 def.owner.is_none()
-                    && (last != "crate" || package_of(&def.path) == package_of(&source.path))
-            });
-            let same_file = here.clone().filter(|def| def.file == source.id).cloned();
-            let same_file: Vec<_> = same_file.collect();
-            if last != "crate" {
-                return Ok(Reached::settled(same_file));
-            }
-            return Ok(Reached::settled(here.cloned().collect()));
+                    && match last {
+                        "crate" => package_of(&def.path) == package_of(&source.path),
+                        _ => def.file == source.id,
+                    }
+            })));
         }
-        let matching: Vec<Rc<Def>> = named
-            .iter()
-            .filter(|def| def.owner.is_none() && same_family(&def.path, &source.path))
-            .filter(|def| {
-                let scope: Vec<String> = def.scope.clone().into_iter().collect();
-                qualifiers_match(&path, &def.path, &scope).is_some()
-            })
-            .cloned()
-            .collect();
+        let matching = only(&named, |def| {
+            let scope: Vec<String> = def.scope.clone().into_iter().collect();
+            def.owner.is_none()
+                && same_family(&def.path, &source.path)
+                && qualifiers_match(&path, &def.path, &scope).is_some()
+        });
         Ok(Reached {
             unknown: matching.is_empty() && (path[0] == "crate" || self.unnamed_crate()),
             ..self.nearest(&source.path, matching)
@@ -548,11 +524,6 @@ fn fits(def: &Def, site: &Site) -> bool {
     }
 }
 
-fn in_scope(defs: &[Rc<Def>], scope: Option<i64>) -> Vec<Rc<Def>> {
-    let inside = defs.iter().filter(|def| def.parent == scope);
-    inside.cloned().collect()
-}
-
 /// The declarations around byte `at`, innermost first.
 fn scopes(source: &Source, at: usize) -> Vec<i64> {
     let mut out = Vec::new();
@@ -578,7 +549,7 @@ pub(super) fn nested(source: &Source, at: usize, here: &[Rc<Def>]) -> (Vec<Rc<De
     for scope in scopes(source, at) {
         let function = source.symbol(scope).is_some_and(|scope| runs(scope.kind));
         let found = match function {
-            true => in_scope(here, Some(scope)),
+            true => only(here, |def| def.parent == Some(scope)),
             false => Vec::new(),
         };
         if !found.is_empty() {
