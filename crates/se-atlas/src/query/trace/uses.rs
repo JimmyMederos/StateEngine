@@ -138,7 +138,8 @@ pub(crate) fn uses<'a>(
     if out.untied == 0 && !out.settled()? {
         out.untied = out.lines.iter().filter(|used| !used.certain).count();
         if out.untied == 0 {
-            out.said = said(snapshot, root, symbols, last)?;
+            let (said, cut) = said(snapshot, root, symbols, last)?;
+            (out.said, out.late) = (said, out.late || cut);
         }
     }
     Ok(out)
@@ -146,26 +147,40 @@ pub(crate) fn uses<'a>(
 
 /// How many lines hold the name of `symbols` where no code uses it, though
 /// something may find it by that name: in a string, a template or settings,
-/// or as a parameter, which a test framework fills by its name.
+/// or as a parameter, which a test framework fills by its name. Also whether
+/// files were left out, for want of time or as too many.
 pub(crate) fn said(
     snapshot: &ReadSnapshot<'_>,
     root: &IndexSourceRoot,
     symbols: &[SymbolRef],
     budget: &Budget,
-) -> Result<usize> {
+) -> Result<(usize, bool)> {
     let mut code = Code::new(snapshot, root, budget);
     let Some((name, home)) = symbols.first().map(|s| (&*s.name, &*s.file.path)) else {
-        return Ok(0);
+        return Ok((0, false));
     };
     let Some(token) = snapshot.token_id(&token_of(name))? else {
-        return Ok(0);
+        return Ok((0, false));
     };
     let mut lines = 0;
-    for (file, _) in snapshot.read_postings(token)? {
+    let files = snapshot.read_postings(token)?;
+    for (at, &(file, _)) in files.iter().enumerate() {
+        if lines >= MANY {
+            break;
+        }
+        // Thousands of files may hold a common word, few of them spelled so.
+        if at % MANY == 0 {
+            let some = files.iter().skip(at).take(MANY);
+            let some = some.map(|(file, _)| (*file, vec![name.to_owned()]));
+            code.sources.load_for(some, &|_, _, _| true)?;
+        }
+        if !code.sources.writes(file, name) {
+            continue;
+        }
         let path = code.defs.path(file)?;
         let language = Grammar::detect(&path);
         // Prose tells of a function without using it.
-        if matches!(language, Grammar::Markdown | Grammar::Text) || lines >= MANY {
+        if matches!(language, Grammar::Markdown | Grammar::Text) {
             continue;
         }
         let Some(source) = code.sources.get(file)? else {
@@ -188,7 +203,7 @@ pub(crate) fn said(
         found.dedup_by_key(|(at, _)| source.line_of(*at));
         lines += found.len();
     }
-    Ok(lines)
+    Ok((lines, lines < MANY && code.sources.reads.unread > 0))
 }
 
 impl Uses<'_> {

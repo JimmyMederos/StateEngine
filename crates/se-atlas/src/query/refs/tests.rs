@@ -97,3 +97,34 @@ fn enclosing_symbols_read_from_the_same_snapshot_as_candidates() -> TestResult {
     );
     Ok(())
 }
+
+/// A common word stands in many files; the few that spell the name asked for
+/// are counted, and an unfinished count is told from none.
+#[test]
+fn a_name_in_strings_is_found_among_many_files_or_said_to_be_cut_short() -> TestResult {
+    let mut files: Vec<(String, String)> = (0..250)
+        .map(|n| (format!("a/f{n:03}.js"), format!("const options = {n};\n")))
+        .collect();
+    let route = "export function OPTIONS() {}\n".to_owned();
+    files.push(("lib/route.js".to_owned(), route));
+    let named = "const allowed = \"GET, OPTIONS\";\n".to_owned();
+    files.push(("z/server.js".to_owned(), named));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (&**path, &**text))
+        .collect();
+    let repo = Repo::build(&files)?;
+    let mut request = RefsRequest::new(Target::Auto("lib/route.js:1".into()));
+    request.deadline = Duration::from_secs(60);
+    let reader = repo.reader()?;
+    let Answer::Found(found) = refs(&reader, &repo.root, &request)? else {
+        return Err("OPTIONS must resolve".into());
+    };
+    assert!(found.groups.is_empty(), "{found:?}");
+    assert_eq!((found.said, found.deadline_reached), (1, false));
+    let snapshot = reader.snapshot()?;
+    let spent = Budget::start(Duration::ZERO);
+    let cut = trace::said(&snapshot, &repo.root, &found.definitions, &spent)?;
+    assert_eq!(cut, (0, true));
+    Ok(())
+}

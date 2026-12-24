@@ -330,7 +330,8 @@ fn refs_with_hook(
     if request.cursor.is_none() && !out.groups.iter().any(proven) {
         out.unfollowed = super::unfollowed(target.files());
         if out.groups.is_empty() && out.next_cursor.is_none() {
-            out.said = trace::said(&snapshot, root, target.symbols(), &budget)?;
+            let (said, cut) = trace::said(&snapshot, root, target.symbols(), &budget)?;
+            (out.said, out.deadline_reached) = (said, out.deadline_reached || cut);
         }
     }
     out.name = name;
