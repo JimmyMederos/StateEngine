@@ -8,7 +8,6 @@
 use super::declared::ident_byte;
 use super::members::split_top;
 use super::symbols::word_sites;
-use std::collections::BTreeSet;
 
 /// Whether an edge carries an unaliased Go package import (`import "pkg/path"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -208,7 +207,10 @@ impl ReexportSpec {
 }
 
 fn sorted_unique<T: Ord>(items: impl IntoIterator<Item = T>) -> Vec<T> {
-    BTreeSet::from_iter(items).into_iter().collect()
+    let mut out = Vec::from_iter(items);
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Merge encoded SQLite `reexport_names` values for rows sharing `(file, spelling)`.
