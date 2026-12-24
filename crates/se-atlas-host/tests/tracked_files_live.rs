@@ -32,6 +32,15 @@ fn found(root: &Root, term: &str) -> Result<Vec<String>, Box<dyn std::error::Err
     )?))
 }
 
+/// Wait until a search for `term` finds just these files. A folder can be
+/// counted right before the index hears of a change, so a full count does not
+/// tell that a file has left it.
+fn wait_found(root: &Root, term: &str, paths: &[&str]) -> TestResult {
+    wait_until(SETTLE_TIMEOUT, &format!("{term} in {paths:?}"), || {
+        Ok((found(root, term)? == paths).then_some(()))
+    })
+}
+
 /// The outline of `path` as text.
 #[cfg(unix)]
 fn outlined(root: &Root, path: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -70,14 +79,14 @@ fn adding_and_dropping_a_file_in_git_moves_it_in_and_out_of_the_index() -> TestR
     // An edit to it is now followed like any other.
     live.repo
         .write("gen/table.rs", "pub fn made_second() {}\n")?;
-    wait_find_path(root, "made_second", "gen/table.rs")?;
+    wait_found(root, "made_second", &["gen/table.rs"])?;
 
     git(
         live.repo.path(),
         &["rm", "-q", "--cached", "-f", "gen/table.rs"],
     )?;
+    wait_found(root, "made_second", &[])?;
     wait_full(root, 2)?;
-    assert_eq!(found(root, "made_second")?, Vec::<String>::new());
     live.stop(STOP_TIMEOUT)
 }
 
@@ -104,12 +113,10 @@ fn a_link_made_while_running_is_found_by_its_path() -> TestResult {
     std::fs::remove_file(&link)?;
     live.repo
         .write("shortcut.rs", "pub fn no_longer_a_link() {}\n")?;
-    wait_find_path(root, "no_longer_a_link", "shortcut.rs")?;
+    wait_found(root, "no_longer_a_link", &["shortcut.rs"])?;
     std::fs::remove_file(&link)?;
     symlink("nowhere", &link)?;
-    wait_until(SETTLE_TIMEOUT, "the link's old words to go", || {
-        Ok(found(root, "no_longer_a_link")?.is_empty().then_some(()))
-    })?;
+    wait_found(root, "no_longer_a_link", &[])?;
     wait_full(root, 2)?;
     assert_eq!(found(root, "shortcut")?, ["shortcut.rs"]);
     let shown = outlined(root, "shortcut.rs")?;
@@ -154,9 +161,7 @@ fn ignore_files_outside_the_folder_are_followed_while_running() -> TestResult {
     let (root, top) = (live.root()?, &live.repo);
     wait_full(root, 5)?;
     let gone = |word: &str, left: u64| -> TestResult {
-        wait_until(SETTLE_TIMEOUT, &format!("{word} to go"), || {
-            Ok(found(root, word)?.is_empty().then_some(()))
-        })?;
+        wait_found(root, word, &[])?;
         wait_full(root, left).map(|_| ())
     };
     let write = |path: &str, text: &str| -> TestResult {
@@ -174,13 +179,13 @@ fn ignore_files_outside_the_folder_are_followed_while_running() -> TestResult {
     // Naming another list replaces the usual one.
     write("my list", "named/\n")?;
     write(".gitconfig", "[core]\n\texcludesFile = \"~/my list\"\n")?;
-    wait_find_path(root, "in_usual", "usual/f.py")?;
+    wait_found(root, "in_usual", &["usual/f.py"])?;
     gone("in_named", 2)?;
 
     // What a rule lets back in is watched again.
     top.write(".gitignore", "")?;
-    wait_find_path(root, "in_parent", "parent/f.py")?;
+    wait_found(root, "in_parent", &["parent/f.py"])?;
     top.write("svc/parent/f.py", "after_an_edit = 1\n")?;
-    wait_find_path(root, "after_an_edit", "parent/f.py")?;
+    wait_found(root, "after_an_edit", &["parent/f.py"])?;
     live.stop(STOP_TIMEOUT)
 }

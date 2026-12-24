@@ -12,11 +12,11 @@ use se_proc::{
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::BTreeMap,
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -27,8 +27,6 @@ pub const FULL_READ_LIMIT: u64 = 32 << 20;
 /// Data larger than this contributes only this many leading bytes: enough to
 /// say what it is, since nothing in it can be searched as text.
 pub const BINARY_READ_LIMIT: usize = 64 * 1024;
-/// Repositories nested in one root whose tracked lists are kept.
-const MAX_REPOSITORIES: usize = 256;
 
 thread_local! {
     static OPENED: RefCell<String> = const { RefCell::new(String::new()) };
@@ -51,14 +49,17 @@ pub(crate) fn last_opened() -> Option<String> {
     OPENED.with_borrow(|opened| (!opened.is_empty()).then(|| opened.clone()))
 }
 
+/// Repositories by the folder their worktree starts in, empty for the root.
+pub type Repositories = BTreeMap<String, Arc<Repository>>;
+
 /// A registered physical source root. Construct it once per index and share it
 /// across worker threads; each thread opens its own [`GuardedReads`].
 pub struct IndexSourceRoot {
     root: NativeSourceRoot,
     physical: PathBuf,
-    /// What Git last said, by worktree folder; checked for change at each use.
-    repositories: Mutex<HashMap<String, Arc<Repository>>>,
-    /// Grows whenever Git says something else than it did last.
+    /// What Git said when the index was last held to it.
+    repositories: Mutex<Repositories>,
+    /// Grows whenever that changes.
     said: AtomicU64,
     ignore_list: fn() -> Option<PathBuf>,
 }
@@ -128,38 +129,63 @@ impl IndexSourceRoot {
         self
     }
 
-    /// A number that is another one once Git's say changed since.
+    /// A number that is another one once [`Self::judged_by`] changed.
     pub fn said(&self) -> u64 {
         self.said.load(Ordering::Acquire)
     }
 
-    /// The Git repository whose worktree is `folder`, or that holds the root
-    /// (empty). Its files are parsed again only when Git has replaced them.
-    pub fn repository(&self, folder: &str) -> Option<Arc<Repository>> {
-        let cache = || {
-            let held = self.repositories.lock();
-            held.unwrap_or_else(PoisonError::into_inner)
-        };
-        let known = cache().get(folder).cloned();
-        let before = known.as_ref().map(Arc::as_ptr);
+    fn held(&self) -> MutexGuard<'_, Repositories> {
+        let held = self.repositories.lock();
+        held.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read_repository(&self, folder: &str) -> Option<Arc<Repository>> {
+        let known = self.held().get(folder).cloned();
         let list = (self.ignore_list)();
-        let found = Repository::read(&self.root, &self.physical, folder, list, known);
-        let mut cache = cache();
-        match &found {
-            Some(repository) => {
-                if cache.len() >= MAX_REPOSITORIES && !cache.contains_key(folder) {
-                    cache.clear();
-                }
-                cache.insert(folder.to_owned(), repository.clone());
-            }
-            None => {
-                cache.remove(folder);
-            }
+        Repository::read(&self.root, &self.physical, folder, list, known)
+    }
+
+    /// The Git repository whose worktree is `folder`, or that holds the root
+    /// (empty), as its files are now. They are parsed again only when Git has
+    /// replaced them.
+    pub fn repository(&self, folder: &str) -> Option<Arc<Repository>> {
+        self.read_repository(folder).filter(|found| found.governs())
+    }
+
+    /// What the index is held to: Git's say as of the last walk or
+    /// [`Self::look`], also when its files are newer. A look finds what they
+    /// change by comparing the two, so nothing may be judged by a newer say
+    /// before. Until a first walk there is only the newest.
+    pub fn judged_by(&self, folder: &str) -> Option<Arc<Repository>> {
+        if self.said() == 0 {
+            return self.repository(folder);
         }
-        if before != found.as_ref().map(Arc::as_ptr) {
+        let held = self.held().get(folder).cloned();
+        held.filter(|found| found.governs())
+    }
+
+    /// Read `folder`'s repository again and judge by it from now on. Returns
+    /// what was judged by before, and what is now.
+    pub fn look(&self, folder: &str) -> [Option<Arc<Repository>>; 2] {
+        let now = self.read_repository(folder);
+        let mut held = self.held();
+        let before = held.remove(folder);
+        held.extend(now.clone().map(|now| (folder.to_owned(), now)));
+        if before.as_ref().map(Arc::as_ptr) != now.as_ref().map(Arc::as_ptr) {
             self.said.fetch_add(1, Ordering::AcqRel);
         }
-        found.filter(|found| found.governs())
+        [before, now].map(|found| found.filter(|found| found.governs()))
+    }
+
+    /// Judge by what a walk of the whole root found, by worktree folder.
+    pub fn judge_by(&self, found: &Repositories) {
+        self.held().clone_from(found);
+        self.said.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The folders whose repositories are judged by, in order.
+    pub fn judged_folders(&self) -> Vec<String> {
+        self.held().keys().cloned().collect()
     }
 
     /// Whether `path` names a link, as its folder lists it. Nothing is

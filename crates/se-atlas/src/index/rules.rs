@@ -150,6 +150,8 @@ pub struct RuleNotes {
 pub struct Neighbours<'a> {
     pub inside: &'a dyn Fn(&str) -> bool,
     pub beside: &'a dyn Fn(&str) -> bool,
+    /// What Git says of a worktree that starts in the folder.
+    pub repository: &'a dyn Fn() -> Option<Arc<Repository>>,
 }
 
 impl Level {
@@ -171,7 +173,7 @@ impl Level {
         near: &Neighbours<'_>,
     ) -> Result<(std::result::Result<Self, Why>, RuleNotes)> {
         let repository = (path.is_empty() || (near.inside)(".git"))
-            .then(|| root.repository(path))
+            .then(|| (near.repository)())
             .flatten();
         let mut notes = repository
             .as_ref()
