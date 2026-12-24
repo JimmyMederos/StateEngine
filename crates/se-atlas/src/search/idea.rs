@@ -518,8 +518,7 @@ impl Task<'_> {
         let page = Page::read(path, text, &self.meanings, dictionary);
         let standing = Standing::of(path);
         for definition in &definitions(&work.rows, work.file.headings) {
-            let (shares, least) = (&self.shares, LEAST_COVERED);
-            if !page.may_cover(definition, shares, least, &self.meanings, dictionary)
+            if !page.may_cover(definition, &self.shares, LEAST_COVERED, dictionary)
                 || !page.holds(definition)
             {
                 continue;

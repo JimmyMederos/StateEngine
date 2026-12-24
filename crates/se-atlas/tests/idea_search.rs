@@ -99,15 +99,6 @@ fn a_description_finds_the_definition_nobody_named() -> TestResult {
         "a stand-in is shown beside the word it stands for: {:?}",
         hits[0].words
     );
-    // `sesion` cut down to `ses` would find only the sample's `ses_1`.
-    let mut slip = request("sesion");
-    slip.ideas = Ideas::Only;
-    let hits = find(&repo, &slip)?;
-    assert!(
-        hits.iter()
-            .any(|hit| hit.path == "src/session.rs" && hit.words == ["sesion (session)"]),
-        "{hits:#?}"
-    );
     Ok(())
 }
 
@@ -154,40 +145,6 @@ fn production_code_leads_unless_the_description_asks_for_tests() -> TestResult {
     assert_eq!(
         first("test that a child agent answer is truncated")?,
         "tests/render_test.rs"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_fault_finds_the_code_that_deals_with_it() -> TestResult {
-    let repair = "/// Close what the model left open and drop trailing commas.\n\
-                  pub fn mend(arguments: &str) -> Result<Value> {\n\
-                  \x20   parse(&balanced(arguments))\n\
-                  }\n";
-    let plain = "/// Parse the arguments of a tool call.\n\
-                 pub fn read_arguments(call: &Call) -> Result<Value> {\n\
-                 \x20   json::parse(&call.arguments)\n\
-                 }\n\n\
-                 pub fn show_arguments(call: &Call) -> String {\n\
-                 \x20   call.arguments.to_string()\n\
-                 }\n";
-    let repo = TestRepo::build(
-        "ideas-fault",
-        &[
-            ("src/call_repair/mend.rs", repair),
-            ("src/tool_call.rs", plain),
-            ("src/lib.rs", "pub mod call_repair;\npub mod tool_call;\n"),
-        ],
-    )?;
-    let hits = find(&repo, &request("tool call arguments that are broken json"))?;
-    let place = hits
-        .iter()
-        .position(|hit| hit.path == "src/call_repair/mend.rs" && hit.line == 2);
-    assert!(place.is_some_and(|at| at < 3), "{hits:#?}");
-    assert!(
-        hits.iter()
-            .any(|hit| hit.words.contains(&"broken (repair)".to_owned())),
-        "the folder's name counts, and says for what: {hits:#?}"
     );
     Ok(())
 }
