@@ -494,6 +494,7 @@ fn note_impact_coverage(
 }
 
 fn note_refs_coverage(index: &mut IndexSummary, refs: &se_atlas::query::refs::Refs, pending: bool) {
+    index.coverage.type_read.clone_from(&refs.type_read);
     if refs.deadline_reached {
         index.note(CoverageReason::TimeLimit);
     }

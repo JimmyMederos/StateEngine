@@ -12,27 +12,31 @@ use support::*;
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
+fn options() -> AtlasOptions {
+    AtlasOptions {
+        root: None,
+        cursor: None,
+        limit: None,
+        byte_budget: 16384,
+        format: AtlasFormat::Compact,
+        explain: false,
+        require_complete: false,
+    }
+}
+
+fn run(live: &LiveRoot, read: &AtlasRead) -> Outcome<AnyOutput> {
+    let guest = AtlasPrincipal::Guest;
+    Ok(execute(live.root()?, read, &DenyAllRecords, &guest)?)
+}
+
 fn asked(live: &LiveRoot, target: &str) -> Outcome<AnyOutput> {
     let input = AtlasInspect {
         target: AtlasTarget::Auto(QueryText::new(target)?),
         section: None,
         include_body: true,
-        options: AtlasOptions {
-            root: None,
-            cursor: None,
-            limit: None,
-            byte_budget: 16384,
-            format: AtlasFormat::Compact,
-            explain: false,
-            require_complete: false,
-        },
+        options: options(),
     };
-    Ok(execute(
-        live.root()?,
-        &AtlasRead::Inspect(input),
-        &DenyAllRecords,
-        &AtlasPrincipal::Guest,
-    )?)
+    run(live, &AtlasRead::Inspect(input))
 }
 
 fn text(output: &AnyOutput) -> Outcome<String> {
@@ -56,15 +60,15 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
             ),
             (
                 "web/store.ts",
-                "export class Store { persist() { return 1; } tilt() {} }\n",
+                "export class Store { persist() { return 1; } tilt() {} shift() {} }\n",
             ),
             (
                 "web/app.ts",
-                "export function go(box) {\n  const kept = box.persist;\n  return kept;\n}\n",
+                "export function go(box) {\n  const kept = box.persist;\n  return kept;\n}\nexport const slide = (box) => box.shift();\n",
             ),
             (
                 "web/app.test.ts",
-                "it('tilts', (box) => {\n  box.tilt();\n});\n",
+                "it('tilts', (box) => {\n  box.tilt();\n  box.shift();\n});\n",
             ),
             (
                 "tools/run.lua",
@@ -94,6 +98,13 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
     );
     assert!(tested.contains("maybe, 1 line "), "{tested}");
     assert!(tested.contains("box.tilt();"), "{tested}");
+    // The headline counts the lines the list below it holds.
+    let both = text(&asked(&live, "Store.shift")?)?;
+    assert!(
+        both.contains("# no certain uses; 2 lines may be\n"),
+        "{both}"
+    );
+    assert!(both.contains("maybe, 2 lines "), "{both}");
     // A language whose calls are matched by name.
     let matched = text(&asked(&live, "warm_up")?)?;
     assert!(!matched.contains("no uses found"), "{matched}");

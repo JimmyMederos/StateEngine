@@ -13,7 +13,7 @@ use crate::index::{
     Result,
     custody::{GuardedRead, IndexSourceRoot},
     decode,
-    extract::{Grammar, SymbolKind, display_name, find_word, lex},
+    extract::{Grammar, SymbolKind, display_name, find_word, generic::embed},
     store::ReadSnapshot,
 };
 use crate::{query::threads::in_order, search::Budget};
@@ -110,7 +110,7 @@ impl Text {
 
     fn code(&self) -> &Coded {
         self.code.get_or_init(|| {
-            let masked = lex::mask_for(self.language, &self.raw);
+            let masked = embed::mask_apart(self.language, &self.raw);
             let mut starts = vec![0];
             starts.extend(masked.match_indices('\n').map(|(at, _)| at + 1));
             let imports = import_spans(self.grammar, &masked, &starts);

@@ -113,6 +113,8 @@ pub(super) struct Sites {
     pub all: bool,
     /// Time ran out to judge what is left: each is a possibility.
     pub late: bool,
+    /// The likeliest files were all judged before time ran out.
+    pub near_judged: bool,
     /// The names already looked for in a file, kept when `all` are wanted.
     pub judged: HashSet<(String, i64)>,
 }
@@ -216,9 +218,11 @@ impl Code<'_> {
         let all = sites.all;
         for _ in 0..=MAX_RENAMES {
             waiting.extend(self.also_called(&mut sought, std::mem::take(&mut aliases))?);
-            let mut files: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-            for (name, file) in &waiting {
-                files.entry(*file).or_default().push(name.clone());
+            // The likelier files first: time may run out on the rest.
+            let mut likely: BTreeMap<u8, Vec<(String, i64)>> = BTreeMap::new();
+            for (name, file) in std::mem::take(&mut waiting) {
+                let distance = self.distance(file)?;
+                likely.entry(distance).or_default().push((name, file));
             }
             let budget = self.sources.budget();
             let used = |grammar: Grammar, text: &str, name: &str| {
@@ -228,21 +232,30 @@ impl Code<'_> {
                     })
                 })
             };
-            let unused = self.sources.load_for(files.into_iter(), &used)?;
-            for (name, file) in std::mem::take(&mut waiting) {
-                if self.sources.expired() {
-                    break;
+            for (distance, waiting) in likely {
+                let mut files: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+                for (name, file) in &waiting {
+                    files.entry(*file).or_default().push(name.clone());
                 }
-                let worth = match unused.get(&file) {
-                    Some(unused) => !unused.contains(&name),
-                    None => self.sources.holds(file, &name, &used),
-                };
-                if let Some(sought) = sought.get(&name).filter(|_| worth)
-                    && let Some(source) = self.sources.get(file)?
-                {
-                    self.uses(&source, &name, sought, sites)?;
+                let unused = self.sources.load_for(files.into_iter(), &used)?;
+                for (name, file) in waiting {
+                    if self.sources.expired() {
+                        break;
+                    }
+                    let worth = match unused.get(&file) {
+                        Some(unused) => !unused.contains(&name),
+                        None => self.sources.holds(file, &name, &used),
+                    };
+                    if let Some(sought) = sought.get(&name).filter(|_| worth)
+                        && let Some(source) = self.sources.get(file)?
+                    {
+                        self.uses(&source, &name, sought, sites)?;
+                    }
+                    aliases.extend(self.renamed(file, &name));
                 }
-                aliases.extend(self.renamed(file, &name));
+                if distance == 0 && !sites.late {
+                    sites.near_judged = !self.sources.expired();
+                }
             }
             if aliases.is_empty() {
                 break;
@@ -649,7 +662,7 @@ impl Code<'_> {
     /// Code files of the language family of `path` that hold any of `tokens`.
     /// One the index keeps no declarations or imports of is noted instead:
     /// what it calls cannot be told.
-    fn holding(&mut self, tokens: &[String], path: &str) -> Result<Vec<i64>> {
+    pub(super) fn holding(&mut self, tokens: &[String], path: &str) -> Result<Vec<i64>> {
         let mut out = Vec::new();
         for token in tokens {
             let Some(id) = self.snapshot.token_id(token)? else {
@@ -676,7 +689,7 @@ impl Code<'_> {
 
 /// The word the index lists files under for `name`. It keeps one longer than
 /// [`LONGEST`] in pieces.
-fn token_of(name: &str) -> String {
+pub(super) fn token_of(name: &str) -> String {
     let mut word = name.to_lowercase();
     word.truncate(word.ceil_char_boundary(LONGEST));
     word

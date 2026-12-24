@@ -17,6 +17,7 @@ use super::{
     site::{Form, How, Site, qualifiers},
     source::{Source, Sources, runs},
     types::Receiver,
+    uses::Near,
     written::Value,
 };
 use crate::index::{
@@ -144,6 +145,8 @@ pub(super) struct Code<'a> {
     /// Bindings of a name in one function, or in a whole script.
     pub(super) locals: HashMap<(i64, Option<i64>, String), Rc<[Local]>>,
     pub(super) holders: HashMap<i64, Rc<[i64]>>,
+    /// What tells which files likely use what is asked about.
+    pub(super) near: Near,
     /// What each expression asked about gives, with the depth it was allowed
     /// and whether a guess stands behind it.
     pub(super) values: HashMap<(i64, usize), (Value, u8, bool)>,
@@ -182,6 +185,7 @@ impl<'a> Code<'a> {
             by_name: HashMap::new(),
             locals: HashMap::new(),
             holders: HashMap::new(),
+            near: Near::default(),
             values: HashMap::new(),
             fields: HashMap::new(),
             doubt: false,
