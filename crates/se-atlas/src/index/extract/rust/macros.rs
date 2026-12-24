@@ -120,7 +120,7 @@ pub(crate) fn declared(by: &str, args: &str, braced: bool) -> Vec<Made> {
 
 /// `args` cut at each `,` and `;` outside brackets, with what came before.
 fn entries(args: &str) -> impl Iterator<Item = (Separator, &str)> {
-    let parts = split_after(args, b",;").into_iter();
+    let parts = split_after(args, |byte| matches!(byte, b',' | b';')).into_iter();
     parts.map(|(before, entry)| {
         let after = match before {
             None => Separator::None,

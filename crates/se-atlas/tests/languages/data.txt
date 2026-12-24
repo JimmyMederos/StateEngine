@@ -80,6 +80,8 @@ deps = dependency('zlib')
 loom_lib = library('loom', 'loom.c')
 test('weaves', loom_lib)
 @@ has
+4 variable deps
+5 variable loom_lib
 @@ tasks/justfile
 # ghost:
 out := "build"

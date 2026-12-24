@@ -109,7 +109,7 @@ fn values(spec: &Spec, source: &Source<'_>, one: &Found, added: &mut Vec<Found>)
 
 /// `text` cut at any of `separators` outside brackets.
 fn split_top<'x>(text: &'x str, separators: &[u8]) -> impl Iterator<Item = &'x str> {
-    let parts = split_after(text, separators).into_iter();
+    let parts = split_after(text, |byte| separators.contains(&byte)).into_iter();
     parts.map(|(_, part)| part)
 }
 
