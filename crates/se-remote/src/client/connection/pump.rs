@@ -5,6 +5,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 pub(super) fn open(socket: crate::channel::Socket) -> Arc<Connection> {
+    let peer = socket.get_ref().peer();
     let (outgoing, mut rx) = mpsc::channel::<Outgoing>(REMOTE_CLIENT_QUEUE_FRAMES);
     let shared = Arc::new(Shared {
         pending: StdMutex::new(BTreeMap::new()),
@@ -93,6 +94,7 @@ pub(super) fn open(socket: crate::channel::Socket) -> Arc<Connection> {
     });
     Arc::new(Connection {
         shared,
+        peer,
         tasks: tokio::sync::Mutex::new(vec![writer, reader]),
     })
 }

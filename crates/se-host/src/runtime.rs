@@ -83,7 +83,7 @@ mod mail_follow;
 #[cfg(feature = "listener")]
 mod project_init;
 #[cfg(feature = "listener")]
-mod remote;
+pub(crate) mod remote;
 #[cfg(feature = "listener")]
 pub use mail::MailRecipient;
 #[cfg(feature = "listener")]

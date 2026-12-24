@@ -3,9 +3,9 @@ use crate::{
     OwnerDecision,
     events::live::{ApprovalOutcome, LiveChange, LiveFeed},
     external::{ToolApprovalListOutput, is_exact_approval_id},
-    harness::binding::{MAX_REQUEST_BYTES, PendingApproval},
+    harness::binding::{FormAnswer, MAX_REQUEST_BYTES, PendingApproval},
 };
-use se_core::ops::PendingApprovalView;
+use se_core::ops::{ApprovalGrantKind, PendingApprovalView};
 use se_types::{AgentId, ProjectId, Provider, Result, SeError, SessionId};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Serialized size limit of one approval list, inside the default 256 KiB reply.
-const MAX_LIST_BYTES: usize = 224 * 1024;
+pub(crate) const MAX_LIST_BYTES: usize = 224 * 1024;
 /// Approvals on one agent row past this many bytes keep only short summaries.
 const MAX_ROW_BYTES: usize = 16 * 1024;
 const SHORT_SUMMARY_BYTES: usize = 160;
@@ -26,9 +26,12 @@ fn encoded_len(value: &impl serde::Serialize) -> Result<usize> {
         .map_err(|_| SeError::invalid("approval", "a JSON-encodable request"))
 }
 
-/// Fit the list in one reply and count whatever it leaves out. Room for one
+/// Fit the list in `limit` bytes and count whatever it leaves out. Room for one
 /// whole request is held back, so the oldest approval always carries its own.
-pub(crate) fn bounded_list(approvals: Vec<PendingApprovalView>) -> Result<ToolApprovalListOutput> {
+pub(crate) fn bounded_list(
+    approvals: Vec<PendingApprovalView>,
+    limit: usize,
+) -> Result<ToolApprovalListOutput> {
     let total = approvals.len();
     let mut listed = Vec::new();
     let mut used = encoded_len(&ToolApprovalListOutput {
@@ -36,12 +39,16 @@ pub(crate) fn bounded_list(approvals: Vec<PendingApprovalView>) -> Result<ToolAp
         omitted_requests: u64::MAX,
         omitted_approvals: u64::MAX,
     })?;
-    let held_back = MAX_REQUEST_BYTES + REQUEST_FIELD_BYTES;
+    let held_back = if approvals.iter().any(|view| view.request.is_some()) {
+        MAX_REQUEST_BYTES + REQUEST_FIELD_BYTES
+    } else {
+        0
+    };
     for mut view in approvals {
         let request = view.request.take();
         // A comma, and one more byte should `request_complete` turn false below.
         let size = encoded_len(&view)? + 2;
-        if !listed.is_empty() && used + size > MAX_LIST_BYTES - held_back {
+        if !listed.is_empty() && used + size > limit.saturating_sub(held_back) {
             break;
         }
         used += size;
@@ -53,7 +60,7 @@ pub(crate) fn bounded_list(approvals: Vec<PendingApprovalView>) -> Result<ToolAp
     for (mut view, request) in listed {
         if let Some(request) = request {
             let size = encoded_len(&request)? + REQUEST_FIELD_BYTES;
-            if used + size <= MAX_LIST_BYTES {
+            if used + size <= limit {
                 used += size;
                 view.request = Some(request);
             } else {
@@ -104,21 +111,77 @@ impl ApprovalEntry {
     }
 }
 
+/// The Owner's answer to a form, or none for a request that takes a yes or a no.
+/// An answer of the wrong sort is refused before anything reaches the harness.
+fn form_answer<'a>(
+    asked: ApprovalGrantKind,
+    decision: &OwnerDecision<'a>,
+) -> Result<Option<FormAnswer<'a>>> {
+    let refused = |expected: &str| Err(SeError::invalid("form_response", expected));
+    if asked == ApprovalGrantKind::ElicitationForm && decision.option_id.is_some() {
+        return Err(SeError::invalid(
+            "approval option",
+            "no `option_id`, because this request is a form and offers none. Nothing was answered",
+        ));
+    }
+    match (asked, decision.approve, decision.form_response) {
+        (ApprovalGrantKind::ElicitationForm, true, Some(answers)) => {
+            Ok(Some(FormAnswer::Accept(answers)))
+        }
+        (ApprovalGrantKind::ElicitationForm, true, None) => refused(
+            "a JSON object that answers the form's fields, because this request is a form. Nothing was answered",
+        ),
+        (ApprovalGrantKind::ElicitationForm, false, None) => {
+            Ok(Some(FormAnswer::Decline(decision.reason)))
+        }
+        (ApprovalGrantKind::ElicitationForm, false, Some(_)) => {
+            refused("no answers when a form is denied. Nothing was answered")
+        }
+        (ApprovalGrantKind::ToolCall | ApprovalGrantKind::Permissions, _, Some(_)) => {
+            refused("no answers, because this request is not a form. Nothing was answered")
+        }
+        (ApprovalGrantKind::ToolCall | ApprovalGrantKind::Permissions, _, None) => Ok(None),
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct InFlightApproval {
+pub(crate) struct InFlightApproval<'a> {
     pub approval_id: String,
     pub project_id: ProjectId,
     pub agent_id: AgentId,
     pub session_id: SessionId,
     pub parked: PendingApproval,
     pub view: PendingApprovalView,
+    pub form: Option<FormAnswer<'a>>,
 }
 
-impl InFlightApproval {
+impl InFlightApproval<'_> {
     /// Whether the harness still holds the exact request this approval showed.
     /// The same key with any other content is not that request.
     pub(crate) fn still_held(&self, current: &[PendingApproval]) -> bool {
         current.contains(&self.parked)
+    }
+}
+
+/// Puts an approval back in the queue unless its answer came to an end.
+pub(crate) struct InFlightGuard<'a> {
+    registry: &'a ApprovalRegistry,
+    id: String,
+    committed: bool,
+}
+
+impl InFlightGuard<'_> {
+    pub(crate) fn commit(mut self, outcome: ApprovalOutcome) {
+        self.committed = true;
+        self.registry.finish_decision(&self.id, outcome);
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.registry.cancel_decision(&self.id);
+        }
     }
 }
 
@@ -327,10 +390,14 @@ impl ApprovalRegistry {
         Ok(out)
     }
 
-    pub(crate) fn begin_decision(&self, decision: &OwnerDecision<'_>) -> Result<InFlightApproval> {
+    pub(crate) fn begin_decision<'a>(
+        &self,
+        decision: &OwnerDecision<'a>,
+    ) -> Result<InFlightApproval<'a>> {
         let OwnerDecision {
             project,
             chief_home,
+            agent,
             target,
             exact_id,
             ..
@@ -352,6 +419,12 @@ impl ApprovalRegistry {
                 return Err(SeError::invalid(
                     "approval ID",
                     "a pending approval belonging to the selected project",
+                ));
+            }
+            if agent.is_some_and(|agent| &entry.view.agent_id != agent) {
+                return Err(SeError::invalid(
+                    "approval ID",
+                    "a pending approval belonging to the selected agent",
                 ));
             }
             if entry.in_flight {
@@ -399,8 +472,10 @@ impl ApprovalRegistry {
                 "an open pending approval ID from `se approve` or `se status`",
             )
         })?;
+        let form = form_answer(entry.parked.grant.kind, decision)?;
         entry.in_flight = true;
         Ok(InFlightApproval {
+            form,
             approval_id: id,
             project_id: entry.view.project_id.clone(),
             agent_id: entry.view.agent_id.clone(),
@@ -408,6 +483,14 @@ impl ApprovalRegistry {
             parked: entry.parked.clone(),
             view: entry.view.compact(),
         })
+    }
+
+    pub(crate) fn in_flight(&self, chosen: &InFlightApproval<'_>) -> InFlightGuard<'_> {
+        InFlightGuard {
+            registry: self,
+            id: chosen.approval_id.clone(),
+            committed: false,
+        }
     }
 
     pub(crate) fn cancel_decision(&self, approval_id: &str) {

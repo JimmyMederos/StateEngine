@@ -61,6 +61,11 @@ pub(crate) fn commands(root: Command) -> Command {
             value("option")
                 .requires("target")
                 .help("ID of the offered answer to approve with, needed when a request offers several"),
+        )
+        .arg(
+            value("form")
+                .requires("target")
+                .help("Your answers to a form, as a JSON object with one entry per field"),
         ),
     )
     .subcommand(

@@ -9,11 +9,27 @@ pub(super) const CONTROLS: &[&str] = &[
     "disable",
     "grants",
     "revoke",
+    "approvals",
+    "approve",
+    "deny",
     "__accept",
     "__authorize",
 ];
 fn value(name: &'static str) -> Arg {
     Arg::new(name).long(name).num_args(1)
+}
+fn machine() -> Arg {
+    value("host")
+        .alias("name")
+        .required(true)
+        .help("The connected machine, by its saved name")
+}
+fn approval() -> Arg {
+    Arg::new("target")
+        .index(1)
+        .required(true)
+        .value_name("APPROVAL_ID")
+        .help("The exact ID from `se remote approvals`")
 }
 fn leaf(name: &'static str, about: &'static str) -> Command {
     Command::new(name)
@@ -22,9 +38,42 @@ fn leaf(name: &'static str, about: &'static str) -> Command {
         .disable_version_flag(true)
         .disable_help_subcommand(true)
 }
+/// What an Owner can do with the requests waiting on a connected machine.
+fn approval_controls(command: Command) -> Command {
+    command
+        .subcommand(
+            leaf(
+                "approvals",
+                "List what waits for your approval on a connected machine",
+            )
+            .arg(machine()),
+        )
+        .subcommand(
+            leaf(
+                "approve",
+                "Approve one request that waits on a connected machine",
+            )
+            .arg(approval())
+            .arg(machine())
+            .arg(value("option").help(
+                "ID of the offered answer to approve with, needed when a request offers several",
+            ))
+            .arg(
+                value("form")
+                    .help("Your answers to a form, as a JSON object with one entry per field"),
+            ),
+        )
+        .subcommand(
+            leaf("deny", "Deny one request that waits on a connected machine")
+                .arg(approval())
+                .arg(machine())
+                .arg(value("option").help("ID of the offered answer to deny with"))
+                .arg(value("reason").help("What the agent is told, at most 512 bytes")),
+        )
+}
 pub(super) fn command() -> Command {
     se_cli_spec::cli_command().mut_subcommand("remote", |command| {
-        command
+        approval_controls(command)
             .subcommand(
                 leaf(
                     "disconnect",

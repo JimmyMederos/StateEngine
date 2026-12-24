@@ -264,6 +264,43 @@ impl ReadPhase {
         }
     }
 
+    /// Which of `targets` this grant reaches with `verb`: inside its scope, in
+    /// an active project and never in the coordination home.
+    pub fn remote_reachable(
+        &self,
+        grant_id: &RemoteGrantId,
+        authority_revision: Revision,
+        verb: RemoteVerb,
+        targets: &[RemoteTarget],
+        now: i64,
+    ) -> StoreResult<Vec<RemoteTarget>> {
+        ready(&self.info)?;
+        let grant = grant_at(&self.db, grant_id)?.ok_or_else(denied)?;
+        if grant.store != self.info.id
+            || grant.state != GrantState::Active
+            || grant.expires_at_us <= now
+            || grant.authority_revision != authority_revision
+        {
+            return Err(denied());
+        }
+        let home = crate::chief::not_home_at(&self.db, "project_id")?;
+        let active = format!("SELECT 1 FROM projects WHERE project_id=? AND state='active'{home}");
+        let mut reachable = Vec::new();
+        for target in targets {
+            let p =
+                crate::identity::key(&self.db, "project", target.project.as_str(), &[0], false)?;
+            let found: Option<i64> = self
+                .db
+                .query_row(&active, [&p], |row| row.get(0))
+                .optional()
+                .map_err(sql)?;
+            if found.is_some() && grant.scope.allows(verb, target) {
+                reachable.push(target.clone());
+            }
+        }
+        Ok(reachable)
+    }
+
     pub fn remote_store_binding(&self, store: &StoreInfo, generation: u64) -> StoreResult<()> {
         ready(&self.info)?;
         if self.info.id != store.id || self.info.incarnation != store.incarnation {

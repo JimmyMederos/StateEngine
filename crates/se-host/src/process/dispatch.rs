@@ -363,6 +363,9 @@ impl LaunchCoordinator {
                 tool: view.tool,
                 summary: view.summary,
                 summary_complete: view.summary_complete,
+                form: view.grant.is_some_and(|grant| {
+                    grant.kind == se_core::ops::ApprovalGrantKind::ElicitationForm
+                }),
                 home: self.options.home.clone(),
             };
             let stage = deadline.stage(std::time::Duration::from_secs(5))?;
@@ -433,30 +436,8 @@ impl LaunchCoordinator {
     ) -> Result<se_core::ops::PendingApprovalView> {
         use crate::events::live::ApprovalOutcome;
         use std::sync::atomic::Ordering;
-        struct InFlightGuard<'a> {
-            registry: &'a crate::approvals::ApprovalRegistry,
-            id: String,
-            committed: bool,
-        }
-        impl InFlightGuard<'_> {
-            fn commit(mut self, outcome: ApprovalOutcome) {
-                self.committed = true;
-                self.registry.finish_decision(&self.id, outcome);
-            }
-        }
-        impl Drop for InFlightGuard<'_> {
-            fn drop(&mut self) {
-                if !self.committed {
-                    self.registry.cancel_decision(&self.id);
-                }
-            }
-        }
         let chosen = self.approvals.begin_decision(answer)?;
-        let guard = InFlightGuard {
-            registry: &self.approvals,
-            id: chosen.approval_id.clone(),
-            committed: false,
-        };
+        let guard = self.approvals.in_flight(&chosen);
         let job = {
             let jobs = self
                 .jobs
@@ -506,17 +487,18 @@ impl LaunchCoordinator {
         };
         let stage = deadline.stage(std::time::Duration::from_secs(15))?;
         let cx = crate::CallContext::new(self.capability_admission.generation, stage.remaining()?);
-        let result = binding
-            .resolve_approval(
-                &chosen.parked.harness_request_id,
-                crate::harness::binding::ApprovalAnswer {
+        let asked = &chosen.parked.harness_request_id;
+        let result = match chosen.form {
+            Some(form) => binding.answer_form(asked, form, cx).await,
+            None => {
+                let answer = crate::harness::binding::ApprovalAnswer {
                     decision,
                     option_id: answer.option_id,
                     reason: answer.reason,
-                },
-                cx,
-            )
-            .await;
+                };
+                binding.resolve_approval(asked, answer, cx).await
+            }
+        };
         let still_pending = result.is_err()
             && binding
                 .pending_approvals()

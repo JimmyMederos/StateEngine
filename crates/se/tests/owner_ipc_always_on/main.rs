@@ -9,3 +9,4 @@ mod owner;
 #[path = "../support/owner_ipc.rs"]
 mod owner_ipc;
 mod queries;
+mod remote_approvals;

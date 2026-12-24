@@ -65,6 +65,7 @@ struct Shared {
 }
 pub(super) struct Connection {
     shared: Arc<Shared>,
+    peer: RemoteCapabilities,
     tasks: tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 impl Drop for Connection {
@@ -312,6 +313,9 @@ impl Connection {
     pub fn new(socket: crate::channel::Socket) -> Arc<Self> {
         pump::open(socket)
     }
+    pub fn peer(&self) -> RemoteCapabilities {
+        self.peer
+    }
     pub async fn close(&self) -> Result<()> {
         self.shared.close("owning source host is closing");
         let mut tasks = self.tasks.lock().await;
@@ -349,14 +353,8 @@ impl Connection {
         call: Arc<RemoteCallContext>,
         invocation: RemoteInvocation,
     ) -> Result<Reply> {
-        let key = match &invocation.request {
-            RemoteRequest::Send(r) => Some(("remote.send", r.idempotency_key.to_string())),
-            RemoteRequest::Reply(r) => Some(("remote.reply", r.idempotency_key.to_string())),
-            RemoteRequest::Launch(r) => Some(("remote.launch", r.idempotency_key.to_string())),
-            RemoteRequest::Stop(r) => Some(("remote.stop", r.idempotency_key.to_string())),
-            RemoteRequest::Delegate(r) => Some(("remote.delegate", r.idempotency_key.to_string())),
-            _ => None,
-        };
+        let key = invocation.request.mutation();
+        let key = key.map(|(operation, key)| (operation, key.to_owned()));
         let mutation = key.is_some();
         let (id, admission) = self.shared.allocate(mutation)?;
         let (tx, rx) = oneshot::channel();

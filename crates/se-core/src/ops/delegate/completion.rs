@@ -35,6 +35,22 @@ pub struct CompletionNoticeInput {
     pub worktree: Option<DelegateWorktreeReport>,
 }
 
+/// What marks a notice as the host's own.
+pub const NOTICE_PREFIX: &str = "[StateEngine automated notice]";
+
+/// The first line of every notice about how a temporary agent ended, here or
+/// on a paired machine. No reason means nobody could say.
+pub fn notice_headline(name: &str, id: &AgentId, reason: Option<RetirementReason>) -> String {
+    let ending = match reason {
+        Some(RetirementReason::Completed) => "finished",
+        Some(RetirementReason::ParentEnded) => "stopped because its parent session ended",
+        Some(RetirementReason::Cancelled) => "was cancelled",
+        Some(RetirementReason::Expired) => "expired after reaching its TTL",
+        None => "is no longer followed, and how it ended is unknown",
+    };
+    format!("{NOTICE_PREFIX} Temporary agent {name} ({id}) {ending}.")
+}
+
 /// Build one atomic `Door::Host` / owner batch committing both `MessageSent`
 /// (automated completion notice) and `AgentRetired { reason }`, keyed
 /// deterministically on `child_session`. Returns `(batch, notify_agent)`.
@@ -84,27 +100,20 @@ pub fn completion_notice_batch<R: Snapshot>(
     };
     let provider_label = input.provider.map_or("unknown", se_store::Provider::id);
     let model_label = input.model.as_deref().unwrap_or("default");
-    let (headline, reason_key) = match input.reason {
-        RetirementReason::Completed => ("finished", "completed"),
-        RetirementReason::ParentEnded => {
-            ("stopped because its parent session ended", "parent-ended")
-        }
-        RetirementReason::Cancelled => ("was cancelled", "cancelled"),
-        RetirementReason::Expired => ("expired after reaching its TTL", "expired"),
+    let headline = notice_headline(&input.agent.name, &input.agent.id, Some(input.reason));
+    let reason_key = match input.reason {
+        RetirementReason::Completed => "completed",
+        RetirementReason::ParentEnded => "parent-ended",
+        RetirementReason::Cancelled => "cancelled",
+        RetirementReason::Expired => "expired",
     };
     let worktree = input
         .worktree
         .as_ref()
         .map_or_else(String::new, |worktree| format!("{}\n", worktree.text()));
     let mut text = format!(
-        "[StateEngine automated notice] Temporary agent {} ({}) {headline}.\nProvider: {} ({})\nOutcome: {}\nCapture: {}\n{activity}\n{worktree}History: se history --agent {}",
-        input.agent.name,
-        input.agent.id,
-        provider_label,
-        model_label,
-        input.outcome,
-        capture_label,
-        input.agent.name
+        "{headline}\nProvider: {} ({})\nOutcome: {}\nCapture: {}\n{activity}\n{worktree}History: se history --agent {}",
+        provider_label, model_label, input.outcome, capture_label, input.agent.name
     );
     if let Some(excerpt) = excerpt {
         text.push_str("\n\nFinal response excerpt:\n");
@@ -177,6 +186,8 @@ pub struct ApprovalNoticeInput {
     pub summary: String,
     /// Whether `summary` shows the whole request.
     pub summary_complete: bool,
+    /// Whether the request is a form, which only the Owner's answers complete.
+    pub form: bool,
     pub home: std::path::PathBuf,
 }
 
@@ -194,8 +205,13 @@ pub fn approval_notice_batch<R: Snapshot>(
     } else {
         format!("\nThe action line leaves something out. See the full request: {se} approve")
     };
+    let answers = if input.form {
+        " --form '{\"FIELD\": ANSWER}'"
+    } else {
+        ""
+    };
     let text = format!(
-        "[StateEngine approval needed] Agent {} ({}, {}) paused awaiting your approval.\nAction: {} — {}{shortened}\nApprove: {se} approve {}\nDeny:    {se} deny {}",
+        "[StateEngine approval needed] Agent {} ({}, {}) paused awaiting your approval.\nAction: {} — {}{shortened}\nApprove: {se} approve {}{answers}\nDeny:    {se} deny {}",
         input.agent.name,
         input.agent.id,
         input.provider.id(),

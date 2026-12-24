@@ -1,6 +1,8 @@
 //! Owner-approved external seat claims, fenced leases, and blocking mail wait.
 //! Wire types compile without the `listener` feature so IPC clients can speak
 //! the closed external seat protocol cleanly.
+pub use se_types::approval::{FormResponse, is_exact_approval_id};
+use se_types::remote::{RemoteApprovalDecide, RemoteApprovalList};
 use se_types::{AgentId, Generation, MessageId, NativePath, ProjectId, Result, SeError, SessionId};
 use serde::{Deserialize, Serialize};
 
@@ -134,11 +136,23 @@ pub enum ExternalRequest {
         /// the wire when absent, for hosts that predate it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         option_id: Option<String>,
+        /// The answers to a form, by field name; required to approve one. Left
+        /// off the wire when absent, for hosts that predate it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_response: Option<FormResponse>,
+    },
+    /// Owner lists what waits for approval on one paired machine, by the name
+    /// it was added under.
+    RemoteApprovalList {
+        host: String,
+        request: RemoteApprovalList,
+    },
+    /// Owner answers one of those, by its exact ID.
+    RemoteApprovalDecide {
+        host: String,
+        request: Box<RemoteApprovalDecide>,
     },
 }
-
-/// An option ID as listed: 512 bytes, each perhaps written as an escape.
-const MAX_OPTION_ID_BYTES: usize = 4096;
 
 /// Turn state an external seat's runner reports for its agent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -185,11 +199,20 @@ impl ExternalRequest {
             }
             Self::SessionActivity { agent, .. } => validate_seat_selector(agent.as_deref()),
             Self::ToolApprovalList { .. } => Ok(()),
+            Self::RemoteApprovalList { host, request } => {
+                se_core::ops::remote::validate_alias(host)?;
+                request.validate()
+            }
+            Self::RemoteApprovalDecide { host, request } => {
+                se_core::ops::remote::validate_alias(host)?;
+                request.validate()
+            }
             Self::ToolApprovalDecide {
                 target,
                 reason,
                 exact_id,
                 option_id,
+                form_response,
                 ..
             } => {
                 if *exact_id && !is_exact_approval_id(target) {
@@ -201,25 +224,11 @@ impl ExternalRequest {
                         "a pending `apr_...` ID or an agent name/ID without control characters",
                     ));
                 }
-                if let Some(reason) = reason
-                    && (reason.len() > 512 || reason.chars().any(char::is_control))
-                {
-                    return Err(SeError::invalid(
-                        "approval reason",
-                        "at most 512 bytes without control characters",
-                    ));
-                }
-                if let Some(option) = option_id
-                    && (option.is_empty()
-                        || option.len() > MAX_OPTION_ID_BYTES
-                        || option.chars().any(char::is_control))
-                {
-                    return Err(SeError::invalid(
-                        "approval option",
-                        "the `id` of one of the request's `options`, exactly as listed",
-                    ));
-                }
-                Ok(())
+                se_types::approval::validate_approval_answer(
+                    reason.as_deref(),
+                    option_id.as_deref(),
+                    form_response.as_ref(),
+                )
             }
             Self::MailWait {
                 agent,
@@ -266,17 +275,6 @@ fn validate_seat_selector(agent: Option<&str>) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Whether `target` has the one form an approval ID takes: `apr_` and 16
-/// lowercase hexadecimal digits.
-pub fn is_exact_approval_id(target: &str) -> bool {
-    target.strip_prefix("apr_").is_some_and(|digits| {
-        digits.len() == 16
-            && digits
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
 }
 
 pub(crate) fn not_an_exact_approval_id() -> SeError {

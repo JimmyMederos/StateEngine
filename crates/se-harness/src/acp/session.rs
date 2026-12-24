@@ -3,6 +3,7 @@
 mod approvals;
 mod durability;
 mod events;
+mod forms;
 mod mode;
 pub(crate) mod replay;
 mod setup;
@@ -63,6 +64,8 @@ pub struct Observation {
     pub live_stderr_issue: Option<crate::harness::failure_class::FailureCategory>,
     pub current_mode: Option<String>,
     pub permissions: Vec<PermissionView>,
+    /// Whether a form still waits for an answer or for that answer to be written.
+    pub form_open: bool,
     pub completed: Vec<u64>,
     pub autonomous_pending: bool,
     pub last_prompt_error: Option<PromptErrorState>,
@@ -165,6 +168,7 @@ struct State {
     prompt_errors: VecDeque<PromptErrorState>,
     used_keys: BTreeSet<String>,
     permissions: BTreeMap<u64, Permission>,
+    forms: forms::Forms,
     next_permission: u64,
     cancelling: Cancellation,
     phase_started: Option<std::time::Instant>,
@@ -293,6 +297,7 @@ impl Session {
             live_stderr_issue: transport.live_stderr_issue,
             current_mode: state.current_mode.clone(),
             permissions: state.permissions.values().map(|v| v.view.clone()).collect(),
+            form_open: !state.forms.is_empty(),
             completed: state.completed.iter().map(|v| v.request).collect(),
             autonomous_pending: state.autonomous.as_ref().is_some_and(Turn::has_items),
             last_prompt_error: state.last_prompt_error.clone(),
@@ -327,7 +332,7 @@ impl Session {
                 "initialize",
                 json!({"protocolVersion":1,
                     "clientInfo":{"name":"stateengine","version":env!("CARGO_PKG_VERSION")},
-                    "clientCapabilities":self.client.capabilities()}),
+                    "clientCapabilities":forms::advertise(self.policy, self.client.capabilities())}),
                 remaining(&cx, until)?,
             )
             .await;
@@ -366,6 +371,7 @@ impl Session {
                 || state.cancelling != Cancellation::None
                 || state.completed.len() >= 4
                 || !state.permissions.is_empty()
+                || !state.forms.is_empty()
             {
                 return Err(failure(
                     "ACP input",
@@ -451,7 +457,7 @@ impl Session {
         let _input = self
             .lock_input(until, "ACP cancellation", "input queue remains owned")
             .await?;
-        let (conversation, requests) = {
+        let (conversation, requests, forms) = {
             let mut state = self.lock()?;
             if state.active.is_none() {
                 return Ok(());
@@ -479,6 +485,7 @@ impl Session {
                         Ok((*request, permission.id.clone(), permission.select(None)?))
                     })
                     .collect::<Result<Vec<_>>>()?,
+                state.forms.withdraw(),
             )
         };
         self.signal();
@@ -488,6 +495,8 @@ impl Session {
                 .await?;
             self.lock()?.permissions.remove(&request);
         }
+        self.send_form_replies(forms, remaining(&cx, until)?)
+            .await?;
         self.connection
             .notify(
                 "session/cancel",

@@ -95,19 +95,34 @@ impl Mailboxes {
         .ok_or_else(|| {
             refused("this return-mail route has no retained source intent or contact")
         })?;
-        let terminal = HumanTerminal::Refused {
-            reason: "a native source agent session, never human authority".into(),
-        };
-        let admission = source_admission(source);
-        let binding = host
-            .resolve_binding(&alias, source.context(), &admission, &terminal)
-            .await?;
-        if binding.device().host != route.peer {
-            return Err(refused(
-                "the return-mail alias changed machine; restore the original destination through pairing",
-            ));
-        }
-        let client = host.connection(&binding, &source.context()).await?;
+        let (binding, client) = connect(host, source, &alias, route.peer).await?;
         Ok((binding, client, alias))
     }
+}
+
+/// Reach `peer` under its saved name, as the source agent and never its Owner.
+pub(super) async fn connect(
+    host: &dyn ReturnMailHost,
+    source: &VerifiedSourceSession,
+    alias: &str,
+    peer: RemoteHostId,
+) -> Result<(Binding, Arc<dyn RemoteClient>)> {
+    let terminal = HumanTerminal::Refused {
+        reason: "a native source agent session, never human authority".into(),
+    };
+    let binding = host
+        .resolve_binding(
+            alias,
+            source.context(),
+            &source_admission(source),
+            &terminal,
+        )
+        .await?;
+    if binding.device().host != peer {
+        return Err(refused(
+            "the return-mail alias changed machine; restore the original destination through pairing",
+        ));
+    }
+    let client = host.connection(&binding, &source.context()).await?;
+    Ok((binding, client))
 }

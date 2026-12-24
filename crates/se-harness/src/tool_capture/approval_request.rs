@@ -109,11 +109,8 @@ impl Asked<'_> {
             }
         }
         let marks = RedactedToolRequest {
-            redacted: !scrub.paths.is_empty(),
-            redacted_paths: scrub.paths.into_iter().collect(),
-            terminal_escaped: scrub.escaped,
             from_earlier_update: self.call.borrowed.iter().map(|at| (*at).into()).collect(),
-            ..RedactedToolRequest::default()
+            ..scrub.marks()
         };
         bound(&Value::Object(full), &self.gaps(), &marks)
     }
@@ -132,6 +129,36 @@ impl Asked<'_> {
             .map(|field| gap(field, Some(OmissionReason::EarlierUpdateDiffers)))
             .chain(unsent.map(|field| gap(field, None)))
             .collect()
+    }
+}
+
+/// A form the agent asks the Owner to fill in. `summary` is its message, which
+/// never holds the fields, so it is never complete.
+pub(crate) fn present_form(
+    message: &str,
+    schema: &Map<String, Value>,
+    tool_call: Option<&Value>,
+) -> ApprovalSummary {
+    let mut scrub = Scrub::default();
+    let mut full = Map::new();
+    full.insert("kind".into(), "elicitation_form".into());
+    let input = scrub.under("raw_input", |scrub| {
+        json!({
+            "message": scrub.under("message", |scrub| scrub.text(message)),
+            "requestedSchema": scrub.under("requestedSchema", |scrub| scrub.schema(schema)),
+        })
+    });
+    full.insert("raw_input".into(), input);
+    if let Some(id) = tool_call.filter(|id| !id.is_null()) {
+        let shown = scrub.under("metadata", |scrub| {
+            scrub.under("toolCallId", |scrub| scrub.value(id))
+        });
+        full.insert("metadata".into(), json!({"toolCallId": shown}));
+    }
+    ApprovalSummary {
+        text: redact::sanitize_detail(message),
+        complete: false,
+        request: Arc::new(bound(&Value::Object(full), &[], &scrub.marks())),
     }
 }
 
@@ -167,6 +194,16 @@ impl Default for Scrub {
 }
 
 impl Scrub {
+    /// What the finished request says about everything replaced in it.
+    fn marks(self) -> RedactedToolRequest {
+        RedactedToolRequest {
+            redacted: !self.paths.is_empty(),
+            redacted_paths: self.paths.into_iter().collect(),
+            terminal_escaped: self.escaped,
+            ..RedactedToolRequest::default()
+        }
+    }
+
     fn under<T>(&mut self, name: &str, read: impl FnOnce(&mut Self) -> T) -> T {
         let parent = self.at.len();
         self.at.push('/');
@@ -270,6 +307,41 @@ impl Scrub {
             out.insert("metadata".into(), Value::Object(metadata));
         }
         out
+    }
+
+    /// A form's fields are descriptions, not values, so one named like a
+    /// credential stays readable and loses only what the agent filled in for it.
+    fn schema(&mut self, schema: &Map<String, Value>) -> Value {
+        let mut out = Map::new();
+        for (key, value) in schema {
+            match value.as_object().filter(|_| key == "properties") {
+                Some(fields) => {
+                    let fields = self.under(key, |scrub| {
+                        let shown = fields.iter().map(|(name, field)| {
+                            let hidden = redact::is_sensitive_key(name);
+                            let shown = scrub.under(name, |scrub| scrub.field(field, hidden));
+                            (name.clone(), shown)
+                        });
+                        shown.collect()
+                    });
+                    out.insert(key.clone(), Value::Object(fields));
+                }
+                None => self.insert(&mut out, key, value, false, &Invocation::default()),
+            }
+        }
+        Value::Object(out)
+    }
+
+    fn field(&mut self, field: &Value, hidden: bool) -> Value {
+        let Value::Object(parts) = field else {
+            return self.value(field);
+        };
+        let mut out = Map::new();
+        for (key, part) in parts {
+            let hide = hidden && key == "default";
+            self.insert(&mut out, key, part, hide, &Invocation::default());
+        }
+        Value::Object(out)
     }
 
     fn value(&mut self, value: &Value) -> Value {

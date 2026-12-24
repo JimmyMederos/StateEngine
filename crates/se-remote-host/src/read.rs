@@ -396,5 +396,6 @@ fn observe(
         pending: Read::Present {
             value: facts.pending,
         },
+        pending_approvals: None,
     })
 }

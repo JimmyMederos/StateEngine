@@ -3,18 +3,12 @@
     feature = "remote",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
+use se_host::remote::broker::RemoteBroker;
 use se_host::remote::*;
-use se_host::remote::{
-    auth::VerifiedLocalOwner,
-    bindings::{ProtectedBindings, SavedBinding},
-    broker::RemoteBroker,
-    keys::ProtectedCredential,
-};
 use se_host::*;
 use se_store::*;
 use se_types::Read;
 use serde_json::json;
-use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -23,6 +17,9 @@ use std::sync::{
 mod support;
 use support::session;
 use support::*;
+#[path = "support/paired_source.rs"]
+mod paired_source;
+use paired_source::{seed_source_credential, source_binding};
 struct Target {
     connects: AtomicUsize,
     list_calls: Arc<AtomicUsize>,
@@ -101,103 +98,6 @@ fn require_refusal(reply: &serde_json::Value, reason: impl Into<String>) -> Chec
         reply.get("error").is_some() || reply.pointer("/result/isError") == Some(&json!(true)),
         reason,
     )
-}
-
-fn seed_source_credential(
-    f: &Fixture,
-    session: &se_types::SessionId,
-    credential: RecordId,
-    at: i64,
-) -> Check {
-    let (mut direct, lease) = direct(f)?;
-    direct.append(
-        f.batch(
-            f.owner_project(),
-            Some(fixture::request("source-credential")?),
-            vec![
-                session::prepared(f, session, &f.a),
-                session::activated(session)?,
-                EventBody::CredentialIssued {
-                    credential,
-                    session: session.clone(),
-                    purpose: "http".into(),
-                    secret_sha256: {
-                        use sha2::{Digest, Sha256};
-                        Sha256::digest(b"source-independent").into()
-                    },
-                    expires_at_us: at + 300_000_000,
-                    activation_deadline_us: at + 60_000_000,
-                    expected: Expected::Absent,
-                },
-                EventBody::CredentialActivated {
-                    credential,
-                    session: session.clone(),
-                    expected: revision(1)?,
-                    first_request: Some(session::record()?),
-                },
-            ],
-        )?,
-        &*lease,
-    )?;
-    direct.close()?;
-    drop(lease);
-    Ok(())
-}
-
-fn source_binding(
-    f: &Fixture,
-    at: i64,
-) -> Result<(Arc<ProtectedBindings>, PathBuf, RemoteHostId), Box<dyn std::error::Error>> {
-    let owner = VerifiedLocalOwner::from_native(
-        &f.admission(Scope::Registry, Actor::Human(f.owner.clone())),
-        &se_core::admission::HumanTerminal::OutsideAgentTree,
-    )?;
-    let files = Arc::new(se_host::state_files::Files::open(
-        &f.options.state_directory,
-    )?);
-    let records = Arc::new(ProtectedBindings::new(
-        files.clone(),
-        f.options.state_directory.clone(),
-    ));
-    let grant = RemoteGrantId::from_parts(1_700_000_000_000, [33; 10])?;
-    let path = records.key_path(&grant);
-    let key = ProtectedCredential::initialize(&owner, files, path.clone())?;
-    let source_host = RemoteHostId(se_types::Sha256::from_bytes([31; 32]));
-    let host_id = RemoteHostId(se_types::Sha256::from_bytes([32; 32]));
-    let device = MachineSession {
-        host: host_id,
-        grant,
-        device: RemoteDeviceId::from_parts(1_700_000_000_000, [34; 10])?,
-        subject: RemoteSubject::Machine { host: source_host },
-        scope: RemoteScope {
-            targets: vec![RemoteTarget {
-                project: f.project.clone(),
-                agent: f.b.clone(),
-            }],
-            verbs: vec![RemoteVerb::List],
-        },
-        authority_revision: 1,
-        expires_at: se_types::UnixMicros::new((at + 300_000_000) as u64)?,
-    };
-    records.save(
-        &owner,
-        SavedBinding {
-            connected: true,
-            forward: Some(ssh::ForwardConfig {
-                destination: "example.org".into(),
-                local: "127.0.0.1:443".parse()?,
-                remote_port: 443,
-                command: "se remote __authorize".into(),
-                host: host_id,
-            }),
-            alias: "box".into(),
-            route: "127.0.0.1:443".parse()?,
-            paired: device.clone(),
-            credential_sha256: CredentialDigest(key.credential_sha256()),
-        },
-        None,
-    )?;
-    Ok((records, path, source_host))
 }
 
 /// Protects: actual MCP admission and protected aliases remain effective after a source broker caches a connection.

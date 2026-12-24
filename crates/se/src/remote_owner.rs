@@ -45,6 +45,9 @@ impl crate::remote_cli::OwnerCommands for Host {
             crate::bootstrap::Bootstrap::resolve_remote_owner(Some(home), no_color, json)?;
         crate::route::remote_owner::execute_bounded(&context, input, &bound)
     }
+    fn approvals(&self, name: &str, matches: &clap::ArgMatches) -> io::Result<u8> {
+        crate::approval::run_remote(name, matches)
+    }
 }
 impl crate::remote_cli::Presentation for Host {
     fn help_grammar(&self, command: Command) -> Command {

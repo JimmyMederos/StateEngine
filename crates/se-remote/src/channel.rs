@@ -1,6 +1,7 @@
 //! Authenticated socket boundary supplied by the native host.
 use super::{
-    CredentialSource, MachineSession, RemoteFuture, RemoteRoute,
+    CredentialSource, MachineSession, REMOTE_CAPABILITIES_HEADER, RemoteCapabilities, RemoteFuture,
+    RemoteRoute,
     transport_io::{BudgetIo, FramedIo},
 };
 use se_types::{Detail, SeError, details};
@@ -8,6 +9,17 @@ use std::{sync::Arc, time::Duration};
 use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
 pub type Socket = WebSocketStream<FramedIo<BudgetIo<TcpStream>>>;
+/// Keep what the peer named in its Upgrade reply beside its socket.
+pub fn upgraded(
+    mut socket: Socket,
+    reply: &tokio_tungstenite::tungstenite::handshake::client::Response,
+) -> Socket {
+    let named = reply.headers().get(REMOTE_CAPABILITIES_HEADER);
+    let named = named.and_then(|value| value.to_str().ok());
+    let peer = named.map(RemoteCapabilities::parse).unwrap_or_default();
+    socket.get_mut().set_peer(peer);
+    socket
+}
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub fn unavailable(reason: &str) -> SeError {
     unavailable_with_next_step(

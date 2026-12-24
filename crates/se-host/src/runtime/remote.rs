@@ -3,6 +3,7 @@ use super::*;
 use crate::remote::broker::RemoteBroker;
 use se_types::{Result, SeError};
 use std::sync::Arc;
+pub(crate) mod approvals;
 #[cfg(feature = "remote")]
 mod setup;
 impl HostedRuntime {
@@ -26,14 +27,7 @@ pub(super) async fn execute(
     let mut operation = *operation;
     #[cfg(feature = "remote")]
     let _work = context.mail_waits.client_work()?;
-    #[cfg(feature = "remote")]
-    setup::ensure(context, deadline).await?;
-    let broker = context.mail_waits.remote().ok_or_else(|| {
-        SeError::invalid(
-            "remote binding",
-            "an Owner-configured source broker; remote mode is disabled, with no Owner fallback",
-        )
-    })?;
+    let broker = broker(context, deadline).await?;
     let source = admit_source(
         context,
         broker,
@@ -76,12 +70,9 @@ pub(super) async fn execute(
     let key = operation.idempotency_key().map(ToString::to_string);
     let operation_name = operation.meta().name;
     #[cfg(feature = "remote")]
-    let outgoing = match &operation {
-        se_core::ops::AnyOp::RemoteSend(input) => Some(input.clone()),
-        _ => None,
-    };
-    #[cfg(feature = "remote")]
-    let mailing_source = source.clone();
+    let kept = source
+        .clone()
+        .and_then(|source| Kept::of(&operation, source));
     let timeout = deadline.remaining()?;
     let output = tokio::time::timeout(
         timeout,
@@ -90,22 +81,8 @@ pub(super) async fn execute(
     .await
     .map_err(|_| timed_out(operation_name, key, timeout))??;
     #[cfg(feature = "remote")]
-    if let (Some(input), Some(source), se_core::ops::AnyOutput::RemoteSend(result)) =
-        (outgoing, mailing_source, &output)
-    {
-        broker
-            .remember_send(context, &source, &input, &result.value)
-            .await
-            .map_err(|cause| {
-                SeError::new(se_types::Detail::CommitOutcomeUnknown(
-                    se_types::details::CommitOutcomeUnknown {
-                        operation: "remote.send".into(),
-                        key: Some(input.request.idempotency_key.to_string()),
-                        natural_events: Vec::new(),
-                    },
-                ))
-                .with_cause(cause)
-            })?;
+    if let Some(kept) = kept {
+        kept.save(context, broker, &output).await?;
     }
     Ok(ExecutedCall {
         host_phases: Default::default(),
@@ -114,6 +91,98 @@ pub(super) async fn execute(
         committed: None,
         capture_commits: vec![],
         capture_keys: vec![],
+    })
+}
+
+/// What this machine keeps about an agent's accepted request, so that a reply or
+/// a helper's ending still reaches that agent.
+#[cfg(feature = "remote")]
+struct Kept {
+    source: crate::remote::broker::VerifiedSourceSession,
+    key: se_types::IdempotencyKey,
+    request: KeptRequest,
+}
+#[cfg(feature = "remote")]
+enum KeptRequest {
+    Send(Box<se_core::ops::remote::RemoteSendCall>),
+    Helper { host: String },
+}
+#[cfg(feature = "remote")]
+impl Kept {
+    fn of(
+        operation: &se_core::ops::AnyOp,
+        source: crate::remote::broker::VerifiedSourceSession,
+    ) -> Option<Self> {
+        let (key, request) = match operation {
+            se_core::ops::AnyOp::RemoteSend(input) => (
+                input.request.idempotency_key.clone(),
+                KeptRequest::Send(Box::new(input.clone())),
+            ),
+            se_core::ops::AnyOp::RemoteDelegate(input) => (
+                input.request.idempotency_key.clone(),
+                KeptRequest::Helper {
+                    host: input.host.clone(),
+                },
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            source,
+            key,
+            request,
+        })
+    }
+
+    /// The destination has already accepted the request, so a failure to save
+    /// it here is an unknown outcome that the original key resolves.
+    async fn save(
+        self,
+        context: &ExecutionContext,
+        broker: &Arc<RemoteBroker>,
+        output: &se_core::ops::AnyOutput,
+    ) -> Result<()> {
+        use se_core::ops::AnyOutput;
+        let (operation, saved) = match (&self.request, output) {
+            (KeptRequest::Send(input), AnyOutput::RemoteSend(result)) => (
+                "remote.send",
+                broker
+                    .remember_send(context, &self.source, input, &result.value)
+                    .await,
+            ),
+            (KeptRequest::Helper { host }, AnyOutput::RemoteDelegate(result)) => (
+                "remote.delegate",
+                broker
+                    .remember_helper(context, &self.source, host, &result.value)
+                    .await,
+            ),
+            _ => return Ok(()),
+        };
+        saved.map_err(|cause| {
+            SeError::new(se_types::Detail::CommitOutcomeUnknown(
+                se_types::details::CommitOutcomeUnknown {
+                    operation: operation.into(),
+                    key: Some(self.key.to_string()),
+                    natural_events: Vec::new(),
+                },
+            ))
+            .with_cause(cause)
+        })
+    }
+}
+
+/// The source broker, loaded from the saved protected bindings on first use.
+async fn broker<'a>(
+    context: &'a ExecutionContext,
+    #[cfg_attr(not(feature = "remote"), expect(unused_variables))]
+    deadline: &crate::client::lease::Deadline,
+) -> Result<&'a Arc<RemoteBroker>> {
+    #[cfg(feature = "remote")]
+    setup::ensure(context, deadline).await?;
+    context.mail_waits.remote().ok_or_else(|| {
+        SeError::invalid(
+            "remote binding",
+            "an Owner-configured source broker; remote mode is disabled, with no Owner fallback",
+        )
     })
 }
 

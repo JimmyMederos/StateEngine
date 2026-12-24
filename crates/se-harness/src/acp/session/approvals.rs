@@ -20,6 +20,7 @@ impl Session {
         if state.failure.is_some() {
             return Ok(Vec::new());
         }
+        let forms = state.forms.waiting();
         Ok(state
             .permissions
             .values()
@@ -31,6 +32,7 @@ impl Session {
                 grant: se_core::ops::ApprovalGrant::ONE_CALL,
                 requested_at_us: p.requested_at_us,
             })
+            .chain(forms)
             .collect())
     }
 

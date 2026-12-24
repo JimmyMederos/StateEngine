@@ -40,12 +40,7 @@ pub fn authorize_stop(
     launched: se_types::Read<LaunchAttribution>,
     now: i64,
 ) -> Result<RemoteAdmission> {
-    if grant.state != GrantState::Active || grant.expires_at_us <= now {
-        return Err(scope::unreadable(
-            "remote grant",
-            "machine session is expired or revoked; the machine owner can explicitly reconnect with se remote add",
-        ));
-    }
+    require_current(&grant, now)?;
     let foreign = |reason: String| {
         se_types::SeError::new(se_types::Detail::CapabilityInvalid(
             se_types::details::CapabilityInvalid {

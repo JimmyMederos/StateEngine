@@ -233,6 +233,22 @@ pub(crate) fn ask_as_seat(
     name: &str,
     arguments: Value,
 ) -> se_types::Result<Value> {
+    let operation = RawOperation {
+        name: name.into(),
+        key: arguments["idempotency_key"]
+            .as_str()
+            .map(str::parse)
+            .transpose()?,
+        arguments,
+    };
+    exchange_as_seat(owner, capability, IpcRequest::Operation(operation))
+}
+
+pub(crate) fn exchange_as_seat(
+    owner: &Owner,
+    capability: &str,
+    request: IpcRequest,
+) -> se_types::Result<Value> {
     let secret = Secret::new(capability.as_bytes().to_vec())?;
     let (mut connection, endpoint, options) =
         connect(&owner.home, ClientCredential::ExternalSession(secret))?;
@@ -243,14 +259,7 @@ pub(crate) fn ask_as_seat(
         authority: None,
         presence: None,
         cli_selections: None,
-        request: IpcRequest::Operation(RawOperation {
-            name: name.into(),
-            key: arguments["idempotency_key"]
-                .as_str()
-                .map(str::parse)
-                .transpose()?,
-            arguments,
-        }),
+        request,
     };
     Ok(connection.exchange(call, &options)?.value)
 }

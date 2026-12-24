@@ -75,7 +75,7 @@ impl Mailboxes {
             }],
         )
         .await?;
-        host.enable_return_mail();
+        self.note_saved(host);
         Ok(())
     }
 

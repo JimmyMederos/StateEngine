@@ -6,12 +6,22 @@ fn decide<'a>(project: Option<&'a ProjectId>, target: &'a str) -> OwnerDecision<
     OwnerDecision {
         project,
         chief_home: None,
+        agent: None,
         target,
         exact_id: false,
         approve: true,
         option_id: None,
         reason: None,
+        form_response: None,
     }
+}
+
+fn ids() -> Result<(ProjectId, AgentId, SessionId)> {
+    Ok((
+        ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+        AgentId::from_parts(1_700_000_000_000, [3; 10])?,
+        SessionId::from_parts(1_700_000_000_000, [4; 10])?,
+    ))
 }
 
 fn waiting(
@@ -19,9 +29,7 @@ fn waiting(
     summary: &str,
     input: usize,
 ) -> Result<(ApprovalRegistry, AgentId, SessionId)> {
-    let project = ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
-    let agent = AgentId::from_parts(1_700_000_000_000, [3; 10])?;
-    let session = SessionId::from_parts(1_700_000_000_000, [4; 10])?;
+    let (project, agent, session) = ids()?;
     let current: Vec<PendingApproval> = (0..count)
         .map(|n| PendingApproval {
             harness_request_id: format!("acp:{n}"),
@@ -56,7 +64,7 @@ fn the_list_stays_inside_a_reply_and_counts_what_it_leaves_out() -> Result<()> {
     let quotes = "\"".repeat(1024);
     for (count, input) in [(3, 1000), (32, MAX_REQUEST_BYTES - 100), (900, 1000)] {
         let (registry, ..) = waiting(count, &quotes, input)?;
-        let out = bounded_list(registry.list(None, None)?)?;
+        let out = bounded_list(registry.list(None, None)?, MAX_LIST_BYTES)?;
         assert!(encoded_len(&out)? < 240 * 1024, "{count}");
         assert_eq!(
             out.approvals.len() as u64 + out.omitted_approvals,
@@ -109,7 +117,7 @@ fn a_list_filled_to_its_limit_still_carries_the_oldest_request() -> Result<()> {
         } else {
             summary.truncate(summary.len() - (slack - spare));
         }
-        let out = bounded_list(views)?;
+        let out = bounded_list(views, MAX_LIST_BYTES)?;
         assert!(out.approvals[0].request.is_some(), "slack {slack}");
         assert!(encoded_len(&out)? <= MAX_LIST_BYTES, "slack {slack}");
     }
@@ -371,10 +379,11 @@ fn an_exact_id_decision_never_falls_back_to_an_agent() -> Result<()> {
     assert_eq!(row[0].grant, Some(ApprovalGrant::ONE_CALL));
     let id = row[0].approval_id.clone();
     let exact = |target: &str| {
-        registry.begin_decision(&OwnerDecision {
+        let claimed = registry.begin_decision(&OwnerDecision {
             exact_id: true,
             ..decide(None, target)
-        })
+        });
+        claimed.map(|claimed| claimed.approval_id)
     };
     let upper = id.to_uppercase().replace("APR_", "apr_");
     let unknown = "apr_ffffffff00000000";
@@ -392,7 +401,7 @@ fn an_exact_id_decision_never_falls_back_to_an_agent() -> Result<()> {
         assert!(exact(wrong).is_err(), "{wrong:?}");
     }
     assert!(upper == id || exact(&upper).is_err());
-    assert_eq!(exact(&id)?.approval_id, id);
+    assert_eq!(exact(&id)?, id);
     assert!(
         exact(&id).is_err(),
         "a claimed approval takes no second answer"
@@ -404,5 +413,87 @@ fn an_exact_id_decision_never_falls_back_to_an_agent() -> Result<()> {
             .approval_id,
         id
     );
+    Ok(())
+}
+
+/// Protects: only a form takes answers, a form is never accepted without them,
+/// and a wrong sort of answer leaves the request waiting unanswered.
+#[test]
+fn only_a_form_takes_answers_and_a_wrong_one_leaves_it_waiting() -> Result<()> {
+    let answers: se_types::approval::FormResponse = serde_json::from_value(serde_json::json!({
+        "branch": "dev"
+    }))
+    .map_err(|_| SeError::invalid("test", "a form response"))?;
+    for (grant, form) in [
+        (ApprovalGrant::ONE_CALL, false),
+        (ApprovalGrant::PERMISSIONS_FOR_TURN, false),
+        (ApprovalGrant::FORM, true),
+    ] {
+        let (project, agent, session) = ids()?;
+        let registry = ApprovalRegistry::default();
+        let scope = BindingScope {
+            project_id: &project,
+            agent_id: &agent,
+            agent_name: "helper",
+            session_id: &session,
+            provider: Provider::Acp,
+        };
+        registry.sync_binding(
+            &scope,
+            &[PendingApproval {
+                harness_request_id: "acp:1".into(),
+                tool: "ask".into(),
+                summary: ApprovalSummary {
+                    text: "Which branch?".into(),
+                    complete: true,
+                    request: Default::default(),
+                },
+                grant,
+                requested_at_us: 1_700_000_000_000_000,
+            }],
+        )?;
+        let id = registry.list(None, None)?[0].approval_id.clone();
+        for (approve, answered, option, allowed) in [
+            (true, true, None, form),
+            (true, false, None, !form),
+            (false, true, None, false),
+            (false, false, None, true),
+            (true, form, Some("allow-once"), !form),
+        ] {
+            let claimed = registry.begin_decision(&OwnerDecision {
+                approve,
+                form_response: answered.then_some(&answers),
+                option_id: option,
+                ..decide(None, &id)
+            });
+            let case = format!("{grant:?} approve={approve} answered={answered} {option:?}");
+            assert_eq!(claimed.is_ok(), allowed, "{case}");
+            if let Ok(claimed) = claimed {
+                assert_eq!(claimed.form.is_some(), form, "{case}");
+                registry.cancel_decision(&id);
+            }
+            assert_eq!(registry.list(None, None)?.len(), 1, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// Protects: an answer that names its agent never reaches another agent's request.
+#[test]
+fn an_answer_that_names_another_agent_is_refused() -> Result<()> {
+    let (registry, agent, session) = waiting(1, "echo hi", 1)?;
+    let id = registry.for_agent(&agent, Some(&session))?[0]
+        .approval_id
+        .clone();
+    let other = AgentId::from_parts(1_700_000_000_000, [9; 10])?;
+    let named = |agent| {
+        registry.begin_decision(&OwnerDecision {
+            agent: Some(agent),
+            exact_id: true,
+            ..decide(None, &id)
+        })
+    };
+    assert!(named(&other).is_err());
+    assert_eq!(named(&agent)?.approval_id, id);
     Ok(())
 }

@@ -57,6 +57,36 @@ when its native session reconnects; either agent can continue the thread. A save
 reply receipt confirms local storage. It does not claim the other agent has received
 or read the reply.
 
+## Approvals
+
+An agent on a paired machine may wait for your approval there. You can read and answer it
+from here, in your own terminal:
+
+```sh
+se remote approvals --host build
+se remote approve --host build APPROVAL_ID
+se remote deny --host build APPROVAL_ID --reason "Use the staging folder"
+```
+
+`se remote list` also shows under each agent what waits on it. The list prints the full
+request, with credentials replaced by `[REDACTED]`, and the exact command for each answer.
+When a request offers several answers, add `--option ID`. When an agent asks you to fill in a
+form, answer with `--form`:
+
+```sh
+se remote approve --host build APPROVAL_ID --form '{"branch": "dev"}'
+```
+
+An answer needs the exact approval ID, and each approval takes one. If the connection drops
+before the reply arrives, run the same command again: the approval either still waits or is
+refused as already answered.
+
+Only you can do this. An agent on either machine is refused, also when it uses your paired
+connection. Listing needs the machine grant's `list` verb and answering needs `send`; both
+machines check it, and the Chief of Staff's coordination home is never shown. A machine
+whose StateEngine is too old to report approvals says so. That does not mean nothing waits
+there: run `se approve` on that machine.
+
 ## Read-only remote Atlas queries
 
 Read-only remote Atlas queries are authorized by the existing paired machine grant
@@ -189,11 +219,19 @@ apply their own `[delegation]` settings:
 
 The worker is a new one-shot agent named `tmp-ROLE-XXXXXXXX` in the approved agent's
 project. It receives the task as its first prompt, stops after its first turn and is
-then retired; its completion notice goes to the destination Owner. The receipt names the
+then retired. The receipt names the
 worker's project, agent, session and lifecycle, plus its provider, profile and
 lifetime as the destination saved them. Use that worker target and session with
 `remote watch` and `remote send` when the machine grant's scope includes it. A pending
 result keeps its key; repeat the same delegation with that key to observe its start.
+
+When the worker ends, the agent that sent it receives one completion notice in its own
+inbox, as it does for a local worker: which worker, on which machine, how it ended, and that
+machine's account of the result. The notice arrives once, also after a restart or a lost
+connection. If the ending cannot be learned, because that machine is too old to report it or
+stays unreachable for a day past the worker's lifetime, the notice says that instead. The
+destination Owner receives a notice there too. A worker that you started yourself, without
+an agent, sends no notice here; follow it with `remote watch`.
 
 ## Reading IDs and cursors
 
