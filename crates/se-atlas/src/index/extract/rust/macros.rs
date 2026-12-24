@@ -9,10 +9,11 @@
 use super::{item_kind, split_word, strip_attributes, visibility};
 use crate::index::extract::{
     char_prefix,
+    generic::first_word,
     kind::SymbolKind,
     members::{offset_in, split_after},
-    outline::{ident, skip_group, trailing_ident},
-    symbols::collapse,
+    outline::{ident, keyword, skip_group, trailing_ident},
+    symbols::{collapse, find_words},
 };
 
 /// Arguments of one call recorded at most.
@@ -325,18 +326,14 @@ pub(crate) fn makes(rules: &str, known: impl Fn(&str) -> Vec<Makes>) -> Vec<Make
         let mut made = made_vars(body);
         made.extend(handed_on(body, &known));
         for (kind, var, owner) in made {
-            let Some(place) = places.iter().find(|place| place.var == var) else {
-                continue;
-            };
-            let made = Makes {
+            let place = places.iter().find(|(name, ..)| *name == var);
+            let made = place.map(|(_, index, repeats)| Makes {
                 kind,
-                arg: place.index.saturating_add(1),
-                repeats: place.repeats,
+                arg: index.saturating_add(1),
+                repeats: *repeats,
                 owner,
-            };
-            if !out.contains(&made) {
-                out.push(made);
-            }
+            });
+            out.extend(made.filter(|made| !out.contains(made)));
         }
     }
     out
@@ -358,149 +355,73 @@ fn next_group(text: &str) -> Option<(&str, &str)> {
     ))
 }
 
-/// A `$name` leading one argument of a rule's pattern.
-struct Position<'t> {
-    var: &'t str,
-    index: u16,
-    repeats: Option<Separator>,
-}
-
-/// The `$name`s that lead an argument of `pattern`. Past a repetition no
-/// argument has a fixed place.
-fn places(pattern: &str) -> Vec<Position<'_>> {
+/// The `$name`s that lead an argument of `pattern`, with its place and what
+/// parts it from the next where it repeats. Past a repetition no argument has
+/// a fixed place.
+fn places(pattern: &str) -> Vec<(&str, u16, Option<Separator>)> {
     let mut out = Vec::new();
-    let (mut index, mut leads) = (0u16, true);
-    let mut rest = pattern.trim_start();
-    while let Some(first) = rest.chars().next() {
-        if let Some(group) = rest.strip_prefix("$(") {
-            let after = skip_group(&rest[1..], b'(', b')');
-            let inner = &group[..(group.len() - after.len()).saturating_sub(1)];
-            let (explicit, operator, tail) = repetition(after);
-            rest = tail.trim_start();
-            if inner.trim_start().starts_with('#') {
-                continue;
-            }
-            if operator == Some('?') {
-                let optional = inner.trim_start();
-                if let Some(next) = optional.strip_prefix([',', ';']) {
-                    index = index.saturating_add(1);
-                    if let Some(var) = leading_var(next) {
-                        out.push(Position {
-                            var,
-                            index,
-                            repeats: None,
-                        });
-                    }
-                    leads = false;
-                }
-                continue;
-            }
-            if leads && let Some(var) = leading_var(inner) {
-                let trailing = match inner.trim_end().chars().next_back() {
-                    Some(',') => Separator::Comma,
-                    Some(';') => Separator::Semicolon,
-                    _ => Separator::None,
-                };
-                out.push(Position {
-                    var,
-                    index,
-                    repeats: Some(explicit.unwrap_or(trailing)),
-                });
-            }
-            return out;
+    let mut parts = entries(pattern).peekable();
+    let mut index = 0u16;
+    while let Some((_, entry)) = parts.next() {
+        // `$(...),+` is cut before its `+`.
+        let next = parts.peek().copied();
+        let next = next.filter(|(_, entry)| entry.trim_start().starts_with(['+', '*', '?']));
+        let led = lead(entry);
+        if let Some((var, group)) = led {
+            let inside = group.map(|group| match group.trim_end().chars().next_back() {
+                Some(',') => Separator::Comma,
+                Some(';') => Separator::Semicolon,
+                _ => Separator::None,
+            });
+            let repeats = inside.map(|inside| next.map_or(inside, |(after, _)| after));
+            out.push((var, index, repeats));
         }
-        if let Some((var, fragment, tail)) = variable(rest) {
-            rest = tail.trim_start();
-            if fragment == "vis" {
-                continue;
-            }
-            if leads {
-                out.push(Position {
-                    var,
-                    index,
-                    repeats: None,
-                });
-            }
-            leads = false;
-            continue;
+        if next.is_some() || led.is_some_and(|(_, group)| group.is_some()) {
+            break;
         }
-        rest = match first {
-            ',' | ';' => {
-                index = index.saturating_add(1);
-                leads = true;
-                &rest[1..]
+        index = index.saturating_add(1);
+        // `$name:ident $(, $alias:ident)?` takes one more, or does not.
+        for (at, _) in entry.match_indices("$(") {
+            let group = &entry[at + 1..];
+            let more = group[1..].trim_start().strip_prefix([',', ';']);
+            let more = more.filter(|_| skip_group(group, b'(', b')').starts_with('?'));
+            if let Some((var, None)) = more.and_then(lead) {
+                out.push((var, index, None));
             }
-            '(' => skip_group(rest, b'(', b')'),
-            '[' => skip_group(rest, b'[', b']'),
-            '{' => skip_group(rest, b'{', b'}'),
-            _ => &rest[first.len_utf8()..],
-        };
-        leads &= matches!(first, ',' | ';') || first.is_whitespace();
-        rest = rest.trim_start();
+            index = index.saturating_add(u16::from(more.is_some()));
+        }
     }
     out
 }
 
-/// The separator and operator after a `$(...)`, and what follows them.
-fn repetition(after: &str) -> (Option<Separator>, Option<char>, &str) {
-    let operator = |c: char| matches!(c, '+' | '*' | '?');
-    let mut chars = after.char_indices();
-    let Some((_, first)) = chars.next() else {
-        return (None, None, after);
-    };
-    if operator(first) {
-        return (None, Some(first), &after[1..]);
-    }
-    let separator = match first {
-        ',' => Some(Separator::Comma),
-        ';' => Some(Separator::Semicolon),
-        _ => None,
-    };
-    match after[first.len_utf8()..].find(operator) {
-        // `=>` and other multi-character separators are at most a few bytes.
-        Some(at) if at < 4 => {
-            let at = first.len_utf8() + at;
-            let sign = after[at..].chars().next();
-            (separator, sign, &after[at + 1..])
-        }
-        _ => (None, None, after),
-    }
-}
-
-/// `$name:fragment` at the start of `text`, and what follows it.
-fn variable(text: &str) -> Option<(&str, &str, &str)> {
-    let rest = text.strip_prefix('$')?;
-    let var = word(rest);
-    let tail = rest[var.len()..].trim_start().strip_prefix(':')?;
-    let tail = tail.trim_start();
-    let fragment = word(tail);
-    (!var.is_empty()).then(|| (var, fragment, &tail[fragment.len()..]))
-}
-
-/// The variable a repeated argument starts with, past attributes and
-/// visibility.
-fn leading_var(text: &str) -> Option<&str> {
-    let mut rest = text.trim_start();
+/// The variable `text` starts with, past attributes and visibility, and the
+/// inside of the `$(...)` it stands in.
+fn lead(text: &str) -> Option<(&str, Option<&str>)> {
+    let (mut rest, mut within) = (text.trim_start(), None);
     loop {
-        if rest.starts_with("$(") {
+        if let Some(group) = rest.strip_prefix("$(") {
             let after = skip_group(&rest[1..], b'(', b')');
-            rest = repetition(after).2.trim_start();
-            continue;
+            let inner = group.get(..(group.len() - after.len()).checked_sub(1)?)?;
+            if inner.trim_start().starts_with('#') && strip_attributes(inner).trim().is_empty() {
+                rest = after.trim_start_matches([',', '*', '+', '?', ' ', '\n']);
+            } else {
+                (rest, within) = (inner.trim_start(), Some(inner));
+            }
+        } else if rest.starts_with('#') {
+            rest = strip_attributes(rest).trim_start();
+            if rest.starts_with('#') {
+                return None;
+            }
+        } else {
+            let named = rest.strip_prefix('$')?;
+            let var = first_word(named);
+            let fragment = named[var.len()..].trim_start().strip_prefix(':');
+            match fragment.and_then(|text| keyword(text.trim_start(), "vis")) {
+                Some(after) => rest = after.trim_start(),
+                None => return (!var.is_empty()).then_some((var, within)),
+            }
         }
-        let (var, fragment, tail) = variable(rest)?;
-        if fragment != "vis" {
-            return Some(var);
-        }
-        rest = tail.trim_start();
     }
-}
-
-/// The leading `[A-Za-z0-9_]*` of `text`.
-fn word(text: &str) -> &str {
-    let end = text
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(text.len());
-    &text[..end]
 }
 
 /// A variable a rule declares, as what, and the enum holding it.
@@ -523,7 +444,7 @@ fn handed_on<'t>(body: &'t str, known: &impl Fn(&str) -> Vec<Makes>) -> Vec<Made
             continue;
         }
         for (index, (after, entry)) in entries(args).take(MAX_ARGS).enumerate() {
-            let (Some(var), Ok(index)) = (value_var(entry), u16::try_from(index)) else {
+            let (Some((var, _)), Ok(index)) = (lead(entry), u16::try_from(index)) else {
                 continue;
             };
             let place = CallArg { index, after };
@@ -539,7 +460,7 @@ fn handed_on<'t>(body: &'t str, known: &impl Fn(&str) -> Vec<Makes>) -> Vec<Made
 fn made_vars(body: &str) -> Vec<MadeVar<'_>> {
     let mut out = Vec::new();
     for (at, _) in body.match_indices('$') {
-        let var = word(&body[at + 1..]);
+        let var = first_word(&body[at + 1..]);
         let before = body[..at].trim_end();
         let before = ["mut", "ref"]
             .into_iter()
@@ -549,53 +470,18 @@ fn made_vars(body: &str) -> Vec<MadeVar<'_>> {
             out.push((kind, var, None));
         }
     }
-    for (at, _) in body.match_indices("enum") {
-        let rest = &body[at + 4..];
-        let owner = word(rest.trim_start());
-        let whole = !body[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
-        if !whole || !rest.starts_with(char::is_whitespace) || owner.is_empty() {
-            continue;
-        }
-        let tail = rest.trim_start()[owner.len()..].trim_start();
-        if !tail.starts_with('{') {
-            continue;
-        }
-        let Some((values, _)) = next_group(tail) else {
-            continue;
-        };
-        if let Some(var) = value_var(values) {
+    for (_, end) in find_words(body, "enum", true) {
+        let rest = body[end..].trim_start();
+        let owner = first_word(rest);
+        let tail = rest[owner.len()..].trim_start();
+        let values = tail.starts_with('{').then(|| next_group(tail)).flatten();
+        if !owner.is_empty()
+            && let Some((var, _)) = values.and_then(|(values, _)| lead(values))
+        {
             out.push((SymbolKind::Variant, var, Some(owner.to_owned())));
         }
     }
     out
-}
-
-/// The variable naming each value in an enum's body: `$( #[..] $name, )+`.
-fn value_var(values: &str) -> Option<&str> {
-    let mut rest = values.trim_start();
-    loop {
-        if let Some(group) = rest.strip_prefix("$(") {
-            let attributes = group.trim_start().starts_with('#')
-                && skip_group(group.trim_start().get(1..)?, b'[', b']')
-                    .trim_start()
-                    .starts_with(')');
-            rest = if attributes {
-                repetition(skip_group(&rest[1..], b'(', b')'))
-                    .2
-                    .trim_start()
-            } else {
-                group.trim_start()
-            };
-        } else if rest.starts_with('#') {
-            rest = strip_attributes(rest).trim_start();
-            if rest.starts_with('#') {
-                return None;
-            }
-        } else {
-            let var = word(rest.strip_prefix('$')?);
-            return (!var.is_empty()).then_some(var);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -636,6 +522,9 @@ mod tests {
         assert_eq!(notes(group), "m [makes struct @3,+]");
         let values = "($($(#[$c:meta])* $v:ident => ($w:literal) { $($f:ident:$t:ty),* } => $m:literal;)+) => { pub enum Code { $(#[serde(rename=$w)] $v,)+ } };";
         assert_eq!(notes(values), "m [makes variant @1;+ of Code]");
+        let maybe =
+            "($a:ident $(, $b:ident)?, $c:ident) => { struct $a; $(struct $b;)? enum $c {} };";
+        assert_eq!(notes(maybe), "m [makes struct @1, struct @2, enum @3]");
         // Implementing a trait for an argument declares nothing.
         let implements =
             "($($ty:ty),+) => { $(impl Validate for $ty { fn validate(&self) {} })+ };";

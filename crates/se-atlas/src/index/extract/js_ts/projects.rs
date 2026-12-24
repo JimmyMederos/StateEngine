@@ -5,8 +5,9 @@
 //!
 //! What a package publishes is usually built and not in the repository, so a
 //! published path also stands for the source it is built from.
-use super::settings::{Config, Package, Source};
-use crate::index::extract::paths::dir_of;
+use super::settings::{Config, Package, closest, pnpm_folders};
+use crate::index::extract::paths::{dir_of, joined};
+use ignore::gitignore::GitignoreBuilder;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Settings files one may extend in a row.
@@ -56,9 +57,7 @@ impl Projects {
         let leaf = path.rsplit('/').next().unwrap_or(path);
         match leaf {
             "package.json" => replace(&mut self.packages, path, Package::read(bytes)),
-            "pnpm-workspace.yaml" => {
-                replace(&mut self.listed, path, super::settings::pnpm_folders(bytes))
-            }
+            "pnpm-workspace.yaml" => replace(&mut self.listed, path, pnpm_folders(bytes)),
             _ => replace(&mut self.configs, path, Config::read(bytes)),
         }
     }
@@ -120,15 +119,8 @@ impl Projects {
     /// Add what these settings say about imports to the digest of all
     /// manifests.
     pub fn digest(&self, hasher: &mut blake3::Hasher) {
-        for (path, config) in &self.configs {
-            hasher.update(format!("tsconfig\0{path}\0{config:?}\0").as_bytes());
-        }
-        for (path, package) in &self.packages {
-            hasher.update(format!("package\0{path}\0{package:?}\0").as_bytes());
-        }
-        for (path, folders) in &self.listed {
-            hasher.update(format!("workspace\0{path}\0{folders:?}\0").as_bytes());
-        }
+        let read = (&self.configs, &self.packages, &self.listed);
+        hasher.update(format!("settings\0{read:?}\0").as_bytes());
     }
 
     /// The file a bare `spelling` in `from` reaches.
@@ -137,11 +129,11 @@ impl Projects {
             return None;
         }
         self.mapped(files, from, spelling).or_else(|| {
-            if spelling.starts_with('#') {
-                self.own_import(files, from, spelling)
-            } else {
-                self.package(files, from, spelling)
+            if !spelling.starts_with('#') {
+                return self.package(files, from, spelling);
             }
+            let (folder, package) = self.packages_above(from).next()?;
+            self.published(files, folder, &package.import(spelling))
         })
     }
 
@@ -151,10 +143,11 @@ impl Projects {
             let mappings = self.mapped.get(folder).into_iter().flatten();
             for mapping in mappings.filter(|mapping| from.starts_with(&mapping.folder)) {
                 if let Some((base, paths)) = &mapping.paths
-                    && let Some((pattern, targets)) = closest(paths, spelling)
+                    && let Some((pattern, middle)) = closest(paths.keys(), spelling)
                 {
                     named |= pattern != "*";
-                    let mut places = targets.iter().map(|target| joined(base, target));
+                    let targets = paths[pattern].iter().map(|to| to.replace('*', middle));
+                    let mut places = targets.map(|target| joined(base, &target));
                     if let Some(found) = places.find_map(|place| script(files, &place?)) {
                         return Some(found);
                     }
@@ -173,27 +166,13 @@ impl Projects {
         None
     }
 
-    /// A `#name` of the package `from` belongs to.
-    fn own_import(&self, files: &HashSet<String>, from: &str, spelling: &str) -> Option<String> {
-        let (folder, package) = self.packages_above(from).next()?;
-        let targets = package.import(spelling);
-        self.published(files, folder, &targets)
-    }
-
     fn package(&self, files: &HashSet<String>, from: &str, spelling: &str) -> Option<String> {
-        let slashes = if spelling.starts_with('@') { 2 } else { 1 };
-        let end = spelling
-            .match_indices('/')
-            .nth(slashes - 1)
-            .map_or(spelling.len(), |(at, _)| at);
-        let (name, rest) = spelling.split_at(end);
+        let (name, rest) = split_name(spelling);
         // Most imports name a library, which no folder here is called.
         let known = self.named.get(name);
         let manifest = self.manifest(from, name, known)?;
         let package = self.packages.get(&manifest)?;
-        let folder = dir_of(&manifest);
-        let targets = package.export(rest);
-        self.published(files, folder, &targets)
+        self.published(files, dir_of(&manifest), &package.export(rest))
     }
 
     /// The manifest of the package `from` means by `name`.
@@ -205,15 +184,15 @@ impl Projects {
             let Some(source) = package.dependencies.get(name) else {
                 continue;
             };
-            return match source {
-                Source::Folder(path) => {
-                    let place = joined(folder, path).map(|at| format!("{at}/package.json"))?;
-                    self.packages.contains_key(&place).then_some(place)
-                }
-                Source::Workspace => self.member(folder, name).or_else(|| only(known)),
-                // A version is met by the workspace first, then a registry.
-                Source::Registry => self.member(folder, name),
-            };
+            let mut local = ["file:", "link:", "portal:"].iter();
+            if let Some(path) = local.find_map(|lead| source.strip_prefix(lead)) {
+                let place = joined(folder, path).map(|at| format!("{at}/package.json"))?;
+                return self.packages.contains_key(&place).then_some(place);
+            }
+            // A version is met by the workspace first, then a registry.
+            let member = self.member(folder, name);
+            let here = source.starts_with("workspace:");
+            return member.or_else(|| only(known.filter(|_| here)));
         }
         let mut above = folders_above(from);
         match above.find(|folder| self.workspaces.contains_key(*folder)) {
@@ -263,25 +242,36 @@ impl Projects {
     /// The workspace folder of every package folder that belongs to one, the
     /// workspace's own included.
     fn memberships(&self) -> HashMap<String, String> {
-        let mut spaces: Vec<(&str, &[String])> = Vec::new();
-        for (path, package) in &self.packages {
-            if !package.workspaces.is_empty() {
-                spaces.push((dir_of(path), &package.workspaces));
-            }
-        }
-        for (path, folders) in &self.listed {
-            spaces.push((dir_of(path), folders));
-        }
+        let packages = self.packages.iter();
+        let own = packages.map(|(path, package)| (dir_of(path), &package.workspaces));
+        let pnpm = self
+            .listed
+            .iter()
+            .map(|(path, listed)| (dir_of(path), listed));
+        let mut spaces: Vec<_> = own.filter(|(_, l)| !l.is_empty()).chain(pnpm).collect();
         // The innermost workspace a package is listed in is its own.
         spaces.sort_by_key(|(folder, _)| folder.len());
         let mut out = HashMap::new();
         for (space, patterns) in spaces {
+            let mut listed = GitignoreBuilder::new("");
+            // What is left out stays out, wherever it is written.
+            let (left_out, held): (Vec<_>, Vec<_>) = patterns
+                .iter()
+                .partition(|pattern| pattern.starts_with('!'));
+            for pattern in held.into_iter().chain(left_out) {
+                let path = pattern.trim_start_matches('!');
+                let not = &pattern[..pattern.len() - path.len()];
+                // One that cannot be read lists nothing.
+                let _ = listed.add_line(None, &format!("{not}/{}", path.trim_start_matches("./")));
+            }
+            let Ok(listed) = listed.build() else { continue };
             for path in self.packages.keys() {
                 let folder = dir_of(path);
                 let Some(below) = folder.strip_prefix(space) else {
                     continue;
                 };
-                if below.is_empty() || lists(patterns, below.trim_end_matches('/')) {
+                let below = below.trim_end_matches('/');
+                if below.is_empty() || listed.matched(below, true).is_ignore() {
                     out.insert(folder.to_owned(), space.to_owned());
                 }
             }
@@ -356,9 +346,7 @@ impl Projects {
             joined(dir_of(path), to)
         } else {
             // A package that holds shared settings: `@scope/name/base.json`.
-            let slashes = if to.starts_with('@') { 2 } else { 1 };
-            let end = to.match_indices('/').nth(slashes - 1);
-            let (name, rest) = to.split_at(end.map_or(to.len(), |(at, _)| at));
+            let (name, rest) = split_name(to);
             let rest = if rest.is_empty() {
                 "tsconfig.json"
             } else {
@@ -407,23 +395,6 @@ fn folders_above(from: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// `path` as written in `folder`, from the root; one that starts with a slash
-/// is already. `None` when it leaves the repository; the root itself is "".
-fn joined(folder: &str, path: &str) -> Option<String> {
-    let folder = if path.starts_with('/') { "" } else { folder };
-    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
-    for part in path.split(['/', '\\']) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            part => parts.push(part),
-        }
-    }
-    Some(parts.join("/"))
-}
-
 fn slashed(folder: &str) -> String {
     match folder {
         "" => String::new(),
@@ -431,30 +402,11 @@ fn slashed(folder: &str) -> String {
     }
 }
 
-/// The closest pattern that fits: an exact name, then the longest text
-/// before the `*`. Its targets have the rest filled in.
-fn closest<'a>(
-    map: &'a BTreeMap<String, Vec<String>>,
-    spelling: &str,
-) -> Option<(&'a str, Vec<String>)> {
-    if let Some((pattern, targets)) = map.get_key_value(spelling) {
-        return Some((pattern, targets.clone()));
-    }
-    let mut best: Option<(&str, &str, &Vec<String>)> = None;
-    for (pattern, targets) in map {
-        if let Some(middle) = super::settings::fits(pattern, spelling)
-            && best.is_none_or(|(known, ..)| before(pattern) > before(known))
-        {
-            best = Some((pattern, middle, targets));
-        }
-    }
-    let (pattern, middle, targets) = best?;
-    let filled = targets.iter().map(|target| target.replace('*', middle));
-    Some((pattern, filled.collect()))
-}
-
-fn before(pattern: &str) -> usize {
-    pattern.find('*').unwrap_or(pattern.len())
+/// A package's name, `@scope/name` or `name`, and what follows it.
+fn split_name(spelling: &str) -> (&str, &str) {
+    let slashes = usize::from(spelling.starts_with('@'));
+    let end = spelling.match_indices('/').nth(slashes);
+    spelling.split_at(end.map_or(spelling.len(), |(at, _)| at))
 }
 
 /// The source `place` is built from in the package of `folder`.
@@ -479,53 +431,6 @@ fn sources(built: &str) -> Vec<String> {
             _ => return out,
         }
     }
-}
-
-/// Whether a workspace that lists `patterns` holds the folder `below` it.
-fn lists(patterns: &[String], below: &str) -> bool {
-    let holds = |pattern: &str| {
-        let pattern = pattern.trim_start_matches("./").trim_end_matches('/');
-        let wanted: Vec<&str> = pattern.split('/').collect();
-        fits_folders(&wanted, &below.split('/').collect::<Vec<_>>())
-    };
-    let (left_out, listed): (Vec<&String>, Vec<&String>) = patterns
-        .iter()
-        .partition(|pattern| pattern.starts_with('!'));
-    listed.iter().any(|pattern| holds(pattern))
-        && !left_out.iter().any(|pattern| holds(&pattern[1..]))
-}
-
-fn fits_folders(wanted: &[&str], folders: &[&str]) -> bool {
-    match (wanted.split_first(), folders.split_first()) {
-        (None, None) => true,
-        (Some((&"**", rest)), None) => fits_folders(rest, folders),
-        (Some((&"**", rest)), Some((_, below))) => {
-            fits_folders(rest, folders) || fits_folders(wanted, below)
-        }
-        (Some((want, rest)), Some((folder, below))) => {
-            fits_name(want, folder) && fits_folders(rest, below)
-        }
-        _ => false,
-    }
-}
-
-/// `*` stands for any text inside one name.
-fn fits_name(want: &str, name: &str) -> bool {
-    let Some((first, rest)) = want.split_once('*') else {
-        return want == name;
-    };
-    let Some(mut left) = name.strip_prefix(first) else {
-        return false;
-    };
-    let mut parts: Vec<&str> = rest.split('*').collect();
-    let last = parts.pop().unwrap_or("");
-    for part in parts {
-        let Some(at) = left.find(part) else {
-            return false;
-        };
-        left = &left[at + part.len()..];
-    }
-    left.ends_with(last)
 }
 
 /// The indexed file a script import of `base` means: as written, with an
@@ -563,14 +468,9 @@ pub(crate) fn script(files: &HashSet<String>, base: &str) -> Option<String> {
         place.push_str(ending);
         files.contains(&place).then(|| place.clone())
     };
-    if let Some(found) = ENDINGS.iter().find_map(|ending| held(base, ending)) {
-        return Some(found);
-    }
-    let stem = BUILT.iter().find_map(|ending| base.strip_suffix(ending));
-    if let Some(stem) = stem
-        && let Some(found) = SOURCES.iter().find_map(|ending| held(stem, ending))
-    {
-        return Some(found);
-    }
-    PAGES.iter().find_map(|ending| held(base, ending))
+    let mut first = |stem: &str, endings: &[&str]| endings.iter().find_map(|end| held(stem, end));
+    let built = BUILT.iter().find_map(|ending| base.strip_suffix(ending));
+    first(base, &ENDINGS)
+        .or_else(|| first(built?, &SOURCES))
+        .or_else(|| first(base, &PAGES))
 }

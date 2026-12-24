@@ -1,6 +1,6 @@
 //! Imports of the listed languages, read by the same patterns as their
 //! declarations, and the modules code names outright without importing them.
-use super::{Grammar, Spec, embed, pattern, source::Source, trait_of};
+use super::{Grammar, Spec, body, embed, pattern, source::Source, trait_of};
 use std::collections::HashSet;
 
 /// Import lines looked at, whatever they hold.
@@ -138,25 +138,21 @@ fn members(source: &Source<'_>, spelling: &str, at: usize, limit: usize, out: &m
 }
 
 /// The rest of `uses A, B, C;`, which may run over lines.
-fn list(source: &Source<'_>, mut at: usize, out: &mut Spellings) {
-    let stop = (at + 4096).min(source.masked.len());
-    let text = source.slice(at, stop);
-    let end = text
-        .find(';')
-        .map_or(text.find('\n').unwrap_or(text.len()), |end| end);
-    let text = &text[..end];
-    at += text.len();
-    let _ = at;
+fn list(source: &Source<'_>, at: usize, out: &mut Spellings) {
+    let text = source.slice(at, (at + 4096).min(source.masked.len()));
+    let end = text.find(';').or_else(|| text.find('\n'));
+    let text = &text[..end.unwrap_or(text.len())];
     if text.trim_start().starts_with(':') {
         return;
     }
-    for item in text.split(',') {
-        let name = item.split_whitespace().next().unwrap_or("");
-        let plain = !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '-'));
-        if plain {
+    for name in text
+        .split(',')
+        .filter_map(|it| it.split_whitespace().next())
+    {
+        if name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_.:/-".contains(c))
+        {
             out.add(name);
         }
     }
@@ -185,77 +181,45 @@ fn relative_paths(masked: &str, out: &mut Spellings) {
 /// `Foo::Bar->new` and `billing:total(X)`. Only spellings a file of the
 /// repository answers to become links, so a library's name costs nothing.
 fn named_modules(spec: &Spec, masked: &str, out: &mut Spellings) {
-    let bytes = masked.as_bytes();
     let erlang = spec.tag == "erlang";
-    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut at = 0;
-    while at < bytes.len() && out.list.len() < MAX_SPELLINGS {
-        let starts = part(bytes[at])
-            && !(at > 0 && (part(bytes[at - 1]) || b".:$@>".contains(&bytes[at - 1])));
-        if !starts {
-            at += 1;
-            continue;
-        }
-        let from = at;
-        let mut parts = 0;
-        let mut end = at;
-        loop {
-            let len = bytes[at..].iter().take_while(|b| part(**b)).count();
-            let leads = bytes.get(at).is_some_and(|b| {
-                if erlang {
-                    b.is_ascii_lowercase()
-                } else {
-                    b.is_ascii_uppercase()
-                }
-            });
-            if len == 0 || !leads {
-                break;
-            }
-            at += len;
-            end = at;
-            parts += 1;
-            let next = &masked[at..];
-            let step = if erlang {
-                break;
-            } else if next.starts_with("::") {
-                2
-            } else {
-                usize::from(next.starts_with(['.', '\\']))
-            };
-            if step == 0 {
-                break;
-            }
-            at += step;
-        }
-        let used = if erlang {
-            parts == 1
-                && bytes.get(end) == Some(&b':')
-                && bytes.get(end + 1).is_some_and(u8::is_ascii_lowercase)
-        } else {
-            let after = &masked[end..];
-            let member = after.starts_with(['.', '('])
-                || after.starts_with("::")
-                || after.starts_with("->")
-                || after.starts_with(" ");
-            parts >= spec_parts(spec) && member
-        };
-        if used {
-            out.add(&masked[from..end]);
-        }
-        at = at.max(end).max(from + 1);
-        at += bytes[at.min(bytes.len())..]
-            .iter()
-            .take_while(|b| part(**b))
-            .count();
-    }
-}
-
-/// Parts a module's name needs to be told from any other capitalised word.
-fn spec_parts(spec: &Spec) -> usize {
-    if matches!(spec.tag, "ruby" | "ocaml") {
+    // Parts a module's name needs to be told from any other capitalised word.
+    let needed = if matches!(spec.tag, "ruby" | "ocaml" | "erlang") {
         1
     } else {
         2
+    };
+    let joined = |c: char| c.is_ascii_alphanumeric() || "_.:\\".contains(c);
+    let small = |text: &str| text.starts_with(|c: char| c.is_ascii_lowercase());
+    let (mut before, mut left) = (' ', masked);
+    for piece in masked.split_inclusive(|c| !joined(c)) {
+        let text = left;
+        left = &left[piece.len()..];
+        // `$Foo::bar` and `->Foo` name a value.
+        let value = "$@>".contains(before);
+        before = piece.chars().next_back().unwrap_or(' ');
+        let run = piece.trim_end_matches(|c| !joined(c));
+        let (mut end, mut parts) = (0, 0);
+        for (at, name) in body::words(run) {
+            let leads = if erlang {
+                parts == 0 && small(name)
+            } else {
+                name.starts_with(|c: char| c.is_ascii_uppercase())
+            };
+            if !leads || parts == 0 && at > 0 {
+                break;
+            }
+            (end, parts) = (at + name.len(), parts + 1);
+        }
+        let after = &text[end..];
+        let used = if erlang {
+            after.strip_prefix(':').is_some_and(small)
+        } else {
+            let member = after.starts_with("::") || after.starts_with("->");
+            member || after.starts_with(['.', '(', ' '])
+        };
+        if parts >= needed && used && !value && out.list.len() < MAX_SPELLINGS {
+            out.add(&run[..end]);
+        }
     }
 }
 
@@ -264,19 +228,19 @@ fn spec_parts(spec: &Spec) -> usize {
 pub(crate) fn sourced(text: &str, masked: &str, words: &str) -> Vec<String> {
     let mut out = Spellings::default();
     for (raw, code) in text.lines().zip(masked.lines()) {
-        let code = code.trim_start();
         let word = code.split_whitespace().next().unwrap_or("");
         if !super::listed(words, word) || out.list.len() >= MAX_SPELLINGS {
             continue;
         }
         let rest = raw.trim_start().get(word.len()..).unwrap_or("");
-        let every = word.ends_with("include");
-        for path in arguments(rest)
-            .into_iter()
-            .take(if every { usize::MAX } else { 1 })
-        {
-            out.add(&path);
-        }
+        let paths = arguments(rest).into_iter();
+        // `include` takes a list; what follows a script is given to it.
+        let most = if word.ends_with("include") {
+            MAX_SPELLINGS
+        } else {
+            1
+        };
+        paths.take(most).for_each(|path| out.add(&path));
     }
     out.list
 }

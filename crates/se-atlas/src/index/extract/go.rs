@@ -2,6 +2,7 @@
 //! type declarations with their fields and methods, and top-level `var` and
 //! `const` bindings, alone or in a group.
 use super::{
+    generic::first_word,
     members::{Part, Place, offset_in},
     outline::{Decl, Scope, SymbolKind, ident, skip_group},
 };
@@ -126,10 +127,7 @@ fn binding(header: &str, after: &str, kind: SymbolKind) -> Option<Decl> {
 
 fn split_word(text: &str) -> (&str, &str) {
     let text = text.trim_start();
-    let end = text
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(text.len());
-    (&text[..end], &text[end..])
+    text.split_at(first_word(text).len())
 }
 
 /// Extract the Go `package <name>` identifier from comment/string-masked Go source.
@@ -140,11 +138,7 @@ pub(crate) fn package_name(masked: &str) -> Option<&str> {
     if !first.is_ascii_whitespace() {
         return None;
     }
-    let after = rest.trim_start();
-    let end = after
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(after.len());
-    let name = &after[..end];
+    let name = first_word(rest.trim_start());
     (!name.is_empty()).then_some(name)
 }
 

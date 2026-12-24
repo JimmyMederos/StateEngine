@@ -71,8 +71,15 @@ pub(super) fn crate_root(from: &str) -> Option<String> {
 
 /// Resolve `.` and `..` segments; `None` when the path leaves the root.
 pub(super) fn normalize(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
+    joined("", path).filter(|path| !path.is_empty())
+}
+
+/// `path` as written in `folder`, from the root; one that starts with a slash
+/// is already. `None` when it leaves the repository; the root itself is "".
+pub(super) fn joined(folder: &str, path: &str) -> Option<String> {
+    let folder = if path.starts_with('/') { "" } else { folder };
+    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    for part in path.split(['/', '\\']) {
         match part {
             "" | "." => {}
             ".." => {
@@ -81,5 +88,5 @@ pub(super) fn normalize(path: &str) -> Option<String> {
             part => parts.push(part),
         }
     }
-    (!parts.is_empty()).then(|| parts.join("/"))
+    Some(parts.join("/"))
 }

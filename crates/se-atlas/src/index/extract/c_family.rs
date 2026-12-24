@@ -6,6 +6,7 @@ mod types;
 pub(crate) use types::{Trailing, anonymous_block, anonymous_typedef, trailing_names};
 
 use super::{
+    generic::first_word,
     members::{Part, Place, offset_in, split_top},
     outline::{Decl, Scope, SymbolKind, before_paren, ident, keyword, skip_group, trailing_ident},
 };
@@ -318,14 +319,11 @@ fn strip_preamble(header: &str, preprocessor: bool) -> &str {
 
 fn skip_modifiers(mut text: &str) -> &str {
     loop {
-        let word_end = text
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .unwrap_or(text.len());
-        let word = &text[..word_end];
+        let word = first_word(text);
         if word.is_empty() || !MODIFIERS.contains(&word) {
             return text;
         }
-        let rest = &text[word_end..];
+        let rest = &text[word.len()..];
         if !rest.starts_with(char::is_whitespace) {
             return text;
         }

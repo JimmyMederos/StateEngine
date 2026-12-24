@@ -9,6 +9,7 @@ use super::{
     paths::{crate_root, dir_of, module_dir, normalize, parent_dir},
     reexport::{self, ReexportSpec},
     rust_mods,
+    symbols::word_sites,
 };
 use crate::index::custody::{GuardedRead, IndexSourceRoot};
 use std::collections::{HashMap, HashSet};
@@ -122,19 +123,6 @@ fn collect(grammar: Grammar, text: &str, masked: &str, out: &mut ImportCollector
         Grammar::Makefile => sourced(text, masked, "include -include sinclude", out),
         _ => {}
     }
-}
-
-/// Offsets of `word` in `text` with identifier boundaries on both sides.
-fn word_sites<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 't {
-    let bytes = text.as_bytes();
-    let ident = super::declared::ident_byte;
-    text.match_indices(word)
-        .map(|(at, _)| at)
-        .filter(move |at| {
-            let before = at.checked_sub(1).map(|p| bytes[p]);
-            let after = bytes.get(at + word.len()).copied();
-            !before.is_some_and(ident) && !after.is_some_and(ident)
-        })
 }
 
 fn rust_imports(text: &str, masked: &str, out: &mut ImportCollector) {
