@@ -158,7 +158,9 @@ pub(super) fn names_other(grammar: Grammar, text: &str, at: usize, end: usize) -
         Some(open) => declares_here(grammar, text, at, open),
         None => given || key || read,
     };
-    shown || declares(before, after)
+    // In a shell `re-name` is one name.
+    let part = before.ends_with('-') || text[end..].starts_with('-');
+    shown || (part && grammar == Grammar::Shell) || declares(before, after)
 }
 
 /// Every use of any name between `start` and `end`, in order, until `budget`

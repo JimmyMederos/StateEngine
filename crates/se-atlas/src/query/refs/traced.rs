@@ -27,7 +27,10 @@ pub(super) fn traced(
     let several = target.files().len() > 1;
     let mut groups: Vec<RefGroup> = Vec::new();
     let kept = |used: &&Used| request.kinds.is_empty() || request.kinds.contains(&used.kind);
-    for used in uses.lines.iter().filter(kept) {
+    let loose = uses.lines.iter().filter(kept).filter(|used| !used.certain);
+    let loose = loose.count();
+    let listed = |used: &&Used| used.certain || !request.proven_only;
+    for used in uses.lines.iter().filter(kept).filter(listed) {
         let accuracy = match used.certain {
             true => RefAccuracy::ImportedFile,
             false => RefAccuracy::NameOnly,
@@ -70,10 +73,10 @@ pub(super) fn traced(
         files_read_failed: reads.unreadable,
         files_partly_read: reads.partly,
         traversal_truncated: reads.unread > 0,
-        deadline_reached: clock.expired(),
+        deadline_reached: uses.late,
+        loose,
         untied: uses.untied,
-        type_read: (uses.type_read.take())
-            .filter(|_| reads.unreadable + reads.refused + reads.partly == 0),
+        type_read: uses.type_read.take(),
         unfollowed: unfollowed(target.files()).filter(|_| settled == 0),
         ..Refs::default()
     };

@@ -461,7 +461,10 @@ fn closing(sections: &InspectSections<'_>) -> String {
     let own: Vec<(&str, String)> = own
         .into_iter()
         .filter_map(|(what, index)| {
-            let mut index = index?.clone();
+            let mut index = match what {
+                "uses" => said_above(index?),
+                _ => index?.clone(),
+            };
             // The edits line says this in words.
             let reasons = &mut index.coverage.reasons;
             reasons.retain(|reason| *reason != CoverageReason::RetentionGap);

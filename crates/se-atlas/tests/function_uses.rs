@@ -172,6 +172,7 @@ fn uses_that_are_no_calls_are_kept() -> TestResult {
             "src/far.ts:2",
             "src/index.ts:1",
             "?src/loose.js:1",
+            "?src/loose.js:2",
         ]
     );
     let kind_at = |path: &str, line: u32| {
@@ -318,6 +319,8 @@ const VALUES: &[Case] = &[
             "?src/lib.ts:4",
             "?src/lost.ts:1",
             "?src/lost.ts:2",
+            "?src/lib.ts:1",
+            "?src/lib.ts:3",
         ],
     ),
     (
@@ -577,6 +580,44 @@ const VALUES: &[Case] = &[
         &["cs/Use.cs:3", "cs/Use.cs:4"],
     ),
 ];
+
+/// Uses that are certain lead; the rest follow, the nearest folder first.
+#[test]
+fn uses_keep_one_order_over_every_page() -> TestResult {
+    let far: Vec<(String, &str)> = (0..30)
+        .map(|n| (format!("a/noise{n:02}.js"), "dispatch();\n"))
+        .collect();
+    let mut files: Vec<(&str, &str)> = far.iter().map(|(path, text)| (&**path, *text)).collect();
+    files.extend([
+        ("lib/core.js", "export function dispatch() {}\n"),
+        ("lib/sibling.js", "dispatch();\n"),
+        (
+            "z/importer.js",
+            "import { dispatch } from '../lib/core.js';\ndispatch();\n",
+        ),
+    ]);
+    let repo = TestRepo::build("ordered-uses", &files)?;
+    let mut wanted: Vec<String> = ["z/importer.js:1", "z/importer.js:2", "?lib/sibling.js:1"]
+        .map(str::to_owned)
+        .to_vec();
+    wanted.extend(far.iter().map(|(path, _)| format!("?{path}:1")));
+    let mut request = asked("dispatch");
+    request.limit = 7;
+    let mut paged = Vec::new();
+    for _ in 0..wanted.len() {
+        let page = found(&repo, &request)?;
+        assert!(listed(&page).len() <= 7, "{page:?}");
+        assert_eq!(page.imported_candidates, 1, "{page:?}");
+        paged.extend(listed(&page));
+        request.cursor = page.next_cursor;
+        request.cursor_lines = page.next_lines;
+        if page.next_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paged, wanted);
+    Ok(())
+}
 
 #[test]
 fn the_likeliest_files_are_read_first_when_time_is_short() -> TestResult {

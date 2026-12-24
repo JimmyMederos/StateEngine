@@ -108,13 +108,21 @@ pub fn refs(
         let sites = sites.filter(|site| (site.accuracy != Accuracy::NameOnly) == tied);
         sites.map(row).collect::<Vec<_>>()
     };
-    list(&mut output, &sites(true), Limits::ALL);
-    let loose = sites(false);
-    if !loose.is_empty() {
-        output.push_str(&maybe(loose.len(), value.next().is_some()));
-        list(&mut output, &loose, Limits::ALL);
+    let caveat = Caveat::new(whole(value), &answer.index.coverage);
+    let (certain, loose) = (sites(true), sites(false));
+    let known = !unfollowed(&answer.index);
+    // It says that not every file was read, when nothing else is to be said.
+    let told = value.items().is_empty() && caveat.coverage.untied_lines.is_none();
+    if value.items().is_empty() && known {
+        output.push_str(none(caveat.read));
     }
-    output.push_str(&untied(&answer.index));
+    list(&mut output, &certain, Limits::ALL);
+    if !loose.is_empty() {
+        output.push_str(&maybe(&caveat, loose.len(), value.next().is_some(), true));
+        list(&mut output, &loose, Limits::ALL);
+    } else if known && (caveat.read || !told) {
+        output.push_str(&caveat.line(&[]));
+    }
     for hit in value.items() {
         if let ReferenceHit::Record(hit) = hit {
             output.push_str(&record(hit));
@@ -123,8 +131,8 @@ pub fn refs(
     }
     finish(
         output,
-        &answer.index,
-        all_read(whole(value), &answer.index),
+        &said_above(&answer.index),
+        known || caveat.read,
         value
             .next()
             .map(|c| c.as_str())
@@ -135,14 +143,17 @@ pub fn refs(
     )
 }
 
-/// Over the `lines` found by their name alone, on a page that may not hold
-/// all there are.
-pub(super) fn maybe(lines: usize, more: bool) -> String {
-    let (s, floor) = (
-        if lines == 1 { "" } else { "s" },
-        if more { "+" } else { "" },
-    );
-    format!("maybe, {lines}{floor} line{s} (the same name; nothing ties it to this definition):\n")
+/// Over the lines found by their name alone: all there are, or where that is
+/// not known the `listed` ones and whether there are `more`. With `reach` it
+/// says how far the answer read.
+pub(super) fn maybe(caveat: &Caveat<'_>, listed: usize, more: bool, reach: bool) -> String {
+    let lines = match caveat.coverage.untied_lines {
+        None if more => format!("{listed}+ lines"),
+        lines => caveat.lines(lines.unwrap_or(listed as u64), ""),
+    };
+    let reach = caveat.reach().filter(|_| reach);
+    let reach = reach.map_or(String::new(), |reach| format!("; {reach}"));
+    format!("maybe, {lines} (the same name; nothing ties it to this definition{reach}):\n")
 }
 
 /// Whether everything a page looked through was read: rows left for the next

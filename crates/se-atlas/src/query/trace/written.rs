@@ -36,6 +36,9 @@ const SEE_THROUGH: &str = "Box Arc Rc Pin Ref RefMut MutexGuard RwLockReadGuard 
     Final ClassVar unique_ptr shared_ptr Zeroizing";
 /// Rust types whose `new` puts its argument inside.
 pub(super) const WRAPS: &str = "Arc Rc Box Mutex RwLock RefCell Cell";
+/// Types of Rust's own that hold nothing of ours.
+pub(super) const PLAIN: &str = "String str char bool u8 u16 u32 u64 usize i8 i16 i32 i64 isize f32 \
+    f64 PathBuf Path OsString OsStr";
 /// Calls that give back what they were called on.
 pub(super) const SAME: &str = "clone as_ref as_mut borrow borrow_mut to_owned by_ref iter iter_mut into_iter \
     as_deref as_deref_mut cloned copied rev skip take filter peekable await enter pin inspect \

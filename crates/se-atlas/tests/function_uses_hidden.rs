@@ -223,7 +223,6 @@ fn what_nothing_ties_to_a_function_is_listed_or_counted() -> TestResult {
                     listed.push((format!("{}:{}", group.path, line.line), sure));
                 }
             }
-            let counted = found.untied.unwrap_or(0);
             let mut missing = Vec::new();
             for want in *wanted {
                 let place = want.trim_start_matches('?');
@@ -232,11 +231,11 @@ fn what_nothing_ties_to_a_function_is_listed_or_counted() -> TestResult {
                     _ => missing.push(*want),
                 }
             }
-            // One left out for others that are certain is still counted.
-            let hidden = missing.iter().filter(|want| want.starts_with('?')).count();
-            if hidden < missing.len() || hidden > counted {
+            if !missing.is_empty() {
                 wrong.push(format!("{label} {target}: {missing:?} of {listed:?}"));
             }
+            let loose = listed.iter().filter(|(_, sure)| !sure).count();
+            assert_eq!(found.loose, loose, "{label} {target}");
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

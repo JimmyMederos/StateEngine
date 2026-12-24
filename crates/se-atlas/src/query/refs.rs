@@ -80,6 +80,8 @@ pub struct RefsRequest {
     pub cursor_lines: usize,
     /// Optional reference kinds to keep; empty keeps all kinds.
     pub kinds: Vec<ReferenceKind>,
+    /// Leave out what is [`RefAccuracy::NameOnly`].
+    pub proven_only: bool,
     pub deadline: Duration,
 }
 
@@ -91,6 +93,7 @@ impl RefsRequest {
             cursor: None,
             cursor_lines: 0,
             kinds: Vec::new(),
+            proven_only: false,
             deadline: DEFAULT_DEADLINE,
         }
     }
@@ -151,9 +154,11 @@ pub struct Refs {
     /// Reference lines of the `next_cursor` file this page already listed.
     pub next_lines: usize,
     pub deadline_reached: bool,
-    /// Set when lines say the name with nothing to tie them to the target or
-    /// to show that they mean something else: how many are in no group.
-    pub untied: Option<usize>,
+    /// How many lines on all pages may use it, with nothing that settles it.
+    pub loose: usize,
+    /// How many of those say the name with nothing to tie them to the target
+    /// or to show that they mean something else, or all when none is certain.
+    pub untied: usize,
     /// The type of the method asked about, once every file naming it was read.
     pub type_read: Option<String>,
     /// A re-export traversal hit the hop or barrel cap before exhausting every importer.
@@ -262,9 +267,13 @@ fn refs_with_hook(
     let limit = page_limit(request.limit, DEFAULT_LIMIT, MAX_LIMIT);
     let (mut kept, mut files, mut bytes) = (0usize, 0usize, 0u64);
     let mut group_files: Vec<i64> = Vec::new();
-    let start = request.cursor.unwrap_or(0).min(candidates.len());
-    for (at, candidate) in candidates.iter().enumerate().skip(start) {
-        if kept >= limit || files >= MAX_SCAN_FILES || bytes >= MAX_SCAN_BYTES {
+    let most = match request.proven_only {
+        true => out.imported_candidates,
+        false => candidates.len(),
+    };
+    let start = request.cursor.unwrap_or(0).min(most);
+    for (at, candidate) in candidates.iter().enumerate().take(most).skip(start) {
+        if files >= MAX_SCAN_FILES || bytes >= MAX_SCAN_BYTES {
             out.next_cursor = Some(at);
             out.next_lines = if at == start { request.cursor_lines } else { 0 };
             break;
@@ -290,6 +299,10 @@ fn refs_with_hook(
             lines.truncate(room);
             out.next_cursor = Some(at);
             out.next_lines = first + room;
+        }
+        // Only a file that has such a line starts a page.
+        if room == 0 {
+            break;
         }
         kept += lines.len();
         group_files.push(candidate.file);

@@ -7,7 +7,7 @@ mod support;
 
 use se_atlas::query::{
     Answer, Resolved, Target,
-    refs::{RefAccuracy, RefsRequest, refs},
+    refs::{RefAccuracy, refs},
     resolve,
 };
 use se_atlas::render;

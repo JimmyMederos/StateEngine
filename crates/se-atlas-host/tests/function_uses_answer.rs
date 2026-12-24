@@ -6,7 +6,10 @@ mod support;
 
 use se_atlas_host::atlas_queries::{Surface, compact};
 use se_core::ops::{AnyOutput, AtlasInspect, AtlasOptions, AtlasRead, AtlasRefs, AtlasTrace};
-use se_types::code::{AtlasFormat, AtlasPrincipal, AtlasTarget, QueryBudget, QueryText, RefsQuery};
+use se_types::code::{
+    AtlasFormat, AtlasPrincipal, AtlasTarget, CoverageReason, InspectSection, QueryBudget,
+    QueryText, RefsQuery,
+};
 use std::time::Duration;
 use support::*;
 
@@ -84,10 +87,7 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
     assert!(value.contains("L3 "), "{value}");
     // Named without a call, on something of an unknown type.
     let named = text(&asked(&live, "Store.persist")?)?;
-    assert!(
-        named.contains("# no certain uses; 1 line may be one\n"),
-        "{named}"
-    );
+    assert!(named.contains("# no certain uses\n"), "{named}");
     assert!(named.contains("maybe, 1 line "), "{named}");
     assert!(named.contains("const kept = box.persist;"), "{named}");
     // The only line that may use it is a test's.
@@ -98,12 +98,9 @@ fn a_function_nobody_calls_by_name_still_shows_or_counts_its_uses() -> TestResul
     );
     assert!(tested.contains("maybe, 1 line "), "{tested}");
     assert!(tested.contains("box.tilt();"), "{tested}");
-    // The headline counts the lines the list below it holds.
+    // Only the list says how many there are.
     let both = text(&asked(&live, "Store.shift")?)?;
-    assert!(
-        both.contains("# no certain uses; 2 lines may be\n"),
-        "{both}"
-    );
+    assert!(both.contains("# no certain uses\n"), "{both}");
     assert!(both.contains("maybe, 2 lines "), "{both}");
     // A language whose calls are matched by name.
     let matched = text(&asked(&live, "warm_up")?)?;
@@ -149,16 +146,15 @@ fn lines_left_out_for_want_of_proof_are_counted_and_make_the_answer_incomplete()
         depth: Some(1),
         options: options(),
     };
-    let counted = "[1 more line says this name; not tied to it]\n";
+    let counted = "maybe, 1 line (the same name; nothing ties it to this definition):\n";
     for (output, wanted) in [
         (asked(&live, "double")?, "# used by 1 line in 1 file\n"),
         (asked(&live, "double")?, counted),
+        (asked(&live, "double")?, "L7 "),
         (refs("double")?, counted),
-        // With nothing certain, the line itself is shown.
-        (
-            asked(&live, "lone")?,
-            "# no certain uses; 1 line may be one\n",
-        ),
+        (refs("double")?, "L7 "),
+        (asked(&live, "lone")?, "# no certain uses\n"),
+        (asked(&live, "lone")?, counted),
         (refs("lone")?, "L11 "),
         (
             run(&live, &AtlasRead::Trace(callers.clone()))?,
@@ -166,13 +162,137 @@ fn lines_left_out_for_want_of_proof_are_counted_and_make_the_answer_incomplete()
         ),
         (
             run(&live, &AtlasRead::Trace(callers))?,
-            "left out: 1 place says the name",
+            "[1 other line says this name, not tied to it]\n",
         ),
     ] {
         let text = text(&output)?;
         assert!(text.contains(wanted), "{wanted}: {text}");
         assert_eq!(output.atlas_exit(true), Some(2), "{text}");
     }
+    live.stop(STOP_TIMEOUT)
+}
+
+/// The answer, had time run out once all that names `type_read` was read.
+fn out_of_time(answer: AnyOutput, type_read: &str) -> Outcome<AnyOutput> {
+    let AnyOutput::AtlasInspect(mut late) = answer else {
+        return Err("not an inspect answer".into());
+    };
+    let found = late.value.refs.as_mut().ok_or("no uses")?;
+    let page = serde_json::to_string(&found.data)?;
+    let cut = page
+        .replace("\"complete\":true", "\"complete\":false")
+        .replace(
+            r#"{"count":0,"reason":null}"#,
+            r#"{"count":null,"reason":"source-incomplete"}"#,
+        );
+    found.data = serde_json::from_str(&cut)?;
+    let coverage = &mut found.index.coverage;
+    coverage.type_read = Some(type_read.to_owned());
+    coverage.reasons.push(CoverageReason::TimeLimit);
+    Ok(AnyOutput::AtlasInspect(late))
+}
+
+/// The name, `refs`, `inspect --section refs` and `callers` list the same
+/// lines and say the same once about the rest.
+#[test]
+fn every_way_to_ask_who_uses_it_gives_the_same_answer() -> TestResult {
+    let names = ["a", "b", "c", "d", "e"];
+    let far = names.map(|name| format!("    each(|{name}| {name}.keep());\n"));
+    let far = format!("pub fn far() {{\n{}}}\n", far.concat());
+    let mut live = LiveRoot::start(
+        "function-uses-agree",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub mod far;\npub struct Store;\n",
+                    "impl Store {\n    pub fn keep(&self) {}\n}\n",
+                    "pub fn one(store: &Store) {\n    store.keep();\n}\n",
+                    "pub fn two(store: &Store) {\n    store.keep();\n}\n",
+                ),
+            ),
+            ("src/far.rs", &far),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let target = || -> Outcome<_> { Ok(AtlasTarget::Auto(QueryText::new("Store::keep")?)) };
+    let refs = AtlasRefs {
+        target: target()?,
+        kinds: Vec::new(),
+        include_name_only: true,
+        options: options(),
+    };
+    let section = AtlasInspect {
+        target: target()?,
+        section: Some(InspectSection::Refs),
+        include_body: true,
+        options: options(),
+    };
+    let callers = AtlasTrace {
+        from: None,
+        to: Some(Box::new(target()?)),
+        depth: Some(1),
+        options: options(),
+    };
+    let named = asked(&live, "Store::keep")?;
+    let listed = "maybe, 5 lines (";
+    for (output, caveat) in [
+        (named.clone(), listed),
+        (run(&live, &AtlasRead::Refs(refs.clone()))?, listed),
+        (run(&live, &AtlasRead::Inspect(section))?, listed),
+        (
+            run(&live, &AtlasRead::Trace(callers))?,
+            "[5 other lines say this name, not tied to it; ? = maybe]\n",
+        ),
+    ] {
+        let shown = text(&output)?;
+        for certain in ["7", "10"] {
+            let line = [format!("L{certain} "), format!(":{certain} ")];
+            assert!(line.iter().any(|at| shown.contains(at)), "{shown}");
+        }
+        assert_eq!(shown.matches(caveat).count(), 1, "{shown}");
+        assert_eq!(
+            shown.matches("this name").count() + shown.matches("same name").count(),
+            1
+        );
+        assert!(
+            !shown.contains("lines+") && !shown.contains("+ lines"),
+            "{shown}"
+        );
+    }
+    // The name shows the nearest few of them.
+    let shown = text(&named)?;
+    assert!(shown.contains("L2 each(|a| a.keep());"), "{shown}");
+    assert!(shown.contains("L4 each(|c| c.keep());"), "{shown}");
+    assert!(!shown.contains("L5"), "{shown}");
+    assert!(shown.contains("  the rest: --section refs\n"), "{shown}");
+    // Out of time once all that can name the type was read, it says so there.
+    let late = text(&out_of_time(named, "Store")?)?;
+    assert!(late.contains("# used by 2 lines in 1 file\n"), "{late}");
+    assert!(
+        late.contains("this definition; every file that names Store was read):\n"),
+        "{late}"
+    );
+    assert!(
+        !late.contains("not every") && !late.contains("deadline"),
+        "{late}"
+    );
+    // Asked for the certain ones alone, no page is offered that has none.
+    let proven = AtlasRefs {
+        include_name_only: false,
+        options: AtlasOptions {
+            limit: Some(2),
+            ..options()
+        },
+        ..refs
+    };
+    let proven = text(&run(&live, &AtlasRead::Refs(proven))?)?;
+    assert!(!proven.contains("more: "), "{proven}");
+    assert!(
+        proven.contains("[5 other lines say this name, not tied to it]\n"),
+        "{proven}"
+    );
     live.stop(STOP_TIMEOUT)
 }
 

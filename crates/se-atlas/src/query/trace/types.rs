@@ -243,6 +243,7 @@ impl Code<'_> {
                 Some(end) => content(self.value(source, end, fuel)?),
                 None => literal(source, end - 1),
             },
+            b'"' if source.grammar == Grammar::Rust => Value::of("str", source.id),
             b'"' | b'\'' | b'`' => Value::Outside,
             b if ident_byte(b) => self.word(source, end, fuel)?,
             _ => Value::Unknown,

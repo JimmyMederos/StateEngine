@@ -229,11 +229,12 @@ pub fn execute(
     read: &se_core::ops::AtlasRead,
     records: &dyn RecordCheck,
     viewer: &AtlasPrincipal,
-) -> Result<se_core::ops::AnyOutput, Box<dyn std::error::Error>> {
+) -> se_types::Result<se_core::ops::AnyOutput> {
     let until = Instant::now() + ROOMY;
     loop {
         let output = se_atlas_host::atlas_queries::execute(root, read, records, viewer)?;
-        let cut = serde_json::to_string(&output)?.contains("\"TimeLimit\"");
+        let told = serde_json::to_string(&output);
+        let cut = told.is_ok_and(|told| told.contains("\"TimeLimit\""));
         if !cut || Instant::now() > until {
             return Ok(output);
         }

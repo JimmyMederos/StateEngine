@@ -48,14 +48,20 @@ pub(crate) struct Used {
 pub(crate) struct Uses<'a> {
     pub lines: Vec<Used>,
     pub reads: Reads,
+    /// Time ran out before every line was judged.
+    pub late: bool,
     /// The type of the method asked about, once every file naming it was read.
     pub type_read: Option<String>,
-    /// Set when lines say the name with nothing to tie them to it or to show
-    /// that they mean something else, and are left out or are all there is:
-    /// how many are not among `lines`.
-    pub untied: Option<usize>,
+    /// How many lines say the name with nothing to tie them to it or to show
+    /// that they mean something else; any that may use it where no code outside
+    /// tests is certain to.
+    pub untied: usize,
     code: Code<'a>,
 }
+
+/// Where a use ranks in an answer: whether it is unsettled, no more than its
+/// name, tied to nothing, how far its file is, and its place.
+pub(super) type Rank = (bool, bool, bool, u8, bool, Rc<str>, u32);
 
 /// Whether what `symbols` name is code whose calls are followed.
 pub(crate) fn followed(symbols: &[SymbolRef]) -> bool {
@@ -80,13 +86,12 @@ pub(super) struct Near {
     types: Vec<String>,
     homes: Vec<Rc<str>>,
     files: HashSet<i64>,
+    /// All of those were judged before time ran out.
+    judged: bool,
+    pub late: bool,
 }
 
-/// The lines that use `symbols`: the settled ones first, those of the
-/// defining files ahead, then the ones that may, the likelier before what
-/// has only the name, and the nearer files before the others. Past `clock`
-/// nothing more is settled, and what is left is listed as a possibility
-/// until `last`.
+/// The lines that use `symbols`, the likelier first; see [`Code::places`].
 pub(crate) fn uses<'a>(
     snapshot: &'a ReadSnapshot<'a>,
     root: &'a IndexSourceRoot,
@@ -96,71 +101,37 @@ pub(crate) fn uses<'a>(
     let mut code = Code::new(snapshot, root, clock);
     let mut nodes = Vec::new();
     symbol_ends(&mut code, symbols, &mut nodes)?;
-    for symbol in symbols {
-        code.note_near(symbol)?;
-    }
-    let mut sites = Sites {
-        all: true,
-        ..Sites::default()
-    };
-    code.look(&nodes, &mut sites)?;
-    if clock.expired() {
-        code.sources.go_on(last);
-        code.holders.clear();
-        sites.late = true;
-        code.look(&nodes, &mut sites)?;
-    }
-    let mut found = Vec::new();
-    let tied = sites.found.len();
-    for (at, site) in sites.found.into_iter().chain(sites.untied).enumerate() {
-        let certain = !site.weak && site.hits.iter().any(|(_, certain)| *certain);
-        let path = code.defs.path(site.file)?;
-        let away = !symbols.iter().any(|symbol| symbol.file.id == site.file);
-        let distance = match certain {
-            true => 0,
-            false => code.distance(site.file)?,
-        };
-        let place = (at >= tied, distance, away, path, site.line);
-        found.push(((!certain, site.weak, place), site));
-    }
+    let mut places = code.places(&nodes, symbols, last)?;
     // A line that does several things is told once, by the surest of them.
-    found.sort_by(|(a, one), (b, other)| a.cmp(b).then_with(|| one.link.cmp(&other.link)));
     let mut seen = BTreeSet::new();
-    found.retain(|(_, site)| seen.insert((site.file, site.line)));
+    places.retain(|(_, site)| seen.insert((site.file, site.line)));
+    let untied = places.iter().filter(|(rank, _)| rank.2).count();
     let mut lines = Vec::new();
-    let mut untied = Vec::new();
-    for ((unsettled, _, (loose, _, _, path, line)), site) in found {
+    for ((unsettled, .., path, line), site) in places {
         let mut reaches = BTreeSet::new();
         for (target, _) in &site.hits {
             reaches.insert(Rc::clone(&code.defs.get(*target)?.path));
         }
-        let used = Used {
+        lines.push(Used {
             path,
             line,
             kind: site.kind,
             certain: !unsettled,
             reaches,
             place: (site.file, site.at, site.from),
-        };
-        if loose { &mut untied } else { &mut lines }.push(used);
+        });
     }
-    let mut reads = code.sources.reads;
-    reads.unread += usize::from(code.cut);
     let mut out = Uses {
         lines,
-        untied: Some(untied.len()).filter(|lines| *lines > 0),
-        reads,
-        type_read: match code.near.types.pop() {
-            Some(name) if sites.near_judged && !code.near.untyped => Some(name),
-            _ => None,
-        },
+        untied,
+        reads: code.sources.reads,
+        late: code.near.late,
+        type_read: code.type_read(),
         code,
     };
-    // Before nothing but tests is said to use it for certain, all are shown.
-    let loose = out.untied.is_some() || out.lines.iter().any(|used| !used.certain);
-    if loose && !out.settled()? {
-        out.lines.append(&mut untied);
-        out.untied = Some(0);
+    out.reads.unread += usize::from(out.code.cut);
+    if out.untied == 0 && !out.settled()? {
+        out.untied = out.lines.iter().filter(|used| !used.certain).count();
     }
     Ok(out)
 }
@@ -208,7 +179,67 @@ fn told(code: &mut Code<'_>, used: &Used) -> Result<(bool, String, Option<Enclos
     ))
 }
 
-impl Code<'_> {
+impl<'a> Code<'a> {
+    /// The places that use `symbols`: the settled ones first, those of the
+    /// defining files ahead, then the ones that may, the likelier before what
+    /// has only the name, and the nearer files before the others. Once the
+    /// clock ran out nothing more is settled, and what is left is a
+    /// possibility until `last`.
+    pub(super) fn places(
+        &mut self,
+        nodes: &[Node],
+        symbols: &[SymbolRef],
+        last: &'a Budget,
+    ) -> Result<Vec<(Rank, Use)>> {
+        for symbol in symbols {
+            self.note_near(symbol)?;
+        }
+        let mut sites = Sites {
+            all: true,
+            ..Sites::default()
+        };
+        self.look(nodes, &mut sites)?;
+        self.near.judged = sites.near_judged;
+        if self.sources.expired() {
+            self.sources.go_on(last);
+            self.holders.clear();
+            (sites.late, self.near.late) = (true, true);
+            self.look(nodes, &mut sites)?;
+        }
+        let tied = sites.found.len();
+        let mut found = Vec::new();
+        for (at, site) in sites.found.into_iter().chain(sites.untied).enumerate() {
+            let certain = !site.weak && site.hits.iter().any(|(_, certain)| *certain);
+            let path = self.defs.path(site.file)?;
+            let away = !symbols.iter().any(|symbol| symbol.file.id == site.file);
+            let distance = match certain {
+                true => 0,
+                false => self.distance(site.file)?,
+            };
+            let rank = (
+                !certain,
+                site.weak,
+                at >= tied,
+                distance,
+                away,
+                path,
+                site.line,
+            );
+            found.push((rank, site));
+        }
+        found.sort_by(|(a, one), (b, other)| a.cmp(b).then_with(|| one.link.cmp(&other.link)));
+        Ok(found)
+    }
+
+    /// The type of the method whose places were looked for, when every file
+    /// naming it was read and judged.
+    pub(super) fn type_read(&self) -> Option<String> {
+        let (near, reads) = (&self.near, self.sources.reads);
+        let whole = near.judged && !near.untyped;
+        let whole = whole && reads.unreadable + reads.refused + reads.partly == 0;
+        near.types.last().filter(|_| whole).cloned()
+    }
+
     fn note_near(&mut self, symbol: &SymbolRef) -> Result<()> {
         let def = self.defs.get(symbol.id)?;
         let mut select = self

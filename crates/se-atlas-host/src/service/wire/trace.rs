@@ -36,7 +36,7 @@ pub(crate) fn trace(
     let found = shared.with_reader(|reader| {
         engine::trace(reader, &source, &request).map_err(|e| index_error(&e))
     })?;
-    let found = match found {
+    let mut found = match found {
         Traced::Found(found) => *found,
         Traced::Unresolved(which, found) => {
             let asked = match which {
@@ -91,6 +91,9 @@ pub(crate) fn trace(
     };
     let mut index = index.clone();
     let pending = !dirty.paths.is_empty() || dirty.overflowed;
+    if let Some(read) = &mut found.told.own_read {
+        *read &= !pending && index.coverage.reasons.is_empty();
+    }
     let limited = note(&mut index, &found, pending);
     let most = usize::from(query.budget.max_results);
     let mut value = fit(&index, &found.told, most, query.budget.max_bytes as usize);
@@ -106,7 +109,10 @@ pub(crate) fn trace(
 /// Say in `index` what kept the trace from being whole, if anything did.
 fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) -> bool {
     let reads = found.reads;
-    let mut limited = false;
+    let own = &found.own;
+    index.coverage.type_read.clone_from(&own.type_read);
+    index.coverage.untied_lines = Some(own.loose as u64).filter(|lines| *lines > 0);
+    let mut limited = own.loose > 0;
     for (met, reason) in [
         (found.deadline_reached, CoverageReason::TimeLimit),
         (reads.unreadable > 0, CoverageReason::ReadFailure),

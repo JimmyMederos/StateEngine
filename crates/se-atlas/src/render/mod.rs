@@ -13,6 +13,7 @@ mod rows;
 mod trace;
 mod uses;
 use crate::errors::{AtlasResult, capacity};
+use crate::query::trace::MANY;
 use crate::search::Signal;
 pub use coverage::coverage;
 pub use diff::{Beside, fit_report, impact_report};
@@ -112,20 +113,68 @@ fn none(complete: bool) -> &'static str {
         "no matches in what was read; there may be more\n"
     }
 }
-/// How many lines an answer about uses left out because nothing ties them to
-/// what was asked about.
-fn untied(index: &IndexSummary) -> String {
-    match index.coverage.untied_lines {
-        None | Some(0) => String::new(),
-        Some(1) => "[1 more line says this name; not tied to it]\n".to_owned(),
-        Some(lines) => format!("[{lines} more lines say this name; not tied to it]\n"),
-    }
+/// What an answer about uses cannot promise, to be said once: how far it
+/// read, and how many lines say the name with nothing that ties them to what
+/// was asked about.
+struct Caveat<'a> {
+    read: bool,
+    coverage: &'a Coverage,
 }
-/// Whether every file was read for an answer about uses, though it may not be
-/// `complete` as some of the lines are tied to nothing.
-fn all_read(complete: bool, index: &IndexSummary) -> bool {
-    let coverage = &index.coverage;
-    complete || (coverage.untied_lines.is_some() && coverage.reasons.is_empty())
+
+impl<'a> Caveat<'a> {
+    /// `complete` is false too when some of the lines are tied to nothing.
+    fn new(complete: bool, coverage: &'a Coverage) -> Self {
+        let read = coverage.untied_lines.is_some() && coverage.reasons.is_empty();
+        Self {
+            read: complete || read,
+            coverage,
+        }
+    }
+
+    /// Whether every file that can hold a use was read.
+    fn sees_all(&self) -> bool {
+        self.read || self.coverage.type_read.is_some()
+    }
+
+    /// How far it read, when that was not everywhere.
+    fn reach(&self) -> Option<String> {
+        match &self.coverage.type_read {
+            _ if self.read => None,
+            Some(name) => Some(format!("every file that names {} was read", escape(name))),
+            None => Some("not every file was read".to_owned()),
+        }
+    }
+
+    /// `82 lines`, `100+ other lines`: a floor when some file was not read.
+    fn lines(&self, lines: u64, word: &str) -> String {
+        let floor = !self.read || lines >= MANY as u64;
+        let lines = lines.min(MANY as u64);
+        match (lines, floor) {
+            (1, false) => format!("1 {word}line"),
+            (_, false) => format!("{lines} {word}lines"),
+            (_, true) => format!("{lines}+ {word}lines"),
+        }
+    }
+
+    /// All of it on a line of its own, then what is `further` left out; empty
+    /// when there is nothing to say.
+    fn line(&self, further: &[&str]) -> String {
+        let mut parts: Vec<String> = self.reach().into_iter().collect();
+        match self.coverage.untied_lines {
+            Some(lines) => {
+                let (lines, says) = (self.lines(lines, "other "), lines == 1 && self.read);
+                let says = if says { "says" } else { "say" };
+                parts.push(format!("{lines} {says} this name, not tied to it"));
+            }
+            None if self.read => {}
+            None => parts.push("there may be more uses".to_owned()),
+        }
+        parts.extend(further.iter().map(|part| (*part).to_owned()));
+        match parts.is_empty() {
+            true => String::new(),
+            false => format!("[{}]\n", parts.join("; ")),
+        }
+    }
 }
 const UNFOLLOWED: &str = "Atlas does not follow what uses this kind of file";
 /// Whether an answer about uses is empty because of the kind of file it is
@@ -133,6 +182,13 @@ const UNFOLLOWED: &str = "Atlas does not follow what uses this kind of file";
 fn unfollowed(index: &IndexSummary) -> bool {
     let reasons = &index.coverage.reasons;
     reasons.contains(&CoverageReason::UnresolvedImport)
+}
+/// `index` for the footer of an answer whose [`Caveat`] says how far it read.
+fn said_above(index: &IndexSummary) -> IndexSummary {
+    let mut index = index.clone();
+    let reasons = &mut index.coverage.reasons;
+    reasons.retain(|reason| *reason != CoverageReason::TimeLimit);
+    index
 }
 /// One plain line: index state, file count, and any gap a reader should weigh.
 fn footer(index: &IndexSummary) -> String {

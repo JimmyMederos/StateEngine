@@ -41,6 +41,10 @@ pub struct Trace {
     /// Files that hold a searched name but whose calls the index cannot tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unparsed: Option<TraceUnparsed>,
+    /// Set when asked who calls one function: whether every file that may was
+    /// read. The coverage says how many lines are not tied to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_read: Option<bool>,
     /// Nothing was cut, unread, unclear or left unfollowed.
     pub complete: bool,
 }

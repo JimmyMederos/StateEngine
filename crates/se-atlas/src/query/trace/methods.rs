@@ -8,6 +8,7 @@ use super::{
     site::{How, Site},
     source::Source,
     text::byte_at,
+    written::{PLAIN, listed},
 };
 use crate::index::{
     Result,
@@ -23,8 +24,13 @@ impl Code<'_> {
     /// crate, which may share its name with a type here.
     pub(super) fn method_of_foreign(&mut self, owner: &str, name: &str) -> Result<Reached> {
         let named = self.defs.named(name)?;
-        let mut own = Vec::new();
+        let (mut own, mut ours) = (Vec::new(), true);
         for def in named.iter() {
+            // An `impl Type { .. }` can only be for a type of ours.
+            ours &= match &def.owner {
+                Some(block) => block.kind == SymbolKind::Impl && block.implements().is_none(),
+                None => def.parent.is_none(),
+            };
             let given = def.owner.as_ref().is_some_and(|block| {
                 block.kind == SymbolKind::Impl
                     && block.name == owner
@@ -35,6 +41,7 @@ impl Code<'_> {
             }
         }
         Ok(match own.is_empty() {
+            true if ours && listed(PLAIN, owner) => Reached::elsewhere(),
             true => Reached::outside(),
             false => Reached::settled(own),
         })

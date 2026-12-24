@@ -26,6 +26,8 @@ use std::{
 
 /// A name with more equally likely declarations than this says nothing.
 pub(super) const MAX_CHOICES: usize = 6;
+/// Lines tied to nothing that are counted before "or more" says enough.
+pub(crate) const MANY: usize = 100;
 /// Renames of renames followed.
 const MAX_RENAMES: usize = 8;
 /// The longest piece the index keeps of a word.
@@ -76,6 +78,22 @@ pub(super) struct Edges {
 }
 
 impl Edges {
+    /// The calls `used` makes.
+    pub fn add_use(&mut self, used: &Use) {
+        for &(target, certain) in &used.hits {
+            self.add(Edge {
+                from: used.from,
+                to: Node::Symbol(target),
+                file: used.file,
+                line: used.line,
+                link: used.link,
+                certain,
+                choices: used.choices,
+                more: 0,
+            });
+        }
+    }
+
     fn add(&mut self, edge: Edge) {
         let known = self.by_pair.entry((edge.from, edge.to)).or_insert(Edge {
             more: usize::MAX,
@@ -121,7 +139,7 @@ pub(super) struct Sites {
     /// The likeliest files were all judged before time ran out.
     pub near_judged: bool,
     /// Places that say a name with nothing to tie them to a target, nor to
-    /// prove that they mean something else.
+    /// prove that they mean something else: no more than well past [`MANY`].
     pub untied: Vec<Use>,
     /// The names already looked for in a file, kept when `all` are wanted.
     pub judged: HashSet<(String, i64)>,
@@ -175,18 +193,7 @@ impl Code<'_> {
                 unclear.uses += 1;
                 continue;
             }
-            for &(target, certain) in &used.hits {
-                edges.add(Edge {
-                    from: used.from,
-                    to: Node::Symbol(target),
-                    file: used.file,
-                    line: used.line,
-                    link: used.link,
-                    certain,
-                    choices: used.choices,
-                    more: 0,
-                });
-            }
+            edges.add_use(&used);
         }
         Ok(edges.into_vec())
     }
@@ -279,7 +286,7 @@ impl Code<'_> {
             }
         }
         if sites.all {
-            for file in std::mem::take(&mut self.unparsed).into_values() {
+            for file in self.unparsed.clone().into_values() {
                 if let Some(source) = self.sources.get(file)? {
                     for (name, sought) in &sought {
                         self.unjudged(&source, name, sought, sites);
@@ -434,6 +441,9 @@ impl Code<'_> {
             });
         }
         for at in said {
+            if sites.untied.len() > 2 * MANY {
+                break;
+            }
             if !self.names_other(source, name, at) {
                 let (from, line) = self.caller_at(source, at);
                 sites.untied.push(Use {
