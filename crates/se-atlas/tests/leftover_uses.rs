@@ -224,6 +224,11 @@ fn a_search_cut_by_its_deadline_or_an_unreadable_file_is_incomplete() -> TestRes
     let lost = removed("a.py", "lost_name", SymbolKind::Const, None);
     let late = left(&repo, &lost, Instant::now())?;
     assert!(late.uses.is_empty() && !late.complete, "{late:?}");
+    // A template may say `<lost-name/>`.
+    let component = removed("LostName.vue", "LostName", SymbolKind::Class, None);
+    assert!(!left(&repo, &component, soon())?.complete);
+    let plain = removed("LostName.vue", "lostName", SymbolKind::Function, None);
+    assert!(left(&repo, &plain, soon())?.complete);
     Ok(())
 }
 

@@ -116,6 +116,17 @@ fn a_file_used_without_an_import_is_never_said_to_have_no_use() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_vue_component_is_found_by_its_tag_when_asked_for_by_name() -> TestResult {
+    let files = [
+        ("ui/SideNav.vue", "<template><i/></template>\n"),
+        ("ui/App.vue", "<template>\n<side-nav/>\n</template>\n"),
+    ];
+    let found = uses(&files, "SideNav")?;
+    assert_eq!(lines(&found, false), ["ui/App.vue:2"], "{found:?}");
+    Ok(())
+}
+
 /// What a file says of itself is no use of it, nor is another file's `main`.
 #[test]
 fn a_file_nothing_speaks_of_has_no_use() -> TestResult {

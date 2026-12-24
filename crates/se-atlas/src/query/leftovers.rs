@@ -10,6 +10,7 @@ use super::{
     names::{Change, NameDelta},
     symbol_importers,
     target::{file_by_path, file_symbols, symbols_named, tightest_enclosing},
+    trace::vue_tag,
 };
 use crate::index::{
     Result,
@@ -90,7 +91,8 @@ pub fn leftovers(
     let judge = Judge::new(&snapshot, root, (delta, old), deadline)?;
     let mut importers = old.importers(delta);
     let mut out = Leftovers {
-        complete: true,
+        // Tags of it are not looked for.
+        complete: vue_tag(&delta.path, &delta.name).is_none(),
         ..Leftovers::default()
     };
     let Some(mut files) = holders(&snapshot, &delta.name)? else {

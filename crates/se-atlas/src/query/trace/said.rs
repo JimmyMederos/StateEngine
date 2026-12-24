@@ -72,16 +72,19 @@ fn calls(line: &str, name: &str) -> bool {
     of.ends_with('.') && !of.contains(char::is_whitespace)
 }
 
+/// How a template may write the Vue component `name` of the file at `path`:
 /// `SideNav` as `side-nav`.
-fn kebab(name: &str) -> String {
-    let mut out = String::new();
-    for (at, c) in name.char_indices() {
+pub(crate) fn vue_tag(path: &str, name: &str) -> Option<String> {
+    let stem = path.strip_suffix(".vue")?;
+    let own = stem.rsplit('/').next() == Some(name);
+    let mut tag = String::new();
+    for (at, c) in name.char_indices().filter(|_| own) {
         if at > 0 && c.is_uppercase() {
-            out.push('-');
+            tag.push('-');
         }
-        out.extend(c.to_lowercase());
+        tag.extend(c.to_lowercase());
     }
-    out
+    tag.contains('-').then_some(tag)
 }
 
 impl Code<'_> {
@@ -103,6 +106,7 @@ impl Code<'_> {
             let short = name.strip_suffix("Attribute");
             let short = short.filter(|_| def.grammar == Grammar::CSharp);
             names.extend(short.map(str::to_owned));
+            names.extend(vue_tag(&def.path, &name));
             names.insert(name);
             defs.push(def);
         }
@@ -127,8 +131,7 @@ impl Code<'_> {
             .collect();
         let more = names.len() > NAMES;
         names = names.into_iter().take(NAMES).collect();
-        // A Vue template writes `SideNav` as `side-nav`.
-        names.extend(file.path.ends_with(".vue").then(|| kebab(&goes_by)));
+        names.extend(vue_tag(&file.path, &goes_by));
         names.insert(goes_by.clone());
         let home = Home::File(&file.path, &goes_by);
         let mut said = self.standing(root, &names, home, told, budget)?;
