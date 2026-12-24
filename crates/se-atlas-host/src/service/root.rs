@@ -4,7 +4,6 @@ use crate::service::{
     authorship::Witnesses,
     dirty::{Change, DirtyPath, DirtySet},
     error::{index_error, poisoned, sqlite},
-    failures,
     settle::Progress,
 };
 use se_atlas::index::{
@@ -231,12 +230,10 @@ impl Shared {
     /// and cache of this root works on.
     pub fn contained<T>(&self, question: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {
         let sound = !self.poisoned();
-        se_atlas::contained::contained(question, read, |error| {
+        se_atlas::contained::contained(question, read, |_| {
             if sound {
                 self.recover();
             }
-            // A detached host has no stderr to say it on.
-            failures::note(&self.spec.directory, &error.body.message());
         })
     }
 
@@ -419,4 +416,39 @@ impl Root {
 
 pub(crate) fn stopped() -> se_types::SeError {
     crate::service::error::unavailable("the Atlas writer for this worktree has stopped")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RootSpec, Shared};
+    use se_types::{ProjectId, code::RootId};
+
+    #[test]
+    fn a_read_that_panics_holding_the_locks_leaves_them_working()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let name = format!("se-atlas-failures-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&directory)?;
+        let (shared, _mailbox) = Shared::new(RootSpec {
+            worktree: None,
+            project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+            root: RootId::from_parts(1_700_000_000_000, [2; 10])?,
+            source: directory.clone(),
+            directory: directory.clone(),
+        });
+        for asked in ["first", "second"] {
+            let failed: se_types::Result<()> = shared.contained(asked, || {
+                let _progress = shared.progress()?;
+                let _dirty = shared.dirty()?;
+                let _witnesses = shared.witnesses()?;
+                panic!("holding the locks")
+            });
+            let error = failed.err().ok_or("the panic was lost")?.to_string();
+            assert!(error.contains(&format!("answer to {asked}")), "{error}");
+            shared.contained("state", || shared.summary())?;
+            drop(shared.witnesses()?);
+        }
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
 }

@@ -14,7 +14,6 @@ mod diff_reads;
 mod dirty;
 mod engine;
 mod error;
-mod failures;
 mod filter;
 mod githead;
 mod ignores;

@@ -358,7 +358,6 @@ fn answer(
         }
         .into(),
         AtlasRead::Trace(input) => {
-            // Its ends are known by now: one it refuses is nothing that calls.
             let next = "`se atlas refs NAME` lists the uses of any name; `se atlas NAME` shows what it is.";
             let answer = engine.trace(&input.query()?);
             AtlasTraceOutput {
