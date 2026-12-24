@@ -81,6 +81,7 @@ codes! {
     RevisionConflict => ("revision-conflict", Conflict) { entity: String, expected: String, current: String } => "{entity} changed (you had revision {expected}, now {current})", "reread: → `se working-state`";
     StateConflict => ("state-conflict", Conflict) { subject: String, reason: String, next_step: String } => "State conflict {subject}: {reason}", "{next_step}";
     AtlasIndexing => ("atlas-indexing", Incomplete) { indexed: u64, total: u64 } => "index is {indexed}/{total} files; results may be partial", "retry later";
+    AtlasNoSuchFolder => ("atlas-no-such-folder", Incomplete) { path: String } => "there is no folder or file `{path}` in this project, so nothing was searched", "Check its spelling; it is read from the project's own folder.";
     AtlasParseFailed => ("atlas-parse-failed", Incomplete) { path: String, language: String, reason: String } => "Atlas couldn't parse {path} ({language}): {reason}", "Results for this file use bounded text search. Run `se doctor` and include this diagnostic when reporting the problem.";
     AtlasPartialCoverage => ("atlas-partial-coverage", Incomplete) { reason: String, next_step: String } => "Atlas index coverage is partial: {reason}", "{next_step}";
     CursorExpired => ("cursor-expired", Incomplete) { oldest_available: Cursor } => "the cursor is older than retained history", "remove or replace the invalid `--cursor` (list pagination) or `--since` (changes baseline)";
