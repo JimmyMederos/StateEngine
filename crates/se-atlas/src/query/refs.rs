@@ -151,6 +151,9 @@ pub struct Refs {
     /// Reference lines of the `next_cursor` file this page already listed.
     pub next_lines: usize,
     pub deadline_reached: bool,
+    /// Set when lines say the name with nothing to tie them to the target or
+    /// to show that they mean something else: how many are in no group.
+    pub untied: Option<usize>,
     /// The type of the method asked about, once every file naming it was read.
     pub type_read: Option<String>,
     /// A re-export traversal hit the hop or barrel cap before exhausting every importer.

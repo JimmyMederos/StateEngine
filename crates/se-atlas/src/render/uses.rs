@@ -69,6 +69,7 @@ pub(super) fn uses(parts: &Uses<'_>, surface: Surface, shrink: u32) -> (String, 
             out.push_str(&format!("# cannot tell who uses it: {UNFOLLOWED}\n"));
         } else {
             lines.callers(&mut out, found, surface, shrink);
+            out.push_str(&untied(&parts.refs.index));
         }
         seen.extend(lines.all().map(|row| row.path));
         seen.extend(lines.imports.keys());
@@ -138,7 +139,7 @@ impl<'a> Lines<'a> {
         };
         let mut out = Self {
             all: whole(found) && found.next().is_none(),
-            unread: (!whole(found)).then_some(unread),
+            unread: (!all_read(whole(found), index)).then_some(unread),
             ..Self::default()
         };
         for hit in found.items() {

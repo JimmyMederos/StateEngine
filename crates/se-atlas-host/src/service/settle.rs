@@ -293,6 +293,7 @@ impl Progress {
             watched_directories: watched,
             unwatched_directories: u64::from(!armed),
             watch_discovery_complete: armed,
+            untied_lines: None,
             type_read: None,
             watch_stats_started: None,
             watch_activation_attempts: 0,

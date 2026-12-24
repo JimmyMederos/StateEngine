@@ -363,6 +363,15 @@ const VALUES: &[Case] = &[
         &["src/Order.vue:2"],
     ),
     (
+        "vue-component-methods",
+        "saveOrder",
+        &[(
+            "src/Order.vue",
+            "<template>\n  <button @click=\"saveOrder\">a</button>\n</template>\n<script>\nexport default {\n  methods: {\n    saveOrder() { return 1 },\n  },\n}\n</script>\n",
+        )],
+        &["?src/Order.vue:2"],
+    ),
+    (
         "svelte-templates",
         "saveCart",
         &[(
@@ -376,6 +385,51 @@ const VALUES: &[Case] = &[
             "src/Cart.svelte:7",
             "src/Cart.svelte:8",
         ],
+    ),
+    // Nothing says what these paths lead to, so they may lead to it.
+    (
+        "unread-imports",
+        "src/node.ts::loadIt",
+        &[
+            ("src/node.ts", "export function loadIt() { return 1; }\n"),
+            (
+                "src/entry.ts",
+                "export { loadIt } from \"#loader\";\nexport const loaded = { loadIt: 1 };\n",
+            ),
+        ],
+        &["?src/entry.ts:1"],
+    ),
+    (
+        "rust-unread-imports",
+        "deep::walk_all",
+        &[
+            (
+                "crates/one/Cargo.toml",
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "crates/one/src/lib.rs",
+                "mod store {\n    pub use elsewhere::deep::{\n        other, walk_all,\n    };\n}\n",
+            ),
+            ("crates/one/src/store/deep.rs", "pub fn walk_all() {}\n"),
+        ],
+        &["?crates/one/src/lib.rs:3"],
+    ),
+    // A method is not imported by its name.
+    (
+        "rust-imported-namesake",
+        "Read.absent",
+        &[
+            (
+                "src/read.rs",
+                "pub struct Read;\nimpl Read {\n    pub fn absent() -> Self { Read }\n}\n",
+            ),
+            (
+                "src/unix.rs",
+                "use crate::read::Read;\nuse super::{absent, other};\npub fn unix(one: Read) { absent(one) }\n",
+            ),
+        ],
+        &[],
     ),
     (
         "rust-held-self",

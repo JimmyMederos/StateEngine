@@ -50,6 +50,10 @@ pub(crate) struct Uses<'a> {
     pub reads: Reads,
     /// The type of the method asked about, once every file naming it was read.
     pub type_read: Option<String>,
+    /// Set when lines say the name with nothing to tie them to it or to show
+    /// that they mean something else, and are left out or are all there is:
+    /// how many are not among `lines`.
+    pub untied: Option<usize>,
     code: Code<'a>,
 }
 
@@ -107,7 +111,8 @@ pub(crate) fn uses<'a>(
         code.look(&nodes, &mut sites)?;
     }
     let mut found = Vec::new();
-    for site in sites.found {
+    let tied = sites.found.len();
+    for (at, site) in sites.found.into_iter().chain(sites.untied).enumerate() {
         let certain = !site.weak && site.hits.iter().any(|(_, certain)| *certain);
         let path = code.defs.path(site.file)?;
         let away = !symbols.iter().any(|symbol| symbol.file.id == site.file);
@@ -115,7 +120,7 @@ pub(crate) fn uses<'a>(
             true => 0,
             false => code.distance(site.file)?,
         };
-        let place = (distance, away, path, site.line);
+        let place = (at >= tied, distance, away, path, site.line);
         found.push(((!certain, site.weak, place), site));
     }
     // A line that does several things is told once, by the surest of them.
@@ -123,34 +128,54 @@ pub(crate) fn uses<'a>(
     let mut seen = BTreeSet::new();
     found.retain(|(_, site)| seen.insert((site.file, site.line)));
     let mut lines = Vec::new();
-    for ((unsettled, _, (_, _, path, line)), site) in found {
+    let mut untied = Vec::new();
+    for ((unsettled, _, (loose, _, _, path, line)), site) in found {
         let mut reaches = BTreeSet::new();
         for (target, _) in &site.hits {
             reaches.insert(Rc::clone(&code.defs.get(*target)?.path));
         }
-        lines.push(Used {
+        let used = Used {
             path,
             line,
             kind: site.kind,
             certain: !unsettled,
             reaches,
             place: (site.file, site.at, site.from),
-        });
+        };
+        if loose { &mut untied } else { &mut lines }.push(used);
     }
     let mut reads = code.sources.reads;
     reads.unread += usize::from(code.cut);
-    Ok(Uses {
+    let mut out = Uses {
         lines,
+        untied: Some(untied.len()).filter(|lines| *lines > 0),
         reads,
         type_read: match code.near.types.pop() {
             Some(name) if sites.near_judged && !code.near.untyped => Some(name),
             _ => None,
         },
         code,
-    })
+    };
+    // Before nothing but tests is said to use it for certain, all are shown.
+    let loose = out.untied.is_some() || out.lines.iter().any(|used| !used.certain);
+    if loose && !out.settled()? {
+        out.lines.append(&mut untied);
+        out.untied = Some(0);
+    }
+    Ok(out)
 }
 
 impl Uses<'_> {
+    /// Whether a line outside tests is certain to use it.
+    fn settled(&mut self) -> Result<bool> {
+        for used in self.lines.iter().filter(|used| used.certain) {
+            if !told(&mut self.code, used)?.0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Fill in what `line` of the file at `path` says, and where it stands.
     pub fn tell(&mut self, path: &str, line: &mut RefLine) -> Result<()> {
         let mut lines = self.lines.iter();
@@ -222,12 +247,14 @@ impl Code<'_> {
     }
 
     /// The import statements that bring a target into `source` as `name`.
+    /// The places of those known to bring in something are dropped from the
+    /// second of `out`.
     pub(super) fn imported(
         &mut self,
         source: &Rc<Source>,
         name: &str,
         sought: &Sought,
-        out: &mut Vec<Use>,
+        out: (&mut Vec<Use>, &mut BTreeSet<usize>),
     ) -> Result<()> {
         for (start, statement) in source.imports() {
             let mut from = 0;
@@ -236,7 +263,10 @@ impl Code<'_> {
                 from = at + name.len();
                 let other = renamed_to(statement, from);
                 let local = if other.is_empty() { name } else { other };
-                let (hits, open) = self.brought(source, name, local, sought)?;
+                let (hits, open, known) = self.brought(source, name, local, sought)?;
+                if known {
+                    out.1.remove(&(start + at));
+                }
                 if hits.is_empty() && !open {
                     continue;
                 }
@@ -244,7 +274,7 @@ impl Code<'_> {
                 let passes = ["pub", "export"]
                     .iter()
                     .any(|word| statement.starts_with(word));
-                out.push(Use {
+                out.0.push(Use {
                     from,
                     file: source.id,
                     at: start + at,
@@ -263,15 +293,16 @@ impl Code<'_> {
         Ok(())
     }
 
-    /// The targets an import of `name` in `source` binds to `local`, and
-    /// whether it may bind others: nothing says what the name is.
+    /// The targets an import of `name` in `source` binds to `local`, whether
+    /// it may bind others, as nothing says what the name is, and whether
+    /// either tells what it does.
     fn brought(
         &mut self,
         source: &Rc<Source>,
         name: &str,
         local: &str,
         sought: &Sought,
-    ) -> Result<(Vec<i64>, bool)> {
+    ) -> Result<(Vec<i64>, bool, bool)> {
         let mut bound = self.bound(source.id, local)?.to_vec();
         if let Some(imports) = self.imports_of(source.id)? {
             bound.extend_from_slice(imports.exported(local));
@@ -286,7 +317,7 @@ impl Code<'_> {
         let open = found.is_empty() && bound.iter().all(named);
         let ids = found.iter().map(|def| def.id);
         let hits = ids.filter(|id| sought.targets.contains(id)).collect();
-        Ok((hits, open))
+        Ok((hits, open, open || !found.is_empty()))
     }
 
     /// The places of `source` that may use a target, with no time to tell.

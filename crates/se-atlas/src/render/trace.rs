@@ -73,6 +73,8 @@ fn so_far(reasons: &[CoverageReason], value: &Trace) -> &'static str {
         " so far: the latest edits are not indexed yet"
     } else if value.unparsed.is_some() {
         " so far: not every file that holds the name is understood"
+    } else if value.unclear_uses > 0 {
+        " for certain"
     } else {
         ""
     }
@@ -181,7 +183,7 @@ impl<'a> Shown<'a> {
         } else if !callers || listed.any(|call| !self.is_test(call.from)) {
             return None;
         } else if known {
-            "no callers outside tests".to_owned()
+            format!("no callers outside tests{}", self.so_far)
         } else {
             "only tests are known to call it".to_owned()
         })
@@ -462,11 +464,13 @@ impl<'a> Shown<'a> {
             };
         }
         if value.unclear_uses > 0 {
-            let _ = writeln!(
-                out,
-                "{} uses of these names left out: the receiver's type is not known",
-                value.unclear_uses
-            );
+            let _ = match value.unclear_uses {
+                1 => writeln!(out, "left out: 1 place says the name, not tied to it"),
+                places => writeln!(
+                    out,
+                    "left out: {places} places say these names, not tied to them"
+                ),
+            };
         }
     }
 }

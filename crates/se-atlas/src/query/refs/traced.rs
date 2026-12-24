@@ -71,6 +71,7 @@ pub(super) fn traced(
         files_partly_read: reads.partly,
         traversal_truncated: reads.unread > 0,
         deadline_reached: clock.expired(),
+        untied: uses.untied,
         type_read: (uses.type_read.take())
             .filter(|_| reads.unreadable + reads.refused + reads.partly == 0),
         unfollowed: unfollowed(target.files()).filter(|_| settled == 0),

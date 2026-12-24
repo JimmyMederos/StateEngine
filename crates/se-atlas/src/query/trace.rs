@@ -162,7 +162,8 @@ pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) ->
             first: relative(first)?,
         });
     }
-    told.unclear_uses = graph.unclear.uses as u64;
+    let unclear = &graph.unclear;
+    told.unclear_uses = (unclear.uses + unclear.untied.unwrap_or(0)) as u64;
     told.outside_names = graph.unclear.outside as u64;
     Ok(Traced::Found(Box::new(Trace {
         told,

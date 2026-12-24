@@ -55,8 +55,10 @@ pub(super) enum Hint {
     /// It may mean others too, or any when there are none.
     #[default]
     Open,
-    /// It means one of them, or something the index does not hold.
+    /// It means one of them, or something else seen here, such as a variable.
     Closed,
+    /// It seems to come from what the index does not hold, such as a library.
+    Outside,
     /// The receiver's type is unknown and standard types have the name too:
     /// too weak to list.
     Guess,
@@ -66,10 +68,17 @@ pub(super) enum Hint {
 }
 
 impl Reached {
-    /// It means something the index does not hold, such as a variable.
+    /// It means something seen to be no function here, such as a variable.
     pub(super) fn elsewhere() -> Self {
         Self {
             hint: Hint::Closed,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn outside() -> Self {
+        Self {
+            hint: Hint::Outside,
             ..Self::default()
         }
     }
@@ -210,7 +219,7 @@ impl<'a> Code<'a> {
         let mut reached = self.resolve_within(source, site, FUEL)?;
         // Nor is a call settled that a guess about another one led to.
         reached.certain &= !self.doubt && source.clear(site.at);
-        if self.doubt && reached.hint == Hint::Closed {
+        if self.doubt && matches!(reached.hint, Hint::Closed | Hint::Outside) {
             reached.hint = Hint::Open;
         }
         Ok(reached)
@@ -241,7 +250,7 @@ impl<'a> Code<'a> {
                 },
                 Receiver::Module(file) => Reached::settled(self.passed_on(file, name)?.to_vec()),
                 Receiver::Foreign(owner) => self.method_of_foreign(&owner, name)?,
-                Receiver::Outside => Reached::elsewhere(),
+                Receiver::Outside => Reached::outside(),
                 Receiver::Unknown => self.by_name_alone(source, site, name)?,
             },
         };
@@ -348,7 +357,7 @@ impl<'a> Code<'a> {
         }
         let bound = self.bound(source.id, name)?;
         if !bound.is_empty() && bound.iter().all(|bound| *bound == Bound::Outside) {
-            return Ok(Reached::elsewhere());
+            return Ok(Reached::outside());
         }
         if !bound.is_empty() {
             return Ok(Reached::settled(self.follow(&bound)?));
@@ -381,7 +390,7 @@ impl<'a> Code<'a> {
             return Reached::settled(beside);
         }
         if source.grammar == Grammar::Go {
-            return Reached::elsewhere();
+            return Reached::outside();
         }
         let package = package_of(&source.path);
         let far = free.iter().all(|def| package_of(&def.path) != package);
@@ -429,7 +438,7 @@ impl<'a> Code<'a> {
         }
         let head = self.bound(source.id, path.first().copied().unwrap_or(last))?;
         if *head == [Bound::Outside] {
-            return Ok(Reached::elsewhere());
+            return Ok(Reached::outside());
         }
         let named = self.defs.named(name)?;
         let inline = only(&named, |def| {
@@ -456,7 +465,7 @@ impl<'a> Code<'a> {
         let named = source.grammar == Grammar::Rust && !self.unnamed_crate();
         let library = path[0] == "std" || (named && self.foreign(source.id, &path)?);
         Ok(match library && matching.is_empty() {
-            true => Reached::elsewhere(),
+            true => Reached::outside(),
             false => self.nearest(&source.path, matching),
         })
     }
@@ -484,7 +493,7 @@ impl<'a> Code<'a> {
                 return self.method_on(last, home, name);
             }
             if self.foreign(source.id, modules)? && !self.unnamed_crate() {
-                return Ok(Reached::elsewhere());
+                return Ok(Reached::outside());
             }
         }
         let bound = self.bound(source.id, last)?;
@@ -501,7 +510,7 @@ impl<'a> Code<'a> {
         // A type nothing here declares or brings in is a library's.
         let library = found.defs.is_empty() && self.types_named(last, source.id)?.is_empty();
         Ok(match library {
-            true => Reached::elsewhere(),
+            true => Reached::outside(),
             false => found,
         })
     }
@@ -569,7 +578,10 @@ fn fits(def: &Def, site: &Site) -> bool {
     match site.how {
         How::Call { .. } => def.callable() && def.kind != SymbolKind::Macro,
         How::Macro => def.kind == SymbolKind::Macro,
-        How::New => matches!(def.kind, SymbolKind::Class | SymbolKind::Struct),
+        How::New => {
+            let old = super::defs::script(def.grammar) && def.function();
+            old || matches!(def.kind, SymbolKind::Class | SymbolKind::Struct)
+        }
         How::Render => def.callable(),
         How::Value | How::Named => def.function() && def.kind != SymbolKind::Macro,
     }

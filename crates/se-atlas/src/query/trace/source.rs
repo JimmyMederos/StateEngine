@@ -164,8 +164,13 @@ fn mentions(grammar: Grammar, raw: &str, name: &str) -> bool {
         let broken = raw.get(end..next).is_some_and(|gap| gap.contains('\n'));
         match byte_at(raw, next) {
             _ if broken => true,
-            b'=' | b'"' | b'\'' | b'{' | b'-' => false,
-            b':' => byte_at(raw, next + 1) == b':',
+            b'=' => byte_at(raw, next + 1) == b'=',
+            b'"' | b'\'' | b'{' | b'-' => false,
+            // `picked ? name : other`.
+            b':' => {
+                let line = raw[..at].rfind('\n').map_or(0, |newline| newline + 1);
+                byte_at(raw, next + 1) == b':' || raw[line..at].contains('?')
+            }
             _ => word.is_empty() || JOINS.split(' ').any(|join| join == word),
         }
     })

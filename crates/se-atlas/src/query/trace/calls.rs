@@ -5,15 +5,18 @@
 use super::{
     defs::{Def, Owner, script},
     names::Alias,
-    patterns::{MAX_PATTERN, opener},
+    patterns::{MAX_PATTERN, opener, taken_out},
     resolve::{Code, Hint},
-    site::{Form, How, Site, may_use, qualifiers, uses_in, uses_of},
+    site::{Form, How, Site, listed, may_use, names_other, qualifiers, uses_in, uses_of},
     source::{Source, runs},
     text::{byte_before, pieces, trim_back},
 };
 use crate::index::{
     Result,
-    extract::{Grammar, SymbolKind, flags, is_prose_or_data, same_family, tokens::MAX_TOKEN_BYTES},
+    extract::{
+        Grammar, SymbolKind, find_words, flags, is_prose_or_data, same_family,
+        tokens::MAX_TOKEN_BYTES,
+    },
 };
 use se_types::code::{ReferenceKind, TraceLink as Link};
 use std::{
@@ -63,6 +66,8 @@ pub struct Unclear {
     pub uses: usize,
     /// Names called that no declaration in the index answers to.
     pub outside: usize,
+    /// Places that say the names first asked about and are tied to nothing.
+    pub untied: Option<usize>,
 }
 
 #[derive(Default)]
@@ -115,6 +120,9 @@ pub(super) struct Sites {
     pub late: bool,
     /// The likeliest files were all judged before time ran out.
     pub near_judged: bool,
+    /// Places that say a name with nothing to tie them to a target, nor to
+    /// prove that they mean something else.
+    pub untied: Vec<Use>,
     /// The names already looked for in a file, kept when `all` are wanted.
     pub judged: HashSet<(String, i64)>,
 }
@@ -127,6 +135,9 @@ pub(super) struct Sought {
     above: HashMap<i64, Vec<i64>>,
     free: bool,
     members: bool,
+    /// One is a trait's or an interface's own: calls to what stands in for it
+    /// may be meant for it.
+    asked: bool,
     /// Files that may hold a use, each looked through once.
     files: BTreeSet<i64>,
 }
@@ -140,6 +151,7 @@ impl Sought {
         }
         self.free |= other.free;
         self.members |= other.members;
+        self.asked |= other.asked;
     }
 }
 
@@ -157,6 +169,7 @@ impl Code<'_> {
         let mut edges = Edges::default();
         let mut sites = Sites::default();
         self.look(targets, &mut sites)?;
+        unclear.untied.get_or_insert(sites.untied.len());
         for used in sites.found {
             if used.weak {
                 unclear.uses += 1;
@@ -203,9 +216,12 @@ impl Code<'_> {
             let entry = sought.entry(name.clone()).or_default();
             entry.targets.insert(id);
             entry.free |= def.owner.is_none();
+            let asks = |owner: &Owner| owner.kind == SymbolKind::Interface;
+            entry.asked |= def.owner.as_ref().is_some_and(asks);
             entry.members |= def.member() || self.in_object(&def)?;
             entry.files.extend(holders.iter());
-            for up in above.iter() {
+            let elsewhere = self.for_other_systems(&def)?;
+            for up in above.iter().chain(&elsewhere) {
                 entry.above.entry(*up).or_default().push(id);
             }
             let named = self.default_names(&def)?;
@@ -229,6 +245,7 @@ impl Code<'_> {
                 sought.get(name).is_some_and(|sought| {
                     may_use(grammar, text, name, budget, |site| {
                         could_mean(grammar, text, site, sought) && (all || site.how != How::Named)
+                            || !shaped(grammar)
                     })
                 })
             };
@@ -356,15 +373,23 @@ impl Code<'_> {
             self.unjudged(source, name, sought, sites);
             return Ok(());
         }
-        let before = sites.found.len();
+        let before = (sites.found.len(), sites.untied.len());
+        let text = source.masked();
+        let said = find_words(text, name, true).into_iter();
+        let mut said: BTreeSet<usize> = said.map(|(at, _)| at).collect();
         if sites.all && sought.free {
-            self.imported(source, name, sought, &mut sites.found)?;
+            self.imported(source, name, sought, (&mut sites.found, &mut said))?;
+        } else {
+            said.retain(|at| !source.in_import(*at));
         }
         let budget = self.sources.budget();
         for site in uses_of(source, name, budget) {
             let named = site.how == How::Named;
-            if !could_mean(source.grammar, source.masked(), &site, sought) || (named && !sites.all)
-            {
+            let mentioned = named && !sites.all;
+            if !could_mean(source.grammar, text, &site, sought) || mentioned {
+                if mentioned || shaped(source.grammar) {
+                    said.remove(&site.at);
+                }
                 continue;
             }
             let reached = self.resolve(source, &site)?;
@@ -375,12 +400,21 @@ impl Code<'_> {
                 }
                 let below = sought.above.get(&def.id).into_iter().flatten();
                 hits.extend(below.map(|below| (*below, false)));
+                if sought.asked {
+                    let above = self.overridden(def)?;
+                    let above = above.iter().filter(|up| sought.targets.contains(*up));
+                    hits.extend(above.map(|up| (*up, false)));
+                }
             }
             let choices = reached.defs.len();
             let weak = reached.hint == Hint::Guess || (!reached.certain && choices > MAX_CHOICES);
             let open = sites.all
-                && reached.hint != Hint::Closed
+                && !matches!(reached.hint, Hint::Closed | Hint::Outside)
                 && self.still_open(source, &site, sought)?;
+            let proven = reached.hint == Hint::Closed || (reached.certain && choices > 0);
+            if open || proven || !hits.is_empty() {
+                said.remove(&site.at);
+            }
             if hits.is_empty() && !open {
                 continue;
             }
@@ -399,13 +433,40 @@ impl Code<'_> {
                 weak,
             });
         }
+        for at in said {
+            if !self.names_other(source, name, at) {
+                let (from, line) = self.caller_at(source, at);
+                sites.untied.push(Use {
+                    from,
+                    file: source.id,
+                    at,
+                    line,
+                    link: Link::Passes,
+                    kind: ReferenceKind::ValueUse,
+                    hits: Vec::new(),
+                    choices: 0,
+                    weak: true,
+                });
+            }
+        }
         if sites.all && self.sources.expired() {
             // Nothing told as the clock ran out can be trusted.
-            sites.found.truncate(before);
+            sites.found.truncate(before.0);
+            sites.untied.truncate(before.1);
         } else if sites.all {
             sites.judged.insert(judged);
         }
         Ok(())
+    }
+
+    /// Whether the `name` at `at` is seen to be no use of a function: it is
+    /// declared there, or means a variable.
+    fn names_other(&mut self, source: &Rc<Source>, name: &str, at: usize) -> bool {
+        let variable = self.is_bound_at(source, at, name)
+            || (self.local(source, at, name)).is_some_and(|local| !taken_out(source, local.at));
+        variable
+            || source.declared_at(name, at)
+            || names_other(source.grammar, source.masked(), at, at + name.len())
     }
 
     /// Whether a use that resolves to nothing can still mean a target: a
@@ -572,6 +633,19 @@ impl Code<'_> {
         Ok(found)
     }
 
+    /// What stands for `def` on other systems, in a file for each.
+    fn for_other_systems(&mut self, def: &Def) -> Result<Vec<i64>> {
+        let place = any_system(&def.path);
+        if place.len() == path_words(&def.path).count() {
+            return Ok(Vec::new());
+        }
+        let named = self.defs.named(&def.name)?;
+        let twins = named.iter().filter(|other| {
+            other.id != def.id && other.shown() == def.shown() && any_system(&other.path) == place
+        });
+        Ok(twins.map(|other| other.id).collect())
+    }
+
     fn stands_in_for(&mut self, def: &Def) -> Result<Vec<i64>> {
         let Some(owner) = def.owner.as_ref().filter(|_| !constructor(def)) else {
             return Ok(Vec::new());
@@ -732,6 +806,26 @@ pub(super) fn could_mean(grammar: Grammar, text: &str, site: &Site, sought: &Sou
         (Grammar::TypeScript | Grammar::JavaScript | Grammar::Go, Form::Bare) => sought.free,
         _ => true,
     }
+}
+
+fn path_words(path: &str) -> impl Iterator<Item = &str> {
+    path.split(['/', '.', '_', '-'])
+        .filter(|word| *word != "mod")
+}
+
+/// The words of a path that name no system.
+fn any_system(path: &str) -> Vec<&str> {
+    const SYSTEMS: &str = "linux macos darwin windows win32 unix posix android ios wasm fallback \
+        unsupported other stub";
+    path_words(path)
+        .filter(|word| !listed(SYSTEMS, word))
+        .collect()
+}
+
+/// Whether the shape of a use alone proves what it cannot mean: elsewhere a
+/// method can be handed over as a value and called by its bare name.
+fn shaped(grammar: Grammar) -> bool {
+    grammar == Grammar::Rust
 }
 
 fn macro_argument(text: &str, at: usize) -> bool {
