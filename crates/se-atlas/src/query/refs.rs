@@ -38,7 +38,11 @@ use super::{
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{Grammar, SymbolKind, is_module_source, is_prose_or_data, same_family},
+    extract::{
+        Grammar, SymbolKind,
+        declared::{file_module_segments, norm_segment},
+        is_module_source, is_prose_or_data, same_family,
+    },
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{
@@ -489,8 +493,6 @@ struct SymbolImporters<'a> {
     files: Vec<i64>,
     /// Importers of a defining file that do not import the symbol.
     rejected: HashSet<i64>,
-    /// Those that import the name itself from somewhere else.
-    unsure: HashSet<i64>,
     names: HashMap<i64, BTreeSet<String>>,
     quals: HashMap<i64, HashSet<String>>,
     /// The defining files each importer reaches.
@@ -531,27 +533,31 @@ fn symbol_import_sites<'a>(
                 out.walk_stop.deadline_reached = true;
                 break;
             }
-            let mut entries =
+            let entries =
                 matched_symbol_entries(snapshot, &mut postings_cache, importer, match_chains)?;
             if entries.is_empty() {
                 out.rejected.insert(importer);
                 continue;
             }
             let gives = |from| from == file.id || sym_imps.contains_key(&from);
-            if named_elsewhere(snapshot, importer, &symbol.name, gives)? {
-                entries.retain(|(one, _)| one.encoded_scan() != symbol.name);
-                if entries.is_empty() {
-                    out.unsure.insert(importer);
-                    continue;
-                }
-            }
+            let other = named_elsewhere(snapshot, importer, &symbol.name, gives)?;
             out.files.push(importer);
             out.origins.entry(importer).or_default().insert(&file.path);
             let names = out.names.entry(importer).or_default();
             let quals = out.quals.entry(importer).or_default();
             for (sym_match, chain) in entries {
-                names.insert(sym_match.encoded_scan());
-                quals.extend(match_qualifiers(snapshot, [sym_match], chain)?);
+                let reached = match_qualifiers(snapshot, [sym_match], chain)?;
+                let scan = sym_match.encoded_scan();
+                if other && scan == symbol.name {
+                    // The bare name is another; behind a path to this it is not.
+                    let own = file_module_segments(&file.path);
+                    let own = own.into_iter().map(norm_segment);
+                    let modules = own.chain(reached.iter().cloned());
+                    names.extend(modules.map(|module| format!(":{module}:{scan}")));
+                } else {
+                    names.insert(scan);
+                }
+                quals.extend(reached);
             }
         }
         if out.walk_stop.deadline_reached {
@@ -574,15 +580,13 @@ fn symbol_candidates(
     let SymbolImporters {
         files: imported,
         rejected,
-        unsure,
         names: mut imported_names,
         quals: mut imported_quals,
         origins,
         walk_stop,
     } = symbol_import_sites(snapshot, symbol, defining, &postings, budget)?;
     let mut seen: HashSet<i64> = imported.iter().copied().chain(rejected).collect();
-    let bound = bound_elsewhere(snapshot, target, &postings, budget)?;
-    seen.extend(bound.difference(&unsure));
+    seen.extend(bound_elsewhere(snapshot, target, &postings, budget)?);
     let mut rest = paths(snapshot, postings.into_iter().filter(|f| !seen.contains(f)))?;
     rest.sort_unstable();
     let dirs: HashSet<&str> = defining.iter().map(|file| dir_of(&file.path)).collect();

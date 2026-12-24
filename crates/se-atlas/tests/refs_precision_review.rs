@@ -652,33 +652,35 @@ fn an_import_by_name_beats_a_path_to_something_beside_a_namesake() -> TestResult
         )
     };
     let (wire, prelude) = (user("wire"), user("prelude"));
+    let both = format!("{wire}pub fn q(o: crate::outline::Outline) {{}}\n");
     let repo = TestRepo::build(
         "refs-named-elsewhere",
         &[
             (
                 "src/lib.rs",
-                "mod outline;\nmod prelude;\nmod wire;\nmod a;\nmod b;\n",
+                "mod outline;\nmod prelude;\nmod wire;\nmod a;\nmod b;\nmod c;\n",
             ),
             ("src/outline.rs", "pub struct Outline;\npub fn draw() {}\n"),
             ("src/wire.rs", "pub struct Outline;\n"),
             ("src/prelude.rs", "pub use crate::outline::Outline;\n"),
             ("src/a.rs", wire.as_str()),
             ("src/b.rs", prelude.as_str()),
+            ("src/c.rs", both.as_str()),
         ],
     )?;
     let request = RefsRequest::new(Target::Auto("src/outline.rs:1".into()));
     let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
         return Err("the struct must resolve".into());
     };
-    let sure = |path: &str| {
-        let mut groups = found.groups.iter().filter(|group| group.path == path);
-        groups.next().map(|group| group.accuracy)
+    let sure = |path: &str| -> Vec<u32> {
+        let groups = found.groups.iter().filter(|group| group.path == path);
+        let groups = groups.filter(|group| group.accuracy == RefAccuracy::ImportedFile);
+        groups
+            .flat_map(|group| group.lines.iter().map(|line| line.line))
+            .collect()
     };
-    assert_eq!(sure("src/a.rs"), Some(RefAccuracy::NameOnly), "{found:?}");
-    assert_eq!(
-        sure("src/b.rs"),
-        Some(RefAccuracy::ImportedFile),
-        "{found:?}"
-    );
+    assert_eq!(sure("src/a.rs"), [0u32; 0], "{found:?}");
+    assert_eq!(sure("src/b.rs"), [2], "{found:?}");
+    assert_eq!(sure("src/c.rs"), [5], "{found:?}");
     Ok(())
 }
