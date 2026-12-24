@@ -5,7 +5,7 @@ mod support;
 use se_atlas::{
     index::extract::SymbolKind,
     query::{
-        leftovers::{Leftovers, Place, leftovers},
+        leftovers::{Leftovers, OldImports, Place, leftovers},
         names::{Change, NameDelta},
     },
 };
@@ -25,6 +25,27 @@ fn removed(path: &str, name: &str, kind: SymbolKind, container: Option<&str>) ->
         private: false,
         change: Change::Removed,
     }
+}
+
+fn moved(path: &str, name: &str, to: &str) -> NameDelta {
+    let change = Change::Moved {
+        path: to.into(),
+        line: 1,
+    };
+    NameDelta {
+        change,
+        ..removed(path, name, SymbolKind::Function, None)
+    }
+}
+
+fn left(
+    repo: &TestRepo,
+    delta: &NameDelta,
+    deadline: Instant,
+) -> Result<Leftovers, Box<dyn std::error::Error>> {
+    let reader = repo.reader()?;
+    let old = &mut OldImports::default();
+    Ok(leftovers(&reader, &repo.root, delta, old, deadline)?)
 }
 
 fn places(found: &Leftovers) -> Vec<(&str, u32, Place)> {
@@ -74,7 +95,7 @@ fn a_lost_function_is_found_in_code_then_in_text_and_never_in_a_namesake() -> Te
         ],
     )?;
     let delta = removed("src/guard.rs", "exact_host", SymbolKind::Function, None);
-    let found = leftovers(&repo.reader()?, &repo.root, &delta, soon())?;
+    let found = left(&repo, &delta, soon())?;
     assert_eq!(
         places(&found),
         [
@@ -122,7 +143,7 @@ fn a_lost_enum_value_is_known_by_the_type_before_it() -> TestResult {
         SymbolKind::Variant,
         Some("Reason"),
     );
-    let found = leftovers(&repo.reader()?, &repo.root, &variant, soon())?;
+    let found = left(&repo, &variant, soon())?;
     assert_eq!(
         places(&found),
         [("src/lib.rs", 4, Place::Code)],
@@ -158,7 +179,7 @@ fn an_attribute_or_another_declaration_is_not_the_lost_function() -> TestResult 
         ],
     )?;
     let lost = removed("colors.py", "can_colorize", SymbolKind::Function, None);
-    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let found = left(&repo, &lost, soon())?;
     let lines: Vec<u32> = found.uses.iter().map(|one| one.line).collect();
     assert_eq!(lines, [5], "{found:?}");
     assert_eq!(found.others.lines, 2, "{found:?}");
@@ -183,7 +204,7 @@ fn a_private_function_is_sought_only_in_its_own_module() -> TestResult {
         private: true,
         ..removed("src/gate.rs", "ready", SymbolKind::Function, None)
     };
-    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let found = left(&repo, &lost, soon())?;
     let lines = [
         ("src/gate.rs", 1, Place::Code),
         ("src/gate/inner.rs", 2, Place::Code),
@@ -200,7 +221,7 @@ fn a_search_cut_by_its_deadline_or_an_unreadable_file_is_incomplete() -> TestRes
         &[("a.py", "x = 1\n"), ("b.py", "from a import lost_name\n")],
     )?;
     let lost = removed("a.py", "lost_name", SymbolKind::Const, None);
-    let late = leftovers(&repo.reader()?, &repo.root, &lost, Instant::now())?;
+    let late = left(&repo, &lost, Instant::now())?;
     assert!(late.uses.is_empty() && !late.complete, "{late:?}");
     Ok(())
 }
@@ -221,7 +242,7 @@ fn a_leftover_is_found_whatever_the_encoding_or_when_the_word_list_was_cut() -> 
         ],
     )?;
     let lost = removed("src/guard.rs", "exact_host", SymbolKind::Function, None);
-    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let found = left(&repo, &lost, soon())?;
     let paths = |found: &Leftovers| -> Vec<(String, u32)> {
         let uses = found.uses.iter();
         uses.map(|one| (one.path.clone(), one.line)).collect()
@@ -235,7 +256,7 @@ fn a_leftover_is_found_whatever_the_encoding_or_when_the_word_list_was_cut() -> 
         "UPDATE files SET flags = flags | ?1 WHERE path = 'notes.txt'",
         [i64::from(se_atlas::index::extract::flags::TRUNCATED)],
     )?;
-    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let found = left(&repo, &lost, soon())?;
     let mut paths = paths(&found);
     paths.sort();
     assert_eq!(
@@ -276,7 +297,7 @@ fn a_data_file_keeps_two_lines_around_the_name_and_counts_the_rest() -> TestResu
         ],
     )?;
     let lost = removed("src/guard.rs", "exact_host", SymbolKind::Function, None);
-    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let found = left(&repo, &lost, soon())?;
     let of = |path: &str| -> Vec<(u32, u32)> {
         let uses = found.uses.iter().filter(|one| one.path == path);
         uses.map(|one| (one.line, one.more_in_file)).collect()
@@ -340,7 +361,7 @@ fn a_stale_use_is_told_from_a_rivals_line_by_line() -> TestResult {
             ],
         )?;
         let lost = removed("src/life.rs", "delete_session", SymbolKind::Function, None);
-        let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+        let found = left(&repo, &lost, soon())?;
         let mut expected = vec![
             ("src/cleanup.rs", 2, Place::Code),
             ("src/context.rs", 2, Place::Code),
@@ -401,7 +422,7 @@ fn an_index_file_that_says_the_new_name_leaves_its_old_importers_stale() -> Test
         ],
     )?;
     let lost = removed("app/view/view.tsx", "NewView", SymbolKind::Function, None);
-    let found = leftovers(&repo.reader()?, &repo.root, &lost, soon())?;
+    let found = left(&repo, &lost, soon())?;
     let expected = ["app/one.tsx", "web/three.tsx"]
         .map(|path| [(path, 1, Place::Code), (path, 2, Place::Code)])
         .concat();
@@ -410,6 +431,199 @@ fn an_index_file_that_says_the_new_name_leaves_its_old_importers_stale() -> Test
         (found.others.lines, found.others.files),
         (5, 3),
         "{found:?}"
+    );
+    Ok(())
+}
+
+/// The repository after each file moved: the old ones are gone.
+#[test]
+fn a_moved_name_is_stale_wherever_its_old_file_is_still_imported() -> TestResult {
+    let repo = TestRepo::build(
+        "leftovers-moved",
+        &[
+            ("Cargo.toml", "[package]\nname = \"example\"\n"),
+            (
+                "src/lib.rs",
+                "pub mod geometry;\npub mod user;\npub mod good;\n",
+            ),
+            ("src/geometry.rs", "pub fn area_of(x: u8) -> u8 { x }\n"),
+            (
+                "src/user.rs",
+                "use crate::shapes::{\n    area_of,\n};\npub fn go() -> u8 { area_of(1) }\n",
+            ),
+            (
+                "src/good.rs",
+                "use crate::geometry::{\n    area_of,\n};\npub fn go() -> u8 { area_of(1) }\n",
+            ),
+            (
+                "ts/formatting.ts",
+                "export function formatDate(n: number) { return n }\n",
+            ),
+            (
+                "ts/multi.ts",
+                "import {\n  formatDate,\n} from \"./format\"\nexport const a = formatDate(2)\n",
+            ),
+            (
+                "ts/space.ts",
+                "import * as fmt from \"./format\"\nexport const b = fmt.formatDate(1)\n",
+            ),
+            (
+                "ts/good.ts",
+                "import {\n  formatDate,\n} from \"./formatting\"\nexport const a = formatDate(2)\n",
+            ),
+            ("py/readers.py", "def parse_row(x):\n    return x\n"),
+            (
+                "py/use.py",
+                "from parsing import (\n    parse_row,\n)\nprint(parse_row(1))\n",
+            ),
+            (
+                "py/good.py",
+                "from readers import (\n    parse_row,\n)\nparse_row(1)\n",
+            ),
+        ],
+    )?;
+    for (old, name, new, expected) in [
+        (
+            "src/shapes.rs",
+            "area_of",
+            "src/geometry.rs",
+            vec![("src/user.rs", 2)],
+        ),
+        (
+            "ts/format.ts",
+            "formatDate",
+            "ts/formatting.ts",
+            vec![("ts/multi.ts", 2), ("ts/space.ts", 2)],
+        ),
+        (
+            "py/parsing.py",
+            "parse_row",
+            "py/readers.py",
+            vec![("py/use.py", 2)],
+        ),
+    ] {
+        let found = left(&repo, &moved(old, name, new), soon())?;
+        let uses = found.uses.iter().map(|one| (one.path.as_str(), one.line));
+        assert_eq!(uses.collect::<Vec<_>>(), expected, "{name}: {found:?}");
+        assert_eq!(found.others.lines, 0, "{name}: {found:?}");
+        assert!(found.importers.is_empty(), "{name}: {found:?}");
+    }
+    Ok(())
+}
+
+/// What takes a file whole or its default export under another name never
+/// says the lost name, and is broken all the same.
+#[test]
+fn an_import_that_does_not_say_the_name_still_keeps_a_gone_file_in_use() -> TestResult {
+    let mut repo = TestRepo::build(
+        "leftovers-importers",
+        &[
+            ("ui/Card.tsx", "const Card = () => 1\nexport default Card\n"),
+            (
+                "ui/new/Card.tsx",
+                "const Card = () => 1\nexport default Card\n",
+            ),
+            (
+                "ui/page.tsx",
+                "import MyCard from \"./Card\"\nexport const C = () => <MyCard/>\n",
+            ),
+            ("ui/index.ts", "export * from \"./Card\"\n"),
+            ("ui/names.ts", "import { other } from \"./Card\"\nother()\n"),
+            (
+                "ui/right.tsx",
+                "import MyCard from \"./new/Card\"\nexport const C = () => <MyCard/>\n",
+            ),
+        ],
+    )?;
+    // The links are worked out again, and `names.ts` still names one thing.
+    repo.remove_and_index("ui/Card.tsx")?;
+    repo.store.relink(&repo.resolver)?;
+    let card = moved("ui/Card.tsx", "Card", "ui/new/Card.tsx");
+    let found = left(&repo, &card, soon())?;
+    assert_eq!(found.importers, ["ui/index.ts", "ui/page.tsx"], "{found:?}");
+    let code = found.uses.iter().filter(|one| one.place == Place::Code);
+    assert_eq!(code.count(), 0, "{found:?}");
+    let lost = removed("ui/Card.tsx", "default", SymbolKind::Function, None);
+    let found = left(&repo, &lost, soon())?;
+    assert_eq!(found.importers, ["ui/index.ts", "ui/page.tsx"], "{found:?}");
+    Ok(())
+}
+
+#[test]
+fn a_name_that_its_barrel_or_package_still_gives_is_not_called_stale() -> TestResult {
+    let barrel = "import { formatDate } from \"./all\"\nexport const a = formatDate(2)\n";
+    let repo = TestRepo::build(
+        "leftovers-passed-on",
+        &[
+            ("ts/format.ts", "export const x = 1\n"),
+            (
+                "ts/dates.ts",
+                "export function formatDate(n: number) { return n }\n",
+            ),
+            (
+                "ts/all.ts",
+                "export * from \"./format\"\nexport * from \"./dates\"\n",
+            ),
+            ("ts/barrel.ts", barrel),
+            ("go.mod", "module example.invalid/app\n"),
+            (
+                "util/b.go",
+                "package util\n\nfunc Trim() int { return 1 }\n",
+            ),
+            ("text/c.go", "package text\n\nfunc Cut() int { return 1 }\n"),
+            (
+                "app/main.go",
+                "package app\n\nimport \"example.invalid/app/util\"\n\nvar n = util.Trim() + util.Cut()\n",
+            ),
+        ],
+    )?;
+    for (old, name, new) in [
+        ("ts/format.ts", "formatDate", "ts/dates.ts"),
+        ("util/a.go", "Trim", "util/b.go"),
+    ] {
+        let found = left(&repo, &moved(old, name, new), soon())?;
+        assert!(found.uses.is_empty(), "{name}: {found:?}");
+        assert_eq!(found.others.lines, 0, "{name}: {found:?}");
+        assert!(found.importers.is_empty(), "{name}: {found:?}");
+    }
+    // Go names no function in an import, so this one can only be counted.
+    let found = left(&repo, &moved("util/a.go", "Cut", "text/c.go"), soon())?;
+    assert_eq!(
+        (found.others.lines, found.others.files),
+        (1, 1),
+        "{found:?}"
+    );
+    Ok(())
+}
+
+/// Generated data can say a field's name all along one line; reading it takes
+/// time that follows its length.
+#[test]
+fn a_huge_line_of_data_does_not_keep_a_moved_field_from_an_answer() -> TestResult {
+    let huge = format!("[{}0]\n", "{\"limit\":1},".repeat(90_000));
+    let repo = TestRepo::build(
+        "leftovers-huge-line",
+        &[
+            ("src/lib.rs", "mod bounds;\n"),
+            (
+                "src/bounds.rs",
+                "pub struct Bounds {\n    pub limit: u8,\n}\n",
+            ),
+            ("data/models.json", huge.as_str()),
+        ],
+    )?;
+    let field = NameDelta {
+        kind: SymbolKind::Field,
+        container: Some("Bounds".into()),
+        ..moved("src/decode.rs", "limit", "src/bounds.rs")
+    };
+    let start = Instant::now();
+    let found = left(&repo, &field, start + Duration::from_secs(60))?;
+    assert_eq!(places(&found), []);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
     );
     Ok(())
 }

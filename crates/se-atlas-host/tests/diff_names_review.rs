@@ -217,6 +217,9 @@ fn a_removed_function_and_those_of_a_deleted_file_say_what_still_needs_them() ->
         text.contains("removed: exact_host (src/guard.rs)\n"),
         "{text}"
     );
+    // `pub mod guard;` names the file and none of what it held.
+    let said = "removed, but the old file is still imported by src/lib.rs: unused_helper";
+    assert!(text.contains(said), "{text}");
     live.stop(STOP_TIMEOUT)
 }
 

@@ -71,12 +71,22 @@ impl Tests<'_> {
                 out.push_str(&path_line(test));
             }
         }
-        let rest = self.near.len().saturating_sub(FILES) + self.far.len() - shown;
+        let rest = self.far.iter().skip(shown);
+        let alike = rest.filter(|test| test.has_name_only_hop()).count();
+        let rest = self.near.len().saturating_sub(FILES) + self.far.len() - shown - alike;
         if rest > 0 {
             let s = if rest == 1 { " reaches" } else { "s reach" };
             out.push_str(&format!(
                 "  +{rest} more test file{s} it through other code\n"
             ));
+        }
+        if alike > 0 {
+            let s = if alike == 1 {
+                " only holds"
+            } else {
+                "s only hold"
+            };
+            out.push_str(&format!("  +{alike} more test file{s} the same name\n"));
         }
     }
 }

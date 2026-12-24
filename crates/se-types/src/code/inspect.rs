@@ -173,9 +173,14 @@ pub struct ChangedName {
     /// The same for comments, strings, docs and configuration.
     pub text: UseTotal,
     /// Lines holding the same word that name something else declared
-    /// elsewhere, or that could: counted, never listed.
+    /// elsewhere, or that could: counted, never listed. Of a moved name, those
+    /// that may still take it from the old file.
     #[serde(default)]
     pub others: UseTotal,
+    /// Files that still import `path`, now gone, without a line of code in
+    /// `uses`; the first few.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub importers: Vec<RelativePath>,
     /// Every indexed file that may hold the name was read whole.
     pub complete: bool,
 }

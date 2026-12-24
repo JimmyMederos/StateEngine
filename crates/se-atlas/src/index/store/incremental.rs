@@ -507,7 +507,7 @@ fn sync_imports(tx: &Transaction<'_>, file: i64, record: &FileRecord) -> Result<
         let (spelling, target, kind, re, names) = row?;
         let entry = existing
             .entry(spelling)
-            .or_insert_with(|| (BTreeSet::new(), kind, false, None));
+            .or_insert_with(|| (BTreeSet::new(), kind, re, names.clone()));
         if let Some(id) = target {
             entry.0.insert(id);
         }

@@ -12,7 +12,7 @@ use crate::index::{
 use crate::query::{
     SymbolRef,
     blocks::package_of,
-    leftovers::{declares, module_of},
+    leftovers::{declares, module_of, old::OldImports},
 };
 use std::{
     cell::RefCell,
@@ -54,14 +54,15 @@ impl Supply {
         &mut self,
         snapshot: &ReadSnapshot<'_>,
         name: &str,
-        (home, path): (i64, &str),
+        (home, path): (Option<i64>, &str),
         deadline: Instant,
     ) -> Result<bool> {
-        self.homes.insert(home);
         self.modules.extend(module_of(path).map(str::to_owned));
         let package = package_of(snapshot, path)?;
         let package = package.rsplit('/').next().unwrap_or_default();
         self.packages.insert(package.to_owned());
+        let Some(home) = home else { return Ok(true) };
+        self.homes.insert(home);
         self.pass_on(snapshot, name, home, path, deadline)
     }
 
@@ -107,6 +108,7 @@ impl Supply {
 pub(super) struct Sources<'a> {
     snapshot: &'a ReadSnapshot<'a>,
     root: &'a IndexSourceRoot,
+    old: &'a OldImports,
     name: &'a str,
     lost: Supply,
     others: Supply,
@@ -170,17 +172,18 @@ impl<'a> Sources<'a> {
     pub(super) fn read(
         (snapshot, root): (&'a ReadSnapshot<'a>, &'a IndexSourceRoot),
         name: &'a str,
-        home: (i64, &str),
+        old: &'a OldImports,
         others: &[&SymbolRef],
         holders: HashSet<i64>,
         deadline: Instant,
     ) -> Result<Option<Self>> {
         let (mut lost, mut all) = (Supply::default(), Supply::default());
+        let home = (old.home, old.path.as_str());
         if others.len() > MAX_RIVALS || !lost.follow(snapshot, name, home, deadline)? {
             return Ok(None);
         }
         for one in others {
-            let file = (one.file.id, one.file.path.as_str());
+            let file = (Some(one.file.id), one.file.path.as_str());
             if !all.follow(snapshot, name, file, deadline)? {
                 return Ok(None);
             }
@@ -204,6 +207,7 @@ impl<'a> Sources<'a> {
         Ok(Some(Self {
             snapshot,
             root,
+            old,
             name,
             lost,
             others: all,
@@ -255,6 +259,7 @@ impl<'a> Sources<'a> {
                 spelling,
             };
             way.leads = match target {
+                _ if self.old.meant(id, &way.spelling) => Leads::Lost,
                 Some(target) => self.leads(target)?,
                 None if way.outside && way.names(self.name) => self.by_package(&way.spelling),
                 None => Leads::Unknown,
