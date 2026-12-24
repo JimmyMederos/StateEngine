@@ -1,4 +1,4 @@
-//! TraceCall traces that named the wrong caller, called a guess certain, or left a
+//! Call traces that named the wrong caller, called a guess certain, or left a
 //! plain caller out without saying so. Each repository is the smallest one
 //! that shows it.
 mod support;
