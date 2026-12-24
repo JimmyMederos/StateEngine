@@ -31,14 +31,25 @@ enum Program {
     Curl,
 }
 
+/// Who named the program whose flags are read.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum ProgramState {
+    /// Nobody, so a flag may belong to one that takes a password.
+    #[default]
+    Unnamed,
+    /// The command around this quoted text.
+    Outer,
+    /// The text at hand.
+    Named,
+}
+
 /// One simple command, as far as it was read.
 #[derive(Clone, Default)]
 pub(crate) struct Invocation {
     program: Program,
     /// What parts name and password for the program; empty when it takes neither.
     separators: &'static [char],
-    /// The text at hand named a program.
-    named: bool,
+    state: ProgramState,
     /// The last word was the flag, so the next one is its value.
     awaiting: bool,
 }
@@ -60,11 +71,15 @@ impl Invocation {
     }
 
     /// The state in which the text of one quoted word starts. It may go on with
-    /// the arguments, as in `ssh h curl "x -u a:b"`, or be a command of its
+    /// the arguments, as in `docker run "--user=0:0"`, or be a command of its
     /// own, as in `sh -c '$CURL -u a:b'`.
     pub(crate) fn quoted(&self) -> Self {
+        let state = match self.state {
+            ProgramState::Unnamed => ProgramState::Unnamed,
+            ProgramState::Outer | ProgramState::Named => ProgramState::Outer,
+        };
         Self {
-            named: false,
+            state,
             awaiting: false,
             ..*self
         }
@@ -75,7 +90,7 @@ impl Invocation {
     pub(crate) fn read(&mut self, word: &str) -> Option<usize> {
         // Without a program the flag may belong to one that takes a password.
         let separators = match self.separators {
-            [] if !self.named => COLON,
+            [] if self.state == ProgramState::Unnamed => COLON,
             known => known,
         };
         if std::mem::take(&mut self.awaiting) && word.contains(separators) {
@@ -91,8 +106,13 @@ impl Invocation {
             let secret = !self.awaiting && value.contains(separators);
             return secret.then_some(word.len() - opened.len() + at);
         }
-        // `$CURL` and `$(which curl)` may be any program.
-        if !word.ends_with(':') && !bare.starts_with(['-', '$']) && !is_assignment(bare) {
+        if bare.starts_with('$') {
+            // `$CURL` and `$(which curl)` may be any program, so quoted text
+            // that starts with one is no longer read as the outer command.
+            if self.state == ProgramState::Outer {
+                self.state = ProgramState::Unnamed;
+            }
+        } else if !word.ends_with(':') && !bare.starts_with('-') && !is_assignment(bare) {
             self.name(bare);
         }
         None
@@ -140,7 +160,7 @@ impl Invocation {
         };
         self.program = self.program.max(program);
         self.separators = separators;
-        self.named = true;
+        self.state = ProgramState::Named;
     }
 }
 
@@ -529,6 +549,12 @@ mod tests {
             "docker run -u 1000:1000 image",
             "docker run --user=0:0 image",
             "podman exec --user root:root c sh",
+            "docker run \"--user=0:0\" image",
+            "docker run --user=\"0:0\" image",
+            "docker run --user=\"$(id -u):$(id -g)\" image",
+            "[\"docker\", \"run\", \"--user=0:0\", \"image\"]",
+            "[\"podman\", \"exec\", \"--user=root:root\", \"c\", \"sh\"]",
+            "{\"command\": \"docker run\", \"args\": [\"--user=0:0\", \"image\"]}",
             "sudo -u alice ls",
             "curl -u alice https://h:80/",
             "curl https://h/a -U alice",

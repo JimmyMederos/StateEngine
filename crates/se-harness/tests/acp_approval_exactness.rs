@@ -664,6 +664,49 @@ async fn user_flags_hide_only_credentials_and_say_where() -> Check {
     Ok(())
 }
 
+/// Protects: the Owner sees which user a container command runs as, root above
+/// all, however its words are split or quoted.
+#[tokio::test]
+async fn the_user_of_a_container_command_stays_visible() -> Check {
+    let acp = Acp::open().await?;
+    for (id, (input, text)) in [
+        (
+            json!({"command": ["docker", "run", "--user=0:0", "image"]}),
+            "--user=0:0",
+        ),
+        (
+            json!({"command": ["podman", "exec", "--user=root:root", "c", "sh"]}),
+            "--user=root:root",
+        ),
+        (
+            json!({"command": "docker run", "args": ["--user=0:0", "image"]}),
+            "docker run",
+        ),
+        (
+            json!({"command": "docker run \"--user=0:0\" image"}),
+            "\"--user=0:0\"",
+        ),
+        (
+            json!({"command": "docker run --user=\"0:0\" image"}),
+            "--user=\"0:0\"",
+        ),
+        (
+            json!({"command": "docker run --user=\"$(id -u):$(id -g)\" image"}),
+            "--user=\"$(id -u):$(id -g)\"",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pending = acp.ask(id, call("c", json!({"rawInput": input}))).await?;
+        let summary = &pending.summary;
+        assert!(summary.text.contains(text), "{}", summary.text);
+        assert!(!summary.request.redacted, "{input}");
+        assert_eq!(summary.request.raw_input, Some(input));
+    }
+    Ok(())
+}
+
 /// Protects: a credential under a flag's name is hidden alike in the summary and
 /// in the request, however the input is laid out, and a plain user name is not.
 #[tokio::test]
