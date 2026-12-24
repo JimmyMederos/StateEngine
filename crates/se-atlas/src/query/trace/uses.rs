@@ -20,7 +20,7 @@ use crate::{
         store::ReadSnapshot,
     },
     query::{
-        SymbolRef, dir_of,
+        SymbolRef, TargetOf, dir_of,
         refs::{EnclosingSymbol, RefLine},
     },
     search::{Budget, hit_text},
@@ -172,21 +172,28 @@ pub(crate) fn uses<'a>(
     Ok(out)
 }
 
-/// The lines that say the name of `symbols`, which are no code whose calls are
+/// The lines that say the name of `target`, which is no code whose calls are
 /// followed, listed when what is `told` already does not settle it.
 pub(crate) fn by_name<'a>(
     snapshot: &'a ReadSnapshot<'a>,
     root: &'a IndexSourceRoot,
-    symbols: &[SymbolRef],
+    target: &TargetOf,
     told: &Told,
     budget: &'a Budget,
 ) -> Result<Uses<'a>> {
     let mut code = Code::new(snapshot, root, budget);
-    for symbol in symbols {
+    for symbol in target.symbols() {
         code.note_near(symbol)?;
     }
-    let ids = symbols.iter().map(|symbol| symbol.id);
-    let mut said = code.said(root, ids, told, budget)?;
+    let ids = target.symbols().iter().map(|symbol| symbol.id);
+    let file = target.files().into_iter().next();
+    let mut said = match file.filter(|_| target.symbols().is_empty()) {
+        Some(file) => {
+            code.near.homes.push(Rc::from(&*file.path));
+            code.said_of(root, file, told, budget)?
+        }
+        None => code.said(root, ids, told, budget)?,
+    };
     let mut lines = std::mem::take(&mut said.others);
     if told.1 {
         lines.truncate(said.count.open);

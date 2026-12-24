@@ -1,7 +1,7 @@
 //! Import discovery and in-repository resolution. Spellings come from masked
 //! code (so commented-out imports never count) with literal module names read
 //! back from the source at the same offsets.
-mod python;
+pub(crate) mod python;
 
 use super::{
     Grammar, ImportKind, ImportSpec, generic,
@@ -583,10 +583,19 @@ impl Resolver {
         if Grammar::detect(from) == Grammar::Go {
             return self.go_all(from, spelling);
         }
-        self.resolve_any(from, spec)
-            .filter(|target| target != from)
-            .into_iter()
-            .collect()
+        let mut out: Vec<String> = self.resolve_any(from, spec).into_iter().collect();
+        if Grammar::detect(from) == Grammar::Python {
+            // `from package import module` takes that file too; `from . import
+            // module` is spelled with it.
+            let names = spec.reexport_spec.import_aliases.iter();
+            let names = names.map(|(name, _)| name.as_str());
+            let spelled = |name: &&str| spelling.starts_with('.') && spelling.ends_with(name);
+            let names = names.filter(|name| !spelled(name));
+            let files = names.filter_map(|name| self.python(from, &format!("{spelling}.{name}")));
+            out.extend(files);
+        }
+        out.retain(|target| target != from);
+        out
     }
 
     fn resolve_any(&self, from: &str, spec: &ImportSpec) -> Option<String> {
@@ -704,7 +713,14 @@ impl Resolver {
             }
             vec![dir]
         } else {
-            vec![String::new(), "src/".to_owned(), dir_of(from).to_owned()]
+            let mut roots = vec![String::new(), "src/".to_owned(), dir_of(from).to_owned()];
+            // A project in a folder of its own; a lone `logging` is no file there.
+            let mut above = dir_of(from).to_owned();
+            while module.contains('/') && !above.is_empty() {
+                above = parent_dir(&above);
+                roots.extend([above.clone(), format!("{above}src/")]);
+            }
+            roots
         };
         roots.iter().find_map(|root| {
             self.first([

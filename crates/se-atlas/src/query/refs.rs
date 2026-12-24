@@ -330,10 +330,10 @@ fn refs_with_hook(
     }
     attach_enclosing(&snapshot, &group_files, &mut out.groups)?;
     out.name = name;
-    if !target.symbols().is_empty() && request.cursor.is_none_or(|at| at >= past) {
+    // Who imports a file is known; what else says its name matters without any.
+    let settled = target.symbols().is_empty() && out.groups.iter().any(proven);
+    if !settled && request.cursor.is_none_or(|at| at >= past) {
         out = traced::said(&snapshot, root, &target, out, request, past, &budget)?;
-    } else if request.cursor.is_none() && !out.groups.iter().any(proven) {
-        out.unfollowed = super::unfollowed(target.files());
     }
     Ok(Answer::Found(out))
 }
@@ -725,7 +725,7 @@ fn paths(
 /// The name a file is imported by: its stem, or its directory's name for a
 /// module index file. A Rust crate root (`<crate>/src/lib.rs`) is named by
 /// its crate, written with `_` for `-`.
-fn import_name(path: &str) -> String {
+pub(crate) fn import_name(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
     let stem = name.split('.').next().unwrap_or(name);
     if matches!(stem, "mod" | "lib" | "index" | "__init__" | "main") {

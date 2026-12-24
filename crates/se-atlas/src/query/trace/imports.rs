@@ -12,6 +12,7 @@ use crate::index::{
     Result,
     extract::{
         Grammar, ImportKind,
+        imports::python::submodule,
         reexport::{ReexportSpec, expand_rust_tree, normalize_rust_tree},
         rust_mods::declared_name,
     },
@@ -80,18 +81,30 @@ struct Edge {
 impl Imports {
     pub fn read(snapshot: &ReadSnapshot<'_>, source: &Source) -> Result<Self> {
         let mut select = snapshot.connection().prepare_cached(
-            "SELECT spelling, target_file, kind, reexport, reexport_names FROM imp WHERE file=?1",
+            "SELECT i.spelling, i.target_file, i.kind, i.reexport, i.reexport_names, f.path
+             FROM imp i LEFT JOIN files f ON f.id = i.target_file WHERE i.file=?1",
         )?;
         let mut edges = select
             .query_map([source.id], |row| {
+                let (mut spelling, path): (String, Option<String>) = (row.get(0)?, row.get(5)?);
+                let names: Option<String> = row.get(4)?;
+                let module = path
+                    .as_deref()
+                    .filter(|_| source.grammar == Grammar::Python);
+                let spec = ReexportSpec::decode(false, names.as_deref());
+                let taken = |name: &&str| spec.import_aliases.iter().any(|(of, _)| of == name);
+                let module = module.and_then(|path| submodule(path, &spelling));
+                if let Some(name) = module.filter(taken) {
+                    spelling = format!("{spelling}.{name}");
+                }
                 Ok(Edge {
-                    spelling: row.get(0)?,
+                    spelling,
                     file: row.get(1)?,
                     kind: row
                         .get::<_, Option<i64>>(2)?
                         .and_then(ImportKind::from_code),
                     reexport: row.get(3)?,
-                    names: row.get(4)?,
+                    names,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -258,11 +271,14 @@ impl Imports {
                     continue;
                 }
                 let path = format!("{module}.{name}");
+                let bound = match (home, self.module(&path)) {
+                    (Some(file), _) => Bound::named(file, name),
+                    // A folder of modules that is no package.
+                    (None, Some(file)) => Bound::Module { file },
+                    (None, None) => Bound::Outside,
+                };
                 self.unplaced.insert(local.to_owned(), path);
-                self.bind(
-                    local,
-                    home.map_or(Bound::Outside, |file| Bound::named(file, name)),
-                );
+                self.bind(local, bound);
             }
         }
     }

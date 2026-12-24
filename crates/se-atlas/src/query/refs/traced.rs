@@ -72,7 +72,7 @@ pub(super) fn said(
         told.1 = true;
         (told.0).extend(group.lines.iter().map(|line| (Rc::clone(&path), line.line)));
     }
-    let mut uses = trace::by_name(snapshot, root, target.symbols(), &told, budget)?;
+    let mut uses = trace::by_name(snapshot, root, target, &told, budget)?;
     let method = |symbol: &SymbolRef| symbol.kind == Some(SymbolKind::Method);
     if told.1 && (out.next_cursor.is_some() || !target.symbols().iter().all(method)) {
         out.count(&uses);
