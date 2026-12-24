@@ -3,20 +3,22 @@
 //! mean it, which are told apart and never dropped in silence.
 use super::{
     Reads,
-    calls::{Node, Sites, Sought, Use, could_mean, kind, link, token_of},
+    calls::{MANY, Node, Sites, Sought, Use, could_mean, kind, link, token_of},
     defs::{only, script},
     imports::Bound,
     names::renamed_to,
     resolve::{Code, package_of},
     site::uses_of,
     source::Source,
-    symbol_ends, understood,
+    symbol_ends,
+    text::{byte_before, trim_back},
+    understood,
 };
 use crate::{
     index::{
         Result,
         custody::IndexSourceRoot,
-        extract::{Grammar, SymbolKind, find_word},
+        extract::{Grammar, SymbolKind, find_word, find_words, lex, same_family},
         store::ReadSnapshot,
     },
     query::{
@@ -56,6 +58,8 @@ pub(crate) struct Uses<'a> {
     /// that they mean something else; any that may use it where no code outside
     /// tests is certain to.
     pub untied: usize,
+    /// What [`said`] counts, when no code outside tests uses it.
+    pub said: usize,
     code: Code<'a>,
 }
 
@@ -127,13 +131,64 @@ pub(crate) fn uses<'a>(
         reads: code.sources.reads,
         late: code.near.late,
         type_read: code.type_read(),
+        said: 0,
         code,
     };
     out.reads.unread += usize::from(out.code.cut);
     if out.untied == 0 && !out.settled()? {
         out.untied = out.lines.iter().filter(|used| !used.certain).count();
+        if out.untied == 0 {
+            out.said = said(snapshot, root, symbols, last)?;
+        }
     }
     Ok(out)
+}
+
+/// How many lines hold the name of `symbols` where no code uses it, though
+/// something may find it by that name: in a string, a template or settings,
+/// or as a parameter, which a test framework fills by its name.
+pub(crate) fn said(
+    snapshot: &ReadSnapshot<'_>,
+    root: &IndexSourceRoot,
+    symbols: &[SymbolRef],
+    budget: &Budget,
+) -> Result<usize> {
+    let mut code = Code::new(snapshot, root, budget);
+    let Some((name, home)) = symbols.first().map(|s| (&*s.name, &*s.file.path)) else {
+        return Ok(0);
+    };
+    let Some(token) = snapshot.token_id(&token_of(name))? else {
+        return Ok(0);
+    };
+    let mut lines = 0;
+    for (file, _) in snapshot.read_postings(token)? {
+        let path = code.defs.path(file)?;
+        let language = Grammar::detect(&path);
+        // Prose tells of a function without using it.
+        if matches!(language, Grammar::Markdown | Grammar::Text) || lines >= MANY {
+            continue;
+        }
+        let Some(source) = code.sources.get(file)? else {
+            continue;
+        };
+        let settings = matches!(
+            language,
+            Grammar::Listed(_) | Grammar::Toml | Grammar::Json | Grammar::Yaml
+        ) && !same_family(&path, home);
+        let (told, text) = (
+            lex::mask_comments_for(language, source.raw()),
+            source.masked(),
+        );
+        let mut found = find_words(&told, name, true);
+        found.retain(|&(at, end)| {
+            let quoted = text.get(at..end) != Some(name);
+            let listed = matches!(byte_before(text, trim_back(text, at)), b'(' | b',');
+            settings || quoted || listed && code.is_bound_at(&source, at, name)
+        });
+        found.dedup_by_key(|(at, _)| source.line_of(*at));
+        lines += found.len();
+    }
+    Ok(lines)
 }
 
 impl Uses<'_> {

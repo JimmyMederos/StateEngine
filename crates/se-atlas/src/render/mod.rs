@@ -169,6 +169,12 @@ impl<'a> Caveat<'a> {
             None if self.read => {}
             None => parts.push("there may be more uses".to_owned()),
         }
+        if let Some(lines) = self.coverage.said_lines {
+            let lines = self.lines(lines, "");
+            parts.push(format!(
+                "the name also stands on {lines} in a string, a template or settings, or as a parameter"
+            ));
+        }
         parts.extend(further.iter().map(|part| (*part).to_owned()));
         match parts.is_empty() {
             true => String::new(),

@@ -301,6 +301,10 @@ pub struct Coverage {
     /// whether they use it, on every page of the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untied_lines: Option<u64>,
+    /// How many lines hold the name asked about in a string, a template or
+    /// settings, or as a parameter, set when no code outside tests uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_lines: Option<u64>,
     /// The type of the method asked about, once every file naming it was read,
     /// whatever else was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]

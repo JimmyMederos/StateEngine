@@ -76,6 +76,7 @@ pub(super) fn traced(
         deadline_reached: uses.late,
         loose,
         untied: uses.untied,
+        said: uses.said,
         type_read: uses.type_read.take(),
         unfollowed: unfollowed(target.files()).filter(|_| settled == 0),
         ..Refs::default()

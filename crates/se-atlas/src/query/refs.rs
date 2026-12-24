@@ -159,6 +159,8 @@ pub struct Refs {
     /// How many of those say the name with nothing to tie them to the target
     /// or to show that they mean something else, or all when none is certain.
     pub untied: usize,
+    /// What [`trace::said`] counts, when no code outside tests uses it.
+    pub said: usize,
     /// The type of the method asked about, once every file naming it was read.
     pub type_read: Option<String>,
     /// A re-export traversal hit the hop or barrel cap before exhausting every importer.
@@ -321,6 +323,9 @@ fn refs_with_hook(
     attach_enclosing(&snapshot, &group_files, &mut out.groups)?;
     if request.cursor.is_none() && !out.groups.iter().any(proven) {
         out.unfollowed = super::unfollowed(target.files());
+        if out.groups.is_empty() && out.next_cursor.is_none() {
+            out.said = trace::said(&snapshot, root, target.symbols(), &budget)?;
+        }
     }
     out.name = name;
     Ok(Answer::Found(out))

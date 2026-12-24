@@ -38,7 +38,7 @@ mod written;
 pub(crate) use calls::MANY;
 pub(crate) use site::commands;
 pub use source::Reads;
-pub(crate) use uses::{Used, followed, uses};
+pub(crate) use uses::{Used, followed, said, uses};
 
 use super::{
     Answer, SymbolRef, Target, TargetOf,

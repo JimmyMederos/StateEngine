@@ -242,3 +242,55 @@ fn what_nothing_ties_to_a_function_is_listed_or_counted() -> TestResult {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+/// What a framework finds by its name is told of beside "no uses".
+#[test]
+fn a_name_in_strings_templates_and_parameters_is_counted() -> TestResult {
+    let repo = TestRepo::build(
+        "said-names",
+        &[
+            (
+                "app/views.py",
+                "def shown_by_name():\n    return 1\ndef fixture_value():\n    return 1\ndef in_template():\n    return 1\ndef told_of():\n    return 1\n",
+            ),
+            (
+                "app/urls.py",
+                "# shown_by_name is served here\nURLS = [\"app.views.shown_by_name\"]\n",
+            ),
+            (
+                "pyproject.toml",
+                "[tool]\nrun = \"app.views:shown_by_name\"\n",
+            ),
+            (
+                "tests/test_app.py",
+                "def test_one(fixture_value):\n    assert fixture_value\n",
+            ),
+            ("app/page.html", "<p>{{ user.in_template }}</p>\n"),
+            ("README.md", "`told_of` is not used.\n"),
+            (
+                "web/list.php",
+                "<?php\nfunction php_cb($x) { return $x; }\n$b = array_map('php_cb', $a);\nusort($a, \"php_cb\");\n",
+            ),
+            (
+                "app/loose.py",
+                "class Loose:\n    def dyn_attr(self):\n        return 1\n    def run(self):\n        return getattr(self, \"dyn_attr\")()\n",
+            ),
+        ],
+    )?;
+    for (target, lines) in [
+        ("shown_by_name", 2),
+        ("fixture_value", 1),
+        ("in_template", 1),
+        ("told_of", 0),
+        ("php_cb", 2),
+        ("dyn_attr", 1),
+    ] {
+        let request = refs_request(Target::Auto(target.to_owned()));
+        let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
+            return Err(format!("{target} must resolve").into());
+        };
+        assert!(found.groups.is_empty(), "{target}: {found:?}");
+        assert_eq!(found.said, lines, "{target}");
+    }
+    Ok(())
+}
