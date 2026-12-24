@@ -479,12 +479,15 @@ pub(crate) fn collapse(text: &str) -> String {
 
 /// Byte offset of `word` as a whole identifier inside `text`.
 pub fn find_word(text: &str, word: &str) -> Option<usize> {
-    if word.is_empty() {
-        return None;
-    }
-    let ident = super::declared::ident_byte;
+    word_sites(text, word).next().filter(|_| !word.is_empty())
+}
+
+/// Offsets of `word` in `text` with identifier boundaries on both sides.
+pub(super) fn word_sites<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 't {
     let bytes = text.as_bytes();
-    text.match_indices(word).map(|(at, _)| at).find(|at| {
+    let ident = super::declared::ident_byte;
+    let sites = text.match_indices(word).map(|(at, _)| at);
+    sites.filter(move |at| {
         let before = at.checked_sub(1).map(|p| bytes[p]);
         let after = bytes.get(at + word.len()).copied();
         !before.is_some_and(ident) && !after.is_some_and(ident)

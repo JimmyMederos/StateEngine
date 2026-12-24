@@ -1,5 +1,5 @@
 //! The values of an enum and the alternatives of a sum type.
-use super::{Spec, outline::Found, source::Source, trait_of};
+use super::{Spec, first_word, outline::Found, source::Source, trait_of};
 use crate::index::extract::{MAX_MEMBERS, SymbolKind, members::split_after};
 
 pub(super) fn add(spec: &Spec, source: &Source<'_>, found: &mut Vec<Found>) {
@@ -31,12 +31,9 @@ pub(super) fn add(spec: &Spec, source: &Source<'_>, found: &mut Vec<Found>) {
 
 /// The leading name of `text`, and what follows it.
 fn leading(text: &str) -> Option<(&str, &str)> {
-    let end = text
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(text.len());
-    let name = &text[..end];
+    let name = first_word(text);
     let letter = name.starts_with(|c: char| c.is_alphabetic() || c == '_');
-    letter.then(|| (name, text[end..].trim_start()))
+    letter.then(|| (name, text[name.len()..].trim_start()))
 }
 
 fn push(source: &Source<'_>, name: &str, added: &mut Vec<Found>) {
