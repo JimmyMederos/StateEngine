@@ -4,14 +4,11 @@
 mod support;
 
 use se_atlas::{
-    query::{
-        Answer, Target,
-        refs::{RefsRequest, refs},
-    },
+    query::{Answer, Target, refs::refs},
     search::{SearchRequest, search},
 };
 use std::time::Duration;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, refs_request};
 
 /// The files, then for each name the lines that use it.
 type Case<'a> = (&'a [(&'a str, &'a str)], &'a [(&'a str, &'a [&'a str])]);
@@ -179,7 +176,7 @@ fn a_name_is_found_whatever_is_written_against_it() -> TestResult {
     for (at, (files, names)) in CASES.iter().enumerate() {
         let repo = TestRepo::build(&format!("joined-{at}"), files)?;
         for (name, expected) in *names {
-            let request = RefsRequest::new(Target::Auto((*name).into()));
+            let request = refs_request(Target::Auto((*name).into()));
             let mut found = match refs(&repo.reader()?, &repo.root, &request)? {
                 Answer::Found(found) => found
                     .groups
@@ -294,7 +291,7 @@ fn a_word_with_combining_marks_is_found_in_text_and_as_a_name() -> TestResult {
         assert_eq!(lines, expected, "{query}");
     }
     let name = Target::Auto("gro\u{308}\u{df}e".into());
-    let Answer::Found(uses) = refs(&reader, &repo.root, &RefsRequest::new(name))? else {
+    let Answer::Found(uses) = refs(&reader, &repo.root, &refs_request(name))? else {
         return Err("the name is not found".into());
     };
     let lines = uses.groups.iter().flat_map(|group| &group.lines);
