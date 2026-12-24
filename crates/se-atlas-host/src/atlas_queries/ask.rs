@@ -3,34 +3,22 @@
 use super::target::{LISTED, Meant, auto, meant, relative, spellings};
 use crate::{
     atlas_runtime::read_port::AtlasOwnerPort,
-    service::{RecordCheck, Root, wire::size},
+    service::{RecordCheck, Root},
 };
-use se_atlas::{
-    errors::AtlasResult,
-    index::{custody::IndexSourceRoot, store::Reader},
-    query::Resolved,
-    search::{QueryMode, SearchRequest},
-};
+use se_atlas::{errors::AtlasResult, query::Resolved};
 use se_core::ops::{
     AskAnswer, AskReply, AtlasAsk, AtlasAskOutput, AtlasFind, AtlasFindOutput, AtlasInspect,
-    AtlasOptions, AtlasTrace, AtlasTraceOutput, FileList, LiveLine, LiveScan, ReadAs, Reading,
-    calls, read, typed, unscoped,
+    AtlasOptions, AtlasTrace, AtlasTraceOutput, FileList, ReadAs, Reading, calls, read, typed,
+    unscoped,
 };
 use se_types::{Detail, ProjectId, Read, SeError, code::*, details};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// How long one call works on its questions; the rest are left to ask again.
 const ASK_WORK: Duration = Duration::from_secs(4);
 /// How long a call waits for an index that is still starting.
 const READY_WAIT: Duration = Duration::from_secs(1);
 const READY_POLL: Duration = Duration::from_millis(50);
-/// How long each question of an unread index scans the files.
-const SCAN_WORK: Duration = Duration::from_secs(1);
-/// Lines a live scan answers with at most, unless the call says otherwise.
-const SCAN_LINES: u16 = 20;
 /// Rows a description or an unknown name answers with, unless the call says
 /// otherwise: past the first few they are guesses.
 const GUESS_ROWS: u16 = 10;
@@ -137,9 +125,7 @@ pub(super) fn ask(
             let named = super::asked::shown("ask", question.as_str());
             engine.contained(&named, || match asked.follow(question) {
                 Ok(Some(found)) => Ok(found),
-                Ok(None) => asked
-                    .answer(reading)
-                    .map(|found| asked.or_live(reading, found)),
+                Ok(None) => asked.answer(reading),
                 Err(error) => Err(error),
             })
         } else {
@@ -171,29 +157,7 @@ pub(super) fn ask(
             answer.missing = Some(unknown.missing);
         }
     }
-    if input.options.format == AtlasFormat::Json {
-        fit(&mut output, input.options.byte_budget);
-    }
     output
-}
-
-/// A JSON answer to several questions gives up its largest replies until the
-/// rest fit; each says so in its place. One question alone is refused whole
-/// by the caller's own budget check.
-fn fit(output: &mut AtlasAskOutput, budget: u32) {
-    let room = (budget as usize).saturating_sub(256);
-    while output.answers.len() > 1 && size(&*output) > room {
-        let largest = output
-            .answers
-            .iter_mut()
-            .filter(|answer| !matches!(answer.reply, AskReply::Refused(_)))
-            .max_by_key(|answer| size(&answer.reply));
-        let Some(answer) = largest else {
-            return;
-        };
-        let error = crate::service::wire::records::over_budget(size(&answer.reply), budget);
-        answer.reply = AskReply::Refused(Box::new(error.body));
-    }
 }
 
 /// What every question of one call is answered from.
@@ -227,23 +191,6 @@ impl Asked<'_> {
                 Ok((ReadAs::Description, found.into_reply()))
             }
         }
-    }
-
-    /// `found`, or lines read live when an index still being built found
-    /// nothing: its silence says nothing about the files.
-    fn or_live(&self, reading: &Reading, found: (ReadAs, AskReply)) -> (ReadAs, AskReply) {
-        let AskReply::Find(empty) = &found.1 else {
-            return found;
-        };
-        if empty.found() || !building(&empty.answer.index) {
-            return found;
-        }
-        let limit = self.options.limit;
-        source(self.engine)
-            .and_then(|source| scan_one(&source, reading, limit, &empty.answer.index))
-            .map_or(found, |lines| {
-                (looks(reading), AskReply::Scan(Box::new(lines)))
-            })
     }
 
     /// The section asked for, else the one a cursor continues, by the kind
@@ -519,67 +466,6 @@ impl Asked<'_> {
     }
 }
 
-/// Answer from the files themselves while the index has no store to read.
-pub(super) fn scan(engine: &Root, input: &AtlasAsk, index: &IndexSummary) -> AtlasAskOutput {
-    let source = match source(engine) {
-        Ok(source) => source,
-        Err(error) => {
-            let body = Box::new(error.body);
-            return unread(input, || AskReply::Refused(body.clone()));
-        }
-    };
-    each(input, |_, reading| {
-        scan_one(&source, reading, input.options.limit, index)
-            .map(|found| (looks(reading), AskReply::Scan(Box::new(found))))
-            .unwrap_or_else(|error| refused(reading, error))
-    })
-}
-
-/// The project folder, which an index that is only starting may not hold yet.
-fn source(engine: &Root) -> AtlasResult<Arc<IndexSourceRoot>> {
-    if let Some(source) = engine.shared.source() {
-        return Ok(source);
-    }
-    IndexSourceRoot::open(&engine.spec().source)
-        .map(Arc::new)
-        .map_err(|error| crate::service::index_error(&error.into()))
-}
-
-fn scan_one(
-    source: &IndexSourceRoot,
-    reading: &Reading,
-    limit: Option<u16>,
-    index: &IndexSummary,
-) -> AtlasResult<LiveScan> {
-    let mut request = SearchRequest::new(match reading {
-        Reading::Text(text) if !text.contains('"') => format!("\"{text}\""),
-        Reading::Target(text)
-        | Reading::Text(text)
-        | Reading::Regex(text)
-        | Reading::Words(text) => text.clone(),
-    });
-    if matches!(reading, Reading::Regex(_)) {
-        request.mode = QueryMode::Regex;
-    }
-    request.limit = usize::from(limit.unwrap_or(SCAN_LINES));
-    request.deadline = SCAN_WORK;
-    let outcome = Reader::empty()
-        .and_then(|empty| se_atlas::search::search(&empty, source, &request))
-        .map_err(|error| crate::service::index_error(&error))?;
-    let lines = outcome.hits.iter().filter_map(|hit| {
-        Some(LiveLine {
-            path: RelativePath::new(hit.path.clone()).ok()?,
-            line: hit.line,
-            text: hit.text.clone(),
-        })
-    });
-    Ok(LiveScan {
-        index: index.clone(),
-        lines: lines.collect(),
-        complete: !outcome.stopped_early() && outcome.omitted == 0,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,33 +482,6 @@ mod tests {
             state: IndexState::Opening,
             coverage: Default::default(),
         })
-    }
-
-    #[test]
-    fn every_kind_of_question_is_answered_from_the_files_before_an_index_exists()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("atlas-ask-live-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join("store.rs"),
-            "fn open_store() {}\n// retry after a timeout\nfn close_store() {}\n",
-        )?;
-        std::fs::write(dir.join(".env"), "kept_private=1\n")?;
-        let source = IndexSourceRoot::open(&dir)?;
-        let index = opening()?;
-        let lines = |reading: Reading| -> AtlasResult<Vec<u32>> {
-            let found = scan_one(&source, &reading, None, &index)?;
-            assert!(found.complete, "{reading:?}");
-            Ok(found.lines.iter().map(|line| line.line).collect())
-        };
-        assert_eq!(lines(Reading::Target("open_store".into()))?, [1]);
-        assert_eq!(lines(Reading::Text("retry after a timeout".into()))?, [2]);
-        assert_eq!(lines(Reading::Regex("(open|close)_store".into()))?, [1, 3]);
-        assert_eq!(lines(Reading::Words("retry timeout".into()))?, [2]);
-        assert!(lines(Reading::Target("zz_nothing".into()))?.is_empty());
-        assert!(lines(Reading::Target("kept_private".into()))?.is_empty());
-        std::fs::remove_dir_all(&dir)?;
-        Ok(())
     }
 
     /// Protects: a name is only said to be nowhere once every file was read.

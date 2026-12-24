@@ -156,14 +156,6 @@ fn answer_admitted<R: Snapshot>(
         ));
     }
     if !readable(&summary) {
-        if let se_core::ops::AtlasRead::Ask(input) = request
-            && let Ok(engine) = owner.engine(project, root)
-        {
-            let scanned = engine.contained(&asked::asked(request), || {
-                Ok(ask::scan(&engine, input, &summary).into())
-            })?;
-            return within_budget(request.options(), scanned);
-        }
         return within_budget(request.options(), unavailable(request, summary));
     }
     let engine = owner.engine(project, root)?;

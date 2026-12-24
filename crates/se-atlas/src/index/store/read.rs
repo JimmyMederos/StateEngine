@@ -57,18 +57,6 @@ impl Reader {
         }
     }
 
-    /// A store in memory that holds nothing yet: a search through it reads
-    /// the files themselves, for a root whose own store cannot be read.
-    pub fn empty() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        schema::create(&conn, &schema::StoreIdentity::default())?;
-        schema::configure_reader(&conn)?;
-        Ok(Self {
-            conn,
-            words: Arc::default(),
-        })
-    }
-
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
