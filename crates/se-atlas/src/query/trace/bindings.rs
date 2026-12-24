@@ -91,8 +91,12 @@ pub(super) fn binds(grammar: Grammar, text: &str, at: usize, end: usize) -> Opti
     {
         return Some(Binding::Taken(path, at));
     }
-    if grammar == Grammar::Rust && last == b'(' && next == b')' {
-        return unwraps(grammar, text, before, after);
+    if grammar == Grammar::Rust
+        && last == b'('
+        && next == b')'
+        && let Some(held) = unwraps(grammar, text, before, after)
+    {
+        return Some(held);
     }
     let stop = word_end(text, after);
     let of_list = matches!(text.get(after..stop), Some("in" | "of"));
@@ -179,7 +183,8 @@ fn destructured(grammar: Grammar, text: &str, at: usize, next: u8) -> bool {
                 head -= 1;
             }
         }
-        if matches!(word_before(text, head).0, "let" | "const" | "var") {
+        let word = word_before(text, head).0;
+        if matches!(word, "let" | "const" | "var") || (rust && word == "for") {
             return true;
         }
         let Some(close) = close_of(text, open) else {
@@ -188,7 +193,8 @@ fn destructured(grammar: Grammar, text: &str, at: usize, next: u8) -> bool {
         if rust {
             let after = skip_ws(text, close + 1);
             let rest = text.get(after..).unwrap_or("");
-            let arm = rest.starts_with("=>") || rest.starts_with("if ");
+            let guarded = byte_at(text, open) != b'{' && rest.starts_with("if ");
+            let arm = rest.starts_with("=>") || rest.starts_with(": ") || guarded;
             if arm || rest.starts_with('|') && !rest.starts_with("||") {
                 return true;
             }

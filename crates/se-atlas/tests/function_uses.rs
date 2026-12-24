@@ -564,6 +564,25 @@ const VALUES: &[Case] = &[
         ],
         &["?use.go:6", "?use.go:7"],
     ),
+    // Modules, patterns and imports of the name of a function.
+    (
+        "rust-other-namesakes",
+        "src/lib.rs::wire",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            (
+                "src/lib.rs",
+                "pub mod all;\npub mod net;\npub fn wire() {}\nfn sure(n: Got) {\n    {\n        n.map_err(wire);\n    }\n    if true {}\n}\n",
+            ),
+            ("src/net/mod.rs", "pub mod wire;\n"),
+            ("src/net/wire.rs", "pub fn send() {}\n"),
+            (
+                "src/all.rs",
+                "use crate::net::wire;\nuse crate::net::{self, wire as other};\nuse wire::Far;\npub fn all(n: u8) {\n    crate::net::wire::send();\n    let _ = n.map(|mut wire| 1);\n    match n {\n        wire => 1,\n    };\n    crate::wire::<u8>();\n    crate::wire();\n    wire!(n);\n    if let (Some(wire), None) = n {}\n    for (at, wire) in n {}\n}\nfn pair((at, wire): (u8, u8)) {}\n",
+            ),
+        ],
+        &["src/lib.rs:6", "src/all.rs:10", "src/all.rs:11"],
+    ),
     (
         "csharp-values",
         "Calc.Twice",

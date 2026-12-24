@@ -391,6 +391,11 @@ impl Code<'_> {
         }
         let budget = self.sources.budget();
         for site in uses_of(source, name, budget) {
+            // No function answers to `name!`.
+            if sites.all && site.how == How::Macro {
+                said.remove(&site.at);
+                continue;
+            }
             let named = site.how == How::Named;
             let mentioned = named && !sites.all;
             if !could_mean(source.grammar, text, &site, sought) || mentioned {

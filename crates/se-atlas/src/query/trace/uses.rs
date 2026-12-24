@@ -292,6 +292,12 @@ impl<'a> Code<'a> {
             while let Some(found) = statement.get(from..).and_then(|rest| find_word(rest, name)) {
                 let at = from + found;
                 from = at + name.len();
+                let rest = statement.get(from..).unwrap_or("");
+                if source.grammar == Grammar::Rust && rest.starts_with("::") {
+                    // `use name::Other;` names a module.
+                    out.1.remove(&(start + at));
+                    continue;
+                }
                 let other = renamed_to(statement, from);
                 let local = if other.is_empty() { name } else { other };
                 let (hits, open, known) = self.brought(source, name, local, sought)?;
@@ -346,9 +352,10 @@ impl<'a> Code<'a> {
         }
         let named = |bound: &Bound| matches!(bound, Bound::Name { .. } | Bound::Default { .. });
         let open = found.is_empty() && bound.iter().all(named);
+        let module = !bound.is_empty() && !bound.contains(&Bound::Outside);
         let ids = found.iter().map(|def| def.id);
         let hits = ids.filter(|id| sought.targets.contains(id)).collect();
-        Ok((hits, open, open || !found.is_empty()))
+        Ok((hits, open, open || module || !found.is_empty()))
     }
 
     /// The places of `source` that may use a target, with no time to tell.

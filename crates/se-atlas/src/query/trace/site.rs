@@ -149,11 +149,16 @@ pub(super) fn names_other(grammar: Grammar, text: &str, at: usize, end: usize) -
     let line = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
     let before = &text[line..at];
     let after = &text[skip_ws(text, end)..];
-    let given = after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>");
+    let rust = grammar == Grammar::Rust;
+    let given = after.starts_with('=') && !after.starts_with("==");
+    // `name => ..` takes what it matched by the name, `name::` is a module.
+    let given = given && (rust || !after.starts_with("=>"))
+        || rust && after.starts_with("::") && !after.starts_with("::<")
+        || rust && before.ends_with("mut ") && !before.ends_with("&mut ");
     let chosen = before.contains('?') || before.trim_start().starts_with("case ");
     let key = (after.starts_with(':') && !after.starts_with("::")) || after.starts_with("?:");
     let key = key && !chosen && (grammar != Grammar::Python || before.trim().is_empty());
-    let read = grammar == Grammar::Rust && (field(text, at) || before.ends_with('\''));
+    let read = rust && (field(text, at) || before.ends_with('\''));
     let shown = match call_opens(grammar, text, end) {
         Some(open) => declares_here(grammar, text, at, open),
         None => given || key || read,
