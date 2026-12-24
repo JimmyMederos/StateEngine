@@ -10,7 +10,6 @@ pub use entries::{Tracked, TrackedKind};
 use crate::index::rules::{self, Patterns, RuleNotes};
 use se_proc::NativeSourceRoot;
 use std::{
-    ffi::OsStr,
     io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -57,8 +56,11 @@ impl GitDir {
 
     /// The directory linked worktrees share, when it is not this one.
     pub fn common(&self) -> Option<NativeSourceRoot> {
-        let text = read_text(&self.root, "commondir", MAX_FILE)?;
-        NativeSourceRoot::open(&resolve(&self.path, text.trim())?).ok()
+        NativeSourceRoot::open(&self.shared()?).ok()
+    }
+
+    fn shared(&self) -> Option<PathBuf> {
+        resolve(&self.path, self.read("commondir")?.trim())
     }
 
     pub fn read(&self, path: &str) -> Option<String> {
@@ -156,18 +158,13 @@ impl Repository {
         let within = parts.try_fold(String::new(), |path, part| {
             Some(path + part.as_os_str().to_str()? + "/")
         })?;
-        let common = git.common();
-        let shared = common.as_ref().unwrap_or(&git.root);
         let mut files: Vec<RuleFile> = above()
             .take_while(|at| at.starts_with(top))
-            .map(|at| (at.to_path_buf(), rule_bytes(at, ".gitignore")))
+            .map(|at| (at.to_path_buf(), rule_bytes(&at.join(".gitignore"))))
             .collect();
-        files.push((top.to_path_buf(), read_rules(shared, "info/exclude")));
-        if let Some(list) = list {
-            let place = list.parent().zip(list.file_name().and_then(OsStr::to_str));
-            let bytes = place.and_then(|(folder, name)| rule_bytes(folder, name));
-            files.push((top.to_path_buf(), bytes));
-        }
+        let exclude = git.shared().unwrap_or(git.path).join("info/exclude");
+        let lists = std::iter::once(exclude).chain(list);
+        files.extend(lists.map(|list| (top.to_path_buf(), linked_rules(&top.join(list)))));
         let index = stamp(&git.root, "index");
         if let Some(known) = known.filter(|known| known.index == index && known.files == files) {
             return Some(known);
@@ -196,14 +193,19 @@ impl Repository {
     }
 }
 
-fn rule_bytes(folder: &Path, name: &str) -> Option<Vec<u8>> {
-    read_rules(&NativeSourceRoot::open(folder).ok()?, name)
+/// The bytes of a list that is not part of any checkout. Like Git, and unlike
+/// for a `.gitignore`, this follows a link; one to no file is an empty list.
+fn linked_rules(list: &Path) -> Option<Vec<u8>> {
+    let list = se_proc::canonicalize_path(list).ok();
+    let file = list.filter(|list| list.is_file());
+    file.map_or_else(|| Some(Vec::new()), |list| rule_bytes(&list))
 }
 
 /// The bytes of one ignore file, one too many when it is too large.
-fn read_rules(root: &NativeSourceRoot, path: &str) -> Option<Vec<u8>> {
+fn rule_bytes(path: &Path) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    if let Some(file) = root.open_relative(path).ok()? {
+    let folder = NativeSourceRoot::open(path.parent()?).ok()?;
+    if let Some(file) = folder.open_relative(path.file_name()?.to_str()?).ok()? {
         let mut file = file.take(rules::MAX_RULE_BYTES as u64 + 1);
         file.read_to_end(&mut bytes).ok()?;
     }
