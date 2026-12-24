@@ -4,8 +4,8 @@ use super::{escape, footer, pages::available};
 use crate::errors::{AtlasResult, capacity};
 use se_types::{Read, code::*};
 
-/// Names of one reason shown on one line, when a line each would say no more.
-const NAMES_PER_LINE: usize = 6;
+/// Names shown of a group that holds nothing more to index.
+const NAMES: usize = 6;
 
 pub fn coverage(answer: &Answer<Read<RepoCoverage>>, max: usize) -> AtlasResult<String> {
     let mut output = String::new();
@@ -39,43 +39,24 @@ fn body(found: &RepoCoverage, output: &mut String) {
     for note in &found.notes {
         output.push_str(&format!("[not certain: {}]\n", escape(note)));
     }
-    let (gaps, rest): (Vec<_>, Vec<_>) = found
-        .groups
-        .iter()
-        .partition(|group| group.why.is_gap() || group.files > 0);
-    for group in gaps {
-        output.push_str(&format!("# {} · {}\n", heading(group.why), count(group)));
-        for name in &group.names {
+    for group in &found.groups {
+        let gap = group.why.is_gap() || group.files > 0;
+        output.push_str(&format!(
+            "# {} · {}\n",
+            heading(group.why),
+            count(group, gap)
+        ));
+        let most = if gap { usize::MAX } else { NAMES };
+        let shown = group.names.iter().take(most);
+        shown.for_each(|name| {
             output.push_str(&format!("{}{}\n", escape(&name.path), size(name)));
-        }
-        match (group.names.is_empty(), group.more) {
+        });
+        let more = group.more + group.names.len().saturating_sub(most) as u64;
+        match (group.names.is_empty(), more) {
             (_, 0) => {}
             (true, more) => output.push_str(&format!("[{} not named]\n", grouped(more))),
             (false, more) => output.push_str(&format!("[+{} more]\n", grouped(more))),
         }
-    }
-    if !rest.is_empty() {
-        output.push_str("# nothing more to index\n");
-    }
-    for group in rest {
-        let names: Vec<_> = group
-            .names
-            .iter()
-            .take(NAMES_PER_LINE)
-            .map(|name| format!("{}{}", escape(&name.path), size(name)))
-            .collect();
-        let hidden = group.more + group.names.len().saturating_sub(NAMES_PER_LINE) as u64;
-        let more = match (names.is_empty(), hidden) {
-            (_, 0) => String::new(),
-            (true, _) => "not named".to_owned(),
-            (false, hidden) => format!(", +{} more", grouped(hidden)),
-        };
-        output.push_str(&format!(
-            "{} · {}: {}{more}\n",
-            heading(group.why),
-            grouped(group.names.len() as u64 + group.more),
-            names.join(", "),
-        ));
     }
 }
 
@@ -91,12 +72,15 @@ fn percent(found: &RepoCoverage) -> String {
     format!("{}.{}%", tenths / 10, tenths % 10)
 }
 
-fn count(group: &CoverageGroup) -> String {
-    let folders = group.names.iter().filter(|name| name.path.ends_with('/'));
-    match (group.files, folders.count()) {
-        (0, _) => "files unknown".to_owned(),
-        (1, _) => "1 file".to_owned(),
-        (files, _) => format!("{} files", grouped(files)),
+fn count(group: &CoverageGroup, gap: bool) -> String {
+    match group.files {
+        0 if gap => "files unknown".to_owned(),
+        0 => format!(
+            "{}, nothing more to index",
+            grouped(group.names.len() as u64 + group.more)
+        ),
+        1 => "1 file".to_owned(),
+        files => format!("{} files", grouped(files)),
     }
 }
 
@@ -111,18 +95,12 @@ fn size(name: &CoverageName) -> String {
 }
 
 fn scaled(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
+    let size = bytes as f64;
+    match bytes {
+        0..1_024 => format!("{bytes} B"),
+        1_024..1_048_576 => format!("{:.1} KiB", size / 1_024.0),
+        _ => format!("{:.1} MiB", size / 1_048_576.0),
     }
-    let mut tenths = u128::from(bytes) * 10 / 1024;
-    let mut unit = 0;
-    while tenths >= 10_240 && unit + 1 < UNITS.len() {
-        tenths /= 1024;
-        unit += 1;
-    }
-    let name = UNITS.get(unit).copied().unwrap_or("TiB");
-    format!("{}.{} {name}", tenths / 10, tenths % 10)
 }
 
 /// `12,345`.
@@ -207,8 +185,8 @@ mod tests {
             Some(
                 "# private, never opened · 1 file\n\
                  [2 not named]\n\
-                 # nothing more to index\n\
-                 ignored by Git · 2: not named\n"
+                 # ignored by Git · 2, nothing more to index\n\
+                 [2 not named]\n"
             )
         );
     }
@@ -250,8 +228,9 @@ mod tests {
              dump.sql (first 32.0 MiB of 40.0 MiB indexed)\n\
              # private, never opened · 1 file\n\
              .env\n\
-             # nothing more to index\n\
-             not text, found by path · 4: logo.png (900 B), +3 more\n"
+             # not text, found by path · 4, nothing more to index\n\
+             logo.png (900 B)\n\
+             [+3 more]\n"
         );
     }
 }
