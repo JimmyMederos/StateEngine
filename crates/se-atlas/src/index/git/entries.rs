@@ -107,6 +107,21 @@ impl Tracked {
         at < self.entries.len() && self.name(at).starts_with(&folder)
     }
 
+    /// The names that start with `prefix`, without it.
+    pub fn below(self, prefix: &str) -> Result<Self, Unread> {
+        if prefix.is_empty() {
+            return Ok(self);
+        }
+        let mut out = Self::default();
+        for (name, kind) in self.iter().skip(self.lower_bound(prefix.as_bytes())) {
+            let Some(name) = name.strip_prefix(prefix.as_bytes()) else {
+                break;
+            };
+            out.push(name, kind)?;
+        }
+        Ok(out)
+    }
+
     fn push(&mut self, name: &[u8], kind: TrackedKind) -> Result<(), Unread> {
         self.names.extend_from_slice(name);
         let end = u32::try_from(self.names.len()).map_err(|_| Unread::Unsupported)?;

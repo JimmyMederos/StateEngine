@@ -15,7 +15,10 @@ use std::{
     collections::HashMap,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// Text up to this size is read whole. A longer file contributes this many
@@ -55,6 +58,9 @@ pub struct IndexSourceRoot {
     physical: PathBuf,
     /// What Git last said, by worktree folder; checked for change at each use.
     repositories: Mutex<HashMap<String, Arc<Repository>>>,
+    /// Grows whenever Git says something else than it did last.
+    said: AtomicU64,
+    ignore_list: fn() -> Option<PathBuf>,
 }
 
 /// The outcome of one guarded read. Denied, refused and absent are distinct
@@ -111,18 +117,33 @@ impl IndexSourceRoot {
             root: NativeSourceRoot::open(physical_root)?,
             physical: physical_root.to_path_buf(),
             repositories: Mutex::default(),
+            said: AtomicU64::new(0),
+            ignore_list: || None,
         })
     }
 
-    /// The Git repository whose worktree is `folder` (empty for the root).
-    /// Its files are parsed again only when Git has replaced them.
+    /// Apply the user's own ignore list too; `list` says where it is now.
+    pub fn with_ignore_list(mut self, list: fn() -> Option<PathBuf>) -> Self {
+        self.ignore_list = list;
+        self
+    }
+
+    /// A number that is another one once Git's say changed since.
+    pub fn said(&self) -> u64 {
+        self.said.load(Ordering::Acquire)
+    }
+
+    /// The Git repository whose worktree is `folder`, or that holds the root
+    /// (empty). Its files are parsed again only when Git has replaced them.
     pub fn repository(&self, folder: &str) -> Option<Arc<Repository>> {
         let cache = || {
             let held = self.repositories.lock();
             held.unwrap_or_else(PoisonError::into_inner)
         };
         let known = cache().get(folder).cloned();
-        let found = Repository::read(&self.root, &self.physical, folder, known);
+        let before = known.as_ref().map(Arc::as_ptr);
+        let list = (self.ignore_list)();
+        let found = Repository::read(&self.root, &self.physical, folder, list, known);
         let mut cache = cache();
         match &found {
             Some(repository) => {
@@ -135,7 +156,10 @@ impl IndexSourceRoot {
                 cache.remove(folder);
             }
         }
-        found
+        if before != found.as_ref().map(Arc::as_ptr) {
+            self.said.fetch_add(1, Ordering::AcqRel);
+        }
+        found.filter(|found| found.governs())
     }
 
     /// Whether `path` names a link, as its folder lists it. Nothing is
