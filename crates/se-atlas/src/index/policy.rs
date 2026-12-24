@@ -5,8 +5,9 @@
 //! with everything beneath them. No other directory is denied by name, so
 //! source trees such as `src/secrets/` or `secret_store/` stay indexable.
 //! Files are judged by name and extension: keys, certificates and secret-named
-//! data files are denied, while source such as `credentials.py`,
-//! `src/id_map.rs`, `config.ts` or `src/secrets/provider.rs` stays allowed.
+//! data files are denied, and so is a copy kept of one (`server.key.bak`),
+//! while source such as `credentials.py`, `src/id_map.rs`, `config.ts` or
+//! `src/secrets/provider.rs` stays allowed.
 //! Inside a directory named exactly `secret` or `secrets`, extensionless and
 //! data or configuration files are denied too (`deploy/secrets/db.yaml`).
 
@@ -78,7 +79,21 @@ const KEY_EXTENSIONS: &[&str] = &[
     "kubeconfig",
     "tfvars",
     "tfstate",
+    "env",
 ];
+
+/// Endings of a copy kept of a file, which is as private as the file.
+const COPY_ENDINGS: &[&str] = &[".bak", ".old", ".orig", "~"];
+
+/// Login files known by the folder they are in.
+const LOGIN_FILES: &[(&str, &str)] = &[
+    (".docker", "config.json"),
+    (".codex", "auth.json"),
+    ("gh", "hosts.yml"),
+];
+
+/// How a key without an extension ends when it is named for its use.
+const KEY_ENDINGS: &[&str] = &["_rsa", "_dsa", "_ecdsa", "_ed25519"];
 
 /// Default private-key names written by SSH key generation.
 const SSH_KEY_STEMS: &[&str] = &[
@@ -95,6 +110,10 @@ const SSH_KEY_STEMS: &[&str] = &[
 const SECRET_PREFIXES: &[&str] = &[
     "secret",
     "credentials",
+    "client_secret",
+    "client-secret",
+    "aws_credentials",
+    "aws-credentials",
     "service-account",
     "service_account",
     "kubeconfig",
@@ -115,6 +134,7 @@ const DATA_EXTENSIONS: &[&str] = &[
     "plist",
     "dat",
     "env",
+    "csv",
 ];
 
 /// Directory names whose data and extensionless files are treated as secret.
@@ -145,11 +165,13 @@ pub fn file_denied(path: &str) -> bool {
     if dirs().any(secret_directory) {
         return true;
     }
-    let parent = dirs().last();
-    let docker_config = parent.is_some_and(|dir| dir.eq_ignore_ascii_case(".docker"))
-        && leaf.eq_ignore_ascii_case("config.json");
+    let leaf = copied(leaf);
+    let parent = dirs().last().unwrap_or_default();
+    let login = LOGIN_FILES
+        .iter()
+        .any(|(dir, name)| parent.eq_ignore_ascii_case(dir) && leaf.eq_ignore_ascii_case(name));
     let in_secret_dir = dirs().any(|dir| contains_ci(SECRET_DATA_DIRS, dir));
-    docker_config
+    login
         || secret_name(leaf)
         || secret_file_name(leaf)
         || (in_secret_dir && data_or_bare(extension(leaf)))
@@ -160,7 +182,15 @@ fn secret_directory(name: &str) -> bool {
 }
 
 fn secret_name(name: &str) -> bool {
-    contains_ci(SECRET_NAMES, name) || starts_with_ci(name, ".env.")
+    let environment = [".env.", ".env-", ".env_"];
+    contains_ci(SECRET_NAMES, name) || environment.iter().any(|start| starts_with_ci(name, start))
+}
+
+/// The name of the file that `name` is a copy of, or `name` itself.
+fn copied(name: &str) -> &str {
+    let mut endings = COPY_ENDINGS.iter();
+    let of = endings.find_map(|end| before_ci(name, end));
+    of.filter(|of| !of.is_empty()).map_or(name, copied)
 }
 
 fn data_or_bare(extension: Option<&str>) -> bool {
@@ -168,6 +198,7 @@ fn data_or_bare(extension: Option<&str>) -> bool {
 }
 
 fn secret_data_name(name: &str, extension: Option<&str>) -> bool {
+    let name = name.strip_prefix('.').unwrap_or(name);
     data_or_bare(extension)
         && SECRET_PREFIXES
             .iter()
@@ -194,6 +225,9 @@ fn secret_file_name(name: &str) -> bool {
     if !code && contains_ci(SSH_KEY_STEMS, stem) {
         return true;
     }
+    if extension.is_none() && KEY_ENDINGS.iter().any(|end| before_ci(name, end).is_some()) {
+        return true;
+    }
     secret_data_name(name, extension)
 }
 
@@ -214,6 +248,12 @@ fn starts_with_ci(value: &str, prefix: &str) -> bool {
         .as_bytes()
         .get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// `value` without `end`, when it ends so.
+fn before_ci<'v>(value: &'v str, end: &str) -> Option<&'v str> {
+    let (before, last) = value.split_at_checked(value.len().checked_sub(end.len())?)?;
+    last.eq_ignore_ascii_case(end).then_some(before)
 }
 
 #[cfg(test)]
@@ -249,6 +289,25 @@ mod tests {
             "vpn/office.ovpn",
             ".vault_pass",
             "db/.my.cnf",
+            "prod.env",
+            "docker/web.env",
+            ".env-prod",
+            ".env_prod",
+            ".claude/.credentials.json",
+            ".codex/auth.json",
+            ".config/gh/hosts.yml",
+            ".secrets",
+            ".secrets.yaml",
+            "client_secret_123.json",
+            "credentials.csv",
+            "aws_credentials",
+            ".aws-credentials",
+            "keys/deploy_rsa",
+            "server.key.bak",
+            ".npmrc.old",
+            ".env~",
+            "id_rsa.orig.BAK",
+            "deploy/secrets/db.yaml.old",
         ] {
             assert!(file_denied(path), "{path} must be denied");
         }
@@ -272,6 +331,15 @@ mod tests {
             "kubeconfig/load.py",
             "src/pgpass.rs",
             "locales/en/key.json",
+            "locales/en/auth.json",
+            "ansible/hosts.yml",
+            "src/env.rs",
+            "auth/credentials.py.bak",
+            "src/client_secret.go",
+            "src/sign_rsa.c",
+            "docs/notes.old",
+            "~",
+            ".bak",
         ] {
             assert!(!file_denied(path), "{path} must be allowed");
         }
