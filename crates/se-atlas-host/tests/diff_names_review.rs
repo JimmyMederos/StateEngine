@@ -208,7 +208,7 @@ fn a_removed_function_and_those_of_a_deleted_file_say_what_still_needs_them() ->
     live.repo.write("src/guard.rs", &GUARD[..at])?;
     let (scope, text) = after_edit(&live)?;
     assert!(only(&scope)?.uses.is_empty());
-    let said = "removed, no uses left: unused_helper (src/guard.rs)\n";
+    let said = "removed, no uses found: unused_helper (src/guard.rs)\n";
     assert!(text.contains(said), "{text}");
 
     std::fs::remove_file(live.repo.join("src/guard.rs"))?;
@@ -391,7 +391,7 @@ fn a_default_export_taken_out_of_a_file_that_stays_names_who_imports_it() -> Tes
         format!("{still} ui/d.ts: Panel (ui/side.tsx)\n"),
         // Its other name is all that is imported.
         // The other name a file lost is nothing to who imports the default.
-        "removed, no uses left: gap (ui/both.ts), Lone (ui/solo.tsx)\n".to_owned(),
+        "removed, no uses found: gap (ui/both.ts), Lone (ui/solo.tsx)\n".to_owned(),
     ] {
         assert!(text.contains(&told), "{told}{text}");
     }
@@ -466,7 +466,7 @@ fn a_name_exported_by_a_list_of_several_lines_is_not_taken_for_private() -> Test
     for told in [
         "removed, but the old file is still imported by ts/c.ts: face (ts/renamed.ts)\n",
         // These are private in truth.
-        "removed, no uses left: edgeHelp (ts/given.js), areaHelp (ts/listed.ts), \
+        "removed, no uses found: edgeHelp (ts/given.js), areaHelp (ts/listed.ts), \
          faceHelp (ts/renamed.ts)\n",
     ] {
         assert!(text.contains(told), "{told}{text}");

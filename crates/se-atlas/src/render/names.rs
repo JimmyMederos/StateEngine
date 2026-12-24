@@ -89,7 +89,7 @@ fn finished(done: &[&ChangedName]) -> Vec<(String, Vec<String>)> {
 fn end(name: &ChangedName) -> String {
     let (what, rest) = match name.change {
         NameChange::Renamed { .. } => ("renamed", "no uses of the old name left"),
-        NameChange::Removed => ("removed", "no uses left"),
+        NameChange::Removed => ("removed", "no uses found"),
         NameChange::Moved { .. } if name.others.lines > 0 => {
             ("moved", "not every import could be judged")
         }
