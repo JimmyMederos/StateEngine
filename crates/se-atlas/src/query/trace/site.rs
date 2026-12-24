@@ -7,7 +7,7 @@ use super::{
         skip_ws, trim_back, word_before, word_end,
     },
 };
-use crate::{index::extract::Grammar, search::Budget};
+use crate::{index::extract::Grammar, query::leftovers::declares, search::Budget};
 
 /// Names joined by dots or `::` before one that are looked at.
 pub(super) const MAX_LINKS: usize = 32;
@@ -122,8 +122,8 @@ pub(super) fn uses_of<'s>(
     })
 }
 
-/// Whether the code uses `name` in a way `wanted` accepts, declarations and
-/// imports not told apart. It may when `budget` ends first.
+/// Whether the code uses `name` in a way `wanted` accepts, or in one that is
+/// not understood. It may when `budget` ends first.
 pub(super) fn may_use(
     grammar: Grammar,
     text: &str,
@@ -135,8 +135,30 @@ pub(super) fn may_use(
         let end = at + found.len();
         !ident_byte(byte_before(text, at))
             && !ident_byte(byte_at(text, end))
-            && (budget.expired() || judge(grammar, text, at, end).is_some_and(|site| wanted(&site)))
+            && (budget.expired()
+                || match judge(grammar, text, at, end) {
+                    Some(site) => wanted(&site),
+                    None => !names_other(grammar, text, at, end),
+                })
     })
+}
+
+/// Whether the code around the name at `at..end` shows that it is no use of a
+/// function: something of the name is declared, or a field or argument named.
+pub(super) fn names_other(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
+    let line = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let before = &text[line..at];
+    let after = &text[skip_ws(text, end)..];
+    let given = after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>");
+    let chosen = before.contains('?') || before.trim_start().starts_with("case ");
+    let key = (after.starts_with(':') && !after.starts_with("::")) || after.starts_with("?:");
+    let key = key && !chosen && (grammar != Grammar::Python || before.trim().is_empty());
+    let read = grammar == Grammar::Rust && (field(text, at) || before.ends_with('\''));
+    let shown = match call_opens(grammar, text, end) {
+        Some(open) => declares_here(grammar, text, at, open),
+        None => given || key || read,
+    };
+    shown || declares(before, after)
 }
 
 /// Every use of any name between `start` and `end`, in order, until `budget`

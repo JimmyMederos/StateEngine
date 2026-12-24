@@ -1,12 +1,13 @@
 //! What a repository says about its own files: the names Git tracks and the
-//! ignore rules kept inside the Git directory. Everything is read through
-//! retained no-follow handles and nothing is ever locked or written. Missing
-//! or unusual metadata is stated as such, never taken for an empty list.
+//! ignore rules kept outside the folder that is read, which may be only a part
+//! of the worktree. Everything is read through retained no-follow handles and
+//! nothing is ever locked or written. Missing or unusual metadata is stated as
+//! such, never taken for an empty list.
 mod entries;
 
 pub use entries::{Tracked, TrackedKind};
 
-use crate::index::rules::{self, Patterns};
+use crate::index::rules::{self, Patterns, RuleNotes};
 use se_proc::NativeSourceRoot;
 use std::{
     io::{self, Read},
@@ -55,8 +56,11 @@ impl GitDir {
 
     /// The directory linked worktrees share, when it is not this one.
     pub fn common(&self) -> Option<NativeSourceRoot> {
-        let text = read_text(&self.root, "commondir", MAX_FILE)?;
-        NativeSourceRoot::open(&resolve(&self.path, text.trim())?).ok()
+        NativeSourceRoot::open(&self.shared()?).ok()
+    }
+
+    fn shared(&self) -> Option<PathBuf> {
+        resolve(&self.path, self.read("commondir")?.trim())
     }
 
     pub fn read(&self, path: &str) -> Option<String> {
@@ -91,33 +95,50 @@ pub fn read_text(root: &NativeSourceRoot, path: &str, limit: u64) -> Option<Stri
 /// What decides that a file kept from an earlier look is still the same one.
 type Stamp = Option<([u8; 16], u64, i128)>;
 
-/// One repository's say over the files below its worktree.
+/// One repository's say over the files below one folder of its worktree.
 #[derive(Debug)]
 pub struct Repository {
-    /// The tracked names, or why they are unknown.
+    /// The tracked names below the folder, or why they are unknown.
     pub tracked: Result<Tracked, &'static str>,
-    /// Rules of `info/exclude`, which rank below every `.gitignore`.
-    pub(crate) exclude: Patterns,
-    stamp: [Stamp; 2],
+    index: Stamp,
+    /// Git's ignore files kept outside the folder, highest rank first: each
+    /// `.gitignore` above it, `info/exclude`, then the user's own list.
+    files: Vec<RuleFile>,
+    pub(crate) outside: Vec<Patterns>,
+    pub(crate) notes: RuleNotes,
+    /// Those rules leave out the folder itself, so only tracked files are in.
+    pub(crate) ignored: bool,
 }
 
+/// The folder an ignore file's patterns are relative to, and its bytes: none
+/// when it is absent, `None` when it cannot be read.
+type RuleFile = (PathBuf, Option<Vec<u8>>);
+
 impl Repository {
-    /// Whether `other` was read from the same `info/exclude`.
+    /// Whether `other` was read from the same ignore files.
     pub fn same_rules(&self, other: &Self) -> bool {
-        self.stamp[1] == other.stamp[1]
+        self.files == other.files
     }
 
     pub fn tracked(&self) -> Option<&Tracked> {
         self.tracked.as_ref().ok()
     }
 
-    /// The repository whose worktree is `folder` (empty for the root), read
-    /// again only when Git replaced its files since `known`. `None` when the
-    /// folder is no worktree.
+    /// Whether this repository has a say here at all. A folder it ignores
+    /// and tracks nothing of was opened by someone who wants it read.
+    pub(crate) fn governs(&self) -> bool {
+        !self.ignored || self.tracked().is_some_and(|tracked| !tracked.is_empty())
+    }
+
+    /// The repository that holds `folder` (empty for the root), parsed again
+    /// only when its files changed since `known`. The root may lie anywhere in
+    /// a worktree; any other folder must be where one starts. `list` is the
+    /// user's own ignore list.
     pub(crate) fn read(
         root: &NativeSourceRoot,
         spelled: &Path,
         folder: &str,
+        list: Option<PathBuf>,
         known: Option<Arc<Self>>,
     ) -> Option<Arc<Self>> {
         let nested;
@@ -127,20 +148,68 @@ impl Repository {
             nested = root.subroot(folder).ok()?;
             (&nested, spelled.join(folder))
         };
-        let git = GitDir::within(tree, &spelled)?;
-        let common = git.common();
-        let shared = common.as_ref().unwrap_or(&git.root);
-        let stamp = [stamp(&git.root, "index"), stamp(shared, "info/exclude")];
-        if let Some(known) = known.filter(|known| known.stamp == stamp) {
+        let above = || spelled.ancestors().skip(1);
+        let (git, top) = match GitDir::within(tree, &spelled) {
+            Some(git) => (git, spelled.as_path()),
+            None if folder.is_empty() => above().find_map(|at| Some((GitDir::of(at)?, at)))?,
+            None => return None,
+        };
+        let mut parts = spelled.strip_prefix(top).ok()?.components();
+        let within = parts.try_fold(String::new(), |path, part| {
+            Some(path + part.as_os_str().to_str()? + "/")
+        })?;
+        let mut files: Vec<RuleFile> = above()
+            .take_while(|at| at.starts_with(top))
+            .map(|at| (at.to_path_buf(), rule_bytes(&at.join(".gitignore"))))
+            .collect();
+        let exclude = git.shared().unwrap_or(git.path).join("info/exclude");
+        let lists = std::iter::once(exclude).chain(list);
+        files.extend(lists.map(|list| (top.to_path_buf(), linked_rules(&top.join(list)))));
+        let index = stamp(&git.root, "index");
+        if let Some(known) = known.filter(|known| known.index == index && known.files == files) {
             return Some(known);
         }
-        let exclude = read_text(shared, "info/exclude", rules::MAX_RULE_BYTES as u64);
+        let mut notes = RuleNotes::default();
+        let mut outside = Vec::new();
+        for (base, bytes) in &files {
+            notes.unreadable += u32::from(bytes.is_none());
+            let bytes = bytes.as_deref().unwrap_or_default();
+            outside.push(Patterns::read(base, Some(bytes), &mut notes));
+        }
+        // The nth folder up from here is judged by the files above it only.
+        let mut folders = spelled.ancestors().take_while(|at| *at != top).enumerate();
+        let ignored = folders.any(|(at, folder)| {
+            let mut above = outside.iter().skip(at);
+            above.find_map(|rules| rules.verdict(folder, true)) == Some(true)
+        });
         Some(Arc::new(Self {
-            tracked: read_index(&git.root),
-            exclude: Patterns::build(&spelled, exclude.as_deref().unwrap_or_default().lines()).0,
-            stamp,
+            tracked: read_index(&git.root, &within),
+            index,
+            files,
+            outside,
+            notes,
+            ignored,
         }))
     }
+}
+
+/// The bytes of a list that is not part of any checkout. Like Git, and unlike
+/// for a `.gitignore`, this follows a link; one to no file is an empty list.
+fn linked_rules(list: &Path) -> Option<Vec<u8>> {
+    let list = se_proc::canonicalize_path(list).ok();
+    let file = list.filter(|list| list.is_file());
+    file.map_or_else(|| Some(Vec::new()), |list| rule_bytes(&list))
+}
+
+/// The bytes of one ignore file, one too many when it is too large.
+fn rule_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let folder = NativeSourceRoot::open(path.parent()?).ok()?;
+    if let Some(file) = folder.open_relative(path.file_name()?.to_str()?).ok()? {
+        let mut file = file.take(rules::MAX_RULE_BYTES as u64 + 1);
+        file.read_to_end(&mut bytes).ok()?;
+    }
+    Some(bytes)
 }
 
 fn stamp(root: &NativeSourceRoot, path: &str) -> Stamp {
@@ -149,8 +218,9 @@ fn stamp(root: &NativeSourceRoot, path: &str) -> Stamp {
 }
 
 /// Git replaces its index by rename, so an opened one is whole. A repository
-/// with no index yet tracks nothing.
-fn read_index(git: &NativeSourceRoot) -> Result<Tracked, &'static str> {
+/// with no index yet tracks nothing. Only names starting with `within` are
+/// kept, without it.
+fn read_index(git: &NativeSourceRoot, within: &str) -> Result<Tracked, &'static str> {
     let bytes = match git.open_relative("index") {
         Ok(None) => return Ok(Tracked::default()),
         Ok(Some(file)) if file.opened_revision().size > MAX_INDEX => {
@@ -160,7 +230,9 @@ fn read_index(git: &NativeSourceRoot) -> Result<Tracked, &'static str> {
         Err(error) => Err(error),
     };
     let bytes = bytes.map_err(|_| entries::Unread::Damaged.reason())?;
-    entries::parse(&bytes).map_err(entries::Unread::reason)
+    entries::parse(&bytes)
+        .and_then(|all| all.below(within))
+        .map_err(entries::Unread::reason)
 }
 
 fn read_whole(file: &mut se_proc::NativeRootFile<'_>) -> io::Result<Vec<u8>> {

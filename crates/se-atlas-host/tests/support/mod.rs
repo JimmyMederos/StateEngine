@@ -131,11 +131,23 @@ impl LiveRoot {
     }
 
     pub fn start_in(repo: TempDir, state: TempDir) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_at("", repo, state)
+    }
+
+    /// Index only `folder` of `repo`.
+    pub fn start_at(
+        folder: &str,
+        repo: TempDir,
+        state: TempDir,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let spec = RootSpec {
             worktree: None,
             project: project_id(1)?,
             root: root_id(1)?,
-            source: repo.path().to_path_buf(),
+            source: match folder {
+                "" => repo.path().to_path_buf(),
+                folder => repo.join(folder),
+            },
             directory: state.path().to_path_buf(),
         };
         let root = Root::start(spec.clone())?;

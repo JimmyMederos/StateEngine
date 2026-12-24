@@ -122,6 +122,30 @@ pub(crate) fn mask(grammar: Grammar, text: &str, strings: bool) -> Option<String
     Some(String::from_utf8(out).unwrap_or_else(|_| blanked(text)))
 }
 
+/// [`lex::mask_for`] with a comma on both sides of each expression of a
+/// template: one goes on from neither the attribute before it nor the next.
+pub(crate) fn mask_apart(grammar: Grammar, text: &str) -> String {
+    let mut out = lex::mask_for(grammar, text).into_bytes();
+    let spec = carrier(grammar).filter(|spec| spec.tag != "notebook");
+    let parts = spec.map(|spec| Parts::read(spec, grammar, text));
+    let Parts { using, kept, .. } = parts.unwrap_or_default();
+    // Svelte's `use:action` names a function too.
+    let directive = |(from, to): Span| {
+        let (kind, _) = text.get(from..to)?.split_once(':')?;
+        let named = matches!(kind, "use" | "transition" | "in" | "out" | "animate");
+        named.then_some((from + kind.len() + 1, to))
+    };
+    let named = kept.into_iter().filter_map(directive);
+    for (from, to) in using.into_iter().chain(named) {
+        for at in [from.wrapping_sub(1), to] {
+            if let Some(byte) = out.get_mut(at).filter(|byte| b" :".contains(byte)) {
+                *byte = b',';
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| blanked(text))
+}
+
 /// The outline of a file that carries other languages.
 pub(crate) fn outline(
     grammar: Grammar,

@@ -398,7 +398,9 @@ fn takes(text: &str, (open, close): (usize, usize)) -> bool {
     let (name, name_at) = word_before(text, open);
     let after = skip_ws(text, close + 1);
     let rest = text.get(after..).unwrap_or("");
-    if rest.starts_with("=>") || matches!(name, "function" | "catch") {
+    // `run().catch(name)` hands it over.
+    let called = byte_before(text, trim_back(text, name_at)) == b'.';
+    if rest.starts_with("=>") || (matches!(name, "function" | "catch") && !called) {
         return true;
     }
     if word_before(text, name_at).0 == "function" {

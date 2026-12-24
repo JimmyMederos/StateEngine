@@ -12,6 +12,7 @@ mod registered_root;
 pub mod worktree;
 mod worktree_guard;
 mod worktree_types;
+pub use backend::user_ignore_list;
 pub use diff::hunks::{FileHunks, Hunks};
 pub use history::{CommitFiles, History, HistoryLimits, recent_history};
 pub use managed_worktree::linked::{linked, linked_at, nearness};

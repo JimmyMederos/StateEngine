@@ -1,7 +1,7 @@
 //! The lines that use a function, from its traced calls, a page at a time.
 use super::{
-    DEFAULT_LIMIT, EnclosingSymbol, MAX_LIMIT, RefAccuracy, RefGroup, RefLine, Refs, RefsRequest,
-    TargetOf, page_limit, proven,
+    DEFAULT_LIMIT, MAX_LIMIT, RefAccuracy, RefGroup, RefLine, Refs, RefsRequest, TargetOf,
+    page_limit, proven,
 };
 use crate::{
     index::{Result, custody::IndexSourceRoot, store::ReadSnapshot},
@@ -22,11 +22,12 @@ pub(super) fn traced(
     // What is not settled by then still gets listed in the time left.
     let clock = Budget::start(request.deadline * 4 / 5);
     let last = Budget::start(request.deadline);
-    let (uses, reads) = trace::uses(snapshot, root, target.symbols(), (&clock, &last))?;
+    let mut uses = trace::uses(snapshot, root, target.symbols(), (&clock, &last))?;
+    let reads = uses.reads;
     let several = target.files().len() > 1;
     let mut groups: Vec<RefGroup> = Vec::new();
-    let kept = |used: &Used| request.kinds.is_empty() || request.kinds.contains(&used.kind);
-    for used in uses.into_iter().filter(kept) {
+    let kept = |used: &&Used| request.kinds.is_empty() || request.kinds.contains(&used.kind);
+    for used in uses.lines.iter().filter(kept) {
         let accuracy = match used.certain {
             true => RefAccuracy::ImportedFile,
             false => RefAccuracy::NameOnly,
@@ -35,10 +36,10 @@ pub(super) fn traced(
         let definition = only.filter(|_| several).map(|path| path.to_string());
         let line = RefLine {
             line: used.line,
-            text: used.text,
+            text: String::new(),
             kind: used.kind,
-            in_test: Some(used.in_test),
-            enclosing: used.within.map(|(key, name)| EnclosingSymbol { key, name }),
+            in_test: None,
+            enclosing: None,
         };
         match groups.last_mut().filter(|group| {
             group.path == *used.path && group.accuracy == accuracy && group.definition == definition
@@ -70,10 +71,18 @@ pub(super) fn traced(
         files_partly_read: reads.partly,
         traversal_truncated: reads.unread > 0,
         deadline_reached: clock.expired(),
+        untied: uses.untied,
+        type_read: (uses.type_read.take())
+            .filter(|_| reads.unreadable + reads.refused + reads.partly == 0),
         unfollowed: unfollowed(target.files()).filter(|_| settled == 0),
         ..Refs::default()
     };
     out.keep_page(groups, request);
+    for group in &mut out.groups {
+        for line in &mut group.lines {
+            uses.tell(&group.path, line)?;
+        }
+    }
     if out.deadline_reached && out.groups.is_empty() {
         // The page asked for was not reached; it is still the next one.
         (out.next_cursor, out.next_lines) = (request.cursor, request.cursor_lines);

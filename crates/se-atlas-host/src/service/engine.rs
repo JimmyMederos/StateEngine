@@ -20,7 +20,6 @@ use se_atlas::index::{
     IndexError,
     custody::IndexSourceRoot,
     extract::{flags, imports::Resolver},
-    git::Repository,
     store::{BuildOptions, CompactPolicy, PathOutcome, Store, StoreIdentity},
     walk::{self, WalkOptions},
 };
@@ -112,8 +111,6 @@ struct Engine<'a> {
     unnamed_failed: u64,
     watcher: Option<Watcher>,
     pace: pace::Pace,
-    /// What Git tracked when the tree was last walked.
-    repository: Option<Arc<Repository>>,
     head: Option<Vec<u8>>,
     /// When a head change began waiting for Git's index lock.
     head_waiting: Option<Instant>,
@@ -155,7 +152,8 @@ impl<'a> Engine<'a> {
             .map_err(|e| format!("cannot create the index folder: {e}"))?;
         let source = Arc::new(
             IndexSourceRoot::open(&spec.source)
-                .map_err(|e| format!("cannot open the project folder: {e}"))?,
+                .map_err(|e| format!("cannot open the project folder: {e}"))?
+                .with_ignore_list(se_repository::user_ignore_list),
         );
         let display = spec.source.display().to_string();
         let identity = StoreIdentity {
@@ -176,7 +174,6 @@ impl<'a> Engine<'a> {
             unnamed_failed: 0,
             watcher: None,
             pace: pace::Pace::default(),
-            repository: None,
             head: None,
             head_waiting: None,
             history: git::History::Settled,
@@ -272,10 +269,11 @@ impl<'a> Engine<'a> {
 
     fn discover(&mut self) -> se_atlas::index::Result<walk::Discovery> {
         let due = self.watch_due();
-        // Taken first: a change during the walk is then noticed after it.
-        self.repository = self.source.repository("");
         let mut failure = match walk::discover_for_watch(&self.source, &WalkOptions::default()) {
-            Ok(discovery) => return Ok(discovery),
+            Ok(discovery) => {
+                self.source.judge_by(&discovery.repositories);
+                return Ok(discovery);
+            }
             Err(failure) => failure,
         };
         let expanded = cfg!(target_os = "linux")
@@ -351,9 +349,14 @@ impl<'a> Engine<'a> {
         let d = discovery.map_or_else(|| self.discover_watched(false), Ok)?;
         let listing = Listing::of(&d);
         set_phase(self.shared, cold(listing.files));
+        let turn = pace::worktree_turn(self.shared);
+        if self.shared.stopping() {
+            return Ok(());
+        }
         let report =
             self.store
                 .cold_build_with_discovery(&self.source, &BuildOptions::default(), d)?;
+        drop(turn);
         self.resolver = self.indexed_resolver()?;
         self.failed.clear();
         self.unnamed_failed = report.read_failed as u64;
@@ -520,6 +523,8 @@ impl<'a> Engine<'a> {
         } else if self.history.is_due() {
             self.read_history();
         } else {
+            // Ignore files that lie outside the folder have no watch.
+            self.notice_tracked();
             self.compact();
         }
     }

@@ -381,6 +381,42 @@ mod tests {
         Ok((shared, scratch))
     }
 
+    /// A second worktree lists its files, then waits for the first.
+    #[test]
+    fn worktrees_are_built_one_at_a_time() -> TestResult {
+        let (mut shared, scratch) = fresh_root("turn")?;
+        std::fs::write(scratch.0.join("source/a.rs"), "fn a() {}\n")?;
+        let spec = &mut Arc::get_mut(&mut shared).ok_or("one owner")?.spec;
+        spec.worktree = Some(se_types::code::DescribedWorktree {
+            path: "tree".into(),
+            base: "0".repeat(40),
+        });
+        let first = crate::service::engine::pace::WORKTREE_BUILD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = &shared;
+        std::thread::scope(|scope| {
+            let second = scope.spawn(move || {
+                let mut engine = Engine::open(shared)?;
+                engine.prepare()?;
+                engine.watcher.take().ok_or("a watch")?.stop();
+                file_count(&engine.store, "a.rs").map_err(|error| error.to_string())
+            });
+            let listed = |phase: &Phase| matches!(phase, Phase::Cold { discovered: 1, .. });
+            let until = Instant::now() + Duration::from_secs(20);
+            while !listed(&shared.progress()?.phase) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(3 * DEBOUNCE);
+            assert!(listed(&shared.progress()?.phase) && !second.is_finished());
+            drop(first);
+            let files = second.join().map_err(|_| "the second build died")??;
+            assert_eq!(files, 1);
+            assert_eq!(shared.progress()?.phase, Phase::Ready);
+            Ok(())
+        })
+    }
+
     fn file_count(store: &Store, path: &str) -> rusqlite::Result<i64> {
         store.connection().query_row(
             "SELECT count(*) FROM files WHERE path = ?1",

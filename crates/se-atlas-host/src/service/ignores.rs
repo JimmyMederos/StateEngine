@@ -1,6 +1,7 @@
 //! Discovery's rules, applied to paths the watcher reports, so a file left
 //! out of the index never enters it between reconciles. What each folder
-//! says is read once and kept until a rule file or Git's index changes.
+//! says is read once and kept until a rule file changes, or what the index is
+//! held to.
 use se_atlas::index::{
     custody::IndexSourceRoot,
     rules::{self, Level, Neighbours, Verdict},
@@ -27,6 +28,8 @@ pub(crate) fn is_rule_file(path: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct Ignores {
     levels: HashMap<String, Option<Arc<Level>>>,
+    /// What [`IndexSourceRoot::said`] was when they were read.
+    said: u64,
 }
 
 impl Ignores {
@@ -45,8 +48,9 @@ impl Ignores {
     }
 
     fn skipped(&mut self, source: &IndexSourceRoot, path: &str, leaf_directory: bool) -> bool {
-        if self.levels.len() >= MAX_CACHED {
+        if self.levels.len() >= MAX_CACHED || self.said != source.said() {
             self.levels.clear();
+            self.said = source.said();
         }
         let mut chain: Vec<Arc<Level>> = Vec::new();
         match self.level(source, &chain, "", Verdict::Keep) {
@@ -89,6 +93,7 @@ impl Ignores {
         let near = Neighbours {
             inside: &|name| source.holds(folder, name),
             beside: &|name| source.holds(parent, name),
+            repository: &|| source.judged_by(folder),
         };
         // A changed root fails the read that follows; nothing is kept of it.
         let (level, _) = Level::open(source, &above, folder, verdict, &near).ok()?;
