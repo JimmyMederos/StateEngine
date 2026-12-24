@@ -8,7 +8,8 @@
 //! 1. [`RefAccuracy::ImportedFile`]: the defining files, files whose
 //!    resolved imports name a defining file (`imp_target`) and that hold the
 //!    name token, and module-source files in a defining file's directory
-//!    that hold it. A same-directory prose or data file is name-only.
+//!    that hold it, where a language shares names that way. A same-directory
+//!    prose or data file is name-only.
 //! 2. [`RefAccuracy::NameOnly`]: every other file holding the name token.
 //!
 //! A file whose imports or own declaration bind the name to a definition
@@ -28,8 +29,9 @@ mod traced;
 
 use super::{
     Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of,
-    homonyms::bound_elsewhere,
-    importers, match_qualifiers, matched_symbol_entries, name_postings, page_limit,
+    homonyms::{bound_elsewhere, named_elsewhere},
+    importers, imports_by_name, match_qualifiers, matched_symbol_entries, name_postings,
+    page_limit,
     profile::{declaring_lines, owner_holders, scan_profile},
     symbol_importers_with_chains,
     target::{file_symbols, resolve_in, tightest_enclosing},
@@ -38,7 +40,11 @@ use super::{
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{Grammar, SymbolKind, is_module_source, is_prose_or_data, same_family},
+    extract::{
+        Grammar, SymbolKind,
+        declared::{file_module_segments, norm_segment},
+        is_module_source, is_prose_or_data, same_family,
+    },
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{
@@ -60,9 +66,9 @@ pub const MAX_SCAN_BYTES: u64 = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefAccuracy {
-    /// The file defines the target, imports a defining file, or is module
-    /// source in a defining file's directory; it holds the name. For a
-    /// function, scope, import or the receiver's type settles each line.
+    /// The file defines the target, imports the name from a defining file, or
+    /// is of its package; it holds the name. For a function, scope, import or
+    /// the receiver's type settles each line.
     ImportedFile,
     /// The file only holds the name, or nothing settles whose it is.
     NameOnly,
@@ -529,24 +535,36 @@ fn symbol_import_sites<'a>(
             super::WalkBounds::new(Some(budget)),
         )?;
         out.walk_stop.merge(stop);
-        for (importer, match_chains) in sym_imps {
+        for (&importer, match_chains) in &sym_imps {
             if budget.expired() {
                 out.walk_stop.deadline_reached = true;
                 break;
             }
             let entries =
-                matched_symbol_entries(snapshot, &mut postings_cache, importer, &match_chains)?;
+                matched_symbol_entries(snapshot, &mut postings_cache, importer, match_chains)?;
             if entries.is_empty() {
                 out.rejected.insert(importer);
                 continue;
             }
+            let gives = |from| from == file.id || sym_imps.contains_key(&from);
+            let other = named_elsewhere(snapshot, importer, &symbol.name, gives)?;
             out.files.push(importer);
             out.origins.entry(importer).or_default().insert(&file.path);
             let names = out.names.entry(importer).or_default();
             let quals = out.quals.entry(importer).or_default();
             for (sym_match, chain) in entries {
-                names.insert(sym_match.encoded_scan());
-                quals.extend(match_qualifiers(snapshot, [sym_match], chain)?);
+                let reached = match_qualifiers(snapshot, [sym_match], chain)?;
+                let scan = sym_match.encoded_scan();
+                if other && scan == symbol.name {
+                    // The bare name is another; behind a path to this it is not.
+                    let own = file_module_segments(&file.path);
+                    let own = own.into_iter().map(norm_segment);
+                    let modules = own.chain(reached.iter().cloned());
+                    names.extend(modules.map(|module| format!(":{module}:{scan}")));
+                } else {
+                    names.insert(scan);
+                }
+                quals.extend(reached);
             }
         }
         if out.walk_stop.deadline_reached {
@@ -602,13 +620,13 @@ fn symbol_candidates(
             && defining.iter().any(|file| same_family(&file.path, path))
     });
     out.extend(siblings.into_iter().map(|(path, file)| {
-        Candidate::new(
-            file,
-            path,
-            RefAccuracy::ImportedFile,
-            vec![symbol.name.clone()],
-            HashSet::new(),
-        )
+        let accuracy = if imports_by_name(&path) {
+            RefAccuracy::NameOnly
+        } else {
+            RefAccuracy::ImportedFile
+        };
+        let names = vec![symbol.name.clone()];
+        Candidate::new(file, path, accuracy, names, HashSet::new())
     }));
     let code_target = defining.iter().all(|file| is_module_source(&file.path));
     let (holders, others) = split_by_owner(snapshot, target, others)?;

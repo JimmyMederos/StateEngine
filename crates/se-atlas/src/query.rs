@@ -48,7 +48,7 @@ pub use target::{FileRef, Resolved, SymbolRef, Target, resolve};
 
 use crate::index::{
     Result,
-    extract::{SymbolKind, imports_unknown},
+    extract::{Grammar, SymbolKind, imports_unknown},
     store::{ReadSnapshot, Reader},
 };
 use se_types::code;
@@ -246,6 +246,15 @@ pub(crate) fn unfollowed<'a>(files: impl IntoIterator<Item = &'a FileRef>) -> Op
 /// The directory part of a root-relative path, empty at the root.
 pub(crate) fn dir_of(path: &str) -> &str {
     path.rfind('/').map_or("", |at| &path[..at])
+}
+
+/// Whether a file of this language has only the names it declares or imports,
+/// so standing beside another file gives it none.
+fn imports_by_name(path: &str) -> bool {
+    matches!(
+        Grammar::detect(path).base(),
+        Grammar::Rust | Grammar::TypeScript | Grammar::JavaScript | Grammar::Python
+    )
 }
 
 /// A throwaway repository and store for this module's unit tests.

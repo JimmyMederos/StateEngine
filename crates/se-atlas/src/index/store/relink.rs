@@ -147,7 +147,7 @@ fn reresolve(tx: &Transaction<'_>, resolver: &Resolver) -> Result<BTreeSet<i64>>
         let (file, path, spelling, kind, re, names, target) = row?;
         let entry = grouped
             .entry((file, spelling))
-            .or_insert_with(|| (path, kind, false, None, BTreeSet::new()));
+            .or_insert_with(|| (path, kind, re, names.clone(), BTreeSet::new()));
         if let Some(id) = target {
             entry.4.insert(id);
         }

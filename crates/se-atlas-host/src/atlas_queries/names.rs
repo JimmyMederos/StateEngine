@@ -8,7 +8,7 @@ use se_atlas::{
     errors::AtlasResult,
     index::extract::covers::is_test_path,
     query::{
-        leftovers::Leftovers,
+        leftovers::{Leftovers, OldImports},
         names::{Change, Texts},
         outlines::Outlines,
     },
@@ -24,6 +24,9 @@ const NAME_WORK: Duration = Duration::from_millis(1_500);
 /// JSON bytes of all names together, so an answer still fits one remote
 /// reply beside what the diff reaches.
 const MAX_BYTES: usize = 64 * 1024;
+/// Files kept for one name that still import the old one: those shown, and one
+/// that says there are more.
+const IMPORTERS: usize = 9;
 
 /// The changed names, and whether some were left unchecked.
 #[derive(Default)]
@@ -101,13 +104,14 @@ pub(super) fn names(
         found: Vec::with_capacity(deltas.len()),
         more,
     };
+    let mut old = OldImports::default();
     for delta in deltas {
         if Instant::now() >= deadline {
             out.more = true;
             break;
         }
         let change = wire_change(&delta.change)?;
-        let found = named(&delta.path, engine.leftovers(&delta, deadline)?)?;
+        let found = named(&delta.path, engine.leftovers(&delta, &mut old, deadline)?)?;
         out.found.push(ChangedName {
             name: delta.name,
             kind: Some(kind(delta.kind)),
@@ -155,7 +159,9 @@ fn named(path: &str, found: Leftovers) -> AtlasResult<ChangedName> {
             more_in_file: one.more_in_file,
         })
     });
+    let importers = found.importers.iter().take(IMPORTERS);
     Ok(ChangedName {
+        importers: importers.map(RelativePath::new).collect::<Result<_, _>>()?,
         path: RelativePath::new(path)?,
         name: String::new(),
         kind: None,

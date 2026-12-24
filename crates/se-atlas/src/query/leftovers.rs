@@ -2,10 +2,11 @@
 //! reading each indexed file that holds the word and split into code and the
 //! prose around it. A line that says the word for something else is counted
 //! apart, never mixed in and never dropped without a count.
+mod old;
 mod spot;
 
 use super::{
-    SymbolRef, WalkBounds,
+    SymbolRef, WalkBounds, dir_of, imports_by_name,
     names::{Change, NameDelta},
     symbol_importers,
     target::{file_by_path, file_symbols, symbols_named, tightest_enclosing},
@@ -21,8 +22,10 @@ use crate::index::{
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{Budget, confirm::hit_text};
+pub use old::OldImports;
 pub use se_types::code::{UsePlace as Place, UseTotal as Total};
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashSet},
     time::Instant,
 };
@@ -56,21 +59,30 @@ pub struct Leftovers {
     pub uses: Vec<Use>,
     pub code: Total,
     pub text: Total,
-    /// Lines whose word is another declaration's, or may be.
+    /// Lines whose word is another declaration's, or may be. Of a moved name
+    /// those that may still take it from the old file.
     pub others: Total,
+    /// Files that import the old file without a line of code in `uses`.
+    pub importers: Vec<String>,
     /// Every file that may hold the name was read whole.
     pub complete: bool,
 }
 
-/// What still says the name `delta` lost, as the files read now.
+/// What still says the name `delta` lost, as the files read now. `old` keeps
+/// what imports its file for the next name of the same one.
 pub fn leftovers(
     reader: &Reader,
     root: &IndexSourceRoot,
     delta: &NameDelta,
+    old: &mut OldImports,
     deadline: Instant,
 ) -> Result<Leftovers> {
+    if old.path != delta.path {
+        *old = OldImports::read(reader, root, &delta.path)?;
+    }
     let snapshot = reader.snapshot()?;
-    let judge = Judge::new(&snapshot, root, delta, deadline)?;
+    let judge = Judge::new(&snapshot, root, (delta, old), deadline)?;
+    let mut importers = old.importers(delta);
     let mut out = Leftovers {
         complete: true,
         ..Leftovers::default()
@@ -116,6 +128,9 @@ pub fn leftovers(
                 last.more_in_file = lines(more);
             }
         }
+        if code > 0 {
+            importers.remove(path.as_str());
+        }
         if code > 0 && outlined < MAX_OUTLINED {
             outlined += 1;
             let symbols = file_symbols(&snapshot, *file)?;
@@ -129,6 +144,7 @@ pub fn leftovers(
     out.uses
         .sort_by(|a, b| (a.place, &a.path, a.line).cmp(&(b.place, &b.path, b.line)));
     out.uses.truncate(MAX_KEPT);
+    out.importers = importers.into_iter().map(str::to_owned).collect();
     Ok(out)
 }
 
@@ -165,6 +181,7 @@ fn holders(snapshot: &ReadSnapshot<'_>, name: &str) -> Result<Option<Vec<(i64, S
 /// Tells a line that uses the lost name from one that uses the same word.
 struct Judge<'a> {
     delta: &'a NameDelta,
+    old: &'a OldImports,
     /// Files that import the name from the file that lost it, when another
     /// declaration of the same name exists to be confused with.
     bound: Option<HashSet<i64>>,
@@ -175,23 +192,23 @@ struct Judge<'a> {
     /// The word is no plain English word, so prose that says it means it.
     distinct: bool,
     rust: bool,
-    /// The old file's module name, which a moved name is imported by.
-    module: Option<&'a str>,
+    /// Where a moved name went.
+    moved: Option<&'a str>,
 }
 
 impl<'a> Judge<'a> {
     fn new(
         snapshot: &'a ReadSnapshot<'a>,
         root: &'a IndexSourceRoot,
-        delta: &'a NameDelta,
+        (delta, old): (&'a NameDelta, &'a OldImports),
         deadline: Instant,
     ) -> Result<Self> {
-        let moved = match &delta.change {
+        let went = match &delta.change {
             Change::Moved { path, .. } | Change::Renamed { path, .. } => Some(path.as_str()),
             Change::Removed => None,
         };
         let (same, capped) = symbols_named(snapshot, &delta.name)?;
-        let own = |path: &str| path == delta.path || Some(path) == moved;
+        let own = |path: &str| path == delta.path || Some(path) == went;
         // Values and fields are always told apart by the type before them.
         let confusable = !delta.kind.is_member()
             && !delta.private
@@ -209,16 +226,17 @@ impl<'a> Judge<'a> {
                 found.insert(file.id);
                 Some(found)
             }
-            None => confusable.then(HashSet::new),
+            None => confusable.then(|| old.files.keys().copied().collect()),
         };
+        let moved = went.filter(|_| matches!(delta.change, Change::Moved { .. }));
         let free = delta.container.is_none() && spot::Sources::free(delta.kind);
-        let held = if file.is_some() && free && !capped {
+        let held = if (confusable || moved.is_some()) && free && !capped {
             holders(snapshot, &delta.name)?
         } else {
             None
         };
-        let sources = match (&file, held) {
-            (Some(file), Some(holders)) => {
+        let sources = match held {
+            Some(holders) => {
                 // Where a moved name went, it is right.
                 let others: Vec<&SymbolRef> = same
                     .iter()
@@ -228,28 +246,26 @@ impl<'a> Judge<'a> {
                 spot::Sources::read(
                     (snapshot, root),
                     &delta.name,
-                    (file.id, delta.path.as_str()),
+                    old,
                     &others,
                     holders.into_iter().map(|(file, _)| file).collect(),
                     deadline,
                 )?
             }
-            _ => None,
+            None => None,
         };
         let first = delta.name.chars().next();
         let parts = split_parts(&delta.name).len();
         Ok(Self {
             delta,
+            old,
             bound,
             sources,
             distinct: parts > 1
                 || delta.name.contains('_')
                 || first.is_some_and(char::is_uppercase),
             rust: Grammar::detect(&delta.path) == Grammar::Rust,
-            module: match &delta.change {
-                Change::Moved { .. } => module_of(&delta.path),
-                Change::Removed | Change::Renamed { .. } => None,
-            },
+            moved,
         })
     }
 
@@ -264,18 +280,36 @@ impl<'a> Judge<'a> {
                 None => false,
             };
         let text = decode::text(bytes).unwrap_or_default();
-        let sources = self.sources.as_ref();
+        // No import brings a private name to a file outside its module.
+        let closed = foreign && self.delta.private;
+        let sources = self.sources.as_ref().filter(|_| !closed);
         let sources = sources.filter(|_| same_family(&self.delta.path, path));
         let reach = match sources {
             Some(sources) => sources.reach(file, path, &text)?,
             None => None,
         };
+        // Lines of a moved name that may still need the old file. Where files
+        // share the names of their folder, one beside it had it unimported.
+        let unsettled = RefCell::new(BTreeSet::new());
+        let may_need = self.moved.is_some_and(|to| {
+            let (was, now) = (dir_of(&self.old.path), dir_of(to));
+            let beside = !imports_by_name(path) && dir_of(path) == was;
+            let imports = self.old.files.contains_key(&file);
+            let package = path.ends_with(".go") && was == now;
+            path != to && !package && (imports || beside && was != now)
+        });
+        let listed = Cell::new(false);
+        // Whether a line says the old module, looked up once a line: generated
+        // data says a name a million times in one.
+        let module = module_of(&self.delta.path).unwrap_or_default();
+        let known = Cell::new((0, false));
         let (uses, others) = each_line(path, bytes, &self.delta.name, |place, spot, line| {
+            let mut meaning = None;
             let here = match &reach {
                 Some(reach) if place == Place::Code => {
                     let (before, rest) = line.bare.split_at_checked(spot.0).unwrap_or_default();
                     let after = rest.get(self.delta.name.len()..).unwrap_or_default();
-                    match reach.meaning(before, after.trim_start()) {
+                    match *meaning.insert(reach.meaning(before, after.trim_start())) {
                         spot::Meaning::Lost => true,
                         spot::Meaning::Other => false,
                         spot::Meaning::Unclear => !foreign,
@@ -283,13 +317,34 @@ impl<'a> Judge<'a> {
                 }
                 Some(_) | None => !foreign,
             };
-            here && self.means(place, line.of(place), spot)
-                && self
-                    .module
-                    .is_none_or(|module| !find_words(line.quoted, module, true).is_empty())
+            let means = || here && self.means(place, line.of(place), spot);
+            let Some(to) = self.moved else {
+                return means();
+            };
+            if known.get().0 != line.number {
+                let named = !find_words(line.quoted, module, true).is_empty();
+                known.set((line.number, named));
+            }
+            let named = known.get().1;
+            // A moved name is still right wherever it is not imported.
+            if place != Place::Code || self.delta.container.is_some() {
+                return named && path != to && means();
+            }
+            if !means() {
+                return false;
+            }
+            if meaning.is_some_and(|known| known == spot::Meaning::Lost || named) {
+                // One line where the import does not name its module beside it.
+                let first = !listed.replace(true);
+                return named || first;
+            }
+            if may_need {
+                unsettled.borrow_mut().insert(line.number);
+            }
+            false
         });
-        // A moved name is still right wherever it is not imported.
-        Ok((uses, if self.module.is_none() { others } else { 0 }))
+        let unsettled = u32::try_from(unsettled.into_inner().len()).unwrap_or(u32::MAX);
+        Ok((uses, self.moved.map_or(others, |_| unsettled)))
     }
 
     /// Whether `path` is in the module that declared the name, which in Rust
@@ -356,8 +411,8 @@ impl<'a> Judge<'a> {
         if self.delta.kind == SymbolKind::Variant {
             return reached && named;
         }
-        let near = holder.is_some_and(|holder| !find_words(line, holder, true).is_empty());
-        reached && !after.starts_with('(') || (after.starts_with(':') && near)
+        let near = |holder: &str| !find_words(line, holder, true).is_empty();
+        reached && !after.starts_with('(') || after.starts_with(':') && holder.is_some_and(near)
     }
 }
 
