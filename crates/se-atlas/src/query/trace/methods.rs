@@ -135,7 +135,10 @@ impl Code<'_> {
         let given = self.provided(real, name)?;
         // A type may get it from a macro or what it points to, but gets a
         // standard one from a standard trait.
-        let known = named.first().map(|def| standard(def.grammar, name));
+        let known = named.first().map(|def| {
+            // Kotlin's `companion object` has what is called on the class.
+            def.grammar != Grammar::Kotlin && standard(def.grammar, name)
+        });
         Ok(match given.defs.is_empty() && known == Some(true) {
             true => Reached::elsewhere(),
             false => given,

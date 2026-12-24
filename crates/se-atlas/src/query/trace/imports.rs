@@ -34,7 +34,7 @@ pub(super) enum Bound {
 }
 
 impl Bound {
-    fn named(file: i64, name: &str) -> Self {
+    pub fn named(file: i64, name: &str) -> Self {
         let name = name.to_owned();
         Self::Name { file, name }
     }
@@ -63,6 +63,8 @@ pub(super) struct Imports {
     glob_uses: Vec<GlobUse>,
     /// Rust: the files of each `mod` declared here.
     pub(super) mods: HashMap<String, Vec<i64>>,
+    /// Local name to the dotted path that says what is imported.
+    pub unplaced: HashMap<String, String>,
     /// Module spelling as written to the file it reaches.
     spelled: HashMap<String, Option<i64>>,
 }
@@ -216,6 +218,7 @@ impl Imports {
                     // `import a.b` binds `a`; `a.b` is looked up whole.
                     let reached = if alias.is_some() { module } else { local };
                     let file = self.module(reached);
+                    self.unplaced.insert(local.to_owned(), reached.to_owned());
                     self.bind(
                         local,
                         file.map_or(Bound::Outside, |file| Bound::Module { file }),
@@ -254,6 +257,8 @@ impl Imports {
                 if home.is_none() && module.starts_with('.') {
                     continue;
                 }
+                let path = format!("{module}.{name}");
+                self.unplaced.insert(local.to_owned(), path);
                 self.bind(
                     local,
                     home.map_or(Bound::Outside, |file| Bound::named(file, name)),
@@ -350,6 +355,7 @@ impl Imports {
                 .to_owned();
             let Some(file) = edge.file else {
                 self.bind(&last, Bound::Outside);
+                self.unplaced.insert(last, edge.spelling.clone());
                 continue;
             };
             for local in &spec.import_namespaces {

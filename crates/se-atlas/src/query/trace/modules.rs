@@ -4,7 +4,12 @@
 //! most import paths lead; this also follows paths through modules kept
 //! elsewhere, and names a parent brings into scope for its children.
 use super::{imports::Bound, resolve::Code, source::Source};
-use crate::index::{Result, store::ReadSnapshot};
+use crate::index::{
+    Result,
+    extract::{Grammar, same_family},
+    store::ReadSnapshot,
+};
+use crate::query::dir_of;
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
@@ -12,6 +17,7 @@ use std::{
 
 /// Modules and re-exports followed for one path.
 const MAX_STEPS: usize = 12;
+const INIT: &str = "/__init__.py";
 
 /// A file whose every name another brings into scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +55,12 @@ impl Code<'_> {
         // `use a::a;` looks its own first word up without itself.
         self.modules.bound.insert(key.clone(), Rc::from([]));
         let mut out = imports.bound(name).to_vec();
+        if let Some(path) = imports.unplaced.get(name)
+            && out == [Bound::Outside]
+        {
+            let found = self.by_folders(file, path)?;
+            out = found.map_or(out, |found| vec![found]);
+        }
         for path in imports.uses(name) {
             for found in self.item(file, path)? {
                 if !out.contains(&found) {
@@ -244,6 +256,42 @@ impl Code<'_> {
         let out: Rc<[i64]> = out.into();
         self.modules.below.insert(key, Rc::clone(&out));
         Ok(out)
+    }
+
+    /// What the dotted import path `path` in `file` leads to by the folders
+    /// it says: in Python from one above `file` or its `src`, elsewhere from
+    /// any, as the package `a.b` or the class `a.b` that holds it.
+    fn by_folders(&mut self, file: i64, path: &str) -> Result<Option<Bound>> {
+        let from = self.defs.path(file)?;
+        let (home, name) = path.rsplit_once('.').unwrap_or(("", path));
+        let (whole, home) = (path.replace('.', "/"), home.replace('.', "/"));
+        if Grammar::detect(&from) != Grammar::Python {
+            let named = self.defs.named(name)?;
+            let held = named.iter().find(|def| {
+                let class = def.path.rsplit_once('.').map_or("", |(class, _)| class);
+                let leads = |place: &str| {
+                    let root = place.strip_suffix(&*home);
+                    root.is_some_and(|root| root.is_empty() || root.ends_with('/'))
+                };
+                same_family(&def.path, &from) && (leads(dir_of(&def.path)) || leads(class))
+            });
+            return Ok(held.map(|def| Bound::named(def.file, name)));
+        }
+        let mut below = &*from;
+        while !below.is_empty() {
+            below = dir_of(below);
+            let slash = if below.is_empty() { "" } else { "/" };
+            for (src, end) in [("", ".py"), ("", INIT), ("src/", ".py"), ("src/", INIT)] {
+                let at = |path: &str| format!("{below}{slash}{src}{path}{end}");
+                if let Some(file) = self.defs.file_at(&at(&whole))? {
+                    return Ok(Some(Bound::Module { file }));
+                }
+                if let Some(file) = self.defs.file_at(&at(&home))? {
+                    return Ok(Some(Bound::named(file, name)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// The files that declare `file` as a module of theirs.

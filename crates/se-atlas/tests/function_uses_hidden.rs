@@ -40,17 +40,17 @@ const CASES: &[Case] = &[
         &[
             (
                 "sub_frm",
-                &["?backend/app/main.py:1", "?backend/app/main.py:3"],
+                &["backend/app/main.py:1", "backend/app/main.py:3"],
             ),
-            ("sub_mod", &["?backend/app/main.py:4"]),
+            ("sub_mod", &["backend/app/main.py:4"]),
             (
                 "deep_frm",
                 &[
-                    "?services/api/tests/test_core.py:1",
-                    "?services/api/tests/test_core.py:4",
+                    "services/api/tests/test_core.py:1",
+                    "services/api/tests/test_core.py:4",
                 ],
             ),
-            ("deep_mod", &["?services/api/tests/test_core.py:5"]),
+            ("deep_mod", &["services/api/tests/test_core.py:5"]),
         ],
     ),
     (
@@ -136,11 +136,11 @@ const CASES: &[Case] = &[
         &[
             (
                 "app/kotlin/com/ex/util/Text.kt",
-                "package com.ex.util\n\nfun shorten(s: String) = s\nfun String.slugify() = this\n",
+                "package com.ex.util\n\nfun shorten(s: String) = s\nfun String.slugify() = this\nclass Repo {\n    companion object { fun create() = Repo() }\n}\n",
             ),
             (
                 "app/kotlin/com/ex/ui/Main.kt",
-                "package com.ex.ui\n\nimport com.ex.util.shorten\nimport com.ex.util.slugify\n\nfun show() = shorten(\"abc\").slugify() + \"x\".slugify()\n",
+                "package com.ex.ui\n\nimport com.ex.util.shorten\nimport com.ex.util.slugify\nimport com.ex.util.Repo\nfun show() = shorten(\"abc\").slugify() + \"x\".slugify()\nfun made() = Repo.create()\n",
             ),
             (
                 "svc/com/ex/Checks.java",
@@ -169,12 +169,13 @@ const CASES: &[Case] = &[
             (
                 "shorten",
                 &[
-                    "?app/kotlin/com/ex/ui/Main.kt:3",
-                    "?app/kotlin/com/ex/ui/Main.kt:6",
+                    "app/kotlin/com/ex/ui/Main.kt:3",
+                    "app/kotlin/com/ex/ui/Main.kt:6",
                 ],
             ),
             ("slugify", &["?app/kotlin/com/ex/ui/Main.kt:6"]),
-            ("requireSet", &["?svc/com/ex/api/Api.java:7"]),
+            ("create", &["?app/kotlin/com/ex/ui/Main.kt:7"]),
+            ("requireSet", &["svc/com/ex/api/Api.java:7"]),
             ("Trimmed", &["?cs/Page.cs:6"]),
             ("Plain", &["?cs/Page.cs:6"]),
             ("Dotted", &["?go/b/b.go:6"]),

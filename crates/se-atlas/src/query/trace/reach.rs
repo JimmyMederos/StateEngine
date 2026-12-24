@@ -135,11 +135,13 @@ impl Code<'_> {
             self.defaults_of(file)?
         } else {
             let named = self.defs.named(name)?;
+            // `import static` brings in what a class holds.
+            let free = |def: &Def| def.owner.is_none() || grammar == Grammar::Java;
             only(&named, |def| {
                 let same_package = grammar == Grammar::Go && dir_of(&def.path) == dir_of(&path);
                 // `export default function name` offers no `name`.
                 let by_default = super::defs::script(grammar) && def.exported == 2;
-                def.owner.is_none()
+                free(def)
                     && (def.file == file || same_package)
                     && (inside || !def.keeps_private())
                     && !by_default
