@@ -181,6 +181,8 @@ fn mentions(grammar: Grammar, raw: &str, name: &str) -> bool {
 pub struct Reads {
     pub read: usize,
     pub unreadable: usize,
+    /// Outside what may be read, as behind a link swapped in since.
+    pub refused: usize,
     /// Edited since the index took their declarations' lines.
     pub moved: usize,
     /// Larger than the read limit, so only their start was read.
@@ -368,6 +370,8 @@ pub(super) struct Sources<'a> {
     root: &'a IndexSourceRoot,
     budget: &'a Budget,
     known: HashMap<i64, Slot>,
+    /// Files there was no time to read.
+    late: Vec<i64>,
     bytes: usize,
     pub reads: Reads,
 }
@@ -407,6 +411,7 @@ impl<'a> Sources<'a> {
             root,
             budget,
             known: HashMap::new(),
+            late: Vec::new(),
             bytes: 0,
             reads: Reads::default(),
         }
@@ -414,6 +419,15 @@ impl<'a> Sources<'a> {
 
     pub fn expired(&self) -> bool {
         self.budget.expired()
+    }
+
+    /// Go on until another clock ends, with what this one left unread too.
+    pub fn go_on(&mut self, budget: &'a Budget) {
+        self.budget = budget;
+        for file in self.late.drain(..) {
+            self.known.remove(&file);
+            self.reads.unread -= 1;
+        }
     }
 
     /// The clock of the trace, for work that looks at it itself.
@@ -508,8 +522,10 @@ impl<'a> Sources<'a> {
                 continue;
             }
             self.known.insert(file, Slot::Unread);
-            if self.known.len() > MAX_FILES || self.bytes >= MAX_BYTES || self.budget.expired() {
+            let late = self.budget.expired();
+            if self.known.len() > MAX_FILES || self.bytes >= MAX_BYTES || late {
                 self.reads.unread += 1;
+                self.late.extend(late.then_some(file));
                 continue;
             }
             let row = self
@@ -539,8 +555,13 @@ impl<'a> Sources<'a> {
                     self.reads.unreadable += 1;
                     continue;
                 }
+                Fetched::Refused => {
+                    self.reads.refused += 1;
+                    continue;
+                }
                 Fetched::OutOfTime => {
                     self.reads.unread += 1;
+                    self.late.push(wanted.id);
                     continue;
                 }
             };
@@ -588,6 +609,7 @@ enum Fetched {
     /// With the names asked about that it does not use.
     Text(Box<Text>, Vec<String>),
     Unreadable,
+    Refused,
     OutOfTime,
 }
 
@@ -669,9 +691,8 @@ fn read_some(
                 let unused = text.look_for(file.names.clone(), used);
                 Fetched::Text(Box::new(text), unused)
             }
-            Ok(GuardedRead::Absent | GuardedRead::Denied | GuardedRead::Refused) | Err(_) => {
-                Fetched::Unreadable
-            }
+            Ok(GuardedRead::Denied | GuardedRead::Refused) => Fetched::Refused,
+            Ok(GuardedRead::Absent) | Err(_) => Fetched::Unreadable,
         };
         out.push((index, fetched));
     }

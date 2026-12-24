@@ -15,6 +15,10 @@
 //! outside the target is no candidate, and when the target names several
 //! defining files each group says which one it reaches.
 //!
+//! Uses of functions and methods are not looked for this way: the call trace
+//! says what each line means ([`super::trace`]), so a method is not credited
+//! with calls of another type's. What it cannot settle is name-only.
+//!
 //! Each page reads at most [`MAX_SCAN_FILES`] files or [`MAX_SCAN_BYTES`]
 //! through [`IndexSourceRoot`] custody and keeps only lines where the name
 //! stands as a whole identifier. Declaration lines are not references.
@@ -25,6 +29,7 @@ use super::{
     profile::{declaring_lines, owner_holders, scan_profile},
     symbol_importers_with_chains,
     target::{file_symbols, resolve_in, tightest_enclosing},
+    trace::{self, Used},
 };
 use crate::index::{
     Result,
@@ -52,9 +57,10 @@ pub const MAX_SCAN_BYTES: u64 = 4 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefAccuracy {
     /// The file defines the target, imports a defining file, or is module
-    /// source in a defining file's directory; it holds the name.
+    /// source in a defining file's directory; it holds the name. For a
+    /// function, scope, import or the receiver's type settles each line.
     ImportedFile,
-    /// The file only holds the name.
+    /// The file only holds the name, or nothing settles whose it is.
     NameOnly,
 }
 
@@ -160,6 +166,37 @@ impl Refs {
             (found.at + 1, 0)
         })
     }
+
+    /// Keep the lines of `groups` the request's page holds, and where the
+    /// next one starts.
+    fn keep_page(&mut self, groups: Vec<RefGroup>, request: &RefsRequest) {
+        let mut room = page_limit(request.limit, DEFAULT_LIMIT, MAX_LIMIT);
+        let start = request.cursor.unwrap_or(0);
+        for mut group in groups.into_iter().skip(start) {
+            if room == 0 {
+                self.next_cursor = Some(group.at);
+                return;
+            }
+            if group.at == start {
+                group.first = request.cursor_lines.min(group.lines.len());
+                group.lines.drain(..group.first);
+            }
+            let over = group.lines.len().saturating_sub(room);
+            group.lines.truncate(room);
+            room -= group.lines.len();
+            if over > 0 {
+                self.omitted_lines = over;
+                self.next_cursor = Some(group.at);
+                self.next_lines = group.first + group.lines.len();
+            }
+            if !group.lines.is_empty() {
+                self.groups.push(group);
+            }
+            if over > 0 {
+                return;
+            }
+        }
+    }
 }
 
 struct Candidate {
@@ -211,6 +248,9 @@ fn refs_with_hook(
         Ok(target) => target,
         Err(answer) => return Ok(answer),
     };
+    if trace::followed(target.symbols()) {
+        return Ok(Answer::Found(traced(&snapshot, root, &target, request)?));
+    }
     let cand = candidates(&snapshot, &target, &budget)?;
     let (name, candidates, walk_stop) = (cand.name, cand.candidates, cand.walk_stop);
     let (profile, expected_qualifiers) = scan_profile(&snapshot, &target)?;
@@ -284,12 +324,83 @@ fn refs_with_hook(
         }
     }
     attach_enclosing(&snapshot, &group_files, &mut out.groups)?;
-    let proven = |group: &RefGroup| group.accuracy == RefAccuracy::ImportedFile;
     if request.cursor.is_none() && !out.groups.iter().any(proven) {
         out.unfollowed = super::unfollowed(target.files());
     }
     out.name = name;
     Ok(Answer::Found(out))
+}
+
+/// Every line that uses the functions of `target`, a page of them.
+fn traced(
+    snapshot: &ReadSnapshot<'_>,
+    root: &IndexSourceRoot,
+    target: &TargetOf,
+    request: &RefsRequest,
+) -> Result<Refs> {
+    // What is not settled by then still gets listed in the time left.
+    let clock = Budget::start(request.deadline * 4 / 5);
+    let last = Budget::start(request.deadline);
+    let (uses, reads) = trace::uses(snapshot, root, target.symbols(), (&clock, &last))?;
+    let several = target.files().len() > 1;
+    let mut groups: Vec<RefGroup> = Vec::new();
+    let kept = |used: &Used| request.kinds.is_empty() || request.kinds.contains(&used.kind);
+    for used in uses.into_iter().filter(kept) {
+        let accuracy = match used.certain {
+            true => RefAccuracy::ImportedFile,
+            false => RefAccuracy::NameOnly,
+        };
+        let only = used.reaches.first().filter(|_| used.reaches.len() == 1);
+        let definition = only.filter(|_| several).map(|path| path.to_string());
+        let line = RefLine {
+            line: used.line,
+            text: used.text,
+            kind: used.kind,
+            enclosing: used.within.map(|(key, name)| EnclosingSymbol { key, name }),
+        };
+        match groups.last_mut().filter(|group| {
+            group.path == *used.path && group.accuracy == accuracy && group.definition == definition
+        }) {
+            Some(group) => group.lines.push(line),
+            None => groups.push(RefGroup {
+                at: groups.len(),
+                path: used.path.to_string(),
+                accuracy,
+                definition,
+                first: 0,
+                lines: vec![line],
+            }),
+        }
+    }
+    let settled = groups.iter().filter(|group| proven(group)).count();
+    let mut out = Refs {
+        name: target
+            .symbols()
+            .first()
+            .map_or(String::new(), |s| s.name.clone()),
+        definitions: target.symbols().to_vec(),
+        definitions_capped: target.capped(),
+        candidates: reads.read + reads.unread + reads.unreadable + reads.refused,
+        imported_candidates: settled,
+        files_read: reads.read,
+        files_refused: reads.refused,
+        files_read_failed: reads.unreadable,
+        files_partly_read: reads.partly,
+        traversal_truncated: reads.unread > 0,
+        deadline_reached: clock.expired(),
+        unfollowed: super::unfollowed(target.files()).filter(|_| settled == 0),
+        ..Refs::default()
+    };
+    out.keep_page(groups, request);
+    if out.deadline_reached && out.groups.is_empty() {
+        // The page asked for was not reached; it is still the next one.
+        (out.next_cursor, out.next_lines) = (request.cursor, request.cursor_lines);
+    }
+    Ok(out)
+}
+
+fn proven(group: &RefGroup) -> bool {
+    group.accuracy == RefAccuracy::ImportedFile
 }
 
 struct ScanContext<'a> {
@@ -692,7 +803,7 @@ mod tests {
     fn importers_are_read_before_name_only_files_under_the_scan_cap() -> TestResult {
         let noise: Vec<(String, String)> = (0..MAX_SCAN_FILES + 5)
             .map(|n| {
-                let text = format!("run();\nexport const n{n} = 1;\n");
+                let text = format!("new Run();\nexport const n{n} = 1;\n");
                 (format!("a/noise{n:02}.js"), text)
             })
             .collect();
@@ -700,15 +811,15 @@ mod tests {
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_str()))
             .collect();
-        files.push(("lib/def.js", "export function run() {}\n"));
+        files.push(("lib/def.js", "export class Run {}\n"));
         files.push((
             "z/user.js",
-            "import { run } from '../lib/def.js';\nrun();\n",
+            "import { Run } from '../lib/def.js';\nnew Run();\n",
         ));
         let repo = Repo::build(&files)?;
-        let request = RefsRequest::new(Target::Symbol("run".into()));
+        let request = RefsRequest::new(Target::Symbol("Run".into()));
         let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
-            return Err("run must resolve".into());
+            return Err("Run must resolve".into());
         };
         assert_eq!(found.candidates, MAX_SCAN_FILES + 7);
         assert_eq!(

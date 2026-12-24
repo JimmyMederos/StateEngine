@@ -55,6 +55,28 @@ pub(super) fn matched(text: &str, at: usize) -> Option<usize> {
     (!ident_byte(byte_before(head, keyword))).then(|| trim_back(text, open))
 }
 
+/// The bytes of the type of the field `name` that an attribute uses at `at`,
+/// as `#[error("{}", name.label())]` does, declared right below it.
+pub(super) fn attributed(text: &str, at: usize, name: &str) -> Option<(usize, usize)> {
+    let mut open = opener(text, at, MAX_PATTERN)?;
+    while byte_at(text, open) == b'(' {
+        open = opener(text, open, MAX_PATTERN)?;
+    }
+    if byte_at(text, open) != b'[' {
+        return None;
+    }
+    while byte_before(text, open) == b'#' {
+        let below = skip_ws(text, close_of(text, open)? + 1);
+        if !text.get(below..)?.starts_with("#[") {
+            let body = below + text.get(below..)?.find(['{', '(', ',', ';'])?;
+            let fields = byte_at(text, body) == b'{';
+            return fields.then(|| held(text, body, Some(name), 0)).flatten();
+        }
+        open = below + 1;
+    }
+    None
+}
+
 /// The bracket open around `at`.
 pub(super) fn opener(text: &str, at: usize, most: usize) -> Option<usize> {
     let bytes = text.as_bytes();

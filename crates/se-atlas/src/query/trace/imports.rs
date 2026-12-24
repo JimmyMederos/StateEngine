@@ -95,7 +95,7 @@ impl Imports {
         match source.grammar {
             Grammar::Rust => out.rust(source, &edges),
             Grammar::Python => out.python(source),
-            grammar if script(grammar) => out.script(&edges),
+            grammar if script(grammar) => out.script(source, &edges),
             Grammar::C | Grammar::Cpp => out.globs.extend(edges.iter().filter_map(|e| e.file)),
             _ => out.packages(&edges),
         }
@@ -239,7 +239,23 @@ impl Imports {
         }
     }
 
-    fn script(&mut self, edges: &[Edge]) {
+    fn script(&mut self, source: &Source, edges: &[Edge]) {
+        for (_, statement) in source.imports() {
+            // `export { name as other };` names the file's own.
+            let list = statement.strip_prefix("export").map(str::trim);
+            let list =
+                list.and_then(|list| list.trim_end_matches(';').trim_end().strip_suffix('}'));
+            let list = list.and_then(|list| list.strip_prefix('{')).unwrap_or("");
+            for item in pieces(list) {
+                if let (name, Some(other)) = renamed(item) {
+                    let known = self.exports.entry(other.to_owned()).or_default();
+                    known.push(Bound::Name {
+                        file: source.id,
+                        name: name.to_owned(),
+                    });
+                }
+            }
+        }
         for edge in edges {
             let spec = ReexportSpec::decode(edge.reexport, edge.names.as_deref());
             let bound = |to: fn(i64) -> Bound| edge.file.map_or(Bound::Outside, to);

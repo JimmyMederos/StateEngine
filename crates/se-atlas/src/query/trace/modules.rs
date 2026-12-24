@@ -31,7 +31,8 @@ pub(super) struct Modules {
     globs: HashMap<i64, Rc<[Glob]>>,
     parents: HashMap<i64, Rc<[i64]>>,
     namespaces: HashMap<(i64, String), Option<i64>>,
-    /// Every library's root file by its crate name.
+    /// Every library's root file by its crate name, empty when no manifest
+    /// tells it.
     libraries: Option<HashMap<String, i64>>,
 }
 
@@ -119,6 +120,17 @@ impl Code<'_> {
                 file,
                 name: name.to_owned(),
             });
+        }
+        if out.is_empty()
+            && let Some(imports) = self.imports_of(file)?
+        {
+            // The index knows libraries named by their manifest alone.
+            let spelled = imports.module(path);
+            let spelled = spelled.or_else(|| imports.module(path.rsplit_once("::")?.0));
+            out.extend(spelled.map(|file| Bound::Name {
+                file,
+                name: name.to_owned(),
+            }));
         }
         if out.is_empty()
             && let Some(head) = segments.first()
@@ -424,9 +436,21 @@ impl Code<'_> {
         }
         let known = match &self.modules.libraries {
             Some(known) => known,
-            None => self.modules.libraries.insert(libraries(self.snapshot)?),
+            None => {
+                let mut found = libraries(self.snapshot)?;
+                if self.defs.file_at("Cargo.toml")?.is_some() {
+                    found.remove("");
+                }
+                self.modules.libraries.insert(found)
+            }
         };
         Ok(known.get(name).copied())
+    }
+
+    /// Whether a word no module answers to may be the name of a crate here.
+    pub(super) fn unnamed_crate(&self) -> bool {
+        let known = self.modules.libraries.as_ref();
+        known.is_some_and(|known| known.contains_key(""))
     }
 }
 

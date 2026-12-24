@@ -6,7 +6,7 @@ use super::{
     bindings::Binding,
     defs::{Def, cut_short, returned, script},
     imports::Bound,
-    patterns::{MAX_ARMS, matched, opener},
+    patterns::{MAX_ARMS, attributed, matched, opener},
     resolve::{Code, last_name, nested},
     site::{Form, How, Site},
     source::Source,
@@ -269,7 +269,9 @@ impl Code<'_> {
             return Ok(Value::Unknown);
         };
         let mut end = trim_back(text, open);
-        if byte_before(text, end) == b'>'
+        // `a >> (b)` shifts.
+        if end == open
+            && byte_before(text, end) == b'>'
             && let Some(start) = generic_start(text, end - 1)
         {
             end = start;
@@ -278,7 +280,9 @@ impl Code<'_> {
             }
         }
         let (name, start) = word_before(text, end);
-        if name.is_empty() || start == end || matches!(name, "return" | "await" | "in" | "match") {
+        let leads = matches!(name, "return" | "await" | "in" | "match")
+            || (name == "of" && end < open && script(source.grammar));
+        if name.is_empty() || start == end || leads {
             // A parenthesised expression, perhaps with a cast in it.
             let inner = text.get(open + 1..close).unwrap_or("");
             if let Some(at) = top_level(inner, " as ") {
@@ -510,6 +514,14 @@ impl Code<'_> {
         }
         if let Some(local) = self.local(source, start, name) {
             return self.bound_value(source, &local.binding, fuel);
+        }
+        if source.grammar == Grammar::Rust
+            && let Some((from, to)) = attributed(text, start, name)
+        {
+            return Ok(Value::Written(Written {
+                text: text.get(from..to).unwrap_or("").to_owned(),
+                file: source.id,
+            }));
         }
         self.imported_value(source, start, name)
     }

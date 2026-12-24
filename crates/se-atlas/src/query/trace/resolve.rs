@@ -12,6 +12,7 @@ use super::{
     imports::{Bound, Imports},
     locals::Local,
     modules::Modules,
+    role::inside_test,
     site::{Form, How, Site, qualifiers},
     source::{Source, Sources, runs},
     types::Receiver,
@@ -26,7 +27,7 @@ use crate::index::{
 use crate::query::dir_of;
 use crate::search::Budget;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
 };
 
@@ -49,6 +50,8 @@ pub(super) struct Reached {
     /// Nothing here but this one has the name, which proves nothing about a
     /// receiver whose type is unknown.
     pub sole: bool,
+    /// A bare name nothing in its file or imports explains.
+    pub unknown: bool,
 }
 
 impl Reached {
@@ -138,7 +141,9 @@ pub(super) struct Code<'a> {
     pub(super) overridden: HashMap<i64, Rc<[i64]>>,
     /// Files that hold a name followed, but no outline: minified, or past
     /// what is parsed.
-    pub unparsed: BTreeSet<Rc<str>>,
+    pub unparsed: BTreeMap<Rc<str>, i64>,
+    /// Names passed on through more files than are followed.
+    pub cut: bool,
     /// The first file followed whose language's imports are not understood.
     pub unfollowed: Option<String>,
 }
@@ -167,7 +172,8 @@ impl<'a> Code<'a> {
             doubt: false,
             implementers: HashMap::new(),
             overridden: HashMap::new(),
-            unparsed: BTreeSet::new(),
+            unparsed: BTreeMap::new(),
+            cut: false,
             unfollowed: None,
         }
     }
@@ -269,12 +275,14 @@ impl<'a> Code<'a> {
             let macros = named.iter().filter(|def| def.kind == SymbolKind::Macro);
             return Ok(self.nearest(&source.path, macros.cloned().collect()));
         }
-        if site.how == How::Value && self.is_bound_at(source, site.at, name) {
+        if site.how.is_value() && self.is_bound_at(source, site.at, name) {
             return Ok(Reached::none());
         }
+        let line = source.line_of(site.at);
         let here: Vec<Rc<Def>> = named
             .iter()
             .filter(|def| def.file == source.id && def.owner.is_none())
+            .filter(|def| !inside_test(source, def, line))
             .cloned()
             .collect();
         let local = self.local(source, site.at, name);
@@ -284,7 +292,7 @@ impl<'a> Code<'a> {
             return Ok(Reached::settled(found));
         }
         // A Java variable is never what a call names.
-        let apart = source.grammar == Grammar::Java && site.how != How::Value;
+        let apart = source.grammar == Grammar::Java && !site.how.is_value();
         if local.is_some() && !apart {
             return Ok(Reached::none());
         }
@@ -326,7 +334,10 @@ impl<'a> Code<'a> {
             source.grammar,
             Grammar::Rust | Grammar::TypeScript | Grammar::JavaScript | Grammar::Python
         ) {
-            return Reached::none();
+            return Reached {
+                unknown: true,
+                ..Reached::none()
+            };
         }
         let free: Vec<Rc<Def>> = named
             .iter()
@@ -423,7 +434,10 @@ impl<'a> Code<'a> {
             })
             .cloned()
             .collect();
-        Ok(self.nearest(&source.path, matching))
+        Ok(Reached {
+            unknown: matching.is_empty() && (path[0] == "crate" || self.unnamed_crate()),
+            ..self.nearest(&source.path, matching)
+        })
     }
 
     /// `Type::name(..)`, the type possibly renamed by an import or inside a
@@ -530,7 +544,7 @@ fn fits(def: &Def, site: &Site) -> bool {
         How::Macro => def.kind == SymbolKind::Macro,
         How::New => matches!(def.kind, SymbolKind::Class | SymbolKind::Struct),
         How::Render => def.callable(),
-        How::Value => def.function() && def.kind != SymbolKind::Macro,
+        How::Value | How::Named => def.function() && def.kind != SymbolKind::Macro,
     }
 }
 

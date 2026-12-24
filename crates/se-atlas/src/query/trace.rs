@@ -30,12 +30,14 @@ mod source;
 mod spans;
 mod text;
 mod types;
+mod uses;
 mod walk;
 mod written;
 
 pub use calls::{Link, Unclear};
 pub use role::Role;
 pub use source::Reads;
+pub(crate) use uses::{Used, followed, uses};
 
 use super::{
     Answer, SymbolRef, Target, TargetOf,
@@ -238,7 +240,7 @@ pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) ->
     out.unparsed = graph
         .code
         .unparsed
-        .iter()
+        .keys()
         .map(|path| path.to_string())
         .collect();
     out.unfollowed = graph.code.unfollowed.take();

@@ -37,6 +37,15 @@ pub(super) enum How {
     Render,
     /// The name itself, given to something that may call it.
     Value,
+    /// The function itself, compared, inspected or read like a property.
+    Named,
+}
+
+impl How {
+    /// Whether it is the function that is meant, not a call of it.
+    pub fn is_value(self) -> bool {
+        matches!(self, Self::Value | Self::Named)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +97,10 @@ const DECLARES: &str = "fn def func fun function class struct enum trait interfa
 /// Words an expression can follow.
 const BEFORE_VALUE: &str = "return yield await in and or not else match case move ref default from \
     throw raise new print";
+/// Words of an expression around a function's name that is not called.
+const BEFORE_NAME: &str = "if elif while until when return typeof keyof is in and or not as assert \
+    del delete void await";
+const AFTER_NAME: &str = "if else is in and or as not for instanceof satisfies";
 
 fn listed(list: &str, word: &str) -> bool {
     !word.is_empty() && list.split_ascii_whitespace().any(|known| known == word)
@@ -166,7 +179,7 @@ pub(super) fn uses_in<'s>(
 
 /// Whether the name at `at..end` is used there, not declared.
 pub(super) fn is_use(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
-    judge(grammar, text, at, end).is_some()
+    judge(grammar, text, at, end).is_some_and(|site| site.how != How::Named)
 }
 
 /// After `.` or `::` even a keyword is a plain name.
@@ -188,12 +201,8 @@ fn judge(grammar: Grammar, text: &str, at: usize, end: usize) -> Option<Site> {
         return site(How::Render);
     }
     if grammar == Grammar::Shell {
-        return (form == Form::Bare && commands(text, at)).then_some(Site {
-            at,
-            end,
-            form,
-            how: How::Call { arguments: None },
-        });
+        let call = How::Call { arguments: None };
+        return commands(text, at, end).then_some(call).and_then(site);
     }
     if grammar == Grammar::Rust && byte_at(text, end) == b'!' {
         let open = skip_ws(text, end + 1);
@@ -217,11 +226,14 @@ fn judge(grammar: Grammar, text: &str, at: usize, end: usize) -> Option<Site> {
             .map(|list| pieces(list).len());
         return site(How::Call { arguments });
     }
-    handed_on(grammar, text, at, end).then_some(Site {
+    if handed_on(grammar, text, at, end) {
+        return site(How::Value);
+    }
+    mentioned(grammar, text, at, end).then_some(Site {
         at,
         end,
         form,
-        how: How::Value,
+        how: How::Named,
     })
 }
 
@@ -260,16 +272,23 @@ fn renders(text: &str, at: usize, end: usize) -> bool {
 }
 
 /// A shell word where a command is expected.
-fn commands(text: &str, at: usize) -> bool {
+fn commands(text: &str, at: usize, end: usize) -> bool {
+    const LEADS: &str = "then do else elif if while until time exec command eval trap";
     let line = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
-    let before = text[line..at].trim_end();
-    let (word, _) = word_before(before, before.len());
-    before.is_empty()
-        || before.ends_with(['|', '&', ';', '(', '`', '{', '!'])
-        || matches!(
-            word,
-            "then" | "do" | "else" | "if" | "while" | "until" | "elif"
-        )
+    // `log::name` is one word, and so is `re-name`.
+    let scope = |c: char| c.is_alphanumeric() || "_-:.".contains(c);
+    let before = text[line..at]
+        .trim_end_matches("::")
+        .trim_end_matches(scope);
+    let whole = text[line..at].ends_with("::") || before.len() == at - line;
+    let before = before.trim_end();
+    let word = before.rsplit(char::is_whitespace).next().unwrap_or("");
+    let expected = before.is_empty()
+        || before.ends_with(['|', '&', ';', '(', ')', '`', '{', '!'])
+        || listed(LEADS, word)
+        // `LANG=C name`.
+        || word.contains('=') && !word.ends_with('=');
+    whole && expected && !matches!(byte_at(text, end), b'-' | b'=')
 }
 
 /// Where the argument list of a call to the name ending at `end` opens.
@@ -397,6 +416,28 @@ fn handed_on(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
     led && ends
 }
 
+/// Whether an expression names the function in some other way, as in
+/// `a == run` or `typeof run`. A name beside another is being declared.
+fn mentioned(grammar: Grammar, text: &str, at: usize, end: usize) -> bool {
+    let (word, _) = word_before(text, at);
+    let next = skip_ws(text, end);
+    let ahead = text.get(next..).unwrap_or("");
+    let after = ahead.get(..word_end(ahead, 0)).unwrap_or("");
+    let beside = |word: &str, known: &str| !word.is_empty() && !listed(known, word);
+    let declared = [":", "?:", "!:"].iter().any(|mark| ahead.starts_with(mark))
+        || (ahead.starts_with('=') && !ahead.starts_with("=="));
+    let last = byte_before(text, trim_back(text, at));
+    let other = match grammar {
+        Grammar::Rust => field(text, at) || shorthand(text, at) || last == b'\'',
+        Grammar::Python => false,
+        // `<name />` is no use of a function that is not a component.
+        Grammar::TypeScript | Grammar::JavaScript => byte_before(text, at) == b'<',
+        // `int *run`, `List<T> run`.
+        _ => matches!(last, b'*' | b'&' | b'>' | b']'),
+    };
+    !declared && !other && !beside(word, BEFORE_NAME) && !beside(after, AFTER_NAME)
+}
+
 /// `value.name` in Rust reads a field: a method is only named by its path.
 fn field(text: &str, at: usize) -> bool {
     let head = text.get(..trim_back(text, at)).unwrap_or("");
@@ -491,7 +532,19 @@ mod tests {
             ("a.rs", "items.map(Self::run)", Some(How::Value)),
             ("a.rs", "fn run(a: u8) {}", None),
             ("a.rs", "let run = 1;", None),
-            ("a.rs", "a != run", None),
+            ("a.rs", "a != run", Some(How::Named)),
+            ("a.rs", "a.run != b", None),
+            ("a.rs", "S { run: 1 }", None),
+            ("a.ts", "typeof run", Some(How::Named)),
+            ("a.go", "type S struct { run string }", None),
+            (
+                "a.sh",
+                "[ -f x ] && run now",
+                Some(How::Call { arguments: None }),
+            ),
+            ("a.sh", "log::run now", Some(How::Call { arguments: None })),
+            ("a.sh", "echo run", None),
+            ("a.sh", "re-run now", None),
             ("a.ts", "run<T>(a)", call(1)),
             ("a.ts", "run?.(a)", call(1)),
             ("a.ts", "return <run />", None),

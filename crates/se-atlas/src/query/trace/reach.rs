@@ -141,9 +141,12 @@ impl Code<'_> {
             let named = self.defs.named(name)?;
             let declared = named.iter().filter(|def| {
                 let same_package = grammar == Grammar::Go && dir_of(&def.path) == dir_of(&path);
+                // `export default function name` offers no `name`.
+                let by_default = super::defs::script(grammar) && def.exported == 2;
                 def.owner.is_none()
                     && (def.file == file || same_package)
                     && (inside || !def.keeps_private())
+                    && !by_default
             });
             declared.cloned().collect()
         };
@@ -156,6 +159,7 @@ impl Code<'_> {
             return Ok(if outer.is_empty() { own } else { outer });
         }
         if left == 0 {
+            self.cut = true;
             return Ok(Vec::new());
         }
         let Some(imports) = self.imports_of(file)? else {

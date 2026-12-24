@@ -45,13 +45,8 @@ impl Code<'_> {
         let source = self.sources.get(def.file)?;
         let written = source.as_deref().map(|source| attributes(source, def));
         let written = written.unwrap_or_default();
-        let test_mark = written.iter().any(|mark| {
-            let name = mark.split(['(', '[']).next().unwrap_or(mark);
-            name.split(['.', ':'])
-                .any(|part| matches!(part, "test" | "rstest" | "Test" | "test_case"))
-        });
         let in_tests = matches!(def.scope.as_deref(), Some("tests" | "test"));
-        if def.in_test_file || test_mark || in_tests || def.kind == SymbolKind::Test {
+        if def.in_test_file || in_tests || marked_test(def, &written) {
             return Ok(Some(Role::Test));
         }
         if def.name == "main" && def.owner.is_none() && def.scope.is_none() {
@@ -94,6 +89,22 @@ impl Code<'_> {
             .any(|def| def.kind == SymbolKind::Interface);
         Ok((!known).then(|| name.to_owned()))
     }
+}
+
+/// Whether a test runner calls `def` for what is written above it.
+fn marked_test(def: &Def, written: &[String]) -> bool {
+    let marks = written.iter().any(|mark| {
+        let name = mark.split(['(', '[']).next().unwrap_or(mark);
+        let mut parts = name.split(['.', ':']);
+        parts.any(|part| matches!(part, "test" | "rstest" | "Test" | "test_case"))
+    });
+    marks || def.kind == SymbolKind::Test
+}
+
+/// Whether `line` stands in the test `def`. One is often named after what it
+/// calls, and none calls itself.
+pub(super) fn inside_test(source: &Source, def: &Def, line: u32) -> bool {
+    (def.line..=def.end_line).contains(&line) && marked_test(def, &attributes(source, def))
 }
 
 /// The attributes or decorators right above a declaration, brackets and

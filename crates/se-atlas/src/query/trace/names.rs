@@ -10,6 +10,7 @@ use crate::index::{
     Result,
     extract::{Grammar, reexport::ReexportSpec},
 };
+use std::collections::HashSet;
 
 /// A name `file` gives a function another name for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,12 +31,7 @@ pub(super) fn renames(
 ) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     for (at, _) in statement.match_indices(name) {
-        let end = at + name.len();
-        let other = statement
-            .get(end..)
-            .and_then(|rest| rest.strip_prefix(" as "))
-            .and_then(|rest| rest.get(..word_end(rest, 0)))
-            .unwrap_or("");
+        let other = renamed_to(statement, at + name.len());
         let plain = other.is_empty() || other == "_" || other == name;
         if plain || ident_byte(byte_before(statement, at)) {
             continue;
@@ -50,6 +46,17 @@ pub(super) fn renames(
     out
 }
 
+/// The name after `as` at `end`, where the one it replaces ends; or empty.
+pub(super) fn renamed_to(statement: &str, end: usize) -> &str {
+    let rest = statement.get(end..).unwrap_or("").trim_start();
+    let to = rest.strip_prefix("as").unwrap_or("");
+    let name = to.trim_start();
+    match name.len() < to.len() {
+        true => name.get(..word_end(name, 0)).unwrap_or(""),
+        false => "",
+    }
+}
+
 impl Code<'_> {
     /// What the files importing the default export of `def`'s file call it.
     pub(super) fn default_names(&mut self, def: &Def) -> Result<Vec<Alias>> {
@@ -59,31 +66,47 @@ impl Code<'_> {
         let mut select = self.snapshot.connection().prepare_cached(
             "SELECT file, reexport, reexport_names FROM imp WHERE target_file=?1",
         )?;
-        let rows = select.query_map([def.file], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, bool>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?;
         let mut out = Vec::new();
-        for row in rows {
-            let (file, reexport, names) = row?;
-            let spec = ReexportSpec::decode(reexport, names.as_deref());
-            let default = |(name, _): &&(String, String)| name == "default";
-            let locals = spec.import_aliases.iter().filter(default);
-            let imported = spec.import_defaults.iter().chain(locals.map(|(_, to)| to));
-            out.extend(imported.map(|name| Alias {
-                name: name.clone(),
-                file,
-                passed_on: false,
-            }));
-            let passed = spec.bindings.iter().filter(default).map(|(_, to)| to);
-            out.extend(passed.filter(|to| *to != "default").map(|name| Alias {
-                name: name.clone(),
-                file,
-                passed_on: true,
-            }));
+        // Files that offer it as theirs, or in a namespace of theirs.
+        let mut open = vec![(def.file, false)];
+        let mut seen = HashSet::from([(def.file, false)]);
+        while let Some((home, inside)) = open.pop().filter(|_| !self.sources.expired()) {
+            let rows = select.query_map([home], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut next = Vec::new();
+            for row in rows {
+                let (file, reexport, names) = row?;
+                let spec = ReexportSpec::decode(reexport, names.as_deref());
+                let default = |(name, _): &&(String, String)| name == "default";
+                let locals = spec.import_aliases.iter().filter(default);
+                let imported = spec.import_defaults.iter().chain(locals.map(|(_, to)| to));
+                let mut add = |name: &str, passed_on| {
+                    let name = name.to_owned();
+                    out.push(Alias {
+                        name,
+                        file,
+                        passed_on,
+                    });
+                };
+                imported.for_each(|name| add(name, false));
+                // `module.default(..)`.
+                if inside || !spec.import_namespaces.is_empty() || spec.dynamic_default {
+                    add("default", false);
+                }
+                for (_, to) in spec.bindings.iter().filter(default) {
+                    match to.as_str() {
+                        "default" => next.push((file, false)),
+                        to => add(to, true),
+                    }
+                }
+                next.extend((!spec.namespaces.is_empty()).then_some((file, true)));
+            }
+            open.extend(next.into_iter().filter(|home| seen.insert(*home)));
         }
         out.retain(|alias| alias.name != def.name);
         Ok(out)
