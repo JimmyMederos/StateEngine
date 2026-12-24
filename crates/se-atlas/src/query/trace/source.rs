@@ -16,22 +16,17 @@ use crate::index::{
     extract::{Grammar, SymbolKind, display_name, find_word, lex},
     store::ReadSnapshot,
 };
-use crate::search::Budget;
-use std::{
-    cell::OnceCell,
-    collections::HashMap,
-    rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
-    thread::ScopedJoinHandle,
-};
+use crate::{query::threads::in_order, search::Budget};
+use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 /// Files one trace reads at most.
 pub(super) const MAX_FILES: usize = 4_000;
 /// Source bytes one trace reads at most.
 const MAX_BYTES: usize = 96 << 20;
 const MAX_READERS: usize = 8;
-/// Fewer files than this are read without another thread.
-const FILES_PER_READER: usize = 4;
+/// Parts of the work for each thread, and the fewest files one is worth.
+const PARTS: usize = 4;
+const PART: usize = 4;
 
 /// One declaration of a read file, as the index holds it.
 #[derive(Clone, Debug)]
@@ -613,75 +608,43 @@ enum Fetched {
     OutOfTime,
 }
 
-/// Read `wanted` in order, on up to [`MAX_READERS`] threads.
+/// Read `wanted` in order, a few files at a time on a few threads. Those of a
+/// thread that died count as unreadable: the trace then says it is not the
+/// whole truth.
 fn read_all(
     root: &IndexSourceRoot,
     wanted: &[Wanted],
     used: &Used<'_>,
     budget: &Budget,
 ) -> Vec<Fetched> {
-    let readers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(MAX_READERS)
-        .min(wanted.len().div_ceil(FILES_PER_READER));
-    let next = &AtomicUsize::new(0);
-    if readers <= 1 {
-        return in_order(
-            wanted.len(),
-            vec![read_some(root, wanted, used, budget, next)],
-        );
-    }
-    let parts = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..readers)
-            .map(|_| scope.spawn(move || read_some(root, wanted, used, budget, next)))
-            .collect();
-        joined(handles)
+    let share = wanted.len().div_ceil(MAX_READERS * PARTS).max(PART);
+    let parts: Vec<&[Wanted]> = wanted.chunks(share).collect();
+    let read = in_order(&parts, MAX_READERS, 1, |part| {
+        read_some(root, part, used, budget)
     });
-    in_order(wanted.len(), parts)
+    let lost = |part: &[Wanted]| part.iter().map(|_| Fetched::Unreadable).collect();
+    let read = parts.iter().zip(read);
+    read.flat_map(|(part, read)| read.unwrap_or_else(|| lost(part)))
+        .collect()
 }
 
-/// What each reader brought back. One that ended early leaves the files it
-/// had taken without an answer, which [`in_order`] counts as unreadable: the
-/// trace then says it is not the whole truth.
-fn joined<T>(readers: Vec<ScopedJoinHandle<'_, Vec<T>>>) -> Vec<Vec<T>> {
-    let ended = readers.into_iter().map(ScopedJoinHandle::join);
-    ended.filter_map(std::result::Result::ok).collect()
-}
-
-/// Every wanted file's own place. One no reader answered for was not read.
-fn in_order(count: usize, parts: Vec<Vec<(usize, Fetched)>>) -> Vec<Fetched> {
-    let mut out: Vec<Fetched> = (0..count).map(|_| Fetched::Unreadable).collect();
-    for (index, fetched) in parts.into_iter().flatten() {
-        if let Some(slot) = out.get_mut(index) {
-            *slot = fetched;
-        }
-    }
-    out
-}
-
-/// Take files off the shared list until it or the deadline ends. A read whose
-/// folders changed under it is not trusted, so its files count as unreadable.
+/// A read whose folders changed under it is not trusted, so all its files
+/// count as unreadable.
 fn read_some(
     root: &IndexSourceRoot,
     wanted: &[Wanted],
     used: &Used<'_>,
     budget: &Budget,
-    next: &AtomicUsize,
-) -> Vec<(usize, Fetched)> {
-    let mut out = Vec::new();
+) -> Vec<Fetched> {
+    let lost = || wanted.iter().map(|_| Fetched::Unreadable).collect();
     let Ok(mut reads) = root.begin_reads() else {
-        return out;
+        return lost();
     };
-    loop {
-        let index = next.fetch_add(1, Ordering::Relaxed);
-        let Some(file) = wanted.get(index) else {
-            break;
-        };
+    let mut read = |file: &Wanted| {
         if budget.expired() {
-            out.push((index, Fetched::OutOfTime));
-            continue;
+            return Fetched::OutOfTime;
         }
-        let fetched = match reads.read(&file.path) {
+        match reads.read(&file.path) {
             Ok(GuardedRead::Source(source)) => {
                 let moved = file.hash.as_deref() != Some(blake3::hash(&source.bytes).as_bytes());
                 let raw = decode::text(&source.bytes).unwrap_or_default();
@@ -693,36 +656,18 @@ fn read_some(
             }
             Ok(GuardedRead::Denied | GuardedRead::Refused) => Fetched::Refused,
             Ok(GuardedRead::Absent) | Err(_) => Fetched::Unreadable,
-        };
-        out.push((index, fetched));
-    }
-    if reads.finish().is_err() {
-        for (_, fetched) in &mut out {
-            *fetched = Fetched::Unreadable;
         }
+    };
+    let found = wanted.iter().map(&mut read).collect();
+    match reads.finish() {
+        Ok(_) => found,
+        Err(_) => lost(),
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_reader_that_died_leaves_its_files_unread() {
-        let read = |at: usize| (at, Fetched::OutOfTime);
-        let parts = std::thread::scope(|scope| {
-            joined(vec![
-                scope.spawn(|| vec![read(0), read(2)]),
-                scope.spawn(|| panic!("a file no reader survives")),
-            ])
-        });
-        let found = in_order(3, parts);
-        assert!(matches!(
-            found.as_slice(),
-            [Fetched::OutOfTime, Fetched::Unreadable, Fetched::OutOfTime]
-        ));
-    }
 
     #[test]
     fn import_statements_are_found_whole_and_calls_after_them_are_not() {
