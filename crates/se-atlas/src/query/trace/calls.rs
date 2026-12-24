@@ -201,7 +201,7 @@ impl Code<'_> {
             let entry = sought.entry(name.clone()).or_default();
             entry.targets.insert(id);
             entry.free |= def.owner.is_none();
-            entry.members |= def.owner.is_some() || self.in_object(&def)?;
+            entry.members |= def.member() || self.in_object(&def)?;
             entry.files.extend(holders.iter());
             for up in above.iter() {
                 entry.above.entry(*up).or_default().push(id);

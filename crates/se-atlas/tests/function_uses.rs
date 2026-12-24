@@ -354,6 +354,18 @@ const VALUES: &[Case] = &[
         ],
     ),
     (
+        "rust-macro-methods",
+        "src/lib.rs::shown",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            (
+                "src/lib.rs",
+                "macro_rules! row {\n    ($name:ident) => {\n        pub struct $name;\n        impl $name {\n            pub fn shown(&self) {}\n        }\n    };\n}\nrow!(Line);\nfn run(line: &Line) {\n    line.shown();\n}\n",
+            ),
+        ],
+        &["?src/lib.rs:11"],
+    ),
+    (
         "kotlin-values",
         "twice",
         &[

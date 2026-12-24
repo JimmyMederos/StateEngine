@@ -136,6 +136,14 @@ impl Def {
         cut_short(&self.sig) && find_word(&self.sig, &self.name).is_none()
     }
 
+    /// Whether a value can call it: it has an owner, or takes `self` where a
+    /// macro has yet to name the owner.
+    pub fn member(&self) -> bool {
+        let taken = |list: &str| list.split(',').next().is_some_and(takes_self);
+        self.owner.is_some()
+            || (self.grammar == Grammar::Rust && self.parameters().is_some_and(taken))
+    }
+
     /// Whether a Rust method takes no `self`, so only a path can call it.
     pub fn associated(&self) -> bool {
         self.grammar == Grammar::Rust
