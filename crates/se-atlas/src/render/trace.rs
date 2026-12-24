@@ -81,7 +81,7 @@ fn so_far(coverage: &Coverage, value: &Trace) -> &'static str {
         " so far: the latest edits are not indexed yet"
     } else if value.unparsed.is_some() {
         " so far: not every file that holds the name is understood"
-    } else if value.unclear_uses > 0 || coverage.untied_lines.is_some() {
+    } else if value.unclear_uses > 0 {
         " for certain"
     } else {
         ""
@@ -112,6 +112,13 @@ struct Branch<'a> {
 impl<'a> Shown<'a> {
     fn place(&self, at: u32) -> Option<&'a TracePlace> {
         self.value.places.get(at as usize)
+    }
+
+    fn caveat(&self) -> Caveat<'a> {
+        Caveat {
+            read: self.value.own_read != Some(false),
+            coverage: self.coverage,
+        }
     }
 
     fn is_test(&self, at: u32) -> bool {
@@ -184,6 +191,11 @@ impl<'a> Shown<'a> {
             let near = |call: &TraceCall| if callers { call.to } else { call.from };
             if place.unfollowed || self.value.calls.iter().any(|call| near(call) == at) {
                 format!("{what} found but cut to fit")
+            } else if known
+                && callers
+                && let Some(said) = self.caveat().said()
+            {
+                format!("no certain callers; {said}")
             } else if known {
                 format!("no {what} found{}", self.so_far)
             } else {
@@ -479,8 +491,11 @@ impl<'a> Shown<'a> {
             let further = read && left && !self.calls.is_empty();
             let further = further.then_some("callers further up may be missing");
             let unsure = unsure.then_some("? = maybe");
-            let further: Vec<&str> = unsure.into_iter().chain(further).collect();
-            out.push_str(&Caveat { read, coverage }.line(&further));
+            let further = unsure.into_iter().chain(further).map(str::to_owned);
+            let caveat = self.caveat();
+            let said = caveat.said().filter(|_| !self.calls.is_empty());
+            let further: Vec<String> = said.into_iter().chain(further).collect();
+            out.push_str(&caveat.line(&further));
         } else if value.unclear_uses > 0 {
             let _ = match value.unclear_uses {
                 1 => writeln!(out, "left out: 1 place says the name, not tied to it"),

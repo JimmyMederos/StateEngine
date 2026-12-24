@@ -1,7 +1,7 @@
 //! Who uses an inspect target: its callers' lines, then the tests that name
 //! it, then the tests that only reach it, and one count for everything
 //! further off. A file listed by its lines is never listed again by name.
-use super::pages::{available, covered, maybe, record, row, whole};
+use super::pages::{MAYBE, available, covered, record, row, whole};
 use super::reach::{NEAR, Tests, hops};
 use super::rows::{Limits, Row, count, list};
 use super::*;
@@ -27,6 +27,12 @@ const LOOSE_USES: Limits = Limits {
     per_file: 2,
     room: 512,
     places: 300,
+};
+/// The nearest of all lines that say the name, where none is a certain use.
+const OTHER_LINES: Limits = Limits {
+    rows: 8,
+    per_file: 4,
+    ..TEST_USES
 };
 /// Files listed by name alone in one block.
 const FILES: usize = 8;
@@ -86,18 +92,15 @@ pub(super) fn uses(parts: &Uses<'_>, surface: Surface, shrink: u32) -> (String, 
     lines.tests(&mut out, parts.impact, impact, &seen, shrink);
     if let Some(caveat) = caveat.filter(|_| !unfollowed(&parts.refs.index)) {
         let more = found.is_some_and(|found| found.next().is_some());
-        if !lines.loose.is_empty() {
-            let told = lines.unread.is_some();
-            out.push_str(&maybe(&caveat, lines.loose.len(), more, !told));
+        if !lines.loose.is_empty() && !lines.code.is_empty() {
+            out.push_str(MAYBE);
             // Once all that can hold a use was read, the nearest will do.
             let near = lines.loose.get(..LOOSE_USES.rows).filter(|_| seen_all);
             let near = near.unwrap_or(&lines.loose);
             let listed = list(&mut out, near, LOOSE_USES.shrunk(shrink));
-            if more || lines.loose.len() > listed.total() {
-                let ask = section(InspectSection::Refs, surface);
-                out.push_str(&format!("  the rest: {ask}\n"));
-            }
-        } else if lines.unread.is_none() || caveat.coverage.untied_lines.is_some() {
+            lines.rest(&mut out, listed.total(), more, surface);
+        }
+        if lines.unread.is_none() {
             out.push_str(&caveat.line(&[]));
         }
     }
@@ -115,8 +118,8 @@ struct Lines<'a> {
     tests: Vec<Row<'a>>,
     /// Same name, nothing more.
     loose: Vec<Row<'a>>,
-    /// How many of those are outside tests.
-    unsettled: usize,
+    /// How many lines say the name.
+    said: Option<String>,
     /// The file and line of each import that only brings the name in.
     imports: BTreeMap<&'a str, u32>,
     /// Every line that uses the target was read, so a file without one
@@ -144,6 +147,7 @@ impl<'a> Lines<'a> {
         let caveat = Caveat::new(whole(found), &parts.refs.index.coverage);
         let mut out = Self {
             all: caveat.sees_all(),
+            said: caveat.said(),
             ..Self::default()
         };
         for hit in found.items() {
@@ -152,7 +156,6 @@ impl<'a> Lines<'a> {
             };
             let row = row(site);
             if site.accuracy == Accuracy::NameOnly {
-                out.unsettled += usize::from(!is_test(site));
                 out.loose.push(row);
             } else if site.kind == ReferenceKind::Import && !parts.file {
                 let line = row.line.unwrap_or_default();
@@ -187,7 +190,7 @@ impl<'a> Lines<'a> {
         }
         // What is certain comes first, so it is all listed once more is.
         out.all &= found.next().is_none() || !out.loose.is_empty();
-        let headline = out.code.is_empty() && out.unsettled == 0;
+        let headline = out.code.is_empty() && out.said.is_none();
         out.unread = caveat.reach().filter(|_| headline);
         out
     }
@@ -204,23 +207,29 @@ impl<'a> Lines<'a> {
         };
         let more = found.next().is_some() && self.loose.is_empty();
         if self.code.is_empty() {
-            let place = if self.tests.is_empty() && (self.unsettled > 0 || self.loose.is_empty()) {
-                ""
-            } else {
-                " outside tests"
+            let place = match self.tests.is_empty() {
+                true => "",
+                false => " outside tests",
             };
-            out.push_str(&match (&self.unread, more) {
-                _ if self.unsettled > 0 => format!("# no certain uses{place}\n"),
-                (Some(unread), _) => format!("# cannot tell who uses it{place}: {unread}\n"),
-                (None, true) => {
+            out.push_str(&match (&self.said, &self.unread, more) {
+                (Some(said), ..) => format!("# no certain uses{place}; {said}\n"),
+                (None, Some(unread), _) => {
+                    format!("# cannot tell who uses it{place}: {unread}\n")
+                }
+                (None, None, true) => {
                     format!("# cannot tell who uses it{place}: not every use was listed\n")
                 }
-                (None, false) => format!("# no uses found{place}\n"),
+                (None, None, false) => format!("# no uses found{place}\n"),
             });
+            let listed = list(out, &self.loose, OTHER_LINES.shrunk(shrink));
+            let more = found.next().is_some() && !self.loose.is_empty();
+            self.rest(out, listed.total(), more, surface);
             return;
         }
         let total = count(self.code.len() as u64, files(&self.code), more);
-        out.push_str(&format!("# used by {total}\n"));
+        let said = self.said.as_ref();
+        let said = said.map_or(String::new(), |said| format!(" ({said})"));
+        out.push_str(&format!("# used by {total}{said}\n"));
         let listed = list(out, &self.code, USES.shrunk(shrink));
         let rest = self.code.len() - listed.total();
         if rest > 0 || more {
@@ -231,6 +240,14 @@ impl<'a> Lines<'a> {
                 (_, false) => format!("+{rest} more lines"),
             };
             out.push_str(&format!("  {floor}: {ask}\n"));
+        }
+    }
+
+    /// How to see the lines that only say the name past the `listed` ones.
+    fn rest(&self, out: &mut String, listed: usize, more: bool, surface: Surface) {
+        if more || self.loose.len() > listed {
+            let ask = section(InspectSection::Refs, surface);
+            out.push_str(&format!("  the rest: {ask}\n"));
         }
     }
 

@@ -66,6 +66,7 @@ impl Tokens {
         match need {
             Need::Any => usize::MAX,
             Need::Piece(piece) => self.of(piece).len(),
+            Need::Token(_) => 1,
             Need::All(parts) => parts.iter().map(|p| self.cost(p)).min().unwrap_or(0),
             Need::OneOf(parts) => parts
                 .iter()
@@ -90,6 +91,10 @@ impl<'s, 'r> Files<'s, 'r> {
         match need {
             Need::Any => Ok(None),
             Need::Piece(piece) => self.piece(piece),
+            Need::Token(token) => Ok(Some(match self.snapshot.token_id(token)? {
+                Some(id) => self.snapshot.read_postings(id)?,
+                None => Vec::new(),
+            })),
             Need::OneOf(parts) => {
                 let mut any: Vec<(i64, u32)> = Vec::new();
                 for part in parts {

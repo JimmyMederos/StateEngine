@@ -25,6 +25,7 @@ mod patterns;
 mod reach;
 mod resolve;
 mod role;
+mod said;
 mod site;
 mod source;
 mod spans;
@@ -35,10 +36,11 @@ mod uses;
 mod walk;
 mod written;
 
-pub(crate) use calls::MANY;
+pub use said::SaidLines;
+pub(crate) use said::Told as Certain;
 pub(crate) use site::commands;
 pub use source::Reads;
-pub(crate) use uses::{Used, followed, said, uses};
+pub(crate) use uses::{Used, Uses, by_name, followed, uses};
 
 use super::{
     Answer, SymbolRef, Target, TargetOf,
@@ -59,11 +61,7 @@ use se_types::code::{
     ReferenceKind, RelativePath, Trace as Told, TraceCall, TraceEnd, TraceGap, TraceLooked,
     TracePlace, TraceRole, TraceUnparsed, TraceWays,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-    time::Duration,
-};
+use std::{collections::HashMap, rc::Rc, time::Duration};
 use walk::{Graph, Reach, Way};
 
 /// Callers or calls listed to this many hops unless asked otherwise.
@@ -97,6 +95,8 @@ pub struct Trace {
     pub capped: bool,
     pub deadline_reached: bool,
     pub own: OwnCalls,
+    /// The lines that say the names asked who calls them.
+    pub said: SaidLines,
 }
 
 /// What `refs` tells too when asked who calls one function.
@@ -106,8 +106,6 @@ pub struct OwnCalls {
     pub read: bool,
     /// Its type, once every file naming that was read.
     pub type_read: Option<(String, u64)>,
-    /// Lines that say its name with nothing that settles whether they use it.
-    pub loose: usize,
 }
 
 /// Which end of the question a refusal is about.
@@ -143,11 +141,10 @@ pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) ->
     let budget = Budget::start(request.deadline);
     // The callers of one function are what `refs` finds, in the same time.
     let clock = Budget::start(request.deadline * 4 / 9);
-    let last = Budget::start(request.deadline * 5 / 9);
     let snapshot = reader.snapshot()?;
     let mut code = Code::new(&snapshot, root, &budget);
     let mut ends = [None, None];
-    let mut own = None;
+    let (mut own, mut said) = (None, SaidLines::default());
     for (slot, which, target) in [(0, Which::From, &request.from), (1, Which::To, &request.to)] {
         let Some(target) = target else {
             continue;
@@ -166,12 +163,20 @@ pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) ->
                 followed: target.files().iter().all(|file| understood(&file.path)),
             });
         }
-        if which == Which::To && request.from.is_none() && followed(target.symbols()) {
-            code.sources.go_on(&clock);
-            let places = code.places(&found.nodes, target.symbols(), &last)?;
-            own = Some(own_calls(&code, &places));
-            code.sources.go_on(&budget);
-            code.holders.clear();
+        if which == Which::To && request.from.is_none() {
+            let mut told = Certain::default();
+            if followed(target.symbols()) {
+                code.sources.go_on(&clock);
+                let places = code.places(&found.nodes, target.symbols())?;
+                own = Some(own_calls(&code, &places, &mut told));
+                code.sources.go_on(&budget);
+                code.holders.clear();
+            }
+            let ids = found.nodes.iter().filter_map(|node| match node {
+                Node::Symbol(id) => Some(*id),
+                Node::File(_) => None,
+            });
+            said = code.said(root, ids, &told, &budget)?.count;
         }
         ends[slot] = Some(found);
     }
@@ -207,18 +212,25 @@ pub fn trace(reader: &Reader, root: &IndexSourceRoot, request: &TraceRequest) ->
         unfollowed: graph.code.unfollowed.take(),
         capped,
         own: own.unwrap_or_default(),
+        said,
     })))
 }
 
 /// The calls of the one function asked about, as `refs` finds them.
-fn own_calls(code: &Code<'_>, places: &[(uses::Rank, Use)]) -> (Vec<Edge>, OwnCalls) {
+fn own_calls(
+    code: &Code<'_>,
+    places: &[(uses::Rank, Use)],
+    told: &mut Certain,
+) -> (Vec<Edge>, OwnCalls) {
     let mut edges = Edges::default();
-    let (mut seen, mut loose) = (HashSet::new(), 0);
     for (rank, used) in places {
-        loose += usize::from(seen.insert((used.file, used.line)) && rank.0);
         let imports = matches!(used.kind, ReferenceKind::Import | ReferenceKind::Export);
         if !used.weak && !imports {
             edges.add_use(used);
+            told.1 |= !rank.0;
+        }
+        if !rank.0 {
+            told.0.insert((Rc::clone(&rank.4), used.line));
         }
     }
     let reads = code.sources.reads;
@@ -226,7 +238,6 @@ fn own_calls(code: &Code<'_>, places: &[(uses::Rank, Use)]) -> (Vec<Edge>, OwnCa
     let own = OwnCalls {
         read: !code.near.late && !code.cut && unread == 0,
         type_read: code.type_read(),
-        loose,
     };
     (edges.into_vec(), own)
 }

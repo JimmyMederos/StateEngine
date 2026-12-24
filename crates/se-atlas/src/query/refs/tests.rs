@@ -120,11 +120,13 @@ fn a_name_in_strings_is_found_among_many_files_or_said_to_be_cut_short() -> Test
     let Answer::Found(found) = refs(&reader, &repo.root, &request)? else {
         return Err("OPTIONS must resolve".into());
     };
-    assert!(found.groups.is_empty(), "{found:?}");
-    assert_eq!((found.said, found.deadline_reached), (1, false));
+    let listed: Vec<&str> = found.groups.iter().map(|group| &*group.path).collect();
+    assert_eq!(listed, ["z/server.js"], "{found:?}");
+    assert_eq!((found.loose, found.deadline_reached), (1, false));
     let snapshot = reader.snapshot()?;
     let spent = Budget::start(Duration::ZERO);
-    let cut = trace::said(&snapshot, &repo.root, &found.definitions, &spent)?;
-    assert_eq!(cut, (0, true));
+    let told = trace::Certain::default();
+    let cut = trace::by_name(&snapshot, &repo.root, &found.definitions, &told, &spent)?;
+    assert_eq!((cut.said.count.left, cut.late), (0, true));
     Ok(())
 }

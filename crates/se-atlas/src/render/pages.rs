@@ -111,17 +111,24 @@ pub fn refs(
     let caveat = Caveat::new(whole(value), &answer.index.coverage);
     let (certain, loose) = (sites(true), sites(false));
     let known = !unfollowed(&answer.index);
-    // It says that not every file was read, when nothing else is to be said.
-    let told = value.items().is_empty() && caveat.coverage.untied_lines.is_none();
-    if value.items().is_empty() && known {
-        output.push_str(none(caveat.read));
+    let said = caveat.said().filter(|_| known);
+    match &said {
+        // All the lines that say the name are listed.
+        Some(said) if certain.is_empty() => {
+            let end = if loose.is_empty() { "" } else { ":" };
+            output.push_str(&format!("no certain uses; {said}{end}\n"));
+        }
+        None if value.items().is_empty() && known => output.push_str(none(caveat.read)),
+        _ => {}
     }
     list(&mut output, &certain, Limits::ALL);
-    if !loose.is_empty() {
-        output.push_str(&maybe(&caveat, loose.len(), value.next().is_some(), true));
-        list(&mut output, &loose, Limits::ALL);
-    } else if known && (caveat.read || !told) {
-        output.push_str(&caveat.line(&[]));
+    if !loose.is_empty() && (said.is_none() || !certain.is_empty()) {
+        output.push_str(MAYBE);
+    }
+    list(&mut output, &loose, Limits::ALL);
+    if known && !output.is_empty() {
+        let said: Vec<String> = said.into_iter().filter(|_| !certain.is_empty()).collect();
+        output.push_str(&caveat.line(&said));
     }
     for hit in value.items() {
         if let ReferenceHit::Record(hit) = hit {
@@ -143,18 +150,8 @@ pub fn refs(
     )
 }
 
-/// Over the lines found by their name alone: all there are, or where that is
-/// not known the `listed` ones and whether there are `more`. With `reach` it
-/// says how far the answer read.
-pub(super) fn maybe(caveat: &Caveat<'_>, listed: usize, more: bool, reach: bool) -> String {
-    let lines = match caveat.coverage.untied_lines {
-        None if more => format!("{listed}+ lines"),
-        lines => caveat.lines(lines.unwrap_or(listed as u64), ""),
-    };
-    let reach = caveat.reach().filter(|_| reach);
-    let reach = reach.map_or(String::new(), |reach| format!("; {reach}"));
-    format!("maybe, {lines} (the same name; nothing ties it to this definition{reach}):\n")
-}
+/// Over the lines beside certain uses that may be some too.
+pub(super) const MAYBE: &str = "maybe (the same name; nothing ties it to this definition):\n";
 
 /// Whether everything a page looked through was read: rows left for the next
 /// page are not missing.

@@ -5,7 +5,7 @@ mod support;
 use se_atlas::{
     query::{
         Answer, Target,
-        refs::{RefAccuracy, Refs, RefsRequest, refs},
+        refs::{RefAccuracy, RefGroup, Refs, RefsRequest, refs},
     },
     search::stop::stoppable,
 };
@@ -250,7 +250,8 @@ fn what_nothing_ties_to_a_function_is_listed_or_counted() -> TestResult {
     Ok(())
 }
 
-/// What a framework finds by its name is told of beside "no uses".
+/// What a framework finds by its name, and what is said of it in prose, is
+/// listed: "no uses" is for a name that stands nowhere else.
 #[test]
 fn a_name_in_strings_templates_and_parameters_is_counted() -> TestResult {
     let repo = TestRepo::build(
@@ -285,10 +286,10 @@ fn a_name_in_strings_templates_and_parameters_is_counted() -> TestResult {
         ],
     )?;
     for (target, lines) in [
-        ("shown_by_name", 2),
-        ("fixture_value", 1),
+        ("shown_by_name", 3),
+        ("fixture_value", 2),
         ("in_template", 1),
-        ("told_of", 0),
+        ("told_of", 1),
         ("php_cb", 2),
         ("dyn_attr", 1),
     ] {
@@ -296,8 +297,9 @@ fn a_name_in_strings_templates_and_parameters_is_counted() -> TestResult {
         let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
             return Err(format!("{target} must resolve").into());
         };
-        assert!(found.groups.is_empty(), "{target}: {found:?}");
-        assert_eq!(found.said, lines, "{target}");
+        let sure = |group: &RefGroup| group.accuracy == RefAccuracy::ImportedFile;
+        assert!(!found.groups.iter().any(sure), "{target}: {found:?}");
+        assert_eq!(found.loose, lines, "{target}");
     }
     Ok(())
 }

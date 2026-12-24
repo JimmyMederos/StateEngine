@@ -162,11 +162,12 @@ pub struct Refs {
     pub deadline_reached: bool,
     /// How many lines on all pages may use it, with nothing that settles it.
     pub loose: usize,
-    /// How many of those say the name with nothing to tie them to the target
-    /// or to show that they mean something else, or all when none is certain.
-    pub untied: usize,
-    /// What [`trace::said`] counts, when no code outside tests uses it.
-    pub said: usize,
+    /// How many lines say the name in all, and whether there may be more; set
+    /// when some do that neither declare it nor are certain to use it.
+    pub said: Option<(u64, bool)>,
+    /// How many of those may use it: they are no comment, import it from
+    /// nowhere known and are not certain to mean something else.
+    pub open: usize,
     /// The type of the method asked about, once every file naming it was read.
     pub type_read: Option<(String, u64)>,
     /// A re-export traversal hit the hop or barrel cap before exhausting every importer.
@@ -279,15 +280,16 @@ fn refs_with_hook(
         true => out.imported_candidates,
         false => candidates.len(),
     };
-    let start = request.cursor.unwrap_or(0).min(most);
+    let (start, past) = (request.cursor.unwrap_or(0), candidates.len());
+    let nearest = ctx.is_symbol && request.cursor.is_none();
     for (at, candidate) in candidates.iter().enumerate().take(most).skip(start) {
-        if files >= MAX_SCAN_FILES || bytes >= MAX_SCAN_BYTES {
-            out.next_cursor = Some(at);
-            out.next_lines = if at == start { request.cursor_lines } else { 0 };
+        // With nothing certain, every line that says the name is listed.
+        if nearest && candidate.accuracy == RefAccuracy::NameOnly && out.groups.is_empty() {
             break;
         }
-        if budget.expired() {
-            out.deadline_reached = true;
+        let late = budget.expired();
+        if late || files >= MAX_SCAN_FILES || bytes >= MAX_SCAN_BYTES {
+            out.deadline_reached |= late;
             out.next_cursor = Some(at);
             out.next_lines = if at == start { request.cursor_lines } else { 0 };
             break;
@@ -327,14 +329,12 @@ fn refs_with_hook(
         }
     }
     attach_enclosing(&snapshot, &group_files, &mut out.groups)?;
-    if request.cursor.is_none() && !out.groups.iter().any(proven) {
-        out.unfollowed = super::unfollowed(target.files());
-        if out.groups.is_empty() && out.next_cursor.is_none() {
-            let (said, cut) = trace::said(&snapshot, root, target.symbols(), &budget)?;
-            (out.said, out.deadline_reached) = (said, out.deadline_reached || cut);
-        }
-    }
     out.name = name;
+    if !target.symbols().is_empty() && request.cursor.is_none_or(|at| at >= past) {
+        out = traced::said(&snapshot, root, &target, out, request, past, &budget)?;
+    } else if request.cursor.is_none() && !out.groups.iter().any(proven) {
+        out.unfollowed = super::unfollowed(target.files());
+    }
     Ok(Answer::Found(out))
 }
 

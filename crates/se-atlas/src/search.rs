@@ -55,6 +55,7 @@ pub use fuzzy::spellings;
 pub(crate) use fuzzy::{max_distance, osa_distance};
 pub use idea::Ideas;
 pub use rank::Signal;
+pub(crate) use run::words;
 use std::{
     sync::{
         Arc,

@@ -297,14 +297,15 @@ pub struct Coverage {
     pub watched_directories: u64,
     pub unwatched_directories: u64,
     pub watch_discovery_complete: bool,
-    /// How many lines say the name asked about with nothing that settles
-    /// whether they use it, on every page of the answer.
+    /// How many lines say the name asked about and are not certain to use it,
+    /// on every page of the answer. Where none is certain, all are listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untied_lines: Option<u64>,
-    /// How many lines hold the name asked about in a string, a template or
-    /// settings, or as a parameter, set when no code outside tests uses it.
+    /// How many lines say the name asked about in all, by the word search, and
+    /// whether there may be more; set when some are neither its declaration
+    /// nor a certain use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said_lines: Option<u64>,
+    pub said_lines: Option<(u64, bool)>,
     /// The type of the method asked about, once every file naming it was read,
     /// whatever else was not, or with how many of them were not.
     #[serde(default, skip_serializing_if = "Option::is_none")]

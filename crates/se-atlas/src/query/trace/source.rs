@@ -486,12 +486,6 @@ impl<'a> Sources<'a> {
         })
     }
 
-    /// Whether a file read earlier spells `name` anywhere, strings and all.
-    pub fn writes(&self, file: i64, name: &str) -> bool {
-        self.text(file)
-            .is_some_and(|(_, text)| text.raw.contains(name))
-    }
-
     /// The other names the file's imports give `name`, and whether it passes
     /// each on.
     pub fn renamed(&self, file: i64, name: &str) -> Vec<(String, bool)> {
