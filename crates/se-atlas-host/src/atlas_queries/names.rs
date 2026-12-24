@@ -1,22 +1,21 @@
-//! What a diff renamed, moved or removed, and every line that still uses it: the edit's unfinished work, read from the files
-//! as they are now.
+//! What a diff renamed, moved or removed, and every line that still uses it:
+//! the edit's unfinished work, read from the files as they are now.
 use crate::service::{
     Root,
     wire::{kind, size},
 };
 use se_atlas::{
     errors::AtlasResult,
-    index::extract::{SymbolKind as V5Kind, covers::is_test_path},
+    index::extract::covers::is_test_path,
     query::{
-        Resolved,
         leftovers::{Leftovers, Place, Total},
-        names::{Change, NameDelta, Texts},
+        names::{Change, Texts},
         outlines::Outlines,
     },
 };
-use se_types::{Read, code::*};
+use se_types::code::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     time::{Duration, Instant},
 };
 

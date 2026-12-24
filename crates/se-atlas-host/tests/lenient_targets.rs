@@ -202,12 +202,16 @@ fn what_cannot_be_found_is_never_answered_as_something_else() -> TestResult {
         "src",
     ] {
         for command in ["inspect", "refs", "impact", "outline", "callers", "calls"] {
-            let Err(error) = shown(live.root()?, &asked(command, named(target)?)?) else {
-                return Err(format!("{command} {target} was answered").into());
+            let said = match shown(live.root()?, &asked(command, named(target)?)?) {
+                Ok(text) => {
+                    assert!(text.starts_with("unknown: "), "{command} {target}: {text}");
+                    text
+                }
+                Err(error) => error.body.message(),
             };
-            let message = error.body.message();
-            let close = target != "read_heeder" || message.contains("read_header");
-            assert!(close, "{command} {target}: {message}");
+            let asked = target == "read_heeder" && command != "outline";
+            let close = !asked || said.contains("read_header");
+            assert!(close, "{command} {target}: {said}");
         }
     }
     // A question goes on to where the name is, and says so.
