@@ -32,6 +32,7 @@ pub(crate) struct Used {
     pub kind: ReferenceKind,
     /// The key and name of the function the line stands in.
     pub within: Option<(Vec<u8>, String)>,
+    pub in_test: bool,
     /// Scope, an import or the receiver's type settles it.
     pub certain: bool,
     /// The files declaring what it can mean, among those asked about.
@@ -96,12 +97,13 @@ pub(crate) fn uses<'a>(
         for (target, _) in &site.hits {
             reaches.insert(Rc::clone(&code.defs.get(*target)?.path));
         }
-        let within = match site.from {
+        let (within, in_test) = match site.from {
             Node::Symbol(id) => {
                 let def = code.defs.get(id)?;
-                Some((def.key.clone(), def.shown()))
+                let within = (def.key.clone(), def.shown());
+                (Some(within), code.in_test(def)?)
             }
-            Node::File(_) => None,
+            Node::File(_) => (None, source.test),
         };
         let column = site.at.saturating_sub(source.start_of(line));
         out.push(Used {
@@ -110,6 +112,7 @@ pub(crate) fn uses<'a>(
             text: hit_text(source.line(line), column),
             kind: site.kind,
             within,
+            in_test,
             certain: !unsettled,
             reaches,
         });
@@ -187,7 +190,8 @@ impl Code<'_> {
     /// The places of `source` that may use a target, with no time to tell.
     pub(super) fn unjudged(&self, source: &Source, name: &str, sought: &Sought, sites: &mut Sites) {
         let places = uses_of(source, name, self.sources.budget());
-        let places = places.filter(|site| could_mean(source.grammar, site, sought));
+        let places =
+            places.filter(|site| could_mean(source.grammar, source.masked(), site, sought));
         sites.found.extend(places.map(|site| {
             let (from, line) = self.caller_at(source, site.at);
             Use {

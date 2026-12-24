@@ -3,12 +3,13 @@
 //! Both directions judge each use with the same resolver, so an edge seen
 //! from one end is the edge seen from the other.
 use super::{
-    defs::{Def, Owner},
+    defs::{Def, Owner, script},
     names::Alias,
-    resolve::Code,
-    site::{Form, How, Site, may_use, uses_in, uses_of},
+    patterns::{MAX_PATTERN, opener},
+    resolve::{Code, Hint},
+    site::{Form, How, Site, may_use, qualifiers, uses_in, uses_of},
     source::{Source, runs},
-    text::pieces,
+    text::{byte_before, pieces, trim_back},
 };
 use crate::index::{
     Result,
@@ -200,7 +201,7 @@ impl Code<'_> {
             let entry = sought.entry(name.clone()).or_default();
             entry.targets.insert(id);
             entry.free |= def.owner.is_none();
-            entry.members |= def.owner.is_some();
+            entry.members |= def.owner.is_some() || self.in_object(&def)?;
             entry.files.extend(holders.iter());
             for up in above.iter() {
                 entry.above.entry(*up).or_default().push(id);
@@ -223,7 +224,7 @@ impl Code<'_> {
             let used = |grammar: Grammar, text: &str, name: &str| {
                 sought.get(name).is_some_and(|sought| {
                     may_use(grammar, text, name, budget, |site| {
-                        could_mean(grammar, site, sought) && (all || site.how != How::Named)
+                        could_mean(grammar, text, site, sought) && (all || site.how != How::Named)
                     })
                 })
             };
@@ -349,7 +350,8 @@ impl Code<'_> {
         let budget = self.sources.budget();
         for site in uses_of(source, name, budget) {
             let named = site.how == How::Named;
-            if !could_mean(source.grammar, &site, sought) || (named && !sites.all) {
+            if !could_mean(source.grammar, source.masked(), &site, sought) || (named && !sites.all)
+            {
                 continue;
             }
             let reached = self.resolve(source, &site)?;
@@ -362,13 +364,15 @@ impl Code<'_> {
                 hits.extend(below.map(|below| (*below, false)));
             }
             let choices = reached.defs.len();
-            let weak = reached.guess || (!reached.certain && choices > MAX_CHOICES);
-            let unknown = sites.all && reached.unknown && sought.free;
-            if hits.is_empty() && !unknown {
+            let weak = reached.hint == Hint::Guess || (!reached.certain && choices > MAX_CHOICES);
+            let open = sites.all
+                && reached.hint != Hint::Closed
+                && self.still_open(source, &site, sought)?;
+            if hits.is_empty() && !open {
                 continue;
             }
             // One that is not even called is no more than a possibility.
-            let weak = weak || unknown || (named && !reached.certain);
+            let weak = weak || hits.is_empty() || (named && !reached.certain);
             let (from, line) = self.caller_at(source, site.at);
             sites.found.push(Use {
                 from,
@@ -389,6 +393,38 @@ impl Code<'_> {
             sites.judged.insert(judged);
         }
         Ok(())
+    }
+
+    /// Whether a use that resolves to nothing can still mean a target: a
+    /// method by its type or a value, a function by its module or alone.
+    fn still_open(&mut self, source: &Source, site: &Site, sought: &Sought) -> Result<bool> {
+        Ok(match site.form {
+            Form::Bare => sought.free || source.grammar == Grammar::Rust,
+            // A Zig file is itself a type.
+            Form::Member { .. } if sought.members || source.grammar == Grammar::Zig => true,
+            // `load().then((module) => module.name())`.
+            Form::Member { .. } => {
+                let imports = self.imports_of(source.id)?;
+                let homes = sought.targets.iter().map(|id| self.defs.get(*id));
+                let homes = homes.collect::<Result<Vec<_>>>()?;
+                imports.is_some_and(|known| homes.iter().any(|def| known.reaches(def.file)))
+            }
+            Form::Path => {
+                let path = qualifiers(source.masked(), site.at);
+                let typed = path
+                    .last()
+                    .is_none_or(|last| last.starts_with(char::is_uppercase) || *last == "Self");
+                if typed { sought.members } else { sought.free }
+            }
+        })
+    }
+
+    /// Whether a script declares it in an object: `{ name: () => .. }`.
+    fn in_object(&mut self, def: &Def) -> Result<bool> {
+        let Some(parent) = def.parent.filter(|_| script(def.grammar)) else {
+            return Ok(false);
+        };
+        Ok(!self.defs.get(parent)?.function())
     }
 
     pub(super) fn caller_at(&self, source: &Source, at: usize) -> (Node, u32) {
@@ -445,7 +481,7 @@ impl Code<'_> {
                     continue;
                 }
                 let choices = reached.defs.len();
-                if reached.guess || (!reached.certain && choices > MAX_CHOICES) {
+                if reached.hint == Hint::Guess || (!reached.certain && choices > MAX_CHOICES) {
                     unclear.uses += 1;
                     continue;
                 }
@@ -672,15 +708,22 @@ pub(super) fn kind(how: How) -> ReferenceKind {
 
 /// Whether the shape of a use can mean one of the targets, before anything
 /// is looked up.
-pub(super) fn could_mean(grammar: Grammar, site: &Site, sought: &Sought) -> bool {
+pub(super) fn could_mean(grammar: Grammar, text: &str, site: &Site, sought: &Sought) -> bool {
     match (grammar, site.form) {
-        (Grammar::Rust, Form::Bare) => sought.free,
-        (Grammar::Rust, Form::Member { .. }) => sought.members,
-        (Grammar::Python | Grammar::TypeScript | Grammar::JavaScript | Grammar::Go, Form::Bare) => {
-            sought.free
+        // `forward!(self, name(..))` may put any receiver before it.
+        (Grammar::Rust, Form::Bare) => {
+            let called = matches!(site.how, How::Call { .. });
+            sought.free || (called && macro_argument(text, site.at))
         }
+        (Grammar::Rust, Form::Member { .. }) => sought.members,
+        (Grammar::TypeScript | Grammar::JavaScript | Grammar::Go, Form::Bare) => sought.free,
         _ => true,
     }
+}
+
+fn macro_argument(text: &str, at: usize) -> bool {
+    let open = opener(text, at, MAX_PATTERN);
+    open.is_some_and(|open| byte_before(text, trim_back(text, open)) == b'!')
 }
 
 /// A method that runs when its class is instantiated.

@@ -145,6 +145,11 @@ impl Imports {
         self.spelled.get(spelling).copied()
     }
 
+    /// Whether the file imports anything of `file`.
+    pub fn reaches(&self, file: i64) -> bool {
+        self.spelled.values().any(|reached| *reached == Some(file))
+    }
+
     /// The file a module path written here reaches.
     pub fn module(&self, spelling: &str) -> Option<i64> {
         self.spelled.get(spelling).copied().flatten()
@@ -266,7 +271,13 @@ impl Imports {
                 }
             }
         }
-        for edge in edges {
+        // One of the repository's own files the index could not find says
+        // nothing of the names it gives.
+        let own = |edge: &&Edge| edge.spelling.starts_with(['.', '#', '~']);
+        for edge in edges
+            .iter()
+            .filter(|edge| edge.file.is_some() || !own(edge))
+        {
             let spec = ReexportSpec::decode(edge.reexport, edge.names.as_deref());
             let bound = |to: fn(i64) -> Bound| edge.file.map_or(Bound::Outside, to);
             let named = |name: &str| {

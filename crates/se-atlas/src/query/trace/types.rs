@@ -7,7 +7,7 @@ use super::{
     defs::{Def, cut_short, only, returned, script},
     imports::Bound,
     patterns::{MAX_ARMS, attributed, matched, opener},
-    resolve::{Code, last_name, nested},
+    resolve::{Code, Hint, last_name, nested},
     site::{Form, How, Site},
     source::Source,
     text::{
@@ -321,7 +321,7 @@ impl Code<'_> {
             how,
         };
         let reached = self.resolve_within(source, &site, fuel)?;
-        let taken = reached.certain || reached.sole;
+        let taken = reached.certain || reached.hint == Hint::Sole;
         if let Some(def) = reached.defs.first().filter(|_| taken) {
             self.doubt |= !reached.certain;
             let def = Rc::clone(def);
@@ -476,7 +476,11 @@ impl Code<'_> {
         }
         if matches!(name, "self" | "this" | "cls") {
             return Ok(match self.owner_at(source, start)? {
-                Some(owner) => Value::of(owner.name.clone(), source.id),
+                // `impl Trait for Arc<Type>` runs on what the `Arc` holds.
+                Some(owner) => match owner.sig.split_once(" for ") {
+                    Some((_, held)) if owner.kind == SymbolKind::Impl => Value::of(held, source.id),
+                    _ => Value::of(owner.name.clone(), source.id),
+                },
                 None => Value::Unknown,
             });
         }

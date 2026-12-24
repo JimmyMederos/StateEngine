@@ -3,7 +3,7 @@
 //! for someone else.
 use super::{
     defs::Def,
-    resolve::Code,
+    resolve::{Code, MAX_AROUND},
     source::Source,
     text::{word_before, word_end},
 };
@@ -12,6 +12,7 @@ use crate::index::{
     extract::{Grammar, SymbolKind},
 };
 use se_types::code::TraceRole as Role;
+use std::rc::Rc;
 
 /// Lines above a declaration read for its attributes.
 const MAX_ABOVE: u32 = 24;
@@ -29,11 +30,8 @@ const NOT_CALLERS: &str = "allow warn deny expect cfg cfg_attr inline must_use d
 impl Code<'_> {
     /// Why `def` may run without any caller found, strongest reason first.
     pub fn role(&mut self, def: &Def) -> Result<Option<Role>> {
-        let source = self.sources.get(def.file)?;
-        let written = source.as_deref().map(|source| attributes(source, def));
-        let written = written.unwrap_or_default();
-        let in_tests = matches!(def.scope.as_deref(), Some("tests" | "test"));
-        if def.in_test_file || in_tests || marked_test(def, &written) {
+        let written = self.marks(def)?;
+        if tests(def, &written) {
             return Ok(Some(Role::Test));
         }
         if def.name == "main" && def.owner.is_none() && def.scope.is_none() {
@@ -58,6 +56,25 @@ impl Code<'_> {
         Ok((def.exported != 0).then_some(Role::Exported))
     }
 
+    fn marks(&mut self, def: &Def) -> Result<Vec<String>> {
+        let source = self.sources.get(def.file)?;
+        let marks = source.as_deref().map(|source| attributes(source, def));
+        Ok(marks.unwrap_or_default())
+    }
+
+    /// Whether `def` or a declaration around it is test code.
+    pub(super) fn in_test(&mut self, mut def: Rc<Def>) -> Result<bool> {
+        for _ in 0..MAX_AROUND {
+            let marks = self.marks(&def)?;
+            match def.parent {
+                _ if tests(&def, &marks) => return Ok(true),
+                Some(parent) => def = self.defs.get(parent)?,
+                None => break,
+            }
+        }
+        Ok(false)
+    }
+
     fn outside_interface(&mut self, def: &Def) -> Result<Option<String>> {
         if def.grammar == Grammar::Python {
             let special = def.owner.is_some()
@@ -76,6 +93,13 @@ impl Code<'_> {
             .any(|def| def.kind == SymbolKind::Interface);
         Ok((!known).then(|| name.to_owned()))
     }
+}
+
+/// Whether `def` is test code by its file, its module or what is written
+/// above it.
+fn tests(def: &Def, marks: &[String]) -> bool {
+    let module = matches!(def.scope.as_deref(), Some("tests" | "test"));
+    def.in_test_file || module || marked_test(def, marks)
 }
 
 /// Whether a test runner calls `def` for what is written above it.

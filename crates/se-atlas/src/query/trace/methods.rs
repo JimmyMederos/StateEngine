@@ -4,7 +4,7 @@
 use super::{
     common::standard,
     defs::{Def, Owner, only},
-    resolve::{Code, MAX_PASSES, Reached, last_name, package_of},
+    resolve::{Code, Hint, MAX_PASSES, Reached, last_name, package_of},
     site::{How, Site},
     source::Source,
     text::byte_at,
@@ -34,7 +34,10 @@ impl Code<'_> {
                 own.push(Rc::clone(def));
             }
         }
-        Ok(Reached::settled(own))
+        Ok(match own.is_empty() {
+            true => Reached::elsewhere(),
+            false => Reached::settled(own),
+        })
     }
 
     /// The method `name` of the type spelled `owner` in `file`: its own, else
@@ -100,6 +103,7 @@ impl Code<'_> {
                 true => Reached::possible(own),
                 false => Reached {
                     certain: same.len() == 1,
+                    hint: Hint::Closed,
                     ..Reached::possible(same)
                 },
             });
@@ -121,13 +125,21 @@ impl Code<'_> {
             })));
         }
         // A generic parameter named by its bound, or a type of another crate.
-        self.provided(real, name)
+        let given = self.provided(real, name)?;
+        // One of ours may get it from a macro or what it points to, but gets
+        // a standard one from a standard trait.
+        let ours = types.first();
+        let elsewhere = ours.is_none_or(|def| standard(def.grammar, name));
+        Ok(match given.defs.is_empty() && elsewhere {
+            true => Reached::elsewhere(),
+            false => given,
+        })
     }
 
     /// `name` from the classes or traits `of` builds on, nearest first.
     pub(super) fn inherited(&mut self, of: &Def, name: &str, depth: usize) -> Result<Reached> {
         if depth >= MAX_BASES {
-            return Ok(Reached::none());
+            return Ok(Reached::default());
         }
         if of.grammar == Grammar::Rust {
             return self.provided(&of.name, name);
@@ -148,7 +160,7 @@ impl Code<'_> {
                 }
             }
         }
-        Ok(Reached::none())
+        Ok(Reached::default())
     }
 
     /// The classes `base`, as the header of `of` spells it, can mean.
@@ -251,7 +263,7 @@ impl Code<'_> {
             let near = only(&defs, |def| def.file == source.id);
             return Ok(match near.is_empty() {
                 true => Reached {
-                    guess: true,
+                    hint: Hint::Guess,
                     ..Reached::possible(defs)
                 },
                 false => Reached::possible(near),
@@ -260,12 +272,13 @@ impl Code<'_> {
         if defs.is_empty() {
             // Not a likely call of one far away, but not none either.
             return Ok(Reached {
-                guess: !far.is_empty(),
+                hint: Hint::Guess,
                 ..Reached::possible(far)
             });
         }
+        let sole = defs.len() == 1;
         Ok(Reached {
-            sole: defs.len() == 1,
+            hint: if sole { Hint::Sole } else { Hint::Open },
             ..Reached::possible(defs)
         })
     }

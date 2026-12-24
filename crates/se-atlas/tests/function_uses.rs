@@ -281,128 +281,193 @@ fn every_file_that_calls_is_found_without_a_crate_root() -> TestResult {
     Ok(())
 }
 
+type Case = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static [&'static str],
+);
+
 /// Each language has its own way to name a function without calling it.
+const VALUES: &[Case] = &[
+    (
+        "python-class-body",
+        "Store.read",
+        &[(
+            "p/store.py",
+            "class Store:\n    def read(self):\n        return 1\n    size = property(read)\n\ndef read():\n    pass\n\nhook = read\n",
+        )],
+        &["p/store.py:4"],
+    ),
+    (
+        "script-values",
+        "src/open.ts::open",
+        &[
+            ("src/open.ts", "export function open() {}\n"),
+            (
+                "src/use.ts",
+                "const { open } = await import('./open');\nopen();\nimport('./open').then((m) => m.open());\n",
+            ),
+            (
+                "src/lib.ts",
+                "import { open } from 'fs';\nimport { open as shut } from './gone';\nopen();\nshut();\n",
+            ),
+            ("src/lost.ts", "import { open } from './gone';\nopen();\n"),
+        ],
+        &[
+            "src/use.ts:3",
+            "?src/lib.ts:4",
+            "?src/lost.ts:2",
+            "?src/use.ts:2",
+        ],
+    ),
+    (
+        "script-objects",
+        "src/api.ts::shut",
+        &[
+            ("src/api.ts", "export const api = {\n  shut: () => 1,\n};\n"),
+            ("src/use.ts", "await window.api.shut();\n"),
+        ],
+        &["?src/use.ts:1"],
+    ),
+    (
+        "rust-held-self",
+        "Store.refill",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            (
+                "src/lib.rs",
+                "pub mod other;\npub struct Store;\nimpl Store { pub fn refill(&self) {} }\npub trait Reads { fn all(&self); }\nimpl Reads for std::sync::Arc<Store> {\n    fn all(&self) {\n        self.refill();\n    }\n}\nfn pass(store: &Store) {\n    forward!(store, refill());\n}\n",
+            ),
+            (
+                "src/other.rs",
+                "pub struct Other;\nimpl Other { pub fn refill(&self) {} }\npub struct Held;\npub fn some(other: &Other, held: &Held) {\n    other.refill();\n    \"text\".refill();\n    held.refill();\n}\n",
+            ),
+        ],
+        &["src/lib.rs:7", "?src/lib.rs:11", "?src/other.rs:7"],
+    ),
+    (
+        "kotlin-values",
+        "twice",
+        &[
+            ("k/A.kt", "fun twice(n: Int): Int = n * 2\n"),
+            (
+                "k/B.kt",
+                "val hook = listOf(1).map(::twice)\nfun use() {\n    run(3, ::twice)\n}\n",
+            ),
+        ],
+        &["k/B.kt:1", "k/B.kt:3"],
+    ),
+    (
+        "kotlin-methods",
+        "Store.save",
+        &[
+            (
+                "k/Store.kt",
+                "class Store {\n    fun save(n: Int) { }\n    fun all() { each(this::save) }\n}\n",
+            ),
+            (
+                "k/Use.kt",
+                "fun use(store: Store) {\n    each(store::save)\n    each(Store::save)\n}\n",
+            ),
+        ],
+        &["k/Store.kt:3", "k/Use.kt:2", "k/Use.kt:3"],
+    ),
+    (
+        "java-methods",
+        "Store.save",
+        &[
+            (
+                "j/Store.java",
+                "class Store {\n    void save(int n) { }\n    void all() { each(this::save); }\n}\n",
+            ),
+            (
+                "j/Use.java",
+                "class Use {\n    void use(Store store) {\n        each(store::save);\n        each(Store::save);\n    }\n}\n",
+            ),
+        ],
+        &["j/Store.java:3", "j/Use.java:3", "j/Use.java:4"],
+    ),
+    (
+        "zig-values",
+        "twice",
+        &[
+            (
+                "z/calc.zig",
+                "pub fn twice(n: u32) u32 {\n    return n * 2;\n}\n",
+            ),
+            (
+                "z/use.zig",
+                "const math = @import(\"calc.zig\");\nconst four = math.twice(2);\nconst hook = math.twice;\nconst own = @import(\"calc.zig\").twice;\nfn use(any: anytype) void {\n    any.twice();\n}\n",
+            ),
+        ],
+        &["z/use.zig:2", "z/use.zig:3", "z/use.zig:4", "?z/use.zig:6"],
+    ),
+    (
+        "cpp-values",
+        "twice",
+        &[
+            (
+                "c/calc.hpp",
+                "namespace calc { int twice(int n) { return n * 2; } }\nint plain(int n) { return n; }\n",
+            ),
+            (
+                "c/use.cpp",
+                "#include \"calc.hpp\"\nint (*hook)(int) = calc::twice;\nvoid use() {\n    each(&calc::twice);\n    each(::calc::twice);\n}\n",
+            ),
+        ],
+        &["c/use.cpp:2", "c/use.cpp:4", "c/use.cpp:5"],
+    ),
+    (
+        "cpp-global",
+        "plain",
+        &[
+            ("c/calc.hpp", "int plain(int n) { return n; }\n"),
+            (
+                "c/use.cpp",
+                "#include \"calc.hpp\"\nvoid use() {\n    each(::plain);\n    ::plain(2);\n}\n",
+            ),
+        ],
+        &["c/use.cpp:3", "c/use.cpp:4"],
+    ),
+    (
+        "go-values",
+        "Store.Save",
+        &[
+            ("go.mod", "module app\n"),
+            (
+                "store/store.go",
+                "package store\n\ntype Store struct{}\n\nfunc (s *Store) Save(n int) {}\n",
+            ),
+            (
+                "use.go",
+                "package main\n\nimport \"app/store\"\n\nfunc use(s *store.Store) {\n\teach(s.Save)\n\thook := s.Save\n}\n",
+            ),
+        ],
+        &["?use.go:6", "?use.go:7"],
+    ),
+    (
+        "csharp-values",
+        "Calc.Twice",
+        &[
+            (
+                "cs/Calc.cs",
+                "class Calc {\n    public static int Twice(int n) { return n * 2; }\n}\n",
+            ),
+            (
+                "cs/Use.cs",
+                "class Use {\n    void All() {\n        Each(Calc.Twice);\n        Calc.Twice(2);\n    }\n}\n",
+            ),
+        ],
+        &["cs/Use.cs:3", "cs/Use.cs:4"],
+    ),
+];
+
 #[test]
 fn a_function_handed_on_as_a_value_is_used_in_every_language() -> TestResult {
-    for (label, target, files, wanted) in [
-        (
-            "kotlin-values",
-            "twice",
-            &[
-                ("k/A.kt", "fun twice(n: Int): Int = n * 2\n"),
-                (
-                    "k/B.kt",
-                    "val hook = listOf(1).map(::twice)\nfun use() {\n    run(3, ::twice)\n}\n",
-                ),
-            ][..],
-            &["k/B.kt:1", "k/B.kt:3"][..],
-        ),
-        (
-            "kotlin-methods",
-            "Store.save",
-            &[
-                (
-                    "k/Store.kt",
-                    "class Store {\n    fun save(n: Int) { }\n    fun all() { each(this::save) }\n}\n",
-                ),
-                (
-                    "k/Use.kt",
-                    "fun use(store: Store) {\n    each(store::save)\n    each(Store::save)\n}\n",
-                ),
-            ],
-            &["k/Store.kt:3", "k/Use.kt:2", "k/Use.kt:3"],
-        ),
-        (
-            "java-methods",
-            "Store.save",
-            &[
-                (
-                    "j/Store.java",
-                    "class Store {\n    void save(int n) { }\n    void all() { each(this::save); }\n}\n",
-                ),
-                (
-                    "j/Use.java",
-                    "class Use {\n    void use(Store store) {\n        each(store::save);\n        each(Store::save);\n    }\n}\n",
-                ),
-            ],
-            &["j/Store.java:3", "j/Use.java:3", "j/Use.java:4"],
-        ),
-        (
-            "zig-values",
-            "twice",
-            &[
-                (
-                    "z/calc.zig",
-                    "pub fn twice(n: u32) u32 {\n    return n * 2;\n}\n",
-                ),
-                (
-                    "z/use.zig",
-                    "const math = @import(\"calc.zig\");\nconst four = math.twice(2);\nconst hook = math.twice;\nconst own = @import(\"calc.zig\").twice;\nfn use(any: anytype) void {\n    any.twice();\n}\n",
-                ),
-            ],
-            &["z/use.zig:2", "z/use.zig:3", "z/use.zig:4", "?z/use.zig:6"],
-        ),
-        (
-            "cpp-values",
-            "twice",
-            &[
-                (
-                    "c/calc.hpp",
-                    "namespace calc { int twice(int n) { return n * 2; } }\nint plain(int n) { return n; }\n",
-                ),
-                (
-                    "c/use.cpp",
-                    "#include \"calc.hpp\"\nint (*hook)(int) = calc::twice;\nvoid use() {\n    each(&calc::twice);\n    each(::calc::twice);\n}\n",
-                ),
-            ],
-            &["c/use.cpp:2", "c/use.cpp:4", "c/use.cpp:5"],
-        ),
-        (
-            "cpp-global",
-            "plain",
-            &[
-                ("c/calc.hpp", "int plain(int n) { return n; }\n"),
-                (
-                    "c/use.cpp",
-                    "#include \"calc.hpp\"\nvoid use() {\n    each(::plain);\n    ::plain(2);\n}\n",
-                ),
-            ],
-            &["c/use.cpp:3", "c/use.cpp:4"],
-        ),
-        (
-            "go-values",
-            "Store.Save",
-            &[
-                ("go.mod", "module app\n"),
-                (
-                    "store/store.go",
-                    "package store\n\ntype Store struct{}\n\nfunc (s *Store) Save(n int) {}\n",
-                ),
-                (
-                    "use.go",
-                    "package main\n\nimport \"app/store\"\n\nfunc use(s *store.Store) {\n\teach(s.Save)\n\thook := s.Save\n}\n",
-                ),
-            ],
-            &["?use.go:6", "?use.go:7"],
-        ),
-        (
-            "csharp-values",
-            "Calc.Twice",
-            &[
-                (
-                    "cs/Calc.cs",
-                    "class Calc {\n    public static int Twice(int n) { return n * 2; }\n}\n",
-                ),
-                (
-                    "cs/Use.cs",
-                    "class Use {\n    void All() {\n        Each(Calc.Twice);\n        Calc.Twice(2);\n    }\n}\n",
-                ),
-            ],
-            &["cs/Use.cs:3", "cs/Use.cs:4"],
-        ),
-    ] {
+    for (label, target, files, wanted) in VALUES {
         let repo = TestRepo::build(label, files)?;
-        assert_eq!(listed(&found(&repo, &asked(target))?), wanted, "{label}");
+        assert_eq!(&listed(&found(&repo, &asked(target))?), wanted, "{label}");
     }
     Ok(())
 }

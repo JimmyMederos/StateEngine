@@ -2,6 +2,7 @@
 //! field of the struct it is taken from, read where that type is declared.
 use super::{
     bindings::typed,
+    defs::script,
     resolve::Code,
     site::qualifiers,
     source::Source,
@@ -90,6 +91,17 @@ pub(super) fn opener(text: &str, at: usize, most: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether a script takes the name at `at` out of a value: `const { name } =`
+/// or a parameter `{ name }`.
+pub(super) fn taken_out(source: &Source, at: usize) -> bool {
+    let text = source.masked();
+    let first = matches!(byte_before(text, trim_back(text, at)), b'{' | b',' | b':');
+    let open = opener(text, at, MAX_PATTERN).filter(|open| byte_at(text, *open) == b'{');
+    let close = open.and_then(|open| close_of(text, open));
+    let next = close.map(|close| byte_at(text, skip_ws(text, close + 1)));
+    script(source.grammar) && first && matches!(next, Some(b'=' | b')' | b':' | b','))
 }
 
 /// What stands for the name at `at` in the brackets opening at `open`: its

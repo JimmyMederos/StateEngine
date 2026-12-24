@@ -12,6 +12,7 @@ use super::{
     imports::{Bound, Imports},
     locals::Local,
     modules::Modules,
+    patterns::taken_out,
     role::inside_test,
     site::{Form, How, Site, qualifiers},
     source::{Source, Sources, runs},
@@ -32,7 +33,7 @@ use std::{
 };
 
 /// Declarations around a use that are looked in.
-const MAX_AROUND: usize = 16;
+pub(super) const MAX_AROUND: usize = 16;
 /// Steps from a file to the one that really declares a name it passes on.
 pub(super) const MAX_PASSES: usize = 8;
 /// Nested receiver, return and field types followed for one call.
@@ -44,19 +45,32 @@ pub(super) struct Reached {
     pub defs: Vec<Rc<Def>>,
     /// The scope, import or receiver settles it, rather than the name alone.
     pub certain: bool,
+    pub hint: Hint,
+}
+
+/// What is known of a use beside the declarations it can mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Hint {
+    /// It may mean others too, or any when there are none.
+    #[default]
+    Open,
+    /// It means one of them, or something the index does not hold.
+    Closed,
     /// The receiver's type is unknown and standard types have the name too:
     /// too weak to list.
-    pub guess: bool,
+    Guess,
     /// Nothing here but this one has the name, which proves nothing about a
     /// receiver whose type is unknown.
-    pub sole: bool,
-    /// A bare name nothing in its file or imports explains.
-    pub unknown: bool,
+    Sole,
 }
 
 impl Reached {
-    pub(super) fn none() -> Self {
-        Self::default()
+    /// It means something the index does not hold, such as a variable.
+    pub(super) fn elsewhere() -> Self {
+        Self {
+            hint: Hint::Closed,
+            ..Self::default()
+        }
     }
 
     /// What a scope or type settled on. Several declarations at one place are
@@ -75,8 +89,11 @@ impl Reached {
             .all(|pair| pair[0].file == pair[1].file && pair[0].owner == pair[1].owner);
         Self {
             certain: !defs.is_empty() && one_place,
+            hint: match defs.is_empty() {
+                true => Hint::Open,
+                false => Hint::Closed,
+            },
             defs,
-            ..Self::default()
         }
     }
 
@@ -189,6 +206,9 @@ impl<'a> Code<'a> {
         let mut reached = self.resolve_within(source, site, FUEL)?;
         // Nor is a call settled that a guess about another one led to.
         reached.certain &= !self.doubt && source.clear(site.at);
+        if self.doubt && reached.hint == Hint::Closed {
+            reached.hint = Hint::Open;
+        }
         Ok(reached)
     }
 
@@ -213,11 +233,11 @@ impl<'a> Code<'a> {
                 }
                 Receiver::Bases => match self.owner_at(source, site.at)? {
                     Some(def) => self.inherited(&def, name, 0)?,
-                    None => Reached::none(),
+                    None => Reached::default(),
                 },
                 Receiver::Module(file) => Reached::settled(self.passed_on(file, name)?.to_vec()),
                 Receiver::Foreign(owner) => self.method_of_foreign(&owner, name)?,
-                Receiver::Outside => Reached::none(),
+                Receiver::Outside => Reached::elsewhere(),
                 Receiver::Unknown => self.by_name_alone(source, site, name)?,
             },
         };
@@ -246,7 +266,7 @@ impl<'a> Code<'a> {
     /// class.
     fn in_namespace(&mut self, owner: &str, file: i64, name: &str) -> Result<Reached> {
         let Some(home) = self.namespace(file, owner)? else {
-            return Ok(Reached::none());
+            return Ok(Reached::default());
         };
         let named = self.defs.named(name)?;
         Ok(Reached::settled(only(&named, |def| {
@@ -273,7 +293,10 @@ impl<'a> Code<'a> {
             return Ok(self.nearest(&source.path, macros));
         }
         if site.how.is_value() && self.is_bound_at(source, site.at, name) {
-            return Ok(Reached::none());
+            return Ok(match taken_out(source, site.at) {
+                true => Reached::default(),
+                false => Reached::elsewhere(),
+            });
         }
         let line = source.line_of(site.at);
         let here = only(&named, |def| {
@@ -285,10 +308,23 @@ impl<'a> Code<'a> {
         if !found.is_empty() && local.is_none_or(|local| local.until >= until) {
             return Ok(Reached::settled(found));
         }
+        // A Python class body names its own methods alone.
+        let class = source
+            .enclosing(site.at)
+            .filter(|_| source.grammar == Grammar::Python);
+        if let Some(class) = class.filter(|class| class.kind == SymbolKind::Class) {
+            let own = only(&named, |def| def.parent == Some(class.id));
+            if !own.is_empty() {
+                return Ok(Reached::settled(own));
+            }
+        }
         // A Java variable is never what a call names.
         let apart = source.grammar == Grammar::Java && !site.how.is_value();
-        if local.is_some() && !apart {
-            return Ok(Reached::none());
+        if let Some(local) = local.filter(|_| !apart) {
+            return Ok(match taken_out(source, local.at) {
+                true => Reached::default(),
+                false => Reached::elsewhere(),
+            });
         }
         if implicit_this(source.grammar)
             && site.how != How::New
@@ -307,6 +343,9 @@ impl<'a> Code<'a> {
             }
         }
         let bound = self.bound(source.id, name)?;
+        if !bound.is_empty() && bound.iter().all(|bound| *bound == Bound::Outside) {
+            return Ok(Reached::elsewhere());
+        }
         if !bound.is_empty() {
             return Ok(Reached::settled(self.follow(&bound)?));
         }
@@ -328,10 +367,7 @@ impl<'a> Code<'a> {
             source.grammar,
             Grammar::Rust | Grammar::TypeScript | Grammar::JavaScript | Grammar::Python
         ) {
-            return Reached {
-                unknown: true,
-                ..Reached::none()
-            };
+            return Reached::default();
         }
         let free = only(named, |def| {
             def.owner.is_none() && same_family(&def.path, &source.path)
@@ -341,7 +377,7 @@ impl<'a> Code<'a> {
             return Reached::settled(beside);
         }
         if source.grammar == Grammar::Go {
-            return Reached::none();
+            return Reached::elsewhere();
         }
         let package = package_of(&source.path);
         let far = free.iter().all(|def| package_of(&def.path) != package);
@@ -361,20 +397,23 @@ impl<'a> Code<'a> {
         if near.is_empty() || defs.len() == 1 {
             return Reached::settled(defs);
         }
-        Reached::settled(near)
+        Reached {
+            hint: Hint::Open,
+            ..Reached::settled(near)
+        }
     }
 
     fn qualified(&mut self, source: &Rc<Source>, site: &Site, name: &str) -> Result<Reached> {
         let text = source.masked();
         let path = qualifiers(text, site.at);
         let Some(&last) = path.last() else {
-            return Ok(Reached::none());
+            return Ok(Reached::default());
         };
         if last == "Self" {
             let owner = self.owner_at(source, site.at)?;
             return match owner {
                 Some(owner) => self.method_on(&owner.name, source.id, name),
-                None => Ok(Reached::none()),
+                None => Ok(Reached::default()),
             };
         }
         if last.starts_with(|c: char| c.is_uppercase()) {
@@ -386,7 +425,7 @@ impl<'a> Code<'a> {
         }
         let head = self.bound(source.id, path.first().copied().unwrap_or(last))?;
         if *head == [Bound::Outside] {
-            return Ok(Reached::none());
+            return Ok(Reached::elsewhere());
         }
         let named = self.defs.named(name)?;
         let inline = only(&named, |def| {
@@ -410,9 +449,11 @@ impl<'a> Code<'a> {
                 && same_family(&def.path, &source.path)
                 && qualifiers_match(&path, &def.path, &scope).is_some()
         });
-        Ok(Reached {
-            unknown: matching.is_empty() && (path[0] == "crate" || self.unnamed_crate()),
-            ..self.nearest(&source.path, matching)
+        let named = source.grammar == Grammar::Rust && !self.unnamed_crate();
+        let library = path[0] == "std" || (named && self.foreign(source.id, &path)?);
+        Ok(match library && matching.is_empty() {
+            true => Reached::elsewhere(),
+            false => self.nearest(&source.path, matching),
         })
     }
 
@@ -426,7 +467,7 @@ impl<'a> Code<'a> {
         name: &str,
     ) -> Result<Reached> {
         let Some((&last, modules)) = path.split_last() else {
-            return Ok(Reached::none());
+            return Ok(Reached::default());
         };
         if modules.is_empty()
             && let Some(bound) = self.bound_of(source, at, last)
@@ -438,8 +479,8 @@ impl<'a> Code<'a> {
             if let Some(&home) = homes.first() {
                 return self.method_on(last, home, name);
             }
-            if self.foreign(source.id, modules)? {
-                return Ok(Reached::none());
+            if self.foreign(source.id, modules)? && !self.unnamed_crate() {
+                return Ok(Reached::elsewhere());
             }
         }
         let bound = self.bound(source.id, last)?;
