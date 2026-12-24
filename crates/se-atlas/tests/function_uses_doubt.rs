@@ -155,6 +155,10 @@ fn names_that_only_look_like_uses_are_not_certain() -> TestResult {
                 "local Door = {}\nfunction Door.shut() end\nDoor.shut()\nio.shut()\n",
             ),
             (
+                "lib/a.dart",
+                "class Door {\n  static void remake() {}\n}\nvoid go() {\n  Door.remake();\n  Req.remake();\n}\n",
+            ),
+            (
                 "kt/com/acme/notes/Store.kt",
                 "package com.acme.notes\n\nclass Store {\n  val notes = 1\n}\n",
             ),
@@ -169,6 +173,9 @@ fn names_that_only_look_like_uses_are_not_certain() -> TestResult {
     assert_eq!(at(&found(&repo, "R.Make")?), [2]);
     assert_eq!(at(&found(&repo, "Gateway.close")?), [6]);
     assert_eq!(at(&found(&repo, "lua/a.lua:2")?), [3]);
+    // Asked by name too, a call on its own line is told of.
+    let made = found(&repo, "remake")?;
+    assert_eq!((lines(&made), made.open), ((0, 2), 2), "{made:?}");
     assert_eq!(at(&found(&repo, "Store.notes")?), [0u32; 0]);
     Ok(())
 }

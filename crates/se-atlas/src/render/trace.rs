@@ -185,16 +185,17 @@ impl<'a> Shown<'a> {
         };
         let place = self.place(at)?;
         let known = understood(place.path.as_str());
+        // The lines that say the name; those that declare a namesake do too.
+        let ends = self.value.to.as_ref().map_or(0, |end| end.declarations);
+        let namesake = (ends > 1).then(|| "other declarations share the name".to_owned());
+        let said = self.caveat().said().or(namesake).filter(|_| callers);
         let mut listed = self.under(at, callers).peekable();
         Some(if listed.peek().is_none() {
             // The calls found of it were cut to fit.
             let near = |call: &TraceCall| if callers { call.to } else { call.from };
             if place.unfollowed || self.value.calls.iter().any(|call| near(call) == at) {
                 format!("{what} found but cut to fit")
-            } else if known
-                && callers
-                && let Some(said) = self.caveat().said()
-            {
+            } else if known && let Some(said) = said {
                 format!("no certain callers; {said}")
             } else if known {
                 format!("no {what} found{}", self.so_far)
@@ -204,7 +205,8 @@ impl<'a> Shown<'a> {
         } else if !callers || listed.any(|call| !self.is_test(call.from)) {
             return None;
         } else if known {
-            format!("no callers outside tests{}", self.so_far)
+            let certain = if said.is_some() { "certain " } else { "" };
+            format!("no {certain}callers outside tests{}", self.so_far)
         } else {
             "only tests are known to call it".to_owned()
         })
@@ -347,7 +349,11 @@ impl<'a> Shown<'a> {
         }
         let names = quiet.iter().filter_map(|at| self.place(*at));
         let names = names.map(|place| escape(&place.name));
-        let _ = writeln!(out, "{what} for {}", listed(names, quiet.len()));
+        let names = listed(names, quiet.len());
+        let _ = match what.split_once("; ") {
+            Some((what, why)) => writeln!(out, "{what} for {names}; {why}"),
+            None => writeln!(out, "{what} for {names}"),
+        };
     }
 
     /// Every test met, in one line, the nearest first.

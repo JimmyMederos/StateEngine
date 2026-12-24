@@ -223,13 +223,15 @@ fn own_calls(
     told: &mut Certain,
 ) -> (Vec<Edge>, OwnCalls) {
     let mut edges = Edges::default();
+    let imports = |used: &Use| matches!(used.kind, ReferenceKind::Import | ReferenceKind::Export);
+    let calls = |rank: &uses::Rank, used: &Use| !rank.0 && !used.weak && !imports(used);
+    told.1 |= places.iter().any(|(rank, used)| calls(rank, used));
     for (rank, used) in places {
-        let imports = matches!(used.kind, ReferenceKind::Import | ReferenceKind::Export);
-        if !used.weak && !imports {
+        if !used.weak && !imports(used) {
             edges.add_use(used);
-            told.1 |= !rank.0;
         }
-        if !rank.0 {
+        // An import is not shown here; alone it still says the name.
+        if !rank.0 && (told.1 || !imports(used)) {
             told.0.insert((Rc::clone(&rank.4), used.line));
         }
     }

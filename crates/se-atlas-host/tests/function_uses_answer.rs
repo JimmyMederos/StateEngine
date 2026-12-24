@@ -170,6 +170,50 @@ fn lines_left_out_for_want_of_proof_are_counted_and_make_the_answer_incomplete()
     live.stop(STOP_TIMEOUT)
 }
 
+/// A namesake says the name too, so none of them is told to have no use.
+#[test]
+fn of_several_declarations_none_is_told_to_have_no_uses() -> TestResult {
+    let unix = "#include \"plat.h\"\n\nint plat_open(int n) {\n  return n;\n}\n";
+    let mut live = LiveRoot::start(
+        "function-uses-namesakes",
+        &[
+            ("include/plat.h", "#pragma once\nint plat_open(int n);\n"),
+            ("src/unix/plat.c", unix),
+            ("src/win/plat.c", unix),
+            ("py/tools.py", "def helper():\n    pass\n"),
+            ("py/app.py", "from tools import helper\n"),
+            (
+                "src/app.c",
+                "#include \"plat.h\"\n\nint main(void) {\n  return plat_open(1);\n}\n",
+            ),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let listed = text(&asked(&live, "plat_open")?)?;
+    assert!(listed.contains(" · 1 use\n"), "{listed}");
+    assert!(listed.contains(" · no certain uses\n"), "{listed}");
+    let callers = |target: &str| {
+        let input = AtlasTrace {
+            from: None,
+            to: Some(Box::new(AtlasTarget::Auto(QueryText::new(target)?))),
+            depth: Some(1),
+            options: options(),
+        };
+        run(&live, &AtlasRead::Trace(input))
+    };
+    // An import alone calls nothing, and leaves nothing open.
+    let imported = callers("helper")?;
+    assert_eq!(imported.atlas_exit(true), Some(0));
+    let imported = text(&imported)?;
+    let only = "no certain callers; the name stands on 1 other line";
+    assert!(imported.contains(only), "{imported}");
+    let callers = text(&callers("plat_open")?)?;
+    assert!(callers.contains("src/app.c:4 main"), "{callers}");
+    let quiet = "no certain callers for plat_open, plat_open; other declarations share the name";
+    assert!(callers.contains(quiet), "{callers}");
+    live.stop(STOP_TIMEOUT)
+}
+
 /// The answer, had time run out once all that names `type_read` was read.
 fn out_of_time(answer: AnyOutput, type_read: &str) -> Outcome<AnyOutput> {
     let AnyOutput::AtlasInspect(mut late) = answer else {

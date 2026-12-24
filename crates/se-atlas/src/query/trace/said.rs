@@ -51,6 +51,15 @@ pub struct SaidLines {
     pub cut: bool,
 }
 
+/// Whether a line opens with the call `Type.name(`, which declares no `name`
+/// even where the index took it for a declaration.
+fn calls(line: &str, name: &str) -> bool {
+    let line = line.trim_start();
+    let called = line.split_once('(').map_or("", |(called, _)| called);
+    let of = called.strip_suffix(name).unwrap_or("");
+    of.ends_with('.') && !of.contains(char::is_whitespace)
+}
+
 impl Code<'_> {
     /// The lines that say the name of one of the declarations `ids`, with
     /// those already `told` left out.
@@ -81,11 +90,11 @@ impl Code<'_> {
                 *hit.path == *def.path && (def.line..=def.end_line).contains(&hit.line)
             });
             // A line that says it twice may use it too.
-            let once = |own: &usize| {
+            let only = |own: &usize| {
                 let text = found.hits.get(*own).map_or("", |hit| &hit.text);
-                find_words(text, &def.name, true).len() < 2
+                find_words(text, &def.name, true).len() < 2 && !calls(text, &def.name)
             };
-            if let Some(own) = own.filter(once) {
+            if let Some(own) = own.filter(only) {
                 found.hits.remove(own);
                 left -= 1;
             }
@@ -140,7 +149,7 @@ impl Code<'_> {
                         let places = find_words(source.line(hit.line), name, true).into_iter();
                         places.map(|(at, _)| start + at).any(|at| {
                             !self.meant.contains(&(file, at))
-                                && !source.declared_at(name, at)
+                                && (!source.declared_at(name, at) || calls(&hit.text, name))
                                 && (stands(source.masked(), at)
                                     || bare.as_ref().is_some_and(|text| stands(text, at)))
                         })
