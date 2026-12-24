@@ -25,13 +25,14 @@ use se_atlas::search::{
 };
 use se_types::code::AtlasText as _;
 use se_types::{
-    Read, Result, SeError,
+    Detail, Read, Result, SeError,
     code::{
         ATLAS_SOFT_WORK, Answer, BodyOrigin, CodeHit, ContentHash, CoverageReason, FindMethod,
         FindQuery, HitBody, HitReason, HitTarget, IndexState, IndexSummary, RecordKind,
         RelativePath, SearchHit, SearchKind, SearchMode, SearchResults, SearchScope,
         SnapshotFreshness, SymbolId, TextSearchStats,
     },
+    details,
 };
 use std::{borrow::Cow, collections::BTreeSet, time::Duration};
 
@@ -65,6 +66,12 @@ pub(crate) fn find(
     let Some(source) = shared.source() else {
         return Ok(unknown(index, STARTING));
     };
+    let mut named = query.scope.paths.iter().map(RelativePath::as_str);
+    if let Some(path) = named.find(|path| !source.holds("", path)) {
+        let path = path.to_owned();
+        let missing = Detail::AtlasNoSuchFolder(details::AtlasNoSuchFolder { path });
+        return Err(SeError::new(missing));
+    }
     let offset = match &query.next {
         Some(next) => decode_cursor(next)?,
         None => 0,

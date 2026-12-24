@@ -6,7 +6,7 @@ mod old;
 mod spot;
 
 use super::{
-    SymbolRef, WalkBounds, dir_of, imports_by_name,
+    SymbolRef, WalkBounds, imports_by_name,
     names::{Change, NameDelta},
     symbol_importers,
     target::{file_by_path, file_symbols, symbols_named, tightest_enclosing},
@@ -21,17 +21,22 @@ use crate::index::{
     },
     store::{ReadSnapshot, Reader},
 };
-use crate::search::{Budget, confirm::hit_text};
+use crate::search::{Budget, confirm::hit_text, ref_lines::said_at};
 pub use old::OldImports;
 pub use se_types::code::{UsePlace as Place, UseTotal as Total};
+use spot::Meaning;
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::{BTreeSet, HashSet},
     time::Instant,
 };
 
 /// Lines kept for one name; every line found is still counted.
 const MAX_KEPT: usize = 200;
+/// Lines shown of those that only say the word, and of a common one at all.
+const NEAR: usize = 5;
+/// The lines past which half the project says a member's name.
+const COMMON: u32 = 100;
 /// Files whose outline is read to name the function around a line.
 const MAX_OUTLINED: usize = 64;
 /// Lines of one data file worth listing: one shows how the rest say it.
@@ -55,13 +60,14 @@ fn add(total: &mut Total, lines: u32) {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Leftovers {
-    /// Code first, then by path and line.
+    /// Code first, then the nearest: the file itself, those that import it.
     pub uses: Vec<Use>,
     pub code: Total,
     pub text: Total,
-    /// Lines whose word is another declaration's, or may be. Of a moved name
-    /// those that may still take it from the old file.
+    /// Every further line that says the word, whatever it means there.
     pub others: Total,
+    /// The nearest of those: in the file itself, then where it is imported.
+    pub near: Vec<Use>,
     /// Files that import the old file without a line of code in `uses`.
     pub importers: Vec<String>,
     /// Every file that may hold the name was read whole.
@@ -96,10 +102,10 @@ pub fn leftovers(
         // `default` is every file's word; those who import this one are known.
         files.clear();
     }
-    // The changed file first.
-    let own = &delta.path;
-    files.sort_unstable_by(|a, b| (a.1 != *own, &a.1).cmp(&(b.1 != *own, &b.1)));
-    let mut outlined = 0;
+    // The changed file first, then those that import it.
+    let far = |(id, path): &(i64, String)| (*path != delta.path, !old.files.contains_key(id));
+    files.sort_unstable_by(|a, b| (far(a), &a.1).cmp(&(far(b), &b.1)));
+    let (mut outlined, mut near) = (0, Vec::new());
     for (file, path) in &files {
         if Instant::now() >= deadline {
             out.complete = false;
@@ -117,10 +123,18 @@ pub fn leftovers(
                 continue;
             }
         };
-        let (mut uses, others) = judge.read(*file, path, &bytes)?;
+        let (said, others) = judge.read(*file, path, &bytes)?;
+        let lost = |(meant, _): &(Meaning, Use)| *meant == Meaning::Lost;
+        let (uses, rest): (Vec<_>, Vec<_>) = said.into_iter().partition(lost);
+        let mut uses: Vec<Use> = uses.into_iter().map(|(_, one)| one).collect();
         let code = uses.iter().filter(|one| one.place == Place::Code).count();
         let lines = |lines: usize| u32::try_from(lines).unwrap_or(u32::MAX);
-        add(&mut out.others, others);
+        if judge.moved != Some(path) {
+            add(&mut out.others, others);
+            near.extend(rest);
+            near.sort_by_key(|(meant, _)| *meant);
+            near.truncate(NEAR);
+        }
         add(&mut out.code, lines(code));
         add(&mut out.text, lines(uses.len() - code));
         // A file whose text turned out to be code keeps every line.
@@ -145,10 +159,18 @@ pub fn leftovers(
         }
         out.uses.append(&mut uses);
     }
-    out.uses
-        .sort_by(|a, b| (a.place, &a.path, a.line).cmp(&(b.place, &b.path, b.line)));
+    out.uses.sort_by_key(|one| one.place);
     out.uses.truncate(MAX_KEPT);
+    let lines = out.code.lines.max(out.text.lines).max(out.others.lines);
+    if delta.container.is_some() && lines > COMMON {
+        // No telling whose they all are: a few of both kinds, the nearest.
+        out.uses.truncate(NEAR - 2);
+        near.truncate(NEAR - out.uses.len());
+    }
+    // The number says enough of lines that rightly say a moved name.
+    near.retain(|(meant, _)| judge.moved.is_none() || *meant == Meaning::Unclear);
     out.importers = importers.into_iter().map(str::to_owned).collect();
+    out.near = near.into_iter().map(|(_, one)| one).collect();
     Ok(out)
 }
 
@@ -185,7 +207,6 @@ fn holders(snapshot: &ReadSnapshot<'_>, name: &str) -> Result<Option<Vec<(i64, S
 /// Tells a line that uses the lost name from one that uses the same word.
 struct Judge<'a> {
     delta: &'a NameDelta,
-    old: &'a OldImports,
     /// Files that import the name from the file that lost it, when another
     /// declaration of the same name exists to be confused with.
     bound: Option<HashSet<i64>>,
@@ -262,7 +283,6 @@ impl<'a> Judge<'a> {
         let parts = split_parts(&delta.name).len();
         Ok(Self {
             delta,
-            old,
             bound,
             sources,
             distinct: parts > 1
@@ -273,8 +293,8 @@ impl<'a> Judge<'a> {
         })
     }
 
-    /// The lines of one file that use the name, and how many others say it.
-    fn read(&self, file: i64, path: &str, bytes: &[u8]) -> Result<(Vec<Use>, u32)> {
+    /// The lines of one file that use the name, and the others that say it.
+    fn read(&self, file: i64, path: &str, bytes: &[u8]) -> Result<(Vec<(Meaning, Use)>, u32)> {
         // Prose and configuration import nothing, so they are never told
         // apart by what they import.
         let foreign = is_module_source(path)
@@ -292,63 +312,44 @@ impl<'a> Judge<'a> {
             Some(sources) => sources.reach(file, path, &text)?,
             None => None,
         };
-        // Lines of a moved name that may still need the old file. Where files
-        // share the names of their folder, one beside it had it unimported.
-        let unsettled = RefCell::new(BTreeSet::new());
-        let may_need = self.moved.is_some_and(|to| {
-            let (was, now) = (dir_of(&self.old.path), dir_of(to));
-            let beside = !imports_by_name(path) && dir_of(path) == was;
-            let imports = self.old.files.contains_key(&file);
-            let package = path.ends_with(".go") && was == now;
-            path != to && !package && (imports || beside && was != now)
-        });
         let listed = Cell::new(false);
         // Whether a line says the old module, looked up once a line: generated
         // data says a name a million times in one.
         let module = module_of(&self.delta.path).unwrap_or_default();
         let known = Cell::new((0, false));
-        let (uses, others) = each_line(path, bytes, &self.delta.name, |place, spot, line| {
-            let mut meaning = None;
-            let here = match &reach {
-                Some(reach) if place == Place::Code => {
-                    let (before, rest) = line.bare.split_at_checked(spot.0).unwrap_or_default();
-                    let after = rest.get(self.delta.name.len()..).unwrap_or_default();
-                    match *meaning.insert(reach.meaning(before, after.trim_start())) {
-                        spot::Meaning::Lost => true,
-                        spot::Meaning::Other => false,
-                        spot::Meaning::Unclear => !foreign,
-                    }
+        Ok(each_line(path, bytes, self.delta, |place, spot, line| {
+            let reach = reach.as_ref().filter(|_| place == Place::Code);
+            let meaning = reach.map(|reach| {
+                let (before, rest) = line.bare.split_at_checked(spot.0).unwrap_or_default();
+                let after = rest.get(self.delta.name.len()..).unwrap_or_default();
+                reach.meaning(before, after.trim_start())
+            });
+            let other = |known| known == Meaning::Other || known == Meaning::Unclear && foreign;
+            if other(meaning.unwrap_or(Meaning::Unclear)) {
+                return Meaning::Other;
+            }
+            let stale = |to| {
+                if known.get().0 != line.number {
+                    let named = !find_words(line.quoted, module, true).is_empty();
+                    known.set((line.number, named));
                 }
-                Some(_) | None => !foreign,
-            };
-            let means = || here && self.means(place, line.of(place), spot);
-            let Some(to) = self.moved else {
-                return means();
-            };
-            if known.get().0 != line.number {
-                let named = !find_words(line.quoted, module, true).is_empty();
-                known.set((line.number, named));
-            }
-            let named = known.get().1;
-            // A moved name is still right wherever it is not imported.
-            if place != Place::Code || self.delta.container.is_some() {
-                return named && path != to && means();
-            }
-            if !means() {
-                return false;
-            }
-            if meaning.is_some_and(|known| known == spot::Meaning::Lost || named) {
+                let named = known.get().1;
+                // A moved name is still right wherever it is not imported.
+                if place != Place::Code || self.delta.container.is_some() {
+                    return named && path != to;
+                }
                 // One line where the import does not name its module beside it.
-                let first = !listed.replace(true);
-                return named || first;
+                meaning.is_some_and(|known| known == Meaning::Lost || named)
+                    && (!listed.replace(true) || named)
+            };
+            // Where a name comes by an import, no other line needs the old file.
+            let settled = place != Place::Code || imports_by_name(path);
+            match self.means(place, line.of(place), spot) && self.moved.is_none_or(stale) {
+                true => Meaning::Lost,
+                false if self.moved.is_some() && settled => Meaning::Other,
+                false => Meaning::Unclear,
             }
-            if may_need {
-                unsettled.borrow_mut().insert(line.number);
-            }
-            false
-        });
-        let unsettled = u32::try_from(unsettled.into_inner().len()).unwrap_or(u32::MAX);
-        Ok((uses, self.moved.map_or(others, |_| unsettled)))
+        }))
     }
 
     /// Whether `path` is in the module that declared the name, which in Rust
@@ -451,14 +452,16 @@ impl<'l> Masks<'l> {
     }
 }
 
-/// The lines of one file that say `name` as a whole word and `keep` accepts
-/// at one of its places, and how many it refuses. Binary content has no lines.
+/// The lines of one file that say the lost name as a whole word, with what
+/// `meaning` makes of them, and how many do not mean it; only the first of
+/// those are given. Binary content has no lines.
 fn each_line(
     path: &str,
     bytes: &[u8],
-    name: &str,
-    keep: impl Fn(Place, (usize, usize), Masks<'_>) -> bool,
-) -> (Vec<Use>, u32) {
+    delta: &NameDelta,
+    meaning: impl Fn(Place, (usize, usize), Masks<'_>) -> Meaning,
+) -> (Vec<(Meaning, Use)>, u32) {
+    let name = delta.name.as_str();
     let Some(raw) = decode::text(bytes).filter(|raw| !find_words(raw, name, true).is_empty())
     else {
         return (Vec::new(), 0);
@@ -466,9 +469,10 @@ fn each_line(
     let grammar = Grammar::detect_in(path, &raw);
     let bare = lex::mask_for(grammar, &raw);
     let quoted = lex::mask_comments_for(grammar, &raw);
-    let (mut uses, mut others) = (Vec::new(), 0u32);
+    let (mut out, mut others) = (Vec::new(), 0u32);
     let masked = quoted.split('\n').zip(bare.split('\n'));
-    for (number, (raw, (quoted, bare))) in raw.split('\n').zip(masked).enumerate() {
+    let lines = raw.split('\n').zip(masked).enumerate();
+    for (number, (raw, (quoted, bare))) in lines.filter(|(_, (raw, _))| raw.contains(name)) {
         let line = Masks {
             number: u32::try_from(number + 1).unwrap_or(u32::MAX),
             raw,
@@ -484,21 +488,25 @@ fn each_line(
             _ if !find_words(quoted, name, true).is_empty() => Place::String,
             _ => Place::Comment,
         };
-        let said = find_words(line.of(place), name, true);
-        others = others.saturating_add(u32::from(!said.is_empty()));
-        if let Some((at, _)) = said.into_iter().find(|spot| keep(place, *spot, line)) {
-            others -= 1;
-            uses.push(Use {
+        let spots = said_at(line.of(place), name, delta.kind.is_member());
+        let said = spots.iter().map(|at| (meaning(place, *at, line), at.0));
+        let Some((meant, at)) = said.min() else {
+            continue;
+        };
+        others = others.saturating_add(u32::from(meant != Meaning::Lost));
+        if meant == Meaning::Lost || others as usize <= NEAR {
+            let one = Use {
                 path: path.to_owned(),
                 line: line.number,
                 text: hit_text(raw, at),
                 enclosing: None,
                 place,
                 more_in_file: 0,
-            });
+            };
+            out.push((meant, one));
         }
     }
-    (uses, others)
+    (out, others)
 }
 
 /// A file's module name as an import spells it.

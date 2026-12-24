@@ -1,10 +1,11 @@
 //! `find --language` keeps any language by the name people give it, and
-//! refuses a name no file could carry instead of answering "no matches".
+//! refuses a name no file could carry instead of answering "no matches", as
+//! it does a folder that is not there.
 mod support;
 
 use se_types::{
     StopReason,
-    code::{AtlasText, HitTarget, Language, SearchKind},
+    code::{AtlasText, HitTarget, Language, RelativePath, SearchKind},
 };
 use support::*;
 
@@ -58,5 +59,36 @@ fn any_language_filters_by_its_name_and_a_misspelt_one_is_refused() -> TestResul
     assert_eq!(find(&["C++"])?, ["src/queue.cpp"]);
     assert_eq!(find(&["code"])?, ["src/queue.mylang"]);
     assert!(find(&["rust", "rubby"]).is_err());
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn a_folder_that_is_not_there_is_said_so_and_an_empty_one_has_no_matches() -> TestResult {
+    let mut live = LiveRoot::start(
+        "folder-filter",
+        &[("src/queue.rs", "pub fn shared_name() {}\n")],
+    )?;
+    let _ = wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    std::fs::create_dir(live.repo.join("empty"))?;
+    let find = |folders: &[&str]| -> Result<_, Box<dyn std::error::Error>> {
+        let mut query = find_query(SearchKind::All, "shared_name", budget(20, 65_536)?, None)?;
+        for folder in folders {
+            query.scope.paths.push(RelativePath::new(*folder)?);
+        }
+        Ok(live.root()?.find(&query, &DenyAllRecords))
+    };
+    for folders in [&["scr"][..], &["src", "src/deep"]] {
+        let error = find(folders)?
+            .err()
+            .ok_or("a missing folder was searched")?;
+        assert_eq!(error.body.class().exit_code(), 2, "{error}");
+        let missing = folders.last().copied().unwrap_or_default();
+        let told = format!("there is no folder or file `{missing}` in this project");
+        assert!(error.to_string().contains(&told), "{error}");
+    }
+    for (folder, hits) in [("src", 1), ("src/queue.rs", 1), ("empty", 0)] {
+        let found = present(find(&[folder])??.data)?;
+        assert_eq!(found.page.items().len(), hits, "{folder}");
+    }
     live.stop(STOP_TIMEOUT)
 }

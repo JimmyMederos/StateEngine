@@ -25,14 +25,14 @@ const MAX_RIVALS: usize = 24;
 /// Files that one set of declarations is followed through.
 const MAX_SUPPLIERS: usize = 2048;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Meaning {
     /// The declaration that is gone, or a way to it that now ends nowhere.
     Lost,
-    /// Another declaration, or something outside the index.
-    Other,
     /// The index cannot tell.
     Unclear,
+    /// Another declaration, or something outside the index.
+    Other,
 }
 
 /// Where a name can be had from: the files that declare it, and those that
