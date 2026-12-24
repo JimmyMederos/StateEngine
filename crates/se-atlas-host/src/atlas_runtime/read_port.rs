@@ -6,12 +6,16 @@ use super::read_slot::{Bounded, ReadSlot};
 use super::record_fence::*;
 use se_repository::managed_worktree::ManagedWorktree;
 use se_types::{
-    AgentId, ProjectId, Result, SeError,
+    AgentId, NativePath, ProjectId, Result, SeError,
     code::{IndexSummary, RootId},
 };
 use std::sync::{Arc, OnceLock};
 #[cfg(feature = "listener")]
 use std::time::Instant;
+
+/// The root a question is about, when not the project's saved one; and what
+/// its answer says first, when the folder it was asked from is not indexed.
+pub type Place = (Option<RootId>, Option<String>);
 
 /// Object-safe owner-loop handoff: summaries and the v5 engine for admitted
 /// queries. No cache connection is lent across this boundary.
@@ -35,6 +39,11 @@ pub trait AtlasReadPort: Send + Sync {
             "Atlas worktree",
             "this controller cannot index a temporary agent's worktree; restart the host",
         ))
+    }
+    /// Which checkout a question asked from `folder` is about. A linked
+    /// worktree starts being indexed here; repeating it is cheap.
+    fn place(&self, _project: &ProjectId, _folder: &std::path::Path) -> Result<Place> {
+        Ok(Place::default())
     }
     /// Stop indexing a temporary agent's worktree and delete its index,
     /// including one an earlier host left behind.
@@ -105,6 +114,18 @@ impl AtlasOwnerPort {
             .get()
             .ok_or_else(no_controller)?
             .observe_worktree(project, agent, worktree)
+    }
+    /// What a question from `folder` is about; a chosen `root` is meant itself.
+    pub fn place(
+        &self,
+        project: &ProjectId,
+        root: Option<&RootId>,
+        folder: Option<&NativePath>,
+    ) -> Result<Place> {
+        match (self.reader.get(), root, folder) {
+            (Some(reader), None, Some(folder)) => reader.place(project, &folder.to_local()?),
+            _ => Ok((root.cloned(), None)),
+        }
     }
     /// Nothing to release when this host has no controller.
     pub fn release_worktree(

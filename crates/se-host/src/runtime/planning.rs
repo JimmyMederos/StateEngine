@@ -47,7 +47,8 @@ impl Planner {
                     .is_ok_and(|now_us| self.external.has_reconcilable_leases(now_us))
             }
             (HostedInput::Operation(AnyOp::AtlasAsk(input)), se_store::Scope::Project(project)) => {
-                crate::atlas_queries::starting(&self.atlas, project, input.options.root.as_ref())
+                let root = call.asked_root(&self.atlas, project, input.options.root.as_ref());
+                crate::atlas_queries::starting(&self.atlas, project, root.as_ref())
             }
             _ => false,
         }

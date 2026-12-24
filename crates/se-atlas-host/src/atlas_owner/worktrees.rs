@@ -2,6 +2,7 @@
 //! catalogue never lists them: each is registered for its agent, and ended
 //! when the host settles that worktree or the agent retires. Ending one stops
 //! its writer and watcher, then deletes its index folder.
+mod folders;
 use super::*;
 use se_core::admission::read_scope;
 use se_repository::managed_worktree::{self as managed, ManagedWorktree};
@@ -13,6 +14,9 @@ use std::{path::Path, sync::TryLockError};
 /// two kinds never collide and a leftover index folder says which kind it was.
 const WORKTREE_ID_MILLIS: u64 = 2;
 const AGENT_PAGE: u32 = 100;
+const STILL_CLOSING: &str = "its earlier index is still closing; retry shortly";
+/// A worktree's root, or why it has none.
+type Opened = std::result::Result<RootId, String>;
 /// Pause between looks at a release another thread is finishing.
 const RELEASE_LOOK: Duration = Duration::from_millis(5);
 
@@ -29,7 +33,7 @@ pub(super) struct Closing {
     held: bool,
 }
 
-/// The one root and index folder a recorded worktree always gets.
+/// The one root and index folder a worktree always gets.
 fn spec(project: &ProjectId, worktree: &ManagedWorktree, home: &Path) -> Result<RootSpec> {
     se_types::validate_id_filename(project.as_str(), "Atlas project ID")?;
     if !worktree.path.is_absolute() {
@@ -109,26 +113,36 @@ impl Service {
             Ok(false) => return Err(refused(worktree, "the folder is gone")),
             Err(reason) => return Err(refused(worktree, &reason)),
         }
-        {
-            let mut roots = self.roots()?;
-            if roots.iter().any(|known| known.spec == spec) {
-                return Ok(id);
-            }
-            if self.closing()?.iter().any(|last| last.id == id) {
-                return Err(refused(
-                    worktree,
-                    "its earlier index is still closing; retry shortly",
-                ));
-            }
-            let root = self.start_root(&spec)?;
-            let origin = RootOrigin::DelegateWorktree(agent.clone());
-            roots.push(Registered { spec, origin, root });
+        let origin = RootOrigin::DelegateWorktree(agent.clone());
+        let opened = self.open_worktree(self.roots()?, spec, origin)?;
+        opened.map_err(|why| refused(worktree, &why))
+    }
+
+    /// Index `spec`'s worktree for `origin`, whatever it was indexed for
+    /// before; or say why not.
+    fn open_worktree(
+        &self,
+        mut roots: MutexGuard<'_, Vec<Registered>>,
+        spec: RootSpec,
+        origin: RootOrigin,
+    ) -> Result<Opened> {
+        let id = spec.root.clone();
+        if let Some(known) = roots.iter_mut().find(|known| known.spec.root == id) {
+            (known.spec, known.origin) = (spec, origin);
+            return Ok(Ok(id));
         }
+        if self.closing()?.iter().any(|last| last.id == id) {
+            return Ok(Err(STILL_CLOSING.into()));
+        }
+        let project = spec.project.clone();
+        let root = self.start_root(&spec)?;
+        roots.push(Registered { spec, origin, root });
+        drop(roots);
         if self.enabled {
-            self.need_feed([project.clone()])?;
+            self.need_feed([project])?;
             self.interests.wake_owner();
         }
-        Ok(id)
+        Ok(Ok(id))
     }
 
     /// Stop `worktree`'s index and delete its folder before `until`. What does
@@ -169,7 +183,7 @@ impl Service {
     ) -> Result<()> {
         let mut closing = self.closing()?;
         let at = roots.iter().position(|known| {
-            &known.spec.root == id && matches!(known.origin, RootOrigin::DelegateWorktree(_))
+            &known.spec.root == id && !matches!(known.origin, RootOrigin::Project)
         });
         let root = at.and_then(|at| roots.swap_remove(at).root);
         if closing.iter().any(|last| &last.id == id) {
@@ -267,7 +281,7 @@ impl Service {
                 && let Err(error) =
                     self.close_held(&id, &directory, root, Instant::now() + REPLACE_STOP)
             {
-                report("Finished agent's code index was not removed", &error);
+                report("Finished worktree's code index was not removed", &error);
             }
         }
         for last in self.closing()?.iter().filter(|last| !last.held) {
@@ -290,7 +304,7 @@ impl Service {
                     RootOrigin::DelegateWorktree(agent) => {
                         Some((agent.clone(), known.spec.root.clone()))
                     }
-                    RootOrigin::Project => None,
+                    RootOrigin::Project | RootOrigin::Asked { .. } => None,
                 })
                 .collect();
             if held.is_empty() {

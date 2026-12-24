@@ -97,9 +97,7 @@ fn heading(answer: &AskAnswer, several: bool) -> String {
 fn missed(answer: &AskAnswer, missing: &Missing) -> String {
     let name = terminal::preview_line(&missing.name, QUESTION_BYTES, "…");
     let here = match &answer.reply {
-        AskReply::Find(found) if !found.answer.index.negative_complete() => {
-            "in what is indexed so far"
-        }
+        AskReply::Find(found) if !found.answer.index.negative_complete() => "in what is indexed",
         _ => "here",
     };
     let what = match (answer.read_as, &missing.file) {

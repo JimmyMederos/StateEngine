@@ -68,6 +68,9 @@ pub struct CliSelections {
     /// seat. Only narrows authority; both the CLI and the host re-check it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub act_as: Option<String>,
+    /// Where an Atlas question that names no project is asked from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<se_types::NativePath>,
 }
 impl CliSelections {
     /// Whether applying these selections makes the call need a human

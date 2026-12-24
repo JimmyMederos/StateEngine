@@ -42,6 +42,13 @@ enum RootOrigin {
     /// A temporary agent's own worktree, until it is settled or that agent
     /// retires. The catalogue never lists it, so a scan never ends it.
     DelegateWorktree(AgentId),
+    /// A worktree someone made with Git, since a question came from it. It
+    /// ends once its folder is gone or its questions have stopped.
+    Asked {
+        last: Instant,
+        /// When Git made the worktree: another one can take its path.
+        made: Option<std::time::SystemTime>,
+    },
 }
 
 /// One registered worktree; `root` is absent while Atlas is disabled.
@@ -56,7 +63,7 @@ impl Registered {
         &self.spec.project == project
             && match self.origin {
                 RootOrigin::Project => true,
-                RootOrigin::DelegateWorktree(_) => false,
+                RootOrigin::DelegateWorktree(_) | RootOrigin::Asked { .. } => false,
             }
     }
 }
@@ -315,6 +322,7 @@ impl Service {
         // Read before the feed queue is taken: a failed read keeps it queued.
         let changed = self.feeding.lock().map_err(|_| busy())?.clone();
         self.close_retired(host, &changed)?;
+        self.close_unasked(Instant::now(), &mut pass)?;
         self.finish_closing(&mut pass)?;
         // The queue first: a root released after this look waits for this pass
         // and then leaves the queue, so it is never queued again.

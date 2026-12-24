@@ -323,14 +323,9 @@ impl ExternalBackend {
         operation: AnyOp,
         options: &ClientOptions,
     ) -> Result<se_core::ops::AnyOutput> {
-        crate::ipc::forward_owned(
-            &self.endpoint,
-            ClientCredential::ExternalSession(Secret::new(capability.expose().to_vec())?),
-            operation,
-            &Default::default(),
-            None,
-            options,
-        )
+        // As for the command: naming the project says which checkout is meant.
+        let folder = self.spec.project_name.is_none().then_some(&self.spec.cwd);
+        crate::ipc::forward_seat(&self.endpoint, capability, operation, folder, options)
     }
 
     /// Whether the seat's own session ended, not just one operation's target:

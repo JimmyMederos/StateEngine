@@ -23,6 +23,8 @@ use std::{
     time::Instant,
 };
 
+pub(crate) mod linked;
+
 /// Changed files listed by name in a [`Witness`]; the rest are only counted.
 pub const MAX_LISTED_FILES: usize = 10;
 /// Files larger than this are listed without line counts.
@@ -577,7 +579,17 @@ fn open_managed(
     repository: &Repository,
     recorded: &ManagedWorktree,
 ) -> Result<Option<Repository>, String> {
-    match std::fs::symlink_metadata(&recorded.path) {
+    let name = admin_name(recorded).map_err(|refusal| refusal.reason)?;
+    open_linked(repository, &recorded.path, name)
+}
+
+/// The worktree Git knows as `name`, when a real folder at `path` is it.
+fn open_linked(
+    repository: &Repository,
+    path: &Path,
+    name: &str,
+) -> Result<Option<Repository>, String> {
+    match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("cannot read the worktree folder: {error}")),
         Ok(found) if !found.is_dir() => {
@@ -585,26 +597,20 @@ fn open_managed(
         }
         Ok(_) => {}
     }
-    let parent = recorded
-        .path
+    let parent = path
         .parent()
         .ok_or("the worktree path has no parent folder")?;
-    let leaf = recorded.path.file_name().unwrap_or(OsStr::new(""));
+    let leaf = path.file_name().unwrap_or(OsStr::new(""));
     match DirHandle::open_root(parent).and_then(|parent| parent.inspect_child(leaf)) {
         Ok(found) if found.kind == ChildKind::Dir && !found.is_mount_root => {}
         Ok(_) => return Err("the worktree path is a link or mount".into()),
         Err(error) => return Err(format_dir_op_err(&error)),
     }
-    let worktree = Repository::open_ext(
-        &recorded.path,
-        RepositoryOpenFlags::NO_SEARCH,
-        &[] as &[&OsStr],
-    )
-    .map_err(|error| format!("cannot open the worktree: {}", error.message()))?;
+    let worktree = Repository::open_ext(path, RepositoryOpenFlags::NO_SEARCH, &[] as &[&OsStr])
+        .map_err(|error| format!("cannot open the worktree: {}", error.message()))?;
     let same = |a: &Path, b: &Path| -> Result<bool, String> {
         Ok(real(a).map_err(|r| r.reason)? == real(b).map_err(|r| r.reason)?)
     };
-    let name = admin_name(recorded).map_err(|refusal| refusal.reason)?;
     let admin = repository.commondir().join("worktrees").join(name);
     if !worktree.is_worktree() || !same(worktree.path(), &admin)? {
         return Err("the folder no longer belongs to the project's repository".into());
@@ -612,7 +618,7 @@ fn open_managed(
     let listed = repository
         .find_worktree(name)
         .map_err(|error| format!("Git cannot read its worktree record: {}", error.message()))?;
-    if !same(listed.path(), &recorded.path)? {
+    if !same(listed.path(), path)? {
         return Err("Git lists this worktree at another path".into());
     }
     Ok(Some(worktree))

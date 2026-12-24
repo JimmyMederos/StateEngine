@@ -130,6 +130,7 @@ impl AdmissionContext {
         let mut snapshot = phase
             .into_snapshot(se_core::admission::read_scope(&admission))
             .map_err(|error| store_error(&error))?;
+        let linked = se_repository::linked(cwd);
         let result = (|| {
             let mut after = None;
             let mut candidates = Vec::new();
@@ -171,9 +172,8 @@ impl AdmissionContext {
                                 ));
                             }
                         };
-                        if cwd.starts_with(&root) {
-                            candidates.push((root.components().count(), project.clone()));
-                        }
+                        let near = se_repository::nearness(&root, cwd, linked.as_ref());
+                        candidates.extend(near.map(|near| (near, project.clone())));
                     }
                 }
                 match next {

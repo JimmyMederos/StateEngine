@@ -635,6 +635,9 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+/// Said under a search that found nothing, where it may still be.
+const UNSEARCHED: &str = "[ignored files and other folders were not searched]\n";
+
 /// Compact Atlas text for one surface; `None` for a non-Atlas output.
 pub fn compact(
     output: &se_core::ops::AnyOutput,
@@ -642,7 +645,20 @@ pub fn compact(
     explain: bool,
     surface: se_atlas::render::Surface,
 ) -> se_atlas::errors::AtlasResult<Option<String>> {
-    let write = || compact_text(output, max_bytes, explain, surface);
+    let write = || {
+        let about = output.elsewhere().map(se_atlas::render::escape);
+        let first = about.map_or_else(String::new, |about| format!("[{about}]\n"));
+        let room = max_bytes.saturating_sub(first.len());
+        let Some(mut text) = compact_text(output, room, explain, surface)? else {
+            return Ok(None);
+        };
+        let nothing =
+            |line: &str| line.starts_with("no matches") || line.starts_with("closest matches");
+        if first.is_empty() && text.lines().any(nothing) && text.len() + UNSEARCHED.len() <= room {
+            text.push_str(UNSEARCHED);
+        }
+        Ok(Some(first + &text))
+    };
     se_atlas::contained::contained("this question", write, |_| ())
 }
 
