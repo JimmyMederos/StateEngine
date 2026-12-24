@@ -6,7 +6,7 @@ use se_atlas::{
     render::{self, Surface, escape},
 };
 use se_core::ops::{
-    AskAnswer, AskReply, AtlasAskOutput, FileList, INSPECT_MIN_BYTES, LiveScan, Missing, ReadAs,
+    AskAnswer, AskReply, AtlasAskOutput, FileList, INSPECT_MIN_BYTES, Missing, ReadAs,
 };
 use se_types::{SeError, code::*, terminal};
 
@@ -141,7 +141,6 @@ fn body(
             text
         }
         AskReply::Files(found) => files(found),
-        AskReply::Scan(found) => scan(found),
         AskReply::Trace(found) => render::trace(&found.answer, max_bytes, surface)
             .or_else(|error| refused(&error.body))?,
         AskReply::Refused(error) => refused(error)?,
@@ -178,33 +177,6 @@ fn files(found: &FileList) -> String {
     if !found.complete {
         text.push_str("[more files: ask with more of the path]\n");
     }
-    text
-}
-
-fn scan(found: &LiveScan) -> String {
-    let mut text = String::new();
-    let mut file = "";
-    for line in &found.lines {
-        if line.path.as_str() != file {
-            file = line.path.as_str();
-            text.push_str(&escape(file));
-            text.push('\n');
-        }
-        if line.line > 0 {
-            text.push_str(&format!(
-                "  L{} {}\n",
-                line.line,
-                terminal::preview_line(line.text.trim(), QUESTION_BYTES, " …")
-            ));
-        }
-    }
-    match (found.lines.is_empty(), found.complete) {
-        (true, true) => text.push_str("no matches\n"),
-        (true, false) => text.push_str("no matches yet (the scan stopped early)\n"),
-        (false, false) => text.push_str("[partial: more lines may match]\n"),
-        (false, true) => {}
-    }
-    text.push_str(LIVE);
     text
 }
 

@@ -14,7 +14,6 @@ mod diff_reads;
 mod dirty;
 mod engine;
 mod error;
-mod failures;
 mod filter;
 mod githead;
 mod ignores;
@@ -28,8 +27,6 @@ mod watch;
 pub(crate) mod wire;
 
 pub(crate) use authorship::RecentEdit;
-#[cfg(feature = "listener")]
-pub(crate) use error::index_error;
 pub(crate) use error::report;
 pub use filter::{Reported, classify};
 pub(crate) use read::HookEdit;

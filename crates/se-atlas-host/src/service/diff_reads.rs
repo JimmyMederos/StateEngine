@@ -15,19 +15,17 @@ use se_atlas::{
         SymbolRef,
         blocks::{Home, homes},
         cochange::{Companions, companions},
-        leftovers::{Leftovers, Mentions, file_leftovers, leftovers, mentions},
+        leftovers::{Leftovers, leftovers},
         names::{NameDelta, Texts, changed_names},
         outlines::Outlines,
     },
 };
 use se_types::{AgentId, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     time::{Duration, Instant},
 };
 
-/// How long finding the types that `impl` blocks belong to may take.
-const HOME_WORK: Duration = Duration::from_millis(150);
 /// How often a wait for the writer looks again.
 const SETTLE_POLL: Duration = Duration::from_millis(15);
 
@@ -95,29 +93,10 @@ impl Root {
         self.read_leftovers(|reader, source| leftovers(reader, source, delta, deadline))
     }
 
-    /// What still names a file that is gone from `path`, by `deadline`.
-    pub(crate) fn file_leftovers(&self, path: &str, deadline: Instant) -> Result<Leftovers> {
-        self.read_leftovers(|reader, source| file_leftovers(reader, source, path, deadline))
-    }
-
-    /// How many lines besides the `known` ones say a name that `delta`
-    /// declares differently at `line`, counted until `deadline`.
-    pub(crate) fn mentions(
-        &self,
-        delta: &NameDelta,
-        line: u32,
-        known: &BTreeMap<String, BTreeSet<u32>>,
-        deadline: Instant,
-    ) -> Result<Mentions> {
-        self.read_leftovers(|reader, source| mentions(reader, source, delta, line, known, deadline))
-    }
-
     /// Which of `symbols` each block that reopens a type belongs to.
     pub(crate) fn block_homes(&self, symbols: &[SymbolRef], capped: bool) -> Result<Vec<Home>> {
-        self.shared.with_reader(|reader| {
-            let deadline = Instant::now() + HOME_WORK;
-            homes(reader, symbols, capped, deadline).map_err(|e| index_error(&e))
-        })
+        self.shared
+            .with_reader(|reader| homes(reader, symbols, capped).map_err(|e| index_error(&e)))
     }
 
     fn read_leftovers<T: Default>(

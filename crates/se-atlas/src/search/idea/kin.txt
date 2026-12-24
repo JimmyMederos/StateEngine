@@ -172,498 +172,357 @@
 = window win
 = write written writer wrote
 
-abort cancel stop interrupt
-accept admit admission allow
-account profile user
-action operation command
-activate enable arm
-add append insert push attach
-adjust tune scale
-agent bot worker assistant
-alert notice notification warning toast
-allow permit grant approve permission approval consent authorize
-amount total count quantity
-analyze inspect examine scan
+abort cancel interrupt
+accept admission admit receive
+account profile
+acquire grab obtain
+action operation
+activate arm
+add append attach insert push
+adjust scale tune
+agent assistant bot worker
+alert notice notification notify toast warn warning
+allow accept approval approve authorize consent enable grant permission permit
+amount price quantity total
+analyze examine inspect scan
 ancestor parent
 answer reply respond response
-array list vector vec slice
-ask prompt question request
-assert check expect ensure
-assign set bind
-attempt try retry
-available ready present
-avoid prevent skip guard
-backup snapshot copy
-base root
-begin start initial
-bind attach associate link
-blank empty whitespace
-block chunk segment
+argument parameter
+array slice vec vector
+ask prompt question
+assert ensure expect validate
+attempt retry try
+available present ready
+begin initial
+bind assign associate attach
+block chunk deny forbid prevent section segment wait
 border edge outline
-bound limit
 branch git ref
-brief summary short
-build compile construct
-bundle package archive
-cache memo memoize cached
+brief short
+build compile construct make prepare
+bundle archive package
+cache cached memo memoize remember reuse
 calculate compute derive measure
-call invoke
-cap limit ceiling bound maximum
+cap bound ceiling maximum
 cause reason why
-change modify update edit mutate alter
+change alter edit modify mutate switch update
 changed dirty modified
-check verify validate ensure confirm
-child descendant nested sub
-choose select pick prefer
-clean cleanup clear tidy
-clear reset empty
+check assert confirm ensure poll validate verify
+child descendant nest nested sub
+choose pick prefer
+clean cleanup clear normalize prune sanitize tidy
+clear erase purge reset
 click press tap
-clone copy duplicate
-close shut end dismiss
+close disconnect dismiss end quit shut shutdown similar
 collapse fold
-collect gather accumulate
+collect accumulate
 color colour theme
-combine merge join concat concatenate
-command shell cli
-compact compress summarize condense
-compare diff match
-complete finish done finalize
-component widget view
-confirm acknowledge ack verify
-connect dial link attach
-connection socket link transport
-consume drain take
-contain include has within
+combine concat concatenate join merge
+command action cli
+compact compress condense shrink summarize
+compare diff
+complete done finalize
+component widget
+confirm ack acknowledge
+connect attach dial
+connection socket transport
+contain has include within
 container sandbox
-convert transform map cast into translate
-copy clone duplicate
-correct fix repair
-cost price money currency usd dollar
-count number total tally
+convert cast into map transform translate
+copy backup clone transfer
+correct fix
+cost dollar money price usd
+count amount length number quantity tally total
 crash panic
-create make new build construct generate mint
-credential secret token password key
-currency dollar usd price money
-current active present now
-cut truncate trim clip shorten slice
-damaged corrupt broken invalid
-date time day calendar
-deadline timeout expire
-decode parse deserialize read
-decrease reduce lower decrement
-default fallback
-delay sleep wait debounce throttle
-delete remove drop erase discard purge clear prune unlink evict forget
-deliver send dispatch
-deny refuse reject forbid disallow decline block
-description summary label
-detach disconnect unlink
-detect discover recognize identify find
-dialog modal popup prompt
-dictionary map record object
-directory folder path
+create build construct generate make mint new
+credential key password
+currency cost dollar money price usd
+current active now present
+cut clip shorten slice trim truncate
+damaged broken corrupt
+date calendar day
+decode deserialize parse
+decrease decrement lower reduce
+delay debounce later sleep slow throttle wait
+delete clear discard drop erase evict forget prune purge remove unlink wipe
+deliver dispatch
+deny decline disallow forbid reject
+detach unlink
+detect discover identify recognize
+dialog popup prompt
+dictionary object
 disable deactivate off
-disconnect close drop
-disk filesystem file storage
-display show render print draw view present
-divide split separate partition chunk
-download fetch pull
-draft pending unsaved
-duplicate dedup dedupe repeated unique
-edit change modify patch
-element item entry node
-emit send publish fire dispatch
-empty none blank zero
-enable activate turn allow
-encode serialize format
-end finish terminate last
-endpoint url route address
-enumerate list walk iterate
-enter input type
-entry item record row
-erase wipe delete clear
-error failure fail fault problem exception
-escape quote encode
+disconnect detach drop
+disk file filesystem storage
+display draw present print render screen show view
+divide chunk partition separate split
+drain consume flush
+duplicate clone copy dedup dedupe repeat repeated unique
+edit patch
+element item node
+emit dispatch fire
+empty blank clear none zero
+enable activate turn
+encode serialize
+endpoint address
+entry element item row
+error exception fail failure fault problem
+escape encode quote
 estimate approximate guess
-event message signal notification
-evict expire drop
-exceed over overflow above
-execute run spawn invoke launch
-exist present has
-exit quit leave status
-expand unfold open extend
-expired stale old
-export share
-extract parse pull take pick
-fail error failure
+event notification signal
+evict drop
+exceed above over overflow
+execute invoke launch run spawn
+exist has present
+exit leave quit shutdown status
+expand extend open unfold
+expire deadline evict retire timeout
+expired old
+extract parse pick pull
+fail failure
 fallback default otherwise
-fetch get load retrieve read
-field column property attribute
-file path document
+fetch download load pull retrieve
+field attribute column property
+file document
 fill populate
-filter keep retain exclude
-find search lookup locate query discover
-finish complete end done settle
-first head start front leading
-flag option switch boolean
-flush drain sync
-folder directory workspace project
-follow track trace
-forbid deny block
-format render print stringify
-forward relay proxy pass
-fraction ratio percent percentage
-free release dispose
-function method procedure callback handler
-gather collect aggregate
-get fetch load read
-grab take acquire
-group bucket cluster batch
-guard protect lock
-handle process
+filter exclude
+find detect discover locate lookup query resolve search
+finish complete done end settle
+first front head leading top
+flag boolean mark option switch
+folder directory project
+follow trace track
+format encode print stringify
+forward pass proxy redirect relay
+fraction percent
+free dispose
+function callback handler method procedure tool
+gather aggregate collect
+get fetch load lookup obtain read receive retrieve
+group batch bucket cluster
+guard avoid lock prevent protect
 handler callback listener
-hash digest checksum fingerprint
-header heading title
-hide mask redact conceal withhold sanitize scrub
-highlight mark
-history past log journal
-hold keep retain
-human user person owner operator
-identical same equal
-ignore skip exclude omit
-image picture photo avatar icon
-import load ingest
-increase grow raise increment bump advance
-increment bump increase advance
-infer guess derive
-inform tell notify
-initialize setup prepare start boot
-input stdin
-install setup deploy
-interval period duration
-invalid malformed bad illegal wrong
+hash checksum digest fingerprint
+header heading
+hide conceal mask redact sanitize scrub withhold
+history journal log past
+human operator owner person
+identical equal
+ignore exclude omit
+image avatar icon photo picture
+import ingest
+incomplete partial unfinished
+increase advance bump grow increment raise
+increment advance bump
+infer derive guess
+inform tell
+initialize boot
+input enter stdin
+install deploy
+interval duration period
+invalid bad damaged illegal malformed wrong
 invoke call run
-issue problem
-item entry element
-join combine concat
-keep retain preserve
-kill terminate signal stop
-kind type category class
-label tag name title
-last latest final newest recent tail end
-later defer delay
-launch start spawn run
-layout position size
-leading prefix start
+iterate enumerate loop
+join concat merge
+keep filter hold preserve
+kill signal
+kind category class type
+label description name tag
+last end final latest newest recent tail
+later defer
+launch run
 leak expose
-length size count
-lifetime expiry ttl duration
-limit bound cap ceiling maximum budget quota
-line row
-link url href
-list enumerate all items
-listen subscribe watch
-load read fetch import
+lifetime duration expiry ttl
+limit bound budget cap ceiling maximum quota restrict threshold truncate
+link bind connect connection href relationship symlink url
+list all array enumerate items
+load import retrieve
 local loopback
-location path position place
-lock mutex guard
-log trace record
-login signin session
+lock mutex
+log trace
+login signin
 logout signout
-lookup find get
-loop iterate repeat
-lowercase uppercase case
-mac macos darwin
-make create build
-manual user explicit
-map transform convert
-mark set flag
-match equal same compare
-maximum limit cap
-measure size width
-member user participant
-menu dropdown select
-merge combine join
-message notification mail text
-missing absent none unavailable lost
-modal dialog popup overlay
-modify change edit
-monitor watch observe
-move relocate shift transfer
-name label title
+lowercase case uppercase
+mac darwin macos
+manual explicit
+map dictionary transform translate
+mark highlight
+match compare equal recognize same
+member participant
+menu dropdown
+message event mail notification packet text
+missing absent lost none unavailable
+modal dialog overlay popup
+modify edit update
+monitor observe
+move relocate rename shift transfer
 narrow filter restrict
-nearest closest similar near
-nest nested inner child
-network http socket
-newest latest recent last
+nearest closest near
+nest inner nested
+network http remote socket
+newest latest
 nonblocking async
-normalize canonical canonicalize clean
-notify alert wake signal inform
-obtain get acquire
-older previous prior stale
-only sole single
-open start
+normalize canonical canonicalize
+notify inform signal wake
+older prior
+only single sole
 operating os platform system
-order sort rank sequence
-original source initial
-output stdout result
-overwrite replace
-owner user holder
-packet frame message
-page screen route view
-paginate page cursor offset
-panel sidebar drawer pane
-parse decode read
-partial incomplete
-password secret credential
-pause suspend
-pending waiting queued outstanding unfinished
-percentage percent ratio
-permission access right
-persist save store write
-pick select choose
-picture image
-place position location
-plan prepare schedule
-poll wait check
-pop take remove
-position offset index cursor location
-preceding before previous prior
-prefix leading start
-prepare setup plan build
-preserve keep retain
-prevent avoid block stop guard
-previous prior last old earlier former
-price cost amount
-print display format write
-priority rank order
-problem error issue
+order priority rank sequence sort
+original initial source
+output stdout
+owner holder
+packet frame
+paginate cursor offset page
+panel drawer pane sidebar
+path directory file location route
+pending draft outstanding queued unfinished waiting
+percentage fraction percent
+permission access right writable
+place location
+position cursor index layout location offset place
+preceding before prior
+prefix leading
+prepare initialize plan
+prevent avoid
+previous earlier former last old older preceding prior
+problem issue
 process handle
-prune trim remove clean
-publish emit post broadcast
-pull fetch download
-purge delete clear
-push send enqueue
-put set insert store
-quantity count amount
-query search find
-queue inbox enqueue backlog
-quit exit close
-quota limit budget
+publish broadcast emit post
+pull download
+push enqueue
+put insert upload
+queue backlog enqueue inbox
+quota budget
 raise throw
-range span interval window
-ratio fraction percent
-read load get parse
-receive accept get
-recent latest last
-reclaim recover free
-recognize detect match
-reconcile sync
-record entry row log
-recover restore repair resume
-redirect forward
-reduce shrink decrease
-refresh reload update renew
-refuse reject deny decline refusal forbid
-relationship relation link edge
-release free drop unlock
-remaining left rest remainder
-remember store cache save
-remote network ssh server
-remove delete drop strip discard
-rename move
-render draw display paint show
-repair fix restore recover heal
-repeat retry again duplicate
-replace swap substitute exchange switch
-report summary
-request call query
-reset clear restore
-resize scale fit
-resolve determine find lookup
-restore recover reload revert
-restrict limit
+range interval span window
+rank priority sort
+ratio fraction percent percentage
+read decode fetch load parse retrieve
+recent latest newest
+reclaim free recover
+record dictionary entry log row track
+refresh reload renew update
+refuse decline deny forbid refusal reject
+relationship edge relation
+release drop free unlock
+remaining left remainder rest
+remote ssh
+remove discard drop pop prune retire revoke strip
+render draw format paint show
+repair correct fix heal recover
+repeat again loop retry
+replace exchange overwrite substitute swap switch
+request ask call query
+resize fit scale
+resolve determine lookup
+restore recover reload repair reset resume revert
 result outcome output response
-resume continue restore
-retain keep hold
-retire remove expire
-retrieve get fetch load read
+resume continue recover
+retain filter hold keep preserve
 return give
-reuse cache share
-reverse invert flip
-revert undo rollback restore
+reverse flip invert
+revert rollback
 review approve
-revoke remove invalidate
-root base top
-route path endpoint url
-row record line entry
+revoke invalidate
+root base
+route endpoint page
+row line
 rule policy
-running alive live active
+running active alive live
 safe guarded
-same equal identical match
-sanitize clean escape strip redact
-save store persist write
-scan walk search
-schedule timer cron plan
-screen display view page
+same equal identical
+sanitize escape redact strip
+save persist remember
+schedule cron plan timer
+screen page
 scroll viewport
-search find query lookup
-secret credential token key private
-section part segment block
-select choose pick
-send emit deliver post dispatch
-separate split distinct
-server service daemon host backend
-session conversation thread chat
-set assign update put
+search lookup query scan
+secret credential key password private token
+section part segment
+select choose menu pick switch
+send deliver dispatch emit post push submit transfer upload
+separate distinct
+server backend daemon host remote service
+session chat conversation login thread
+set assign mark put update
 setting config option preference
-setup prepare configure install init
-share shared common
+setup configure init initialize install prepare
+share common export reuse shared
 shell bash command terminal
-shorten truncate abbreviate trim
-show display render visible view
-shrink reduce compact
-shutdown stop close terminate exit
-similar near close fuzzy
-size length width bytes
-skip ignore omit pass
-sleep wait delay
-slow delay
-snapshot copy state capture
-sort order rank
-spawn start launch fork
+shorten abbreviate
+shrink reduce
+similar fuzzy near nearest
+size bytes layout length measure width
+skip avoid ignore omit pass
+snapshot backup capture copy state
+spawn fork launch
 speed rate
-split divide separate partition
-stale old expired outdated
+split partition separate
+stale expired old older outdated
 standard default
-start begin launch run spawn boot
-status state phase
-stop end halt cancel terminate abort
-store save persist database
-stream sse channel pipe
-strip trim remove
+start begin boot first initialize launch leading open prefix run spawn trigger
+status phase state
+stop abort cancel end halt kill prevent shutdown terminate
+store database persist put remember save
+stream channel pipe sse
 style css theme
-submit send post
-subscribe listen watch observe
-substitute replace
-succeed success ok
-suffix trailing end
-suggest propose recommend hint
-summary digest overview report
+submit post
+subscribe listen observe
+succeed ok success
+suffix end
+suggest hint propose recommend typo
+summary brief description digest overview report
 support capability feature
-surround wrap
 suspend pause sleep
-swap replace switch exchange
-switch toggle change select
-symlink link
-sync reconcile flush
-tag label
-take consume acquire
-task job work
-teardown cleanup dispose destroy
+swap exchange switch
+sync flush reconcile
+take acquire consume extract grab pop
+task job thread work
+teardown cleanup destroy dispose
 temporary scratch
-terminate kill stop end
-text string content body
-theme style color
-thread task
-threshold limit cutoff
-time clock timestamp instant date
-timeout deadline expire
-title name heading
-toggle switch flip
-token secret key
-tool function
-top first head
-total sum count
-track follow record
-trailing suffix end tail
-transfer move copy send
-translate convert map
+terminate end kill shutdown
+text body content string
+threshold cutoff
+time clock date instant timestamp
+timeout deadline
+title header heading label name
+toggle flip switch
+token credential key word
+top head root
+total sum
+trailing end suffix tail
 trap catch handle
 tree hierarchy nested
-trigger fire start
-trim strip cut
-truncate cut shorten clip limit
-type kind
-typo misspelled suggest fuzzy
+trigger fire
+trim prune shorten strip
+truncate clip shorten
+type enter
+typo fuzzy misspelled
 undo revert rollback
-unfinished incomplete pending
-unique distinct dedupe duplicate
-unknown unverified unrecognized
-unlock release
+unique dedupe distinct
+unknown unrecognized unverified
 unsafe dangerous
-unsaved dirty
+unsaved dirty draft
 unused dead orphan
-update refresh change modify set
-upload send put
-url uri link address href
-user person human owner account member
+url address endpoint href route uri
+user account human manual member owner person
 valid ok
-validate check verify assert
 vendor provider
-verify check confirm validate prove
-version revision generation
-view screen page component
-visible shown show
-visit walk
-wait await block sleep poll
-wake notify nudge
-walk traverse visit scan
-warn alert
-watch observe monitor subscribe listen
-web http html browser
-whitespace space blank indent
-width size columns
-window range
-wipe erase delete
-withhold redact hide
-word token
-workspace project folder worktree repository
-wrap surround enclose
-writable write permission
-write save store persist put
-wrong invalid incorrect
-zero empty none
-
-argument parameter
-
-# A fault as people describe it, and the words of the code that deals with it.
-# In code they count little: on 323 searches that name a fault, counting them
-# for more put the answer lower. In the name of a file or folder they count.
-> ambiguous resolve candidate
-> blocked wait lock timeout
-> broken repair malformed invalid corrupt fix recover damaged
-> bug fix error
-> conflict merge resolve overlap
-> corrupt repair checksum malformed recover damaged
-> crash panic recover restart abort
-> damaged repair corrupt recover
-> deadlock lock timeout
-> disappear retain lost evict
-> duplicate dedup unique once
-> failed error failure retry
-> fault error recover
-> flaky retry
-> flood throttle limit debounce
-> freeze block timeout hang
-> garbled escape decode encoding
-> hang timeout stall block deadline cancel
-> incomplete partial truncated
-> interrupted resume recover cancel
-> leak release close redact cleanup
-> lost recover restore missing persist
-> malformed invalid repair reject
-> mangled escape decode
-> missing absent none default
-> outdated stale refresh
-> overflow limit truncate cap
-> race lock atomic
-> repeated dedup duplicate once
-> slow cache fast throttle
-> stale expired refresh invalidate outdated
-> stuck timeout stall cancel blocked
-> unreadable corrupt invalid
-> unresponsive timeout stall heartbeat
-> unsafe reject refuse deny guard
-> vanish retain lost
-> wrong invalid mismatch fix
+verify confirm prove validate
+version generation revision
+view component page screen show
+visible show shown
+wait await poll sleep
+wake nudge
+walk enumerate scan traverse visit
+watch listen monitor observe subscribe
+web browser html http
+whitespace blank indent space
+width columns measure
+wipe erase
+withhold redact
+workspace folder project repository worktree
+wrap enclose surround
+write persist print put save store writable
+wrong incorrect
+zero none

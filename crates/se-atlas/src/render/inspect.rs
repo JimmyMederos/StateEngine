@@ -167,7 +167,7 @@ fn choices(items: &[InspectCandidate], capped: bool, members: u32, room: usize) 
     let name = items.first().map_or("", |item| item.name.as_str());
     let name = terminal::preview_line(name, SIG_BYTES, "…");
     let more = if capped { "+" } else { "" };
-    let apart = items.iter().filter(|item| item.apart.is_some()).count();
+    let apart = items.iter().filter(|item| item.apart).count();
     let types = items.len() - apart;
     let s = |n: usize| if n == 1 { "" } else { "s" };
     let what = match (types, apart) {
@@ -208,12 +208,8 @@ fn choices(items: &[InspectCandidate], capped: bool, members: u32, room: usize) 
             };
             line.push_str(&format!(" · {}{floor} use{s}", uses.lines));
         }
-        match item.apart {
-            Some(BlockApart::DeclaredElsewhere) if types > 0 => {
-                line.push_str(" · of a type declared elsewhere");
-            }
-            Some(BlockApart::Unclear) => line.push_str(" · which type it adds to is unclear"),
-            Some(BlockApart::DeclaredElsewhere) | None => {}
+        if item.apart && types > 0 {
+            line.push_str(" · which type it adds to is unclear");
         }
         line.push('\n');
         line.push_str(&blocks(item));

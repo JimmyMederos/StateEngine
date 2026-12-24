@@ -147,7 +147,7 @@ impl AtlasAsk {
     /// headings leave of the byte budget, but never less than a whole answer
     /// needs. The answers are cut to the budget together, where a short one
     /// leaves room for a long one. JSON cannot be cut, so there each may use
-    /// it all and the largest are left out until the rest fit.
+    /// it all, and the whole answer is refused when it does not fit.
     pub fn share(&self) -> AtlasOptions {
         const HEADING_BYTES: u32 = 512;
         let count = u32::try_from(self.query.as_slice().len())
@@ -258,8 +258,6 @@ pub enum AskReply {
     Find(Box<AtlasFindOutput>),
     /// The files whose paths end in the question.
     Files(Box<FileList>),
-    /// Lines read live because the index is still being built.
-    Scan(Box<LiveScan>),
     /// Calls followed from one name, to one, or between two.
     Trace(Box<AtlasTraceOutput>),
     /// Why this one question has no answer.
@@ -275,23 +273,6 @@ pub struct FileList {
     pub complete: bool,
 }
 
-/// Matching lines from one bounded scan of the files themselves.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct LiveScan {
-    pub index: IndexSummary,
-    pub lines: Vec<LiveLine>,
-    /// The scan read every file and lists every match.
-    pub complete: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct LiveLine {
-    pub path: RelativePath,
-    /// One-based; zero when the path itself matched.
-    pub line: u32,
-    pub text: String,
-}
-
 impl AskReply {
     /// The index summaries this reply was read under, if it was read at all.
     pub fn indexes_mut(&mut self) -> Vec<&mut IndexSummary> {
@@ -299,7 +280,6 @@ impl AskReply {
             Self::Inspect(v) => v.indexes_mut().collect(),
             Self::Find(v) => vec![&mut v.answer.index],
             Self::Files(v) => vec![&mut v.index],
-            Self::Scan(v) => vec![&mut v.index],
             Self::Trace(v) => vec![&mut v.answer.index],
             Self::Refused(_) => Vec::new(),
         }
@@ -311,8 +291,6 @@ impl AskReply {
             Self::Find(v) => super::exit(&v.answer, required, super::find_facts),
             Self::Files(v) => u8::from(required && !v.complete) * 2,
             Self::Trace(v) => super::exit(&v.answer, required, super::trace::facts),
-            Self::Scan(v) if v.lines.is_empty() || required => 2,
-            Self::Scan(_) => 0,
             Self::Refused(error) => error.class().exit_code(),
         }
     }

@@ -155,7 +155,7 @@ source, callers and covering tests; a name the index does not have is searched f
 the same call; anything else returns the matching lines or definitions. Up to eight
 questions share one answer: `se atlas parse_config Store::open "retry after a timeout"`.
 A question that cannot be answered says why in its place and never hides the others.
-While the index is still being built, answers come from a live scan of the files and
+While the index is still being built, answers may miss some callers and tests, and
 say so. A shell removes the outer quotes, so exact text is written `'"exact text"'`.
 
 This is the only local Atlas tool. An agent without a shell sends `impact --diff` or
@@ -172,10 +172,10 @@ listed under it by path and line.
 Each section keeps its own coverage; refs and recent changes continue with a cursor.
 `se atlas find QUERY` locates symbols, paths and live source text by query. Several
 plain words that name nothing (`auto approve file removal`) are read as a description:
-after any exact match it ranks the functions and types that fit, each marked `guess` with
-the words it matched. It shows eight of them and counts the rest; `--limit` asks for more.
-While guesses fill a page, the count of word matches is a floor; a later page looks for them all.
-`--mode related` returns only those guesses and `--mode broad` only word matches. Project
+after the first lines that hold it as written it ranks the functions and types that fit,
+each marked `guess` with the words it matched. It shows eight of them and counts the rest;
+`--limit` asks for more. Such an answer is never called complete. `--mode related` returns
+only those guesses and `--mode broad` every line with some of the words. Project
 messages, working notes, captured agent edits, commits and turns are searched by
 setting `--kind`. `se atlas impact` shows what a change reaches: callers, files that
 use the name with no import to prove it (marked `possible caller`), dependents,
