@@ -245,7 +245,7 @@ impl Code<'_> {
             let tests = !def.in_test_file || (own && source.test);
             def.file == source.id || (tests && (own || near.contains(home)))
         });
-        if standard(name) {
+        if standard(source.grammar, name) {
             // Only a type of the same file is likelier than a standard one.
             let near = only(&defs, |def| def.file == source.id);
             return Ok(match near.is_empty() {
