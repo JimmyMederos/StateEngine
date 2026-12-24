@@ -9,6 +9,7 @@
 use crate::index::{
     IndexError, Result,
     custody::{self, IndexSourceRoot},
+    git::Repository,
     policy,
     rules::{self, Level, Neighbours, Verdict, Why},
 };
@@ -79,10 +80,9 @@ pub struct Discovery {
     /// Ignore files past the size bound. Below one only tracked files are
     /// certain to be wanted, so the rest is left out and coverage is partial.
     pub oversized_ignore_files: u32,
-    /// Folders where a worktree starts (empty for the root itself), sorted.
-    pub repositories: Vec<String>,
-    /// Those whose list of
-    /// tracked files could not be read, and why.
+    /// What governed the walk, by the folder it starts in (empty for the root).
+    pub repositories: BTreeMap<String, Arc<Repository>>,
+    /// Folders whose list of tracked files could not be read, and why.
     pub untold: Vec<(String, &'static str)>,
     /// False when a bound stopped the walk or any directory was skipped
     /// without being asked to.
@@ -135,7 +135,6 @@ impl Discovery {
         self.files.sort_unstable();
         self.links.sort_unstable();
         self.directories.sort_unstable();
-        self.repositories.sort_unstable();
         self.untold.sort_unstable();
     }
 }
@@ -460,7 +459,7 @@ impl Walk<'_> {
             }
         };
         if let Some(found) = level.repository() {
-            out.repositories.push(path.clone());
+            out.repositories.insert(path.clone(), found.clone());
             if let Err(reason) = found.tracked {
                 out.untold.push((path.clone(), reason));
             }

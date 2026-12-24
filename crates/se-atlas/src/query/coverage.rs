@@ -197,9 +197,8 @@ impl Tally {
             .map(String::as_str)
             .collect();
         let mut checked = false;
-        for folder in &found.repositories {
-            let repository = root.repository(folder);
-            let Some(tracked) = repository.as_ref().and_then(|found| found.tracked()) else {
+        for (folder, repository) in &found.repositories {
+            let Some(tracked) = repository.tracked() else {
                 continue;
             };
             checked |= folder.is_empty();
@@ -221,7 +220,7 @@ impl Tally {
                     return Ok(checked);
                 }
                 match kind {
-                    TrackedKind::Submodule if found.repositories.contains(&path) => {}
+                    TrackedKind::Submodule if found.repositories.contains_key(&path) => {}
                     TrackedKind::Submodule => {
                         self.name(CoverageGap::Submodule, &format!("{path}/"), None, None);
                     }

@@ -3,9 +3,10 @@
 //!
 //! In order: `.atlasignore` is the user's explicit choice and always wins.
 //! Whatever Git tracks is in, whatever folder or rule would leave it out.
-//! Then Git's own rules decide (`info/exclude`, then every `.gitignore` from
-//! the repository's root down). Last, an untracked folder that shows it was
-//! written by a tool is dependency or build output.
+//! Then Git's own rules decide (the user's own list, `info/exclude`, then
+//! every `.gitignore` from the repository's top down, which may lie above the
+//! root). Last, an untracked folder that shows it was written by a tool is
+//! dependency or build output.
 use crate::index::{
     IndexError, Result,
     custody::{GuardedRead, IndexSourceRoot},
@@ -79,7 +80,7 @@ pub(crate) struct Patterns(Option<Gitignore>);
 impl Patterns {
     /// Compile `lines`, whose patterns are relative to `base`, counting the
     /// lines the matcher cannot read; Git skips those too.
-    pub fn build<'l>(base: &Path, lines: impl Iterator<Item = &'l str>) -> (Self, u32) {
+    fn build<'l>(base: &Path, lines: impl Iterator<Item = &'l str>) -> (Self, u32) {
         let mut builder = GitignoreBuilder::new(base);
         let mut invalid = 0;
         for line in lines {
@@ -93,8 +94,22 @@ impl Patterns {
         }
     }
 
+    /// Compile the bytes of one ignore file, `None` when it is too large.
+    pub fn read(base: &Path, bytes: Option<&[u8]>, notes: &mut RuleNotes) -> Self {
+        let Some(bytes) = bytes.filter(|bytes| bytes.len() <= MAX_RULE_BYTES) else {
+            notes.oversized += 1;
+            notes.unreadable += 1;
+            return Self::default();
+        };
+        let text = String::from_utf8_lossy(bytes);
+        let lines = text.strip_prefix('\u{feff}').unwrap_or(&text).lines();
+        let (built, invalid) = Self::build(base, lines);
+        notes.invalid_lines += invalid;
+        built
+    }
+
     /// `Some(true)` to leave the name out, `Some(false)` to keep it (`!name`).
-    fn verdict(&self, absolute: &Path, directory: bool) -> Option<bool> {
+    pub fn verdict(&self, absolute: &Path, directory: bool) -> Option<bool> {
         match self.0.as_ref()?.matched(absolute, directory) {
             Match::None => None,
             Match::Ignore(_) => Some(true),
@@ -155,16 +170,18 @@ impl Level {
         verdict: Verdict,
         near: &Neighbours<'_>,
     ) -> Result<(std::result::Result<Self, Why>, RuleNotes)> {
-        let mut notes = RuleNotes::default();
         let repository = (path.is_empty() || (near.inside)(".git"))
             .then(|| root.repository(path))
             .flatten();
-        let mut only_tracked = match verdict {
+        let mut notes = repository
+            .as_ref()
+            .map_or(RuleNotes::default(), |found| found.notes);
+        let mut only_tracked = match (&repository, verdict) {
             // A worktree of its own is judged by its own index.
-            _ if repository.is_some() => None,
-            Verdict::Keep => None,
-            Verdict::OnlyTracked(why) => Some(why),
-            Verdict::Skip(why) => return Ok((Err(why), notes)),
+            (Some(found), _) => found.ignored.then_some(Why::GitIgnored),
+            (None, Verdict::Keep) => None,
+            (None, Verdict::OnlyTracked(why)) => Some(why),
+            (None, Verdict::Skip(why)) => return Ok((Err(why), notes)),
         };
         if only_tracked.is_none() && !path.is_empty() && tool_output(root, above, path, near)? {
             if !tracks(above, path, true) {
@@ -221,16 +238,9 @@ fn rule_file(
             return Ok(Patterns::default());
         }
     };
-    if file.prefix_only || file.bytes.len() > MAX_RULE_BYTES {
-        notes.oversized += 1;
-        notes.unreadable += 1;
-        return Ok(Patterns::default());
-    }
-    let text = String::from_utf8_lossy(&file.bytes);
-    let lines = text.strip_prefix('\u{feff}').unwrap_or(&text).lines();
-    let (built, invalid) = Patterns::build(&root.physical_root().join(folder), lines);
-    notes.invalid_lines += invalid;
-    Ok(built)
+    let whole = (!file.prefix_only).then_some(file.bytes.as_slice());
+    let base = root.physical_root().join(folder);
+    Ok(Patterns::read(&base, whole, notes))
 }
 
 /// Whether a file of this name tells which tool writes the folders beside it.
@@ -302,12 +312,12 @@ fn atlas_said(levels: &[&Level], absolute: &Path, directory: bool) -> Option<boo
 fn said(levels: &[&Level], absolute: &Path, directory: bool) -> Option<bool> {
     let git = || {
         // An outer repository's rules stop where another worktree starts.
-        let (start, exclude) = match home(levels) {
-            Some((at, repository)) => (at, Some(&repository.exclude)),
-            None => (0, None),
+        let (start, outside) = match home(levels) {
+            Some((at, repository)) => (at, repository.outside.as_slice()),
+            None => (0, [].as_slice()),
         };
         let own = levels.get(start..).unwrap_or_default();
-        let mut deepest = own.iter().rev().map(|level| &level.git).chain(exclude);
+        let mut deepest = own.iter().rev().map(|level| &level.git).chain(outside);
         deepest.find_map(|patterns| patterns.verdict(absolute, directory))
     };
     atlas_said(levels, absolute, directory).or_else(git)

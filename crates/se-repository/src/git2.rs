@@ -11,6 +11,20 @@ pub(super) fn open_repository(root: &Path) -> Result<Repository, git2::Error> {
     Repository::open_ext(root, RepositoryOpenFlags::empty(), None::<&Path>)
 }
 
+/// The user's own ignore list, if there is one: `core.excludesFile` of their
+/// Git settings, or Git's usual place. A repository's settings are not asked,
+/// so one that was only cloned cannot name a file to read. Runs nothing.
+pub fn user_ignore_list() -> Option<PathBuf> {
+    let set = git2::Config::open_default().and_then(|all| all.get_path("core.excludesFile"));
+    let usual = || {
+        let folder = std::env::var_os("XDG_CONFIG_HOME").filter(|folder| !folder.is_empty());
+        let home = || Some(std::env::home_dir()?.join(".config"));
+        Some(folder.map(PathBuf::from).or_else(home)?.join("git/ignore"))
+    };
+    let list = se_proc::canonicalize_path(set.ok().or_else(usual)?).ok()?;
+    list.is_file().then_some(list)
+}
+
 pub(super) fn check_fallback_index(root: &Path) -> Result<(), ScanError> {
     match Repository::discover_path(root, None::<&Path>) {
         Ok(git_dir) => {
