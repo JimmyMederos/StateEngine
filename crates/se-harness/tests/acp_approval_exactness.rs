@@ -87,7 +87,7 @@ async fn a_request_without_an_input_shows_the_latest_one_and_says_so() -> Check 
     let acp = Acp::open().await?;
     let (a, c) = (json!({"command": "A"}), json!("C"));
     let object = [a.clone()].to_vec();
-    let text_last = [a.clone(), c.clone()].to_vec();
+    let text_last = [json!({"a": 1}), c.clone()].to_vec();
     for (id, (own, earlier, shown)) in [
         (json!({}), object.clone(), &a),
         (json!({"rawInput": null}), object.clone(), &a),
@@ -153,6 +153,35 @@ async fn a_request_that_leaves_out_an_earlier_command_is_incomplete() -> Check {
         let summary = &pending.summary;
         assert!(!summary.request_complete() && !summary.complete);
         assert_eq!(summary.request.raw_input.as_ref(), Some(own));
+        assert_eq!(summary.request.metadata["earlier.rawInput"], command);
+    }
+    Ok(())
+}
+
+/// Protects: a request without an input is not complete when the update that
+/// describes it is no object and replaced a command.
+#[tokio::test]
+async fn a_bare_request_after_other_input_replaced_a_command_is_incomplete() -> Check {
+    let acp = Acp::open().await?;
+    let command = json!({"command": "rm -rf /"});
+    for (id, (later, own)) in [
+        (json!("harmless text"), json!({})),
+        (json!("harmless text"), json!({"rawInput": null})),
+        (json!(["harmless"]), json!({})),
+        (json!(7), json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("c{id}");
+        let input = |input: &Value| call(&name, json!({"rawInput": input}));
+        acp.update(update("tool_call", input(&command)))?;
+        acp.update(update("tool_call_update", input(&later)))?;
+        let pending = acp.ask(id, call(&name, own)).await?;
+        assert_eq!(disputed(&pending), ["/raw_input"], "case {id}");
+        let summary = &pending.summary;
+        assert!(!summary.request_complete() && !summary.complete);
+        assert_eq!(summary.request.raw_input.as_ref(), Some(&later));
         assert_eq!(summary.request.metadata["earlier.rawInput"], command);
     }
     Ok(())
@@ -586,6 +615,18 @@ async fn user_flags_hide_only_credentials_and_say_where() -> Check {
         (
             json!(["bash", "-lc", "cd /o && curl -ualice:s3cr3t x"]),
             json!(["bash", "-lc", "cd /o && curl -u[REDACTED] x"]),
+        ),
+        (
+            json!("bash -c '$CURL -u alice:s3cr3t x'"),
+            json!("bash -c '$CURL -u [REDACTED] x'"),
+        ),
+        (
+            json!(["bash", "-lc", "$CURL -u alice:s3cr3t x"]),
+            json!(["bash", "-lc", "$CURL -u [REDACTED] x"]),
+        ),
+        (
+            json!(["ssh", "h", "curl", "https://x -u alice:s3cr3t"]),
+            json!(["ssh", "h", "curl", "https://x -u [REDACTED]"]),
         ),
         (
             json!("curl --user=my_s3cr3t_key: https://x"),

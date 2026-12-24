@@ -316,7 +316,7 @@ impl Scrub {
                 return scrub.value(item);
             };
             let Some(secret) = run.read(word) else {
-                return scrub.argument_text(word, &run);
+                return scrub.argument_text(word, &run.quoted());
             };
             scrub.mark();
             let flag = word.get(..secret).unwrap_or_default();

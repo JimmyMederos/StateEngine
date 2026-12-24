@@ -24,7 +24,6 @@ const COLON: &[char] = &[':'];
 #[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
 enum Program {
     #[default]
-    Unnamed,
     Other,
     /// Only its `login` takes credentials.
     Container,
@@ -38,6 +37,8 @@ pub(crate) struct Invocation {
     program: Program,
     /// What parts name and password for the program; empty when it takes neither.
     separators: &'static [char],
+    /// The text at hand named a program.
+    named: bool,
     /// The last word was the flag, so the next one is its value.
     awaiting: bool,
 }
@@ -58,13 +59,24 @@ impl Invocation {
         run
     }
 
+    /// The state in which the text of one quoted word starts. It may go on with
+    /// the arguments, as in `ssh h curl "x -u a:b"`, or be a command of its
+    /// own, as in `sh -c '$CURL -u a:b'`.
+    pub(crate) fn quoted(&self) -> Self {
+        Self {
+            named: false,
+            awaiting: false,
+            ..*self
+        }
+    }
+
     /// Read one whole word without its quotes. The word is a credential from
     /// the returned byte on.
     pub(crate) fn read(&mut self, word: &str) -> Option<usize> {
         // Without a program the flag may belong to one that takes a password.
-        let separators = match self.program {
-            Program::Unnamed => COLON,
-            Program::Other | Program::Container | Program::Curl => self.separators,
+        let separators = match self.separators {
+            [] if !self.named => COLON,
+            known => known,
         };
         if std::mem::take(&mut self.awaiting) && word.contains(separators) {
             return Some(0);
@@ -128,6 +140,7 @@ impl Invocation {
         };
         self.program = self.program.max(program);
         self.separators = separators;
+        self.named = true;
     }
 }
 
@@ -406,8 +419,9 @@ impl Lexer {
         nested.or(next)
     }
 
-    /// Read the parts of `word` as commands of their own. Quotes that touch
-    /// make one text, as in `'curl -u '\''name:password'\'`.
+    /// Read the parts of `word` as commands of their own; only a quoted one may
+    /// go on with the arguments of `run`. Quotes that touch make one text, as in
+    /// `'curl -u '\''name:password'\'`.
     fn scan_parts(
         &self,
         text: &str,
@@ -417,17 +431,13 @@ impl Lexer {
         depth: usize,
         found: &mut Vec<Range<usize>>,
     ) {
-        let run = Invocation {
-            awaiting: false,
-            ..run.clone()
-        };
         let is_quote = |part: &Part| matches!(part.close, b'\'' | b'"');
         if !self.parts.iter().any(is_quote) {
             for part in &self.parts {
                 let mut plain = Plain::new(origin);
                 let escaped = if part.close == b'`' { IN_QUOTES } else { &[] };
                 plain.copy(text, part.inner.clone(), escaped);
-                plain.scan(part.inner.end, &mut run.clone(), depth, found);
+                plain.scan(part.inner.end, &mut Invocation::default(), depth, found);
             }
             return;
         }
@@ -446,7 +456,7 @@ impl Lexer {
             }
         }
         plain.copy(text, at..word.end, OUTSIDE);
-        plain.scan(end, &mut run.clone(), depth, found);
+        plain.scan(end, &mut run.quoted(), depth, found);
     }
 }
 
@@ -530,6 +540,8 @@ mod tests {
             "curl x||python -u a:b",
             "curl x&&docker run -u 1000:1000 img",
             "(curl x)&&python -u a:b",
+            "curl x $(python -u a:b)",
+            "curl x \"$(python -u a:b)\"",
             "- user: a\n-user: b\n-url: https://h",
             "don't -u",
         ] {
@@ -602,6 +614,20 @@ mod tests {
             ("bash -c 'curl -u '\"a:PW\"", "bash -c 'curl -u '\"§\""),
             ("$CURL -u a:PW x", "$CURL -u § x"),
             ("$(which curl) -u a:PW x", "$(which curl) -u § x"),
+            ("bash -c '$CURL -u a:PW x'", "bash -c '$CURL -u § x'"),
+            ("echo $($CURL -u a:PW x)", "echo $($CURL -u § x)"),
+            (
+                "docker exec c sh -c '$CURL -u a:PW x'",
+                "docker exec c sh -c '$CURL -u § x'",
+            ),
+            (
+                "ssh h curl \"https://h -u a:PW\"",
+                "ssh h curl \"https://h -u §\"",
+            ),
+            (
+                "ssh h docker \"login -u a:PW h\"",
+                "ssh h docker \"login -u § h\"",
+            ),
             ("curl x 2>&1 -u a:PW", "curl x 2>&1 -u §"),
             ("curl x &>out -u a:PW", "curl x &>out -u §"),
             ("curl x >|out -u a:PW", "curl x >|out -u §"),

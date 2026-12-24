@@ -545,8 +545,8 @@ struct ReconciledInput {
     /// Frames name different targets for the MCP dispatcher.
     conflict: bool,
     has_command: bool,
-    /// An earlier frame named a command that the request's own input leaves
-    /// out, or that a request without one shows joined to a later input.
+    /// An earlier frame named a command that the input shown leaves out, or
+    /// that a request without an input shows joined to a later one.
     drops_command: bool,
 }
 
@@ -575,11 +575,9 @@ fn reconcile_raw_input(
     // A command that later frames no longer mention stays visible. What the
     // request says itself stays as sent, with the command kept beside it.
     if !merged_has_cmd && let Some((cmd_key, cmd_val)) = prior_cmd_entry {
-        if !silent {
-            drops_command = true;
-        } else if let Some(input) = merged.get_mut("rawInput").and_then(Value::as_object_mut) {
+        drops_command = true;
+        if silent && let Some(input) = merged.get_mut("rawInput").and_then(Value::as_object_mut) {
             input.insert(cmd_key.to_owned(), cmd_val.clone());
-            drops_command = true;
         }
     }
     if frame_is_call_mcp(merged) {

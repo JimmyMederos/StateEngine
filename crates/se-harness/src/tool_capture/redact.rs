@@ -273,7 +273,7 @@ pub(crate) fn join_arguments(words: &[&str]) -> String {
         }
         match run.read(word) {
             Some(at) => Cow::Owned(format!("{}{MARK}", word.get(..at).unwrap_or_default())),
-            None => Cow::Borrowed(*word),
+            None => user_flag::scrub(word, &run.quoted()),
         }
     });
     words.collect::<Vec<_>>().join(" ")
