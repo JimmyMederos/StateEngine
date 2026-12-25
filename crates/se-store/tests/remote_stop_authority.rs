@@ -258,7 +258,7 @@ fn reserve_within(
                 session: record.session.clone(),
                 agent: record.target.agent.clone(),
                 provider: Provider::Claude,
-                harness: None,
+                harness: se_store::SessionHarness::Recorded(None),
                 surface: None,
                 native_ref: "remote-stop-fixture".into(),
                 consent: Consent::Capture,

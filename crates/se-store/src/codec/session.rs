@@ -144,18 +144,30 @@ fn activated_body(
     })
 }
 
-// Legacy preparations have no aux row. Missing metadata is unrecorded, while
-// malformed or unknown present values remain unreadable.
+fn deserialize_present_harness<'de, D>(
+    deserializer: D,
+) -> std::result::Result<SessionHarness, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(SessionHarness::Recorded(
+        <Option<String> as serde::Deserialize>::deserialize(deserializer)?,
+    ))
+}
+
+// Legacy preparations have no aux row or omit `"harness"`. Absent metadata
+// decodes as `SessionHarness::Unrecorded`, explicit `null` or string decodes
+// as `SessionHarness::Recorded`, and malformed values remain unreadable.
 fn prepared_metadata(
     c: &Connection,
     seq: i64,
-) -> StoreResult<(Option<SessionSurface>, Option<String>)> {
+) -> StoreResult<(Option<SessionSurface>, SessionHarness)> {
     #[derive(serde::Deserialize)]
     struct Metadata {
         #[serde(default)]
         surface: Option<SessionSurface>,
-        #[serde(default)]
-        harness: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_present_harness")]
+        harness: SessionHarness,
     }
     let facts: Option<String> = c
         .query_row(
@@ -170,6 +182,6 @@ fn prepared_metadata(
             let value = serde_json::from_str::<Metadata>(&facts).map_err(invalid)?;
             Ok((value.surface, value.harness))
         }
-        None => Ok((None, None)),
+        None => Ok((None, SessionHarness::Unrecorded)),
     }
 }

@@ -133,6 +133,17 @@ pub fn configure<R: Snapshot>(
             },
         )));
     }
+    if cx
+        .read
+        .coordination_home_owner()
+        .map_err(|error| store_error(&error))?
+        .is_some()
+    {
+        return Err(SeError::invalid(
+            "project",
+            "a repository project, not the Chief of Staff's coordination home",
+        ));
+    }
     if let Some((agent, original)) = replay_event(&input.idempotency_key, cx)? {
         let batch = replay_batch(kernel, &input, original, cx)?;
         return Ok((

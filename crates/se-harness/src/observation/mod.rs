@@ -21,6 +21,12 @@ pub enum RecordedExit {
     Reboot,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResumeHarness {
+    Matches,
+    Changed,
+}
+
 pub struct AgentObservationPlan {
     project: ProjectId,
     /// The command home and the reader for its protected machine identity.
@@ -34,6 +40,8 @@ pub struct AgentObservationPlan {
     status_attention: bool,
     setup_expired: bool,
     setup_retryable: bool,
+    recorded_provider: Option<se_types::Provider>,
+    resume_harness: ResumeHarness,
 }
 impl AgentObservationPlan {
     pub fn with_status_attention(mut self) -> Self {
@@ -57,6 +65,11 @@ impl AgentObservationPlan {
                 agent: row.id.clone(),
                 session,
             });
+        let resume_harness = if se_core::ops::advises_harness_changed(&row.session, &row.resume) {
+            ResumeHarness::Changed
+        } else {
+            ResumeHarness::Matches
+        };
         Self {
             project,
             command_home: None,
@@ -69,6 +82,8 @@ impl AgentObservationPlan {
             status_attention: false,
             setup_expired: false,
             setup_retryable: false,
+            recorded_provider: None,
+            resume_harness,
         }
     }
     /// Scoped remote metadata already passed the grant-filtered read port.

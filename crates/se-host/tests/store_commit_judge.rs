@@ -77,7 +77,7 @@ fn pair(
                     session: session.clone(),
                     agent: f.a.clone(),
                     provider: Provider::Claude,
-                    harness: None,
+                    harness: se_store::SessionHarness::Recorded(None),
                     surface: Some(SessionSurface::Grapt),
                     native_ref: "original-native-binding".into(),
                     consent: Consent::Capture,

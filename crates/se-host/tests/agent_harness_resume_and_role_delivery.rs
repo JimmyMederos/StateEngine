@@ -115,7 +115,7 @@ fn seed_ended_session(
             session: session.clone(),
             agent: agent.clone(),
             provider: seed.provider,
-            harness: seed.harness.map(str::to_owned),
+            harness: se_store::SessionHarness::Recorded(seed.harness.map(str::to_owned)),
             surface: Some(SessionSurface::Headless),
             native_ref: seed.native_ref.into(),
             consent: Consent::Suppressed,
@@ -345,30 +345,8 @@ fn next_launch_isolates_conversations_across_provider_and_acp_harness_switches()
     Ok(())
 }
 
-#[test]
-fn role_delivered_in_start_instructions_with_and_without_project_instructions() -> Check {
-    let with_role = ManagedStartupHeader {
-        seat_name: "lead".into(),
-        agent_id: AgentId::from_parts(1_700_000_000_000, [1; 10])?,
-        project_name: "demo".into(),
-        project_id: ProjectId::from_parts(1_700_000_000_000, [2; 10])?,
-        role: Some("Backend reviewer".into()),
-        unread_mail: StartupCount::Exact(0),
-        assignments: StartupAssignments::Observed {
-            scope: se_mcp::prompt::StartupAssignmentScope::Own,
-            mine_open: 0,
-            mine_working: 0,
-            mine_blocked: 0,
-            project_total: 0,
-            complete: true,
-        },
-        chief: false,
-    };
-    let rendered = with_role.render();
-    assert!(rendered.contains("Role: Backend reviewer"), "{rendered}");
-
-    let cwd = NativePath::from_local(std::env::current_dir()?)?;
-    let mut req = HarnessRequest {
+fn sample_codex_request(cwd: &NativePath) -> Result<HarnessRequest, Box<dyn std::error::Error>> {
+    Ok(HarnessRequest {
         permissions: Default::default(),
         resolved: ResolvedProfile {
             name: "full".into(),
@@ -416,7 +394,32 @@ fn role_delivered_in_start_instructions_with_and_without_project_instructions() 
         sign_in: None,
         agent_role: Some("Rust FFI auditor".into()),
         project_instructions: None,
+    })
+}
+
+#[test]
+fn role_delivered_in_start_instructions_with_and_without_project_instructions() -> Check {
+    let header = ManagedStartupHeader {
+        seat_name: "lead".into(),
+        agent_id: AgentId::from_parts(1_700_000_000_000, [1; 10])?,
+        project_name: "demo".into(),
+        project_id: ProjectId::from_parts(1_700_000_000_000, [2; 10])?,
+        unread_mail: StartupCount::Exact(0),
+        assignments: StartupAssignments::Observed {
+            scope: se_mcp::prompt::StartupAssignmentScope::Own,
+            mine_open: 0,
+            mine_working: 0,
+            mine_blocked: 0,
+            project_total: 0,
+            complete: true,
+        },
+        chief: false,
     };
+    let rendered = header.render();
+    assert!(!rendered.contains("Role:"), "{rendered}");
+
+    let cwd = NativePath::from_local(std::env::current_dir()?)?;
+    let mut req = sample_codex_request(&cwd)?;
     let (_, params_role_only) = codex_input::thread(&codex_input::CodexLaunch {
         request: &req,
         resolved: &req.resolved,
@@ -440,14 +443,270 @@ fn role_delivered_in_start_instructions_with_and_without_project_instructions() 
         "## Agent role\n\nRust FFI auditor\n\n## Project operator instructions\n\nRun all gates before review."
     );
 
-    let acp_prompt = with_seat_prompt_and_role(false, Some("Rust FFI auditor"), None, "Begin.");
+    let acp_initial = format!("{rendered}\n\nBegin.");
+    let acp_prompt = with_seat_prompt_and_role(false, Some("Rust FFI auditor"), None, &acp_initial);
     assert!(
         acp_prompt.contains("## Agent role\n\nRust FFI auditor"),
         "{acp_prompt}"
+    );
+    assert_eq!(
+        acp_prompt.matches("Rust FFI auditor").count(),
+        1,
+        "role should appear once in ACP first message: {acp_prompt}"
     );
     assert!(
         !acp_prompt.contains("## Project operator instructions"),
         "{acp_prompt}"
     );
     Ok(())
+}
+
+fn seed_unrecorded_acp_session(
+    f: &Fixture,
+    scope: &Admission,
+    agent: &AgentId,
+) -> Result<SessionId, Box<dyn std::error::Error>> {
+    let legacy_session = SessionId::from_parts(1_700_000_000_201, [41; 10])?;
+    let (mut direct, lease) = direct(f)?;
+    direct.append(
+        f.batch(
+            scope.clone(),
+            Some(request("legacy-acp-sess")?),
+            vec![
+                EventBody::SessionPrepared {
+                    session: legacy_session.clone(),
+                    agent: agent.clone(),
+                    provider: Provider::Acp,
+                    harness: SessionHarness::Unrecorded,
+                    surface: Some(SessionSurface::Headless),
+                    native_ref: "acp-legacy-conv-1".into(),
+                    consent: Consent::Suppressed,
+                    generation: 1,
+                    expected: Expected::Absent,
+                },
+                EventBody::SessionActivated {
+                    session: legacy_session.clone(),
+                    expected: Expected::Revision(se_store::Revision {
+                        value: std::num::NonZeroU64::MIN,
+                    }),
+                    incumbent: None,
+                    process: None,
+                    containment: ContainmentFact::NotLaunched,
+                    witnesses: vec![],
+                },
+                EventBody::SessionEnded {
+                    session: legacy_session.clone(),
+                    expected: Expected::Revision(se_store::Revision {
+                        value: std::num::NonZeroU64::new(2).ok_or("rev 2")?,
+                    }),
+                    reason: InputText::Inline("done".into()),
+                    final_turn: None,
+                    final_cursor: None,
+                },
+            ],
+        )?,
+        &*lease,
+    )?;
+    direct.close()?;
+    Ok(legacy_session)
+}
+
+fn assert_session_harness_state(
+    f: &Fixture,
+    scope: &Admission,
+    session: &SessionId,
+    expected: SessionHarness,
+) -> Check {
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let mut snap = reader.snapshot(ReadScope {
+        admission: scope.clone(),
+        visibility: Visibility::Owner,
+    })?;
+    let Read::Present { value: rec } = snap.session(session.clone())? else {
+        return Err("expected present session record".into());
+    };
+    let orig = rec.original.as_deref().unwrap_or(&rec.current);
+    assert!(
+        matches!(&orig.body, EventBody::SessionPrepared { harness, .. } if *harness == expected),
+        "unexpected decoded SessionHarness"
+    );
+    snap.close()?;
+    Ok(())
+}
+
+fn assert_legacy_resumes_before_switch(f: &Fixture, ctx: &ResumeIsolation<'_>) -> Check {
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let mut snap = reader.snapshot(ReadScope {
+        admission: ctx.scope.clone(),
+        visibility: Visibility::Owner,
+    })?;
+    let mut cx = Cx {
+        admission: ctx.scope,
+        read: &mut snap,
+    };
+    let plan = process_plan::launch(
+        ctx.kernel,
+        AgentLaunch {
+            target_agent_id: Some(ctx.agent.clone()),
+            resume: Some(ResumeSelection::Latest(true)),
+            model: None,
+            task: None,
+            detach: true,
+            override_live: false,
+            force_selection: None,
+            expected_harness: Some("h1".into()),
+            expected_model: None,
+            expected_profile: None,
+            idempotency_key: IdempotencyKey::new("legacy-resume-before-switch")?,
+            owner_agent: None,
+            owner_provider: None,
+        },
+        ctx.cfg,
+        &mut cx,
+    )?;
+    assert!(
+        matches!(plan.conversation, Read::Present { ref value } if value.as_str() == "acp-legacy-conv-1"),
+        "legacy named-ACP session must resume before switch: {:?}",
+        plan.conversation
+    );
+    let show = se_core::ops::agent_status::show(
+        se_core::ops::AgentShow {
+            target_agent_id: Some(ctx.agent.clone()),
+        },
+        &mut cx,
+    )?;
+    let Read::Present { value: row } = show.agent else {
+        return Err("expected present agent row".into());
+    };
+    assert_ne!(
+        row.resume.mode, "new",
+        "legacy session should not look switched"
+    );
+    assert!(
+        !row.resume
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("harness changed"),
+        "legacy session falsely reported harness changed: {:?}",
+        row.resume
+    );
+    snap.close()?;
+    Ok(())
+}
+
+fn assert_generic_acp_switch_refuses(
+    f: &Fixture,
+    kernel: &Kernel,
+    cfg: &ConfigFile,
+    scope: &Admission,
+) -> Check {
+    let generic_agent = AgentId::from_parts(1_700_000_000_250, [45; 10])?;
+    let (mut direct, lease) = direct(f)?;
+    direct.append(
+        f.batch(
+            scope.clone(),
+            Some(request("generic-acp-register")?),
+            vec![EventBody::PrincipalRegistered {
+                principal: Actor::Agent(generic_agent.clone()),
+                kind: PrincipalKind::Agent,
+                owner: f.owner.clone(),
+                created_by: None,
+                name: "generic-acp".into(),
+                role: String::new(),
+                ephemeral: None,
+                expected: Expected::Absent,
+            }],
+        )?,
+        &*lease,
+    )?;
+    direct.close()?;
+    save_agent_profile(
+        f,
+        scope,
+        &generic_agent,
+        Provider::Acp,
+        None,
+        None,
+        "generic-p-acp",
+    )?;
+    let generic_session = seed_ended_session(
+        f,
+        scope,
+        &generic_agent,
+        SessionSeed {
+            provider: Provider::Acp,
+            harness: None,
+            native_ref: "acp-generic-conv-1",
+            salt: 46,
+            key: "generic-acp-sess",
+        },
+    )?;
+    assert_session_harness_state(f, scope, &generic_session, SessionHarness::Recorded(None))?;
+    save_agent_profile(
+        f,
+        scope,
+        &generic_agent,
+        Provider::Acp,
+        Some("h1"),
+        Some(1),
+        "generic-p-h1",
+    )?;
+    let generic_ctx = ResumeIsolation {
+        kernel,
+        cfg,
+        scope,
+        agent: &generic_agent,
+    };
+    assert_switch_isolates_resume(f, &generic_ctx, generic_session, "h1", "generic-to-h1")
+}
+
+#[test]
+fn legacy_unrecorded_acp_session_resumes_before_switch_and_refuses_after_switch() -> Check {
+    let f = Fixture::new()?;
+    seed(&f)?;
+    let (scope, agent) = seed_rooted_agent(&f)?;
+    let cfg = test_config();
+    let kernel = Kernel::new(CallFacts {
+        event: EventId::from_parts(1_700_000_000_100, [31; 10])?,
+        message: se_types::MessageId::from_parts(1_700_000_000_101, [32; 10])?,
+        agent: AgentId::from_parts(1_700_000_000_102, [33; 10])?,
+        profile_event: EventId::from_parts(1_700_000_000_103, [34; 10])?,
+        notification_event: EventId::from_parts(1_700_000_000_104, [35; 10])?,
+        notification_message: se_types::MessageId::from_parts(1_700_000_000_105, [36; 10])?,
+        occurred_at_us: 1_700_000_000_000_000,
+        door: Door::Cli,
+    })?
+    .with_configuration(cfg.clone())?;
+
+    save_agent_profile(
+        &f,
+        &scope,
+        &agent,
+        Provider::Acp,
+        Some("h1"),
+        None,
+        "legacy-p-h1",
+    )?;
+    let legacy_session = seed_unrecorded_acp_session(&f, &scope, &agent)?;
+    assert_session_harness_state(&f, &scope, &legacy_session, SessionHarness::Unrecorded)?;
+    let ctx = ResumeIsolation {
+        kernel: &kernel,
+        cfg: &cfg,
+        scope: &scope,
+        agent: &agent,
+    };
+    assert_legacy_resumes_before_switch(&f, &ctx)?;
+
+    save_agent_profile(
+        &f,
+        &scope,
+        &agent,
+        Provider::Acp,
+        Some("h2"),
+        Some(1),
+        "legacy-p-h2",
+    )?;
+    assert_switch_isolates_resume(&f, &ctx, legacy_session, "h2", "legacy-h2")?;
+    assert_generic_acp_switch_refuses(&f, &kernel, &cfg, &scope)
 }

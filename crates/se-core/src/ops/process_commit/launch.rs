@@ -56,7 +56,7 @@ fn initial_bodies(
             session: plan.session.clone(),
             agent: plan.agent.id.clone(),
             provider: plan.profile.provider,
-            harness: plan.profile.harness.clone(),
+            harness: se_store::SessionHarness::Recorded(plan.profile.harness.clone()),
             surface: Some(if plan.input.detach {
                 se_store::SessionSurface::Headless
             } else {

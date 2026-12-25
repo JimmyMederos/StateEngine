@@ -13,7 +13,9 @@ use se_types::{
     details::{CapabilityInvalid, LaunchFailed},
 };
 
-fn imported_reference(reference: Read<ProviderSessionId>) -> Result<Read<ProviderSessionId>> {
+pub(super) fn imported_reference(
+    reference: Read<ProviderSessionId>,
+) -> Result<Read<ProviderSessionId>> {
     if matches!(reference, Read::Absent { .. }) {
         return Err(SeError::invalid(
             "imported Codex conversation",
@@ -165,25 +167,14 @@ pub fn launch<R: Snapshot>(
     cx: &mut Cx<'_, R>,
 ) -> Result<LaunchPlan> {
     input.validate()?;
-    let agent = target(
-        input.target_agent_id.as_ref(),
-        input.owner_agent.as_deref(),
-        cx,
-    )?;
-    let se_store::LaunchControlTarget {
+    let LaunchTargetState {
+        agent,
         mut control,
         moved_from_roots,
-    } = scope::require_present(
-        cx.read
-            .launch_control_target(agent.clone())
-            .map_err(|e| store_error(&e))?,
-        "launch target",
-        "Choose a saved agent in this project that you own or are currently allowed to control.",
-    )?;
-    let (seed, replayed) = launch_seed(kernel, cx, &input, &agent)?;
-    let delegation_ttl = matches!(cx.admission.actor, Actor::Agent(_))
-        .then(|| configuration.delegation.ttl_seconds());
-    let ephemeral = refuse_retired_or_expired(kernel, &control, replayed, delegation_ttl)?;
+        seed,
+        replayed,
+        ephemeral,
+    } = prepare_launch_target(kernel, &input, configuration, cx)?;
     let (name, role) = super::agent::principal_name_role(&control.principal)?;
     let saved = scope::require_present(
         control.profile.clone(),
@@ -194,7 +185,7 @@ pub fn launch<R: Snapshot>(
     let (id, owner, project_name, root, workspace) = project_facts(kernel, cx)?;
     let cwd = working_folder(ephemeral.as_ref(), root);
     let owner_seat = launches_owner_seat(configuration, &control, &saved, &owner, cx)?;
-    let (mut profile, provider) = saved_profile(&mut input, &control, saved)?;
+    let (mut profile, original_profile, provider) = saved_profile(&mut input, &control, saved)?;
     if !replayed {
         input.check_expected_settings(&profile, provider, configuration)?;
     }
@@ -225,9 +216,15 @@ pub fn launch<R: Snapshot>(
         agent: agent.clone(),
         name: name.clone(),
     };
-    let conversation =
-        select_conversation(cx, &input, &mut control, &profile, &identity, replayed)?;
-    let saved_conversation_age = conversation_age(kernel, &control, &conversation)?;
+    let (conversation, saved_conversation_age) = launch_conversation(
+        kernel,
+        cx,
+        &input,
+        &mut control,
+        (&profile, &original_profile),
+        &identity,
+        replayed,
+    )?;
     let bytes = seed
         .canonical_bytes()?
         .ok_or_else(|| SeError::invalid("launch allocation", "canonical UUIDv7 event identity"))?;
@@ -264,6 +261,67 @@ pub fn launch<R: Snapshot>(
         session: se_types::SessionId::from_bytes(bytes)?,
         lifecycle: se_types::LifecycleId::from_bytes(bytes)?,
     })
+}
+
+struct LaunchTargetState {
+    agent: AgentId,
+    control: se_store::ControlTarget,
+    moved_from_roots: Vec<se_types::NativePath>,
+    seed: se_types::EventId,
+    replayed: bool,
+    ephemeral: Option<se_store::EphemeralSpec>,
+}
+
+fn prepare_launch_target<R: Snapshot>(
+    kernel: &Kernel,
+    input: &AgentLaunch,
+    configuration: &ConfigFile,
+    cx: &mut Cx<'_, R>,
+) -> Result<LaunchTargetState> {
+    let agent = target(
+        input.target_agent_id.as_ref(),
+        input.owner_agent.as_deref(),
+        cx,
+    )?;
+    let se_store::LaunchControlTarget {
+        control,
+        moved_from_roots,
+    } = scope::require_present(
+        cx.read
+            .launch_control_target(agent.clone())
+            .map_err(|e| store_error(&e))?,
+        "launch target",
+        "Choose a saved agent in this project that you own or are currently allowed to control.",
+    )?;
+    let (seed, replayed) = launch_seed(kernel, cx, input, &agent)?;
+    let delegation_ttl = matches!(cx.admission.actor, Actor::Agent(_))
+        .then(|| configuration.delegation.ttl_seconds());
+    let ephemeral = refuse_retired_or_expired(kernel, &control, replayed, delegation_ttl)?;
+    Ok(LaunchTargetState {
+        agent,
+        control,
+        moved_from_roots,
+        seed,
+        replayed,
+        ephemeral,
+    })
+}
+
+fn launch_conversation<R: Snapshot>(
+    kernel: &Kernel,
+    cx: &mut Cx<'_, R>,
+    input: &AgentLaunch,
+    control: &mut se_store::ControlTarget,
+    profiles: (&se_store::Profile, &se_store::Profile),
+    identity: &LaunchIdentity,
+    replayed: bool,
+) -> Result<(
+    Read<ProviderSessionId>,
+    Read<super::agent_launch::SavedConversationAge>,
+)> {
+    let conversation = select_conversation(cx, input, control, profiles, identity, replayed)?;
+    let age = super::agent_session::conversation_age(kernel, control, &conversation)?;
+    Ok((conversation, age))
 }
 
 /// A temporary agent with its own worktree never starts in the project root.
@@ -309,13 +367,8 @@ fn saved_profile(
     input: &mut AgentLaunch,
     control: &se_store::ControlTarget,
     saved: se_store::ProjectionRecord,
-) -> Result<(se_store::Profile, Provider)> {
-    let EventBody::ProfileSaved { profile, .. } = saved.current.body else {
-        return Err(scope::unreadable(
-            "launch profile",
-            "wrong immutable profile event",
-        ));
-    };
+) -> Result<(se_store::Profile, se_store::Profile, Provider)> {
+    let (profile, original_profile) = super::agent_session::profile_history(&saved)?;
     let provider = Provider::from(profile.provider);
     if matches!(provider, Provider::Grapt | Provider::Acp) && input.override_live {
         input.detach = true;
@@ -332,7 +385,7 @@ fn saved_profile(
             "the saved agent's provider; create another agent to use a different provider",
         ));
     }
-    Ok((profile, provider))
+    Ok((profile, original_profile, provider))
 }
 fn project_facts<R: Snapshot>(
     kernel: &Kernel,
@@ -466,7 +519,7 @@ fn select_conversation<R: Snapshot>(
     cx: &mut Cx<'_, R>,
     input: &AgentLaunch,
     control: &mut se_store::ControlTarget,
-    profile: &se_store::Profile,
+    (profile, original_profile): (&se_store::Profile, &se_store::Profile),
     identity: &LaunchIdentity,
     replayed: bool,
 ) -> Result<Read<ProviderSessionId>> {
@@ -513,7 +566,7 @@ fn select_conversation<R: Snapshot>(
             )?,
         };
     }
-    match resumed_conversation(cx, control, profile, &identity.agent) {
+    match super::agent_session::resumed_conversation(cx, control, (profile, original_profile), &identity.agent) {
         Ok(conversation) => Ok(conversation),
         // Authority was settled above: an agent other than the target reaches
         // here only after its resume was admitted. A refusal now is about the
@@ -541,144 +594,6 @@ fn select_conversation<R: Snapshot>(
         }))),
     }
 }
-fn resumed_conversation<R: Snapshot>(
-    cx: &mut Cx<'_, R>,
-    control: &se_store::ControlTarget,
-    profile: &se_store::Profile,
-    agent: &AgentId,
-) -> Result<Read<ProviderSessionId>> {
-    Ok(match &control.resume_session {
-        Read::Absent { .. } => {
-            return Err(SeError::invalid(
-                "resume conversation",
-                "a saved conversation; omit --resume to start a fresh one",
-            ));
-        }
-        Read::Present { value }
-            if value
-                .original
-                .as_deref()
-                .unwrap_or(&value.current)
-                .header
-                .door
-                == se_store::Door::Import
-                && profile.provider != se_store::Provider::Codex =>
-        {
-            return Err(SeError::invalid(
-                "resume conversation",
-                "a resumable native conversation; imported history alone cannot reopen this provider, so omit --resume for a fresh conversation",
-            ));
-        }
-        Read::Present { value } if super::agent_launch::retryable_attended_setup(value) => {
-            return Err(SeError::invalid(
-                "resume conversation",
-                "an activated conversation; omit --resume to retry the expired window setup",
-            ));
-        }
-        Read::Present { value } => {
-            // Only an activated conversation is resumable. A revoked
-            // preparation is not silently replaced with a new conversation.
-            if !matches!(
-                value.current.body,
-                EventBody::SessionActivated { .. } | EventBody::SessionEnded { .. }
-            ) {
-                return Err(SeError::invalid(
-                    "resume conversation",
-                    "the last session never activated; omit --resume to start another conversation",
-                ));
-            }
-            let original = value.original.as_deref().unwrap_or(&value.current);
-            match &original.body {
-                EventBody::SessionPrepared {
-                    agent: owner,
-                    provider,
-                    harness,
-                    ..
-                } if owner == agent
-                    && *provider == profile.provider
-                    && *harness == profile.harness =>
-                {
-                    let reference = super::session_reference::read(cx.read, value)?;
-                    if original.header.door == se_store::Door::Import {
-                        imported_reference(reference)?
-                    } else {
-                        reference
-                    }
-                }
-                EventBody::SessionPrepared {
-                    agent: owner,
-                    provider,
-                    harness,
-                    ..
-                } if owner == agent
-                    && (*provider != profile.provider || *harness != profile.harness) =>
-                {
-                    return Err(SeError::invalid(
-                        "resume conversation",
-                        "the agent's harness changed since that saved session; omit --resume to start a fresh conversation on the current harness",
-                    ));
-                }
-                _ => {
-                    return Err(scope::unreadable(
-                        "resume conversation",
-                        "the original provider binding is unavailable or changed",
-                    ));
-                }
-            }
-        }
-        Read::Unreadable { .. } | Read::Unknown { .. } => {
-            return Err(scope::unreadable(
-                "resume conversation",
-                "the latest provider binding is unreadable; repair it or omit --resume for a fresh conversation",
-            ));
-        }
-    })
-}
-fn conversation_age(
-    kernel: &Kernel,
-    control: &se_store::ControlTarget,
-    conversation: &Read<ProviderSessionId>,
-) -> Result<Read<super::agent_launch::SavedConversationAge>> {
-    Ok(match &conversation {
-        Read::Present { .. } => match control.resume_session.clone().into_present() {
-            Ok(value) => {
-                let original = value.original.as_deref().unwrap_or(&value.current);
-                let started = super::receipt::event_time(original);
-                let now = kernel.facts()?.occurred_at_us;
-                let age_seconds = now
-                    .checked_sub(started)
-                    .and_then(|elapsed| u64::try_from(elapsed).ok())
-                    .map(|elapsed| Read::Present {
-                        value: elapsed / 1_000_000,
-                    })
-                    .unwrap_or_else(|| Read::Unknown {
-                        what: "The saved session timestamp is later than the launch clock".into(),
-                    });
-                match super::receipt::timestamp(started) {
-                    Ok(session_started_at) => Read::Present {
-                        value: super::agent_launch::SavedConversationAge {
-                            session_started_at,
-                            age_seconds,
-                        },
-                    },
-                    Err(error) => Read::Unreadable {
-                        source: "saved session timestamp".into(),
-                        reason: error.to_string(),
-                        error: Some(Box::new(error.body)),
-                    },
-                }
-            }
-            Err(other) => other,
-        },
-        Read::Absent { .. } => Read::Absent {
-            checked: "This launch starts a new conversation".into(),
-        },
-        _ => Read::Unknown {
-            what: "A launch retry retains its original conversation selection and age".into(),
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

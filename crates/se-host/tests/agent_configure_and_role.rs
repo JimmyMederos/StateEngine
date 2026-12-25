@@ -906,3 +906,76 @@ fn assert_rename_show_list_and_retired_role_rules(
 
     Ok(())
 }
+
+#[test]
+fn chief_of_staff_coordination_home_refuses_configure_and_role_set() -> Check {
+    let live = spawn_live_host()?;
+    let result: Check = (|| {
+        // Initialize Chief of Staff in its rootless coordination home (registry op).
+        let opts = client_opts(live.endpoint.generation);
+        let mut conn = BlockingIpcClient::connect_authenticated(
+            &live.endpoint,
+            machine_cred()?,
+            reply_limit()?,
+            &opts,
+        )?;
+        let init = conn.exchange(
+            IpcEnvelope {
+                version: se_types::API_VERSION,
+                request_id: 1,
+                generation: live.endpoint.generation,
+                authority: None,
+                presence: owner_presence(true).ok(),
+                cli_selections: None,
+                request: IpcRequest::Operation(RawOperation {
+                    name: "chief.init".into(),
+                    arguments: json!({ "idempotency_key": "chief-init-n5" }),
+                    key: Some(IdempotencyKey::new("chief-init-n5")?),
+                }),
+            },
+            &opts,
+        )?;
+        let coord_home: ProjectId = serde_json::from_value(init.value["home"]["project"].clone())?;
+        let chief_id = init.value["home"]["chief"]["id"]
+            .as_str()
+            .ok_or("missing chief agent id")?
+            .to_owned();
+
+        let cfg_err = owner_op(
+            &live.endpoint,
+            "agent.configure",
+            json!({ "agent": chief_id, "role": "Chief role" }),
+            Some("chief-configure-refused"),
+            &coord_home,
+        )
+        .err()
+        .ok_or("expected agent.configure against coordination home to refuse")?;
+        assert!(
+            matches!(
+                cfg_err.code(),
+                Code::UsageInvalidValue | Code::TargetUnknown
+            ),
+            "unexpected error code for agent.configure on coordination home: {cfg_err}"
+        );
+
+        let set_err = owner_op(
+            &live.endpoint,
+            "config.set",
+            json!({ "key": format!("agent.{chief_id}.role"), "value": "Chief role" }),
+            Some("chief-role-set-refused"),
+            &coord_home,
+        )
+        .err()
+        .ok_or("expected config.set agent.<chief>.role against coordination home to refuse")?;
+        assert!(
+            matches!(
+                set_err.code(),
+                Code::UsageInvalidValue | Code::TargetUnknown
+            ),
+            "unexpected error code for config.set role on coordination home: {set_err}"
+        );
+        Ok(())
+    })();
+    live.shutdown()?;
+    result
+}

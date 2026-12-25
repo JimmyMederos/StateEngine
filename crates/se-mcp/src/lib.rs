@@ -339,8 +339,15 @@ fn initialize(
         .iter()
         .find(|known| Some(**known) == requested)
         .unwrap_or(&PROTOCOLS[0]);
-    // Instructions that cannot be loaded are named to the seat with their
-    // cause (the file itself, or the configuration or project read), never dropped.
+    // Role and project instructions that cannot be loaded are named to the seat
+    // with their cause (the role record, file, configuration or project read),
+    // never silently dropped.
+    let role = role.unwrap_or_else(|error| {
+        Some(format!(
+            "This agent's saved role could not be loaded: {}. Tell the Owner.",
+            se_types::terminal::line(&error.to_string())
+        ))
+    });
     let project = project.unwrap_or_else(|error| {
         Some(format!(
             "This project's instructions could not be loaded: {}. Tell the Owner.",
@@ -358,7 +365,7 @@ fn initialize(
         "serverInfo": {"name": "stateengine", "version": env!("CARGO_PKG_VERSION")},
         "instructions": crate::prompt::with_start_instructions(
             prompt,
-            role.ok().flatten().as_deref(),
+            role.as_deref(),
             project.as_deref(),
         ),
     })

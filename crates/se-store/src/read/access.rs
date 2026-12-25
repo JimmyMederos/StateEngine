@@ -304,6 +304,56 @@ impl SqliteSnapshot {
             }
         })
     }
+    /// One current profile head plus its original `profile.saved` event when
+    /// updated past revision 1, so legacy session checks can compare against
+    /// the agent's initial harness without a schema change.
+    pub(super) fn profile_head(
+        &self,
+        p: &[u8],
+        a: &[u8],
+        agent: &AgentId,
+        load: &dyn Fn(i64) -> StoreResult<StoredEvent>,
+    ) -> StoreResult<Read<ProjectionRecord>> {
+        let row: Option<(u64, i64)> = self
+            .db
+            .query_row(
+                "SELECT revision,last_seq FROM profiles WHERE project_id=? AND agent_id=?",
+                rusqlite::params![p, a],
+                |r| {
+                    Ok((
+                        crate::sql_value::value(r, 0)?,
+                        crate::sql_value::value(r, 1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| self.read_sql(error))?;
+        let Some((revision, seq)) = row else {
+            return Ok(self.absent("profiles"));
+        };
+        let first = if revision > 1 {
+            self.db
+                .query_row(
+                    "SELECT e.seq FROM events e JOIN aux_data a ON a.event_seq=e.seq WHERE e.project_id=?1 AND e.kind='profile.saved' AND json_extract(a.facts,'$.agent')=?2 ORDER BY e.seq ASC LIMIT 1",
+                    rusqlite::params![p, agent.as_str()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|error| self.read_sql(error))?
+        } else {
+            None
+        };
+        Ok(Read::Present {
+            value: ProjectionRecord {
+                revision: codec::revision(revision)?,
+                current: load(seq)?,
+                original: first
+                    .filter(|s| *s != seq)
+                    .map(|s| load(s).map(Box::new))
+                    .transpose()?,
+            },
+        })
+    }
     /// One current head plus its original event, each loaded by `load`, which
     /// owns the visibility decision for that event.
     pub(super) fn head_with(

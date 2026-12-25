@@ -42,7 +42,7 @@ fn start(
                     session: id.clone(),
                     agent: agent.clone(),
                     provider: Provider::Acp,
-                    harness: None,
+                    harness: se_store::SessionHarness::Recorded(None),
                     surface: None,
                     native_ref: native.into(),
                     consent: Consent::Capture,

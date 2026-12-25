@@ -289,8 +289,8 @@ fn session_turn<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Value)> {
             expected,
         } => {
             let mut facts = json!({"session":session,"agent":agent,"provider":provider,"surface":surface,"native_ref":native_ref,"consent":consent,"generation":generation,"expected":expected});
-            if let Some(harness) = harness {
-                facts["harness"] = json!(harness);
+            if let SessionHarness::Recorded(name) = harness {
+                facts["harness"] = json!(name);
             }
             ("session.prepared", facts)
         }

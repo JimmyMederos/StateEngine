@@ -47,7 +47,7 @@ fn seed_worker_session(
             session: session.clone(),
             agent: worker.clone(),
             provider: Provider::Acp,
-            harness: None,
+            harness: se_store::SessionHarness::Recorded(None),
             surface: None,
             native_ref: "acp-conv-1".into(),
             consent: Consent::Capture,

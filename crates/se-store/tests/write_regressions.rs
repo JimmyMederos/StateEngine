@@ -125,7 +125,7 @@ fn binding(
                     session: id.clone(),
                     agent: f.a.clone(),
                     provider: Provider::Claude,
-                    harness: None,
+                    harness: se_store::SessionHarness::Recorded(None),
                     surface: Some(SessionSurface::Grapt),
                     native_ref: "unit-native-session".into(),
                     consent: Consent::Capture,

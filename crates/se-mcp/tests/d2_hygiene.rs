@@ -47,7 +47,6 @@ fn managed_startup_header_sanitizes_seat_and_project_labels() -> Check {
         agent_id: AgentId::from_parts(1_700_000_000_000, [1; 10])?,
         project_name: "repo\u{200d}\u{00ad}\nfake".into(),
         project_id: ProjectId::from_parts(1_700_000_000_000, [2; 10])?,
-        role: None,
         unread_mail: StartupCount::Exact(0),
         assignments: StartupAssignments::Observed {
             scope: StartupAssignmentScope::Own,

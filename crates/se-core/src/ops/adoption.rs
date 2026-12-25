@@ -78,7 +78,7 @@ pub fn bind_provider<R: Snapshot>(
             agent: binding.agent,
             session: binding.session.clone(),
             provider,
-            harness: None,
+            harness: se_store::SessionHarness::Recorded(None),
             surface: Some(se_store::SessionSurface::Observed),
             native_ref: binding.conversation.to_string(),
             consent: Consent::Capture,

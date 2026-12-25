@@ -12,7 +12,7 @@ pub struct SessionPreparation {
     pub session: SessionId,
     pub agent: AgentId,
     pub provider: Provider,
-    pub harness: Option<String>,
+    pub harness: se_store::SessionHarness,
     pub surface: Option<se_store::SessionSurface>,
     pub native_ref: String,
     pub consent: Consent,

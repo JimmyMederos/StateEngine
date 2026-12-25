@@ -281,8 +281,13 @@ fn verify_live_launch_role_delivery_and_seat_refusal(
         "missing Agent role section in start instructions: {captured_prompt}"
     );
     assert!(
-        captured_prompt.contains("Role: ACP security reviewer"),
-        "missing Role header line in startup header: {captured_prompt}"
+        !captured_prompt.contains("Role: ACP security reviewer"),
+        "duplicate Role header line in ACP first message: {captured_prompt}"
+    );
+    assert_eq!(
+        captured_prompt.matches("ACP security reviewer").count(),
+        1,
+        "role should appear once in ACP first message: {captured_prompt}"
     );
     assert!(
         !captured_prompt.contains("## Project operator instructions"),

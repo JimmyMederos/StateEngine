@@ -35,16 +35,7 @@ impl AdmissionContext {
         let mut read = phase
             .into_snapshot(se_core::admission::read_scope(&seat))
             .map_err(|e| store_error(&e))?;
-        let role = match read
-            .principal(Actor::Agent(agent))
-            .map_err(|e| store_error(&e))
-        {
-            Ok(se_types::Read::Present { value }) => {
-                se_core::ops::agent::principal_name_role(&value).map(|(_, role)| role)
-            }
-            Ok(_) => Ok(None),
-            Err(error) => Err(error),
-        };
+        let role = se_core::ops::agent::read_agent_role(&mut read, agent);
         close_read(role, read.close())
     }
 

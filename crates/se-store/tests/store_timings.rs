@@ -97,7 +97,7 @@ fn group_promotion_and_replay_attempt_timings_keep_distinct_durability() -> Chec
             session: sid.clone(),
             agent: f.a.clone(),
             provider: Provider::Claude,
-            harness: None,
+            harness: se_store::SessionHarness::Recorded(None),
             surface: None,
             native_ref: "timing-session".into(),
             consent: Consent::Capture,

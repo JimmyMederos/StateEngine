@@ -60,7 +60,7 @@ pub(super) fn resolve_handoff<R: Snapshot>(
         "handoff agent",
         "Select a registered agent in this admitted project.",
     )?;
-    let (name, _role) = principal_name_role(&principal)?;
+    let (name, _role) = crate::ops::agent::principal_name_role(&principal)?;
     let session_id = match (&cx.admission.actor, &cx.admission.session) {
         (Actor::Agent(caller), Some(bound)) if caller == &agent => Some(bound.clone()),
         (
@@ -110,7 +110,7 @@ pub(super) fn resolve<R: Snapshot>(
         "continuity agent",
         "Select a registered agent in this admitted project.",
     )?;
-    let (name, role) = principal_name_role(&principal)?;
+    let (name, role) = crate::ops::agent::principal_name_role(&principal)?;
     let profile = if is_preview {
         preview_profile(&agent, cx)?
     } else {
@@ -171,10 +171,6 @@ fn admit<R: Snapshot>(
             "a bound session, or owner CLI --preview AGENT without a session",
         )),
     }
-}
-
-fn principal_name_role(principal: &se_store::ProjectionRecord) -> Result<(String, Option<String>)> {
-    crate::ops::agent::principal_name_role(principal)
 }
 
 fn preview_profile<R: Snapshot>(

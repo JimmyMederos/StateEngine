@@ -230,7 +230,7 @@ fn suppressed_prepared(
         session: session.clone(),
         agent: agent.clone(),
         provider: Provider::Codex,
-        harness: None,
+        harness: se_store::SessionHarness::Recorded(None),
         surface: None,
         native_ref: native_ref.to_string(),
         consent: Consent::Suppressed,

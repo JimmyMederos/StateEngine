@@ -704,7 +704,7 @@ fn external_session_events<T>(
             session: session.clone(),
             agent: agent.clone(),
             provider: Provider::Claude,
-            harness: None,
+            harness: se_store::SessionHarness::Recorded(None),
             surface: Some(SessionSurface::External),
             native_ref: native_ref.into(),
             consent: Consent::Suppressed,

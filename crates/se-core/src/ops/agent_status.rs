@@ -159,7 +159,7 @@ fn saved_profile<R: Snapshot>(
     agent: &AgentId,
     controlled_profile: Option<Read<ProjectionRecord>>,
     cx: &mut Cx<'_, R>,
-) -> Result<std::result::Result<se_store::Profile, AgentStatusOutput>> {
+) -> Result<std::result::Result<(se_store::Profile, se_store::Profile), AgentStatusOutput>> {
     let profile = match controlled_profile {
         Some(profile) => profile,
         None => cx
@@ -178,7 +178,7 @@ fn saved_profile<R: Snapshot>(
         }
         Err(agent) => return Ok(Err(AgentStatusOutput { agent })),
     };
-    profile_saved(saved).map(Ok)
+    super::agent_session::profile_history(&saved).map(Ok)
 }
 
 fn from_principal<R: Snapshot>(
@@ -193,12 +193,13 @@ fn from_principal<R: Snapshot>(
         .read
         .principal_retired(agent.clone())
         .map_err(|error| store_error(&error))?;
-    let profile = match saved_profile(&agent, controlled_profile, cx)? {
-        Ok(profile) => profile,
+    let (profile, original_profile) = match saved_profile(&agent, controlled_profile, cx)? {
+        Ok(profiles) => profiles,
         Err(unavailable) => return Ok(unavailable),
     };
     let provider = se_types::Provider::from(profile.provider);
-    let (session, conversation, mut resume) = super::agent_session::read(&agent, &profile, cx)?;
+    let (session, conversation, mut resume) =
+        super::agent_session::read(&agent, &profile, &original_profile, cx)?;
     let never_launched = session.state == "never-launched" && session.session_id.is_none();
     let (grapt_binding, grapt_runtime) = if provider == se_types::Provider::Grapt {
         grapt_views(&session, &mut resume, cx)?
@@ -392,16 +393,6 @@ impl Origin {
             creator_session_id: first.header.session.clone(),
         }
     }
-}
-
-fn profile_saved(saved: ProjectionRecord) -> Result<se_store::Profile> {
-    let EventBody::ProfileSaved { profile, .. } = saved.current.body else {
-        return Err(scope::unreadable(
-            "saved agent profile",
-            "current immutable profile unavailable",
-        ));
-    };
-    Ok(profile)
 }
 
 type GraptViews = (

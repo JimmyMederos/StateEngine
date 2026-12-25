@@ -7,35 +7,99 @@ use se_types::{AgentId, Read, Result, SessionId};
 mod recorded;
 pub use recorded::process_from_record;
 
+/// Reason reported when a saved agent's harness changed since its last session.
+pub const HARNESS_CHANGED_REASON: &str = "The agent's harness changed since its last session; launch without --resume to start a fresh conversation.";
+
+/// Current and original saved profiles from a profile projection record.
+pub(crate) fn profile_history(
+    saved: &se_store::ProjectionRecord,
+) -> Result<(se_store::Profile, se_store::Profile)> {
+    let EventBody::ProfileSaved {
+        profile: current, ..
+    } = &saved.current.body
+    else {
+        return Err(scope::unreadable(
+            "saved agent profile",
+            "current immutable profile unavailable",
+        ));
+    };
+    let original = match saved.original.as_deref() {
+        Some(original) => match &original.body {
+            EventBody::ProfileSaved { profile, .. } => profile.clone(),
+            _ => {
+                return Err(scope::unreadable(
+                    "saved agent profile",
+                    "original immutable profile unavailable",
+                ));
+            }
+        },
+        None => current.clone(),
+    };
+    Ok((current.clone(), original))
+}
+
+/// Whether a recorded session's harness differs from the agent's current saved
+/// profile. New sessions record an explicit `SessionHarness::Recorded`; legacy
+/// pre-reconfiguration sessions omitted `"harness"` (`Unrecorded`) and are
+/// compared against the agent's original `ProfileSaved`.
+pub(crate) fn session_harness_changed(
+    recorded_provider: se_store::Provider,
+    recorded_harness: &se_store::SessionHarness,
+    current_profile: &se_store::Profile,
+    original_profile: &se_store::Profile,
+) -> bool {
+    if recorded_provider != current_profile.provider {
+        return true;
+    }
+    match recorded_harness {
+        se_store::SessionHarness::Recorded(harness) => *harness != current_profile.harness,
+        se_store::SessionHarness::Unrecorded => {
+            original_profile.provider != recorded_provider
+                || original_profile.harness != current_profile.harness
+        }
+    }
+}
+
+/// Whether this row's resume advice already marks a harness switch on a
+/// recorded session.
+pub fn advises_harness_changed(session: &SessionView, resume: &ResumeCommand) -> bool {
+    session.session_id.is_some()
+        && resume.mode == "new"
+        && !super::agent_status::advises_external_bridge(session, resume)
+}
+
 type Views = (SessionView, ConversationView, ResumeCommand);
 pub(super) fn read<R: Snapshot>(
     agent: &AgentId,
     profile: &se_store::Profile,
+    original_profile: &se_store::Profile,
     cx: &mut Cx<'_, R>,
 ) -> Result<Views> {
-    Ok(read_inner(agent, profile, cx).unwrap_or_else(|error| {
-        let mut session = unobserved_session();
-        session.liveness = Read::Unreadable {
-            source: "recorded agent session".into(),
-            reason: error.to_string(),
-            error: Some(Box::new(error.body.clone())),
-        };
-        session.process_state = session.liveness.clone();
-        (
-            session,
-            ConversationView {
-                id: None,
-                state: "unverifiable".into(),
-            },
-            ResumeCommand {
-                ready: false,
-                mode: "unavailable".into(),
-                reason: Some(error.to_string()),
-                command: None,
-                argv: None,
-            },
-        )
-    }))
+    Ok(
+        read_inner(agent, profile, original_profile, cx).unwrap_or_else(|error| {
+            let mut session = unobserved_session();
+            session.liveness = Read::Unreadable {
+                source: "recorded agent session".into(),
+                reason: error.to_string(),
+                error: Some(Box::new(error.body.clone())),
+            };
+            session.process_state = session.liveness.clone();
+            (
+                session,
+                ConversationView {
+                    id: None,
+                    state: "unverifiable".into(),
+                },
+                ResumeCommand {
+                    ready: false,
+                    mode: "unavailable".into(),
+                    reason: Some(error.to_string()),
+                    command: None,
+                    argv: None,
+                },
+            )
+        }),
+    )
 }
 pub fn unobserved_session() -> SessionView {
     SessionView {
@@ -63,6 +127,7 @@ pub fn unobserved_session() -> SessionView {
 fn read_inner<R: Snapshot>(
     agent: &AgentId,
     profile: &se_store::Profile,
+    original_profile: &se_store::Profile,
     cx: &mut Cx<'_, R>,
 ) -> Result<Views> {
     let mut session = unobserved_session();
@@ -128,8 +193,12 @@ fn read_inner<R: Snapshot>(
             .to_owned(),
         ),
     };
-    let harness_changed =
-        *recorded_provider != profile.provider || *recorded_harness != profile.harness;
+    let harness_changed = session_harness_changed(
+        *recorded_provider,
+        recorded_harness,
+        profile,
+        original_profile,
+    );
     let resume = resume_advice(agent, &cx.admission.scope, harness_changed, reason);
     Ok((
         session,
@@ -241,10 +310,7 @@ fn resume_advice(
         ResumeCommand {
             ready: false,
             mode: "new".into(),
-            reason: Some(
-                "The agent's harness changed since its last session; launch without --resume to start a fresh conversation."
-                    .into(),
-            ),
+            reason: Some(HARNESS_CHANGED_REASON.into()),
             command: Some(command.command),
             argv: Some(command.argv),
         }
@@ -257,4 +323,132 @@ fn resume_advice(
             argv: None,
         }
     }
+}
+
+pub(super) fn resumed_conversation<R: Snapshot>(
+    cx: &mut Cx<'_, R>,
+    control: &se_store::ControlTarget,
+    (profile, original_profile): (&se_store::Profile, &se_store::Profile),
+    agent: &AgentId,
+) -> Result<Read<se_types::ProviderSessionId>> {
+    Ok(match &control.resume_session {
+        Read::Absent { .. } => {
+            return Err(se_types::SeError::invalid(
+                "resume conversation",
+                "a saved conversation; omit --resume to start a fresh one",
+            ));
+        }
+        Read::Present { value }
+            if value
+                .original
+                .as_deref()
+                .unwrap_or(&value.current)
+                .header
+                .door
+                == se_store::Door::Import
+                && profile.provider != se_store::Provider::Codex =>
+        {
+            return Err(se_types::SeError::invalid(
+                "resume conversation",
+                "a resumable native conversation; imported history alone cannot reopen this provider, so omit --resume for a fresh conversation",
+            ));
+        }
+        Read::Present { value } if super::agent_launch::retryable_attended_setup(value) => {
+            return Err(se_types::SeError::invalid(
+                "resume conversation",
+                "an activated conversation; omit --resume to retry the expired window setup",
+            ));
+        }
+        Read::Present { value } => {
+            // Only an activated conversation is resumable. A revoked
+            // preparation is not silently replaced with a new conversation.
+            if !matches!(
+                value.current.body,
+                EventBody::SessionActivated { .. } | EventBody::SessionEnded { .. }
+            ) {
+                return Err(se_types::SeError::invalid(
+                    "resume conversation",
+                    "the last session never activated; omit --resume to start another conversation",
+                ));
+            }
+            let original = value.original.as_deref().unwrap_or(&value.current);
+            match &original.body {
+                EventBody::SessionPrepared {
+                    agent: owner,
+                    provider,
+                    harness,
+                    ..
+                } if owner == agent => {
+                    if session_harness_changed(*provider, harness, profile, original_profile) {
+                        return Err(se_types::SeError::invalid(
+                            "resume conversation",
+                            "the agent's harness changed since that saved session; omit --resume to start a fresh conversation on the current harness",
+                        ));
+                    }
+                    let reference = super::session_reference::read(cx.read, value)?;
+                    if original.header.door == se_store::Door::Import {
+                        super::process_plan::imported_reference(reference)?
+                    } else {
+                        reference
+                    }
+                }
+                _ => {
+                    return Err(scope::unreadable(
+                        "resume conversation",
+                        "the original provider binding is unavailable or changed",
+                    ));
+                }
+            }
+        }
+        Read::Unreadable { .. } | Read::Unknown { .. } => {
+            return Err(scope::unreadable(
+                "resume conversation",
+                "the latest provider binding is unreadable; repair it or omit --resume for a fresh conversation",
+            ));
+        }
+    })
+}
+pub(super) fn conversation_age(
+    kernel: &crate::dispatch::Kernel,
+    control: &se_store::ControlTarget,
+    conversation: &Read<se_types::ProviderSessionId>,
+) -> Result<Read<super::agent_launch::SavedConversationAge>> {
+    Ok(match &conversation {
+        Read::Present { .. } => match control.resume_session.clone().into_present() {
+            Ok(value) => {
+                let original = value.original.as_deref().unwrap_or(&value.current);
+                let started = super::receipt::event_time(original);
+                let now = kernel.facts()?.occurred_at_us;
+                let age_seconds = now
+                    .checked_sub(started)
+                    .and_then(|elapsed| u64::try_from(elapsed).ok())
+                    .map(|elapsed| Read::Present {
+                        value: elapsed / 1_000_000,
+                    })
+                    .unwrap_or_else(|| Read::Unknown {
+                        what: "The saved session timestamp is later than the launch clock".into(),
+                    });
+                match super::receipt::timestamp(started) {
+                    Ok(session_started_at) => Read::Present {
+                        value: super::agent_launch::SavedConversationAge {
+                            session_started_at,
+                            age_seconds,
+                        },
+                    },
+                    Err(error) => Read::Unreadable {
+                        source: "saved session timestamp".into(),
+                        reason: error.to_string(),
+                        error: Some(Box::new(error.body)),
+                    },
+                }
+            }
+            Err(other) => other,
+        },
+        Read::Absent { .. } => Read::Absent {
+            checked: "This launch starts a new conversation".into(),
+        },
+        _ => Read::Unknown {
+            what: "A launch retry retains its original conversation selection and age".into(),
+        },
+    })
 }

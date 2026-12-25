@@ -123,7 +123,7 @@ fn embedded_binding_retirement_is_not_a_native_stop() -> Check {
             session: session.clone(),
             agent: h.target.clone(),
             provider: Provider::Grapt,
-            harness: None,
+            harness: se_store::SessionHarness::Recorded(None),
             surface: Some(SessionSurface::Grapt),
             native_ref: "external-conversation".into(),
             consent: Consent::Capture,

@@ -71,7 +71,7 @@ fn apply_prepared(
     fields: (
         se_types::AgentId,
         Provider,
-        Option<String>,
+        SessionHarness,
         Option<SessionSurface>,
         String,
         Consent,
@@ -90,8 +90,8 @@ fn apply_prepared(
         return Err(invalid("session generation/native reference bounds"));
     }
     let mut meta = serde_json::json!({"surface": surface});
-    if let Some(harness) = harness {
-        meta["harness"] = serde_json::json!(harness);
+    if let SessionHarness::Recorded(name) = harness {
+        meta["harness"] = serde_json::json!(name);
     }
     codec::aux(c, seq, meta)?;
     let a = key(c, "agent", agent.as_str(), scope, false)?;

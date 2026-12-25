@@ -11,6 +11,7 @@ use std::sync::Arc;
 type Check = std::result::Result<(), Box<dyn std::error::Error>>;
 
 struct Backend {
+    role: fn() -> Result<Option<String>>,
     instructions: fn() -> Result<Option<String>>,
     limit: usize,
     anonymous_guest: bool,
@@ -28,6 +29,12 @@ impl McpBackend for Backend {
     }
     fn response_limit(&self) -> usize {
         self.limit
+    }
+    async fn initialize_agent_role(
+        &mut self,
+        _capability: Option<Arc<Secret>>,
+    ) -> Result<Option<String>> {
+        (self.role)()
     }
     async fn initialize_project_instructions(
         &mut self,
@@ -57,6 +64,7 @@ fn instructions(reply: &Value) -> Option<&str> {
 #[tokio::test]
 async fn configured_instructions_are_one_delimited_section_and_absence_changes_nothing() -> Check {
     let mut absent = Backend {
+        role: || Ok(None),
         instructions: || Ok(None),
         limit: 65_536,
         anonymous_guest: false,
@@ -68,6 +76,7 @@ async fn configured_instructions_are_one_delimited_section_and_absence_changes_n
     );
 
     let mut blank = Backend {
+        role: || Ok(None),
         instructions: || Ok(Some(" \n\t\n".into())),
         limit: 65_536,
         anonymous_guest: false,
@@ -79,6 +88,7 @@ async fn configured_instructions_are_one_delimited_section_and_absence_changes_n
     );
 
     let mut configured = Backend {
+        role: || Ok(None),
         instructions: || Ok(Some("\nRun the full gate before review.\n\n".into())),
         limit: 65_536,
         anonymous_guest: false,
@@ -95,6 +105,7 @@ async fn configured_instructions_are_one_delimited_section_and_absence_changes_n
 #[tokio::test]
 async fn an_unloadable_file_is_named_to_the_seat_instead_of_dropped() -> Check {
     let mut backend = Backend {
+        role: || Ok(None),
         instructions: || {
             Err(SeError::invalid(
                 "project instructions file",
@@ -118,6 +129,7 @@ async fn an_unloadable_file_is_named_to_the_seat_instead_of_dropped() -> Check {
 #[tokio::test]
 async fn instructions_past_the_reply_budget_refuse_initialize_rather_than_truncate() -> Check {
     let mut backend = Backend {
+        role: || Ok(None),
         instructions: || Ok(Some("x".repeat(64 * 1024))),
         limit: 16 * 1024,
         anonymous_guest: false,
@@ -138,6 +150,7 @@ async fn instructions_past_the_reply_budget_refuse_initialize_rather_than_trunca
 async fn unbound_initialize_distinguishes_stdio_guest_from_http_anonymous() -> Check {
     let request = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
     let mut stdio = Backend {
+        role: || Ok(None),
         instructions: || Ok(None),
         limit: 65_536,
         anonymous_guest: true,
@@ -150,6 +163,7 @@ async fn unbound_initialize_distinguishes_stdio_guest_from_http_anonymous() -> C
     assert!(!stdio_text.contains(prompt::UNBOUND_HTTP_NOTE));
 
     let mut http = Backend {
+        role: || Ok(None),
         instructions: || Ok(None),
         limit: 65_536,
         anonymous_guest: false,
@@ -160,5 +174,33 @@ async fn unbound_initialize_distinguishes_stdio_guest_from_http_anonymous() -> C
     let http_text = instructions(&http_reply).ok_or("missing http instructions")?;
     assert!(http_text.starts_with(prompt::UNBOUND_HTTP_NOTE));
     assert!(!http_text.contains("`stateengine_status` and `stateengine_help` work now"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unloadable_agent_role_is_named_to_the_seat_instead_of_dropped() -> Check {
+    let mut backend = Backend {
+        role: || {
+            Err(SeError::invalid(
+                "saved agent role",
+                "corrupt principal record",
+            ))
+        },
+        instructions: || Ok(None),
+        limit: 65_536,
+        anonymous_guest: false,
+    };
+    let reply = initialize(&mut backend).await?;
+    let text = instructions(&reply).ok_or("initialize carried no instructions")?;
+    let section = text
+        .split_once("## Agent role\n\n")
+        .map(|(_, section)| section)
+        .ok_or("no agent role section")?;
+    assert!(
+        section.starts_with("This agent's saved role could not be loaded: "),
+        "unexpected role section: {section}"
+    );
+    assert!(section.contains("saved agent role"), "{section}");
+    assert!(section.contains("corrupt principal record"), "{section}");
     Ok(())
 }

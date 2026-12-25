@@ -5,9 +5,6 @@ mod rename;
 pub use configure::{AgentConfigureThen, configure, configure_committed};
 pub use rename::{AgentRenameThen, rename, rename_committed};
 
-/// Authoritative `(display_name, optional_role)` from a principal projection.
-/// Preserves updated roles across renames and falls back to the original
-/// registration role for legacy renames recorded without a carried role.
 /// Return `(agent_id, display_name)` when `body` is a project agent principal event.
 pub fn principal_agent_name(body: &EventBody<se_store::StoredText>) -> Option<(&AgentId, &str)> {
     match body {
@@ -30,6 +27,9 @@ pub fn principal_agent_name(body: &EventBody<se_store::StoredText>) -> Option<(&
     }
 }
 
+/// Authoritative `(display_name, optional_role)` from a principal projection.
+/// Preserves updated roles across renames and falls back to the original
+/// registration role for legacy renames recorded without a carried role.
 pub fn principal_name_role(
     principal: &se_store::ProjectionRecord,
 ) -> Result<(String, Option<String>)> {
@@ -54,6 +54,34 @@ pub fn principal_name_role(
             "saved agent identity",
             "current registration/name unavailable",
         )),
+    }
+}
+
+/// Read a saved agent's optional role from `read`, returning `Ok(None)` only
+/// when the principal record is genuinely absent. `Unknown` and `Unreadable`
+/// reads fail honestly instead of collapsing to `None`.
+pub fn read_agent_role<R: Snapshot>(read: &mut R, agent: AgentId) -> Result<Option<String>> {
+    let principal = read
+        .principal(Actor::Agent(agent))
+        .map_err(|error| store_error(&error))?;
+    role_from_principal_read(principal)
+}
+
+/// Extract an optional saved role from a principal read without collapsing
+/// `Unknown` or `Unreadable` reads to `None`.
+pub fn role_from_principal_read(
+    read: se_types::Read<se_store::ProjectionRecord>,
+) -> Result<Option<String>> {
+    match read {
+        se_types::Read::Absent { .. } => Ok(None),
+        other => {
+            let principal = scope::require_present(
+                other,
+                "saved agent role",
+                "Restore access to this agent's principal record before retrying.",
+            )?;
+            principal_name_role(&principal).map(|(_, role)| role)
+        }
     }
 }
 

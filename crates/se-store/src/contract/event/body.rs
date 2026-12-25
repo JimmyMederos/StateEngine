@@ -81,6 +81,18 @@ pub enum EventKind {
     RecoveryRecorded,
 }
 
+/// Recorded harness binding on a `SessionPrepared` event.
+///
+/// Legacy pre-reconfiguration sessions omitted `"harness"` from `aux_data`
+/// (`Unrecorded`), whereas new sessions always write `"harness"` (explicit
+/// `null` for native/generic `[acp]` harnesses, or the named harness string).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum SessionHarness {
+    #[default]
+    Unrecorded,
+    Recorded(Option<String>),
+}
+
 #[derive(Clone)]
 pub enum EventBody<T> {
     /// A retired messaging-channel fact. The stored payload is retained exactly
@@ -243,7 +255,7 @@ pub enum EventBody<T> {
         session: SessionId,
         agent: AgentId,
         provider: Provider,
-        harness: Option<String>,
+        harness: SessionHarness,
         surface: Option<SessionSurface>,
         native_ref: String,
         consent: Consent,

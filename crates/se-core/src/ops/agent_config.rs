@@ -246,6 +246,17 @@ pub fn set<R: Snapshot>(
     let (selector, field) = Field::parse(&input.key)?;
     let key = se_config::config_policy::key_metadata(&input.key)?;
     let human_only = key.human_only() || selects_bypass(&input, Some(configuration));
+    if cx
+        .read
+        .coordination_home_owner()
+        .map_err(|error| store_error(&error))?
+        .is_some()
+    {
+        return Err(SeError::invalid(
+            "project",
+            "a repository project, not the Chief of Staff's coordination home",
+        ));
+    }
     let agent = match replay_target(&input.idempotency_key, cx)? {
         Some(agent) => agent,
         None => agent(selector, cx)?,

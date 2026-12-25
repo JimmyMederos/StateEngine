@@ -67,7 +67,7 @@ impl TurnAppender {
                 session: session.clone(),
                 agent: worker.clone(),
                 provider: Provider::Acp,
-                harness: None,
+                harness: se_store::SessionHarness::Recorded(None),
                 surface: None,
                 native_ref: "acp-conv-1".into(),
                 consent: Consent::Capture,
@@ -348,5 +348,73 @@ fn erasure_reports_unreadable_and_newer_user_turn_clears_preview() -> Check {
     )?;
     let answered_row = show_row(&store, &turns.worker, f.scoped(Visibility::Owner))?;
     assert!(matches!(answered_row.last_reply, Some(Read::Absent { .. })));
+    Ok(())
+}
+
+#[test]
+fn read_agent_role_honestly_distinguishes_absent_unknown_and_unreadable() -> Check {
+    let f = Fixture::new()?;
+    let (mut store, lease) = f.direct()?;
+    let worker = agent()?;
+    let missing = agent()?;
+    store.append(
+        f.batch(
+            f.owner_project(),
+            Some(request("role-read-seed")?),
+            vec![EventBody::PrincipalRegistered {
+                principal: Actor::Agent(worker.clone()),
+                kind: PrincipalKind::Agent,
+                owner: f.owner.clone(),
+                created_by: None,
+                name: "role-worker".into(),
+                role: "Rust reviewer".into(),
+                ephemeral: None,
+                expected: Expected::Absent,
+            }],
+        )?,
+        &*lease,
+    )?;
+    let mut snap = store.snapshot(ReadScope {
+        admission: f.owner_project(),
+        visibility: Visibility::Owner,
+    })?;
+    assert_eq!(
+        se_core::ops::agent::read_agent_role(&mut snap, worker)?,
+        Some("Rust reviewer".into())
+    );
+    assert_eq!(
+        se_core::ops::agent::read_agent_role(&mut snap, missing)?,
+        None
+    );
+    snap.close()?;
+    store.close()?;
+
+    assert_eq!(
+        se_core::ops::agent::role_from_principal_read(Read::Absent {
+            checked: "absent".into(),
+        })?,
+        None
+    );
+    let unknown = se_core::ops::agent::role_from_principal_read(Read::Unknown {
+        what: "principal store unavailable".into(),
+    })
+    .err()
+    .ok_or("expected Err on Read::Unknown")?;
+    assert!(
+        unknown.to_string().contains("principal store unavailable"),
+        "{unknown}"
+    );
+
+    let unreadable = se_core::ops::agent::role_from_principal_read(Read::Unreadable {
+        source: "principals table".into(),
+        reason: "corrupt principal payload".into(),
+        error: None,
+    })
+    .err()
+    .ok_or("expected Err on Read::Unreadable")?;
+    assert!(
+        unreadable.to_string().contains("corrupt principal payload"),
+        "{unreadable}"
+    );
     Ok(())
 }

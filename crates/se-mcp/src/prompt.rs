@@ -138,8 +138,6 @@ pub struct ManagedStartupHeader {
     pub agent_id: se_types::AgentId,
     pub project_name: String,
     pub project_id: se_types::ProjectId,
-    /// Saved agent role when configured; rendered on its own sanitized line.
-    pub role: Option<String>,
     pub unread_mail: StartupCount,
     pub assignments: StartupAssignments,
     /// This seat is the designated Chief of Staff in its coordination home.
@@ -216,21 +214,11 @@ impl ManagedStartupHeader {
                 )
             }
         };
-        let mut lines = vec![identity];
-        if let Some(role) = self
-            .role
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-        {
-            lines.push(format!("Role: {}", label(role)));
-        }
-        lines.push(mail);
-        lines.push(assignments);
         if self.chief {
-            lines.push(CHIEF_NOTE.to_owned());
+            format!("{identity}\n{mail}\n{assignments}\n{CHIEF_NOTE}")
+        } else {
+            format!("{identity}\n{mail}\n{assignments}")
         }
-        lines.join("\n")
     }
 }
 

@@ -99,16 +99,7 @@ pub fn seat_role(home: &std::path::Path, secret: &se_types::Secret) -> Result<Op
         let mut read = phase
             .into_snapshot(se_core::admission::read_scope(&seat))
             .map_err(|e| store_error(&e))?;
-        let role = match read
-            .principal(se_store::Actor::Agent(agent))
-            .map_err(|e| store_error(&e))
-        {
-            Ok(se_types::Read::Present { value }) => {
-                se_core::ops::agent::principal_name_role(&value).map(|(_, role)| role)
-            }
-            Ok(_) => Ok(None),
-            Err(error) => Err(error),
-        };
+        let role = se_core::ops::agent::read_agent_role(&mut read, agent);
         super::execute::finish_read(role, read.close().map_err(|e| store_error(&e)))
     })
 }

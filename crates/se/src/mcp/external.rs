@@ -574,14 +574,7 @@ impl McpBackend for ExternalBackend {
             self.spec.agent_id.clone(),
         );
         crate::route::select::owner_read(home, project, move |s| {
-            match se_store::Snapshot::principal(s, se_store::Actor::Agent(agent))
-                .map_err(|e| se_core::store_error::store_error(&e))?
-            {
-                se_types::Read::Present { value } => {
-                    se_core::ops::agent::principal_name_role(&value).map(|(_, role)| role)
-                }
-                _ => Ok(None),
-            }
+            se_core::ops::agent::read_agent_role(s, agent)
         })
     }
 
