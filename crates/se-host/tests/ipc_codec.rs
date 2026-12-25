@@ -227,6 +227,7 @@ fn fixed_stop_control_refuses_operations_and_wrong_reply_identity() -> Check {
         deadline_at: se_types::UnixMicros::new(1_700_000_000_000_000)?,
         nonce: [1; 32],
         mac: Secret::new(vec![2; 32])?,
+        if_idle: false,
     };
     let encoded = endpoint::encode_stop(&request)?;
     let decoded = endpoint::decode_stop(&payload(&encoded)?)?;

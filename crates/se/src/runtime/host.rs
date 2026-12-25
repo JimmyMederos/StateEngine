@@ -64,6 +64,11 @@ pub(crate) const PROVIDER_RESTORE_DEADLINE_ENV: &str = "SE_PROVIDER_RESTORE_DEAD
 /// carries no fleet or session authority.
 pub(crate) const PROVIDER_STOP_GRACE_ENV: &str = "SE_PROVIDER_STOP_GRACE_MS";
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+/// Explicit spawn-time override (milliseconds) of how long a dropped external
+/// seat may take to reconnect before its helpers stop, used by the independent
+/// judges. It is a plain tuning value and carries no fleet or session authority.
+pub(crate) const EXTERNAL_PARENT_GRACE_ENV: &str = "SE_EXTERNAL_PARENT_GRACE_MS";
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::time::Duration;
 
 pub fn dispatch(args: &[OsString]) -> Option<Result<u8>> {

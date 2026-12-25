@@ -8,7 +8,7 @@ fn working_state_call(
     Ok(se_host::RoutedCall::Deferred {
         admitted: Box::new(se_host::HostedCall {
             remote_credential: None,
-            input: se_host::HostedInput::Operation(se_core::ops::AnyOp::WorkingStateSet(
+            input: se_host::HostedInput::Operation(Box::new(se_core::ops::AnyOp::WorkingStateSet(
                 se_core::ops::WorkingStateSet {
                     text: "accepted before cancellation".into(),
                     expect: se_core::commit::ExpectedRevision::Absent(
@@ -17,7 +17,7 @@ fn working_state_call(
                     idempotency_key: key("uncertain-working")?,
                     owner_agent: None,
                 },
-            )),
+            ))),
             kernel: se_core::dispatch::Kernel::new(se_core::dispatch::CallFacts {
                 event: fixture::event()?,
                 message: fixture::message()?,
@@ -159,9 +159,7 @@ pub async fn uncertain_write(
         let se_host::RoutedCall::Deferred { admitted, .. } = &mut routed else {
             return Err("expected the deferred working-state fixture".into());
         };
-        let se_host::HostedInput::Operation(se_core::ops::AnyOp::WorkingStateSet(input)) =
-            &mut admitted.input
-        else {
+        let Some(se_core::ops::AnyOp::WorkingStateSet(input)) = admitted.input.as_op_mut() else {
             return Err("expected the actual working-state operation".into());
         };
         input.text = "accepted before continuation cancellation".into();

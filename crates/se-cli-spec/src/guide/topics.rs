@@ -166,11 +166,13 @@ Owner; shell is not OS-confined), Claude uses native auto (no OS workspace bound
 
 Delegation ([delegation] in config.toml):
 Grant se config set agent.AGENT.can-create true, then, as Owner outside managed agent trees,
-se config set delegation.allow claude,codex:worker (replaces the list; none clears
-it), delegation.remote_allow the same way, and delegation.max_preset
-locked|default|full|none. In config.toml,
-allow accepts shorthand names (allow = ["claude", "antigravity"], where a named ACP harness allows provider = "acp" with its ACP profile) or explicit
-tables (allow = [{ provider = "acp", profile = "protocol" }]). Helpers inherit
+se config set delegation.allow claude,codex:worker,opencode:default (replaces the
+list; none allows nothing), delegation.remote_allow the same way, and
+delegation.max_preset locked|default|full|none. A named harness allows only itself;
+acp or acp:PROFILE allows every ACP harness. In config.toml, allow accepts the same
+names (allow = ["claude", "antigravity"]) or explicit tables
+(allow = [{ provider = "acp", profile = "protocol" }], where harness = "opencode"
+limits the entry to that harness). Helpers inherit
 their parent's preset by default, step down if an ACP harness lacks that level
 (failing closed when no safe lower level exists), and never receive a
 wider preset than its parent (locked < default < full). max_preset caps delegated,
@@ -431,6 +433,11 @@ join a project with the same tools as a launched agent, over stdio MCP.
    way comes from NAME. Its own mail, state, history and Atlas need no session;
    launching, delegating, assignments, resume and session publish-turn use the
    seat's session and need the bridge connected. Owner commands refuse --as.
+8. Open a short-lived seat for one conversation:
+   se agent add NAME --external --temporary [--idle-ttl SECS] [--can-create]
+   It is retired after SECS (default 86400) without a connected bridge, or at once
+   with se delegate cancel NAME. When a seat ends, the helpers it started stop too:
+   at once after a revoke or cancel, 60 seconds after a bridge that does not return.
 "#,
     },
     Topic {

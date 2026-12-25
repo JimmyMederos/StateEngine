@@ -392,7 +392,7 @@ impl ConfigFile {
         self.validate_profiles()?;
         self.validate_projects()?;
         self.acp.validate()?;
-        self.delegation.validate(&self.profiles)?;
+        self.delegation.validate(&self.harnesses, &self.profiles)?;
         harness::validate_registry(&self.harnesses)?;
         self.selected_harness(Provider::Acp, self.acp.harness.as_deref())?;
         for registration in se_types::HARNESS_REGISTRY {

@@ -1,5 +1,7 @@
 //! One retained ACP conversation with a serialized input boundary and an owned
 //! update pump. Replayed history never enters the new-turn capture queue.
+mod approvals;
+mod durability;
 mod events;
 mod mode;
 pub(crate) mod replay;
@@ -17,14 +19,15 @@ use super::{
     },
     turn::{ActiveProgress, CapturedMessage, CompletedTurn, Turn, text},
     valid_id,
+    wire::PromptErrorState,
 };
 use crate::CallContext;
-use replay::{ExpectedTurn, append, normalize_expected, same_history};
+use replay::{ExpectedHistory, append, normalize_expected, same_history};
 use se_types::{ErrorBody, Result, SeError};
 use serde_json::{Value, json};
 pub use setup::{OpenAuth, OpenRequest};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -61,6 +64,8 @@ pub struct Observation {
     pub current_mode: Option<String>,
     pub permissions: Vec<PermissionView>,
     pub completed: Vec<u64>,
+    pub autonomous_pending: bool,
+    pub last_prompt_error: Option<PromptErrorState>,
     pub provisional_text: Option<super::turn::ProvisionalText>,
     pub failure: Option<ErrorBody>,
     pub processed: u64,
@@ -85,7 +90,7 @@ enum OpenPhase {
     Idle,
     Opening {
         provisional_conversation: Option<String>,
-        loading: Option<Vec<ExpectedTurn>>,
+        loading: Option<ExpectedHistory>,
         auth_retry_allowed: bool,
     },
     Established {
@@ -152,7 +157,12 @@ struct State {
     replay: Vec<CapturedMessage>,
     replay_bytes: usize,
     active: Option<Turn>,
+    autonomous: Option<Turn>,
+    next_autonomous: u64,
+    carried_tools: durability::CarriedTools,
     completed: Vec<CompletedTurn>,
+    last_prompt_error: Option<PromptErrorState>,
+    prompt_errors: VecDeque<PromptErrorState>,
     used_keys: BTreeSet<String>,
     permissions: BTreeMap<u64, Permission>,
     next_permission: u64,
@@ -160,82 +170,6 @@ struct State {
     phase_started: Option<std::time::Instant>,
     processed: u64,
     failure: Option<ErrorBody>,
-}
-impl State {
-    fn is_hermes_agent(&self) -> bool {
-        self.auth_methods.iter().any(|id| id == "hermes-setup")
-            || self.agent_name.as_deref().is_some_and(|name| {
-                name.eq_ignore_ascii_case("hermes") || name.eq_ignore_ascii_case("hermes-acp")
-            })
-    }
-    fn is_copilot_agent(&self) -> bool {
-        match self.configured_manual {
-            Some(ManualApprovalKind::CopilotAllowAll) => true,
-            Some(_) => false,
-            None => {
-                self.auth_methods.iter().any(|id| id == "copilot-login")
-                    || self
-                        .agent_name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("copilot"))
-            }
-        }
-    }
-    fn is_cline_agent(&self) -> bool {
-        match self.configured_manual {
-            Some(ManualApprovalKind::ClineAutoApprove) => true,
-            Some(_) => false,
-            None => {
-                self.auth_methods
-                    .iter()
-                    .any(|id| id == "cline" || id == "cline-pass")
-                    || self
-                        .agent_name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("cline"))
-            }
-        }
-    }
-    fn is_amp_agent(&self) -> bool {
-        match self.configured_manual {
-            Some(ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly) => true,
-            Some(_) => false,
-            None => self
-                .agent_name
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case("amp-acp")),
-        }
-    }
-    fn server_match_mode(&self) -> crate::acp::permission::ServerMatchMode {
-        if self.is_copilot_agent() {
-            crate::acp::permission::ServerMatchMode::CopilotOpeningOnly
-        } else if self.configured_antigravity && self.configured_manual.is_none() {
-            crate::acp::permission::ServerMatchMode::AntigravityDispatcherSuffix
-        } else {
-            crate::acp::permission::ServerMatchMode::Exact
-        }
-    }
-    fn manual_approval_kind(&self) -> Option<ManualApprovalKind> {
-        let detected = if let Some(kind) = self.configured_manual {
-            Some(kind)
-        } else if self.is_copilot_agent() {
-            Some(ManualApprovalKind::CopilotAllowAll)
-        } else if self.is_cline_agent() {
-            Some(ManualApprovalKind::ClineAutoApprove)
-        } else if self.is_amp_agent() {
-            Some(ManualApprovalKind::AmpLocalDefault)
-        } else {
-            None
-        };
-        match (self.allow_permission_bypass, detected) {
-            (
-                true,
-                Some(ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly),
-            ) => Some(ManualApprovalKind::AmpLocalOnly),
-            (true, _) => None,
-            (false, kind) => kind,
-        }
-    }
 }
 impl Session {
     pub async fn retain(
@@ -310,23 +244,20 @@ impl Session {
         ready(&state)?;
         Ok(state.auth_methods.clone())
     }
-    pub fn mark_configured_copilot(&self) -> Result<()> {
+    fn set_configured_manual(&self, kind: ManualApprovalKind) -> Result<()> {
         let mut state = self.lock()?;
         ready(&state)?;
-        state.configured_manual = Some(ManualApprovalKind::CopilotAllowAll);
+        state.configured_manual = Some(kind);
         Ok(())
+    }
+    pub fn mark_configured_copilot(&self) -> Result<()> {
+        self.set_configured_manual(ManualApprovalKind::CopilotAllowAll)
     }
     pub fn mark_configured_cline(&self) -> Result<()> {
-        let mut state = self.lock()?;
-        ready(&state)?;
-        state.configured_manual = Some(ManualApprovalKind::ClineAutoApprove);
-        Ok(())
+        self.set_configured_manual(ManualApprovalKind::ClineAutoApprove)
     }
     pub fn mark_configured_amp(&self) -> Result<()> {
-        let mut state = self.lock()?;
-        ready(&state)?;
-        state.configured_manual = Some(ManualApprovalKind::AmpLocalDefault);
-        Ok(())
+        self.set_configured_manual(ManualApprovalKind::AmpLocalDefault)
     }
     pub fn mark_configured_antigravity(&self) -> Result<()> {
         let mut state = self.lock()?;
@@ -344,17 +275,10 @@ impl Session {
 
     /// The latest `usage_update`, without copying the rest of the observation.
     pub fn context(&self) -> Result<Option<crate::harness::context_usage::ContextUsage>> {
-        Ok(self
-            .state
-            .lock()
-            .map_err(|_| failure("ACP session", "poisoned state"))?
-            .context)
+        Ok(self.lock()?.context)
     }
     pub fn observe(&self) -> Result<Observation> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| failure("ACP session", "poisoned state"))?;
+        let state = self.lock()?;
         let transport = self.connection.diagnostics()?;
         Ok(Observation {
             policy_notice: self.policy.notice(),
@@ -370,6 +294,8 @@ impl Session {
             current_mode: state.current_mode.clone(),
             permissions: state.permissions.values().map(|v| v.view.clone()).collect(),
             completed: state.completed.iter().map(|v| v.request).collect(),
+            autonomous_pending: state.autonomous.as_ref().is_some_and(Turn::has_items),
+            last_prompt_error: state.last_prompt_error.clone(),
             provisional_text: state.active.as_ref().map(Turn::preview),
             failure: state.failure.clone().or(transport.failure),
             processed: state.processed,
@@ -377,9 +303,13 @@ impl Session {
     }
     pub async fn initialize(&self, cx: CallContext) -> Result<()> {
         let until = super::connection::until(&cx)?;
-        let _input = tokio::time::timeout_at(until, self.input.lock())
-            .await
-            .map_err(|_| failure("ACP input queue", "original admission deadline expired"))?;
+        let _input = self
+            .lock_input(
+                until,
+                "ACP input queue",
+                "original admission deadline expired",
+            )
+            .await?;
         {
             let mut state = self.lock()?;
             ready(&state)?;
@@ -428,10 +358,8 @@ impl Session {
         cx: CallContext,
     ) -> std::result::Result<u64, OfferFailure> {
         let until = super::connection::until(&cx)?;
-        let _input = tokio::time::timeout_at(until, self.input.lock())
-            .await
-            .map_err(|_| failure("ACP input queue", "The admission wait expired before writing. Inspect status, let the current input settle, then retry this retained offer."))?;
-        let (id, prior_phase) = {
+        let _input = self.lock_input(until, "ACP input queue", "The admission wait expired before writing. Inspect status, let the current input settle, then retry this retained offer.").await?;
+        let (id, prior_phase, flushed) = {
             let mut state = self.lock()?;
             ready(&state)?;
             if state.active.is_some()
@@ -458,15 +386,21 @@ impl Session {
                 .conversation()
                 .map(str::to_owned)
                 .ok_or_else(|| failure("ACP input", "No loaded conversation exists. Launch the agent and wait for readiness before offering this input."))?;
-            let turn = Turn::new(key.clone(), text.clone())?;
+            let mut turn = Turn::new(key.clone(), text.clone())?;
+            let flushed = state.flush_autonomous_into_completed().is_some();
+            turn.seed_carried_tools(state.carried_tools.snapshot());
             let prior_phase = state.phase_started;
             state.used_keys.insert(key.clone());
             state.active = Some(turn);
             state.phase_started = Some(std::time::Instant::now());
             state.permission_refusal = None;
+            state.last_prompt_error = None;
             state.cancelling = Cancellation::None;
-            (id, prior_phase)
+            (id, prior_phase, flushed)
         };
+        if flushed {
+            self.notify_owner();
+        }
         self.signal();
         // Publish intent before stdio; only a witnessed zero-byte outcome can
         // release it. Dropped caller waits leave that intent intact.
@@ -514,9 +448,9 @@ impl Session {
     }
     pub async fn cancel(&self, cx: CallContext) -> Result<()> {
         let until = super::connection::until(&cx)?;
-        let _input = tokio::time::timeout_at(until, self.input.lock())
-            .await
-            .map_err(|_| failure("ACP cancellation", "input queue remains owned"))?;
+        let _input = self
+            .lock_input(until, "ACP cancellation", "input queue remains owned")
+            .await?;
         let (conversation, requests) = {
             let mut state = self.lock()?;
             if state.active.is_none() {
@@ -570,47 +504,6 @@ impl Session {
         self.signal();
         Ok(())
     }
-    /// Snapshot permanently sealed items from the active turn after `from_order`.
-    pub fn active_progress(
-        &self,
-        input_key: &str,
-        from_order: usize,
-    ) -> Result<Option<ActiveProgress>> {
-        let state = self.lock()?;
-        Ok(state
-            .active
-            .as_ref()
-            .filter(|turn| turn.input_key == input_key)
-            .and_then(|turn| turn.active_progress(from_order)))
-    }
-    pub fn completed(&self, request: u64) -> Result<CompletedTurn> {
-        self.lock()?
-            .completed
-            .iter()
-            .find(|v| v.request == request)
-            .cloned()
-            .ok_or_else(|| failure("ACP capture", "original completed turn is absent"))
-    }
-    /// Called after outside canonical readback, never merely after a write.
-    pub fn acknowledge(&self, request: u64) -> Result<()> {
-        self.remove_completed(request)
-    }
-    /// The caller has the owner’s explicit capture opt-out. No persisted reply
-    /// or delivery witness is claimed when releasing this in-memory payload.
-    pub fn discard_after_capture_opt_out(&self, request: u64) -> Result<()> {
-        self.remove_completed(request)
-    }
-    fn remove_completed(&self, request: u64) -> Result<()> {
-        let mut state = self.lock()?;
-        if state.completed.first().is_none_or(|v| v.request != request) {
-            return Err(failure(
-                "ACP capture",
-                "acknowledge only the original first completed turn",
-            ));
-        }
-        state.completed.remove(0);
-        Ok(())
-    }
     /// Native scope exit must already be witnessed by the caller. Draining
     /// stdout and processing all queued updates precedes final capture/close.
     pub async fn drain(&self, cx: &CallContext) -> Result<()> {
@@ -636,6 +529,7 @@ impl Session {
             let observation = self.connection.diagnostics()?;
             if observation.stdout_terminal {
                 self.synchronize(until).await?;
+                self.flush_autonomous()?;
                 if !observation.stdout_complete {
                     let incomplete = "stdout did not reach a complete protocol EOF";
                     return self.fail(failure("ACP capture", incomplete).body);
@@ -647,33 +541,6 @@ impl Session {
                 .map_err(|_| failure("ACP drain", "stdout still owned after wait bound"))?
                 .map_err(|_| failure("ACP drain", "stream observation closed"))?;
         }
-    }
-    /// Call only after the stream is drained. This is a provisional
-    /// prefix, never a completed turn or proof the offered input was accepted.
-    pub fn interrupted_prefix(&self) -> Result<Option<(String, Value)>> {
-        let transport = self.connection.diagnostics()?;
-        let state = self.lock()?;
-        let eof_settled = transport.stdout_complete || state.failure.is_some();
-        if !transport.stdout_terminal || !eof_settled || state.processed < transport.events_queued {
-            return Err(failure(
-                "ACP interrupted capture",
-                "complete stream drain is unproved",
-            ));
-        }
-        Ok(state.active.as_ref().map(|turn| {
-            let mut prefix = turn.interrupted_prefix();
-            // Preserve the parsed prefix and its failure together. Neither is
-            // a terminal protocol response or permission to offer more input.
-            prefix["failure"] = json!(state.failure.as_ref().or(transport.failure.as_ref()));
-            prefix["permissions"] = json!(
-                state
-                    .permissions
-                    .values()
-                    .map(|p| &p.view)
-                    .collect::<Vec<_>>()
-            );
-            (turn.input_key.clone(), prefix)
-        }))
     }
     pub async fn finish_input(&self, cx: CallContext) -> Result<()> {
         self.connection.finish_input(cx).await
@@ -706,6 +573,7 @@ impl Session {
     ) -> Result<()> {
         self.connection.close(remaining(&cx, until)?).await?;
         self.synchronize(until).await?;
+        self.flush_autonomous()?;
         self.closing.store(true, Ordering::Release);
         self.signal();
         let mut pump = tokio::time::timeout_at(until, self.pump.lock())
@@ -733,24 +601,39 @@ impl Session {
                 .map_err(|_| failure("ACP updates", "observer closed"))?;
         }
     }
+    async fn lock_input(
+        &self,
+        until: tokio::time::Instant,
+        subject: &str,
+        msg: &str,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::time::timeout_at(until, self.input.lock())
+            .await
+            .map_err(|_| failure(subject, msg))
+    }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>> {
         self.state
             .lock()
             .map_err(|_| failure("ACP session", "poisoned state"))
     }
     fn fail(&self, body: ErrorBody) -> Result<()> {
-        let mut state = self.lock()?;
-        if state.failure.is_none() {
-            state.failure = Some(body);
-            state.phase_started = Some(std::time::Instant::now());
-        }
-        drop(state);
+        self.lock()?.fail(body);
         self.notify_owner();
         self.signal();
         Ok(())
     }
     fn signal(&self) {
         self.changed.send_modify(|v| *v = v.wrapping_add(1));
+    }
+}
+
+impl State {
+    /// The first failure ends the session and stays the one it reports.
+    fn fail(&mut self, body: ErrorBody) {
+        if self.failure.is_none() {
+            self.failure = Some(body);
+            self.phase_started = Some(std::time::Instant::now());
+        }
     }
 }
 

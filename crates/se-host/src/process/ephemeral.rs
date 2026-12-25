@@ -1,4 +1,7 @@
 //! Host-owned cascade stop and TTL expiry sweeps for ephemeral agents.
+mod parents;
+pub(super) use parents::HelpersLeft;
+
 use super::*;
 use crate::client::lease::Deadline;
 use se_core::{ops::process_commit, store_error::store_error};
@@ -23,6 +26,8 @@ struct TtlTimerState {
 pub(super) struct TtlTimer {
     state: std::sync::Mutex<TtlTimerState>,
     wake: Arc<tokio::sync::Notify>,
+    /// Whether a sweep has settled the seats an exited host left open.
+    adopted: std::sync::atomic::AtomicBool,
 }
 
 impl TtlTimer {
@@ -34,6 +39,7 @@ impl TtlTimer {
                 task: tokio::task::JoinSet::new(),
             }),
             wake: Arc::new(tokio::sync::Notify::new()),
+            adopted: std::sync::atomic::AtomicBool::new(false),
         }
     }
     pub(super) fn wake_for_shutdown(&self) {
@@ -98,62 +104,10 @@ impl LaunchCoordinator {
         }
     }
 
-    /// When a non-owner agent's session ends (outside host shutdown), stop its
-    /// active ephemeral descendants at every level, all at once, so each
-    /// helper's own `SessionEnded` path finishes without retiring live helpers
-    /// mid-task during `se down`. The whole subtree shares this one budget and
-    /// costs about one grace window, however deep it is.
-    /// Caps cascade work at half of the parent's remaining stop budget (at most
-    /// 15s) and never propagates errors, so `retire_files` and native release
-    /// always keep enough budget to settle the parent.
-    pub(super) async fn cascade_parent_ended(
-        &self,
-        project: &ProjectId,
-        parent: &AgentId,
-        parent_lifecycle: &LifecycleId,
-        deadline: &Deadline,
-    ) {
-        if self.stopping.load(Ordering::Acquire) {
-            return;
-        }
-        let Ok(remaining) = deadline.remaining() else {
-            return;
-        };
-        let cap = (remaining / 2).min(Duration::from_secs(15));
-        if cap.is_zero() {
-            return;
-        }
-        let Ok(bound) = deadline.stage(cap) else {
-            return;
-        };
-        let Ok(children) = self.all_active_ephemeral_agents(project, &bound).await else {
-            return;
-        };
-        let below = descendants(children, Actor::Agent(parent.clone()));
-        let stops = below.iter().map(|child| async {
-            let stopped = self
-                .stop_ephemeral_jobs(
-                    project,
-                    &child.agent,
-                    Some(parent_lifecycle),
-                    owned::OneShotExit::ParentEnded,
-                    &bound,
-                )
-                .await;
-            if let Err(failure) = stopped {
-                diagnostic!(
-                    "Parent-ended cascade could not stop ephemeral child {}: {}",
-                    child.agent,
-                    failure.body
-                );
-            }
-        });
-        futures_util::future::join_all(stops).await;
-    }
-
     /// Startup and deadline-driven sweep: stop and retire ephemeral agents whose
-    /// TTL has elapsed, returning the earliest remaining wait duration among any
-    /// still-active TTL agents (or `None` when none remain). Paginates all
+    /// TTL has elapsed and helpers whose external parent did not come back,
+    /// returning the earliest remaining wait duration among those still waiting
+    /// (or `None` when none remain, as for an agent a live seat keeps). Paginates all
     /// projects and matching agents, isolates per-project errors, and never
     /// retires an agent with unwitnessed live work.
     pub(super) async fn sweep_ephemeral_expired(
@@ -164,19 +118,15 @@ impl LaunchCoordinator {
             return Ok(None);
         }
         let now_us = crate::runtime::start::now_unix_micros()?;
-        let projects = self.all_active_projects(deadline).await?;
-        let mut first_failure = None;
+        let mut first_failure = self.settle_failed_seats(now_us, deadline).await.err();
         let mut next_delay: Option<Duration> = None;
-        for project in projects {
+        for project in self.all_active_projects(deadline).await? {
             if self.stopping.load(Ordering::Acquire) {
-                break;
+                return Ok(None);
             }
             deadline.remaining()?;
             match self.sweep_project_expired(&project, now_us, deadline).await {
-                Ok(Some(delay)) => {
-                    next_delay = Some(next_delay.map_or(delay, |current| current.min(delay)));
-                }
-                Ok(None) => {}
+                Ok(delay) => next_delay = sooner(next_delay, delay),
                 Err(failure) => {
                     first_failure.get_or_insert(failure);
                 }
@@ -184,7 +134,10 @@ impl LaunchCoordinator {
         }
         match first_failure {
             Some(failure) => Err(failure),
-            None => Ok(next_delay),
+            None => {
+                self.ephemeral_ttl.adopted.store(true, Ordering::Release);
+                Ok(next_delay)
+            }
         }
     }
 
@@ -194,9 +147,19 @@ impl LaunchCoordinator {
         now_us: i64,
         deadline: &Deadline,
     ) -> Result<Option<Duration>> {
-        let active = self.all_active_ephemeral_agents(project, deadline).await?;
-        let mut first_failure = None;
-        let mut next_delay: Option<Duration> = None;
+        let mut active = self.all_active_ephemeral_agents(project, deadline).await?;
+        if !self.ephemeral_ttl.adopted.load(Ordering::Acquire)
+            && self
+                .adopt_seatless_parents(project, &active, deadline)
+                .await?
+        {
+            active = self.all_active_ephemeral_agents(project, deadline).await?;
+        }
+        let (mut next_delay, mut first_failure) = match self.sweep_orphans(project, deadline).await
+        {
+            Ok(delay) => (delay, None),
+            Err(failure) => (None, Some(failure)),
+        };
         for child in active {
             if self.stopping.load(Ordering::Acquire) {
                 break;
@@ -217,20 +180,25 @@ impl LaunchCoordinator {
                     }
                 }
             }
-            let Some(ttl_seconds) = child.ttl_seconds else {
+            let (Some(ttl_seconds), Some(from_us)) = (child.ttl_seconds, child.lifetime_from_us)
+            else {
                 continue;
             };
             let ttl_us = i64::from(ttl_seconds).saturating_mul(1_000_000);
-            let elapsed_us = now_us.saturating_sub(child.registered_at_us);
+            let elapsed_us = now_us.saturating_sub(from_us);
             if elapsed_us <= ttl_us {
                 let remaining_us = ttl_us.saturating_sub(elapsed_us);
                 let wait = Duration::from_micros(u64::try_from(remaining_us).unwrap_or(0))
                     .saturating_add(Duration::from_millis(100));
-                next_delay = Some(next_delay.map_or(wait, |current: Duration| current.min(wait)));
+                next_delay = sooner(next_delay, Some(wait));
                 continue;
             }
             deadline.remaining()?;
-            if let Err(failure) = self.expire_ephemeral_agent(project, child, deadline).await {
+            let expired = match child.idle_ttl {
+                true => self.expire_idle_external(project, child, deadline).await,
+                false => self.expire_ephemeral_agent(project, child, deadline).await,
+            };
+            if let Err(failure) = expired {
                 first_failure.get_or_insert(failure);
             }
         }
@@ -567,25 +535,9 @@ impl LaunchCoordinator {
     }
 }
 
-/// `parent`'s temporary descendants among `active`, at most
-/// `MAX_DELEGATION_DEPTH` levels down.
-fn descendants(active: Vec<EphemeralAgentRecord>, parent: Actor) -> Vec<EphemeralAgentRecord> {
-    let (mut rest, mut above, mut levels) = (active, vec![parent], Vec::new());
-    while !above.is_empty() && levels.len() < se_store::MAX_DELEGATION_DEPTH as usize {
-        let (level, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|record| {
-            record
-                .created_by
-                .as_ref()
-                .is_some_and(|by| above.contains(by))
-        });
-        rest = others;
-        above = level
-            .iter()
-            .map(|record| Actor::Agent(record.agent.clone()))
-            .collect();
-        levels.push(level);
-    }
-    levels.into_iter().flatten().collect()
+/// The earlier of two waits, where `None` waits for nothing.
+fn sooner(one: Option<Duration>, other: Option<Duration>) -> Option<Duration> {
+    [one, other].into_iter().flatten().min()
 }
 
 async fn run_ephemeral_ttl_loop(

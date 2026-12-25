@@ -234,8 +234,25 @@ pub struct EphemeralAgentRecord {
     pub created_by: Option<Actor>,
     pub one_shot: bool,
     pub ttl_seconds: Option<u32>,
-    pub registered_at_us: i64,
+    /// The lifetime counts idle time: a temporary external agent.
+    pub idle_ttl: bool,
+    /// When `ttl_seconds` started counting, in recorded store time: the
+    /// registration, or the end of the last session for an idle lifetime.
+    /// `None` while a live session holds an idle lifetime still.
+    pub lifetime_from_us: Option<i64>,
     pub latest_session: Option<SessionId>,
+}
+/// Which of a project's agents a roster page selects. The page limit applies
+/// after the selection, so a filtered page is short only at the end.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AgentSelection {
+    /// Include retired temporary agents.
+    pub include_retired: bool,
+    /// Only temporary agents.
+    pub only_temporary: bool,
+    /// Only agents with an active session, or a process whose exit is not
+    /// recorded. An agent whose stop is unproved is kept, never hidden.
+    pub only_active: bool,
 }
 /// Exact retained registration selector; active project lists remain separate.
 #[derive(Clone, Debug)]
@@ -264,6 +281,7 @@ mod tests {
             ephemeral: ttl.map(|ttl_seconds| EphemeralSpec {
                 one_shot: false,
                 ttl_seconds,
+                idle_ttl: false,
                 worktree: None,
             }),
             expected: Expected::Absent,

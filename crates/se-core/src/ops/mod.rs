@@ -73,6 +73,7 @@ mod cli_selections;
 pub mod config_listing;
 pub mod diagnostic_bundle;
 mod reopen;
+pub(crate) mod tenure;
 pub use diagnostic_bundle::{DiagnosticBundle, DiagnosticBundleOutput};
 pub mod doctor;
 pub use doctor::{Diagnosis, DoctorInspect, DoctorRepair, RepairOutput};
@@ -343,7 +344,7 @@ ops! {
     ConfigSet => ConfigSet, AgentConfigReceipt, key[idempotency_key], ("config.set",leaf(&["config","set"]),no_mcp("Saved agent metadata changes are CLI operations; each key names the authority it needs."),Either,false,ConfigKey,Write,Project,HostForWrites,"se.config-receipt",ConfigReceipt,&["E3"]);
     HarnessAdd => HarnessAdd, HarnessAddOutput, key[], ("harness.add",leaf(&["harness","add"]),no_mcp("A harness descriptor chooses the program agents run; it is an owner CLI operation."),Owner,false,Never,Write,Home,None,"se.harness-add",HarnessReceipt,&["E3"]);
     DelegationSet => DelegationSet, DelegationSetOutput, key[], ("config.delegation_set",CliExposure::None{reason:"Run `se config set delegation.allow`, `delegation.remote_allow`, or `delegation.max_preset`; the owner CLI edits config.toml."},no_mcp("Delegation policy decides which agents others may start; only the owner changes it."),Owner,false,Never,Write,Home,None,"se.delegation-receipt",ConfigReceipt,&["E3"]);
-    HarnessList => HarnessList, HarnessListOutput, key[], ("harness.list",leaf(&["harness","list"]),no_mcp("Harness availability is a local owner CLI inspection."),Either,false,Never,Read,Home,None,"se.harness-list",HarnessList,&["E3"]);
+    HarnessList => HarnessList, HarnessListOutput, key[], ("harness.list",leaf(&["harness","list"]),no_mcp("Harness availability is a local owner CLI inspection."),Owner,false,Never,Read,Home,None,"se.harness-list",HarnessList,&["E3"]);
     ConfigList => ConfigList, ConfigPageOutput, key[], ("config.list",leaf(&["config","list"]),no_mcp("Configuration is owner administration."),Owner,false,Never,Read,Home,None,"se.config-page",ConfigPage,&["J2","J3","J4","J5"]);
 }
 impl AnyOp {
@@ -370,6 +371,7 @@ impl AnyOp {
                 self,
                 Self::ClientWatch(_)
                     | Self::HarnessAdd(_)
+                    | Self::HarnessList(_)
                     | Self::DelegationSet(_)
                     | Self::ConfigList(_)
                     | Self::MessageWait(_)
@@ -427,7 +429,15 @@ impl AnyOp {
     ) -> Result<bool> {
         Ok(self.requires_human_terminal()?
             || matches!(self, Self::ConfigSet(input)
-                if agent_config::selects_bypass(input, configuration)))
+                if agent_config::selects_bypass(input, configuration))
+            || matches!(self, Self::ProjectInit(input)
+            if input.profile.as_deref().is_some_and(|profile| {
+                agent_config::profile_is_custom_bypass(profile, configuration)
+            }))
+            || matches!(self, Self::AgentCreate(input)
+            if input.profile.as_deref().is_some_and(|profile| {
+                agent_config::profile_is_custom_bypass(profile, configuration)
+            })))
     }
     /// Whether only the verified owner outside every StateEngine agent tree
     /// may make this call: a person or the owner's own standalone agent.
@@ -437,6 +447,11 @@ impl AnyOp {
                 se_config::config_policy::key_metadata(&input.key)?.authority
                     != se_config::config_policy::ConfigKeyAuthority::AnyCaller,
             );
+        }
+        if let Self::AgentCreate(input) = self
+            && (input.temporary || input.can_create)
+        {
+            return Ok(true);
         }
         Ok(self.meta().auth == Auth::Owner)
     }

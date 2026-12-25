@@ -461,6 +461,7 @@ fn exercise_external_seat_session(
             IpcRequest::External(Box::new(ExternalRequest::SessionActivity {
                 project: Some(project_id.clone()),
                 agent: None,
+                session_id: None,
                 state: ActivityState::Busy,
             })),
         )?
@@ -476,6 +477,7 @@ fn exercise_external_seat_session(
             IpcRequest::External(Box::new(ExternalRequest::SessionActivity {
                 project: Some(project_id.clone()),
                 agent: None,
+                session_id: None,
                 state: ActivityState::Idle,
             })),
         )?
@@ -491,6 +493,7 @@ fn exercise_external_seat_session(
             IpcRequest::External(Box::new(ExternalRequest::MailWait {
                 project: Some(project_id.clone()),
                 agent: None,
+                session_id: None,
                 after: None,
                 timeout_ms: Some(150),
             })),

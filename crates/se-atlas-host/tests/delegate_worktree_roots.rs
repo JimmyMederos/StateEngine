@@ -125,6 +125,7 @@ impl Desk {
                     ephemeral: Some(EphemeralSpec {
                         one_shot: true,
                         ttl_seconds: 600,
+                        idle_ttl: false,
                         worktree: Some(DelegateWorktree {
                             path: NativePath::from_local(worktree.path.clone())?,
                             branch: worktree.branch.clone(),

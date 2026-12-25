@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on"]
 }
 ```
 
@@ -174,6 +174,30 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"events.subscribe"`: Cursor-resumable push event stream (`IpcRequest::Subscribe`) is supported.
     - `"session.publish_turn"`: The `session.publish_turn` operation is available (see [Publishing turns](#publishing-turns)).
     - `"session.activity"`: The `external` request `session_activity` is supported (see below). Hosts without it refuse that request as unknown.
+    - `"tool_approvals"`: The `external` requests `tool_approval_list` and `tool_approval_decide` are supported, and every approval reports `summary_complete`, `request` and `request_complete` (see [Tool approvals](#tool-approvals)).
+    - `"tool_approvals.bound"`: Decisions are safe to send from a program (see [Tool approvals](#tool-approvals)):
+      - Each `approval_id` (`apr_` and 16 lowercase hex digits) stands for one parked request that never changes. If the harness withdraws or replaces the request, even under the same request ID, the old approval is refused and the new request gets a new ID. No ID is used twice while a host runs.
+      - A request that arrives without the part that says what a yes allows (the command, the file changes, the permissions or the tool's input) has `request_complete: false` and `summary_complete: false`.
+      - Every approval carries `grant`.
+      - `request.terminal_escaped` tells escaped control characters from the same text sent literally.
+      - `tool_approval_decide` accepts `exact_id`.
+    - `"tool_approvals.acp_exact"`: A yes to an ACP request reaches exactly the call the user read, with the answer the user picked (see [Tool approvals](#tool-approvals)). Without it, give ACP requests only a denial:
+      - What a request says about its call is never replaced by an earlier update. When the two differ, the request has `request_complete: false` and `omitted` says why.
+      - An update that changes a waiting call ends its approval: the agent gets `cancelled`, the approval ID is gone and a late decision is refused.
+      - `request.options` lists every answer the agent offers, and `tool_approval_decide` accepts `option_id`. None is picked among several, and a persistent answer is never sent.
+      - `request.redacted_paths` says where something was replaced.
+    - `"project.init_options"`: `project.init` resolves built-in harness names (`"claude"`, `"codex"`, `"acp"`) identically to `se init`, and accepts additive optional fields `profile` (per-agent permission profile without mutating home `[providers.*].profile` defaults), `external` (marks the initial agent eligible for owner-approved external seats), and `no_provider_mcp` (skips provider MCP setup in `se init`).
+    - `"agent.external_config"`: `config.set` and `config.get` accept `agent.<AGENT>.external` (`"true"` / `"false"`, Owner-only).
+    - `"session.preconditions"`: Optimistic-concurrency preconditions are enforced on `agent.stop` (`expected_session_id`), `agent.launch` (`expected_harness`, `expected_model`, `expected_profile`), and external `session_activity` and `mail_wait` (`session_id`), refusing mismatches with `code = "state-conflict"`.
+    - `"agent.temporary_external"`: `agent.create` accepts `temporary`, `idle_ttl_seconds` and `can_create`, and `delegate.cancel` retires a temporary external agent (see [Temporary external agents](#temporary-external-agents-agenttemporary_external)).
+    - `"external.parent_cascade"`: The temporary helpers of an external agent stop when its seat ends for good (see [Helpers of an external seat](#helpers-of-an-external-seat-externalparent_cascade)).
+    - `"session.provenance"`: Agents and events name the session that made them, `delegate.cancel` accepts `expected_creator_session_id`, and a caller whose session ended starts nothing (see [Session provenance](#session-provenance-sessionprovenance)).
+    - `"mcp.msg_wait"`: The long-poll exchange carries `message.wait`, so `stateengine_msg_wait` works for a seat connected through `se mcp --stdio`. The `se` binary that runs the bridge must have this too.
+    - `"delegation.harness_allow"`: Delegation allowlists take named ACP harnesses, and `config.get` tells an unset list from an empty one (see [Delegation allowlists](#delegation-allowlists-delegationharness_allow)).
+    - `"ipc.owner_queries"`: `project.status` pages through every project with `all`, `cursor` and `limit`, and `harness.list` answers over this connection with each harness's launch descriptor and whether this host can launch it (see [Owner queries](#owner-queries-ipcowner_queries)).
+    - `"events.live_updates"`: `events.subscribe` accepts the kinds `project.changed`, `agent.changed`, `approval.requested` and `approval.decided`, and may send a `live_gap` control frame (see [Live updates](#live-updates-eventslive_updates)).
+    - `"agent.list_filters"`: `agent.list` accepts `only_temp` and `only_active`, and external seats report a derived `state` (see [Agent list filters and seat states](#agent-list-filters-and-seat-states-agentlist_filters)).
+    - `"host.always_on"`: The host can be stopped only if idle, waits for a launch in progress before it refuses an Owner's connection, names helpers that outlived `agent.stop`, and accepts published turns with unknown token counts (see [An always-on host](#an-always-on-host-hostalways_on)).
 
 ---
 
@@ -207,15 +231,16 @@ After `ServerHello`, the connection enters a sequential request/response loop (o
 - `cli_selections` *(optional)*: Omitted when `null`. CLI routing metadata (never widens authority). `act_as` (`se --as SEAT`) narrows an `owner_proof` caller to one registered external seat: the host repeats the Owner check, resolves an external-eligible agent in the selected project and admits any operation an agent may run, as that agent. Operations on the seat's own mail, working state, history and Atlas act with no session; every other operation uses the seat's live lease session and is refused when the seat has none. Owner operations, `remote.*` (which need the seat's own connection credential) and provider hook frames refuse `act_as`.
 - `request`: Tagged union (`kind` + `input`):
   - `"operation"`: `{ "name": "<op>", "arguments": { ... }, "key": "<idempotency-key>" | null }`
-  - `"external"`: External seat lifecycle, blocking mail wait and turn state (`claim_open`, `claim_wait`, `list`, `approve`, `approve_target` (`{ "project": ProjectId | null, "target": String }`: an exact pending claim ID, else the one pending claim for that agent name or ID; zero or several refuse and list them), `revoke`, `mail_wait`, `session_activity`).
+  - `"external"`: External seat lifecycle, blocking mail wait and turn state (`claim_open`, `claim_wait`, `list`, `approve`, `approve_target` (`{ "project": ProjectId | null, "target": String }`: an exact pending claim ID, else the one pending claim for that agent name or ID; zero or several refuse and list them), `revoke`, `mail_wait`, `session_activity`), and the Owner's tool approvals (`tool_approval_list`, `tool_approval_decide`, see [Tool approvals](#tool-approvals)).
     - **Native external-harness binding flow (Linux and Windows):** A non-`se` external harness binary binds a registered `--external` seat with zero Owner privilege as follows:
       1. Connect with `authority` set to a valid `external_claim` object, for example `{ "kind": "external_claim", "proof": { "project": "prj_01000000-0000-7000-8000-000000000001", "cwd": { "encoding": "unix_bytes", "units": [47, 116, 109, 112] }, "agent": "worker", "connection_nonce": [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] } }` (or `"project": null` to resolve from `cwd`). The host checks same native OS principal, current host generation, registered project, and external-eligible agent, and records the peer's observed executable path and `peer_image_sha256` (on macOS, non-`se` claims are refused until mapped-image proof is available).
       2. Send `claim_open` to read back `{ "claim_id", "project_id", "agent_id", "agent_name", "scope", "peer_executable", "peer_image_sha256", "expires_at_us" }`, then park on `claim_wait` with that `claim_id` on the same connection.
       3. Out of band, the Owner inspects pending claims with `se external list` (which shows `peer_executable` and `peer_image_sha256` hex) and runs `se external approve <claim_id>` (or the agent name). The installed `se mcp --as <name>` bridge sends this same Owner `approve` for its own claim on a separate `owner_proof` connection unless started with `--require-approval`, so it binds only when the host's Owner checks pass. Any approval first waits up to 5 seconds for the agent's current external seat to retire, so a restarted bridge supersedes its disconnecting predecessor; a seat that stays connected is refused, never replaced. Approval pins `peer_image_sha256` (and observed executable metadata) onto the active lease, returns them in `se.external-approve/v1`, and delivers the `sext1.<hex>` capability exclusively over the parked `claim_wait` connection. Keeping that witness connection open keeps the lease alive; closing it revokes the lease.
       4. The harness opens `external_session` connections presenting that capability for every operation a launched agent may run (Owner operations are refused, and each operation's own grant and control checks apply), `external.mail_wait`, `external.session_activity`, and `events.subscribe`. Every admission verifies same OS principal and exact `peer_image_sha256 == active_lease.peer_image_sha256` against the connection's handshake `PeerProof` (re-verified against the live mapped image on Linux/Windows—or the legacy pathname-based matching-digest check on macOS—on every new connection).
-    - `session_activity`: `{ "op": "session_activity", "project": ProjectId | null, "agent": String | null, "state": "busy" | "idle" }`. An `external_session` connection reports for its own seat and must leave `agent` null; an `owner_proof` connection names an active external seat in `agent`. Managed `session` credentials are refused. Output schema `se.session-activity/v1`: `{ "project_id", "agent_id", "session_id", "state", "turn_ended" }`. The state lives on the seat's active lease and is cleared when that lease is revoked, replaced, disconnected or expires, or the host restarts.
-    - `mail_wait` with a reported turn state: while the seat is `busy`, the wait holds new mail; a timeout returns `status: "busy"` with the held IDs and the request's exact `after` cursor (the live cursor when `after` was omitted). After `idle` ends a busy turn, the next wait re-reads unread mail: if none remains it keeps waiting, otherwise it returns `status: "messages"` with up to 32 unread IDs (`complete: false` when more remain) even if the cursor equals `after`. The host checks `after` against this seat's mail scope and refuses, rather than replaces, a token that is malformed, bound to another store, incarnation, recipient, scope or purpose, or beyond the store head. The check binds the cursor's scope, not its position: an edited position inside the same scope still decodes, and only changes which of this seat's own messages count as fresh.
-    - `mail_wait` from an `owner_proof` connection naming a seat in `agent` that has no live lease waits on that seat's inbox directly: no turn state applies, it returns fresh unread mail like an untracked seat, and its output omits `session_id`.
+    - `session_activity`: `{ "op": "session_activity", "project": ProjectId | null, "agent": String | null, "session_id": SessionId | null, "state": "busy" | "idle" }`. An `external_session` connection reports for its own seat and must leave `agent` null; an `owner_proof` connection names an active external seat in `agent`. Managed `session` credentials are refused. When `session_id` is supplied (requires `session.preconditions`; omit on older hosts), the host verifies the active external lease's `session_id` matches. `owner_proof` callers pinning a mismatched or missing/ended lease receive `code = "state-conflict"`; `external_session` callers pinning a mismatched live lease receive `code = "state-conflict"`, while `external_session` callers whose lease already ended receive `code = "capability-invalid"` because credential admission runs first. Output schema `se.session-activity/v1`: `{ "project_id", "agent_id", "session_id", "state", "turn_ended" }`. The state lives on the seat's active lease and is cleared when that lease is revoked, replaced, disconnected or expires, or the host restarts.
+    - `mail_wait` with a reported turn state: `{ "op": "mail_wait", "project": ProjectId | null, "agent": String | null, "session_id": SessionId | null, "after": String | null, "timeout_ms": u64 | null }`. While the seat is `busy`, the wait holds new mail; a timeout returns `status: "busy"` with the held IDs and the request's exact `after` cursor (the live cursor when `after` was omitted). After `idle` ends a busy turn, the next wait re-reads unread mail: if none remains it keeps waiting, otherwise it returns `status: "messages"` with up to 32 unread IDs (`complete: false` when more remain) even if the cursor equals `after`. The host checks `after` against this seat's mail scope and refuses, rather than replaces, a token that is malformed, bound to another store, incarnation, recipient, scope or purpose, or beyond the store head. The check binds the cursor's scope, not its position: an edited position inside the same scope still decodes, and only changes which of this seat's own messages count as fresh.
+    - `mail_wait` with `session_id` (requires `session.preconditions`; omit on older hosts): verifies the bound `external_session` / `session` credential or the Owner-targeted active external lease matches `session_id`. When `session_id` is supplied by an `owner_proof` caller and no matching live external lease exists, the host refuses with `code = "state-conflict"` and never falls through to seat-only inbox waiting. For `external_session` callers whose lease has already ended, credential admission runs first and returns `code = "capability-invalid"`.
+    - `mail_wait` from an `owner_proof` connection naming a seat in `agent` without `session_id` when no live lease exists waits on that seat's inbox directly: no turn state applies, it returns fresh unread mail like an untracked seat, and its output omits `session_id`.
   - `"subscribe"`: Cursor-resumable push event stream (`SubscribeRequest`, see Section 5).
   - `"adopt"` / `"hook"` / `"remote_owner"`: Specialized CLI/hook/remote control requests.
 
@@ -299,11 +324,51 @@ When `ServerHello.capabilities` includes `"events.subscribe"`, an authenticated 
 - **Authorization & scope:** Owner connections may filter by `project_id` / `agent_id` or subscribe across all registered projects (`project_id: null`). Managed and external session connections are pinned to their authenticated `(project_id, agent_id, session_id)` and refuse cross-project or cross-agent selectors; session-owned events (`agent.state`, `session.hold`, `session.revoke`) are gated to that exact session/credential.
 - **Effective byte cap:** `min(max_batch_bytes, ServerHello.maximum_reply_bytes)` must be at least `4096` bytes (`MIN_BATCH_BYTES`) and at most `1,048,576` bytes (`MAX_FRAME_BYTES`). Ordinary output frames and terminal error envelopes both stay within this effective cap: an oversized event emits a terminal `input-too-large` error carrying the exact serialized byte count, and an oversized terminal error envelope falls back to a short bounded `input-too-large` envelope preserving the original error code.
 - **Streamed frames:** Each pushed output `IpcResponse` carries `result.state = "output"` with `schema = "se.event-stream/v1"` (terminal errors use `result.state = "error"` with `schema = "se.error/v1"`). Clients MUST verify `schema == "se.event-stream/v1"` before parsing output `value`, which is one of:
-  - **Event frame:** `{ "cursor": "evcur_v1_...", "event_id": "ev_...", "kind": "<kind>", "occurred_at_us": i64, "payload": { ... } }`, where `kind` is one of `"mail.notice"`, `"agent.state"`, `"assignment"`, `"decision"`, `"session.hold"`, or `"session.revoke"`. `credential_id` on `session.revoke` is encoded as a canonical hyphenated UUID string.
+  - **Event frame:** `{ "cursor": "evcur_v1_...", "event_id": "ev_...", "kind": "<kind>", "occurred_at_us": i64, "payload": { ... } }`, where `kind` is one of `"mail.notice"`, `"agent.state"`, `"assignment"`, `"decision"`, `"session.hold"`, or `"session.revoke"`, or one of the four [live update](#live-updates-eventslive_updates) kinds when `filter` asks for them. `credential_id` on `session.revoke` is encoded as a canonical hyphenated UUID string.
     - **Erasure invariant:** `"mail.notice"` and `"decision"` payloads carry IDs, routing metadata, and body-free dedupe digests only—never message or decision text bodies.
   - **Heartbeat control frame:** `{ "kind": "heartbeat", "head_cursor": "evcur_v1_..." }` emitted immediately when subscribing without `after_cursor` and periodically (default 10s) for liveness, never advancing `head_cursor` ahead of covered/delivered replay.
   - **Lagged control frame (terminal):** `{ "kind": "lagged", "missed_through_cursor": "evcur_v1_..." }` reserved for unrecoverable retention/compaction gaps (backlog catch-up applies bounded channel backpressure instead of disconnecting).
 - **Cursor verification & termination:** Cursors (`evcur_v1_...`) are bound to `(store_id, incarnation, event_seq)` and survive host restarts cleanly across the same store incarnation. Malformed, reset/restored, or ahead-of-head cursors refuse with `code = "cursor-invalid"`. Session/seat revocation fences queued frames and terminates with `code = "capability-invalid"` (or closes the connection cleanly if a frame write was interrupted mid-frame).
+
+### Live updates (`events.live_updates`)
+
+Check for `"events.live_updates"`, then name the kinds you want in `filter`. A subscription without a `filter` receives the six kinds above and never one of these, so an older client does not meet a kind it cannot read. Older hosts refuse a `filter` that names one.
+
+| `kind` | Who may ask | Payload |
+|---|---|---|
+| `project.changed` | Owner | `project_id`, `action`, `name` |
+| `agent.changed` | Owner; a session for its own agent | `project_id`, `agent_id`, `change`, and the fields of that change |
+| `approval.requested` | Owner | `approval_id`, `project_id`, `agent_id`, `agent_name`, `provider`, `tool`, `requested_at_us`, `grant` |
+| `approval.decided` | Owner | `approval_id`, `project_id`, `agent_id`, `outcome` |
+
+A session that names an Owner-only kind is refused with `owner-required`. A session's `agent.changed` holds changes to its own agent and its own session only.
+
+`project.changed` has the `action` `created`, `updated`, `moved`, `removed` or `captain_changed`. `name` is the project's name after the change. For `removed` and `captain_changed` it is the name the project was registered under, or `null` when that cannot be read. A project can only be moved while no host runs, so `moved` reaches a client when it resumes by cursor. The Chief of Staff's coordination home is not a project, so an all-projects stream leaves out its stored changes. An Owner's all-projects stream does carry the live approvals and `activity` of that home; no other agent's stream carries them.
+
+`agent.changed` has one of these `change` values:
+
+| `change` | Other fields | When |
+|---|---|---|
+| `created` | `name`, `temporary` | an agent was created |
+| `renamed` | `name` | its display name changed |
+| `config` | none | a saved setting, profile or grant changed; read the agent for the new values |
+| `retired` | `reason`, `session_id` (may be `null`) | a temporary agent finished, was cancelled or expired |
+| `seat_changed` | `session_id`, `state`: `connected`, `ended` or `revoked` | an external seat connected or ended |
+| `activity` | `session_id`, `state`: `busy` or `idle` | an external seat reported a new turn state |
+
+The process of a managed agent is not reported here; follow `agent.state` for it.
+
+`approval.requested` is a notice, not the request. `tool` is shortened to 200 bytes; call `tool_approval_list` for what is asked. `approval.decided` follows once for each requested approval. Its `outcome` is:
+
+- `approved` or `denied`: the harness received that answer.
+- `cancelled`: the harness withdrew or replaced the request, or it closed without a confirmed answer.
+- `session_ended`: the agent's session ended first.
+
+Approvals that were open before you subscribed are not announced. Subscribe, wait for the first `heartbeat`, then call `tool_approval_list`; an approval may appear in both, under one `approval_id`.
+
+- **Two sources:** projects, agents and seats come from the store, so their events survive a host restart. Approvals and `activity` live in the running host, which keeps the newest 512 of them. Their `event_id` names the frame only; `history` has no such event. Order is kept within each source, not between them, so a resumed stream may bring all missed stored events first.
+- **Resuming:** a cursor carries a position in both. When the live part cannot be resumed, because another host issued it or more than 512 changes followed, the host sends `{ "kind": "live_gap", "head_cursor": "evcur_v1_..." }` and the stream goes on. Read the open approvals and seat states again when you see it. Stored events are still replayed whole, and may come before the `live_gap`.
+- **Shared cursors:** a frame's cursor may repeat the position before its event when that event has more frames to come. A client that stops there may receive the first of them again, so drop a frame whose `event_id` and `kind` you already hold.
 
 ---
 
@@ -315,6 +380,68 @@ Exact JSON Schemas for every registered operation's input and output are exporte
 se schema                          # list all registered operations and their schemas
 se schema project.status --json    # exact input/output JSON schema for one operation
 ```
+
+### Owner queries (`ipc.owner_queries`)
+
+Both need an Owner's connection: an `owner_proof` caller outside every StateEngine-managed agent tree. Managed sessions, external seats and `act_as` are refused with `owner-required`, or with `capability-invalid` when a session asks for a scope wider than its project. Check for `"ipc.owner_queries"` first; older hosts refuse both and ask for the CLI.
+
+**`project.status` for every project.** Send no project selection.
+
+```json
+{ "kind": "operation", "input": { "name": "project.status", "arguments": { "all": true, "limit": 50, "cursor": null }, "key": null } }
+```
+
+- `all` *(`bool`, default `false`)*: adds `projects`, one page of registered projects, to the output. Each row has `id`, `name`, `root`, `agents_running`, `owner_unread` and `errors`. A count that cannot be read is `null` and says why in `errors`; it is never `0`.
+- `limit` *(`1..=100`, default `100`)*: the most projects in this page.
+- `cursor`: the `next` of the previous page. `next` is `null` on the last page.
+- `limit` outside its range, and `limit` or `cursor` without `all`, are refused with `usage-invalid-value`. A malformed cursor, or one from another read or data home, is refused with `cursor-invalid`; the list never silently starts over.
+- `se status --all --limit N --cursor C` is the same read.
+
+**`harness.list`** takes no arguments and returns built-in providers, configured harnesses and catalogue presets. Beside `name`, `title`, `kind`, `provider`, `configured`, `status`, `executable`, `command`, `arguments`, `reason` and `setup_url`, each row has:
+
+- `host_supported` *(`bool`)*: whether a host of this build on this operating system can launch it at all, installed or not. `status` says whether it is installed. When `false`, `unsupported_reason` says why and what to use instead. Read both before you offer a harness.
+- `driver`: the protocol StateEngine speaks to it. Absent for built-in providers, which have no descriptor, and so none of the fields below.
+- `model_arguments`: arguments added when the agent has a saved model. Omitted when empty.
+- `model_environment`: the variable that carries the saved model instead. Omitted when there is none.
+- `environment_keys`: sorted names of the variables the harness may read from the Owner's environment. Omitted when empty.
+- `permissions`: for each mapped permission profile, its `arguments`, `environment_keys` and the native `mode` the harness must report. Omitted when empty, as is each field in it.
+
+Environment **values** are never returned, only names: a value written into a permission mapping may be a credential. Arguments are returned as configured, so keep credentials out of them. The CLI's own `se harness list` reads the configuration file itself, without a host, and shows the same fields.
+
+### Agent list filters and seat states (`agent.list_filters`)
+
+`agent.list` takes two more filters, and the CLI has `se agent list --only-temp` and `--only-active`. Both default to `false`, both may be set, and both apply before `limit`: a page counts only matching agents, and is short only when it is the last one or reaches its byte limit. A `cursor` belongs to the filters that made it; with others it is refused with `cursor-invalid`.
+
+| `only_temp` | `include_temp` | Agents listed |
+|---|---|---|
+| `false` | `false` | all except retired temporary agents |
+| `false` | `true` | all |
+| `true` | `false` | temporary agents that are not retired |
+| `true` | `true` | temporary agents, retired ones too |
+
+`only_active` keeps agents with an open session or with a process that is not recorded as exited. An agent whose stop could not be proved therefore stays listed.
+
+The derived `state` of an external seat (`state.state` on a row of `agent.list`, `agent.show` or `project.status`) now says what the seat does. `external_seat` stays as it was and gains `activity`.
+
+| `state.state` | The seat |
+|---|---|
+| `working` | is connected, and its client last reported `busy` |
+| `idle` | is connected, and its client reported `idle` or nothing yet |
+| `stopped` | was revoked, expired or ended |
+
+Only the host that holds the connection knows that a seat is live. When no host runs, a seat that has no recorded end stays unverified (`unreachable`) and `activity` is absent; a running host that does not hold its connection reports it `stopped`.
+
+### An always-on host (`host.always_on`)
+
+- **Starting:** `se up --json` reports `started`: `true` when this command started the host, `false` when it found one running.
+- **Connecting during a launch:** while any agent launch is recording its process, the host cannot yet tell every managed process from the Owner's. An `owner_proof` greeting now waits for that record, until two seconds before the greeting's own deadline, instead of refusing at once. The check that keeps managed agents out is unchanged and runs in full after the wait. If the launch takes longer, or one begins while a request is already being checked, the retryable `state-conflict` can still arrive, so keep handling it.
+- **Stopping conditionally:** `se down` takes two conditions. If one fails, the command is refused with `state-conflict` and nothing is stopped.
+  - `--expected-generation N` (`expected_generation`): stop only the host with this generation.
+  - `--if-idle` (`if_idle`): stop only while nothing is live. A managed agent that starts, runs or is being cleaned up, a live external seat, a pending claim, a seat change in progress, the Chief of Staff, a process whose exit is not proved, and an unfinished stop, removal or delegation request each block it. The refusal names every one. From the moment the host finds nothing, it admits no new agent work or external claim.
+  - When no host runs, both conditions hold and the command succeeds. If an earlier host left cleanup behind, a conditional `down` refuses instead of starting a host to finish it.
+  - `--if-idle` against a host without `"host.always_on"` is refused with `feature-unavailable`, because that host would ignore the condition.
+- **Helpers that outlive a stop:** when `agent.stop` ends an agent but cannot stop its temporary descendants within 15 seconds, the receipt lists those still running in `remaining_descendants` (`[{ "id", "name" }]`, omitted when empty) and says so in `witness.detail`. `result` still describes the agent you stopped. The helpers stay managed: stop them, or cancel them with `delegate.cancel`.
+- **Unknown token counts:** see `usage` under [Publishing turns](#publishing-turns).
 
 ### Publishing turns
 
@@ -346,11 +473,212 @@ A harness that runs its own conversations records each completed turn with `sess
 
 - An agent session publishes only for its own agent and session, so it omits `target_agent_id` and `session_id`. An owner client names both.
 - `body_text`, `usage`, `diff_summary`, `decision` and `nesting` are optional. A shortened body reports the bytes it left out in `body_omitted_bytes`. The serialized body, decision and paths together stay within 1 MiB, and the decision and paths alone within 64 KiB.
+- With `host.always_on`, each count in `usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`) is optional. Leave out a count the harness did not report; it is stored and shown as unknown, never as `0`. An agent whose latest turn lacks `input_tokens`, `cache_read_tokens` or `cache_write_tokens` shows an unknown context size that names them. Older hosts require `input_tokens` and `output_tokens`.
 - `content_sha256` is checked when the whole body is supplied, and recorded as reported when it is not. It is kept only when prose is stored, so `se forget` erases the two together.
 - `occurred_at_us` runs from 0 through 253402300799999999 (the end of year 9999).
 - The key is bound to the resolved agent and session, so one key never replays across sessions. Replaying it returns the original `event_id` and `cursor`. Reusing a `vendor_turn_id` for the same session and harness under a new key is refused with `state-conflict`.
 - When no prose is stored, the reported `content_sha256` is neither kept nor part of the key's request, so a replay may differ in that field alone.
 - The receipt (`se.publish-turn-receipt/v1`) reports `cursor`, `body_stored`, `content_sha256_stored` and `content_verified`. `cursor` is the event's store sequence number, which orders events; it is not a history `--position` cursor. Read the event with `se history --event ID` for that.
 - `se forget` erases the body, decision, paths and digest. Token usage and diff counts remain. The forget also drops the request digest kept for the key, so replaying that key afterwards is refused with `source-unreadable` (the fingerprint was erased); the turn stays published.
+
+### Tool approvals
+
+When a harness asks permission for a tool call that the saved profile does not allow on its own, the call pauses and waits for the Owner. Check for the `tool_approvals` host capability first. Older hosts may accept these requests, but they report neither completeness nor the full request, so treat their summaries as incomplete.
+
+**Authorization:** both requests need a verified Owner: an `owner_proof` connection from a process outside every StateEngine-managed agent tree. The envelope must also carry `presence` with the client's own observation: `{ "stdin_console": false, "stdout_console": false, "os_owner": "<uid or SID>", "session_present": false, "provider_marker_present": false, "outside_agent_tree": true }`. The host checks `os_owner` against the connected peer, and a desktop client needs no console. Managed sessions, external seats and `act_as` are refused. Agents that list agents never receive approval IDs, summaries or requests.
+
+#### `tool_approval_list`
+
+```json
+{ "kind": "external", "input": { "op": "tool_approval_list", "project": null } }
+```
+
+- `project`: `ProjectId | null`. `null` lists every project.
+
+The output schema is `se.approval-list/v1`:
+
+```json
+{
+  "approvals": [
+    {
+      "approval_id": "apr_0123456789abcdef",
+      "project_id": "prj_01...",
+      "agent_id": "ag_01...",
+      "agent_name": "helper",
+      "provider": "acp",
+      "tool": "edit",
+      "summary": "patch: /work/a.rs",
+      "summary_complete": false,
+      "grant": { "kind": "tool_call", "scope": "once" },
+      "request": {
+        "title": "Apply the patch",
+        "kind": "edit",
+        "cwd": "/work",
+        "policy_reason": "The locked preset allows reading and searching only; this tool call was refused.",
+        "raw_input": {
+          "cwd": "/work",
+          "patchText": "*** Begin Patch\n*** Update File: a.rs\n-old\n+new\n*** End Patch",
+          "api_token": "[REDACTED]"
+        },
+        "options": [
+          { "id": "yes", "name": "Allow once", "kind": "allow_once" },
+          { "id": "no", "name": "Reject", "kind": "reject_once" }
+        ],
+        "metadata": { "toolCallId": "call-1" },
+        "redacted": true,
+        "redacted_paths": ["/raw_input/api_token"]
+      },
+      "request_complete": true,
+      "requested_at": "2026-01-01T00:00:00Z",
+      "requested_at_us": 1767225600000000
+    }
+  ],
+  "omitted_requests": 0,
+  "omitted_approvals": 0
+}
+```
+
+- `approvals` runs oldest first.
+- `summary` is one line of at most 1,024 bytes. `summary_complete` is `true` only when that line shows every non-empty field of the request whole. It is `false` when a value was shortened, a list was capped, line breaks were folded, two fields name paths the line does not label, or a field such as the working folder, a title or an edit's text is not in the line. When it is `false`, show the user `request` before asking for a decision.
+- `request` holds what the harness sent. Empty fields are omitted.
+  - `title`, `kind`, `name`: the harness's own labels.
+  - `cwd`: the working folder the request names. Absent when it names none.
+  - `policy_reason`: why the saved profile paused the call.
+  - `prioritized_targets`: paths the workspace check flagged as outside the workspace or not verifiable. Absent when the policy ran no such check.
+  - `raw_input`, `locations`, `content`: the tool's input, file locations and content blocks, with every field, path and line break.
+  - `metadata`: every other field, under its original name. Fields of the permission request beside the tool call are prefixed `request.`, further fields of an option `request.options.<index>.`, and what an earlier update said about a disputed field `earlier.`.
+  - `options`: the answers an ACP agent offers, in its order, each with `id`, `name` and `kind` (`allow_once`, `allow_always`, `reject_once` or `reject_always`). Absent for harnesses that take only a yes or a no. `summary` never shows them.
+  - `from_earlier_update`: JSON pointers to fields that the request itself left empty, such as `/raw_input`. Their values come from the latest update for the same call. Absent when the request said everything itself.
+  - `redacted`: `true` when a credential-shaped value was replaced by `[REDACTED]`. Field names, flags, headers, URL credentials, query parameters, private keys and known token shapes are checked. The value of `-u` or `--user` is replaced only for a program that takes a password there (such as `curl`, `wget`, `mysql` or `docker login`), or when no program is named, and only when it has the form `name:password`. No filter can prove arbitrary text free of secrets.
+  - `redacted_paths`: JSON pointers into `request` to every value or field name that lost something, sorted. Present whenever `redacted` is `true`, so a program can tell a hidden part of the command from a hidden environment value. At most 32 pointers of at most 256 bytes; when they do not fit, a parent stands for everything it holds.
+  - `terminal_escaped`: `true` when a value or field name held terminal control, bidirectional or invisible format characters (or a field name held a line break, a tab or a joiner) that were escaped as visible text. Absent otherwise, also when the harness itself sent text such as `\\u{1b}`, which reads the same. It does not change `request_complete`. A program that cannot show the difference should offer only a denial.
+  - `omitted`: what was left out, as `{ "field": "<JSON pointer>", "bytes": n }`. `bytes` is absent when the harness itself did not send the value. A `reason` of `earlier_update_differs` means that nothing was cut: the field shows what the request says, but the harness's own earlier update for the same call says something else, kept in `metadata` as `earlier.<field>`. A `field` of `*` totals the omissions past the first 32. Absent when nothing was left out.
+- `request_complete` is `true` only when `request` is present and `omitted` is empty. A redacted value does not make a request incomplete. With `tool_approvals.bound`, `omitted` also names an action the harness left out: `/raw_input/command`, `/raw_input/fileChanges` or `/raw_input/permissions` for Codex, and `/raw_input` (or `/name`, for a tool without a name) for the others. A title or name alone is not an action. Offer only a denial for these.
+- `grant` says what a yes gives and for how long. Hosts without `tool_approvals.bound` omit it.
+  - `kind`: `"tool_call"` for the call in `request`, or `"permissions"` for the permissions in `request.raw_input.permissions`.
+  - `scope`: `"once"` for this one request, or `"turn"` for every call until the agent's current turn ends. Codex permission requests are `permissions` for the `turn`; every other request is a `tool_call` allowed `once`.
+- Terminal control, bidirectional and invisible format characters arrive escaped as visible text such as `\\u{1b}`. Line breaks and tabs in `request` stay as they are.
+- **Bounds:** one `request` is at most 65,536 bytes of JSON and 32 levels deep. The longest values are cut first. The whole list is at most 229,376 bytes, so it fits the default `maximum_reply_bytes` of 262,144; do not negotiate less.
+  - `omitted_requests` counts listed approvals whose `request` did not fit. Each has `request_complete: false` and no `request`. The oldest approval always carries its own.
+  - `omitted_approvals` counts newer approvals left out of the reply. Decide older ones or name a `project`, then list again.
+
+`agent.list`, `agent.show` and `project.status` rows carry the same entries in `pending_approvals` for the Owner, always without `request` and with `request_complete: false`. A row with many approvals shortens its summaries and sets `summary_complete: false`. Fetch `tool_approval_list` for the full request.
+
+#### `tool_approval_decide`
+
+```json
+{
+  "kind": "external",
+  "input": {
+    "op": "tool_approval_decide",
+    "project": null,
+    "target": "apr_0123456789abcdef",
+    "approve": false,
+    "reason": "Use the staging folder",
+    "exact_id": true,
+    "option_id": "no"
+  }
+}
+```
+
+- `target`: an exact approval ID, or an agent name or ID that has exactly one pending approval. Several matches refuse and list the IDs. Send the exact ID the user saw.
+- `exact_id` *(optional, default `false`)*: `true` accepts only an exact approval ID in `target`. Anything else, an agent name included, is refused with `usage-invalid-value`. Programs should always set it. Send it only to a host that advertises `tool_approvals.bound`; older hosts refuse the unknown field.
+- `option_id` *(optional)*: the `id` of one of the request's `options`, exactly as listed. Send it only to a host that advertises `tool_approvals.acp_exact`; older hosts refuse the unknown field. A refused one answers nothing and leaves the approval open.
+  - With `approve: true` it must name an `allow_once` option, with `approve: false` a `reject_once` one. The persistent kinds are refused, because they also decide later calls.
+  - Without it, a yes needs exactly one `allow_once` option and is refused when there are several. A no sends the only `reject_once` option. When there is none, or several, the agent gets `cancelled`; a `reject_always` is never sent in its place.
+  - Harnesses other than ACP agents offer no options and refuse any `option_id` with `usage-invalid-value`.
+- `project`: `ProjectId | null`. When present, an approval in another project is refused.
+- `approve`: `true` gives exactly what the approval's `grant` states: one `tool_call` `once`, or the requested `permissions` for the `turn`. It never changes the harness's own policy beyond that.
+- `reason`: `String | null`, at most 512 bytes without control characters, recorded with the decision.
+
+The output schema is `se.approval-decide/v1`: `{ "approval": { ... }, "decision": "approved" | "denied" }`. `approval` has the list entry's shape, `grant` included, without `request`.
+
+**One decision per approval:** these requests take no idempotency key. The first decision claims the approval. A second one, while the first is being delivered or after it is settled, is refused with `usage-invalid-value` and never reaches the harness. So is a decision for a request the harness no longer holds exactly as it was shown. With `tool_approvals.acp_exact` that includes an ACP call whose `kind`, `title`, `name`, `rawInput`, `locations` or `content` a later update changed; updates that report only progress, or repeat the same details, change nothing. The turn's history records the cancelled approval. After an uncertain reply, list again: an approval that is gone was settled, or its session ended; one still listed can be decided again.
+
+### Project initialization options & external agent config
+
+Check for `"project.init_options"` before sending the additive `project.init` fields below, and `"agent.external_config"` before sending `agent.<AGENT>.external` to `config.set` / `config.get` (older hosts enforce `deny_unknown_fields` and reject unknown config keys).
+
+- **`project.init` (`project.init_options`):**
+  - `harness`: built-in names (`"claude"`, `"codex"`, `"acp"`) are normalized through harness selection before checking existing agents or creating the initial agent, matching `se init`. Conflicting `provider` and `harness` pairs refuse cleanly.
+  - `profile` *(optional `String`)*: sets the initial agent's permission profile alone without changing `[providers.*].profile` defaults in `config.toml` or emitting warnings for other agents. Passing both `preset` and `profile` with different values refuses with `usage-invalid-value`. Custom non-preset bypass profiles still require verified human-terminal presence.
+  - `external` *(optional `bool`, default `false`)*: marks a newly created initial agent eligible for owner-approved external seat leases. Re-running `project.init` with `external: true` against an existing non-external agent refuses with guidance to run `se config set agent.<name>.external true`.
+  - `no_provider_mcp` *(optional `bool`, default `false`)*: instructs the `se init` CLI to skip `claude mcp add` / `codex mcp add`.
+- **`config.set` / `config.get agent.<AGENT>.external` (`agent.external_config`):**
+  - Owner-only (`OwnerRequired` for any managed agent, even on its own record).
+  - `config.set` accepts `"true"` or `"false"`, updates `profile.external` atomically inside `ProfileSaved` while preserving all other profile fields, revision checks, and idempotent replay.
+  - Setting `agent.<AGENT>.external` to `"false"` disables future external claims without revoking an already-active external seat (revoke active seats explicitly with `external.revoke`; Owner `session_activity` and `mail_wait` also require the agent to remain external-eligible).
+  - `config.get` returns a JSON boolean (`true` or `false`).
+
+### Optimistic-concurrency preconditions (`session.preconditions`)
+
+Check for `"session.preconditions"` before sending any of the optional precondition fields below; omit them when talking to older hosts. Every precondition mismatch refuses with `code = "state-conflict"` without mutating state or stopping/launching processes.
+
+- **`agent.stop` (`expected_session_id: SessionId | null`):**
+  - Valid only for single-agent stops (refused when `all: true`).
+  - Enforced inside supervised host stop execution (after same-key idempotent receipt replay) and re-checked before signaling or retiring any job.
+  - Refuses with `state-conflict` if any live session or process differs from `expected_session_id`, or if nothing is live and the agent's latest recorded session is absent or differs. If `expected_session_id` matches the agent's latest already-ended session with nothing newer live, returns the normal `already-stopped` receipt.
+- **`agent.launch` (`expected_harness`, `expected_model`, `expected_profile` — all optional `String | null`):**
+  - Checked against the saved agent profile inside the authoritative planning snapshot (covering both initial launch and takeover replan). With `force: true`, preconditions are checked before stopping the live session and re-checked on replan, so settings changed mid-takeover after the old session stops can refuse the replacement.
+  - `expected_harness`: matches the saved `(provider, harness)` (for example `"claude"`, `"codex"`, `"acp"`, or a named ACP harness such as `"opencode"`).
+  - `expected_model`: `""` (empty string) matches an unset saved model (`null`); any non-empty string matches the exact saved `profile.model`.
+  - `expected_profile`: matches the exact saved `profile.named_profile`.
+- **External `session_activity` and `mail_wait` (`session_id: SessionId | null`):**
+  - Enforced as described under Section 4 above: `owner_proof` callers pinning a missing or ended lease receive `state-conflict`, while `external_session` credential callers whose lease ended receive `capability-invalid` (credential admission runs first).
+
+### Temporary external agents (`agent.temporary_external`)
+
+Check for `"agent.temporary_external"` before sending these `agent.create` fields; older hosts refuse them as unknown. All three are optional and Owner-only: an agent caller gets `code = "owner-required"`.
+
+- `temporary` *(`bool`, default `false`)*: the agent is retired once it has been idle for its lifetime. It requires `external: true`; without it the call refuses with `usage-invalid-value`. Use `delegate.start` for a temporary agent that StateEngine runs itself.
+- `idle_ttl_seconds` *(`u64`, `1..=2592000`, default `86400`)*: the idle lifetime. Refused with `usage-invalid-value` when `temporary` is not `true`.
+- `can_create` *(`bool`, default `false`)*: grants `agent.<ID>.can-create` in the same transaction that creates the agent. It also works without `temporary`.
+
+The receipt and every agent row carry `idle_ttl_seconds` for such an agent and omit it for all others. The same idempotency key returns the same agent.
+
+- **Lifetime:** only time without a live session counts. It starts when the agent is created and again each time a session of it ends, using times recorded in the store, so a host restart does not reset or shorten it. A session that was live when its host crashed is recorded as ended when the next host starts. The host never retires an agent while a session of it is live, however long that is.
+- **Delegation:** the agent is the root of its own tree, like a permanent agent. It does not count against anyone's `max_active_per_parent`, and its helpers start at depth 1.
+- **Control:** until it is retired, the agent controls other agents the way a permanent agent does: those it created, while it holds its `can-create` grant, and every permanent agent in the project if the Owner makes it the captain. No captain controls it.
+- **Retiring it by hand:** the Owner's `delegate.cancel` revokes its live seat, stops its helpers, and retires it. `stopped_lifecycle` is `true` when a seat or a process was ended. Every agent caller is refused, the captain and the agent itself included.
+- **Afterwards:** a retired agent is left out of `agent.list` unless `include_temp` is `true`. Its history stays, and so does its name: a new agent with that name refuses with `agent-name-conflict`.
+- `config.set agent.<AGENT>.external false` refuses for a temporary external agent; cancel it instead.
+
+### Helpers of an external seat (`external.parent_cascade`)
+
+When an external agent's seat ends, the temporary helpers below it stop too, at every level. They retire with the reason `parent_ended`, as they do under an agent that StateEngine runs.
+
+- **At once** when the Owner revokes the seat, or when the agent is cancelled or expires. The reply to `external.revoke` and `delegate.cancel` comes after the helpers have stopped. If one does not stop in time, `external.revoke` still succeeds and the host keeps trying; `delegate.cancel` fails and leaves the agent unretired, so repeat it.
+- **After 60 seconds** when the seat's connection drops or its lease expires, and 60 seconds after the next start when its host crashed. A new seat of the same agent within that time keeps the helpers running.
+
+A normal host shutdown stops every managed agent itself, so it starts no such wait.
+
+### Session provenance (`session.provenance`)
+
+- `creator_session_id` *(`SessionId`, omitted when absent)* names the managed or external session that did it. It appears on `agent.list` and `agent.show` rows beside `created_by`, and in the payload of `principal.registered`, `message.sent` and `message.work_sent` events. It is absent when the Owner acted without a session. Events stored by older hosts show it as well, because the session was already part of each event's record.
+- `delegate.cancel` takes `expected_creator_session_id` *(optional `SessionId | null`)*. The call refuses with `state-conflict`, and stops nothing, unless the temporary agent was created by exactly that session. An agent without a creating session never matches. The creating session never changes, so a repeated cancel gets the same answer.
+- `delegate.start`, `agent.create` and `agent.launch` of another agent refuse with `state-conflict` when the calling session ended after the call was admitted. The host checks this in the transaction that creates or reserves the agent and once more just before the process starts. An agent that was already created is retired again. A call that arrives after the seat ended refuses with `capability-invalid`, as every call does.
+
+### Delegation allowlists (`delegation.harness_allow`)
+
+`delegation.allow` and `delegation.remote_allow` take entries of the form `NAME` or `NAME:PROFILE`.
+
+| `NAME` | Allows |
+|---|---|
+| `claude`, `codex` or another built-in provider | that provider |
+| `acp` | every ACP harness |
+| a configured or catalog ACP harness, such as `opencode` | only that harness |
+
+Without `PROFILE`, the entry uses the profile that provider or harness is configured with. An unknown harness or profile refuses with `configuration-invalid` and writes nothing. In `config.toml`, a table entry may carry `harness` beside `provider = "acp"`.
+
+The same check runs for `agent.create`, `agent.launch` and `delegate.start` against `allow`, and for remote launches against `remote_allow`. An ACP agent saved without a harness name runs the `[acp]` command and matches only an `acp` entry. So does ACP work that an agent delegates to another machine, because the destination picks its own harness.
+
+`config.get` returns the list as `NAME:PROFILE` strings and tells two empty states apart:
+
+```json
+{ "schema": "se.config-value/v1", "key": "delegation.allow", "value": { "state": "absent", "checked": "not set in the effective configuration" } }
+{ "schema": "se.config-value/v1", "key": "delegation.allow", "value": { "state": "present", "value": [] } }
+```
+
+`absent` means the key is not in `config.toml`. `present` with `[]` means the Owner allowed nothing on purpose. Both refuse every delegation. Setting `none` writes `allow = []`: `changed` is `true` when the key was absent or held entries, and `false` when it was already `[]`.
 
 See [docs/OPS.md](OPS.md) for the complete operation inventory and [docs/USING.md](USING.md) for external seat workflows (`se agent add <name> --external`, `se external approve`, `se msg wait`).

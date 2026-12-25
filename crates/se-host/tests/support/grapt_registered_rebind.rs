@@ -352,7 +352,7 @@ fn registered_native_service_rebinds_and_releases_the_seat() -> Check {
         host.configure(se_config::config_policy::ConfigFile::default())?;
         let (coordinator, reconciliation) = crate::LaunchCoordinator::install(&mut host, crate::ProcessOptions {
             helper_executable: NativePath::from_local(executable.clone())?, linux_delegation: se_proc::LinuxDelegation::CurrentScope,
-            maximum_sessions: 4, restore_deadline_ms: 20_000, stop_grace_ms: None,
+            maximum_sessions: 4, restore_deadline_ms: 20_000, stop_grace_ms: None, parent_grace_ms: None,
         }, &deadline).await?;
         assert!(reconciliation.unproved.is_empty());
         private_profile(&profile)?;

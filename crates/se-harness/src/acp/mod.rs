@@ -17,11 +17,15 @@ pub(crate) use connection::until;
 pub use connection::{Connection, Diagnostics, Incoming, Message};
 pub use offer::OfferFailure;
 pub use permission::{
-    PermissionOption, PermissionPolicy, PermissionRefusal, PermissionView, ServerMatchMode,
-    WorkspaceAccess, WorkspaceCheck, describe_refused_tool, describe_tool_call,
+    PermissionPolicy, PermissionRefusal, PermissionView, ServerMatchMode, WorkspaceAccess,
+    WorkspaceCheck, describe_refused_tool, describe_tool_call,
 };
 pub use session::{Observation, OpenAuth, OpenRequest, Session};
-pub use turn::{ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText, TurnItem};
+pub use turn::{
+    AUTONOMOUS_REQUEST_BASE, ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText,
+    TurnItem, TurnNote, TurnNoteKind,
+};
+pub use wire::PromptErrorState;
 
 pub use crate::network_env::{NETWORK_ENVIRONMENT, network_environment};
 

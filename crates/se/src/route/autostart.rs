@@ -25,6 +25,13 @@ pub(crate) fn endpoint(
         StartupOrigin::Automatic,
         &mut None,
     )
+    .map(|host| host.endpoint)
+}
+
+/// A live host, and whether this request is the one that started it.
+pub(super) struct RunningHost {
+    pub endpoint: se_host::EndpointRecord,
+    pub started: bool,
 }
 
 pub(super) fn endpoint_with_origin(
@@ -34,7 +41,7 @@ pub(super) fn endpoint_with_origin(
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
     origin: StartupOrigin,
     endpoint_recovery: &mut Option<se_core::ops::EndpointRecovery>,
-) -> Result<se_host::EndpointRecord> {
+) -> Result<RunningHost> {
     let expected = endpoint_expected(&cx.home)?;
     let expected = expected.as_ref();
     let configuration = endpoint_configuration(cx);
@@ -62,7 +69,10 @@ pub(super) fn endpoint_with_origin(
                 if let Some(endpoint) =
                     endpoint_live_settled(&mut failure, &mut abort_requested, endpoint, bound)?
                 {
-                    return Ok(endpoint);
+                    return Ok(RunningHost {
+                        endpoint,
+                        started: false,
+                    });
                 }
             }
             se_host::EndpointRoute::Start { recovery } => {
@@ -99,7 +109,10 @@ pub(super) fn endpoint_with_origin(
                             bound,
                             diagnostic,
                         )?;
-                        return Ok(started.endpoint);
+                        return Ok(RunningHost {
+                            endpoint: started.endpoint,
+                            started: true,
+                        });
                     }
                     Err(failed) => failure = Some(failed),
                 }

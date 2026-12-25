@@ -89,7 +89,7 @@ Changes apply on the next launch; they do not reconfigure a running session.
 every key: a managed agent may tune its own `model`, `model_provider`,
 `reasoning_effort`, and `context_window`; the Owner or the Owner's standalone lead
 agent (outside any StateEngine-managed agent tree) may also set `can-create`,
-`network`, and non-bypass `profile`; selecting a sandbox-bypass profile and
+`external`, `network`, and non-bypass `profile`; selecting a sandbox-bypass profile and
 destructive `--yes` operations still require an interactive human terminal.
 
 Endpoints must contain no credentials, query or fragment; authentication stays with
@@ -133,7 +133,10 @@ Owner approval via `se approve` / `se deny` under profiles with
 are not OS-confined to the workspace. Only a named bypass profile with
 `approval = "never"`, such as the `full` profile `se init` saves, approves every
 permission request without preset filtering, and even then StateEngine still picks
-only an `"allow once"` option and cancels any request that does not offer one. For Gemini CLI under `default` and `full`, StateEngine sets
+only an `"allow once"` option and cancels any request that does not offer exactly one.
+When an agent offers several `"allow once"` options, StateEngine never picks for you:
+the request waits for the Owner, who names one with `se approve <approval> --option <id>`
+(`se deny` takes `--option` too). For Gemini CLI under `default` and `full`, StateEngine sets
 `GEMINI_CLI_TRUST_WORKSPACE=true` for the Owner-registered project folder so Gemini
 loads its StateEngine MCP server (this also permits repo-local `.gemini/settings.json`;
 Gemini remains unavailable under `locked`). For Antigravity under `default`,
@@ -415,6 +418,14 @@ and catalogue presets with executable detection status. You can also add an agen
 any catalogue preset directly via `se agent add helper --harness gemini` without
 re-running `se init`.
 
+With `--json`, each entry also describes how the harness is launched: its `driver`,
+`model_arguments` or `model_environment`, and what each permission profile adds.
+Environment variables are listed by name (`environment_keys`), never with a value.
+`host_supported` says whether this machine's StateEngine can launch the harness at all,
+installed or not; when it is `false`, `unsupported_reason` says why and what to use
+instead. Headless Grapt, for example, is not supported on Windows. An owner client can
+read the same list over local IPC; see [IPC.md](IPC.md#owner-queries-ipcowner_queries).
+
 For any other installed protocol agent, register it live from your own terminal
 without stopping the runtime or editing `config.toml` by hand:
 
@@ -507,6 +518,34 @@ workflow:
    an observed digest mismatch refuses admission.
 
 See [docs/IPC.md](IPC.md) for the exact wire frames.
+
+### Short-lived external agents
+
+A client that opens many short conversations can give each one its own agent
+without filling the project with permanent ones:
+
+```sh
+se agent add NAME --external --temporary --idle-ttl 86400 --can-create
+```
+
+StateEngine retires the agent once it has had no live seat for that many seconds.
+A connected seat never expires. Retire it sooner with `se delegate cancel NAME`.
+`--can-create` lets the agent start helpers with `stateengine_delegate`, within
+`[delegation].allow`.
+
+When an external seat ends, the helpers it started stop as well: at once after
+`se external revoke` or `se delegate cancel`, and after 60 seconds when the bridge
+or the client just goes away. A bridge that reconnects within that time keeps them.
+
+To let agents start only one ACP harness, name it:
+`se config set delegation.allow opencode:default`. The name `acp` allows every one.
+
+### Waiting for mail over MCP
+
+A seat connected through `se mcp --stdio` can call `stateengine_msg_wait` to sleep
+until mail arrives. It waits up to 60 seconds per call (30 by default). Pass the
+`cursor` of the last result as `after` in the next call. Other calls on the same
+stdio connection wait until it returns.
 
 ### Runner mail-wait loop
 

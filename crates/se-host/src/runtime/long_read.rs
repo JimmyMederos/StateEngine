@@ -36,7 +36,7 @@ impl Drop for Waiting {
 
 /// Whether answering `input` is such a read.
 pub(super) fn is_long(input: &HostedInput) -> bool {
-    matches!(input, HostedInput::Operation(operation) if operation.is_long_read())
+    input.as_op().is_some_and(se_core::ops::AnyOp::is_long_read)
 }
 
 /// Wait for a turn when the call is a `long` read.
@@ -93,7 +93,7 @@ mod tests {
         ] {
             let operation = ops::decode_operation(name, arguments.clone(), None)?;
             assert_eq!(operation.is_long_read(), long, "{name} {arguments}");
-            assert_eq!(is_long(&HostedInput::Operation(operation)), long);
+            assert_eq!(is_long(&HostedInput::Operation(Box::new(operation))), long);
         }
         Ok(())
     }

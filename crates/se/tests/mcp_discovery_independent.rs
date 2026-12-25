@@ -148,6 +148,7 @@ fn discovery(config: se_config::config_policy::ConfigFile) -> Check {
                 maximum_sessions: 2,
                 restore_deadline_ms: ProcessOptions::DEFAULT_RESTORE_DEADLINE_MS,
                 stop_grace_ms: None,
+                parent_grace_ms: None,
             },
             &bound()?,
         )

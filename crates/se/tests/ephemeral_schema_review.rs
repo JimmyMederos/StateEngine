@@ -136,6 +136,7 @@ fn schema_sixteen_upgrades_to_the_fresh_catalog_and_keeps_saved_seats() -> Check
                 ephemeral: Some(EphemeralSpec {
                     one_shot: true,
                     ttl_seconds: 60,
+                    idle_ttl: false,
                     worktree: None,
                 }),
                 expected: Expected::Absent,

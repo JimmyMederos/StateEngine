@@ -39,6 +39,7 @@ se-remote = { path = "../se-remote", optional = true }
 se-repository = { path = "../se-repository" }
 se-store = { path = "../se-store" }
 se-types = { path = "../se-types" }
+regex = "1.13.1"
 secode-stateengine-api = { version = "=2.0.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true

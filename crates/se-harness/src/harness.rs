@@ -8,6 +8,8 @@ pub mod binding {
     use std::{any::Any, sync::Arc, time::Instant};
     use tokio::sync::Notify;
 
+    pub use crate::tool_capture::approval_request::{ApprovalSummary, MAX_REQUEST_BYTES};
+
     #[derive(Default)]
     pub struct Observation {
         pub observed_at: Option<Instant>,
@@ -27,9 +29,11 @@ pub mod binding {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct PendingApproval {
+        /// Names this one parked request; a binding never uses it again.
         pub harness_request_id: String,
         pub tool: String,
-        pub summary: String,
+        pub summary: ApprovalSummary,
+        pub grant: se_core::ops::ApprovalGrant,
         pub requested_at_us: i64,
     }
 
@@ -37,6 +41,28 @@ pub mod binding {
     pub enum ApprovalDecision {
         Approve,
         Deny,
+    }
+
+    /// The Owner's answer to one parked request.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ApprovalAnswer<'a> {
+        pub decision: ApprovalDecision,
+        /// The `id` of one of the request's `options`, which only ACP agents offer.
+        pub option_id: Option<&'a str>,
+        pub reason: Option<&'a str>,
+    }
+
+    impl<'a> ApprovalAnswer<'a> {
+        /// The plain yes or no, for a harness that offers no options to name.
+        pub fn plain(self) -> se_types::Result<(ApprovalDecision, Option<&'a str>)> {
+            match self.option_id {
+                None => Ok((self.decision, self.reason)),
+                Some(_) => Err(SeError::invalid(
+                    "approval option",
+                    "no `option_id`, because this harness offers no options. Nothing was answered",
+                )),
+            }
+        }
     }
 
     #[derive(Clone, Copy, Default)]
@@ -63,8 +89,7 @@ pub mod binding {
         fn resolve_approval<'a>(
             &'a self,
             _harness_request_id: &'a str,
-            _decision: ApprovalDecision,
-            _reason: Option<&'a str>,
+            _answer: ApprovalAnswer<'a>,
             _cx: crate::CallContext,
         ) -> crate::HostFuture<'a, ()> {
             Box::pin(async {
@@ -362,12 +387,10 @@ impl HarnessBinding {
     pub fn resolve_approval<'a>(
         &'a self,
         harness_request_id: &'a str,
-        decision: binding::ApprovalDecision,
-        reason: Option<&'a str>,
+        answer: binding::ApprovalAnswer<'a>,
         cx: CallContext,
     ) -> HostFuture<'a, ()> {
-        self.value
-            .resolve_approval(harness_request_id, decision, reason, cx)
+        self.value.resolve_approval(harness_request_id, answer, cx)
     }
 }
 
@@ -450,8 +473,8 @@ pub trait Harness: Send + Sync {
         request: ProbeRequest,
         cx: CallContext,
     ) -> HostFuture<'a, ProviderVersion>;
-    /// A final selected invocation may reuse immutable executable qualification.
-    /// Alias-image discovery calls `probe` instead and always remains fresh.
+    /// A final selected invocation or canonical alias image may reuse stamped
+    /// immutable executable qualification; unstamped targets probe fresh.
     fn probe_direct<'a>(
         &'a self,
         request: ProbeRequest,

@@ -365,6 +365,7 @@ mod policy_fence_tests {
             .insert("worker".into(), Profile::for_preset(Preset::Default));
         initial.delegation.remote_allow.push(DelegationAllowEntry {
             provider: Provider::Claude,
+            harness: None,
             profile: "worker".into(),
         });
         let encoded = toml::to_string_pretty(&initial)
@@ -385,7 +386,7 @@ mod policy_fence_tests {
 
         let mut enqueued = false;
         let res = live.with_fresh_read_lock(&dir.0, None, &initial, |cfg| {
-            cfg.require_delegation_allowed(Provider::Claude, "worker", true)?;
+            cfg.require_delegation_allowed(Provider::Claude, None, "worker", true)?;
             cfg.require_within_max_preset(Preset::Default, "agent.launch")?;
             enqueued = true;
             Ok(())

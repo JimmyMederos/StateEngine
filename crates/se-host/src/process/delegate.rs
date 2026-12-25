@@ -2,7 +2,7 @@
 //! auto-stop, and atomic post-`SessionEnded` completion notice + retirement.
 mod worktree;
 
-use super::{supervisor::Job, *};
+use super::{live_work::Operation, supervisor::Job, *};
 use crate::client::lease::Deadline;
 use se_core::{
     ops::{
@@ -47,11 +47,12 @@ impl LaunchCoordinator {
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<DelegateStartOutput> {
+        let live = self.admit_operation(Operation::Delegation)?;
         let _owned = self
             .lock_delegation(&admission, &plan.idempotency_key, deadline)
             .await?;
         let (agent_id, name, newly_created) = self
-            .create_delegate(&plan, &admission, CreateWrite::Local, deadline)
+            .create_delegate(&plan, &admission, CreateWrite::Local, &live, deadline)
             .await?;
         let mut worktree = None;
         let reply = match self
@@ -71,7 +72,7 @@ impl LaunchCoordinator {
             Err(err) => Err(err),
         };
         let reply = self
-            .settle_delegate(reply, newly_created, &plan, &agent_id, &admission, deadline)
+            .settle_delegate(reply, newly_created, &plan, &agent_id, deadline)
             .await?;
         let (session_id, permission_profile) = match reply {
             LaunchReply::Running(launched) => {
@@ -109,6 +110,7 @@ impl LaunchCoordinator {
         plan: &DelegateStartPlan,
         admission: &Admission,
         write: CreateWrite,
+        live: &Arc<Operation>,
         deadline: &Deadline,
     ) -> Result<(se_types::AgentId, String, bool)> {
         if let Some((agent, name)) = &plan.existing_agent {
@@ -130,7 +132,9 @@ impl LaunchCoordinator {
         let ttl_seconds = plan.ephemeral.ttl_seconds;
         let plan_for_fence = plan.clone();
         let actor_for_fence = admission.actor.clone();
+        let live = Arc::clone(live);
         let receipt = tokio::spawn(async move {
+            let _live = live;
             let _create_guard =
                 crate::runtime::pool::within(&owned_deadline, this.delegate_create_lock.lock())
                     .await?;
@@ -218,6 +222,9 @@ impl LaunchCoordinator {
             detach: true,
             override_live: false,
             force_selection: None,
+            expected_harness: None,
+            expected_model: None,
+            expected_profile: None,
             idempotency_key: process_commit::phase_key(&plan.idempotency_key, "delegate-launch")?,
             owner_agent: None,
             owner_provider: None,
@@ -234,32 +241,26 @@ impl LaunchCoordinator {
     }
 
     /// A launch that failed before activation retires the worker this call
-    /// created, through host cleanup authority, so it never counts until TTL.
+    /// created, so it never counts until TTL. The host does that as the Owner,
+    /// whoever called: the launch may have failed because the caller ended,
+    /// was retired or lost its grant, and then it controls no worker.
     pub(super) async fn settle_delegate(
         &self,
         reply: Result<LaunchReply>,
         newly_created: bool,
         plan: &DelegateStartPlan,
         agent: &se_types::AgentId,
-        admission: &Admission,
         deadline: &Deadline,
     ) -> Result<LaunchReply> {
         let launch_err = match reply {
             Ok(reply) => return Ok(reply),
             Err(error) => error,
         };
-        let cleanup = match admission.actor {
-            se_store::Actor::Remote(_) => self.owner_project_admission(&plan.project.id),
-            se_store::Actor::Agent(_)
-            | se_store::Actor::Human(_)
-            | se_store::Actor::Guest
-            | se_store::Actor::Chief(_) => admission.clone(),
-        };
         if !newly_created {
             return Err(launch_err);
         }
         match self
-            .retire_failed_delegate(&plan.project.id, agent, &cleanup, deadline)
+            .retire_failed_delegate(&plan.project.id, agent, deadline)
             .await
         {
             Ok(None) => Err(launch_err),
@@ -281,6 +282,7 @@ impl LaunchCoordinator {
     }
 
     async fn qualify_delegate(&self, plan: &DelegateStartPlan, deadline: &Deadline) -> Result<()> {
+        let qualify_deadline = delegate_qualify_deadline(deadline)?;
         let harness = self.harness_for(plan.stored_provider)?;
         let provider = plan.provider;
         let configuration = self.live_configuration();
@@ -289,7 +291,7 @@ impl LaunchCoordinator {
         let (command, qualification) = self
             .store
             .pool
-            .run_owned(deadline, move || {
+            .run_owned(&qualify_deadline, move || {
                 let command = super::launch_util::resolve_provider_launch(
                     &configuration,
                     provider,
@@ -312,7 +314,7 @@ impl LaunchCoordinator {
                     command: command.executable,
                 },
                 qualification,
-                super::launch_util::call(self.store.generation, deadline)?,
+                super::launch_util::call(self.store.generation, &qualify_deadline)?,
             )
             .await?;
         Ok(())
@@ -326,7 +328,6 @@ impl LaunchCoordinator {
         &self,
         project: &se_types::ProjectId,
         agent: &se_types::AgentId,
-        admission: &Admission,
         deadline: &Deadline,
     ) -> Result<Option<String>> {
         let bound = deadline.stage(Duration::from_secs(5))?;
@@ -349,9 +350,9 @@ impl LaunchCoordinator {
             Ok(Some(report)) => (!report.is_removed()).then(|| report.text().replace('\n', "; ")),
             Err(failure) => Some(failure.body.to_string()),
         };
-        let target = agent.clone();
+        let (host, target) = (self.owner_project_admission(project), agent.clone());
         self.store
-            .commit(admission.clone(), &bound, None, move |kernel, cx| {
+            .commit(host, &bound, None, move |kernel, cx| {
                 process_commit::retire_agent(kernel, target, RetirementReason::Cancelled, None, cx)
             })
             .await?;
@@ -366,6 +367,17 @@ impl LaunchCoordinator {
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<DelegateCancelOutput> {
+        let _live = self.admit_operation(Operation::Delegation)?;
+        // Held until the agent is retired, so no new seat attaches meanwhile.
+        let (_seat, revoked) = match plan.external {
+            true => Some(
+                self.close_external_agent(&plan.project, &plan.agent.id, deadline)
+                    .await?,
+            ),
+            false => None,
+        }
+        .unzip();
+        let revoked = revoked.flatten();
         let stopped = self
             .stop_ephemeral_jobs(
                 &plan.project,
@@ -411,14 +423,18 @@ impl LaunchCoordinator {
                     .await?
             }
         };
+        let stopped_lifecycle = stopped.any || revoked.is_some();
         if cleanup == Cleanup::IfUntouched {
-            self.retire_cancelled(&plan, admission, deadline).await?;
+            // A seat that attached after the plan was read is the newer one.
+            let last = revoked.or_else(|| plan.final_session.clone());
+            self.retire_cancelled(&plan, last, admission, deadline)
+                .await?;
         }
         Ok(DelegateCancelOutput {
             agent_id: plan.agent.id,
             name: plan.agent.name,
             retired: true,
-            stopped_lifecycle: stopped.any,
+            stopped_lifecycle,
             worktree,
         })
     }
@@ -426,10 +442,10 @@ impl LaunchCoordinator {
     async fn retire_cancelled(
         &self,
         plan: &DelegateCancelPlan,
+        final_session: Option<se_types::SessionId>,
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<()> {
-        let final_session = plan.final_session.clone();
         let agent = plan.agent.id.clone();
         if let Err(commit_err) = self
             .store
@@ -639,6 +655,63 @@ impl LaunchCoordinator {
                 job.wake.event.notify_one();
             }
         }
+        Ok(())
+    }
+}
+
+/// Reserve `LAUNCH_CLEANUP_RESERVE` plus startup headroom so a slow-but-successful
+/// qualification still leaves room to create and start the worker, and a hanging
+/// probe refuses well inside the caller's clock with margin to send the reply.
+const DELEGATE_POST_QUALIFY_RESERVE: Duration =
+    super::supervisor::LAUNCH_CLEANUP_RESERVE.saturating_add(Duration::from_secs(4));
+const DELEGATE_REPLY_HEADROOM: Duration = Duration::from_secs(2);
+
+fn delegate_qualify_deadline(deadline: &Deadline) -> Result<Deadline> {
+    let remaining = deadline.remaining()?;
+    let reserve = if remaining > DELEGATE_POST_QUALIFY_RESERVE {
+        DELEGATE_POST_QUALIFY_RESERVE
+    } else if remaining > DELEGATE_REPLY_HEADROOM {
+        DELEGATE_REPLY_HEADROOM
+    } else {
+        Duration::ZERO
+    };
+    deadline.stage(remaining.saturating_sub(reserve))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DELEGATE_POST_QUALIFY_RESERVE, DELEGATE_REPLY_HEADROOM, delegate_qualify_deadline,
+    };
+    use crate::client::lease::Deadline;
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::Duration,
+    };
+
+    type Check = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn delegate_qualify_deadline_keeps_startup_and_reply_headroom() -> Check {
+        let full = Deadline::new(Duration::from_secs(30), Arc::new(AtomicBool::new(false)))?;
+        let capped = delegate_qualify_deadline(&full)?;
+        let reserved = full.at().saturating_duration_since(capped.at());
+        assert!(
+            reserved >= DELEGATE_POST_QUALIFY_RESERVE - Duration::from_millis(50),
+            "expected at least {:?} reserved on full deadline, got {:?}",
+            DELEGATE_POST_QUALIFY_RESERVE,
+            reserved
+        );
+
+        let shorter = Deadline::new(Duration::from_secs(8), Arc::new(AtomicBool::new(false)))?;
+        let capped_short = delegate_qualify_deadline(&shorter)?;
+        let reserved_short = shorter.at().saturating_duration_since(capped_short.at());
+        assert!(
+            reserved_short >= DELEGATE_REPLY_HEADROOM - Duration::from_millis(50),
+            "expected at least {:?} reply headroom on shorter deadline, got {:?}",
+            DELEGATE_REPLY_HEADROOM,
+            reserved_short
+        );
         Ok(())
     }
 }

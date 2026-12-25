@@ -10,7 +10,7 @@ pub(crate) fn prepare<S: Snapshot>(
     cx: &mut Cx<'_, S>,
 ) -> Result<AnyOutput> {
     if input.is_all() {
-        return Err(error("host status", "use the owner CLI for status --all"));
+        whole_home(cx.admission)?;
     }
     let generated = receipt::timestamp(super::start::now_unix_micros()?)?;
     let mut status = se_core::ops::status::missing(
@@ -23,6 +23,18 @@ pub(crate) fn prepare<S: Snapshot>(
     status.repository_request = Some(input);
     project(&mut status, cx)?;
     Ok(status.into())
+}
+
+/// Only the Owner may summarize every project, and never through one of them.
+fn whole_home(admission: &se_store::Admission) -> Result<()> {
+    crate::harness_setup::live::require_owner(admission, "project.status --all")?;
+    if admission.scope != se_store::Scope::Registry {
+        return Err(se_types::SeError::invalid(
+            "all",
+            "no simultaneous project selector",
+        ));
+    }
+    Ok(())
 }
 
 fn project<S: Snapshot>(output: &mut StatusOutput, cx: &mut Cx<'_, S>) -> Result<()> {
@@ -106,6 +118,8 @@ fn project<S: Snapshot>(output: &mut StatusOutput, cx: &mut Cx<'_, S>) -> Result
                     .repository_request
                     .as_ref()
                     .is_some_and(|request| request.include_temp),
+                only_temp: false,
+                only_active: false,
             },
             cx,
         )?

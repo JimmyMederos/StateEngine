@@ -34,6 +34,7 @@ fn registration(
             ephemeral: Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 600,
+                idle_ttl: false,
                 worktree,
             }),
             expected: Expected::Absent,

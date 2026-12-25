@@ -322,6 +322,7 @@ pub fn coordinator_options() -> Result<se_host::ProcessOptions, Box<dyn std::err
         maximum_sessions: 2,
         restore_deadline_ms: 20_000,
         stop_grace_ms: None,
+        parent_grace_ms: None,
     })
 }
 

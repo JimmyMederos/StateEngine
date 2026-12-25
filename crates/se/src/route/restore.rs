@@ -301,9 +301,7 @@ fn stop_host(
     input: &StoreRestore,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<()> {
-    let down = RuntimeDown {
-        idempotency_key: input.idempotency_key.clone(),
-    };
+    let down = RuntimeDown::unconditional(input.idempotency_key.clone());
     match execute::stop_for_uninstall(cx, down, diagnostic)? {
         AnyOutput::RuntimeDown(value)
             if value.value.complete && value.value.witness.state == WitnessState::Witnessed =>

@@ -696,28 +696,23 @@ impl AdapterBinding for Arc<Binding> {
             observed.failure = Some(failure.clone());
         } else if !state.end_expected() {
             // Closed after its last turn is neither working nor failed.
-            let asking = state.pending_approvals.values().any(|a| !a.responded);
+            let asking = state.pending_approvals.has_pending();
             observed.idle = Some(state.active_turn.is_none() && !asking);
         }
         observed
     }
     fn pending_approvals(&self) -> Result<Vec<crate::harness::binding::PendingApproval>> {
         let state = self.state.lock().map_err(|_| poisoned())?;
-        Ok(state
-            .pending_approvals
-            .values()
-            .filter(|a| !a.responded)
-            .map(|a| a.view.clone())
-            .collect())
+        Ok(state.pending_approvals.list())
     }
     fn resolve_approval<'a>(
         &'a self,
         harness_request_id: &'a str,
-        decision: crate::harness::binding::ApprovalDecision,
-        _reason: Option<&'a str>,
+        answer: crate::harness::binding::ApprovalAnswer<'a>,
         cx: CallContext,
     ) -> HostFuture<'a, ()> {
         Box::pin(async move {
+            let (decision, _) = answer.plain()?;
             let deadline = tokio::time::Instant::now() + cx.timeout;
             let mut sender = tokio::time::timeout_at(deadline, self.sender.lock())
                 .await
@@ -733,30 +728,17 @@ impl AdapterBinding for Arc<Binding> {
                     "the retained open connection",
                 ));
             }
-            let frame = {
-                let mut state = self.state.lock().map_err(|_| poisoned())?;
-                let entry = state
-                    .pending_approvals
-                    .get_mut(harness_request_id)
-                    .filter(|a| !a.responded)
-                    .ok_or_else(|| {
-                        SeError::invalid(
-                            "Codex approval",
-                            "an active pending approval request on this session",
-                        )
-                    })?;
-                let frame = approval::encode_response(entry, decision)?;
-                entry.responded = true;
-                frame
-            };
+            let frame = self
+                .state
+                .lock()
+                .map_err(|_| poisoned())?
+                .pending_approvals
+                .begin_response(harness_request_id, decision)?;
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let write_cx = CallContext::new(cx.generation, remaining);
             if let Err((error, zero_bytes)) = sender.send_approval(frame, write_cx).await {
-                if zero_bytes
-                    && let Ok(mut state) = self.state.lock()
-                    && let Some(entry) = state.pending_approvals.get_mut(harness_request_id)
-                {
-                    entry.responded = false;
+                if zero_bytes && let Ok(mut state) = self.state.lock() {
+                    state.pending_approvals.rollback(harness_request_id);
                 }
                 return Err(error);
             }
@@ -764,7 +746,7 @@ impl AdapterBinding for Arc<Binding> {
                 .lock()
                 .map_err(|_| poisoned())?
                 .pending_approvals
-                .remove(harness_request_id);
+                .finish(harness_request_id);
             self.completion.nudge();
             Ok(())
         })

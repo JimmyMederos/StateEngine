@@ -4,6 +4,15 @@ use se_core::ops::agent_launch::LaunchPlan;
 use se_types::{Result, Secret};
 
 pub(super) use se_harness::provider_image::ProviderExecutable;
+
+/// A provider command already probed and alias-checked before stopping an
+/// existing takeover target, carried through into successor startup so no
+/// second version probe runs after retirement.
+pub(super) struct QualifiedCommand {
+    pub command: ProviderExecutable,
+    #[cfg(unix)]
+    pub alias_parent: bool,
+}
 pub(super) fn resolve_provider_launch(
     configuration: &se_config::config_policy::ConfigFile,
     provider: se_types::Provider,
@@ -74,6 +83,64 @@ impl LaunchCoordinator {
             )
             .await?;
         Ok(command)
+    }
+
+    /// Whether the provider's invoked path must be kept as an alias: a script,
+    /// or a link whose resolved image does not qualify on its own.
+    #[cfg(unix)]
+    pub(super) async fn alias_parent(
+        &self,
+        harness: &dyn crate::Harness,
+        provider: se_types::Provider,
+        executable: &std::path::Path,
+        deadline: &Deadline,
+    ) -> Result<bool> {
+        let selected = executable.to_path_buf();
+        let (image, script, stamp) = self
+            .on_pool(deadline, move || {
+                let image = se_proc::canonicalize_path(&selected)
+                    .map_err(|e| error("provider alias image", e))?;
+                let script = script_launcher(&selected)?;
+                let stamp = if !script && image != selected && provider == se_types::Provider::Codex
+                {
+                    se_proc::native_ipc::ExecutableStamp::observe(&image)
+                        .map_err(|e| error("Codex qualification image", e))?
+                } else {
+                    None
+                };
+                Ok((image, script, stamp))
+            })
+            .await?;
+        if script {
+            // A successful version probe does not make a script's image
+            // stable: its shebang interpreter can exec another runtime.
+            return Ok(true);
+        }
+        if image == executable {
+            return Ok(false);
+        }
+        // A plain native-provider symlink qualifies through its image
+        // too. Multicall dispatch still needs its invoked path.
+        let probe = crate::ProbeRequest {
+            kind: harness.kind(),
+            command: image,
+        };
+        match harness
+            .probe_direct(probe, stamp, call(self.store.generation, deadline)?)
+            .await
+        {
+            Ok(_) => Ok(false),
+            Err(e)
+                if matches!(
+                    e.body.detail(),
+                    se_types::Detail::ProviderIncompatible(_)
+                        | se_types::Detail::UsageInvalidValue(_)
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

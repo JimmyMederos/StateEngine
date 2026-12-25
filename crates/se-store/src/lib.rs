@@ -52,11 +52,13 @@ pub use contract::assignment;
 pub use contract::error as contract_error;
 pub use contract::published_turn;
 pub use contract::values::*;
-pub use delegation::{DelegationLineage, MAX_DELEGATION_DEPTH};
+pub use delegation::{
+    DEFAULT_IDLE_TTL_SECONDS, DelegationLineage, MAX_DELEGATION_DEPTH, MAX_IDLE_TTL_SECONDS,
+};
 pub use event::*;
 pub use model::*;
 pub use open::{SqliteDirect, SqliteFactory, SqliteHost, SqliteReader};
-pub use read::SqliteSnapshot;
+pub use read::{Changes, ChangesQuery, SqliteSnapshot, StoredChange};
 pub use read_phase::ReadPhase;
 pub use read_phase_pool::{ReadConnectionIdentity, ReadPhasePool};
 use sql::{connection, error, identity, sql_value};

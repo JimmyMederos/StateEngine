@@ -3,7 +3,7 @@
 use crate::{
     CallContext,
     acp::{ActiveProgress, CompletedTurn, Observation, OfferFailure},
-    harness::binding::{ApprovalDecision, PendingApproval},
+    harness::binding::{ApprovalAnswer, PendingApproval},
 };
 use se_types::Result;
 use serde_json::Value;
@@ -123,17 +123,28 @@ impl DriverSession {
     pub async fn resolve_approval(
         &self,
         harness_request_id: &str,
-        decision: ApprovalDecision,
-        reason: Option<&str>,
+        answer: ApprovalAnswer<'_>,
         cx: CallContext,
     ) -> Result<()> {
-        forward_async!(
-            self,
-            resolve_approval(harness_request_id, decision, reason, cx)
-        )
+        match self {
+            Self::Acp(session) => {
+                session
+                    .resolve_approval(harness_request_id, answer, cx)
+                    .await
+            }
+            Self::PiRpc(session) => {
+                let (decision, reason) = answer.plain()?;
+                session
+                    .resolve_approval(harness_request_id, decision, reason, cx)
+                    .await
+            }
+        }
     }
     pub fn completed(&self, request: u64) -> Result<CompletedTurn> {
         forward_sync!(self, completed(request))
+    }
+    pub fn flush_autonomous(&self) -> Result<Option<u64>> {
+        forward_sync!(self, flush_autonomous())
     }
     pub fn acknowledge(&self, request: u64) -> Result<()> {
         forward_sync!(self, acknowledge(request))

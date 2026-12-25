@@ -64,12 +64,7 @@ pub(crate) fn batch<R: Snapshot>(
     for (index, body) in bodies.into_iter().enumerate() {
         let mut event = kernel.event(body, cx)?;
         if index != 0 {
-            let seed =
-                kernel.facts()?.event.canonical_bytes()?.ok_or_else(|| {
-                    scope::unreadable("lifecycle event", "noncanonical allocation")
-                })?;
-            let (time, random) = se_store::derived_parts(seed, &(index as u64).to_le_bytes());
-            event.header.event = EventId::from_parts(time, random)?;
+            event.header.event = derived_event(kernel, index as u64)?;
         }
         events.push(event);
     }
@@ -80,6 +75,16 @@ pub(crate) fn batch<R: Snapshot>(
     let mut batch = kernel.batch(operation, key, intent, first, cx)?;
     batch.events.extend(events);
     Ok(batch)
+}
+/// The ID of a batch's later event, derived from its one allocated seed.
+pub(crate) fn derived_event(kernel: &Kernel, index: u64) -> Result<EventId> {
+    let seed = kernel
+        .facts()?
+        .event
+        .canonical_bytes()?
+        .ok_or_else(|| scope::unreadable("lifecycle event", "noncanonical allocation"))?;
+    let (time, random) = se_store::derived_parts(seed, &index.to_le_bytes());
+    EventId::from_parts(time, random)
 }
 /// The credential's revocation; `None` when it is already terminal.
 fn revocation<R: Snapshot>(

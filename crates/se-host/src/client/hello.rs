@@ -56,6 +56,7 @@ struct Envelope {
     deadline_at: Field<se_types::UnixMicros>,
     nonce: Field<[u8; 32]>,
     mac: Field<ProtectedSecret>,
+    if_idle: Field<bool>,
 }
 pub fn decode(bytes: &[u8]) -> Result<DecodedHandshake> {
     let input: Envelope = wire::decode_json(bytes, wire::MAX_ENDPOINT_BYTES)?;
@@ -70,6 +71,7 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedHandshake> {
                 || !input.deadline_at.missing()
                 || !input.nonce.missing()
                 || !input.mac.missing()
+                || !input.if_idle.missing()
             {
                 return Err(invalid());
             }
@@ -106,6 +108,7 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedHandshake> {
                     || !input.deadline_at.missing()
                     || !input.nonce.missing()
                     || !input.mac.missing()
+                    || !input.if_idle.missing()
                 {
                     return Err(invalid());
                 }
@@ -139,6 +142,10 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedHandshake> {
                     deadline_at: input.deadline_at.required()?,
                     nonce: input.nonce.required()?,
                     mac: input.mac.required()?.into_secret(),
+                    if_idle: match input.if_idle {
+                        Field::Missing => false,
+                        Field::Present(value) => value,
+                    },
                 },
             )))
         }

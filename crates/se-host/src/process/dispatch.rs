@@ -25,8 +25,21 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         })
     }
 
+    fn live_work(&self, close: bool) -> se_types::Result<Vec<crate::runtime::LiveWork>> {
+        LaunchCoordinator::live_work(self, close)
+    }
+
     fn schedule_ephemeral_expiry(&self, ttl: std::time::Duration) {
         self.arm_ephemeral_ttl(ttl);
+    }
+
+    fn external_seat_revoked<'a>(
+        &'a self,
+        project: &'a se_types::ProjectId,
+        agent: &'a se_types::AgentId,
+        deadline: &'a Deadline,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(self.stop_external_helpers(project, agent, deadline))
     }
 
     fn prepares_status(&self) -> bool {
@@ -66,12 +79,17 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         deadline: &Deadline,
     ) -> se_types::Result<()> {
         if matches!(output, AnyOutput::ProjectStatus(_)) {
-            if let AnyOutput::ProjectStatus(status) = &mut *output
-                && let Some(input) = status.value.repository_request.take()
-            {
+            let request = match &mut *output {
+                AnyOutput::ProjectStatus(status) => status.value.repository_request.take(),
+                _ => None,
+            };
+            if let Some(input) = &request {
                 self.observe_repository(output, input.fresh, input.watch_only, deadline)?;
             }
             self.observe_status(output, admission, deadline)?;
+            if let Some(input) = request.filter(|input| input.is_all()) {
+                self.observe_projects(output, input, admission, deadline)?;
+            }
         }
         Ok(())
     }
@@ -121,17 +139,10 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
     }
     fn decide_approval<'a>(
         &'a self,
-        project: Option<&'a se_types::ProjectId>,
-        chief_home: Option<&'a se_types::ProjectId>,
-        target: &'a str,
-        approve: bool,
-        reason: Option<&'a str>,
+        decision: crate::OwnerDecision<'a>,
         deadline: &'a Deadline,
     ) -> HostFuture<'a, se_core::ops::PendingApprovalView> {
-        Box::pin(async move {
-            self.resolve_pending_approval(project, chief_home, target, approve, reason, deadline)
-                .await
-        })
+        Box::pin(async move { self.resolve_pending_approval(&decision, deadline).await })
     }
 
     #[cfg(feature = "remote")]
@@ -351,6 +362,7 @@ impl LaunchCoordinator {
                 provider,
                 tool: view.tool,
                 summary: view.summary,
+                summary_complete: view.summary_complete,
                 home: self.options.home.clone(),
             };
             let stage = deadline.stage(std::time::Duration::from_secs(5))?;
@@ -416,13 +428,10 @@ impl LaunchCoordinator {
 
     pub(super) async fn resolve_pending_approval(
         &self,
-        project: Option<&se_types::ProjectId>,
-        chief_home: Option<&se_types::ProjectId>,
-        target: &str,
-        approve: bool,
-        reason: Option<&str>,
+        answer: &crate::OwnerDecision<'_>,
         deadline: &Deadline,
     ) -> Result<se_core::ops::PendingApprovalView> {
+        use crate::events::live::ApprovalOutcome;
         use std::sync::atomic::Ordering;
         struct InFlightGuard<'a> {
             registry: &'a crate::approvals::ApprovalRegistry,
@@ -430,9 +439,9 @@ impl LaunchCoordinator {
             committed: bool,
         }
         impl InFlightGuard<'_> {
-            fn commit(mut self) {
+            fn commit(mut self, outcome: ApprovalOutcome) {
                 self.committed = true;
-                self.registry.finish_decision(&self.id);
+                self.registry.finish_decision(&self.id, outcome);
             }
         }
         impl Drop for InFlightGuard<'_> {
@@ -442,7 +451,7 @@ impl LaunchCoordinator {
                 }
             }
         }
-        let chosen = self.approvals.begin_decision(project, chief_home, target)?;
+        let chosen = self.approvals.begin_decision(answer)?;
         let guard = InFlightGuard {
             registry: &self.approvals,
             id: chosen.approval_id.clone(),
@@ -463,7 +472,7 @@ impl LaunchCoordinator {
                 .cloned()
         };
         let Some(job) = job else {
-            guard.commit();
+            guard.commit(ApprovalOutcome::SessionEnded);
             return Err(se_types::SeError::invalid(
                 "approval session",
                 "a still-running session for this approval; the agent has already exited",
@@ -474,13 +483,23 @@ impl LaunchCoordinator {
             state.binding.clone()
         };
         let Some(binding) = binding else {
-            guard.commit();
+            guard.commit(ApprovalOutcome::SessionEnded);
             return Err(se_types::SeError::invalid(
                 "approval binding",
                 "an active provider binding for this session",
             ));
         };
-        let decision = if approve {
+        // A binding never reuses a request key, so a request found here is the one
+        // answered below or, if it settles in between, none is.
+        if !chosen.still_held(&binding.pending_approvals()?) {
+            guard.commit(ApprovalOutcome::Cancelled);
+            job.wake.event.notify_one();
+            return Err(se_types::SeError::invalid(
+                "approval",
+                "the exact request this approval showed; the harness withdrew or replaced it, and nothing was answered. Run `se approve` to see what waits now",
+            ));
+        }
+        let decision = if answer.approve {
             crate::harness::binding::ApprovalDecision::Approve
         } else {
             crate::harness::binding::ApprovalDecision::Deny
@@ -488,16 +507,27 @@ impl LaunchCoordinator {
         let stage = deadline.stage(std::time::Duration::from_secs(15))?;
         let cx = crate::CallContext::new(self.capability_admission.generation, stage.remaining()?);
         let result = binding
-            .resolve_approval(&chosen.harness_request_id, decision, reason, cx)
+            .resolve_approval(
+                &chosen.parked.harness_request_id,
+                crate::harness::binding::ApprovalAnswer {
+                    decision,
+                    option_id: answer.option_id,
+                    reason: answer.reason,
+                },
+                cx,
+            )
             .await;
         let still_pending = result.is_err()
-            && binding.pending_approvals().is_ok_and(|items| {
-                items
-                    .iter()
-                    .any(|p| p.harness_request_id == chosen.harness_request_id)
-            });
+            && binding
+                .pending_approvals()
+                .is_ok_and(|items| chosen.still_held(&items));
         if !still_pending {
-            guard.commit();
+            guard.commit(match (&result, answer.approve) {
+                (Ok(_), true) => ApprovalOutcome::Approved,
+                (Ok(_), false) => ApprovalOutcome::Denied,
+                // The request is gone and nothing confirms it was answered.
+                (Err(_), _) => ApprovalOutcome::Cancelled,
+            });
         }
         job.wake.event.notify_one();
         result?;

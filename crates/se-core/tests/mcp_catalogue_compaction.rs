@@ -127,6 +127,13 @@ fn every_exposed_argument_shape_survives_compaction() -> Check {
             .iter()
             .find(|op| op.metadata["mcp"]["name"] == tool.name)
             .ok_or("tool lacks full schema")?;
+        let mut input = op.input.clone();
+        for field in owner_only(tool.name) {
+            assert!(tool.input_schema["properties"].get(field).is_none());
+            let full = input["properties"].as_object_mut();
+            full.and_then(|properties| properties.remove(*field))
+                .ok_or("an Owner-only field left the full schema")?;
+        }
         let mut compact = tool.input_schema.clone();
         let properties = compact["properties"]
             .as_object_mut()
@@ -137,20 +144,28 @@ fn every_exposed_argument_shape_survives_compaction() -> Check {
             properties.remove(caller);
         }
         // Empty DTOs do not necessarily emit a properties map.
-        if properties.is_empty() && op.input.get("properties").is_none() {
+        if properties.is_empty() && input.get("properties").is_none() {
             compact
                 .as_object_mut()
                 .ok_or("tool root absent")?
                 .remove("properties");
         }
         assert_eq!(
-            shape(&op.input, &op.input, &mut BTreeSet::new())?,
+            shape(&input, &input, &mut BTreeSet::new())?,
             shape(&compact, &compact, &mut BTreeSet::new())?,
             "{}",
             tool.name
         );
     }
     Ok(())
+}
+
+/// Arguments only an Owner's own client may send, which no tool offers.
+fn owner_only(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "stateengine_status" => &["all", "cursor", "limit"],
+        _ => &[],
+    }
 }
 
 fn compact_required(schema: &Value, field: &str) -> bool {

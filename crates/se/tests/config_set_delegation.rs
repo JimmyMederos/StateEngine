@@ -234,6 +234,45 @@ fn owner_sets_reads_back_and_clears_delegation_policy() -> Check {
     Ok(())
 }
 
+/// Protects: a list nobody set and one the owner emptied read differently, and
+/// emptying it is a change exactly once; a named harness keeps its own name and
+/// never becomes an entry for every ACP harness.
+#[test]
+fn an_unset_list_an_empty_one_and_a_named_harness_stay_apart() -> Check {
+    let fixture = Fixture::new("config-set-delegation-unset")?;
+    fixture.init("")?;
+    for key in ["delegation.allow", "delegation.remote_allow"] {
+        let got = fixture.json(&["config", "get", key])?;
+        assert_eq!(got["value"]["state"], "absent", "{got}");
+        for changed in [true, false] {
+            let set = fixture.json(&["config", "set", key, "none"])?;
+            assert_eq!(
+                (&set["value"], &set["changed"]),
+                (&json!([]), &json!(changed))
+            );
+        }
+        let got = fixture.json(&["config", "get", key])?;
+        assert_eq!(got["value"], json!({"state": "present", "value": []}));
+    }
+    let set = fixture.json(&["config", "set", "delegation.allow", "opencode:default"])?;
+    assert_eq!(set["value"], json!(["opencode:default"]));
+    let entries = on_disk(&fixture)?.delegation.allow;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].harness.as_deref(), Some("opencode"));
+
+    let before = fs::read(fixture.config())?;
+    let (ok, stdout, stderr) = fixture.run(
+        &["config", "set", "delegation.allow", "made-up:default"],
+        None,
+    )?;
+    assert!(
+        !ok && format!("{stdout}{stderr}").contains("made-up"),
+        "{stdout}{stderr}"
+    );
+    assert_eq!(fs::read(fixture.config())?, before);
+    Ok(())
+}
+
 #[test]
 fn invalid_or_misdirected_delegation_values_refuse_without_writing() -> Check {
     let fixture = Fixture::new("config-set-delegation-refusals")?;

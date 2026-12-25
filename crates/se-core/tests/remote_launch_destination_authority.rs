@@ -100,6 +100,7 @@ fn remote_config() -> ConfigFile {
     .into_iter()
     .map(|profile| DelegationAllowEntry {
         provider: ConfigProvider::Claude,
+        harness: None,
         profile: profile.into(),
     })
     .collect();

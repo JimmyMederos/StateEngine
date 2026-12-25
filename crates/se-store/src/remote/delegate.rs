@@ -62,6 +62,7 @@ pub(crate) fn validate_create(
         created_by: Some(by),
         ephemeral:
             Some(EphemeralSpec {
+                idle_ttl: false,
                 one_shot: true,
                 ttl_seconds,
                 // No consent covers making a worktree for another machine.

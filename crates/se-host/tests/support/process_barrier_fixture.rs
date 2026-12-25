@@ -13,6 +13,7 @@ pub fn launch_configuration() -> ConfigFile {
         .into_iter()
         .map(|provider| DelegationAllowEntry {
             provider,
+            harness: None,
             profile: "default".into(),
         })
         .collect();
@@ -155,6 +156,9 @@ impl Harness {
                 detach: true,
                 override_live: false,
                 force_selection: None,
+                expected_harness: None,
+                expected_model: None,
+                expected_profile: None,
                 idempotency_key: se_types::IdempotencyKey::new(format!("launch-{}", serial()))?,
                 owner_agent: None,
                 owner_provider: None,

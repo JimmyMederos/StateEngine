@@ -2,9 +2,12 @@
 //! identities are supplied separately by the admitted caller.
 use super::inputs::{Validate, bounded, name};
 use schemars::JsonSchema;
-use se_config::config_policy::{ConfigFile, DelegationAllowEntry, Preset, Provider};
+use se_config::config_policy::{
+    ConfigFile, DelegationAllowEntry, Preset, Provider, harness::Driver,
+};
 use se_types::{AgentId, Cursor, Detail, IdempotencyKey, Result, SeError, details};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -23,10 +26,56 @@ pub struct AgentCreate {
     /// Owner-only option making this agent eligible for approved external seat leases.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
+    /// Owner-only: retire this external agent once it has sat idle, with no
+    /// live session, for `idle_ttl_seconds`. Requires `external`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
+    /// Idle seconds before a `temporary` agent is retired (1..=2592000, default 86400).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl_seconds: Option<u64>,
+    /// Owner-only: grant `agent.<ID>.can-create` in the same transaction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_create: bool,
     pub idempotency_key: IdempotencyKey,
 }
 fn provider_settings_empty(settings: &se_types::ProviderSettings) -> bool {
     settings.is_empty()
+}
+impl AgentCreate {
+    /// The idle lifetime of a temporary external agent, or `None` for a saved
+    /// one. Call it once the caller's own authority is settled.
+    pub(crate) fn idle_lifetime(&self) -> Result<Option<se_store::EphemeralSpec>> {
+        if !self.temporary {
+            return match self.idle_ttl_seconds {
+                None => Ok(None),
+                Some(_) => Err(SeError::invalid(
+                    "idle_ttl_seconds",
+                    "omitted unless temporary is true; only a temporary external agent expires",
+                )),
+            };
+        }
+        if !self.external {
+            return Err(SeError::invalid(
+                "temporary",
+                "external: true beside it (--external); start a managed temporary agent with delegate.start (`se delegate --task TEXT`) instead",
+            ));
+        }
+        let ttl_seconds = match self.idle_ttl_seconds {
+            None => se_store::DEFAULT_IDLE_TTL_SECONDS,
+            Some(seconds) => u32::try_from(seconds)
+                .ok()
+                .filter(|seconds| (1..=se_store::MAX_IDLE_TTL_SECONDS).contains(seconds))
+                .ok_or_else(|| {
+                    SeError::invalid("idle_ttl_seconds", "1..=2592000 seconds (30 days)")
+                })?,
+        };
+        Ok(Some(se_store::EphemeralSpec {
+            one_shot: false,
+            ttl_seconds,
+            idle_ttl: true,
+            worktree: None,
+        }))
+    }
 }
 impl Validate for AgentCreate {
     fn validate(&self) -> Result<()> {
@@ -192,6 +241,48 @@ pub struct HarnessListEntry {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_url: Option<String>,
+    #[serde(flatten)]
+    pub launch: HarnessLaunchView,
+    /// Whether a host on this operating system and build can launch it at all,
+    /// installed or not.
+    pub host_supported: bool,
+    /// Why not, and what to use instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+}
+
+/// The rest of a harness's launch descriptor. Environment variables are listed
+/// by name only; their values never leave the configuration file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HarnessLaunchView {
+    /// The protocol StateEngine speaks to it. Absent for built-in providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<Driver>,
+    /// Added to `arguments` when the agent has a saved model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_arguments: Vec<String>,
+    /// The variable that carries the saved model instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_environment: Option<String>,
+    /// Variables the harness may read from the owner's environment, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment_keys: Vec<String>,
+    /// What each named permission profile adds to the launch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub permissions: BTreeMap<String, HarnessPermissionView>,
+}
+
+/// A permission profile's own launch settings for one harness.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HarnessPermissionView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
+    /// Variables this profile sets, sorted. Their values are withheld.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment_keys: Vec<String>,
+    /// The native mode the harness must report back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -323,8 +414,8 @@ impl DelegationSetting {
 #[serde(deny_unknown_fields)]
 pub struct DelegationSet {
     pub setting: DelegationSetting,
-    /// Allowlists: comma-separated `PROVIDER` or `PROVIDER:PROFILE` entries,
-    /// or `none` (or empty) to clear. `max_preset`: locked, default, full or none.
+    /// Allowlists: comma-separated `NAME` or `NAME:PROFILE` entries,
+    /// or `none` (or empty) to allow nothing. `max_preset`: locked, default, full or none.
     pub value: String,
 }
 
@@ -336,14 +427,15 @@ impl Validate for DelegationSet {
 }
 
 /// One allowlist entry as typed: a provider or harness name whose profile
-/// `config.toml` resolves, or an explicit built-in provider and profile.
+/// `config.toml` resolves, or an explicit pair. A name that is not a built-in
+/// provider is a named ACP harness, which `config.toml` or the catalog must hold.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AllowSpec {
     Shorthand(String),
-    Explicit { provider: Provider, profile: String },
+    Explicit(DelegationAllowEntry),
 }
 
-/// The parsed change: a replacement list (empty clears it) or a ceiling.
+/// The parsed change: a replacement list (empty allows nothing) or a ceiling.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DelegationEdit {
     Allow(Vec<AllowSpec>),
@@ -375,7 +467,7 @@ impl DelegationSet {
     }
 }
 
-const ALLOW_FORM: &str = "comma-separated PROVIDER or PROVIDER:PROFILE entries (such as claude,codex:worker), or none to clear";
+const ALLOW_FORM: &str = "comma-separated NAME or NAME:PROFILE entries, where NAME is a provider or a named harness (such as claude,codex:worker,opencode:default), or none to allow nothing";
 
 fn allow_list(setting: DelegationSetting, value: &str) -> Result<Vec<AllowSpec>> {
     if value.is_empty() || value == "none" {
@@ -409,18 +501,16 @@ fn allow_item(setting: DelegationSetting, item: &str) -> Result<AllowSpec> {
     };
     match item.split_once(':') {
         None if token(item) && item != "none" => Ok(AllowSpec::Shorthand(item.to_owned())),
-        Some((provider, profile)) if token(provider) && token(profile) => {
-            let provider = Provider::from_id(provider).ok_or_else(|| {
-                usage(
-                    setting,
-                    item,
-                    "PROVIDER:PROFILE with a built-in provider (claude, codex or acp); name a harness alone, such as opencode",
-                )
-            })?;
-            Ok(AllowSpec::Explicit {
+        Some((name, profile)) if token(name) && token(profile) => {
+            let (provider, harness) = match Provider::from_id(name) {
+                Some(provider) => (provider, None),
+                None => (Provider::Acp, Some(name.to_owned())),
+            };
+            Ok(AllowSpec::Explicit(DelegationAllowEntry {
                 provider,
+                harness,
                 profile: profile.to_owned(),
-            })
+            }))
         }
         _ => Err(usage(setting, item, ALLOW_FORM)),
     }
@@ -436,23 +526,22 @@ fn usage(setting: DelegationSetting, got: &str, expected: &str) -> SeError {
     }))
 }
 
-/// The setting as a configuration resolves it: allowlist pairs as
-/// `PROVIDER:PROFILE` (the form `se config set` accepts), the ceiling by
-/// name, and null when no ceiling is set.
+/// The setting as a configuration resolves it: allowlist entries as
+/// `NAME:PROFILE` (the form `se config set` accepts), the ceiling by name,
+/// and null when `config.toml` does not set the key. An allowlist the Owner
+/// explicitly emptied is `[]`, never null.
 pub fn delegation_value(
     configuration: &ConfigFile,
     setting: DelegationSetting,
 ) -> serde_json::Value {
-    let pairs = |list: &[DelegationAllowEntry]| {
-        serde_json::Value::Array(
-            list.iter()
-                .map(|entry| format!("{}:{}", entry.provider.id(), entry.profile).into())
-                .collect(),
-        )
+    let pairs = |list: Option<&[DelegationAllowEntry]>| {
+        list.map_or(serde_json::Value::Null, |list| {
+            list.iter().map(ToString::to_string).collect()
+        })
     };
     match setting {
-        DelegationSetting::Allow => pairs(&configuration.delegation.allow),
-        DelegationSetting::RemoteAllow => pairs(&configuration.delegation.remote_allow),
+        DelegationSetting::Allow => pairs(configuration.delegation.allow_setting()),
+        DelegationSetting::RemoteAllow => pairs(configuration.delegation.remote_allow_setting()),
         DelegationSetting::MaxPreset => configuration
             .delegation
             .max_preset
@@ -490,11 +579,28 @@ mod delegation_tests {
             parsed,
             DelegationEdit::Allow(vec![
                 AllowSpec::Shorthand("claude".into()),
-                AllowSpec::Explicit {
+                AllowSpec::Explicit(DelegationAllowEntry {
                     provider: Provider::Codex,
+                    harness: None,
                     profile: "worker".into()
-                },
+                }),
                 AllowSpec::Shorthand("opencode".into()),
+            ])
+        );
+        // A harness entry keeps its own name; only `acp` speaks for them all.
+        assert_eq!(
+            set(DelegationSetting::Allow, "made-up:safe,acp:safe").edit()?,
+            DelegationEdit::Allow(vec![
+                AllowSpec::Explicit(DelegationAllowEntry {
+                    provider: Provider::Acp,
+                    harness: Some("made-up".into()),
+                    profile: "safe".into()
+                }),
+                AllowSpec::Explicit(DelegationAllowEntry {
+                    provider: Provider::Acp,
+                    harness: None,
+                    profile: "safe".into()
+                }),
             ])
         );
         for clear in ["none", "", "  "] {
@@ -507,7 +613,7 @@ mod delegation_tests {
     }
 
     #[test]
-    fn malformed_duplicate_and_unknown_provider_entries_refuse() {
+    fn malformed_and_duplicate_entries_refuse() {
         for bad in [
             "claude,,codex",
             "claude,",
@@ -515,9 +621,9 @@ mod delegation_tests {
             ":worker",
             "a:b:c",
             "claude worker",
-            "nope:worker",
             "claude,claude",
             "codex:worker, codex:worker",
+            "made-up:safe,made-up:safe",
             "claude,none",
         ] {
             assert!(

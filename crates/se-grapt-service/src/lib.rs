@@ -505,6 +505,16 @@ fn auxiliary_checkpoints(
         .collect()
 }
 
+/// Why no Grapt service can start on this operating system, or none when it
+/// can. Launch preflight and the harness list both answer from here.
+pub fn platform_refusal() -> Option<se_types::details::FeatureUnavailable> {
+    cfg!(windows).then(|| se_types::details::FeatureUnavailable {
+        subject: "headless Grapt services on Windows".into(),
+        reason: "private profile-directory protection is not yet qualified".into(),
+        next_step: "Run headless Grapt on Linux. On Windows, use a Claude or Codex agent; for a new project, run se init --provider codex after signing in to Codex.".into(),
+    })
+}
+
 impl<H: HostPort> Coordinator<'_, H> {
     pub async fn grapt_input_intent(
         &self,
@@ -535,14 +545,10 @@ impl<H: HostPort> Coordinator<'_, H> {
         plan: &se_core::ops::agent_launch::LaunchPlan,
         deadline: &Deadline,
     ) -> Result<se_harness::grapt_process::ImagePair> {
-        if cfg!(windows) {
-            return Err(se_types::SeError::new(se_types::Detail::FeatureUnavailable(
-                se_types::details::FeatureUnavailable {
-                    subject: "headless Grapt services on Windows".into(),
-                    reason: "private profile-directory protection is not yet qualified".into(),
-                    next_step: "Run headless Grapt on Linux. On Windows, use a Claude or Codex agent; for a new project, run se init --provider codex after signing in to Codex.".into(),
-                },
-            )));
+        if let Some(refusal) = platform_refusal() {
+            return Err(se_types::SeError::new(
+                se_types::Detail::FeatureUnavailable(refusal),
+            ));
         }
         if !plan.input.detach {
             return Err(se_harness::grapt_process::incompatible(

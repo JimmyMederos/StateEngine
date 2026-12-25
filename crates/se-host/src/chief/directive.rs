@@ -163,23 +163,24 @@ pub(super) async fn direct(
             // runs it as its Owner, re-checks the attachment and the captain
             // just before the offer, and writes no fact for the Chief of Staff.
             call.admission.actor = Actor::Human(context.owner.clone());
-            call.input = HostedInput::Operation(AnyOp::AgentWake(se_core::ops::AgentWake {
-                target_agent_id: Some(captain),
-                owner_agent: None,
-                directive: Some(attached),
-            }));
+            call.input =
+                HostedInput::Operation(Box::new(AnyOp::AgentWake(se_core::ops::AgentWake {
+                    target_agent_id: Some(captain),
+                    owner_agent: None,
+                    directive: Some(attached),
+                })));
         }
         (se_core::chief::ChiefDirectiveKind::Wake, None) => {
             return Err(SeError::invalid("chief.wake", "a resolved running captain"));
         }
         // The Owner writes as itself; the store re-checks this attachment.
         (se_core::chief::ChiefDirectiveKind::Send, _) => {
-            if let HostedInput::Operation(AnyOp::ChiefSend(input)) = &mut call.input {
+            if let Some(AnyOp::ChiefSend(input)) = call.input.as_op_mut() {
                 input.chief = Some(attached);
             }
         }
         (se_core::chief::ChiefDirectiveKind::Assign, _) => {
-            if let HostedInput::Operation(AnyOp::ChiefAssign(input)) = &mut call.input {
+            if let Some(AnyOp::ChiefAssign(input)) = call.input.as_op_mut() {
                 input.chief = Some(attached);
             }
         }
@@ -206,7 +207,7 @@ pub(super) async fn escalate(
             })
         })
         .await?;
-    let HostedInput::Operation(AnyOp::ChiefEscalate(input)) = &mut call.input else {
+    let Some(AnyOp::ChiefEscalate(input)) = call.input.as_op_mut() else {
         return Err(SeError::invalid("chief.escalate", "an escalation"));
     };
     input.chief = chief.clone();

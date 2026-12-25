@@ -21,6 +21,7 @@ mod grapt;
 mod integration;
 mod launch;
 pub(crate) mod launch_util;
+mod live_work;
 mod mail;
 mod monitor;
 mod native_record;
@@ -83,6 +84,10 @@ pub struct ProcessOptions {
     /// forced stop. `None` keeps the production default; an explicit value is
     /// capped by the stop budget at the staging site.
     pub stop_grace_ms: Option<u32>,
+    /// How long a dropped external seat may take to reconnect before the
+    /// temporary helpers below it stop. `None` keeps the production default;
+    /// independent judges shorten it at spawn.
+    pub parent_grace_ms: Option<u32>,
 }
 impl ProcessOptions {
     /// Section 30's default native custody budget, independent of stored sessions.
@@ -95,6 +100,10 @@ impl ProcessOptions {
     pub const DEFAULT_STOP_GRACE_MS: u32 = 5_000;
     /// Upper bound for an explicitly injected graceful-stop window.
     pub const MAX_STOP_GRACE_MS: u32 = 3_600_000;
+    /// Default reconnect grace of a dropped external seat with helpers.
+    pub const DEFAULT_PARENT_GRACE_MS: u32 = 60_000;
+    /// Upper bound for an explicitly injected reconnect grace.
+    pub const MAX_PARENT_GRACE_MS: u32 = 3_600_000;
 }
 pub struct ProcessConfiguration {
     pub home: PathBuf,
@@ -106,6 +115,7 @@ pub struct ProcessConfiguration {
     pub maximum_sessions: u32,
     pub restore_deadline_ms: u64,
     pub stop_grace_ms: Option<u32>,
+    pub parent_grace_ms: Option<u32>,
 }
 type AgentLaunchLocks = std::sync::Mutex<
     std::collections::BTreeMap<
@@ -140,6 +150,7 @@ pub struct LaunchCoordinator {
     jobs: supervisor::Jobs,
     activity: tokio::sync::watch::Sender<u32>,
     controls: requests::Controls,
+    operations: live_work::Operations,
     capture: crate::runtime::CaptureHandle,
     atlas: Arc<crate::atlas_runtime::read_port::AtlasOwnerPort>,
     proofs: PreparedRequestProofs,
@@ -178,8 +189,12 @@ impl LaunchCoordinator {
     }
     /// Count a job's lifecycle as over, once.
     fn settle(&self, job: &supervisor::Job) {
-        self.approvals
-            .prune_session(&job.target.0, &job.target.1, &job.session);
+        self.approvals.prune_session(
+            &job.target.0,
+            &job.target.1,
+            &job.session,
+            crate::events::live::ApprovalOutcome::SessionEnded,
+        );
         if !job.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
             self.dec_activity();
         }
@@ -194,6 +209,7 @@ impl LaunchCoordinator {
     ) -> Result<(Arc<Self>, Reconciliation)> {
         host_runtime.bind_loopback()?;
         let coordinator = Self::open(host_runtime, requested, deadline).await?;
+        coordinator.watch_external_seats()?;
         host_runtime.install_prepared_request_proofs(coordinator.prepared_request_proofs())?;
         host_runtime.install_custody(
             Arc::new(coordinator.clone()),
@@ -294,13 +310,16 @@ impl LaunchCoordinator {
             jobs: supervisor::Jobs::default(),
             activity: tokio::sync::watch::channel(0).0,
             controls: requests::Controls::default(),
+            operations: live_work::Operations::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             orphans: std::sync::Mutex::default(),
             ephemeral_ttl: Arc::new(ephemeral::TtlTimer::new()),
             delegate_create_lock: tokio::sync::Mutex::new(()),
             delegation_locks: std::sync::Mutex::default(),
             agent_launch_locks: std::sync::Mutex::default(),
-            approvals: Arc::new(crate::approvals::ApprovalRegistry::default()),
+            approvals: Arc::new(crate::approvals::ApprovalRegistry::new(Arc::clone(
+                &context.live,
+            ))),
         }))
     }
 
@@ -384,6 +403,7 @@ impl LaunchCoordinator {
             maximum_sessions: requested.maximum_sessions,
             restore_deadline_ms: requested.restore_deadline_ms,
             stop_grace_ms: requested.stop_grace_ms,
+            parent_grace_ms: requested.parent_grace_ms,
         })
     }
     /// Open the native process arena and read the live runtime identity.

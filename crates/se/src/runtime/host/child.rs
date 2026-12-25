@@ -420,7 +420,14 @@ fn process_options(helper_executable: NativePath) -> Result<se_host::ProcessOpti
         linux_delegation: se_proc::LinuxDelegation::CurrentScope,
         maximum_sessions: se_host::ProcessOptions::DEFAULT_MAXIMUM_SESSIONS,
         restore_deadline_ms: provider_restore_deadline_ms()?,
-        stop_grace_ms: stop_grace_ms()?,
+        stop_grace_ms: short_window(
+            PROVIDER_STOP_GRACE_ENV,
+            se_host::ProcessOptions::MAX_STOP_GRACE_MS,
+        )?,
+        parent_grace_ms: short_window(
+            EXTERNAL_PARENT_GRACE_ENV,
+            se_host::ProcessOptions::MAX_PARENT_GRACE_MS,
+        )?,
     })
 }
 /// Drops the standalone runtime after serving. Windows records how long the
@@ -487,18 +494,14 @@ fn provider_restore_deadline_ms() -> Result<u64> {
         se_host::ProcessOptions::MAX_RESTORE_DEADLINE_MS,
     )
 }
-/// The independent judges spawn the host with a shortened provider
-/// graceful-stop window. An invalid explicit value fails startup, so a
+/// The independent judges spawn the host with a shortened graceful-stop or
+/// reconnect window. An invalid explicit value fails startup, so a
 /// misconfigured judge cannot pass silently on the production timing.
-fn stop_grace_ms() -> Result<Option<u32>> {
-    let Some(raw) = std::env::var_os(PROVIDER_STOP_GRACE_ENV) else {
+fn short_window(name: &str, maximum: u32) -> Result<Option<u32>> {
+    let Some(raw) = std::env::var_os(name) else {
         return Ok(None);
     };
-    let value = explicit_millis(
-        PROVIDER_STOP_GRACE_ENV,
-        &raw,
-        u64::from(se_host::ProcessOptions::MAX_STOP_GRACE_MS),
-    )?;
+    let value = explicit_millis(name, &raw, u64::from(maximum))?;
     // explicit_millis is bounded by the maximum, which fits a u32.
     Ok(Some(value as u32))
 }

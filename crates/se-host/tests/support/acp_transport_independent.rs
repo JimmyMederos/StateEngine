@@ -249,7 +249,7 @@ async fn fragments_and_peer_requests_preserve_identity_and_stream_order() -> Che
     let event = f.next().await?;
     assert_eq!(event.sequence, 1);
     assert!(
-        matches!(event.message, Message::Response { id: observed, method:"initialize", outcome:Ok(ref value) } if observed == id && value["text"] == "λ")
+        matches!(event.message, Message::Response { id: observed, method:"initialize", outcome:Ok(ref value), .. } if observed == id && value["text"] == "λ")
     );
     f.frame(json!({"jsonrpc":"2.0","id":"peer-string","method":"session/request_permission","params":{"sessionId":"synthetic"}}))?;
     let event = f.next().await?;
@@ -462,7 +462,7 @@ async fn a_complete_reply_before_bad_stdout_is_retained_at_the_read_boundary() -
     let reply = f.events.try_recv().ok();
     f.stop().await?;
     assert!(
-        matches!(reply.map(|r|r.message), Some(Message::Response { id:seen, method:"session/prompt", outcome:Ok(_)} ) if seen == id),
+        matches!(reply.map(|r|r.message), Some(Message::Response { id:seen, method:"session/prompt", outcome:Ok(_), .. } ) if seen == id),
         "a later malformed line discarded the already complete original reply from the same native read"
     );
     Ok(())

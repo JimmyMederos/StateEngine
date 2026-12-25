@@ -84,3 +84,69 @@ pub(crate) fn publish_bytes(
     }
     Ok(())
 }
+
+pub(crate) type ObservedConfig = (
+    std::path::PathBuf,
+    Option<se_proc::OwnedFile>,
+    ConfigFile,
+    Option<Vec<u8>>,
+);
+
+pub(crate) fn open_observed_config(
+    state_dir: &Path,
+    live: &super::live::LiveConfig,
+    label: &str,
+) -> Result<ObservedConfig> {
+    let path = live
+        .file()?
+        .unwrap_or_else(|| state_dir.join("config.toml"));
+    let mut pin =
+        se_proc::OwnedFile::open(&path).map_err(|e| scope::unreadable(label, &e.to_string()))?;
+    let (observed, prior) = load_observed_config(&mut pin)?;
+    Ok((path, pin, observed, prior))
+}
+
+pub(crate) fn reload_live(
+    live: &super::live::LiveConfig,
+    custody: Option<&dyn crate::runtime::CustodyExecutor>,
+    config: ConfigFile,
+    published: Option<(std::path::PathBuf, &[u8])>,
+) -> Result<()> {
+    if let Some(custody) = custody {
+        custody.reload_configuration(config.clone())?;
+    }
+    match published {
+        Some((path, bytes)) => live.replace_published(config, path, bytes),
+        None => live.replace(config),
+    }
+}
+
+pub(crate) async fn run_live_config<T, F>(
+    context: &crate::runtime::ExecutionContext,
+    deadline: &crate::client::lease::Deadline,
+    work: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(
+            &Path,
+            &super::live::LiveConfig,
+            Option<&dyn crate::runtime::CustodyExecutor>,
+        ) -> Result<T>
+        + Send
+        + 'static,
+{
+    let (state_dir, live, custody) = (
+        context.state_directory.clone(),
+        context.live_config.clone(),
+        context.custody.get().cloned(),
+    );
+    context
+        .blocking
+        .run(
+            crate::runtime::BlockingClass::Foreground,
+            deadline,
+            move || work(&state_dir, &live, custody.as_deref()),
+        )
+        .await
+}

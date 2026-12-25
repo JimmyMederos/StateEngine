@@ -9,6 +9,7 @@ pub(crate) mod event;
 mod materialized_text_review;
 pub(crate) mod process;
 mod published_turn;
+pub(crate) use published_turn::usage as published_usage;
 pub(crate) mod session;
 // Closed wave-1 metadata codec; text lives only in its typed payload column.
 use crate::{error::*, identity::*, *};

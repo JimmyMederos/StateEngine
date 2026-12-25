@@ -17,7 +17,7 @@ use auth::{is_open_auth_failure, open_auth_remedy, select_env_auth_method};
 mod capture;
 pub use crate::driver_session::DriverSession;
 use crate::driver_session::attach_replay;
-pub use capture::Item;
+pub use capture::{AUTONOMOUS_CONT_PREFIX, AUTONOMOUS_PREFIX, Item, strip_autonomous_prefix};
 mod environment;
 mod mail;
 
@@ -54,6 +54,8 @@ impl Binding {
             "cancelling"
         } else if observed.active_input.is_some() {
             "working"
+        } else if let Some(pe) = observed.last_prompt_error.as_ref() {
+            pe.category.as_str()
         } else {
             "idle"
         };
@@ -72,6 +74,17 @@ impl Binding {
             .map(|cat| se_core::ops::AcpStderrWarning {
                 category: cat.activity_label().into(),
                 summary: format!("{} — {}", cat.summary(), cat.next_step("ACP")),
+            })
+            .or_else(|| {
+                observed
+                    .failure
+                    .is_none()
+                    .then_some(observed.last_prompt_error.as_ref())
+                    .flatten()
+                    .map(|pe| se_core::ops::AcpStderrWarning {
+                        category: pe.category.clone(),
+                        summary: pe.diagnostic_summary(),
+                    })
             });
         Ok(se_core::ops::AcpRuntimeView {
             activity: activity.into(),
@@ -612,6 +625,7 @@ impl AdapterBinding for Arc<Binding> {
             }
         };
         let completed = !observed.completed.is_empty();
+        let autonomous_pending = capture && observed.autonomous_pending;
         let active_pending = capture && self.has_unflushed_active(&observed);
         let failure_pending =
             capture && observed.failure.is_some() && !self.failure_reported.load(Ordering::Acquire);
@@ -623,12 +637,23 @@ impl AdapterBinding for Arc<Binding> {
                     && observed.permissions.is_empty(),
             ),
             mail_pending: completed,
-            capture_pending: (completed && capture) || active_pending || failure_pending,
+            capture_pending: (completed && capture)
+                || active_pending
+                || autonomous_pending
+                || failure_pending,
             ..Default::default()
         };
         if !capture {
-            for request in &observed.completed {
-                if let Err(error) = self.session.discard_after_capture_opt_out(*request) {
+            let mut to_discard = observed.completed;
+            if observed.autonomous_pending {
+                match self.session.flush_autonomous() {
+                    Ok(Some(id)) => to_discard.push(id),
+                    Ok(None) => {}
+                    Err(error) => result.failure = Some(error.body),
+                }
+            }
+            for request in to_discard {
+                if let Err(error) = self.session.discard_after_capture_opt_out(request) {
                     result.failure = Some(error.body);
                     break;
                 }
@@ -665,13 +690,12 @@ impl AdapterBinding for Arc<Binding> {
     fn resolve_approval<'a>(
         &'a self,
         harness_request_id: &'a str,
-        decision: crate::harness::binding::ApprovalDecision,
-        reason: Option<&'a str>,
+        answer: crate::harness::binding::ApprovalAnswer<'a>,
         cx: CallContext,
     ) -> HostFuture<'a, ()> {
         Box::pin(async move {
             self.session
-                .resolve_approval(harness_request_id, decision, reason, cx)
+                .resolve_approval(harness_request_id, answer, cx)
                 .await
         })
     }

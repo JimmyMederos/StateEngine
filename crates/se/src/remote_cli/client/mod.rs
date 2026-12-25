@@ -80,7 +80,7 @@ fn send_status<T: Serialize>(
             },
         )?;
     } else {
-        writeln!(out, "{description}; no durable receipt yet")?;
+        writeln!(out, "{description}; waiting for durable receipt...")?;
     }
     out.flush()
 }

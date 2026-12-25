@@ -9,7 +9,13 @@ pub(super) async fn watch(
     call: HostedCall,
     deadline: &Deadline,
 ) -> Result<ExecutedCall> {
-    let HostedInput::Operation(AnyOp::ClientWatch(input)) = call.input else {
+    let HostedInput::Operation(op) = call.input else {
+        return Err(SeError::invalid(
+            "local client",
+            "the closed local watch request",
+        ));
+    };
+    let AnyOp::ClientWatch(input) = *op else {
         return Err(SeError::invalid(
             "local client",
             "the closed local watch request",

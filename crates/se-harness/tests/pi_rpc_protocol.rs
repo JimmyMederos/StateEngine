@@ -70,7 +70,11 @@ async fn pi_rpc_open_transcript_path_workspace_approval_and_finish_input() -> Ch
     )?;
     wait_until_cond(|| Ok(!session.pending_approvals()?.is_empty())).await?;
     let pending = session.pending_approvals()?;
-    assert!(pending[0].summary.contains("outside-pi-proto.txt"));
+    assert!(pending[0].summary.text.contains("outside-pi-proto.txt"));
+    assert_eq!(
+        pending[0].summary.request.prioritized_targets,
+        [outside.display().to_string()]
+    );
 
     // Expired call bound (completed_bytes = 0) preserves pending approval for retry.
     let zero_cx = CallContext::new(Generation::new(1)?, Duration::ZERO);
@@ -153,6 +157,7 @@ async fn pi_rpc_at_prefix_tilde_file_url_and_cancel_audit() -> Check {
     assert!(
         session.pending_approvals()?[0]
             .summary
+            .text
             .contains("/etc/passwd")
     );
 

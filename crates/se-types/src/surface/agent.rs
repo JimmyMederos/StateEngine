@@ -26,6 +26,10 @@ pub struct AgentReceiptValue {
     pub provider: Provider,
     pub model: Option<String>,
     pub profile: String,
+    /// Set for a temporary external agent: how many idle seconds, with no
+    /// live session, pass before StateEngine retires it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl_seconds: Option<u32>,
 }
 /// This receipt family cannot claim it launched a process.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]

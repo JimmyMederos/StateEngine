@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct AgentStop {
     pub target_agent_id: Option<AgentId>,
+    /// Refuse the stop with `state-conflict` unless this exact session is the target's session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_id: Option<SessionId>,
     pub idempotency_key: IdempotencyKey,
     #[serde(skip)]
     #[schemars(skip)]
@@ -32,11 +35,14 @@ impl Validate for AgentStop {
             bounded("agent selector", value, 512, false)?;
         }
         if self.all
-            && (self.release || self.owner_agent.is_some() || self.target_agent_id.is_some())
+            && (self.release
+                || self.owner_agent.is_some()
+                || self.target_agent_id.is_some()
+                || self.expected_session_id.is_some())
         {
             return Err(SeError::invalid(
                 "stop selection",
-                "one target, or --all without --release",
+                "one target, or --all without --release or --expected-session",
             ));
         }
         Ok(())
@@ -82,6 +88,9 @@ pub struct StopWitness {
     pub observed_at: Option<String>,
     pub detail: Option<String>,
 }
+/// Opens every note in `StopWitness::detail` about temporary agents that a
+/// stopped agent had started, at any depth.
+pub const DESCENDANTS_NOTE: &str = "temporary agents it started ";
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AgentStopResult {
     pub target: StopTarget,
@@ -94,6 +103,10 @@ pub struct AgentStopResult {
     pub ownership_release: Option<OwnershipRelease>,
     pub remaining: Vec<ProcessView>,
     pub enumeration: String,
+    /// Temporary agents this one started, at any depth, that were told to stop
+    /// with it and still run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_descendants: Vec<se_types::Named<se_types::AgentId>>,
     pub capture: StopCapture,
     pub resume: StopResume,
 }
@@ -113,6 +126,9 @@ pub struct StopResult {
     pub ownership_release: Option<OwnershipRelease>,
     pub remaining: Option<Vec<ProcessView>>,
     pub enumeration: Option<String>,
+    /// As on each agent's own result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_descendants: Vec<se_types::Named<se_types::AgentId>>,
     pub capture: Option<StopCapture>,
     pub resume: Option<StopResume>,
     pub stops: Option<Vec<AgentStopResult>>,

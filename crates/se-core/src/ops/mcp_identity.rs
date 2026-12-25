@@ -79,7 +79,23 @@ pub fn fields(tool: &str) -> Result<&'static [FieldRole]> {
     MCP_IDENTITY_ARGUMENT_ROLES.iter().find_map(|(name, fields)| (*name == tool).then_some(*fields))
         .ok_or_else(|| SeError::invalid("MCP_IDENTITY_ARGUMENT_ROLES", &format!("an explicit caller/target field table for {tool}; no identity semantics are inferred")))
 }
+/// Inputs only the Owner may send. No tool caller is the Owner, so their
+/// schemas leave them out; the operation itself still refuses them.
+const OWNER_ONLY_FIELDS: &[(&str, &[&str])] =
+    &[("stateengine_status", &["all", "cursor", "limit"])];
+fn hide_owner_fields(tool: &str, schema: &mut serde_json::Value) {
+    let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for (_, fields) in OWNER_ONLY_FIELDS.iter().filter(|(name, _)| *name == tool) {
+        properties.retain(|name, _| !fields.contains(&name.as_str()));
+    }
+}
 pub(super) fn describe(tool: &str, schema: &mut serde_json::Value) -> Result<()> {
+    hide_owner_fields(tool, schema);
     // Empty operation DTOs omit properties entirely; caller assertions still
     // need ordinary optional properties in their public MCP object schema.
     if schema.get("properties").is_none() {

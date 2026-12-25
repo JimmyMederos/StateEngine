@@ -196,9 +196,12 @@ fn principal_process<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Value
             let mut facts = json!({"principal":principal,"kind":kind,"owner":owner,"created_by":created_by,"name":name,"role":role,"expected":expected});
             if let Some(mut ephemeral) = ephemeral.clone() {
                 // Beside the policy, not in it: a version from before worktrees
-                // still reads the agent and leaves its worktree alone.
+                // or idle lifetimes still reads the agent.
                 if let Some(worktree) = ephemeral.worktree.take() {
                     facts["ephemeral_worktree"] = json!(worktree);
+                }
+                if std::mem::take(&mut ephemeral.idle_ttl) {
+                    facts["ephemeral_idle"] = json!(true);
                 }
                 facts["ephemeral"] = json!(ephemeral);
             }

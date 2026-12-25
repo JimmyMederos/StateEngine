@@ -1777,6 +1777,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "regex",
  "reqwest",
  "se-config",
  "se-core",

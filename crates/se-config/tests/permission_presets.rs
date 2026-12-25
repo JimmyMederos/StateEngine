@@ -23,6 +23,7 @@ fn delegation_and_network_need_the_owner_and_bypass_keeps_the_terminal() -> Chec
         ("agent.main.model", ConfigKeyAuthority::AnyCaller),
         ("agent.main.reasoning_effort", ConfigKeyAuthority::AnyCaller),
         ("agent.main.can-create", ConfigKeyAuthority::Owner),
+        ("agent.main.external", ConfigKeyAuthority::Owner),
         ("delegation.allow", ConfigKeyAuthority::Owner),
         ("delegation.remote_allow", ConfigKeyAuthority::Owner),
         ("delegation.max_preset", ConfigKeyAuthority::Owner),
@@ -180,19 +181,21 @@ fn max_preset_and_stricter_delegation_allowlist() -> Check {
     // Stricter profiles are admitted under a broader allowlisted entry; wider ones refuse.
     config.delegation.allow = vec![se_config::config_policy::DelegationAllowEntry {
         provider: Provider::Codex,
+        harness: None,
         profile: "full".into(),
     }];
-    assert!(config.is_delegation_allowed(Provider::Codex, "full", false));
-    assert!(config.is_delegation_allowed(Provider::Codex, "default", false));
-    assert!(config.is_delegation_allowed(Provider::Codex, "locked", false));
-    assert!(!config.is_delegation_allowed(Provider::Claude, "locked", false));
+    assert!(config.is_delegation_allowed(Provider::Codex, None, "full", false));
+    assert!(config.is_delegation_allowed(Provider::Codex, None, "default", false));
+    assert!(config.is_delegation_allowed(Provider::Codex, None, "locked", false));
+    assert!(!config.is_delegation_allowed(Provider::Claude, None, "locked", false));
     config.delegation.allow = vec![se_config::config_policy::DelegationAllowEntry {
         provider: Provider::Codex,
+        harness: None,
         profile: "default".into(),
     }];
-    assert!(config.is_delegation_allowed(Provider::Codex, "default", false));
-    assert!(config.is_delegation_allowed(Provider::Codex, "locked", false));
-    assert!(!config.is_delegation_allowed(Provider::Codex, "full", false));
+    assert!(config.is_delegation_allowed(Provider::Codex, None, "default", false));
+    assert!(config.is_delegation_allowed(Provider::Codex, None, "locked", false));
+    assert!(!config.is_delegation_allowed(Provider::Codex, None, "full", false));
     // Custom ACP profile names must be listed explicitly rather than matching non-exact presets.
     config.profiles.insert(
         "custom-acp".into(),
@@ -204,11 +207,12 @@ fn max_preset_and_stricter_delegation_allowlist() -> Check {
     );
     config.delegation.allow = vec![se_config::config_policy::DelegationAllowEntry {
         provider: Provider::Acp,
+        harness: None,
         profile: "full".into(),
     }];
-    assert!(config.is_delegation_allowed(Provider::Acp, "default", false));
-    assert!(config.is_delegation_allowed(Provider::Acp, "locked", false));
-    assert!(!config.is_delegation_allowed(Provider::Acp, "custom-acp", false));
+    assert!(config.is_delegation_allowed(Provider::Acp, None, "default", false));
+    assert!(config.is_delegation_allowed(Provider::Acp, None, "locked", false));
+    assert!(!config.is_delegation_allowed(Provider::Acp, None, "custom-acp", false));
     // Custom non-exact profiles on non-ACP providers must also be listed explicitly.
     config.profiles.insert(
         "net-ws".into(),
@@ -221,9 +225,10 @@ fn max_preset_and_stricter_delegation_allowlist() -> Check {
     );
     config.delegation.allow = vec![se_config::config_policy::DelegationAllowEntry {
         provider: Provider::Codex,
+        harness: None,
         profile: "full".into(),
     }];
-    assert!(!config.is_delegation_allowed(Provider::Codex, "net-ws", false));
+    assert!(!config.is_delegation_allowed(Provider::Codex, None, "net-ws", false));
     Ok(())
 }
 

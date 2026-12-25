@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::{sync::watch, task::JoinSet};
 mod fence;
+mod idle_stop;
 mod supervisor;
 type Idle = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 use supervisor::Supervisor;
@@ -334,8 +335,7 @@ async fn connection_loop(
         if let Ok(RoutedCall::Deferred { admitted, .. }) = &call
             && admitted.selections.as_ref().is_some_and(|s| s.mail_follow)
         {
-            let HostedInput::Operation(se_core::ops::AnyOp::MessageList(input)) = &admitted.input
-            else {
+            let Some(se_core::ops::AnyOp::MessageList(input)) = admitted.input.as_op() else {
                 return Err(SeError::invalid("mail follow", "message list input"));
             };
             let input = input.clone();
@@ -386,7 +386,7 @@ fn ends_with_its_caller(call: &RoutedCall) -> bool {
         call,
         RoutedCall::Deferred { admitted, .. }
             if super::long_read::is_long(&admitted.input)
-                || matches!(&admitted.input, HostedInput::Operation(se_core::ops::AnyOp::RemoteWatch(_)))
+                || matches!(admitted.input.as_op(), Some(se_core::ops::AnyOp::RemoteWatch(_)))
     )
 }
 
@@ -394,7 +394,7 @@ fn is_message_wait(call: &RoutedCall) -> bool {
     matches!(
         call,
         RoutedCall::Deferred { admitted, .. }
-            if matches!(&admitted.input, HostedInput::Operation(se_core::ops::AnyOp::MessageWait(_)))
+            if matches!(admitted.input.as_op(), Some(se_core::ops::AnyOp::MessageWait(_)))
     )
 }
 
@@ -405,10 +405,8 @@ async fn serve_message_wait(
     shutdown: &mut watch::Receiver<Option<Deadline>>,
 ) -> Result<Option<Result<ExecutedCall>>> {
     let wait_secs = match &call {
-        RoutedCall::Deferred { admitted, .. } => match &admitted.input {
-            HostedInput::Operation(se_core::ops::AnyOp::MessageWait(input)) => {
-                input.bounded_timeout_seconds()
-            }
+        RoutedCall::Deferred { admitted, .. } => match admitted.input.as_op() {
+            Some(se_core::ops::AnyOp::MessageWait(input)) => input.bounded_timeout_seconds(),
             _ => se_core::ops::DEFAULT_MESSAGE_WAIT_SECONDS,
         },
         _ => se_core::ops::DEFAULT_MESSAGE_WAIT_SECONDS,

@@ -14,6 +14,14 @@ fn text(value: &StoredText) -> Result<Value> {
     let hash: String = se_types::hex_lower(&Sha256::digest(value.as_bytes()));
     Ok(json!({"text":value,"bytes":value.len(),"sha256":hash,"complete":true}))
 }
+/// The managed or external session that made this fact, which the store
+/// recorded with the event; the Owner's own commands have none.
+fn created_in(event: &StoredEvent, mut body: Value) -> Value {
+    if let Some(session) = &event.header.session {
+        body["creator_session_id"] = json!(session);
+    }
+    body
+}
 /// Published prose is one JSON document; after forget only its absence remains.
 fn published_prose(body: Option<&StoredText>) -> Result<Value> {
     Ok(match body {
@@ -71,8 +79,8 @@ pub(super) fn public<R: Snapshot>(
         AssignmentTransitioned { assignment, action, captain, floor_event, .. } => ("assignment.transitioned", json!({"assignment":assignment,"action":action,"captain":captain.as_ref().map(|actor| crate::ops::captain::actor_ref(read, actor)).transpose()?,"floor_event":floor_event,"revision":event.revision.value})),
         ProjectCaptainChanged { captain, .. } => ("project.captain_changed", json!({"captain": captain.as_ref().map(|actor| crate::ops::captain::actor_ref(read, actor)).transpose()?, "revision": event.revision.value})),
         ChannelRecorded{change}=>("channel.recorded",json!({"change":change})),
-        MessageSent { message, recipient, kind, body, refs, reply_to, quiet } => ("message.sent", json!({"message_id":message,"to":receipt::actor_ref(read,recipient)?,"kind":kind,"body":text(body)?,"refs":refs,"reply_to":reply_to,"quiet":quiet})),
-        WorkMessageSent {message,work,kind,body,refs,reply_to,quiet}=>("message.work_sent",json!({"message_id":message,"to":receipt::floor_ref(),"work":work,"kind":kind,"body":text(body)?,"refs":refs,"reply_to":reply_to,"quiet":quiet})),
+        MessageSent { message, recipient, kind, body, refs, reply_to, quiet } => ("message.sent", created_in(event, json!({"message_id":message,"to":receipt::actor_ref(read,recipient)?,"kind":kind,"body":text(body)?,"refs":refs,"reply_to":reply_to,"quiet":quiet}))),
+        WorkMessageSent {message,work,kind,body,refs,reply_to,quiet}=>("message.work_sent",created_in(event,json!({"message_id":message,"to":receipt::floor_ref(),"work":work,"kind":kind,"body":text(body)?,"refs":refs,"reply_to":reply_to,"quiet":quiet}))),
         MessageRead{message,recipient}=>("message.read",json!({"message_id":message,"recipient":receipt::actor_ref(read,recipient)?})),
         MessageDismissed{message,recipient}=>("message.dismissed",json!({"message_id":message,"recipient":receipt::actor_ref(read,recipient)?})),
         MessageDelivered{message,recipient,evidence}=>("message.delivered",json!({"message_id":message,"recipient":receipt::actor_ref(read,recipient)?,"evidence":evidence})),
@@ -84,7 +92,7 @@ pub(super) fn public<R: Snapshot>(
             if let Some(ephemeral) = ephemeral {
                 body["ephemeral"] = json!(ephemeral);
             }
-            ("principal.registered", body)
+            ("principal.registered", created_in(event, body))
         }
         PrincipalRenamed { principal, name, .. } => ("principal.renamed", json!({"principal":receipt::actor_ref(read,principal)?,"name":name})),
         AgentRetired { agent, reason, final_session } => ("agent.retired", json!({"agent":receipt::named_agent(read,agent)?,"reason":reason,"final_session":final_session})),

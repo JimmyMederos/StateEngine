@@ -4,6 +4,7 @@ pub(super) struct Plan<'a> {
     pub input: &'a ProjectInit,
     pub repository: &'a repository::Repository,
     pub configuration: &'a se_config::config_policy::ConfigFile,
+    pub human_only: bool,
 }
 pub(super) fn finish(
     cx: &Bootstrap,
@@ -13,11 +14,7 @@ pub(super) fn finish(
     lease: &DirectLease,
     mut changed: Vec<String>,
 ) -> Result<AnyOutput> {
-    let Plan {
-        input,
-        repository,
-        configuration,
-    } = plan;
+    let (input, repository, configuration) = (plan.input, plan.repository, plan.configuration);
     let inventory = owner::inventory(store, &lease.files)?;
     let human = setup_owner(inventory.owners.as_slice())?;
     let mut admission = Admission {
@@ -72,8 +69,7 @@ pub(super) fn finish(
         configuration,
     )?;
     let (agent, agent_created) = setup_initial_agent(
-        input,
-        configuration,
+        &plan,
         config_changed,
         store,
         lease,
@@ -320,16 +316,21 @@ fn warn_other_agent_profiles(
 }
 
 fn setup_initial_agent(
-    input: &ProjectInit,
-    configuration: &se_config::config_policy::ConfigFile,
+    plan: &Plan<'_>,
     config_changed: bool,
     store: &mut SqliteDirect,
     lease: &DirectLease,
     admission: &Admission,
     changed: &mut Vec<String>,
 ) -> Result<(AgentRow, bool)> {
-    let (agent, agent_created, profile_updated) =
-        agent_setup::initial_agent(input, store, lease, admission, configuration)?;
+    let (agent, agent_created, profile_updated) = agent_setup::initial_agent(
+        plan.input,
+        store,
+        lease,
+        admission,
+        plan.configuration,
+        plan.human_only,
+    )?;
     if agent_created {
         changed.push("created the initial saved agent".into());
     }

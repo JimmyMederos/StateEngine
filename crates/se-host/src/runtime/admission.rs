@@ -416,7 +416,7 @@ impl AdmissionContext {
             let allow_stale = matches!(operation, ops::AnyOp::RuntimeDown(_));
             Ok(HostedCall {
                 remote_credential,
-                input: HostedInput::Operation(operation),
+                input: HostedInput::Operation(Box::new(operation)),
                 kernel: self.kernel_with_reload(facts, allow_stale)?,
                 admission,
                 terminal,
@@ -450,7 +450,7 @@ impl AdmissionContext {
                 .transpose()?;
             Ok(HostedCall {
                 remote_credential,
-                input: HostedInput::Operation(operation),
+                input: HostedInput::Operation(Box::new(operation)),
                 kernel: self.kernel(facts)?,
                 admission,
                 terminal: HumanTerminal::Refused {

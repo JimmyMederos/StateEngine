@@ -879,6 +879,7 @@ fn spawn_mail_wait(
                     request: IpcRequest::External(Box::new(ExternalRequest::MailWait {
                         project: None,
                         agent: None,
+                        session_id: None,
                         after,
                         timeout_ms: Some(timeout_ms),
                     })),

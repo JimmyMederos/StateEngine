@@ -9,6 +9,7 @@ use crate::{
         continuity::handoff::{HandoffExport, export as export_handoff},
         inputs::Validate,
         process_commit, receipt,
+        tenure::Tenure,
     },
     scope,
     store_error::store_error,
@@ -33,10 +34,10 @@ pub fn plan_start<R: Snapshot>(
     input.validate()?;
     configuration.validate()?;
     admitted(cx)?;
-    // A saved caller still needs its own grant; a temporary caller's whole
-    // creator chain is checked with its tree below.
+    // A caller that roots its own tree needs its own grant; a temporary
+    // helper's whole creator chain is checked with its tree below.
     if let Actor::Agent(creator) = cx.admission.actor.clone()
-        && principal_is_ephemeral(cx, &creator)? != Some(true)
+        && Tenure::read(&creator, cx)? != Some(Tenure::Helper)
     {
         require_create_grant("delegate.start", &creator, cx)?;
     }
@@ -85,13 +86,15 @@ impl AllowScope {
         self,
         configuration: &ConfigFile,
         provider: se_config::config_policy::Provider,
+        harness: Option<&str>,
         profile: &str,
     ) -> Result<()> {
-        match self {
-            Self::Owner => Ok(()),
-            Self::Agent => configuration.require_delegation_allowed(provider, profile, false),
-            Self::Remote => configuration.require_delegation_allowed(provider, profile, true),
-        }
+        let remote = match self {
+            Self::Owner => return Ok(()),
+            Self::Agent => false,
+            Self::Remote => true,
+        };
+        configuration.require_delegation_allowed(provider, harness, profile, remote)
     }
 }
 
@@ -190,6 +193,7 @@ pub(crate) fn plan_worker<R: Snapshot>(
         ephemeral: EphemeralSpec {
             one_shot: true,
             ttl_seconds: launch.ttl_seconds,
+            idle_ttl: false,
             worktree: launch.worktree,
         },
         worktree: input.worktree,
@@ -250,6 +254,7 @@ fn new_launch(
                 allow_scope.check(
                     &preview,
                     se_config::config_policy::Provider::Acp,
+                    Some(harness),
                     &named_profile,
                 )?;
             }
@@ -267,7 +272,12 @@ fn new_launch(
         input.profile.as_deref(),
         "delegate.start",
     )?;
-    allow_scope.check(configuration, provider, &named_profile)?;
+    allow_scope.check(
+        configuration,
+        provider,
+        binding.harness.as_deref(),
+        &named_profile,
+    )?;
     if input.worktree {
         require_worktree_profile(configuration, &named_profile)?;
     }
@@ -521,38 +531,14 @@ fn over_cap(active: u32, cap: u32, actor: &Actor) -> SeError {
     }))
 }
 
-/// `Some(true)` if ephemeral, `Some(false)` if saved, `None` if absent/unreadable.
-pub(crate) fn principal_is_ephemeral<R: Snapshot>(
-    cx: &mut Cx<'_, R>,
-    agent: &AgentId,
-) -> Result<Option<bool>> {
-    match cx
-        .read
-        .principal(Actor::Agent(agent.clone()))
-        .map_err(|e| store_error(&e))?
-    {
-        Read::Present { value } => {
-            let original = value.original.as_deref().unwrap_or(&value.current);
-            Ok(Some(matches!(
-                original.body,
-                EventBody::PrincipalRegistered {
-                    ephemeral: Some(_),
-                    ..
-                }
-            )))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// An agent caller is a saved agent holding its create grant: `agent.create`
-/// and remote delegation never take a temporary caller, which may only start
-/// nested helpers through `delegate.start`.
+/// An agent caller is a saved or temporary external agent holding its create
+/// grant: `agent.create` and remote delegation never take a temporary helper,
+/// which may only start nested helpers through `delegate.start`.
 pub(crate) fn require_delegate_authority<R: Snapshot>(op: &str, cx: &mut Cx<'_, R>) -> Result<()> {
     let Actor::Agent(creator) = cx.admission.actor.clone() else {
         return Ok(());
     };
-    if principal_is_ephemeral(cx, &creator)? == Some(true) {
+    if Tenure::read(&creator, cx)? == Some(Tenure::Helper) {
         return Err(SeError::new(Detail::StateConflict(
             details::StateConflict {
                 subject: op.into(),

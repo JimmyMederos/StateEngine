@@ -103,7 +103,9 @@ fn retained_call(
         hook: None,
         admitted: Box::new(HostedCall {
             remote_credential: None,
-            input: HostedInput::Operation(se_core::ops::AnyOp::WorkingStateGet(Default::default())),
+            input: HostedInput::Operation(Box::new(se_core::ops::AnyOp::WorkingStateGet(
+                Default::default(),
+            ))),
             kernel: se_core::dispatch::Kernel::new(se_core::dispatch::CallFacts {
                 event: fixture::event()?,
                 message: fixture::message()?,

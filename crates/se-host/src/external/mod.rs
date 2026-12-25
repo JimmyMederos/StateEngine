@@ -21,7 +21,7 @@ pub(crate) mod wait;
 
 #[cfg(feature = "listener")]
 pub(crate) use registry::{
-    ActiveLease, ClaimApprovalDelivery, ExternalRegistry, PendingClaimHandle,
+    ActiveLease, ClaimApprovalDelivery, ExternalRegistry, PendingClaimHandle, SeatWatch,
 };
 
 /// The reason recorded when a seat ends because its host is shutting down.
@@ -104,6 +104,8 @@ pub enum ExternalRequest {
     MailWait {
         project: Option<ProjectId>,
         agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
         after: Option<String>,
         timeout_ms: Option<u64>,
     },
@@ -112,19 +114,31 @@ pub enum ExternalRequest {
     SessionActivity {
         project: Option<ProjectId>,
         agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
         state: ActivityState,
     },
     /// Owner lists live pending tool-approval requests across running agents.
     ToolApprovalList { project: Option<ProjectId> },
     /// Owner approves or denies a pending tool-approval request by `apr_...` ID
-    /// or unambiguous agent name/ID.
+    /// or, unless `exact_id` is set, unambiguous agent name/ID.
     ToolApprovalDecide {
         project: Option<ProjectId>,
         target: String,
         approve: bool,
         reason: Option<String>,
+        /// Left off the wire when false, which hosts that predate it require.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact_id: bool,
+        /// The `id` of one of the request's `options` to answer with. Left off
+        /// the wire when absent, for hosts that predate it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
     },
 }
+
+/// An option ID as listed: 512 bytes, each perhaps written as an escape.
+const MAX_OPTION_ID_BYTES: usize = 4096;
 
 /// Turn state an external seat's runner reports for its agent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -132,6 +146,15 @@ pub enum ExternalRequest {
 pub enum ActivityState {
     Busy,
     Idle,
+}
+#[cfg(feature = "listener")]
+impl ActivityState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Idle => "idle",
+        }
+    }
 }
 
 impl ExternalRequest {
@@ -162,7 +185,16 @@ impl ExternalRequest {
             }
             Self::SessionActivity { agent, .. } => validate_seat_selector(agent.as_deref()),
             Self::ToolApprovalList { .. } => Ok(()),
-            Self::ToolApprovalDecide { target, reason, .. } => {
+            Self::ToolApprovalDecide {
+                target,
+                reason,
+                exact_id,
+                option_id,
+                ..
+            } => {
+                if *exact_id && !is_exact_approval_id(target) {
+                    return Err(not_an_exact_approval_id());
+                }
                 if target.is_empty() || target.len() > 128 || target.chars().any(char::is_control) {
                     return Err(SeError::invalid(
                         "approval target",
@@ -175,6 +207,16 @@ impl ExternalRequest {
                     return Err(SeError::invalid(
                         "approval reason",
                         "at most 512 bytes without control characters",
+                    ));
+                }
+                if let Some(option) = option_id
+                    && (option.is_empty()
+                        || option.len() > MAX_OPTION_ID_BYTES
+                        || option.chars().any(char::is_control))
+                {
+                    return Err(SeError::invalid(
+                        "approval option",
+                        "the `id` of one of the request's `options`, exactly as listed",
                     ));
                 }
                 Ok(())
@@ -224,6 +266,24 @@ fn validate_seat_selector(agent: Option<&str>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Whether `target` has the one form an approval ID takes: `apr_` and 16
+/// lowercase hexadecimal digits.
+pub fn is_exact_approval_id(target: &str) -> bool {
+    target.strip_prefix("apr_").is_some_and(|digits| {
+        digits.len() == 16
+            && digits
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+pub(crate) fn not_an_exact_approval_id() -> SeError {
+    SeError::invalid(
+        "approval ID",
+        "an exact approval ID (`apr_` and 16 lowercase hex digits), because `exact_id` is set",
+    )
 }
 
 pub fn validate_claim_id(claim_id: &str) -> Result<()> {
@@ -355,7 +415,14 @@ pub struct ExternalSessionActivityOutput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolApprovalListOutput {
+    /// Oldest first.
     pub approvals: Vec<se_core::ops::PendingApprovalView>,
+    /// Listed approvals whose `request` did not fit in this reply.
+    #[serde(default)]
+    pub omitted_requests: u64,
+    /// Newer approvals left out of this reply altogether.
+    #[serde(default)]
+    pub omitted_approvals: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

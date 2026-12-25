@@ -5,7 +5,7 @@ use se_harness::{
     CallContext, HostFuture, ProviderIo, ProviderIoPlatform, ProviderStream, ProviderTransport,
     SessionIdentity, StreamRead, StreamWrite,
     acp::{Connection, PermissionPolicy, Session, WorkspaceAccess},
-    harness::binding::ApprovalDecision,
+    harness::binding::{ApprovalAnswer, ApprovalDecision},
 };
 use se_types::{Generation, Result};
 use serde_json::{Value, json};
@@ -277,13 +277,18 @@ async fn assert_parked_and_denied(
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
     if let Some(needle) = expect_summary {
-        assert!(pending[0].summary.contains(needle), "{:?}", pending[0]);
+        assert!(pending[0].summary.text.contains(needle), "{:?}", pending[0]);
+        let flagged = &pending[0].summary.request.prioritized_targets;
+        assert!(!flagged.is_empty(), "{:?}", pending[0]);
     }
     f.session
         .resolve_approval(
             &pending[0].harness_request_id,
-            ApprovalDecision::Deny,
-            None,
+            ApprovalAnswer {
+                decision: ApprovalDecision::Deny,
+                option_id: None,
+                reason: None,
+            },
             cx()?,
         )
         .await?;
@@ -805,12 +810,15 @@ async fn assert_parked_exact_summary_and_denied(
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
-    assert_eq!(pending[0].summary, expected, "approval id={id}");
+    assert_eq!(pending[0].summary.text, expected, "approval id={id}");
     f.session
         .resolve_approval(
             &pending[0].harness_request_id,
-            ApprovalDecision::Deny,
-            None,
+            ApprovalAnswer {
+                decision: ApprovalDecision::Deny,
+                option_id: None,
+                reason: None,
+            },
             cx()?,
         )
         .await?;

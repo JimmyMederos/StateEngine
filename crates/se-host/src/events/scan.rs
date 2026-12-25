@@ -9,7 +9,9 @@
 use super::{
     EventPushFrame,
     admit::{AdmittedSubscribe, SubscribePrincipal},
-    cursor, project,
+    changes,
+    cursor::{self, Position},
+    project,
 };
 use crate::runtime::{HostedRouter, admission::AdmissionContext};
 use se_core::store_error::store_error;
@@ -25,16 +27,35 @@ const SCAN_BYTES: u32 = 2 * 1024 * 1024;
 const SCAN_DEADLINE_SECS: u64 = 5;
 const PROJECT_PAGE_LIMIT: u32 = 256;
 const MAX_PROJECT_PAGES: usize = 64;
+/// What a frame weighs besides its event ID and payload, estimated.
+const CURSOR_BYTES: usize = 192;
+const FRAME_BYTES: usize = 128;
 
 pub(crate) struct ScanOutcome {
     pub(crate) frames: Vec<EventPushFrame>,
-    pub(crate) next_seq: u64,
-    pub(crate) safe_cursor: String,
+    pub(crate) next: Position,
     pub(crate) has_more: bool,
 }
 
-struct ProjectScan {
-    items: Vec<(u64, usize, EventPushFrame)>,
+/// One frame with the stored event it came from and its estimated size.
+struct Found {
+    seq: u64,
+    bytes: usize,
+    frame: EventPushFrame,
+}
+
+impl Found {
+    fn new(seq: u64, frame: EventPushFrame) -> Self {
+        let bytes = CURSOR_BYTES
+            + frame.event_id.as_str().len()
+            + frame.payload.to_string().len()
+            + FRAME_BYTES;
+        Self { seq, bytes, frame }
+    }
+}
+
+struct SourceScan {
+    items: Vec<Found>,
     truncated_at: Option<u64>,
     saw_newer: bool,
 }
@@ -44,17 +65,26 @@ struct ScanWindow<'a> {
     sub: &'a AdmittedSubscribe,
     kinds: &'a [EventKind],
     since: Option<&'a StorePosition>,
-    info: &'a StoreInfo,
+}
+
+/// Where a stream starts, and what every later cursor of it is bound to.
+pub(crate) struct StreamStart {
+    pub(crate) info: StoreInfo,
+    pub(crate) position: Position,
+    pub(crate) cursor: String,
+    /// The caller's cursor names live changes this host no longer has.
+    pub(crate) live_expired: bool,
 }
 
 pub(crate) async fn resolve_start_cursor(
     router: &HostedRouter,
     sub: &AdmittedSubscribe,
-) -> Result<(u64, String)> {
+) -> Result<StreamStart> {
     router.check_open()?;
     let context = router.context.clone();
     let reader = Arc::clone(&router.execution.reader);
     let after = sub.after_cursor.clone();
+    let live_head = sub.wants_live().then(|| router.execution.live.head());
     let deadline = crate::runtime::serve::options(Duration::from_secs(SCAN_DEADLINE_SECS))?;
     router
         .execution
@@ -65,14 +95,23 @@ pub(crate) async fn resolve_start_cursor(
                 context.check_generation(&phase)?;
                 let info = reader.info().map_err(|e| store_error(&e))?;
                 let head_seq = info.head.as_ref().map_or(0, StorePosition::sequence);
-                let start_seq = match after.as_deref() {
-                    Some(raw) => cursor::decode_and_verify(raw, &info)?,
-                    None => head_seq,
+                let resume = after
+                    .as_deref()
+                    .map(|raw| cursor::decode_and_verify(raw, &info, context.generation))
+                    .transpose()?;
+                let position = Position {
+                    seq: resume.map_or(head_seq, |resume| resume.position.seq),
+                    live: live_head
+                        .map(|head| resume.and_then(|r| r.position.live).unwrap_or(head)),
                 };
-                // Initialize heartbeat at start_seq (caller's input cursor on replay,
-                // or head_seq on fresh tail) so heartbeats never advance ahead of coverage.
-                let initial_cursor = cursor::encode(&info, context.generation, start_seq)?;
-                Ok((start_seq, initial_cursor))
+                // Initialize heartbeat at the start (caller's input cursor on replay,
+                // or the head on fresh tail) so heartbeats never advance ahead of coverage.
+                Ok(StreamStart {
+                    cursor: cursor::encode(&info, context.generation, position)?,
+                    position,
+                    live_expired: live_head.is_some() && resume.is_some_and(|r| r.live_expired),
+                    info,
+                })
             })();
             crate::runtime::executor::close_read(res, phase.close())
         })
@@ -127,7 +166,7 @@ pub(crate) async fn verify_live_authority(
 pub(crate) async fn scan_events(
     router: &HostedRouter,
     sub: Arc<AdmittedSubscribe>,
-    after_seq: u64,
+    after: Position,
     max_items: usize,
 ) -> Result<ScanOutcome> {
     router.check_open()?;
@@ -137,7 +176,7 @@ pub(crate) async fn scan_events(
         .execution
         .blocking
         .run_owned(&deadline, move || {
-            scan_events_blocking(&context, &sub, after_seq, max_items)
+            scan_events_blocking(&context, &sub, after, max_items)
         })
         .await
 }
@@ -145,30 +184,29 @@ pub(crate) async fn scan_events(
 fn scan_events_blocking(
     context: &AdmissionContext,
     sub: &AdmittedSubscribe,
-    after_seq: u64,
+    after: Position,
     max_items: usize,
 ) -> Result<ScanOutcome> {
     let phase = context.reads.read_phase().map_err(|e| store_error(&e))?;
     if let Err(err) = verify_scan_phase(context, &sub.principal, &phase) {
         return crate::runtime::executor::close_read(Err(err), phase.close());
     }
-    let (info, projects) = resolve_pinned_inventory(context, phase, sub)?;
+    let kinds = project::event_kinds(sub.kinds());
+    let (info, projects) = resolve_pinned_inventory(context, phase, sub, !kinds.is_empty())?;
+    let at = |seq| Position { seq, ..after };
 
     let upper_seq = info.head.as_ref().map_or(0, StorePosition::sequence);
-    let upper_cursor = cursor::encode(&info, context.generation, upper_seq)?;
-    if upper_seq <= after_seq {
+    if upper_seq <= after.seq {
         return Ok(ScanOutcome {
             frames: Vec::new(),
-            next_seq: upper_seq,
-            safe_cursor: upper_cursor,
+            next: at(upper_seq),
             has_more: false,
         });
     }
 
-    let kinds = project::event_kinds_for_filter(sub.filter.as_deref());
-    let since = (after_seq > 0)
+    let since = (after.seq > 0)
         .then(|| {
-            StorePosition::new_internal(info.id.clone(), info.incarnation, after_seq)
+            StorePosition::new_internal(info.id.clone(), info.incarnation, after.seq)
                 .map_err(|e| store_error(&e))
         })
         .transpose()?;
@@ -177,62 +215,193 @@ fn scan_events_blocking(
         sub,
         kinds: &kinds,
         since: since.as_ref(),
-        info: &info,
     };
 
-    let max_items = max_items.max(1);
-    let max_bytes = SCAN_BYTES as usize;
-    let mut collected: Vec<(u64, usize, EventPushFrame)> = Vec::new();
-    let mut collected_bytes: usize = 0;
-    let mut effective_upper_seq = upper_seq;
-    let mut min_truncated_seq: Option<u64> = None;
-    let mut saw_newer = false;
-
+    let mut collected = Collected::new(upper_seq, max_items);
     for proj in &projects {
-        let scan = read_project_events(&window, proj, effective_upper_seq)?;
-        saw_newer |= scan.saw_newer;
-        if let Some(limit_seq) = scan.truncated_at {
-            effective_upper_seq = effective_upper_seq.min(limit_seq);
-            min_truncated_seq = Some(min_truncated_seq.map_or(limit_seq, |cur| cur.min(limit_seq)));
+        collected.add(read_project_events(&window, proj, collected.upper_seq)?);
+    }
+    let change_kinds = changes::event_kinds(sub.kinds());
+    if !change_kinds.is_empty() {
+        collected.add(read_changes(
+            &window,
+            &change_kinds,
+            after.seq,
+            collected.upper_seq,
+        )?);
+    }
+
+    let (found, next_seq, has_more) = collected.finish();
+    let frames = with_cursors(found, |seq| {
+        cursor::encode(&info, context.generation, at(seq))
+    })?;
+    Ok(ScanOutcome {
+        frames,
+        next: at(next_seq),
+        has_more,
+    })
+}
+
+/// Set each frame's cursor. Frames of one stored event share its position, so
+/// all but the last point just before it: a reader that stops between them
+/// receives that event again rather than never.
+fn with_cursors(
+    found: Vec<Found>,
+    encode: impl Fn(u64) -> Result<String>,
+) -> Result<Vec<EventPushFrame>> {
+    let mut rest = found.into_iter().peekable();
+    let mut frames = Vec::with_capacity(rest.len());
+    while let Some(Found { seq, mut frame, .. }) = rest.next() {
+        let shared = rest.peek().is_some_and(|next| next.seq == seq);
+        frame.cursor = encode(if shared { seq.saturating_sub(1) } else { seq })?;
+        frames.push(frame);
+    }
+    Ok(frames)
+}
+
+/// Frames from every source up to one shared position. A source that could not
+/// read that far lowers it for all of them.
+struct Collected {
+    items: Vec<Found>,
+    bytes: usize,
+    max_items: usize,
+    upper_seq: u64,
+    truncated: bool,
+    saw_newer: bool,
+}
+
+impl Collected {
+    fn new(upper_seq: u64, max_items: usize) -> Self {
+        Self {
+            items: Vec::new(),
+            bytes: 0,
+            max_items: max_items.max(1),
+            upper_seq,
+            truncated: false,
+            saw_newer: false,
         }
-        for (seq, bytes, frame) in scan.items {
-            if seq <= effective_upper_seq {
-                collected_bytes = collected_bytes.saturating_add(bytes);
-                collected.push((seq, bytes, frame));
+    }
+
+    fn add(&mut self, scan: SourceScan) {
+        self.saw_newer |= scan.saw_newer;
+        if let Some(limit) = scan.truncated_at {
+            self.lower(limit);
+        }
+        self.items.extend(scan.items);
+        self.items.retain(|found| found.seq <= self.upper_seq);
+        self.items.sort_by_key(|found| found.seq);
+        self.bytes = self.items.iter().map(|found| found.bytes).sum();
+        self.prune();
+    }
+
+    fn lower(&mut self, limit: u64) {
+        self.upper_seq = self.upper_seq.min(limit);
+        self.truncated = true;
+    }
+
+    /// Drop whole events from the end until the batch fits. The oldest event
+    /// always stays, with every frame it has.
+    fn prune(&mut self) {
+        let Some(first) = self.items.first().map(|found| found.seq) else {
+            return;
+        };
+        while self.items.len() > self.max_items || self.bytes > SCAN_BYTES as usize {
+            let Some(last) = self.items.last().map(|found| found.seq) else {
+                return;
+            };
+            if last == first {
+                return;
+            }
+            while let Some(found) = self.items.pop_if(|found| found.seq == last) {
+                self.bytes = self.bytes.saturating_sub(found.bytes);
+            }
+            if let Some(frontier) = self.items.last().map(|found| found.seq) {
+                self.lower(frontier);
             }
         }
-        if collected.len() > max_items
-            || collected_bytes > max_bytes
-            || effective_upper_seq < upper_seq
-        {
-            prune_collected_budget(
-                &mut collected,
-                &mut collected_bytes,
-                max_items,
-                max_bytes,
-                &mut effective_upper_seq,
-                &mut min_truncated_seq,
-            );
-        }
     }
 
-    collected.sort_by_key(|(seq, _, _)| *seq);
-    if let Some(frontier) = min_truncated_seq {
-        collected.retain(|(seq, _, _)| *seq <= frontier);
-        let safe_cursor = cursor::encode(&info, context.generation, frontier)?;
-        return Ok(ScanOutcome {
-            frames: collected.into_iter().map(|(_, _, f)| f).collect(),
-            next_seq: frontier,
-            safe_cursor,
-            has_more: true,
-        });
+    /// The frames, how far they reach, and whether another scan has more.
+    fn finish(self) -> (Vec<Found>, u64, bool) {
+        (self.items, self.upper_seq, self.truncated || self.saw_newer)
     }
-    Ok(ScanOutcome {
-        frames: collected.into_iter().map(|(_, _, f)| f).collect(),
-        next_seq: upper_seq,
-        safe_cursor: upper_cursor,
-        has_more: saw_newer,
+}
+
+/// Project and agent changes, read as the Owner from the whole home and then
+/// held to what this subscriber selected or may see.
+fn read_changes(
+    window: &ScanWindow<'_>,
+    kinds: &[EventKind],
+    after_seq: u64,
+    upper_seq: u64,
+) -> Result<SourceScan> {
+    let context = window.context;
+    let owner = ReadScope {
+        admission: Admission {
+            scope: Scope::Registry,
+            actor: Actor::Human(context.owner.clone()),
+            session: None,
+            generation: context.generation.get(),
+        },
+        visibility: Visibility::Owner,
+    };
+    let mut snap = context
+        .reads
+        .read_phase()
+        .and_then(|phase| phase.into_snapshot(owner))
+        .map_err(|e| store_error(&e))?;
+    let read = snap
+        .changes(se_store::ChangesQuery {
+            project: window.sub.project_filter.as_ref(),
+            kinds,
+            after: after_seq,
+            through: upper_seq,
+            limit: SCAN_LIMIT,
+            timeout: Duration::from_secs(SCAN_DEADLINE_SECS),
+        })
+        .map_err(|e| store_error(&e));
+    let read = crate::runtime::executor::close_read(read, snap.close())?;
+    let session = session_scope(&window.sub.principal);
+    let subjects = changes::Subjects {
+        project: window.sub.project_filter.as_ref(),
+        agent: window.sub.agent_filter.as_ref(),
+        session: session.as_ref(),
+    };
+    let truncated_at = read
+        .more
+        .then(|| read.items.last())
+        .flatten()
+        .map(|change| change.event.position.sequence());
+    let items = read
+        .items
+        .iter()
+        .filter_map(|change| {
+            let frame = changes::frame(change, &subjects)?;
+            Some(Found::new(change.event.position.sequence(), frame))
+        })
+        .collect();
+    Ok(SourceScan {
+        items,
+        truncated_at,
+        saw_newer: false,
     })
+}
+
+/// The exact session a subscriber is held to; the Owner is held to none.
+fn session_scope(principal: &SubscribePrincipal) -> Option<project::SessionScope<'_>> {
+    match principal {
+        SubscribePrincipal::Owner { .. } => None,
+        SubscribePrincipal::Session {
+            agent,
+            session,
+            credential,
+            ..
+        } => Some(project::SessionScope {
+            agent,
+            session,
+            credential: *credential,
+        }),
+    }
 }
 
 fn verify_scan_phase(
@@ -263,37 +432,15 @@ fn verify_scan_phase(
     Ok(())
 }
 
-fn prune_collected_budget(
-    collected: &mut Vec<(u64, usize, EventPushFrame)>,
-    collected_bytes: &mut usize,
-    max_items: usize,
-    max_bytes: usize,
-    effective_upper_seq: &mut u64,
-    min_truncated_seq: &mut Option<u64>,
-) {
-    collected.sort_by_key(|(seq, _, _)| *seq);
-    collected.retain(|(seq, _, _)| *seq <= *effective_upper_seq);
-    *collected_bytes = collected.iter().map(|(_, b, _)| *b).sum();
-    let mut trimmed = false;
-    while collected.len() > max_items || (collected.len() > 1 && *collected_bytes > max_bytes) {
-        if let Some((_, b, _)) = collected.pop() {
-            *collected_bytes = collected_bytes.saturating_sub(b);
-            trimmed = true;
-        }
-    }
-    if trimmed && let Some((frontier, _, _)) = collected.last() {
-        *effective_upper_seq = (*effective_upper_seq).min(*frontier);
-        *min_truncated_seq = Some(min_truncated_seq.map_or(*frontier, |cur| cur.min(*frontier)));
-    }
-}
-
 /// Capture `StoreInfo` (the common upper watermark) and the scoped project list
 /// from the SAME pinned SQLite snapshot so newly registered projects or commits
-/// can never fall behind `upper_seq` while missing from the inventory.
+/// can never fall behind `upper_seq` while missing from the inventory. The list
+/// is empty unless `needs_projects`: some kinds are not read by project.
 fn resolve_pinned_inventory(
     context: &AdmissionContext,
     phase: se_store::ReadPhase,
     sub: &AdmittedSubscribe,
+    needs_projects: bool,
 ) -> Result<(StoreInfo, Vec<ProjectId>)> {
     let scope = match (&sub.principal, sub.project_filter.as_ref()) {
         (SubscribePrincipal::Owner { human }, Some(project)) => ReadScope {
@@ -335,6 +482,7 @@ fn resolve_pinned_inventory(
     let mut snap = phase.into_snapshot(scope).map_err(|e| store_error(&e))?;
     let info = snap.info();
     let list = match (&sub.principal, sub.project_filter.as_ref()) {
+        _ if !needs_projects => Ok(Vec::new()),
         (_, Some(project)) => Ok(vec![project.clone()]),
         (SubscribePrincipal::Session { project, .. }, None) => Ok(vec![project.clone()]),
         (SubscribePrincipal::Owner { .. }, None) => enumerate_all_projects(&mut snap),
@@ -379,46 +527,32 @@ fn read_project_events(
     window: &ScanWindow<'_>,
     project_id: &ProjectId,
     upper_seq: u64,
-) -> Result<ProjectScan> {
+) -> Result<SourceScan> {
     let p_phase = window
         .context
         .reads
         .read_phase()
         .map_err(|e| store_error(&e))?;
-    let (read_scope, session_scope) = match &window.sub.principal {
-        SubscribePrincipal::Owner { human } => (
-            ReadScope {
-                admission: Admission {
-                    scope: Scope::Project(project_id.clone()),
-                    actor: Actor::Human(human.clone()),
-                    session: None,
-                    generation: window.context.generation.get(),
-                },
-                visibility: Visibility::Owner,
+    let session_scope = session_scope(&window.sub.principal);
+    let read_scope = match &window.sub.principal {
+        SubscribePrincipal::Owner { human } => ReadScope {
+            admission: Admission {
+                scope: Scope::Project(project_id.clone()),
+                actor: Actor::Human(human.clone()),
+                session: None,
+                generation: window.context.generation.get(),
             },
-            None,
-        ),
-        SubscribePrincipal::Session {
-            agent,
-            session,
-            credential,
-            ..
-        } => (
-            ReadScope {
-                admission: Admission {
-                    scope: Scope::Project(project_id.clone()),
-                    actor: Actor::Agent(agent.clone()),
-                    session: Some(session.clone()),
-                    generation: window.context.generation.get(),
-                },
-                visibility: Visibility::SelfOnly(agent.clone()),
+            visibility: Visibility::Owner,
+        },
+        SubscribePrincipal::Session { agent, session, .. } => ReadScope {
+            admission: Admission {
+                scope: Scope::Project(project_id.clone()),
+                actor: Actor::Agent(agent.clone()),
+                session: Some(session.clone()),
+                generation: window.context.generation.get(),
             },
-            Some(project::SessionScope {
-                agent,
-                session,
-                credential: *credential,
-            }),
-        ),
+            visibility: Visibility::SelfOnly(agent.clone()),
+        },
     };
     let mut snap = p_phase
         .into_snapshot(read_scope)
@@ -450,26 +584,90 @@ fn read_project_events(
             break;
         }
         last_seq = Some(seq);
-        if let Some(frame) = project::project_event(
-            event,
-            window.info,
-            window.context.generation,
-            window.sub.filter.as_deref(),
-            session_scope.as_ref(),
-        )? {
-            let est_bytes = frame.cursor.len()
-                + frame.event_id.as_str().len()
-                + frame.payload.to_string().len()
-                + 128;
-            out.push((seq, est_bytes, frame));
+        if let Some(frame) =
+            project::project_event(event, window.sub.kinds(), session_scope.as_ref())
+        {
+            out.push(Found::new(seq, frame));
         }
     }
     let truncated_at = (!saw_newer && page.next().is_some())
         .then_some(last_seq)
         .flatten();
-    Ok(ProjectScan {
+    Ok(SourceScan {
         items: out,
         truncated_at,
         saw_newer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventStreamKind;
+
+    fn found(seq: u64, kind: EventStreamKind) -> Result<Found> {
+        let frame = EventPushFrame {
+            cursor: String::new(),
+            event_id: se_types::EventId::from_parts(1_700_000_000_000 + seq, [1; 10])?,
+            kind,
+            occurred_at_us: 1,
+            payload: serde_json::json!({}),
+        };
+        Ok(Found::new(seq, frame))
+    }
+
+    fn source(items: Vec<Found>, truncated_at: Option<u64>) -> SourceScan {
+        SourceScan {
+            items,
+            truncated_at,
+            saw_newer: false,
+        }
+    }
+
+    /// Protects: a full batch ends between stored events, never inside one, and
+    /// a cursor kept from inside one brings that event again.
+    #[test]
+    fn frames_of_one_event_are_never_split() -> Result<()> {
+        use EventStreamKind::{AgentChanged, AgentState};
+        let mut batch = Collected::new(9, 2);
+        batch.add(source(
+            vec![found(3, AgentState)?, found(5, AgentState)?],
+            None,
+        ));
+        batch.add(source(
+            vec![found(3, AgentChanged)?, found(5, AgentChanged)?],
+            None,
+        ));
+        let (items, next, has_more) = batch.finish();
+        assert_eq!((next, has_more), (3, true));
+        let frames = with_cursors(items, |seq| Ok(seq.to_string()))?;
+        let read: Vec<_> = frames.iter().map(|f| (f.cursor.as_str(), f.kind)).collect();
+        assert_eq!(read, [("2", AgentState), ("3", AgentChanged)]);
+
+        // Even a batch of one takes the whole oldest event, so it always moves.
+        let mut batch = Collected::new(9, 1);
+        batch.add(source(
+            vec![found(3, AgentState)?, found(3, AgentChanged)?],
+            None,
+        ));
+        let (items, next, has_more) = batch.finish();
+        assert_eq!((items.len(), next, has_more), (2, 9, false));
+        Ok(())
+    }
+
+    /// Protects: no source reports past what another could not read yet.
+    #[test]
+    fn a_source_cut_short_holds_back_the_others() -> Result<()> {
+        use EventStreamKind::{AgentChanged, AgentState};
+        let mut batch = Collected::new(9, 10);
+        batch.add(source(
+            vec![found(2, AgentState)?, found(8, AgentState)?],
+            None,
+        ));
+        batch.add(source(vec![found(4, AgentChanged)?], Some(4)));
+        let (items, next, has_more) = batch.finish();
+        let seqs: Vec<_> = items.iter().map(|found| found.seq).collect();
+        assert_eq!((seqs, next, has_more), (vec![2, 4], 4, true));
+        Ok(())
+    }
 }

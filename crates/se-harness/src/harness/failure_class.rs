@@ -5,7 +5,7 @@ use serde_json::Value;
 
 const MAX_SCAN_BYTES: usize = 2048;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum FailureCategory {
     UsageLimit,
     Authentication,
@@ -14,6 +14,7 @@ pub enum FailureCategory {
     MissingBinary,
     ServiceUnavailable,
     ProtocolError,
+    #[default]
     General,
 }
 
@@ -359,7 +360,13 @@ pub fn classify_rpc_error(
         {
             return cat;
         }
-        if let Some(map) = data.as_object() {
+        for map in [
+            data.as_object(),
+            data.get("error").and_then(Value::as_object),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if let Some(status) = map
                 .get("httpStatusCode")
                 .or_else(|| map.get("status"))
@@ -379,6 +386,8 @@ pub fn classify_rpc_error(
         }
     }
     match code {
+        429 | -32029 => FailureCategory::UsageLimit,
+        503 | 529 => FailureCategory::ServiceUnavailable,
         -32700 | -32600 | -32601 | -32602 => FailureCategory::ProtocolError,
         _ => FailureCategory::General,
     }

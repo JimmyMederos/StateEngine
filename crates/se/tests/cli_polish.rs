@@ -262,6 +262,7 @@ fn register_finished_worker(
                 ephemeral: Some(EphemeralSpec {
                     one_shot: true,
                     ttl_seconds: 300,
+                    idle_ttl: false,
                     worktree: None,
                 }),
                 expected: Expected::Absent,

@@ -241,16 +241,7 @@ async fn handle_server_request(
         match approval::classify_conversation(state.conversation.as_ref(), &params) {
             approval::ConversationMatch::Foreign => return Ok(()),
             approval::ConversationMatch::Matches if approval::is_approval_method(&method) => {
-                let key = approval::request_key(&id);
-                if state.pending_approvals.len() < approval::MAX_PENDING_APPROVALS
-                    && !state.pending_approvals.contains_key(&key)
-                {
-                    let entry = approval::parse(id.clone(), method, params)?;
-                    state.pending_approvals.insert(key, entry);
-                    true
-                } else {
-                    false
-                }
+                state.pending_approvals.park(&id, method, params)?
             }
             _ => false,
         }

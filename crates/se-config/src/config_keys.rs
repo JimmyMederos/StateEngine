@@ -29,7 +29,7 @@ pub fn key_metadata(key: &str) -> Result<ConfigKeyMeta> {
         .strip_prefix("agent.")
         .and_then(|key| key.rsplit_once('.'))
         && !name.is_empty()
-        && (matches!(field, "model" | "profile" | "can-create")
+        && (matches!(field, "model" | "profile" | "can-create" | "external")
             || se_types::ProviderSettings::is_field(field))
     {
         // A profile naming a bypass profile also needs the human terminal;
@@ -54,7 +54,7 @@ pub fn key_metadata(key: &str) -> Result<ConfigKeyMeta> {
         ["providers", "claude" | "codex" | "grapt" | "secode" | "acp", "command" | "profile"] | ["providers", "grapt" | "secode", "seed_profile"] => HumanTerminal,
         ["acp", "arguments" | "environment" | "mode"] => HumanTerminal,
         ["profiles", name, "sandbox" | "approval" | "bypass" | "git_write" | "preset"] if !name.is_empty() => HumanTerminal,
-        _ => return Err(SeError::new(Detail::InputUnknownField(details::InputUnknownField { op: "config".into(), field: key.into(), next_step: "Use se help config for available commands; saved agent fields are model, profile, can-create, model_provider, base_url, wire_api, reasoning_effort and context_window.".into() }))),
+        _ => return Err(SeError::new(Detail::InputUnknownField(details::InputUnknownField { op: "config".into(), field: key.into(), next_step: "Use se help config for available commands; saved agent fields are model, profile, can-create, external, model_provider, base_url, wire_api, reasoning_effort and context_window.".into() }))),
     };
     Ok(ConfigKeyMeta {
         authority,

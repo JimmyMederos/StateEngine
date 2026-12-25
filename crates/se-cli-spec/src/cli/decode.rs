@@ -1,4 +1,6 @@
 //! Translate the generated command leaf to its registered typed core input.
+mod agent;
+
 use super::*;
 use se_core::commit::{AbsentRevision, ExpectedRevision};
 
@@ -103,7 +105,7 @@ fn decode_leaf(
 ) -> Result<AnyOp> {
     decode_session(name, m)?
         .or(decode_meta(name, m, path)?)
-        .or(decode_agent(name, m, common, key)?)
+        .or(agent::decode(name, m, common, key)?)
         .or(super::config::decode(name, m, common, key)?)
         .or(decode_project(name, m, path, key)?)
         .or(decode_store(name, m, key)?)
@@ -175,142 +177,11 @@ fn decode_meta(name: &str, m: &ArgMatches, path: &[String]) -> Result<Option<Any
     };
     Ok(Some(op))
 }
-fn decode_agent(
-    name: &str,
-    m: &ArgMatches,
-    common: &CommonArgs,
-    key: &impl Fn() -> Result<IdempotencyKey>,
-) -> Result<Option<AnyOp>> {
-    let op = match name {
-        "agent.list" => AnyOp::AgentList(AgentList {
-            limit: required(m, "limit")?
-                .parse()
-                .map_err(|_| SeError::invalid("limit", "1..100"))?,
-            cursor: text(m, "cursor").map(Cursor::new).transpose()?,
-            include_temp: flag(m, "include-temp"),
-        }),
-        "agent.show" => AnyOp::AgentShow(AgentShow {
-            target_agent_id: None,
-        }),
-        "agent.launch" => AnyOp::AgentLaunch(AgentLaunch {
-            target_agent_id: None,
-            resume: se_types::ResumeSelection::from_cli(text(m, "resume"))?,
-            model: text(m, "model"),
-            task: text(m, "task"),
-            detach: flag(m, "detach"),
-            override_live: flag(m, "override_live"),
-            force_selection: None,
-            idempotency_key: key()?,
-            owner_agent: text(m, "agent"),
-            owner_provider: common.selections.launch_provider,
-        }),
-        "agent.stop" => AnyOp::AgentStop(AgentStop {
-            target_agent_id: None,
-            idempotency_key: key()?,
-            owner_agent: if flag(m, "all") {
-                None
-            } else {
-                Some(stop_agent(m)?)
-            },
-            all: flag(m, "all"),
-            release: flag(m, "release"),
-        }),
-        "agent.wake" => AnyOp::AgentWake(AgentWake {
-            target_agent_id: None,
-            owner_agent: Some(required(m, "agent")?),
-            directive: None,
-        }),
-        "agent.create" => AnyOp::AgentCreate(AgentCreate {
-            provider_settings: Box::new(se_types::ProviderSettings {
-                model_provider: text(m, "model-provider"),
-                base_url: text(m, "base-url"),
-                wire_api: text(m, "wire-api"),
-                reasoning_effort: text(m, "reasoning-effort"),
-                context_window: text(m, "context-window")
-                    .map(|value| {
-                        value.parse::<u64>().map_err(|_| {
-                            SeError::invalid("context-window", "a positive token count")
-                        })
-                    })
-                    .transpose()?,
-            }),
-            harness: text(m, "harness"),
-            name: required(m, "name")?,
-            provider: text(m, "provider")
-                .map(|value| {
-                    serde_json::from_value(serde_json::Value::String(value))
-                        .map_err(|_| SeError::invalid("provider", provider_list()))
-                })
-                .transpose()?,
-            model: text(m, "model"),
-            profile: text(m, "profile"),
-            external: flag(m, "external"),
-            idempotency_key: key()?,
-        }),
-        "delegate.start" => decode_delegate_start(m, key)?,
-        "delegate.cancel" => AnyOp::DelegateCancel(DelegateCancel {
-            agent: required(m, "agent")?,
-            idempotency_key: key()?,
-        }),
-        "agent.rename" => AnyOp::AgentRename(AgentRename {
-            agent: required(m, "agent")?,
-            name: required(m, "name")?,
-            idempotency_key: key()?,
-        }),
-        _ => return Ok(None),
-    };
-    Ok(Some(op))
+/// A paging flag of `se status`; bare `se`, which also reads status, has none.
+fn status_page(m: &ArgMatches, path: &[String], name: &str) -> Option<String> {
+    (!path.is_empty()).then(|| text(m, name)).flatten()
 }
-fn decode_delegate_start(
-    m: &ArgMatches,
-    key: &impl Fn() -> Result<IdempotencyKey>,
-) -> Result<AnyOp> {
-    let handoff_from = text(m, "handoff_from");
-    let handoff_budget = text(m, "handoff_budget")
-        .map(|v| {
-            v.parse::<u32>()
-                .map_err(|_| SeError::invalid("handoff-budget", "256..=8192"))
-        })
-        .transpose()?;
-    let handoff_since = text(m, "handoff_since")
-        .map(se_core::ops::continuity::resume_since)
-        .transpose()?;
-    let handoff = if flag(m, "handoff")
-        || handoff_from.is_some()
-        || handoff_budget.is_some()
-        || handoff_since.is_some()
-    {
-        Some(Box::new(DelegateHandoff {
-            from: handoff_from,
-            budget: handoff_budget,
-            since: handoff_since,
-        }))
-    } else {
-        None
-    };
-    Ok(AnyOp::DelegateStart(DelegateStart {
-        task: required(m, "task")?,
-        role: text(m, "role"),
-        provider: text(m, "provider")
-            .map(|value| {
-                serde_json::from_value(serde_json::Value::String(value))
-                    .map_err(|_| SeError::invalid("provider", provider_list()))
-            })
-            .transpose()?,
-        harness: text(m, "harness"),
-        model: text(m, "model"),
-        profile: text(m, "profile"),
-        handoff,
-        ttl_seconds: text(m, "ttl")
-            .map(|v| {
-                v.parse::<u32>()
-                    .map_err(|_| SeError::invalid("ttl", "1..=86400 seconds"))
-            })
-            .transpose()?,
-        worktree: flag(m, "worktree"),
-        idempotency_key: key()?,
-    }))
-}
+
 fn decode_project(
     name: &str,
     m: &ArgMatches,
@@ -322,11 +193,17 @@ fn decode_project(
             fresh: !path.is_empty() && flag(m, "fresh"),
             watch_only: false,
             include_temp: !path.is_empty() && flag(m, "include-temp"),
-            scope: if !path.is_empty() && flag(m, "all") {
-                StatusScope::All
-            } else {
-                StatusScope::Selected
-            },
+            scope: StatusScope::from(!path.is_empty() && flag(m, "all")),
+            cursor: status_page(m, path, "cursor")
+                .map(Cursor::new)
+                .transpose()?,
+            limit: status_page(m, path, "limit")
+                .map(|limit| {
+                    limit
+                        .parse()
+                        .map_err(|_| SeError::invalid("limit", "1..100"))
+                })
+                .transpose()?,
         }),
         "project.init" => AnyOp::ProjectInit(ProjectInit {
             harness: text(m, "harness"),
@@ -348,6 +225,9 @@ fn decode_project(
                         .map_err(|_| SeError::invalid("preset", "locked, default or full"))
                 })
                 .transpose()?,
+            profile: text(m, "profile"),
+            external: flag(m, "external"),
+            no_provider_mcp: ProviderMcpSetup::from_skip(flag(m, "no_provider_mcp")),
             launch: flag(m, "launch"),
             adopt: flag(m, "adopt"),
             idempotency_key: key()?,
@@ -644,6 +524,8 @@ fn decode_runtime(
             }),
             "runtime.down" => AnyOp::RuntimeDown(RuntimeDown {
                 idempotency_key: key()?,
+                expected_generation: m.get_one::<u64>("expected-generation").copied(),
+                if_idle: flag(m, "if-idle"),
             }),
             "installation.uninstall" => AnyOp::Uninstall(Uninstall {
                 idempotency_key: key()?,
@@ -701,22 +583,6 @@ fn decode_assignment(
         _ => return Ok(None),
     };
     Ok(Some(op))
-}
-
-fn stop_agent(m: &ArgMatches) -> Result<String> {
-    text(m, "agent").ok_or_else(|| {
-        let mut error = SeError::new(Detail::UsageMissingArgument(
-            details::UsageMissingArgument {
-                command: "se stop".into(),
-                argument: "an agent name/ID or --all".into(),
-            },
-        ));
-        error.body = error.body.with_remedy(se_types::Remedy {
-            text: "Use se stop AGENT for one agent, or se stop --all for all agents in the selected project. Use se down only to stop the background runtime.".into(),
-            command: None,
-        });
-        error
-    })
 }
 
 fn work_addressing(m: &ArgMatches) -> Result<Option<se_types::WorkAddressing>> {

@@ -1,13 +1,71 @@
 //! Sanitized, secret-scrubbed, bounded summaries for ACP tool calls,
 //! permission approval prompts, and refusal / approval history records.
-use super::redact::{self, MAX_DETAIL_BYTES, cap_utf8, is_sensitive_key};
+use super::{
+    coverage,
+    redact::{self, MAX_DETAIL_BYTES, cap_utf8, sanitize_whole},
+    workspace_targets::{
+        PATCH_KEYS_NORM, UniquePaths, eq_key_norm, inspect_target_paths, matches_any_norm,
+    },
+};
 use serde_json::{Map, Value};
 
-const RAW_COMMAND_KEYS_NORM: [&str; 3] = ["command", "commandline", "cmd"];
+pub(crate) const RAW_COMMAND_KEYS_NORM: [&str; 3] = ["command", "commandline", "cmd"];
 
-use super::workspace_targets::{
-    PATCH_KEYS_NORM, UniquePaths, eq_key_norm, inspect_target_paths, matches_any_norm,
-};
+/// A summary, and what it took from the tool call.
+pub(crate) struct Described {
+    pub(crate) text: String,
+    /// False once anything in `text` was cut, counted instead of shown, or folded.
+    pub(crate) whole: bool,
+    pub(crate) shown: Shown,
+}
+
+#[derive(Default)]
+pub(crate) struct Shown {
+    pub(crate) command: bool,
+    pub(crate) paths: Vec<String>,
+    /// The one `rawInput` field the summary quotes.
+    pub(crate) field: Option<String>,
+    /// Every non-empty `rawInput` field is in the text.
+    pub(crate) input: bool,
+}
+
+impl Described {
+    fn new((detail, whole): (String, bool), shown: Shown, prefix: &str) -> Self {
+        Self {
+            text: format!("{prefix}: {detail}"),
+            whole,
+            shown,
+        }
+    }
+
+    /// Both parts within one summary, sharing its bytes when they do not fit.
+    fn after(self, paths: Described) -> Self {
+        let budget = MAX_DETAIL_BYTES.saturating_sub(2);
+        let half = budget / 2;
+        let (p_cap, a_cap) = if paths.text.len() <= half {
+            (paths.text.len(), budget - paths.text.len())
+        } else if self.text.len() <= half {
+            (budget - self.text.len(), self.text.len())
+        } else {
+            (half, budget - half)
+        };
+        Self {
+            whole: self.whole
+                && paths.whole
+                && paths.text.len() <= p_cap
+                && self.text.len() <= a_cap,
+            text: format!(
+                "{}; {}",
+                cap_utf8(&paths.text, p_cap),
+                cap_utf8(&self.text, a_cap)
+            ),
+            shown: Shown {
+                paths: paths.shown.paths,
+                ..self.shown
+            },
+        }
+    }
+}
 
 pub(crate) fn raw_command_entry(raw: &Map<String, Value>) -> Option<(&str, &Value)> {
     raw.iter()
@@ -33,7 +91,7 @@ fn parse_command_value(value: &Value) -> Option<String> {
         }
         Value::Array(words) => {
             let words: Vec<&str> = words.iter().map(Value::as_str).collect::<Option<_>>()?;
-            let joined = words.join(" ");
+            let joined = redact::join_arguments(&words);
             let trimmed = joined.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         }
@@ -68,13 +126,11 @@ pub(crate) fn execute_command(tool: &Value) -> Option<String> {
     if let Some(command) = raw_command(tool) {
         return Some(command);
     }
-    let raw_absent_or_empty = match tool.get("rawInput") {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(map)) => map.is_empty(),
-        _ => false,
-    };
-    if !raw_absent_or_empty {
-        return None;
+    match tool.get("rawInput") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) if map.is_empty() => {}
+        // An input that is no object is the command itself, never its title.
+        Some(input) => return parse_command_value(input),
     }
     let title = tool.get("title").and_then(Value::as_str)?.trim();
     let candidate = title
@@ -99,7 +155,10 @@ pub(crate) fn tool_label(tool: &Value) -> String {
             .or(kind)
             .unwrap_or("tool"),
     };
-    se_types::terminal::line(chosen).chars().take(64).collect()
+    se_types::terminal::line(&redact::scrub_text(chosen))
+        .chars()
+        .take(64)
+        .collect()
 }
 
 /// Build a sanitized, secret-scrubbed, bounded summary of a tool call.
@@ -114,7 +173,16 @@ pub(crate) fn describe_tool_call_prioritized(
     tool: &Value,
     prioritized: &[String],
 ) -> Option<String> {
-    describe_tool_call_inner(tool, prioritized).map(|s| cap_utf8(&s, MAX_DETAIL_BYTES))
+    describe_for_approval(tool, prioritized).map(|described| described.text)
+}
+
+/// The same summary together with an account of what it shows.
+pub(crate) fn describe_for_approval(tool: &Value, prioritized: &[String]) -> Option<Described> {
+    describe_tool_call_inner(tool, prioritized).map(|mut described| {
+        described.whole &= described.text.len() <= MAX_DETAIL_BYTES;
+        described.text = cap_utf8(&described.text, MAX_DETAIL_BYTES);
+        described
+    })
 }
 
 fn format_target_paths(
@@ -123,7 +191,7 @@ fn format_target_paths(
     has_patch: bool,
     prioritized: &[String],
     display_paths: &[String],
-) -> Option<String> {
+) -> Option<Described> {
     let mut paths = UniquePaths::new();
     for p in prioritized {
         paths.push(p);
@@ -140,19 +208,28 @@ fn format_target_paths(
         action_prefix(kind, label, "file")
     };
     let joined = join_capped(&paths.list, 4);
-    let clean = sanitize_refusal_detail(&joined);
-    (!clean.is_empty()).then(|| format!("{prefix}: {clean}"))
+    let (clean, whole) = sanitize_whole(&joined);
+    let whole = whole && paths.list.len() <= 4;
+    let shown = Shown {
+        paths: paths.list,
+        ..Shown::default()
+    };
+    (!clean.is_empty()).then(|| Described::new((clean, whole), shown, &prefix))
 }
 
-fn describe_command_or_code(tool: &Value, kind: Option<&str>) -> Option<String> {
+fn describe_command_or_code(tool: &Value, kind: Option<&str>) -> Option<Described> {
     if let Some(cmd) = raw_command(tool).or_else(|| {
         (kind == Some("execute"))
             .then(|| execute_command(tool))
             .flatten()
     }) {
-        let clean = sanitize_refusal_detail(&cmd);
-        if !clean.is_empty() {
-            return Some(format!("command: {clean}"));
+        let detail = sanitize_whole(&cmd);
+        if !detail.0.is_empty() {
+            let shown = Shown {
+                command: true,
+                ..Shown::default()
+            };
+            return Some(Described::new(detail, shown, "command"));
         }
     }
     if let Some(raw) = tool.get("rawInput").and_then(Value::as_object)
@@ -163,7 +240,7 @@ fn describe_command_or_code(tool: &Value, kind: Option<&str>) -> Option<String> 
     None
 }
 
-fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<String> {
+fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<Described> {
     let kind = trimmed_str(tool, "kind");
     let label = trimmed_str(tool, "title").or_else(|| trimmed_str(tool, "name"));
     let inspected = inspect_target_paths(tool);
@@ -180,22 +257,7 @@ fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<Stri
         )
     {
         return Some(match action {
-            Some(act) => {
-                let budget = MAX_DETAIL_BYTES.saturating_sub(2);
-                let half = budget / 2;
-                let (p_cap, a_cap) = if path_summary.len() <= half {
-                    (path_summary.len(), budget - path_summary.len())
-                } else if act.len() <= half {
-                    (budget - act.len(), act.len())
-                } else {
-                    (half, budget - half)
-                };
-                format!(
-                    "{}; {}",
-                    cap_utf8(&path_summary, p_cap),
-                    cap_utf8(&act, a_cap)
-                )
-            }
+            Some(act) => act.after(path_summary),
             None => path_summary,
         });
     }
@@ -217,25 +279,32 @@ fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<Stri
         if let Some(summary) = describe_url_or_query(raw, kind, label) {
             return Some(summary);
         }
-        if let Some(preview) = format_generic_raw_input(raw) {
+        if let Some((preview, whole)) = format_generic_raw_input(raw) {
             let base = base_label(kind, label);
-            return Some(format!("{base} ({preview})"));
+            return Some(Described {
+                text: format!("{base} ({preview})"),
+                whole,
+                shown: Shown {
+                    input: whole,
+                    ..Shown::default()
+                },
+            });
         }
     }
 
-    match (kind, label) {
+    let label_whole = label.is_none_or(|label| sanitize_whole(label).1);
+    let text = match (kind, label) {
         (Some("execute"), Some(label)) => {
-            Some(format!("command: {}", sanitize_refusal_detail(label)))
+            format!("command: {}", sanitize_refusal_detail(label))
         }
-        (Some(k), Some(label)) if k != "other" => Some(format!(
-            "{} tool: {}",
-            sanitize_refusal_detail(k),
-            sanitize_refusal_detail(label)
-        )),
-        (_, Some(label)) => Some(format!("tool: {}", sanitize_refusal_detail(label))),
-        (Some(k), None) => Some(format!("{} tool", sanitize_refusal_detail(k))),
-        (None, None) => None,
-    }
+        (None, None) => return None,
+        (kind, label) => base_label(kind, label),
+    };
+    Some(Described {
+        text,
+        whole: label_whole,
+        shown: Shown::default(),
+    })
 }
 
 /// Build a sanitized, secret-scrubbed, bounded summary of a refused tool call.
@@ -288,22 +357,31 @@ fn base_label(kind: Option<&str>, label: Option<&str>) -> String {
     }
 }
 
-fn describe_code(raw: &Map<String, Value>) -> Option<String> {
+impl Shown {
+    pub(crate) fn field(key: &str) -> Self {
+        Self {
+            field: Some(key.to_owned()),
+            ..Self::default()
+        }
+    }
+}
+
+fn describe_code(raw: &Map<String, Value>) -> Option<Described> {
     for (key, value) in raw {
         if matches_any_norm(key, &["code", "script"])
             && let Some(src) = value.as_str().map(str::trim)
             && !src.is_empty()
         {
-            let clean = sanitize_refusal_detail(src);
-            if !clean.is_empty() {
-                return Some(format!("code: {clean}"));
+            let detail = sanitize_whole(src);
+            if !detail.0.is_empty() {
+                return Some(Described::new(detail, Shown::field(key), "code"));
             }
         }
     }
     None
 }
 
-fn first_unparsed_patch_line(obj: &Map<String, Value>) -> Option<String> {
+fn first_unparsed_patch_line(obj: &Map<String, Value>) -> Option<Described> {
     for (key, value) in obj {
         if matches_any_norm(key, &PATCH_KEYS_NORM)
             && let Some(patch) = value.as_str().map(str::trim)
@@ -314,16 +392,17 @@ fn first_unparsed_patch_line(obj: &Map<String, Value>) -> Option<String> {
                 .map(str::trim)
                 .find(|l| !l.is_empty())
                 .unwrap_or(patch);
-            let clean = sanitize_refusal_detail(detail);
+            let (clean, whole) = sanitize_whole(detail);
             if !clean.is_empty() {
-                return Some(format!("patch: {clean}"));
+                let whole = whole && detail == patch;
+                return Some(Described::new((clean, whole), Shown::field(key), "patch"));
             }
         }
     }
     None
 }
 
-fn describe_unparsed_patch(raw: &Map<String, Value>) -> Option<String> {
+fn describe_unparsed_patch(raw: &Map<String, Value>) -> Option<Described> {
     if let Some(found) = first_unparsed_patch_line(raw) {
         return Some(found);
     }
@@ -342,16 +421,16 @@ fn describe_url_or_query(
     raw: &Map<String, Value>,
     kind: Option<&str>,
     label: Option<&str>,
-) -> Option<String> {
+) -> Option<Described> {
     for (key, value) in raw {
         if matches_any_norm(key, &["url", "uri"])
             && let Some(val) = value.as_str().map(str::trim)
             && !val.is_empty()
         {
             let prefix = action_prefix(kind, label, "fetch");
-            let clean = sanitize_refusal_detail(val);
-            if !clean.is_empty() {
-                return Some(format!("{prefix}: {clean}"));
+            let detail = sanitize_whole(val);
+            if !detail.0.is_empty() {
+                return Some(Described::new(detail, Shown::field(key), &prefix));
             }
         }
     }
@@ -361,54 +440,61 @@ fn describe_url_or_query(
             && !val.is_empty()
         {
             let prefix = action_prefix(kind, label, "search");
-            let clean = sanitize_refusal_detail(val);
-            if !clean.is_empty() {
-                return Some(format!("{prefix}: {clean}"));
+            let detail = sanitize_whole(val);
+            if !detail.0.is_empty() {
+                return Some(Described::new(detail, Shown::field(key), &prefix));
             }
         }
     }
     None
 }
 
-fn format_generic_raw_input(raw: &Map<String, Value>) -> Option<String> {
+/// A few `key=value` pairs, and whether they are the whole input.
+fn format_generic_raw_input(raw: &Map<String, Value>) -> Option<(String, bool)> {
     let mut parts = Vec::new();
+    let mut whole = true;
     let is_cwd = |k: &str| matches_any_norm(k, &["cwd", "workdir", "workingdirectory"]);
     let has_non_cwd = raw.keys().any(|k| !is_cwd(k));
     for (key, value) in raw {
-        if has_non_cwd && is_cwd(key) {
+        if coverage::is_empty(value) {
             continue;
         }
-        let formatted = if is_sensitive_key(key) {
+        if parts.len() >= 3 || (has_non_cwd && is_cwd(key)) {
+            whole = false;
+            continue;
+        }
+        let formatted = if redact::is_secret_field(raw, key, value) {
             "[REDACTED]".to_owned()
         } else {
             match value {
                 Value::String(s) => {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    sanitize_refusal_detail(trimmed)
+                    let (clean, all) = sanitize_whole(s);
+                    whole &= all;
+                    clean
                 }
                 Value::Bool(b) => b.to_string(),
                 Value::Number(n) => n.to_string(),
-                Value::Array(arr) if !arr.is_empty() => format!("[{} items]", arr.len()),
-                Value::Object(obj) if !obj.is_empty() => format!("{{{} keys}}", obj.len()),
-                _ => continue,
+                Value::Array(arr) => {
+                    whole = false;
+                    format!("[{} items]", arr.len())
+                }
+                Value::Object(obj) => {
+                    whole = false;
+                    format!("{{{} keys}}", obj.len())
+                }
+                Value::Null => continue,
             }
         };
-        if !formatted.is_empty() {
-            let safe_key = se_types::terminal::line(key);
-            parts.push(format!("{safe_key}={formatted}"));
-            if parts.len() >= 3 {
-                break;
-            }
-        }
+        let clean_key = redact::scrub_text(key);
+        let safe_key = se_types::terminal::line(&clean_key);
+        parts.push(format!("{safe_key}={formatted}"));
     }
     if parts.is_empty() {
         return None;
     }
     let joined = parts.join(", ");
-    Some(cap_utf8(&joined, MAX_DETAIL_BYTES))
+    whole &= joined.len() <= MAX_DETAIL_BYTES;
+    Some((cap_utf8(&joined, MAX_DETAIL_BYTES), whole))
 }
 
 fn join_capped(items: &[String], limit: usize) -> String {

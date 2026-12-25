@@ -90,6 +90,8 @@ fn refuse_retired_or_expired(
         return Err(retired_agent_refusal("agent.launch"));
     }
     let lifetime = match &ephemeral {
+        // Counts idle time only, so the host's sweep decides it, not this age.
+        Some(spec) if spec.idle_ttl => None,
         Some(spec) => {
             Some(delegation_ttl.map_or(spec.ttl_seconds, |limit| spec.ttl_seconds.min(limit)))
         }
@@ -193,6 +195,9 @@ pub fn launch<R: Snapshot>(
     let cwd = working_folder(ephemeral.as_ref(), root);
     let owner_seat = launches_owner_seat(configuration, &control, &saved, &owner, cx)?;
     let (mut profile, provider) = saved_profile(&mut input, &control, saved)?;
+    if !replayed {
+        input.check_expected_settings(&profile, provider, configuration)?;
+    }
     let parent_profile = if !owner_seat {
         recheck_delegated_launch(
             &cx.admission.actor,
@@ -726,6 +731,7 @@ mod delegation_tests {
             Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 60,
+                idle_ttl: false,
                 worktree: None,
             }),
         ] {
@@ -733,6 +739,7 @@ mod delegation_tests {
         }
         config.delegation.allow.push(DelegationAllowEntry {
             provider: Provider::Claude,
+            harness: None,
             profile: "default".into(),
         });
         crate::ops::agent::require_delegated_profile(&config, &profile, false)?;
@@ -741,6 +748,7 @@ mod delegation_tests {
             Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 60,
+                idle_ttl: false,
                 worktree: None,
             }),
         ] {

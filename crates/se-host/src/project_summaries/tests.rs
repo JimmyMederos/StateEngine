@@ -1,9 +1,21 @@
 //! Real store reads retain a broken project row alongside usable projects.
 use super::*;
-use se_store::{DirectStore, EventBody, Expected, Root};
+use crate::runtime::test_support::fixture;
+use se_store::{DirectStore, EventBody, Expected, ReadStore, Root};
 use se_types::{NativePath, ProjectId};
-#[path = "../../../../../se-store/tests/support/store_fixture.rs"]
-mod fixture;
+
+fn summaries<'a, R: ReadStore>(
+    store: &'a R,
+    admission: &'a Admission,
+    home: &'a Path,
+) -> Summaries<'a, impl Fn(ReadScope) -> StoreResult<R::Snapshot>> {
+    Summaries {
+        open: |scope| store.snapshot(scope),
+        admission,
+        home,
+        deadline: std::time::Instant::now() + Duration::from_secs(10),
+    }
+}
 
 #[test]
 fn unreadable_project_root_does_not_hide_other_projects() -> fixture::Check {
@@ -33,7 +45,7 @@ fn unreadable_project_root_does_not_hide_other_projects() -> fixture::Check {
         &*lease,
     )?;
     let admission = f.admission(Scope::Registry, Actor::Human(f.owner.clone()));
-    let rows = page(&store, &admission, &f.home)?;
+    let rows = summaries(&store, &admission, &f.home).page(None, None)?;
     assert_eq!(rows.items().len(), 2);
     let broken = rows
         .items()

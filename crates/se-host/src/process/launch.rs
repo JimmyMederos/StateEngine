@@ -22,6 +22,8 @@ pub(super) use super::owned::Work;
 pub(super) struct Qualified {
     grapt: Option<crate::harness::grapt_process::ImagePair>,
     pub command: super::launch_util::ProviderExecutable,
+    #[cfg(unix)]
+    pub alias_parent: bool,
     pub window: Option<super::window::SelectedWindow>,
     pub mode: se_proc::LaunchMode,
     pub policy: se_proc::LaunchPolicy,
@@ -123,9 +125,9 @@ impl LaunchCoordinator {
                 environment: server.environment.entries,
                 windows_sandbox,
             };
-            let ready = self
-                .ensure_codex_server(login, launch, &plan.lifecycle, deadline)
-                .await?;
+            let ready =
+                Box::pin(self.ensure_codex_server(login, launch, &plan.lifecycle, deadline))
+                    .await?;
             invocation.arguments.push(ready.control.into_os_string());
             if let Some(verified) = ready.verified {
                 invocation
@@ -369,6 +371,8 @@ impl LaunchCoordinator {
             self.grapt.register(&plan.session, prepared, &images)?;
             self.grapt_input_intent(&request.identity, deadline).await?;
         }
+        self.require_calling_seat(&plan.agent.id, &work.admission, deadline)
+            .await?;
         let (io, identity, runtime, owner) = (
             self.io.clone(),
             request.identity.clone(),
@@ -411,60 +415,12 @@ impl LaunchCoordinator {
         Ok((request, ticket, transport, argv))
     }
 
-    /// Whether the provider's invoked path must be kept as an alias: a script,
-    /// or a link whose resolved image does not qualify on its own.
-    #[cfg(unix)]
-    async fn alias_parent(
-        &self,
-        harness: &dyn crate::Harness,
-        executable: &std::path::Path,
-        deadline: &Deadline,
-    ) -> Result<bool> {
-        let selected = executable.to_path_buf();
-        let (image, script) = self
-            .on_pool(deadline, move || {
-                let image = se_proc::canonicalize_path(&selected)
-                    .map_err(|e| error("provider alias image", e))?;
-                let script = super::launch_util::script_launcher(&selected)?;
-                Ok((image, script))
-            })
-            .await?;
-        if script {
-            // A successful version probe does not make a script's image
-            // stable: its shebang interpreter can exec another runtime.
-            return Ok(true);
-        }
-        if image == executable {
-            return Ok(false);
-        }
-        // A plain native-provider symlink qualifies through its image
-        // too. Multicall dispatch still needs its invoked path.
-        let probe = crate::ProbeRequest {
-            kind: harness.kind(),
-            command: image,
-        };
-        match harness
-            .probe(probe, call(self.store.generation, deadline)?)
-            .await
-        {
-            Ok(_) => Ok(false),
-            Err(e)
-                if matches!(
-                    e.body.detail(),
-                    Detail::ProviderIncompatible(_) | Detail::UsageInvalidValue(_)
-                ) =>
-            {
-                Ok(true)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     pub(super) async fn start(
         &self,
         work: &mut Work,
         launch_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
         images: Option<crate::harness::grapt_process::ImagePair>,
+        qualified_command: Option<super::launch_util::QualifiedCommand>,
         deadline: &Deadline,
     ) -> Result<LaunchResult> {
         work.launch.startup_timing = (work.meta.provider == se_store::Provider::Codex)
@@ -479,14 +435,10 @@ impl LaunchCoordinator {
         unstarted(&plan)?;
         self.check_resume_source(&plan, &work.admission, deadline)
             .await?;
-        let mut qualified = self.qualify(&plan, images, deadline).await?;
+        let mut qualified =
+            Box::pin(self.qualify(&plan, images, qualified_command, deadline)).await?;
         #[cfg(unix)]
-        // Managed Grapt invokes the qualified native image retained by its
-        // capability probe, including when the configured name is a shim.
-        let alias_parent = plan.details().provider != se_types::Provider::Grapt
-            && self
-                .alias_parent(harness, &qualified.command.executable, deadline)
-                .await?;
+        let alias_parent = qualified.alias_parent;
         let (pin, bearer) = (token(&format!("sec1.{}.", plan.session))?, token("sels-")?);
         let hashes = LaunchHashes {
             session: Sha256::digest(pin.expose()).into(),
@@ -743,6 +695,7 @@ impl LaunchCoordinator {
         &self,
         plan: &LaunchPlan,
         grapt: Option<crate::harness::grapt_process::ImagePair>,
+        preflight: Option<super::launch_util::QualifiedCommand>,
         deadline: &Deadline,
     ) -> Result<Qualified> {
         let (selected, home) = (plan.clone(), self.options.home.clone());
@@ -762,23 +715,47 @@ impl LaunchCoordinator {
         } else {
             se_proc::LaunchMode::Headless
         };
-        let harness = self.harness_for(plan.profile.provider)?;
-        let provider = plan.details().provider;
-        let command = if provider == se_types::Provider::Grapt {
-            let images = grapt.as_ref().ok_or_else(|| {
-                error(
-                    "Grapt launch",
-                    "the preflight-qualified image pair is missing",
-                )
-            })?;
-            super::launch_util::ProviderExecutable::direct(images.executable().to_local()?)
-        } else {
-            self.probe_launch_command(harness, provider, plan.profile.harness.clone(), deadline)
-                .await?
+        let qualified = match preflight {
+            Some(pre) => pre,
+            None => {
+                let harness = self.harness_for(plan.profile.provider)?;
+                let provider = plan.details().provider;
+                let command = if provider == se_types::Provider::Grapt {
+                    let images = grapt.as_ref().ok_or_else(|| {
+                        error(
+                            "Grapt launch",
+                            "the preflight-qualified image pair is missing",
+                        )
+                    })?;
+                    super::launch_util::ProviderExecutable::direct(images.executable().to_local()?)
+                } else {
+                    self.probe_launch_command(
+                        harness,
+                        provider,
+                        plan.profile.harness.clone(),
+                        deadline,
+                    )
+                    .await?
+                };
+                #[cfg(unix)]
+                // Managed Grapt invokes the qualified native image retained by its
+                // capability probe, including when the configured name is a shim.
+                let alias_parent = provider != se_types::Provider::Grapt
+                    && self
+                        .alias_parent(harness, provider, &command.executable, deadline)
+                        .await?;
+                super::launch_util::QualifiedCommand {
+                    command,
+                    #[cfg(unix)]
+                    alias_parent,
+                }
+            }
         };
         Ok(Qualified {
             grapt,
-            command,
+            command: qualified.command,
+            #[cfg(unix)]
+            alias_parent: qualified.alias_parent,
             window,
             mode,
             policy,

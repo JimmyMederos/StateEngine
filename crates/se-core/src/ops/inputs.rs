@@ -88,28 +88,111 @@ pub struct ProjectInit {
     /// What the first agent may do unattended; absent keeps its provider's profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<se_config::config_policy::Preset>,
+    /// Named permission profile for the initial agent only, without changing home defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Make the initial agent eligible for owner-approved external seat leases.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
+    /// Skip configuring provider MCP settings (`claude mcp add` / `codex mcp add`).
+    #[serde(default, skip_serializing_if = "ProviderMcpSetup::is_configure")]
+    pub no_provider_mcp: ProviderMcpSetup,
     #[serde(default)]
     pub launch: bool,
     #[serde(default)]
     pub adopt: bool,
     pub idempotency_key: IdempotencyKey,
 }
+/// Whether `se init` configures or skips provider MCP settings (`claude mcp add` / `codex mcp add`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProviderMcpSetup {
+    #[default]
+    Configure,
+    Skip,
+}
+impl ProviderMcpSetup {
+    pub fn from_skip(skip: bool) -> Self {
+        if skip { Self::Skip } else { Self::Configure }
+    }
+    pub fn is_configure(&self) -> bool {
+        matches!(self, Self::Configure)
+    }
+}
+impl Serialize for ProviderMcpSetup {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_bool(matches!(self, Self::Skip))
+    }
+}
+impl<'de> Deserialize<'de> for ProviderMcpSetup {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        bool::deserialize(d).map(Self::from_skip)
+    }
+}
+impl JsonSchema for ProviderMcpSetup {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ProviderMcpSetup".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": "boolean"})
+    }
+}
+impl ProjectInit {
+    /// Requested initial-agent permission profile from `--profile` or `--preset`.
+    pub fn requested_profile(&self) -> Option<&str> {
+        self.profile
+            .as_deref()
+            .or_else(|| self.preset.map(se_config::config_policy::Preset::name))
+    }
+}
 fn main_agent() -> String {
     "main".into()
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Whether a status answers for its selected project or for the whole home; a
+/// boolean on the wire.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
 pub enum StatusScope {
     #[default]
     Selected,
     All,
 }
+impl From<bool> for StatusScope {
+    fn from(all: bool) -> Self {
+        match all {
+            true => Self::All,
+            false => Self::Selected,
+        }
+    }
+}
+impl From<StatusScope> for bool {
+    fn from(scope: StatusScope) -> Self {
+        scope == StatusScope::All
+    }
+}
+impl StatusScope {
+    fn is_selected(&self) -> bool {
+        *self == Self::Selected
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectStatus {
-    #[serde(skip)]
-    #[schemars(skip)]
+    /// Summarize every registered project, a page at a time. Owner only, and
+    /// without a project selector.
+    #[serde(
+        default,
+        rename = "all",
+        skip_serializing_if = "StatusScope::is_selected"
+    )]
+    #[schemars(with = "bool")]
     pub scope: StatusScope,
+    /// With `all`: continue after the page whose `next` this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Cursor>,
+    /// With `all`: most projects in this page, 1 to 100 (the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
     /// Re-scan the working tree instead of using a watched observation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh: bool,
@@ -121,8 +204,8 @@ pub struct ProjectStatus {
     pub include_temp: bool,
 }
 impl ProjectStatus {
-    pub const fn is_all(&self) -> bool {
-        matches!(self.scope, StatusScope::All)
+    pub fn is_all(&self) -> bool {
+        self.scope == StatusScope::All
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -185,6 +268,27 @@ pub struct RuntimeUp {
 #[serde(deny_unknown_fields)]
 pub struct RuntimeDown {
     pub idempotency_key: IdempotencyKey,
+    /// Refuse with `state-conflict` unless the running host has this
+    /// generation, so a host started since the caller looked is left alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+    /// Refuse with `state-conflict`, naming each one, while any agent,
+    /// external seat or pending claim is live in the host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_idle: bool,
+}
+impl RuntimeDown {
+    /// Stop whatever host runs, and everything in it.
+    pub fn unconditional(idempotency_key: IdempotencyKey) -> Self {
+        Self {
+            idempotency_key,
+            expected_generation: None,
+            if_idle: false,
+        }
+    }
+    pub fn is_conditional(&self) -> bool {
+        self.if_idle || self.expected_generation.is_some()
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -223,9 +327,23 @@ impl Validate for MetaSchema {
 }
 impl Validate for ProjectStatus {
     fn validate(&self) -> Result<()> {
+        if !self.is_all() && (self.cursor.is_some() || self.limit.is_some()) {
+            return Err(SeError::invalid(
+                "status page",
+                "cursor and limit page through every project, so add --all (\"all\": true)",
+            ));
+        }
+        if self
+            .limit
+            .is_some_and(|limit| !(1..=MAX_STATUS_PROJECTS).contains(&limit))
+        {
+            return Err(SeError::invalid("limit", "1..100 projects per page"));
+        }
         Ok(())
     }
 }
+/// Most projects one all-project status page summarizes, and its default.
+pub const MAX_STATUS_PROJECTS: u32 = 100;
 impl Validate for WorkingStateGet {
     fn validate(&self) -> Result<()> {
         Ok(())
@@ -254,6 +372,15 @@ impl Validate for ProjectInit {
         name("agent", &self.agent)?;
         if let Some(model) = &self.model {
             bounded("model", model, 128, false)?;
+        }
+        if let Some(profile) = &self.profile {
+            bounded("profile", profile, 64, false)?;
+            if self.preset.is_some_and(|preset| preset.name() != profile) {
+                return Err(SeError::invalid(
+                    "init profile",
+                    "either --preset or --profile, or matching values, not conflicting ones",
+                ));
+            }
         }
         Ok(())
     }

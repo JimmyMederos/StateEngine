@@ -313,6 +313,9 @@ fn input_command_project(name: &str, c: Command) -> Command {
             )
             .arg(value("model").help("Model for the first agent"))
             .arg(value("preset").value_parser(["locked", "default", "full"]).help("What headless agents may do unattended (defaults to full on a new home): full (full access), default (workspace/auto mode; outside edits ask approval), or locked (read and search only)"))
+            .arg(value("profile").help("Named permission profile for the first agent only (does not change home defaults)"))
+            .arg(toggle("external").help("Mark the first agent eligible for owner-approved external seat leases"))
+            .arg(toggle("no_provider_mcp").long("no-provider-mcp").help("Skip configuring provider MCP settings (claude mcp add / codex mcp add)"))
             .arg(toggle("launch").hide(true))
             .arg(toggle("adopt").help("Capture sessions started directly in Claude Code or Codex")),
         "project.move" => c.arg(
@@ -330,6 +333,8 @@ fn input_command_project(name: &str, c: Command) -> Command {
                 ),
             ),
         "project.status" => c.arg(toggle("all").help("Also summarize every registered project, with its owner-mail counts"))
+            .arg(value("cursor").requires("all").help("With --all, continue from a previous page of this read"))
+            .arg(value("limit").requires("all").help("With --all, maximum projects in this page, 1 to 100 [default: 100]"))
             .arg(toggle("fresh").help("Scan the working tree now instead of using watched status"))
             .arg(toggle("include-temp").help("Include retired temporary agents in the status roster")),
         "project.remove" => c
@@ -351,7 +356,8 @@ fn input_command_agent(name: &str, c: Command) -> Command {
         "agent.stop" => c
             .arg(positional("agent", 1, false).conflicts_with("all").help("Saved agent name or ID to stop"))
             .arg(toggle("all").conflicts_with("release").help("Stop every running agent in this project"))
-            .arg(toggle("release").help("Also release the stopped agent's reserved resources; one target only")),
+            .arg(toggle("release").help("Also release the stopped agent's reserved resources; one target only"))
+            .arg(value("expected_session").long("expected-session").conflicts_with("all").help("Refuse with state-conflict unless this exact session is the target's session")),
         "agent.wake" => c.arg(
             positional("agent", 1, true).help("Running saved agent whose pending mail to offer"),
         ),
@@ -359,7 +365,9 @@ fn input_command_agent(name: &str, c: Command) -> Command {
         "agent.list" => c
             .arg(value("limit").default_value("20").help("Maximum agents in this page"))
             .arg(value("cursor").help("Cursor from a previous page of this same read"))
-            .arg(toggle("include-temp").help("Include retired temporary agents in this page")),
+            .arg(toggle("include-temp").help("Include retired temporary agents in this page"))
+            .arg(toggle("only-temp").help("List only temporary agents; add --include-temp for retired ones too"))
+            .arg(toggle("only-active").help("List only agents with an open session or a process not known to have exited")),
         "agent.create" => c
             .arg(value("harness").help(format!("Choose {} or a configured protocol harness", harness_list())))
             .arg(positional("name", 1, true).help("Name for the new saved agent"))
@@ -371,7 +379,10 @@ fn input_command_agent(name: &str, c: Command) -> Command {
             .arg(value("wire-api").help("Provider wire protocol: responses"))
             .arg(value("reasoning-effort").help("Per-agent reasoning effort"))
             .arg(value("context-window").help("Per-agent positive token count"))
-            .arg(toggle("external").help("Mark this agent eligible for owner-approved external seat leases")),
+            .arg(toggle("external").help("Mark this agent eligible for owner-approved external seat leases"))
+            .arg(toggle("temporary").help("Retire this external agent after it sits idle, with no live seat, for --idle-ttl; requires --external"))
+            .arg(value("idle-ttl").value_name("SECONDS").help("Idle seconds before a --temporary agent is retired (1..=2592000, default 86400)"))
+            .arg(toggle("can-create").help("Also grant can-create, so this agent may delegate within [delegation]")),
         "delegate.start" => c
             .subcommand_negates_reqs(true)
             .arg(value("task").required(true).help("Initial task prompt for the temporary agent"))
@@ -388,7 +399,8 @@ fn input_command_agent(name: &str, c: Command) -> Command {
             .arg(toggle("worktree").help("Work in a new Git worktree and se/delegate/<name> branch, kept outside the repository and removed afterwards only if nothing changed")),
         "delegate.cancel" => c.arg(
             positional("agent", 1, true).help("Temporary agent name or ID to stop and retire"),
-        ),
+        )
+        .arg(value("expected_creator_session").long("expected-creator-session").value_name("SESSION").help("Refuse with state-conflict unless this exact session created the agent")),
         "agent.rename" => c
             .arg(positional("agent", 1, true).help("Saved agent name or ID to rename"))
             .arg(positional("name", 2, true).help("New display name for the saved agent")),
@@ -508,15 +520,15 @@ fn input_command_store(name: &str, c: Command) -> Command {
 fn input_command_config(name: &str, c: Command) -> Command {
     match name {
         "config.get" => c
-            .arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, .profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or delegation.allow, .remote_allow, .max_preset, .max_active_per_parent, .ttl_seconds, .max_depth or .allow_captain_owner_profiles"))
+            .arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, .profile, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or delegation.allow, .remote_allow, .max_preset, .max_active_per_parent, .ttl_seconds, .max_depth or .allow_captain_owner_profiles"))
             .arg(toggle("origin").help("Report where the value comes from")),
         "config.list" => c
             .arg(toggle("origin").help("Report where the settings come from"))
             .arg(value("limit").default_value("100").help("Maximum settings rows in this page"))
             .arg(value("cursor").help("Cursor from a previous page of this same read")),
         "config.set" => {
-            c.arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, agent.<AGENT>.profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or, Owner only, delegation.allow, delegation.remote_allow or delegation.max_preset in config.toml. Edit permission profiles directly in your state home's config.toml."))
-                .arg(positional("setting_value", 2, true).help("Model/provider/endpoint/effort string, positive context token count, null to inherit, an existing permission profile, or true/false for can-create. delegation.allow/remote_allow: comma-separated PROVIDER or PROVIDER:PROFILE entries (such as claude,codex:worker) replacing the list, or none to clear; delegation.max_preset: locked, default, full or none"))
+            c.arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, agent.<AGENT>.profile, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or, Owner only, delegation.allow, delegation.remote_allow or delegation.max_preset in config.toml. Edit permission profiles directly in your state home's config.toml."))
+                .arg(positional("setting_value", 2, true).help("Model/provider/endpoint/effort string, positive context token count, null to inherit, an existing permission profile, or true/false for can-create or external. delegation.allow/remote_allow: comma-separated NAME or NAME:PROFILE entries, NAME being a provider or a named harness (such as claude,codex:worker,opencode:default), replacing the list, or none to allow nothing; delegation.max_preset: locked, default, full or none"))
         }
         "harness.add" => c
             .arg(positional("harness_name", 1, true).help("New harness name: 1..64 letters, digits, underscore or hyphen"))
@@ -653,6 +665,15 @@ fn input_command_continuity(name: &str, c: Command) -> Command {
         "runtime.up" => c.arg(
             toggle("foreground").help("Run the runtime in this terminal instead of detaching"),
         ),
+        "runtime.down" => c
+            .arg(
+                value("expected-generation")
+                    .value_parser(clap::value_parser!(u64))
+                    .help("Stop only the host with this generation, as se status reports it"),
+            )
+            .arg(toggle("if-idle").help(
+                "Refuse, naming each one, while an agent, external seat or pending claim is live",
+            )),
         "installation.uninstall" => c.arg(toggle("yes").help(
             "Confirm unattended removal; OS ownership and agent ancestry checks still apply",
         )),

@@ -27,12 +27,16 @@ pub(super) fn prepare(
     if super::startup_log::StartupLog::success_enabled() {
         entries.push(("SE_STARTUP_LOG".into(), "1".into()));
     }
-    // The restore-window and graceful-stop overrides cross this boundary as
-    // explicit names; they are tuning values, never fleet or session
+    // The restore, graceful-stop and reconnect overrides cross this boundary
+    // as explicit names; they are tuning values, never fleet or session
     // authority. Their explicit values cross raw so the child validator
     // refuses empty, whitespace-only and non-UTF-8 values by name instead of
     // dropping them.
-    for name in [PROVIDER_RESTORE_DEADLINE_ENV, PROVIDER_STOP_GRACE_ENV] {
+    for name in [
+        PROVIDER_RESTORE_DEADLINE_ENV,
+        PROVIDER_STOP_GRACE_ENV,
+        EXTERNAL_PARENT_GRACE_ENV,
+    ] {
         if let Some(value) = std::env::var_os(name) {
             entries.push((name.into(), value));
         }

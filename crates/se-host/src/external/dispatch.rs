@@ -113,22 +113,27 @@ pub(crate) async fn execute(
             project,
             chief_home,
             target,
+            exact_id,
             approve,
+            option_id,
             reason,
         } => {
-            execute_tool_approval_decide(
-                router,
-                (project.as_ref(), chief_home.as_ref()),
-                &target,
+            let decision = crate::OwnerDecision {
+                project: project.as_ref(),
+                chief_home: chief_home.as_ref(),
+                target: &target,
+                exact_id,
                 approve,
-                reason.as_deref(),
-                deadline,
-            )
-            .await
+                option_id: option_id.as_deref(),
+                reason: reason.as_deref(),
+            };
+            execute_tool_approval_decide(router, decision, deadline).await
         }
-        ExternalCall::SessionActivity { lease, state } => {
-            execute_session_activity(router, lease, state)
-        }
+        ExternalCall::SessionActivity {
+            lease,
+            state,
+            session_pinned,
+        } => execute_session_activity(router, lease, state, session_pinned),
     }
 }
 
@@ -156,13 +161,26 @@ fn execute_session_activity(
     router: &HostedRouter,
     lease: ActiveLease,
     state: ActivityState,
+    session_pinned: bool,
 ) -> Result<DispatchOutput> {
     let now_us = crate::runtime::start::now_unix_micros()?;
     let previous = router
         .execution
         .external
-        .report_activity(&lease, state, now_us)?
-        .ok_or_else(inactive_seat)?;
+        .report_activity(&lease, state, now_us, &router.execution.live)?
+        .ok_or_else(|| {
+            if session_pinned {
+                SeError::new(se_types::Detail::StateConflict(
+                    se_types::details::StateConflict {
+                        subject: "session_activity".into(),
+                        reason: "the active external session changed or ended before activity was recorded".into(),
+                        next_step: "Inspect the agent's active external seat (`external.list` or `agent.show`) to obtain its current session_id before retrying.".into(),
+                    },
+                ))
+            } else {
+                inactive_seat()
+            }
+        })?;
     Ok(DispatchOutput::plain(encode(
         "se.session-activity/v1",
         &ExternalSessionActivityOutput {
@@ -186,24 +204,20 @@ fn execute_tool_approval_list(
     let approvals = custody.list_approvals(project, chief_home)?;
     Ok(DispatchOutput::plain(encode(
         "se.approval-list/v1",
-        &ToolApprovalListOutput { approvals },
+        &crate::approvals::bounded_list(approvals)?,
     )?))
 }
 
 async fn execute_tool_approval_decide(
     router: &HostedRouter,
-    scope: (Option<&se_types::ProjectId>, Option<&se_types::ProjectId>),
-    target: &str,
-    approve: bool,
-    reason: Option<&str>,
+    decision: crate::OwnerDecision<'_>,
     deadline: &Deadline,
 ) -> Result<DispatchOutput> {
     let custody = router.execution.custody.get().ok_or_else(|| {
         SeError::invalid("approval", "a live host coordinator with an approval queue")
     })?;
-    let approval = custody
-        .decide_approval(scope.0, scope.1, target, approve, reason, deadline)
-        .await?;
+    let approve = decision.approve;
+    let approval = custody.decide_approval(decision, deadline).await?;
     Ok(DispatchOutput::plain(encode(
         "se.approval-decide/v1",
         &ToolApprovalDecideOutput {

@@ -88,11 +88,72 @@ pub const CAPABILITY_IPC_CAPABILITIES: &str = "ipc.capabilities";
 pub const CAPABILITY_SESSION_PUBLISH_TURN: &str = "session.publish_turn";
 /// The host accepts the external `session_activity` request and gates `mail_wait` on it.
 pub const CAPABILITY_SESSION_ACTIVITY: &str = "session.activity";
+/// The host accepts `tool_approval_list` and `tool_approval_decide`, and its approvals
+/// carry `summary_complete` and the redacted `request`.
+pub const CAPABILITY_TOOL_APPROVALS: &str = "tool_approvals";
+/// An approval ID stands for one parked request and is never used again, a request
+/// without its own action is incomplete, approvals carry `grant`, and
+/// `tool_approval_decide` accepts `exact_id`.
+pub const CAPABILITY_TOOL_APPROVALS_BOUND: &str = "tool_approvals.bound";
+/// The host answers `project.status` with `all`, paged by `cursor` and `limit`, and
+/// `harness.list` for the Owner, whose rows describe each harness's launch and whether
+/// this host can start it.
+pub const CAPABILITY_IPC_OWNER_QUERIES: &str = "ipc.owner_queries";
+/// `agent.list` accepts `only_temp` and `only_active`, applied before the page limit, and
+/// `state` follows an external agent's seat.
+pub const CAPABILITY_AGENT_LIST_FILTERS: &str = "agent.list_filters";
+/// The host refuses a stop marked `if_idle` while anything is live, reports temporary
+/// agents that outlived a stopped parent, accepts turns with some usage counts missing,
+/// and lets an Owner connect while an agent launch is being recorded.
+pub const CAPABILITY_HOST_ALWAYS_ON: &str = "host.always_on";
+/// An ACP request is shown as sent and says when an earlier update disagrees, an
+/// update that changes a waiting call ends its approval, `request` carries `options`
+/// and `redacted_paths`, and `tool_approval_decide` accepts `option_id`.
+pub const CAPABILITY_TOOL_APPROVALS_ACP_EXACT: &str = "tool_approvals.acp_exact";
+/// The host resolves built-in harness names on `project.init` and accepts per-agent
+/// `profile`, `external`, and `no_provider_mcp`.
+pub const CAPABILITY_PROJECT_INIT_OPTIONS: &str = "project.init_options";
+/// The host accepts `config.set` and `config.get` for `agent.<AGENT>.external`.
+pub const CAPABILITY_AGENT_EXTERNAL_CONFIG: &str = "agent.external_config";
+/// The host enforces optimistic-concurrency preconditions (`expected_session_id` on
+/// `agent.stop`, `expected_harness`/`expected_model`/`expected_profile` on `agent.launch`,
+/// and `session_id` on external `session_activity` and `mail_wait`).
+pub const CAPABILITY_SESSION_PRECONDITIONS: &str = "session.preconditions";
+/// The host accepts `temporary`, `idle_ttl_seconds` and `can_create` on `agent.create`,
+/// and `delegate.cancel` retires a temporary external agent.
+pub const CAPABILITY_AGENT_TEMPORARY_EXTERNAL: &str = "agent.temporary_external";
+/// Temporary helpers of an external agent stop when its seat is revoked, retired, or
+/// dropped without reconnecting within the grace.
+pub const CAPABILITY_EXTERNAL_PARENT_CASCADE: &str = "external.parent_cascade";
+/// Agent rows and events carry `creator_session_id`, `delegate.cancel` accepts
+/// `expected_creator_session_id`, and a caller whose session ended starts nothing.
+pub const CAPABILITY_SESSION_PROVENANCE: &str = "session.provenance";
+/// The long-poll IPC exchange carries `message.wait`, so an `mcp --stdio` seat can wait
+/// for mail with `stateengine_msg_wait`.
+pub const CAPABILITY_MCP_MSG_WAIT: &str = "mcp.msg_wait";
+/// `delegation.allow` and `delegation.remote_allow` take named ACP harnesses, and
+/// `config.get` tells an unset list from an empty one.
+pub const CAPABILITY_DELEGATION_HARNESS_ALLOW: &str = "delegation.harness_allow";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
     CAPABILITY_SESSION_PUBLISH_TURN,
     CAPABILITY_SESSION_ACTIVITY,
+    CAPABILITY_TOOL_APPROVALS,
+    CAPABILITY_TOOL_APPROVALS_BOUND,
+    CAPABILITY_TOOL_APPROVALS_ACP_EXACT,
+    CAPABILITY_PROJECT_INIT_OPTIONS,
+    CAPABILITY_AGENT_EXTERNAL_CONFIG,
+    CAPABILITY_SESSION_PRECONDITIONS,
+    CAPABILITY_AGENT_TEMPORARY_EXTERNAL,
+    CAPABILITY_EXTERNAL_PARENT_CASCADE,
+    CAPABILITY_SESSION_PROVENANCE,
+    CAPABILITY_MCP_MSG_WAIT,
+    CAPABILITY_DELEGATION_HARNESS_ALLOW,
+    CAPABILITY_IPC_OWNER_QUERIES,
+    crate::events::EVENTS_LIVE_UPDATES_CAPABILITY,
+    CAPABILITY_AGENT_LIST_FILTERS,
+    CAPABILITY_HOST_ALWAYS_ON,
 ];
 
 pub struct ClientHello {

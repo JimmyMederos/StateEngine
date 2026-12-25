@@ -63,6 +63,8 @@ pub use route::{
 #[cfg(feature = "listener")]
 pub(crate) mod executor;
 #[cfg(feature = "listener")]
+mod external_rows;
+#[cfg(feature = "listener")]
 mod long_read;
 #[cfg(feature = "listener")]
 mod planning;
@@ -113,6 +115,10 @@ pub use capture::{CaptureHandle, CaptureRestoreReport, CaptureUnavailable, Trans
 mod failure;
 #[cfg(feature = "listener")]
 mod live;
+#[cfg(feature = "listener")]
+mod live_work;
+#[cfg(feature = "listener")]
+pub use live_work::LiveWork;
 #[cfg(feature = "listener")]
 pub(crate) mod tasks;
 #[cfg(feature = "listener")]

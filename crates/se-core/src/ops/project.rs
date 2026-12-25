@@ -445,7 +445,7 @@ pub fn find_saved_agent<R: Snapshot>(
     Err(refuse("principal inventory exceeded its finite bound"))
 }
 
-/// Verify an existing saved agent matches the requested provider and harness.
+/// Verify an existing saved agent matches the requested provider, harness, and external flag.
 pub fn verify_saved_agent(row: &super::AgentRow, input: &super::ProjectInit) -> Result<()> {
     if input
         .provider
@@ -464,6 +464,15 @@ pub fn verify_saved_agent(row: &super::AgentRow, input: &super::ProjectInit) -> 
         return Err(SeError::invalid(
             "initial harness",
             "the existing agent keeps its saved harness; create another agent with --harness to select a different one",
+        ));
+    }
+    if input.external && !row.external_seat.as_ref().is_some_and(|seat| seat.eligible) {
+        return Err(SeError::invalid(
+            "initial external seat",
+            &format!(
+                "the existing agent is not marked external; update it with `se config set agent.{}.external true`",
+                row.name
+            ),
         ));
     }
     Ok(())
@@ -538,17 +547,17 @@ pub fn ensure_preset_profile(
 }
 
 /// Whether a saved agent's stored profile name or permission level disagrees
-/// with the target `preset` in `configuration`.
+/// with `target_profile` in `configuration`.
 pub fn agent_profile_needs_sync<R: Snapshot>(
     cx: &mut Cx<'_, R>,
     configuration: &se_config::config_policy::ConfigFile,
     row: &super::AgentRow,
-    preset: se_config::config_policy::Preset,
+    target_profile: &str,
 ) -> Result<bool> {
-    if row.profile != preset.name() {
+    if row.profile != target_profile {
         return Ok(true);
     }
-    let resolved = configuration.resolve_profile(preset.name(), row.provider, true)?;
+    let resolved = configuration.resolve_profile(target_profile, row.provider, true)?;
     let expected = super::agent::permission_of(&resolved);
     let saved = cx
         .read
@@ -644,22 +653,25 @@ pub fn initial_agent_op(input: &super::ProjectInit) -> Result<super::AnyOp> {
         name: input.agent.clone(),
         provider: input.provider,
         model: input.model.clone(),
-        profile: input.preset.map(|preset| preset.name().to_owned()),
+        profile: input.requested_profile().map(str::to_owned),
         idempotency_key: phase_key(&input.idempotency_key, "agent")?,
-        external: false,
+        external: input.external,
+        temporary: false,
+        idle_ttl_seconds: None,
+        can_create: false,
     }))
 }
 
 /// Build the `ConfigSet` operation that updates an existing initial agent's
-/// saved profile to the explicitly requested `--preset`.
+/// saved profile to the explicitly requested `--profile` or `--preset`.
 pub fn initial_agent_profile_op(
     agent: &se_types::AgentId,
     input: &super::ProjectInit,
-    preset: se_config::config_policy::Preset,
+    target_profile: &str,
 ) -> Result<super::AnyOp> {
     Ok(super::AnyOp::ConfigSet(super::ConfigSet {
         key: format!("agent.{agent}.profile"),
-        value: preset.name().to_owned(),
+        value: target_profile.to_owned(),
         idempotency_key: phase_key(&input.idempotency_key, "agent-profile")?,
     }))
 }

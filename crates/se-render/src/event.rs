@@ -39,12 +39,9 @@ fn present(value: &HistoryEvent, conversation_page: bool, out: &mut impl Write) 
                 .and_then(serde_json::Value::as_str)
         })
         .flatten();
-    let heading = match meta_kind {
-        Some("captured-tool") => "Tool action",
-        Some("acp-permission-refusal") => "Permission refused",
-        Some("acp-permission-approval") => "Permission approved",
-        _ => title(&value.kind),
-    };
+    let heading = meta_kind
+        .and_then(transcript_event_heading)
+        .unwrap_or_else(|| title(&value.kind));
     writeln!(
         out,
         "{} — {}",
@@ -134,6 +131,21 @@ fn present(value: &HistoryEvent, conversation_page: bool, out: &mut impl Write) 
         }
     }
     Ok(())
+}
+
+fn transcript_event_heading(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "captured-tool" => "Tool action",
+        "acp-permission-refusal" => "Permission refused",
+        "acp-permission-approval" => "Permission approved",
+        "acp-autonomous-update" => "Agent continued on its own",
+        "acp-helper-update" => "Helper session update",
+        "acp-helper-truncated" => "Helper output truncated",
+        "acp-echo-divergence" => "Prompt echo differed",
+        "acp-autonomous-truncated" => "Autonomous output truncated",
+        "acp-prompt-error" => "Prompt failed",
+        _ => return None,
+    })
 }
 
 fn title(kind: &str) -> &str {

@@ -1,22 +1,32 @@
 //! Permission choices stay attached to their original request. An uncertain
 //! response is never retried as another approval.
+use super::correlate::{CallFacts, SentRequest, agreed_alias, is_foreign_qualified_mcp};
 pub(crate) use super::correlate::{
     CorrelatedTool, FrameLabel, correlate_tool_call, frame_label_claim, inspect_correlated_targets,
 };
-use super::correlate::{agreed_alias, is_foreign_qualified_mcp};
-use super::failure;
-use crate::tool_capture::summary as describe;
+use super::{failure, turn::Turn};
+use crate::harness::binding::ApprovalAnswer;
+use crate::tool_capture::{
+    approval_request::{ApprovalSummary, Asked, CallNotes},
+    coverage, summary as describe,
+};
 pub(crate) use describe::sanitize_summary;
 pub use describe::{describe_refused_tool, describe_tool_call};
+use se_core::ops::{ApprovalOption, ApprovalOptionKind};
 use se_types::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+
+mod options;
 
 /// Refusal reason shared by ACP and Pi RPC when target inspection exceeds
 /// `workspace_targets::MAX_CHECK_PATHS`.
 pub(crate) const TRUNCATED_TARGETS_REFUSAL: &str =
     "Tool call exceeded the 512-path verification limit; target list truncated and refused.";
+
+/// Why a call the preset allows still waits for the Owner.
+const SEVERAL_APPROVALS: &str =
+    "The harness offers several one-time approvals for this call; only the Owner can pick one.";
 
 /// Whether the ACP client advertises and answers `fs/write_text_file` inside
 /// the session's workspace. Derived from the saved profile's sandbox, never
@@ -268,16 +278,10 @@ pub struct PermissionRefusal {
     pub reason: String,
 }
 #[derive(Clone, Serialize)]
-pub struct PermissionOption {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-}
-#[derive(Clone, Serialize)]
 pub struct PermissionView {
     pub request: u64,
     pub tool: Value,
-    pub options: Vec<PermissionOption>,
+    pub options: Vec<ApprovalOption>,
     pub response_uncertain: bool,
 }
 #[derive(Clone, Copy, Default)]
@@ -305,17 +309,24 @@ pub(super) struct Permission {
     pub stateengine_mcp: bool,
     pub policy_reason: Option<&'static str>,
     pub requested_at_us: i64,
+    sent: SentRequest,
+    /// The call as this request and the updates before it describe it.
+    facts: CallFacts,
+    /// What the Owner sees, built once when the request parks.
+    owner_view: Option<ApprovalSummary>,
 }
 impl Permission {
     pub fn parse(number: u64, id: Value, params: &Value) -> Result<Self> {
         // Omit only explicit large edit-body text strings; every target, patch,
         // command, _meta, extra parameter, and unknown field stays whole so
         // oversized permission evidence fails closed at the 64 KiB bound.
-        let tool = params
+        let sent = params
             .get("toolCall")
             .filter(|v| v.is_object())
-            .map(super::turn::bounded_permission_tool)
             .ok_or_else(|| failure("ACP permission", "original tool call is absent"))?;
+        let tool = super::turn::bounded_permission_tool(sent);
+        let facts = CallFacts::of(sent);
+        let sent = SentRequest::new(params, sent, &tool);
         let mut checked = params.clone();
         if let Some(obj) = checked.as_object_mut() {
             obj.insert("toolCall".into(), tool.clone());
@@ -328,27 +339,7 @@ impl Permission {
                 "request exceeds 64 KiB; no truncated choice accepted",
             ));
         }
-        let values = params
-            .get("options")
-            .and_then(Value::as_array)
-            .filter(|v| !v.is_empty() && v.len() <= 32)
-            .ok_or_else(|| failure("ACP permission", "one to 32 original options required"))?;
-        let mut ids = BTreeSet::new();
-        let mut options = Vec::new();
-        for value in values {
-            let id = bounded(value, "optionId", 512)?;
-            let name = bounded(value, "name", 4096)?;
-            let kind = bounded(value, "kind", 64)?;
-            if !ids.insert(id.clone())
-                || !matches!(
-                    kind.as_str(),
-                    "allow_once" | "allow_always" | "reject_once" | "reject_always"
-                )
-            {
-                return Err(failure("ACP permission", "duplicate or unknown option"));
-            }
-            options.push(PermissionOption { id, name, kind });
-        }
+        let options = options::parse(params)?;
         let requested_at_us = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
@@ -369,7 +360,31 @@ impl Permission {
             stateengine_mcp: false,
             policy_reason: None,
             requested_at_us,
+            sent,
+            facts,
+            owner_view: None,
         })
+    }
+    /// Read this request together with what `turn` knows about its call.
+    pub(super) fn correlate(&mut self, turn: &Turn, own: Option<&str>, mode: ServerMatchMode) {
+        let tool = &self.view.tool;
+        let id = tool.get("toolCallId").and_then(Value::as_str);
+        let mut known = id.map(|id| turn.known_call(id)).unwrap_or_default();
+        self.correlated = correlate_tool_call(tool, &turn.tools, own);
+        self.correlated.dispute(&self.facts, &known, &turn.tools);
+        self.stateengine_mcp = is_own_stateengine_mcp(own, mode, &self.correlated, &turn.tools);
+        known.learn(&self.facts);
+        self.facts = known;
+    }
+    /// Places in the shown request that `update` for the same call changes.
+    pub(super) fn changed_by(&self, update: &CallFacts) -> Vec<&'static str> {
+        self.facts.changed_by(update)
+    }
+    fn only(&self, kind: ApprovalOptionKind) -> Option<&ApprovalOption> {
+        options::only(&self.view.options, kind)
+    }
+    fn offers(&self, kind: ApprovalOptionKind) -> bool {
+        self.view.options.iter().any(|option| option.kind == kind)
     }
     pub fn should_park_for_owner(
         &mut self,
@@ -378,53 +393,57 @@ impl Permission {
     ) -> bool {
         if self.targets_truncated
             || !matches!(policy, PermissionPolicy::PresetWithApproval(_))
-            || !self.has_allow_once()
+            || !self.offers(ApprovalOptionKind::AllowOnce)
         {
             return false;
         }
-        match policy.decide_correlated(
+        let reason = match policy.decide_correlated(
             &self.correlated,
             self.targets_truncated,
             workspace,
             self.stateengine_mcp,
         ) {
-            Ok(()) => false,
-            Err(reason) => {
-                self.policy_reason = Some(reason);
-                true
-            }
-        }
+            Ok(()) if self.only(ApprovalOptionKind::AllowOnce).is_some() => return false,
+            Ok(()) => SEVERAL_APPROVALS,
+            Err(reason) => reason,
+        };
+        self.policy_reason = Some(reason);
+        self.owner_view = Some(self.present(workspace));
+        self.sent.release();
+        true
     }
     pub fn automatic_with_workspace(
         &self,
         policy: PermissionPolicy,
         workspace: WorkspaceCheck,
     ) -> (Value, Option<&'static str>) {
-        let (kinds, reason): (&[&str], _) = match policy.decide_correlated(
+        // The answer covers this one call. A persistent one would change the
+        // harness's own future policy, so it is not chosen either way.
+        let (option, reason) = match policy.decide_correlated(
             &self.correlated,
             self.targets_truncated,
             workspace,
             self.stateengine_mcp,
         ) {
-            // An approval covers this one call. A persistent allow would
-            // change the harness's own future policy, so it is not chosen.
-            Ok(()) => (&["allow_once"], None),
-            Err(reason) => (&["reject_once", "reject_always"], Some(reason)),
-        };
-        for kind in kinds {
-            if let Some(option) = self.view.options.iter().find(|v| v.kind == *kind) {
-                return (selected(&option.id), reason);
+            Ok(()) => {
+                let option = self.only(ApprovalOptionKind::AllowOnce);
+                (option, option.is_none().then(|| self.why_not_allowed()))
             }
-        }
-        let persistent_only = self.view.options.iter().any(|v| v.kind == "allow_always");
+            Err(reason) => (self.only(ApprovalOptionKind::RejectOnce), Some(reason)),
+        };
         (
-            cancelled(),
-            reason.or(Some(if persistent_only {
-                "The harness offered only a persistent allow, which would change its own future policy; this tool call was refused. Set the harness's native permission level instead."
-            } else {
-                "The harness offered no allow option; this tool call was refused."
-            })),
+            option.map_or_else(cancelled, |option| selected(&option.id)),
+            reason,
         )
+    }
+    fn why_not_allowed(&self) -> &'static str {
+        if self.offers(ApprovalOptionKind::AllowOnce) {
+            "The harness offered several one-time approvals and this profile asks no Owner to pick one; this tool call was refused."
+        } else if self.offers(ApprovalOptionKind::AllowAlways) {
+            "The harness offered only a persistent allow, which would change its own future policy; this tool call was refused. Set the harness's native permission level instead."
+        } else {
+            "The harness offered no allow option; this tool call was refused."
+        }
     }
     pub fn select(&mut self, option: Option<&str>) -> Result<Value> {
         if self.view.response_uncertain {
@@ -446,43 +465,43 @@ impl Permission {
         self.view.response_uncertain = true;
         Ok(response)
     }
-    pub fn has_allow_once(&self) -> bool {
-        self.view.options.iter().any(|v| v.kind == "allow_once")
-    }
-    pub fn allow_once_id(&self) -> Option<&str> {
-        self.view
-            .options
-            .iter()
-            .find(|v| v.kind == "allow_once")
-            .map(|v| v.id.as_str())
-    }
-    pub fn reject_id(&self) -> Option<&str> {
-        for kind in ["reject_once", "reject_always"] {
-            if let Some(opt) = self.view.options.iter().find(|v| v.kind == kind) {
-                return Some(opt.id.as_str());
-            }
-        }
-        None
+    /// The offered option that carries the Owner's decision; `None` cancels.
+    pub(super) fn answer(&self, answer: &ApprovalAnswer<'_>) -> Result<Option<&ApprovalOption>> {
+        let shown = self.owner_view.as_ref();
+        options::answer(
+            &self.view.options,
+            shown.map_or(&[][..], |view| view.request.options.as_slice()),
+            answer.decision,
+            answer.option_id,
+        )
     }
     pub fn tool_label(&self) -> String {
         describe::tool_label(&self.correlated.tool)
     }
-    pub fn summary(&self) -> String {
-        let raw = describe::describe_tool_call_prioritized(
-            &self.correlated.tool,
-            &self.prioritized_targets,
-        )
-        .unwrap_or_else(|| {
-            let fallback = self
-                .correlated
-                .tool
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("tool call");
-            describe::sanitize_refusal_detail(fallback)
-        });
-        let line = se_types::terminal::line(&raw);
-        crate::tool_capture::redact::cap_utf8(&line, crate::tool_capture::redact::MAX_DETAIL_BYTES)
+    pub fn summary(&self) -> ApprovalSummary {
+        self.owner_view
+            .clone()
+            .unwrap_or_else(|| self.present(WorkspaceCheck::NotRequired))
+    }
+    fn present(&self, workspace: WorkspaceCheck) -> ApprovalSummary {
+        let sent = self.sent.whole_tool(&self.correlated);
+        Asked {
+            tool: &sent,
+            policy_reason: self.policy_reason,
+            prioritized: &self.prioritized_targets,
+            // Without a workspace check these only order the summary.
+            flagged: match workspace {
+                WorkspaceCheck::OutsideOrUnverified => &self.prioritized_targets,
+                WorkspaceCheck::NotRequired | WorkspaceCheck::Contained => &[],
+            },
+            unsent: missing_action(&sent),
+            call: CallNotes {
+                options: &self.view.options,
+                disputed: &self.correlated.disputed,
+                borrowed: &self.correlated.borrowed,
+            },
+        }
+        .describe(&self.correlated.tool)
     }
     /// Combine the policy reason with a sanitized, bounded summary of the
     /// refused command or tool so operators see what was refused.
@@ -496,12 +515,25 @@ impl Permission {
         }
     }
     /// Sanitized, bounded audit summary of an Owner-approved tool call.
-    pub fn describe_approval(&self) -> String {
-        describe::describe_approved_tool_prioritized(
+    pub fn describe_approval(&self, option: &ApprovalOption) -> String {
+        let approved = describe::describe_approved_tool_prioritized(
             &self.correlated.tool,
             &self.prioritized_targets,
-        )
+        );
+        if self.only(ApprovalOptionKind::AllowOnce).is_some() {
+            return approved;
+        }
+        let name = sanitize_summary(&option.name);
+        format!("{approved} Picked option: {name}")
     }
+}
+/// Pointer to the tool's input when nothing in the request says what the call
+/// would do: IDs, a kind, `_meta` and the harness's own labels alone do not.
+fn missing_action(tool: &Value) -> Option<&'static str> {
+    ["rawInput", "locations", "content"]
+        .iter()
+        .all(|key| tool.get(key).is_none_or(coverage::says_nothing))
+        .then_some("/raw_input")
 }
 fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {
     value

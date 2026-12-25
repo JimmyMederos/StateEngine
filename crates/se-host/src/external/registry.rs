@@ -13,6 +13,10 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
+mod live;
+mod orphans;
+pub(crate) use orphans::SeatWatch;
+
 const MAX_PENDING_CLAIMS: usize = 64;
 
 /// Delivered to the exact waiting bridge connection once approved by the Owner.
@@ -156,10 +160,12 @@ pub(crate) struct PendingRevocation {
 pub(crate) struct ExternalRegistry {
     next_lease_generation: AtomicU64,
     state: Mutex<RegistryState>,
+    watch: orphans::Watch,
 }
 
 #[derive(Default)]
 struct RegistryState {
+    orphans: orphans::Orphans,
     pending: BTreeMap<String, PendingClaimEntry>,
     active: BTreeMap<(ProjectId, AgentId), ActiveLease>,
     receivers: BTreeMap<String, ClaimReceiver>,
@@ -172,6 +178,9 @@ struct RegistryState {
     /// can still report `revoked: true` even if an intervening read failed or
     /// managed launch reconciled the pending entry first.
     settled_revocations: BTreeMap<(ProjectId, AgentId), (SessionId, Option<u64>)>,
+    /// Set while a stop asked for only if idle goes ahead: no claim opens and
+    /// no seat is given, though what is left may still end.
+    closing: bool,
 }
 
 impl Default for ExternalRegistry {
@@ -179,6 +188,7 @@ impl Default for ExternalRegistry {
         Self {
             next_lease_generation: AtomicU64::new(1),
             state: Mutex::new(RegistryState::default()),
+            watch: orphans::Watch::default(),
         }
     }
 }
@@ -221,12 +231,19 @@ impl ExternalRegistry {
         agent_id: &AgentId,
     ) -> Result<Arc<tokio::sync::Mutex<()>>> {
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
-        Ok(Arc::clone(
-            guard
-                .agent_locks
-                .entry((project_id.clone(), agent_id.clone()))
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        ))
+        Ok(guard.agent_lock(project_id, agent_id))
+    }
+
+    /// The same lock, taken to give the agent a seat. Refused once this host
+    /// closes, while [`Self::agent_lock`] still lets a seat end.
+    pub(crate) fn approval_lock(
+        &self,
+        project_id: &ProjectId,
+        agent_id: &AgentId,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut guard = self.state.lock().map_err(|_| poisoned())?;
+        guard.require_open()?;
+        Ok(guard.agent_lock(project_id, agent_id))
     }
 
     pub(crate) fn allocate_lease_generation(&self) -> u64 {
@@ -248,6 +265,7 @@ impl ExternalRegistry {
             bridge,
         } = new;
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
+        guard.require_open()?;
         prune_expired(&mut guard);
         if guard.pending.len() >= MAX_PENDING_CLAIMS {
             return Err(SeError::invalid(
@@ -387,13 +405,19 @@ impl ExternalRegistry {
         receiver.rx.try_recv().ok()
     }
 
+    /// Record a seat that was given, or one left to reconcile. The latter is a
+    /// debt to settle, so it is kept even while this host closes.
     pub(crate) fn record_active_lease(&self, lease: ActiveLease) -> Result<()> {
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
+        if !lease.reconcile_required {
+            guard.require_open()?;
+        }
         let key = (lease.project_id.clone(), lease.agent_id.clone());
         let new_session = lease.session_id.clone();
         let new_gen = lease.lease_generation;
         if !lease.reconcile_required {
             guard.settled_revocations.remove(&key);
+            guard.orphans.remove(&key);
         }
         if let Some(previous) = guard.active.insert(key, lease)
             && (previous.session_id != new_session || previous.lease_generation != new_gen)
@@ -507,16 +531,22 @@ impl ExternalRegistry {
         let removed = {
             let mut guard = self.state.lock().map_err(|_| poisoned())?;
             let key = (project_id.clone(), agent_id.clone());
-            if guard.active.get(&key).is_some_and(|l| {
+            let removed = if guard.active.get(&key).is_some_and(|l| {
                 l.session_id == *session_id && l.lease_generation == lease_generation
             }) {
                 guard.active.remove(&key)
             } else {
                 None
+            };
+            if removed.is_some()
+                && let Some(due) = self.watch.due(false)
+            {
+                guard.orphan(key, due);
             }
+            removed
         };
-        if let Some(removed) = removed.as_ref() {
-            removed.retired.send_replace(true);
+        if removed.is_some() {
+            self.seat_ended(removed.as_ref());
         }
         retire_writes(pending, removed.as_ref(), None)?;
         Ok(removed)
@@ -525,7 +555,8 @@ impl ExternalRegistry {
     /// Settle a pending revocation entry for `session_id`: removes the pending
     /// revocation and any matching active lease, optionally records the verified
     /// outcome in `settled_revocations` for Owner delivery, and retires all
-    /// tracked write identities from `pending`.
+    /// tracked write identities from `pending`. Either one ends the seat: this
+    /// host holds no lease for a seat that an exited host left in the store.
     pub(crate) fn settle_pending_revocation(
         &self,
         pending: &crate::PendingWrites,
@@ -534,7 +565,7 @@ impl ExternalRegistry {
         session_id: &SessionId,
         record_settled: bool,
     ) -> Result<Option<ActiveLease>> {
-        let (removed, revocation) = {
+        let (removed, revocation, ended) = {
             let mut guard = self.state.lock().map_err(|_| poisoned())?;
             let key = (project_id.clone(), agent_id.clone());
             let removed = if guard
@@ -547,6 +578,11 @@ impl ExternalRegistry {
                 None
             };
             let revocation = guard.pending_revocations.remove(session_id);
+            let by_owner = revocation.as_ref().is_some_and(|r| r.owner_initiated);
+            let ended = removed.is_some() || revocation.is_some();
+            if ended && let Some(due) = self.watch.due(by_owner) {
+                guard.orphan(key.clone(), due);
+            }
             if record_settled {
                 let lease_gen = removed
                     .as_ref()
@@ -556,13 +592,22 @@ impl ExternalRegistry {
                     .settled_revocations
                     .insert(key, (session_id.clone(), lease_gen));
             }
-            (removed, revocation)
+            (removed, revocation, ended)
         };
-        if let Some(removed) = removed.as_ref() {
-            removed.retired.send_replace(true);
+        if ended {
+            self.seat_ended(removed.as_ref());
         }
         retire_writes(pending, removed.as_ref(), revocation.as_ref())?;
         Ok(removed)
+    }
+
+    /// Release the bridge parked on a removed lease, if this host held one, and
+    /// sweep what the ended seat leaves.
+    fn seat_ended(&self, removed: Option<&ActiveLease>) {
+        if let Some(removed) = removed {
+            removed.retired.send_replace(true);
+        }
+        self.request_sweep();
     }
 
     /// Read-only fenced lookup matching exact `(session_id, lease_generation)`.
@@ -616,6 +661,7 @@ impl ExternalRegistry {
         {
             lease.reconcile_required = true;
         }
+        self.request_sweep();
     }
 
     /// Cheap lock check used by `prepare_route` to defer `ProjectStatus`/`AgentShow`
@@ -632,14 +678,16 @@ impl ExternalRegistry {
     /// Apply a turn report to exactly this healthy, unexpired lease under the
     /// registry lock, so a lease retired after admission is never acknowledged.
     /// Returns the replaced phase, or `None` when that lease is no longer active.
+    /// A turn that began or ended goes to `live` in the order it was applied.
     pub(crate) fn report_activity(
         &self,
         lease: &ActiveLease,
         state: ActivityState,
         now_us: i64,
+        live: &crate::events::live::LiveFeed,
     ) -> Result<Option<super::activity::Phase>> {
         let guard = self.state.lock().map_err(|_| poisoned())?;
-        Ok(guard
+        let previous = guard
             .active
             .get(&(lease.project_id.clone(), lease.agent_id.clone()))
             .filter(|active| {
@@ -648,7 +696,16 @@ impl ExternalRegistry {
                     && !active.reconcile_required
                     && active.expires_at_us > now_us
             })
-            .map(|active| super::activity::report(&active.activity, state)))
+            .map(|active| super::activity::report(&active.activity, state));
+        if previous.is_some_and(|phase| phase.reported() != state) {
+            live.publish(crate::events::live::LiveChange::SeatActivity {
+                project: lease.project_id.clone(),
+                agent: lease.agent_id.clone(),
+                session: lease.session_id.clone(),
+                state: state.as_str(),
+            });
+        }
+        Ok(previous)
     }
 
     /// Returns the healthy unexpired active lease for `(project_id, agent_id)`, if any.

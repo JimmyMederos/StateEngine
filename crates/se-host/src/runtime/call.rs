@@ -11,8 +11,22 @@ use se_store::{Admission, SqliteClient, SqliteReader};
 use std::sync::Arc;
 
 pub enum HostedInput {
-    Operation(AnyOp),
+    Operation(Box<AnyOp>),
     Capture(Box<TrustedCapture>),
+}
+impl HostedInput {
+    pub fn as_op(&self) -> Option<&AnyOp> {
+        match self {
+            Self::Operation(op) => Some(op),
+            Self::Capture(_) => None,
+        }
+    }
+    pub fn as_op_mut(&mut self) -> Option<&mut AnyOp> {
+        match self {
+            Self::Operation(op) => Some(op),
+            Self::Capture(_) => None,
+        }
+    }
 }
 /// Only the host's pinned-source consumer constructs this input; there is no
 /// wire Deserialize or public tool argument that can supply its trusted facts.
@@ -42,6 +56,8 @@ pub struct ExecutionContext {
     pub atlas: Arc<crate::atlas_runtime::read_port::AtlasOwnerPort>,
     pub(crate) mail_waits: Arc<crate::http::mail::Waits>,
     pub(crate) external: Arc<crate::external::ExternalRegistry>,
+    /// What this host tells live subscribers besides stored events.
+    pub(crate) live: Arc<crate::events::live::LiveFeed>,
     pub(crate) owner: se_types::HumanId,
     pub(crate) http_proofs: Arc<crate::http::proof::Challenges>,
     pub(crate) state_directory: std::path::PathBuf,
@@ -78,6 +94,20 @@ pub enum ActiveSessionProfile {
     RunningUnknown,
 }
 
+/// The Owner's answer to one pending tool approval.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnerDecision<'a> {
+    pub project: Option<&'a se_types::ProjectId>,
+    pub chief_home: Option<&'a se_types::ProjectId>,
+    /// An approval ID or, unless `exact_id`, an agent with one pending approval.
+    pub target: &'a str,
+    pub exact_id: bool,
+    pub approve: bool,
+    /// One of the request's offered `options`, by its listed `id`.
+    pub option_id: Option<&'a str>,
+    pub reason: Option<&'a str>,
+}
+
 /// The launch/stop/remove coordinator's entry: it resolves a core custody plan
 /// (native effects plus their FULL commits) for one admitted caller. Installed
 /// through `HostedRuntime::install_custody`; absent, custody plans refuse.
@@ -111,8 +141,23 @@ pub trait CustodyExecutor: Send + Sync {
     fn prepares_status(&self) -> bool {
         false
     }
+    /// What this coordinator is doing for its agents. With `close`, an answer of
+    /// nothing also ends its admission of new work: the caller stops this host.
+    fn live_work(&self, _close: bool) -> se_types::Result<Vec<super::LiveWork>> {
+        Ok(Vec::new())
+    }
     /// Arm the existing TTL timer after a bounded child registration commits.
     fn schedule_ephemeral_expiry(&self, _ttl: std::time::Duration) {}
+    /// Stop the temporary helpers of an external agent whose Owner revoked its
+    /// seat. The caller holds that agent's seat lock.
+    fn external_seat_revoked<'a>(
+        &'a self,
+        _project: &'a se_types::ProjectId,
+        _agent: &'a se_types::AgentId,
+        _deadline: &'a Deadline,
+    ) -> crate::HostFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     /// A failed native hook leaves its cursor with the existing session monitor.
     /// This wake supplies no transcript, capture authority or completion proof.
     fn notify_capture(&self, _session: &crate::SessionIdentity) -> se_types::Result<()> {
@@ -164,11 +209,7 @@ pub trait CustodyExecutor: Send + Sync {
     }
     fn decide_approval<'a>(
         &'a self,
-        _project: Option<&'a se_types::ProjectId>,
-        _chief_home: Option<&'a se_types::ProjectId>,
-        _target: &'a str,
-        _approve: bool,
-        _reason: Option<&'a str>,
+        _decision: OwnerDecision<'a>,
         _deadline: &'a Deadline,
     ) -> crate::HostFuture<'a, se_core::ops::PendingApprovalView> {
         Box::pin(async {

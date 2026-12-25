@@ -41,12 +41,12 @@ impl Planner {
         if super::long_read::is_long(&call.input) {
             return true;
         }
-        match (&call.input, &call.admission.scope) {
-            (HostedInput::Operation(AnyOp::ProjectStatus(_) | AnyOp::AgentShow(_)), _) => {
+        match (call.input.as_op(), &call.admission.scope) {
+            (Some(AnyOp::ProjectStatus(_) | AnyOp::AgentShow(_)), _) => {
                 super::start::now_unix_micros()
                     .is_ok_and(|now_us| self.external.has_reconcilable_leases(now_us))
             }
-            (HostedInput::Operation(asked), scope) => {
+            (Some(asked), scope) => {
                 crate::atlas_queries::patience(&self.atlas, asked, scope, call.folder()).is_some()
             }
             _ => false,
@@ -65,28 +65,27 @@ impl Planner {
                     "this exact context's committed generation",
                 ));
             }
-            let deadline = if let HostedInput::Operation(se_core::ops::AnyOp::AtlasAugment(input)) =
-                &call.input
-            {
-                match input
-                    .deadline
-                    .and_then(|end| end.checked_duration_since(std::time::Instant::now()))
-                    .filter(|remaining| !remaining.is_zero())
-                {
-                    Some(remaining) => deadline.stage(remaining)?,
-                    None => return Ok(None),
-                }
-            } else {
-                deadline
-            };
+            let deadline =
+                if let Some(se_core::ops::AnyOp::AtlasAugment(input)) = call.input.as_op() {
+                    match input
+                        .deadline
+                        .and_then(|end| end.checked_duration_since(std::time::Instant::now()))
+                        .filter(|remaining| !remaining.is_zero())
+                    {
+                        Some(remaining) => deadline.stage(remaining)?,
+                        None => return Ok(None),
+                    }
+                } else {
+                    deadline
+                };
             deadline.remaining()?;
-            let needs_atlas = matches!(&call.input, HostedInput::Operation(operation)
+            let needs_atlas = matches!(call.input.as_op(), Some(operation)
                 if operation.atlas_options().is_some() || matches!(operation,
                     se_core::ops::AnyOp::AtlasAugment(_) | se_core::ops::AnyOp::Resume(_) | se_core::ops::AnyOp::SessionContext(_)));
             let ticket = if needs_atlas {
                 match self.ticket {
                     Ok(ticket) => ticket,
-                    Err(error) if matches!(&call.input, HostedInput::Operation(op) if op.atlas_options().is_some()) =>
+                    Err(error) if matches!(call.input.as_op(), Some(op) if op.atlas_options().is_some()) =>
                     {
                         return Err(error);
                     }

@@ -1,13 +1,11 @@
 //! Finite store reads and protected endpoint/native identity observations for status.
 use super::{execute, files::Files};
 use crate::bootstrap::Bootstrap;
-use se_core::{admission::read_scope, ops::*, scope, store_error::store_error};
+use se_core::{ops::*, scope, store_error::store_error};
 use se_store::{
     Actor, Admission, MailDirection, MessageQuery, ReadStore, RuntimeOwnerHead, Scope, Snapshot,
 };
 use se_types::{Read, Result};
-#[path = "status/projects.rs"]
-mod projects;
 
 pub fn observe<R: ReadStore>(
     cx: &Bootstrap,
@@ -38,7 +36,7 @@ pub fn observe<R: ReadStore>(
 pub struct ObserveOptions<'a> {
     pub watched: Option<&'a AnyOutput>,
     pub defer_git: bool,
-    pub include_temp: bool,
+    pub request: ProjectStatus,
 }
 
 pub fn observe_snapshot<S: Snapshot>(
@@ -89,6 +87,7 @@ pub fn observe_snapshot_watched<S: Snapshot>(
         observe_project(cx, snap, files, admission, project, &options, &mut output)?;
     }
     observe_runtime(files, owner, lease.is_some(), generated, &mut output)?;
+    output.repository_request = Some(options.request);
     Ok(output.into())
 }
 
@@ -105,7 +104,7 @@ fn observe_project<S: Snapshot>(
     let ObserveOptions {
         watched,
         defer_git,
-        include_temp,
+        ref request,
     } = *options;
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = watched;
@@ -159,9 +158,12 @@ fn observe_project<S: Snapshot>(
         direction: MailDirection::OldestFirst,
     };
     let unread = snap.message_count(query).map_err(|e| store_error(&e))?;
-    output.agents = Some(agent_status::page_with_temp(
+    output.agents = Some(agent_status::select(
         super::select::budget(None)?,
-        include_temp,
+        se_store::AgentSelection {
+            include_retired: request.include_temp,
+            ..Default::default()
+        },
         &mut se_core::commit::Cx {
             read: snap,
             admission,
@@ -483,15 +485,18 @@ pub(super) fn finish<R: ReadStore>(
             .into(),
         );
     }
+    let summaries = se_host::project_summaries::Summaries {
+        open: |scope| reader.snapshot(scope),
+        admission,
+        home: &cx.home,
+        deadline: super::session_observation::deadline()?,
+    };
+    let request = value.repository_request.take().unwrap_or_default();
     if cx.selections.status_all {
-        value.scope = "all".into();
-        value.atlas = se_core::ops::status::atlas_view(Ok(Read::Absent {
-            checked: "Select one project with --project to observe its Atlas index.".into(),
-        }));
-        value.projects = Some(projects::page(reader, admission, &cx.home)?);
+        summaries.complete(request, value)?;
     }
     if value.chief.is_none() {
-        value.chief = projects::chief_summary(reader, admission, &cx.home)?;
+        value.chief = summaries.chief()?;
     }
     if value.removal.is_none() {
         let rows = value.agents.as_ref().map_or(&[][..], |page| page.items());

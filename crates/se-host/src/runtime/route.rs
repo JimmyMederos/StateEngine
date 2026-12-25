@@ -16,6 +16,8 @@ use crate::{
 use se_types::{ErrorEnvelope, RenderCx, Result, SeError};
 use std::time::Instant;
 
+mod greeting;
+
 pub enum AcceptedPeer {
     Operation(Box<HostedConnection>),
     Stop(Box<AuthorizedStop>),
@@ -126,7 +128,7 @@ impl HostedRouter {
     }
     pub async fn authenticate(
         &self,
-        mut pending: PendingIpcHandshake,
+        pending: PendingIpcHandshake,
         deadline: &Deadline,
     ) -> Result<AcceptedPeer> {
         self.check_open()?;
@@ -191,15 +193,7 @@ impl HostedRouter {
                 }
             }
         }
-        let context = self.context.clone();
-        let (pending, grant) = self
-            .execution
-            .blocking
-            .run_owned(deadline, move || {
-                let grant = context.handshake(&mut pending);
-                Ok((pending, grant))
-            })
-            .await?;
+        let (pending, grant) = self.greet(pending, deadline).await?;
         let grant = match grant {
             Ok(grant) => grant,
             Err(error) => {
@@ -676,8 +670,7 @@ fn prepare_route(
     deadline: Deadline,
 ) -> Result<RoutedCall> {
     if let Some(admitted_at) = admitted_at
-        && let HostedInput::Operation(se_core::ops::AnyOp::AtlasAugment(input)) =
-            &mut admitted.input
+        && let Some(se_core::ops::AnyOp::AtlasAugment(input)) = admitted.input.as_op_mut()
     {
         input.deadline = Some(admitted_at + se_core::ops::atlas_hook::HOOK_HOST_BUDGET);
     }
@@ -687,7 +680,7 @@ fn prepare_route(
         || hook.is_some()
         || crate::harness_setup::live::needs_reload(&admitted.input, &admitted.admission)
         || admitted.selections.as_ref().is_some_and(|s| s.mail_follow)
-        || matches!(&admitted.input, HostedInput::Operation(op) if op.runs_outside_planner());
+        || matches!(admitted.input.as_op(), Some(op) if op.runs_outside_planner());
     if deferred {
         super::executor::close_read(
             Ok(RoutedCall::Deferred {

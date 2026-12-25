@@ -116,6 +116,8 @@ pub(super) struct Retirement {
     pub credentials_revoked: bool,
     pub process_retired: bool,
     pub session_retired: bool,
+    /// Temporary descendants this end was to stop and could not.
+    pub helpers_left: super::ephemeral::HelpersLeft,
 }
 /// Whether native custody has witnessed an exit and whether that exit was
 /// reconciled natively (leaving no live handle to release). Reconciled custody

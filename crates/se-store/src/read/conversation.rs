@@ -29,7 +29,7 @@ impl SqliteSnapshot {
             "SELECT e.entity_revision,t.event_seq,t.event_seq
              FROM turn_data t INDEXED BY turn_data_session_seq JOIN events e ON e.seq=t.event_seq
              WHERE t.project_id=? AND t.agent_id=? AND t.provider=?
-             AND t.role IN ('user','assistant') AND t.event_seq>? AND t.event_seq<=?
+             AND (t.role IN ('user','assistant') OR (t.role='system' AND t.vendor_ref>='se.notice.v1/acp/' AND t.vendor_ref<'se.notice.v1/acp0' AND (t.vendor_ref LIKE 'se.notice.v1/acp/%/autonomous/%' OR t.vendor_ref LIKE 'se.notice.v1/acp/%/prompt-error/%' OR t.vendor_ref LIKE 'se.notice.v1/acp/%/echo-divergence/%'))) AND t.event_seq>? AND t.event_seq<=?
              AND t.session_id IN ({placeholders}) ORDER BY t.event_seq LIMIT ?"
         );
         let mut params = vec![

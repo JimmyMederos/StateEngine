@@ -73,9 +73,13 @@ impl Session {
         cx: CallContext,
     ) -> Result<String> {
         let until = crate::acp::connection::until(&cx)?;
-        let _input = tokio::time::timeout_at(until, self.input.lock())
-            .await
-            .map_err(|_| failure("ACP input queue", "original admission deadline expired"))?;
+        let _input = self
+            .lock_input(
+                until,
+                "ACP input queue",
+                "original admission deadline expired",
+            )
+            .await?;
         let target_mode = if request.required_mode.is_empty() {
             None
         } else {
@@ -238,6 +242,9 @@ impl Session {
         Ok(())
     }
 
+    fn fail_res<T>(&self, res: Result<T>) -> Result<T> {
+        res.map_err(|err| self.fail_and_return(err))
+    }
     fn fail_and_return(&self, err: SeError) -> SeError {
         match self.fail(err.body.clone()) {
             Ok(()) => err,
@@ -351,10 +358,7 @@ impl Session {
             };
             (state.current_mode.clone(), state.available_modes.clone())
         };
-        let switch_cx = match remaining(cx, until) {
-            Ok(switch_cx) => switch_cx,
-            Err(err) => return Err(self.fail_and_return(err)),
-        };
+        let switch_cx = self.fail_res(remaining(cx, until))?;
         let switched = self
             .connection
             .request(
@@ -365,9 +369,7 @@ impl Session {
             .await;
         match switched {
             Ok(result) => {
-                if let Err(err) = self.synchronize(until).await {
-                    return Err(self.fail_and_return(err));
-                }
+                self.fail_res(self.synchronize(until).await)?;
                 let outcome = {
                     let mut state = self.lock()?;
                     ready(&state)?;
@@ -490,9 +492,13 @@ impl Session {
     pub async fn set_model(&self, model: &str, cx: CallContext) -> Result<()> {
         valid_id(model)?;
         let until = crate::acp::connection::until(&cx)?;
-        let _input = tokio::time::timeout_at(until, self.input.lock())
-            .await
-            .map_err(|_| failure("ACP input queue", "original admission deadline expired"))?;
+        let _input = self
+            .lock_input(
+                until,
+                "ACP input queue",
+                "original admission deadline expired",
+            )
+            .await?;
         let conversation = {
             let mut state = self.lock()?;
             ready(&state)?;
@@ -560,9 +566,13 @@ impl Session {
     pub async fn set_reasoning_effort(&self, effort: &str, cx: CallContext) -> Result<()> {
         valid_id(effort)?;
         let until = crate::acp::connection::until(&cx)?;
-        let _input = tokio::time::timeout_at(until, self.input.lock())
-            .await
-            .map_err(|_| failure("ACP input queue", "original admission deadline expired"))?;
+        let _input = self
+            .lock_input(
+                until,
+                "ACP input queue",
+                "original admission deadline expired",
+            )
+            .await?;
         let (conversation, slot) = {
             let state = self.lock()?;
             ready(&state)?;
@@ -645,7 +655,10 @@ impl Session {
     }
 }
 
-fn reset_open_negotiation(state: &mut State, manual_permissions: ManualPermissionsPolicy) {
+pub(super) fn reset_open_negotiation(
+    state: &mut State,
+    manual_permissions: ManualPermissionsPolicy,
+) {
     state.current_mode = None;
     state.mode_mirror = None;
     state.duplicate_mode_option = false;
