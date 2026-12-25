@@ -40,8 +40,9 @@ pub(crate) fn profile_history(
 
 /// Whether a recorded session's harness differs from the agent's current saved
 /// profile. New sessions record an explicit `SessionHarness::Recorded`; legacy
-/// pre-reconfiguration sessions omitted `"harness"` (`Unrecorded`) and are
-/// compared against the agent's original `ProfileSaved`.
+/// pre-reconfiguration ACP sessions omitted `"harness"` (`Unrecorded`) and are
+/// compared against the agent's original `ProfileSaved`. For non-ACP providers,
+/// matching `recorded_provider == current_profile.provider` is already exact.
 pub(crate) fn session_harness_changed(
     recorded_provider: se_store::Provider,
     recorded_harness: &se_store::SessionHarness,
@@ -54,6 +55,9 @@ pub(crate) fn session_harness_changed(
     match recorded_harness {
         se_store::SessionHarness::Recorded(harness) => *harness != current_profile.harness,
         se_store::SessionHarness::Unrecorded => {
+            if recorded_provider != se_store::Provider::Acp {
+                return false;
+            }
             original_profile.provider != recorded_provider
                 || original_profile.harness != current_profile.harness
         }

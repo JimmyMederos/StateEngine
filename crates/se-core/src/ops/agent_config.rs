@@ -254,7 +254,7 @@ pub fn set<R: Snapshot>(
     {
         return Err(SeError::invalid(
             "project",
-            "a repository project, not the Chief of Staff's coordination home",
+            "a repository project, not the Chief of Staff's coordination home. Select a repository project with --project, or configure the Chief of Staff in config.toml",
         ));
     }
     let agent = match replay_target(&input.idempotency_key, cx)? {

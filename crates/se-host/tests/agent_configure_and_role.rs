@@ -950,12 +950,15 @@ fn chief_of_staff_coordination_home_refuses_configure_and_role_set() -> Check {
         )
         .err()
         .ok_or("expected agent.configure against coordination home to refuse")?;
-        assert!(
-            matches!(
-                cfg_err.code(),
-                Code::UsageInvalidValue | Code::TargetUnknown
-            ),
+        assert_eq!(
+            cfg_err.code(),
+            Code::UsageInvalidValue,
             "unexpected error code for agent.configure on coordination home: {cfg_err}"
+        );
+        assert!(
+            cfg_err.to_string().contains("--project")
+                && cfg_err.to_string().contains("config.toml"),
+            "missing coordination home remedy on agent.configure: {cfg_err}"
         );
 
         let set_err = owner_op(
@@ -967,12 +970,15 @@ fn chief_of_staff_coordination_home_refuses_configure_and_role_set() -> Check {
         )
         .err()
         .ok_or("expected config.set agent.<chief>.role against coordination home to refuse")?;
-        assert!(
-            matches!(
-                set_err.code(),
-                Code::UsageInvalidValue | Code::TargetUnknown
-            ),
+        assert_eq!(
+            set_err.code(),
+            Code::UsageInvalidValue,
             "unexpected error code for config.set role on coordination home: {set_err}"
+        );
+        assert!(
+            set_err.to_string().contains("--project")
+                && set_err.to_string().contains("config.toml"),
+            "missing coordination home remedy on config.set role: {set_err}"
         );
         Ok(())
     })();

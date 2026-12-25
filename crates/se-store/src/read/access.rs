@@ -331,15 +331,23 @@ impl SqliteSnapshot {
         let Some((revision, seq)) = row else {
             return Ok(self.absent("profiles"));
         };
-        let first = if revision > 1 {
-            self.db
+        let original = if revision > 1 {
+            let first = self
+                .db
                 .query_row(
-                    "SELECT e.seq FROM events e JOIN aux_data a ON a.event_seq=e.seq WHERE e.project_id=?1 AND e.kind='profile.saved' AND json_extract(a.facts,'$.agent')=?2 ORDER BY e.seq ASC LIMIT 1",
-                    rusqlite::params![p, agent.as_str()],
+                    "SELECT e.seq FROM events e INDEXED BY events_scope_seq JOIN aux_data a ON a.event_seq=e.seq WHERE e.project_id=?1 AND e.seq>=COALESCE((SELECT first_seq FROM principals WHERE project_id=?1 AND principal_id=?3),0) AND e.seq<?4 AND e.kind='profile.saved' AND e.entity_revision=1 AND json_extract(a.facts,'$.agent')=?2 ORDER BY e.seq ASC LIMIT 1",
+                    rusqlite::params![p, agent.as_str(), a, seq],
                     |r| r.get::<_, i64>(0),
                 )
                 .optional()
-                .map_err(|error| self.read_sql(error))?
+                .map_err(|error| self.read_sql(error))?;
+            let Some(first_seq) = first else {
+                return Err(fail(
+                    StoreErrorCode::Unreadable,
+                    "edited agent profile is missing its initial profile.saved event",
+                ));
+            };
+            Some(Box::new(load(first_seq)?))
         } else {
             None
         };
@@ -347,10 +355,7 @@ impl SqliteSnapshot {
             value: ProjectionRecord {
                 revision: codec::revision(revision)?,
                 current: load(seq)?,
-                original: first
-                    .filter(|s| *s != seq)
-                    .map(|s| load(s).map(Box::new))
-                    .transpose()?,
+                original,
             },
         })
     }

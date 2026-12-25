@@ -298,17 +298,20 @@ pub fn with_project_instructions(prompt: String, instructions: Option<&str>) -> 
     }
 }
 
-/// Append optional saved agent role and project operator instructions sections
-/// to a rendered prompt, keeping them delimited when both are present.
+/// Prepend optional saved agent role before a rendered prompt and append
+/// optional project operator instructions after it, keeping sections delimited
+/// when present. Placing the role first ensures clients that truncate long MCP
+/// `initialize.instructions` payloads keep the seat's saved role.
 pub fn with_start_instructions(
-    mut prompt: String,
+    prompt: String,
     role: Option<&str>,
     project: Option<&str>,
 ) -> String {
-    if let Some(section) = agent_role_section(role) {
-        prompt.push_str("\n\n");
-        prompt.push_str(&section);
-    }
+    let prompt = match agent_role_section(role) {
+        Some(section) if prompt.is_empty() => section,
+        Some(section) => format!("{section}\n\n{prompt}"),
+        None => prompt,
+    };
     with_project_instructions(prompt, project)
 }
 
@@ -356,6 +359,29 @@ mod tests {
             with_atlas.lines().count(),
             SEAT_OPERATING_PROMPT_BASE.lines().count() + 4
         );
+    }
+
+    #[test]
+    fn with_start_instructions_places_agent_role_first_before_operating_prompt() {
+        let prompt = seat_operating_prompt(true);
+        let rendered = with_start_instructions(
+            prompt.clone(),
+            Some("Rust FFI auditor"),
+            Some("Run all gates."),
+        );
+        let role_section = "## Agent role\n\nRust FFI auditor";
+        let project_section = "## Project operator instructions\n\nRun all gates.";
+        assert!(
+            rendered.starts_with(&format!("{role_section}\n\n")),
+            "{rendered}"
+        );
+        assert!(role_section.len() < 2048);
+        assert!(rendered.contains(&prompt));
+        assert!(
+            rendered.ends_with(&format!("\n\n{project_section}")),
+            "{rendered}"
+        );
+        assert_eq!(with_start_instructions(prompt.clone(), None, None), prompt);
     }
 
     #[test]

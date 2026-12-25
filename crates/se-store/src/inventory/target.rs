@@ -105,34 +105,15 @@ impl ReadPhase {
         let Read::Present { value: principal } = head(&self.db, &self.info, row)? else {
             return Err(denied());
         };
-        let row: Option<(i64, i64)> = self
+        let row = self
             .db
             .query_row(
-                "SELECT revision,last_seq FROM profiles WHERE project_id=? AND agent_id=?",
+                "SELECT revision,last_seq,last_seq FROM profiles WHERE project_id=? AND agent_id=?",
                 rusqlite::params![p, a],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(sql)?;
-        let row = match row {
-            Some((revision, last_seq)) => {
-                let first_seq = if revision > 1 {
-                    self.db
-                        .query_row(
-                            "SELECT e.seq FROM events e JOIN aux_data a ON a.event_seq=e.seq WHERE e.project_id=?1 AND e.kind='profile.saved' AND json_extract(a.facts,'$.agent')=?2 ORDER BY e.seq ASC LIMIT 1",
-                            rusqlite::params![p, target.agent.as_str()],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .optional()
-                        .map_err(sql)?
-                        .unwrap_or(last_seq)
-                } else {
-                    last_seq
-                };
-                Some((revision, last_seq, first_seq))
-            }
-            None => None,
-        };
         let profile = head(&self.db, &self.info, row)?;
         let row=self.db.query_row("SELECT revision,last_seq,first_seq FROM sessions WHERE project_id=? AND agent_id=? ORDER BY first_seq DESC LIMIT 1",rusqlite::params![p,a],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(sql)?;
         let session = head(&self.db, &self.info, row)?;

@@ -96,7 +96,7 @@ fn seed_rooted_agent(f: &Fixture) -> Result<(Admission, AgentId), Box<dyn std::e
 
 struct SessionSeed<'a> {
     provider: Provider,
-    harness: Option<&'a str>,
+    harness: SessionHarness,
     native_ref: &'a str,
     salt: u8,
     key: &'a str,
@@ -115,7 +115,7 @@ fn seed_ended_session(
             session: session.clone(),
             agent: agent.clone(),
             provider: seed.provider,
-            harness: se_store::SessionHarness::Recorded(seed.harness.map(str::to_owned)),
+            harness: seed.harness,
             surface: Some(SessionSurface::Headless),
             native_ref: seed.native_ref.into(),
             consent: Consent::Suppressed,
@@ -294,7 +294,7 @@ fn next_launch_isolates_conversations_across_provider_and_acp_harness_switches()
         &agent,
         SessionSeed {
             provider: Provider::Claude,
-            harness: None,
+            harness: SessionHarness::Recorded(None),
             native_ref: "claude-thread-1",
             salt: 11,
             key: "s-claude",
@@ -326,7 +326,7 @@ fn next_launch_isolates_conversations_across_provider_and_acp_harness_switches()
         &agent,
         SessionSeed {
             provider: Provider::Acp,
-            harness: Some("h1"),
+            harness: SessionHarness::Recorded(Some("h1".into())),
             native_ref: "acp-h1-conv",
             salt: 22,
             key: "s-h1",
@@ -446,8 +446,8 @@ fn role_delivered_in_start_instructions_with_and_without_project_instructions() 
     let acp_initial = format!("{rendered}\n\nBegin.");
     let acp_prompt = with_seat_prompt_and_role(false, Some("Rust FFI auditor"), None, &acp_initial);
     assert!(
-        acp_prompt.contains("## Agent role\n\nRust FFI auditor"),
-        "{acp_prompt}"
+        acp_prompt.starts_with("## Agent role\n\nRust FFI auditor\n\n"),
+        "agent role must appear first before operating prompt: {acp_prompt}"
     );
     assert_eq!(
         acp_prompt.matches("Rust FFI auditor").count(),
@@ -459,56 +459,6 @@ fn role_delivered_in_start_instructions_with_and_without_project_instructions() 
         "{acp_prompt}"
     );
     Ok(())
-}
-
-fn seed_unrecorded_acp_session(
-    f: &Fixture,
-    scope: &Admission,
-    agent: &AgentId,
-) -> Result<SessionId, Box<dyn std::error::Error>> {
-    let legacy_session = SessionId::from_parts(1_700_000_000_201, [41; 10])?;
-    let (mut direct, lease) = direct(f)?;
-    direct.append(
-        f.batch(
-            scope.clone(),
-            Some(request("legacy-acp-sess")?),
-            vec![
-                EventBody::SessionPrepared {
-                    session: legacy_session.clone(),
-                    agent: agent.clone(),
-                    provider: Provider::Acp,
-                    harness: SessionHarness::Unrecorded,
-                    surface: Some(SessionSurface::Headless),
-                    native_ref: "acp-legacy-conv-1".into(),
-                    consent: Consent::Suppressed,
-                    generation: 1,
-                    expected: Expected::Absent,
-                },
-                EventBody::SessionActivated {
-                    session: legacy_session.clone(),
-                    expected: Expected::Revision(se_store::Revision {
-                        value: std::num::NonZeroU64::MIN,
-                    }),
-                    incumbent: None,
-                    process: None,
-                    containment: ContainmentFact::NotLaunched,
-                    witnesses: vec![],
-                },
-                EventBody::SessionEnded {
-                    session: legacy_session.clone(),
-                    expected: Expected::Revision(se_store::Revision {
-                        value: std::num::NonZeroU64::new(2).ok_or("rev 2")?,
-                    }),
-                    reason: InputText::Inline("done".into()),
-                    final_turn: None,
-                    final_cursor: None,
-                },
-            ],
-        )?,
-        &*lease,
-    )?;
-    direct.close()?;
-    Ok(legacy_session)
 }
 
 fn assert_session_harness_state(
@@ -636,7 +586,7 @@ fn assert_generic_acp_switch_refuses(
         &generic_agent,
         SessionSeed {
             provider: Provider::Acp,
-            harness: None,
+            harness: SessionHarness::Recorded(None),
             native_ref: "acp-generic-conv-1",
             salt: 46,
             key: "generic-acp-sess",
@@ -688,7 +638,18 @@ fn legacy_unrecorded_acp_session_resumes_before_switch_and_refuses_after_switch(
         None,
         "legacy-p-h1",
     )?;
-    let legacy_session = seed_unrecorded_acp_session(&f, &scope, &agent)?;
+    let legacy_session = seed_ended_session(
+        &f,
+        &scope,
+        &agent,
+        SessionSeed {
+            provider: Provider::Acp,
+            harness: SessionHarness::Unrecorded,
+            native_ref: "acp-legacy-conv-1",
+            salt: 41,
+            key: "legacy-acp-sess",
+        },
+    )?;
     assert_session_harness_state(&f, &scope, &legacy_session, SessionHarness::Unrecorded)?;
     let ctx = ResumeIsolation {
         kernel: &kernel,
@@ -709,4 +670,285 @@ fn legacy_unrecorded_acp_session_resumes_before_switch_and_refuses_after_switch(
     )?;
     assert_switch_isolates_resume(&f, &ctx, legacy_session, "h2", "legacy-h2")?;
     assert_generic_acp_switch_refuses(&f, &kernel, &cfg, &scope)
+}
+
+fn seed_imported_codex_session(
+    f: &Fixture,
+    scope: &Admission,
+    agent: &AgentId,
+    native_ref: &str,
+    salt: u8,
+    key: &str,
+) -> Result<SessionId, Box<dyn std::error::Error>> {
+    let session = SessionId::from_parts(1_700_000_000_400 + u64::from(salt), [salt; 10])?;
+    let (mut direct, lease) = direct(f)?;
+    let mut batch = f.batch(
+        scope.clone(),
+        Some(request(key)?),
+        vec![
+            EventBody::SessionPrepared {
+                session: session.clone(),
+                agent: agent.clone(),
+                provider: Provider::Codex,
+                harness: SessionHarness::Recorded(None),
+                surface: None,
+                native_ref: native_ref.into(),
+                consent: Consent::Capture,
+                generation: 1,
+                expected: Expected::Absent,
+            },
+            EventBody::SessionEnded {
+                session: session.clone(),
+                expected: Expected::Revision(se_store::Revision {
+                    value: std::num::NonZeroU64::MIN,
+                }),
+                reason: InputText::Inline("imported".into()),
+                final_turn: None,
+                final_cursor: None,
+            },
+        ],
+    )?;
+    for event in &mut batch.events {
+        event.header.door = Door::Import;
+    }
+    direct.append(batch, &*lease)?;
+    direct.close()?;
+    Ok(session)
+}
+
+fn assert_codex_resume_succeeds_without_harness_changed(
+    f: &Fixture,
+    ctx: &ResumeIsolation<'_>,
+    expected_conversation: &str,
+    key: &str,
+) -> Check {
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let mut snap = reader.snapshot(ReadScope {
+        admission: ctx.scope.clone(),
+        visibility: Visibility::Owner,
+    })?;
+    let mut cx = Cx {
+        admission: ctx.scope,
+        read: &mut snap,
+    };
+    let plan = process_plan::launch(
+        ctx.kernel,
+        AgentLaunch {
+            target_agent_id: Some(ctx.agent.clone()),
+            resume: Some(ResumeSelection::Latest(true)),
+            model: None,
+            task: None,
+            detach: true,
+            override_live: false,
+            force_selection: None,
+            expected_harness: Some("codex".into()),
+            expected_model: None,
+            expected_profile: None,
+            idempotency_key: IdempotencyKey::new(key)?,
+            owner_agent: None,
+            owner_provider: None,
+        },
+        ctx.cfg,
+        &mut cx,
+    )?;
+    assert!(
+        matches!(plan.conversation, Read::Present { ref value } if value.as_str() == expected_conversation),
+        "expected Codex conversation {expected_conversation} to resume cleanly: {:?}",
+        plan.conversation
+    );
+    let show = se_core::ops::agent_status::show(
+        se_core::ops::AgentShow {
+            target_agent_id: Some(ctx.agent.clone()),
+        },
+        &mut cx,
+    )?;
+    let Read::Present { value: row } = show.agent else {
+        return Err("expected present agent row".into());
+    };
+    assert_ne!(
+        row.resume.mode, "new",
+        "Codex session falsely advised fresh launch: {:?}",
+        row.resume
+    );
+    assert!(
+        !row.resume
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("harness changed"),
+        "Codex session falsely reported harness changed: {:?}",
+        row.resume
+    );
+    snap.close()?;
+    Ok(())
+}
+
+#[test]
+fn non_acp_unrecorded_and_imported_codex_sessions_resume_after_claude_default_profile() -> Check {
+    let f = Fixture::new()?;
+    seed(&f)?;
+    let (scope, agent_a) = seed_rooted_agent(&f)?;
+    let cfg = test_config();
+    let kernel = Kernel::new(CallFacts {
+        event: EventId::from_parts(1_700_000_000_500, [51; 10])?,
+        message: se_types::MessageId::from_parts(1_700_000_000_501, [52; 10])?,
+        agent: AgentId::from_parts(1_700_000_000_502, [53; 10])?,
+        profile_event: EventId::from_parts(1_700_000_000_503, [54; 10])?,
+        notification_event: EventId::from_parts(1_700_000_000_504, [55; 10])?,
+        notification_message: se_types::MessageId::from_parts(1_700_000_000_505, [56; 10])?,
+        occurred_at_us: 1_700_000_000_000_000,
+        door: Door::Cli,
+    })?
+    .with_configuration(cfg.clone())?;
+
+    // Case A: initial profile saved as Claude, later replaced with Codex, with a legacy
+    // Unrecorded Codex session -> --resume succeeds and agent.show does not advise harness changed.
+    save_agent_profile(
+        &f,
+        &scope,
+        &agent_a,
+        Provider::Claude,
+        None,
+        None,
+        "case-a-p1",
+    )?;
+    let codex_ref_a = "00000000-0000-4000-8000-0000000000a1";
+    let sess_a = seed_ended_session(
+        &f,
+        &scope,
+        &agent_a,
+        SessionSeed {
+            provider: Provider::Codex,
+            harness: SessionHarness::Unrecorded,
+            native_ref: codex_ref_a,
+            salt: 61,
+            key: "case-a-codex-sess",
+        },
+    )?;
+    assert_session_harness_state(&f, &scope, &sess_a, SessionHarness::Unrecorded)?;
+    save_agent_profile(
+        &f,
+        &scope,
+        &agent_a,
+        Provider::Codex,
+        None,
+        Some(1),
+        "case-a-p2",
+    )?;
+    let ctx_a = ResumeIsolation {
+        kernel: &kernel,
+        cfg: &cfg,
+        scope: &scope,
+        agent: &agent_a,
+    };
+    assert_codex_resume_succeeds_without_harness_changed(&f, &ctx_a, codex_ref_a, "case-a-resume")?;
+
+    assert_configure_and_imported_codex_resume(&f, &kernel, &cfg, &scope)
+}
+
+fn assert_configure_and_imported_codex_resume(
+    f: &Fixture,
+    kernel: &Kernel,
+    cfg: &ConfigFile,
+    scope: &Admission,
+) -> Check {
+    // Case B: Claude-default agent with an Unrecorded Codex session reconfigured via
+    // Owner agent.configure --harness codex, plus an imported Codex session (Recorded(None)).
+    let agent_b = AgentId::from_parts(1_700_000_000_550, [62; 10])?;
+    let (mut direct_store, lease) = direct(f)?;
+    direct_store.append(
+        f.batch(
+            scope.clone(),
+            Some(request("case-b-register")?),
+            vec![EventBody::PrincipalRegistered {
+                principal: Actor::Agent(agent_b.clone()),
+                kind: PrincipalKind::Agent,
+                owner: f.owner.clone(),
+                created_by: None,
+                name: "imported-codex".into(),
+                role: String::new(),
+                ephemeral: None,
+                expected: Expected::Absent,
+            }],
+        )?,
+        &*lease,
+    )?;
+    direct_store.close()?;
+    save_agent_profile(
+        f,
+        scope,
+        &agent_b,
+        Provider::Claude,
+        None,
+        None,
+        "case-b-p1",
+    )?;
+    let codex_ref_b1 = "00000000-0000-4000-8000-0000000000b1";
+    seed_ended_session(
+        f,
+        scope,
+        &agent_b,
+        SessionSeed {
+            provider: Provider::Codex,
+            harness: SessionHarness::Unrecorded,
+            native_ref: codex_ref_b1,
+            salt: 63,
+            key: "case-b-unrecorded-sess",
+        },
+    )?;
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let mut snap = reader.snapshot(ReadScope {
+        admission: scope.clone(),
+        visibility: Visibility::Owner,
+    })?;
+    let mut cx = Cx {
+        admission: scope,
+        read: &mut snap,
+    };
+    let (configure_batch, _) = se_core::ops::agent::configure(
+        kernel,
+        se_core::ops::administration::AgentConfigure {
+            agent: agent_b.as_str().to_owned(),
+            harness: Some("codex".into()),
+            model: None,
+            reasoning_effort: None,
+            profile: None,
+            role: None,
+            expected_harness: None,
+            expected_model: None,
+            expected_profile: None,
+            idempotency_key: IdempotencyKey::new("case-b-configure-codex")?,
+        },
+        cfg,
+        &se_core::admission::HumanTerminal::OutsideAgentTree,
+        &mut cx,
+    )?;
+    snap.close()?;
+    let (mut direct_store, lease) = direct(f)?;
+    direct_store.append(configure_batch, &*lease)?;
+    direct_store.close()?;
+
+    let ctx_b = ResumeIsolation {
+        kernel,
+        cfg,
+        scope,
+        agent: &agent_b,
+    };
+    assert_codex_resume_succeeds_without_harness_changed(
+        f,
+        &ctx_b,
+        codex_ref_b1,
+        "case-b-resume-unrecorded",
+    )?;
+
+    let codex_ref_b2 = "00000000-0000-4000-8000-0000000000b2";
+    let imported =
+        seed_imported_codex_session(f, scope, &agent_b, codex_ref_b2, 64, "case-b-imported-sess")?;
+    assert_session_harness_state(f, scope, &imported, SessionHarness::Recorded(None))?;
+    assert_codex_resume_succeeds_without_harness_changed(
+        f,
+        &ctx_b,
+        codex_ref_b2,
+        "case-b-resume-imported",
+    )
 }

@@ -65,7 +65,7 @@ impl TurnContext<'_> {
                 session: self.session.clone(),
                 agent: self.agent.clone(),
                 provider: self.provider,
-                harness: se_store::SessionHarness::Unrecorded,
+                harness: se_store::SessionHarness::Recorded(None),
                 native_ref: reference.unwrap_or_default().into(),
                 surface: None,
                 consent: Consent::Capture,

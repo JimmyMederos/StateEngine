@@ -192,9 +192,12 @@ async fn an_unloadable_agent_role_is_named_to_the_seat_instead_of_dropped() -> C
     };
     let reply = initialize(&mut backend).await?;
     let text = instructions(&reply).ok_or("initialize carried no instructions")?;
+    assert!(
+        text.starts_with("## Agent role\n\n"),
+        "agent role section must precede operating prompt: {text}"
+    );
     let section = text
-        .split_once("## Agent role\n\n")
-        .map(|(_, section)| section)
+        .strip_prefix("## Agent role\n\n")
         .ok_or("no agent role section")?;
     assert!(
         section.starts_with("This agent's saved role could not be loaded: "),
