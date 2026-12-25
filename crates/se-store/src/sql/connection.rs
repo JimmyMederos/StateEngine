@@ -35,6 +35,27 @@ pub fn connect_checked(
     configure(&c, path, writable, timeout)?;
     Ok(c)
 }
+/// Open a checkpointed database in SQLite read-only `immutable=1` mode so
+/// reading a stopped home never creates `-wal` or `-shm` sidecar files.
+/// Callers must verify that no writer holds the runtime lock and that no
+/// `-wal`/`-shm`/`-journal` sidecars exist before calling this.
+pub fn connect_immutable_checked(
+    path: &Path,
+    timeout: Duration,
+    check: impl FnOnce(&Connection) -> StoreResult<()>,
+) -> StoreResult<Connection> {
+    let c = open_with_name(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_URI,
+        |resolved| se_proc::sqlite_checkpoint_uri(&resolved).map(PathBuf::from),
+    )?;
+    check(&c)?;
+    configure(&c, path, false, timeout)?;
+    Ok(c)
+}
 pub fn open(path: &Path, flags: OpenFlags) -> StoreResult<Connection> {
     open_with_name(path, flags, Ok)
 }

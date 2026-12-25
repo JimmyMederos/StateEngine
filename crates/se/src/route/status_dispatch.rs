@@ -222,6 +222,7 @@ pub(super) fn dispatch(
     op: &AnyOp,
     mut snapshot: se_store::SqliteSnapshot,
     owner: Option<Read<se_store::RuntimeOwnerHead>>,
+    stopped_lock_held: bool,
 ) -> Result<AnyOutput> {
     let RouteContext {
         cx,
@@ -238,7 +239,7 @@ pub(super) fn dispatch(
     // build stays authoritative, so status is still honest when the daemon
     // is absent or stale; only the wall time changes, from the sum of the
     // two to the longer of them.
-    let ask_daemon = uses_host_observation(cx, files, &mut snapshot, caller);
+    let ask_daemon = !stopped_lock_held && uses_host_observation(cx, files, &mut snapshot, caller);
     // The request owns everything it needs, so it runs on an unscoped thread
     // and this frame never waits for it unless the answer is used below. A
     // local error, a removed project or `--all` therefore returns at once
@@ -263,6 +264,7 @@ pub(super) fn dispatch(
             watched: None,
             defer_git,
             request: request.clone(),
+            stopped_lock_held,
         },
     );
     #[cfg(any(windows, target_os = "macos"))]

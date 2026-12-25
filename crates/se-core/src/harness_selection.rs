@@ -162,3 +162,20 @@ pub fn ensure_launch_provider(
     }
     false
 }
+
+/// Under `--no-config-write`, refuse an unconfigured built-in catalog harness
+/// that would require writing `[harnesses.<name>]` to `config.toml`.
+pub fn check_no_config_write_harness(configuration: &ConfigFile, name: &str) -> Result<()> {
+    if !configuration.harnesses.contains_key(name)
+        && !Provider::from_id(name).is_some_and(|p| p.registration().selectable)
+        && catalog::presets()?.contains_key(name)
+    {
+        return Err(SeError::invalid(
+            "--no-config-write",
+            &format!(
+                "a harness already configured in config.toml; '{name}' is not configured there. Configure [harnesses.{name}] in config.toml first, or omit --no-config-write."
+            ),
+        ));
+    }
+    Ok(())
+}

@@ -232,8 +232,10 @@ fn profile_head_bounds_original_lookup_by_first_seq_and_refuses_missing_initial_
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     assert!(
-        plan.iter().any(|step| step.contains("events_scope_seq")),
-        "profile_head query plan must use events_scope_seq: {plan:?}"
+        plan.iter().any(|step| {
+            step.contains("events_scope_seq") && step.contains("seq>?") && step.contains("seq<?")
+        }),
+        "profile_head query plan must bound seq on events_scope_seq: {plan:?}"
     );
 
     // Removing the initial revision-1 profile.saved event must surface as Unreadable,

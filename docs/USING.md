@@ -28,7 +28,7 @@ se init --provider codex          # or --provider claude
 
 In PowerShell, for example, use `cd "C:\path\to\your\repo"`. If the folder is not a
 Git repository yet, run `git init` there first. Init registers the folder and creates
-the saved agent named `main`. It writes no files into your working tree and does not
+the saved agent named `main` (pass `--no-config-write` to register a project without creating or modifying home `config.toml`). It writes no files into your working tree and does not
 change Git history; once the repository has a `HEAD` commit, init records the
 project's identity in `.git/stateengine/` so the project can be found again if the
 folder moves. It ends by printing the exact

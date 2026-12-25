@@ -228,6 +228,7 @@ fn decode_project(
             profile: text(m, "profile"),
             external: flag(m, "external"),
             no_provider_mcp: ProviderMcpSetup::from_skip(flag(m, "no_provider_mcp")),
+            no_config_write: HomeConfigWrite::from_skip(flag(m, "no_config_write")),
             launch: flag(m, "launch"),
             adopt: flag(m, "adopt"),
             idempotency_key: key()?,

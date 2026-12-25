@@ -14,7 +14,15 @@ pub struct ClientOptions {
     pub cancelled: Arc<AtomicBool>,
 }
 
+/// Finite bound for the wire `ClientHello` / `ServerHello` exchange after
+/// peer executable proof completes (prevents slow-trickle pre-auth DoS).
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Finite bound for cold-disk SHA-256 peer executable proof on large (~250 MB)
+/// native binaries before they enter the OS page cache.
+pub const PEER_PROOF_TIMEOUT: Duration = se_proc::native_ipc::DEFAULT_PEER_PROOF_TIMEOUT;
+/// Client peer-proof read timeout with headroom above `PEER_PROOF_TIMEOUT` so
+/// the server's typed timeout refusal arrives before the client drops the socket.
+pub const CLIENT_PEER_PROOF_TIMEOUT: Duration = Duration::from_secs(25);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -204,6 +212,29 @@ mod tests {
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         assert!(Deadline::from_long_poll_options(&zero).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn peer_proof_timeout_covers_cold_disk_and_respects_tighter_caller_bound()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            PEER_PROOF_TIMEOUT,
+            se_proc::native_ipc::DEFAULT_PEER_PROOF_TIMEOUT
+        );
+        assert_eq!(PEER_PROOF_TIMEOUT, Duration::from_secs(20));
+        assert_eq!(CLIENT_PEER_PROOF_TIMEOUT, Duration::from_secs(25));
+        assert!(CLIENT_PEER_PROOF_TIMEOUT > PEER_PROOF_TIMEOUT);
+        assert!(CLIENT_PEER_PROOF_TIMEOUT <= CALL_TIMEOUT);
+        assert_eq!(HELLO_TIMEOUT, Duration::from_secs(5));
+        let tight = ClientOptions {
+            expected_generation: None,
+            timeout: Duration::from_millis(250),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let budget = Deadline::from_options(&tight)?;
+        let staged = budget.stage(PEER_PROOF_TIMEOUT)?;
+        assert!(staged.budget() <= Duration::from_millis(250));
         Ok(())
     }
 }

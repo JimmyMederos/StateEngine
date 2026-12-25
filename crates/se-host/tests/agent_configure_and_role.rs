@@ -957,7 +957,7 @@ fn chief_of_staff_coordination_home_refuses_configure_and_role_set() -> Check {
         );
         assert!(
             cfg_err.to_string().contains("--project")
-                && cfg_err.to_string().contains("config.toml"),
+                && cfg_err.to_string().contains("se chief init"),
             "missing coordination home remedy on agent.configure: {cfg_err}"
         );
 
@@ -977,7 +977,7 @@ fn chief_of_staff_coordination_home_refuses_configure_and_role_set() -> Check {
         );
         assert!(
             set_err.to_string().contains("--project")
-                && set_err.to_string().contains("config.toml"),
+                && set_err.to_string().contains("se chief init"),
             "missing coordination home remedy on config.set role: {set_err}"
         );
         Ok(())

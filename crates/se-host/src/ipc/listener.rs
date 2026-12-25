@@ -5,7 +5,7 @@ use super::*;
 mod channel;
 use crate::client::{
     auth, endpoint as codec,
-    lease::{Deadline, HELLO_TIMEOUT, WRITE_TIMEOUT, native_error},
+    lease::{Deadline, HELLO_TIMEOUT, PEER_PROOF_TIMEOUT, WRITE_TIMEOUT, native_error},
     wire,
 };
 use channel::{bounded, receive, send};
@@ -188,10 +188,10 @@ impl IpcListener {
                 }
             }
         };
-        let deadline = Deadline::from_options(&crate::client::ClientOptions {
+        let proof_deadline = Deadline::from_options(&crate::client::ClientOptions {
             expected_generation: None,
-            timeout: HELLO_TIMEOUT,
-            cancelled,
+            timeout: PEER_PROOF_TIMEOUT,
+            cancelled: Arc::clone(&cancelled),
         })?;
         let preauth_slot = match Arc::clone(&self.preauth).try_acquire_owned() {
             Ok(slot) => Some(slot),
@@ -208,7 +208,8 @@ impl IpcListener {
             preauth_slot,
             incoming_slot,
             connections: Arc::clone(&self.connections),
-            deadline,
+            proof_deadline,
+            cancelled,
         })
     }
 }
@@ -222,11 +223,12 @@ pub struct AcceptedIpcStream {
     preauth_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     incoming_slot: tokio::sync::OwnedSemaphorePermit,
     connections: Arc<Semaphore>,
-    deadline: Deadline,
+    proof_deadline: Deadline,
+    cancelled: Arc<AtomicBool>,
 }
 impl AcceptedIpcStream {
     pub async fn handshake(self) -> Result<PendingIpcHandshake> {
-        let deadline = self.deadline;
+        let deadline = self.proof_deadline;
         let incoming_slot = self.incoming_slot;
         deadline.remaining()?;
         let stream = self.stream;
@@ -302,6 +304,11 @@ impl AcceptedIpcStream {
             &deadline,
         )
         .await?;
+        let deadline = Deadline::from_options(&crate::client::ClientOptions {
+            expected_generation: None,
+            timeout: HELLO_TIMEOUT,
+            cancelled: self.cancelled,
+        })?;
         let bytes = receive(&stream, &deadline, wire::MAX_ENDPOINT_BYTES).await?;
         let input = crate::client::hello::decode(bytes.as_bytes())?;
         let mut challenge = challenge;

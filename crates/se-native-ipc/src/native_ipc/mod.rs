@@ -205,17 +205,18 @@ pub enum IpcPeerSide {
     Client,
     Server,
 }
-/// Compatibility entry: finite five-second proof budget. Handshakes use the
+/// Default finite peer executable proof budget. Covers cold-disk SHA-256
+/// hashing of large (~250 MB) native binaries before they enter the OS page
+/// cache while preserving a finite handshake DoS bound.
+pub const DEFAULT_PEER_PROOF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Compatibility entry using `DEFAULT_PEER_PROOF_TIMEOUT`. Handshakes use the
 /// bounded entry below so native work retains their original absolute clock.
 pub fn observe_ipc_peer(
     channel: BorrowedIpc<'_>,
     side: IpcPeerSide,
 ) -> IpcNativeResult<NativeIpcPeer> {
-    observe_ipc_peer_bounded(
-        channel,
-        side,
-        &proof_bound(std::time::Duration::from_secs(5)),
-    )
+    observe_ipc_peer_bounded(channel, side, &proof_bound(DEFAULT_PEER_PROOF_TIMEOUT))
 }
 pub fn observe_ipc_peer_bounded(
     channel: BorrowedIpc<'_>,
@@ -256,8 +257,8 @@ pub fn verify_ipc_stop_server(
 }
 pub fn observe_ipc_self() -> IpcNativeResult<NativeIpcPeer> {
     // A cold local image may need disk I/O before its file-identity cache is warm.
-    // This is not an unauthenticated handshake; keep that separate five-second
-    // bound above. Explicit bounded callers still own their original deadline.
+    // This is not an unauthenticated handshake; keep the separate finite peer
+    // proof bound above. Explicit bounded callers still own their original deadline.
     observe_ipc_self_bounded(&proof_bound(std::time::Duration::from_secs(30)))
 }
 pub fn observe_ipc_self_bounded(bound: &IpcIoBound) -> IpcNativeResult<NativeIpcPeer> {

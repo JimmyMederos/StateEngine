@@ -60,6 +60,18 @@ pub struct DirectLease<F = Files> {
     pub identity: LeaseIdentity,
     _locked: File,
 }
+impl DirectLease<Files> {
+    /// Nonblocking exclusive lock on `runtime.lock` when present and uncontended.
+    /// Holding the returned file proves no host and no concurrent direct writer
+    /// holds `runtime.lock`, so stopped-home read-only status queries can safely
+    /// use SQLite `immutable=1` without creating `-wal` or `-shm` sidecars.
+    pub fn try_exclusive_lock_if_present(files: &Files, lock_file: &Path) -> Option<File> {
+        let Ok(Read::Present { value: file }) = files.readback(lock_file) else {
+            return None;
+        };
+        file.try_lock().ok().map(|()| file)
+    }
+}
 impl<F: Borrow<Files>> DirectLease<F> {
     pub fn acquire_setup(files: F, identity: LeaseIdentity) -> StoreResult<Option<Self>> {
         if identity.mode != se_store::LeaseMode::DirectClient {
@@ -128,17 +140,44 @@ impl<F: Borrow<Files>> DirectLease<F> {
             }
             Read::Unknown { what } => return Err(fail(StoreErrorCode::Unreadable, &what)),
         };
-        match file.try_lock_shared() {
-            Ok(()) => Ok(Some(Self {
-                files,
-                identity,
-                _locked: file,
-            })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(fail(
-                StoreErrorCode::Unreadable,
-                &format!("shared runtime lock failed: {error}"),
-            )),
+        // A stopped-home `se status` briefly holds an exclusive lock on
+        // `runtime.lock`. When no live host endpoint is present, retry with
+        // short bounded backoff so concurrent direct writers do not spuriously
+        // fail against a millisecond status read.
+        let endpoint = files.borrow().0.root().join("endpoint.json");
+        let deadline = Instant::now() + Duration::from_millis(750);
+        let mut pause = Duration::from_millis(2);
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    return Ok(Some(Self {
+                        files,
+                        identity,
+                        _locked: file,
+                    }));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let endpoint_absent = matches!(
+                        std::fs::symlink_metadata(&endpoint),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    );
+                    if !endpoint_absent {
+                        return Ok(None);
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(remaining.min(pause));
+                    pause = (pause * 2).min(Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(fail(
+                        StoreErrorCode::Unreadable,
+                        &format!("shared runtime lock failed: {error}"),
+                    ));
+                }
+            }
         }
     }
 }

@@ -66,3 +66,114 @@ fn far_origin_survives_a_wire_round_trip() -> Result<(), Box<dyn std::error::Err
     assert_eq!(back.message(), body.message());
     Ok(())
 }
+
+#[test]
+fn error_envelope_serializes_committed_and_defaults_older_envelopes_to_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
+    use se_types::{ErrorCommitted, ErrorEnvelope, EventId};
+
+    let no_env = ErrorEnvelope::new(
+        SeError::invalid("--limit", "a positive integer").into_body(),
+        &RenderCx::default(),
+    )?;
+    assert_eq!(no_env.committed, ErrorCommitted::No);
+    let no_json = serde_json::to_value(&no_env)?;
+    assert_eq!(no_json["committed"], "no");
+    let no_back: ErrorEnvelope = serde_json::from_value(no_json)?;
+    assert_eq!(no_back.committed, ErrorCommitted::No);
+
+    let event = EventId::from_parts(1, [7; 10])?;
+    let yes_env = ErrorEnvelope::new(
+        ErrorBody::new(Detail::CommittedResponseUnavailable(
+            details::CommittedResponseUnavailable {
+                operation: "message.send".into(),
+                key: Some("k1".into()),
+                natural_events: Box::new([]),
+                committed_events: Box::new([event]),
+                reason: "stream closed".into(),
+            },
+        )),
+        &RenderCx::default(),
+    )?;
+    assert_eq!(yes_env.committed, ErrorCommitted::Yes);
+    let yes_json = serde_json::to_value(&yes_env)?;
+    assert_eq!(yes_json["committed"], "yes");
+    let yes_back: ErrorEnvelope = serde_json::from_value(yes_json)?;
+    assert_eq!(yes_back.committed, ErrorCommitted::Yes);
+
+    let unknown_env = ErrorEnvelope::new(
+        ErrorBody::new(Detail::CommitOutcomeUnknown(
+            details::CommitOutcomeUnknown {
+                operation: "message.send".into(),
+                key: Some("k2".into()),
+                natural_events: vec![],
+            },
+        )),
+        &RenderCx::default(),
+    )?;
+    assert_eq!(unknown_env.committed, ErrorCommitted::Unknown);
+    let unknown_json = serde_json::to_value(&unknown_env)?;
+    assert_eq!(unknown_json["committed"], "unknown");
+
+    // Older se.error/v1 payloads without `committed` deserialize safely as `unknown`.
+    let mut legacy = serde_json::to_value(&no_env)?;
+    legacy
+        .as_object_mut()
+        .ok_or("error envelope must serialize as object")?
+        .remove("committed");
+    let decoded_legacy: ErrorEnvelope = serde_json::from_value(legacy)?;
+    assert_eq!(decoded_legacy.committed, ErrorCommitted::Unknown);
+    assert_eq!(decoded_legacy.body().committed(), ErrorCommitted::Unknown);
+    let legacy_err = SeError::from(decoded_legacy.body().clone());
+    assert_eq!(legacy_err.committed(), ErrorCommitted::Unknown);
+    let rewrapped = ErrorEnvelope::new(legacy_err.into_body(), &RenderCx::default())?;
+    assert_eq!(rewrapped.committed, ErrorCommitted::Unknown);
+    assert_eq!(serde_json::to_value(&rewrapped)?["committed"], "unknown");
+
+    Ok(())
+}
+
+#[test]
+fn error_committed_override_and_catalog_honesty() -> Result<(), Box<dyn std::error::Error>> {
+    use se_types::{Code, ErrorCommitted, ErrorEnvelope};
+
+    // Post-commit override on a normally-pre-commit code survives wire round-trip.
+    let post_commit =
+        SeError::invalid("provider MCP", "valid config").with_committed(ErrorCommitted::Yes);
+    let post_env = ErrorEnvelope::new(post_commit.into_body(), &RenderCx::default())?;
+    assert_eq!(post_env.committed, ErrorCommitted::Yes);
+    let post_json = serde_json::to_value(&post_env)?;
+    assert_eq!(post_json["committed"], "yes");
+    let post_back: ErrorEnvelope = serde_json::from_value(post_json)?;
+    assert_eq!(post_back.committed, ErrorCommitted::Yes);
+    assert_eq!(post_back.body().committed(), ErrorCommitted::Yes);
+    assert_eq!(
+        SeError::from(post_back.body().clone()).committed(),
+        ErrorCommitted::Yes
+    );
+
+    // Honesty invariant spot checks across Yes, No, and Unknown categories.
+    assert_eq!(
+        Code::CommittedResponseUnavailable.committed(),
+        ErrorCommitted::Yes
+    );
+    assert_eq!(Code::ForgetIncomplete.committed(), ErrorCommitted::Yes);
+    assert_eq!(Code::UsageInvalidValue.committed(), ErrorCommitted::No);
+    assert_eq!(Code::OwnerRequired.committed(), ErrorCommitted::No);
+    assert_eq!(Code::RuntimeStartPending.committed(), ErrorCommitted::No);
+    assert_eq!(Code::StoreMigrationRequired.committed(), ErrorCommitted::No);
+    assert_eq!(Code::CaptureIncomplete.committed(), ErrorCommitted::Unknown);
+    assert_eq!(
+        Code::CommitOutcomeUnknown.committed(),
+        ErrorCommitted::Unknown
+    );
+    assert_eq!(Code::DeadlineExceeded.committed(), ErrorCommitted::Unknown);
+    assert_eq!(Code::IpcUnavailable.committed(), ErrorCommitted::Unknown);
+    assert_eq!(Code::StoreBusy.committed(), ErrorCommitted::Unknown);
+    assert_eq!(Code::StoreDiskFull.committed(), ErrorCommitted::Unknown);
+    assert_eq!(Code::StateConflict.committed(), ErrorCommitted::Unknown);
+    assert_eq!(Code::WindowUnavailable.committed(), ErrorCommitted::Unknown);
+    assert_eq!(Code::Internal.committed(), ErrorCommitted::Unknown);
+    assert_eq!(Code::Cancelled.committed(), ErrorCommitted::Unknown);
+    Ok(())
+}

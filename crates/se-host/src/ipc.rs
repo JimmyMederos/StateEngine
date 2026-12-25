@@ -152,6 +152,10 @@ pub const CAPABILITY_AGENT_CHANGE_HARNESS: &str = "agent.change_harness";
 /// `config.set agent.<AGENT>.role` or `agent.configure`, preserved across
 /// renames, shown on status/list/receipts, and included in every managed start.
 pub const CAPABILITY_AGENT_ROLE: &str = "agent.role";
+/// Every `se.error/v1` envelope includes `committed: "no" | "yes" | "unknown"`.
+pub const CAPABILITY_ERRORS_COMMITTED: &str = "errors.committed";
+/// `project.init` accepts `no_config_write` to register a project without touching home `config.toml`.
+pub const CAPABILITY_INIT_NO_CONFIG_WRITE: &str = "init.no_config_write";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
@@ -177,6 +181,8 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_REMOTE_HELPER_NOTICE,
     CAPABILITY_AGENT_CHANGE_HARNESS,
     CAPABILITY_AGENT_ROLE,
+    CAPABILITY_ERRORS_COMMITTED,
+    CAPABILITY_INIT_NO_CONFIG_WRITE,
 ];
 
 pub struct ClientHello {

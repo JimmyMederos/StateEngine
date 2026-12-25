@@ -11,6 +11,7 @@ pub struct SqliteReader {
     identity: Option<se_proc::NativeFileIdentity>,
     pub(crate) timeout: Duration,
     pub(crate) slots: crate::read_slots::ReadSlots,
+    pub(crate) immutable: bool,
 }
 pub struct SqliteDirect {
     pub(crate) reader: SqliteReader,
@@ -56,6 +57,7 @@ impl SqliteReader {
             identity: None,
             timeout: o.busy_timeout,
             slots,
+            immutable: false,
         })
     }
     /// The options this reader was opened with.
@@ -78,9 +80,21 @@ impl SqliteReader {
         self.connect_bound(true)
     }
     pub(crate) fn connect_bound(&self, check_path: bool) -> StoreResult<Connection> {
-        connection::connect_checked(&self.path, false, self.timeout, |db| {
-            self.validate_connection(db, check_path)
-        })
+        let use_immutable = self.immutable
+            && self.path.to_str().is_some()
+            && self
+                .path
+                .parent()
+                .is_some_and(SqliteFactory::sidecars_absent);
+        if use_immutable {
+            connection::connect_immutable_checked(&self.path, self.timeout, |db| {
+                self.validate_connection(db, check_path)
+            })
+        } else {
+            connection::connect_checked(&self.path, false, self.timeout, |db| {
+                self.validate_connection(db, check_path)
+            })
+        }
     }
     pub(crate) fn bind_identity(&mut self) -> StoreResult<()> {
         self.identity = Some(

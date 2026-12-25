@@ -552,3 +552,23 @@ fn socket_link_removal_refuses_a_live_listener() -> Check {
     assert!(fs::symlink_metadata(&stale_link)?.file_type().is_symlink());
     Ok(())
 }
+
+#[test]
+fn default_peer_proof_timeout_covers_cold_disk_and_explicit_zero_bound_times_out() -> Check {
+    use std::os::fd::AsFd;
+    assert_eq!(
+        se_native_ipc::DEFAULT_PEER_PROOF_TIMEOUT,
+        Duration::from_secs(20)
+    );
+    let (client, server) = std::os::unix::net::UnixStream::pair()?;
+    let err = se_native_ipc::observe_ipc_peer_bounded(
+        server.as_fd(),
+        IpcPeerSide::Server,
+        &bound(Duration::ZERO),
+    )
+    .err()
+    .ok_or("zero peer proof bound must time out")?;
+    assert_eq!(err.code, Code::TimedOut);
+    drop(client);
+    Ok(())
+}

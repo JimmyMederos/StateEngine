@@ -115,6 +115,7 @@ fn bootstrap_default_workspace(cx: &Bootstrap) -> Result<()> {
             profile: None,
             external: false,
             no_provider_mcp: se_core::ops::ProviderMcpSetup::Configure,
+            no_config_write: se_core::ops::HomeConfigWrite::Write,
             launch: false,
             adopt: false,
             idempotency_key: se_types::IdempotencyKey::new("remote-initial-setup")?,

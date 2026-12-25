@@ -85,7 +85,13 @@ pub fn uncertain(keyed: Option<&(String, se_types::IdempotencyKey)>, error: SeEr
             }
             unknown.with_cause(error)
         }
-        None => error,
+        None => {
+            if error.committed() == se_types::ErrorCommitted::No {
+                error.with_committed(se_types::ErrorCommitted::Unknown)
+            } else {
+                error
+            }
+        }
     }
 }
 
