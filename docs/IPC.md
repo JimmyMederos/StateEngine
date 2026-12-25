@@ -84,7 +84,7 @@ Every message on the local IPC stream is framed as:
 
 ## 3. Three-Step Mutual-Auth Handshake
 
-All three handshake frames are bounded by `MAX_ENDPOINT_BYTES` (16 KiB) and a 5-second handshake timeout (`HELLO_TIMEOUT`).
+Handshake peer executable proofs are bounded by a 20-second cold-disk budget (`PEER_PROOF_TIMEOUT`), and the subsequent `ClientHello` / `ServerHello` exchange is bounded by `MAX_ENDPOINT_BYTES` (16 KiB) and a 5-second handshake timeout (`HELLO_TIMEOUT`).
 
 ### Step 1: Host -> Client (`ServerChallenge`)
 
@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice", "agent.change_harness", "agent.role"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice", "agent.change_harness", "agent.role", "errors.committed", "init.no_config_write"]
 }
 ```
 
@@ -203,6 +203,8 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"remote.helper_notice"`: An agent that delegates to a paired machine receives a completion notice from its own host (see [Endings of remote helpers](#endings-of-remote-helpers-remotehelper_notice)).
     - `"agent.change_harness"`: The Owner can atomically update a saved agent's harness, model, reasoning effort, permission profile, and/or role with `agent.configure` (with optimistic preconditions `expected_harness`, `expected_model`, `expected_profile`), and conversation resume is isolated across harness switches (see [Saved-agent reconfiguration](#saved-agent-reconfiguration-agentchange_harness)).
     - `"agent.role"`: Saved agents support a first-class `role` on `agent.create`, `config.get`/`config.set agent.<AGENT>.role`, and `agent.configure`, preserved across renames, reported on receipts/status/list/context, and delivered in every managed start's instructions (see [Saved-agent roles](#saved-agent-roles-agentrole)).
+    - `"errors.committed"`: Every `se.error/v1` error envelope carries `committed: "no" | "yes" | "unknown"` classifying whether a store write committed (`"yes"` only when a store commit is guaranteed, `"no"` only for pre-commit refusals, `"unknown"` for ambiguous/transport/timeout/partial failures; older hosts omit the field and clients should default it to `"unknown"`).
+    - `"init.no_config_write"`: `project.init` accepts `no_config_write: true` to register a project and initial agent without creating or modifying home `config.toml` (refused if `preset` is also set or if an unconfigured catalog harness would require adding a `[harnesses.*]` entry).
 
 ---
 
@@ -289,6 +291,7 @@ Error (`state: "error"`):
       "retry": { "kind": "never" },
       "class": "unauthorized",
       "exit": 1,
+      "committed": "no",
       "message": "`project.init` is an owner command; agent sessions can't run it",
       "remedy": {
         "text": "Use an owner terminal; unsetting SE_SESSION alone does not establish authority",
@@ -299,7 +302,7 @@ Error (`state: "error"`):
 }
 ```
 
-(`ErrorEnvelope` flattens `ErrorBody` into the envelope root, so `"code"`, `"detail"` (the typed per-code payload object), `"retry"`, and optional `"recovery"` / `"far"` appear alongside `"schema"`, `"class"`, `"exit"`, `"message"`, and `"remedy"`.)
+(`ErrorEnvelope` flattens `ErrorBody` into the envelope root, so `"code"`, `"detail"` (the typed per-code payload object), `"retry"`, and optional `"recovery"` / `"far"` appear alongside `"schema"`, `"class"`, `"exit"`, `"committed"` (`"no" | "yes" | "unknown"`), `"message"`, and `"remedy"`.)
 
 ---
 
@@ -724,6 +727,7 @@ Check for `"project.init_options"` before sending the additive `project.init` fi
   - `profile` *(optional `String`)*: sets the initial agent's permission profile alone without changing `[providers.*].profile` defaults in `config.toml` or emitting warnings for other agents. Passing both `preset` and `profile` with different values refuses with `usage-invalid-value`. Custom non-preset bypass profiles still require verified human-terminal presence.
   - `external` *(optional `bool`, default `false`)*: marks a newly created initial agent eligible for owner-approved external seat leases. Re-running `project.init` with `external: true` against an existing non-external agent refuses with guidance to run `se config set agent.<name>.external true`.
   - `no_provider_mcp` *(optional `bool`, default `false`)*: instructs the `se init` CLI to skip `claude mcp add` / `codex mcp add`.
+  - `no_config_write` *(optional `bool`, default `false`, requires `"init.no_config_write"`)*: registers the project and initial agent in the store without creating or modifying home `config.toml`. Refused when combined with `preset` or with an unconfigured catalog harness that would require adding a `[harnesses.*]` entry.
 - **`config.set` / `config.get agent.<AGENT>.external` (`agent.external_config`):**
   - Owner-only (`OwnerRequired` for any managed agent, even on its own record).
   - `config.set` accepts `"true"` or `"false"`, updates `profile.external` atomically inside `ProfileSaved` while preserving all other profile fields, revision checks, and idempotent replay.

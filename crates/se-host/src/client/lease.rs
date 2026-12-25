@@ -8,12 +8,12 @@ mod follow;
 
 /// Bounded cold-handshake warm-up budget for a freshly started client door
 /// connecting to a contended host. Ordinary refusal paths still use HELLO_TIMEOUT.
-pub const COLD_HELLO_BUDGET: Duration = Duration::from_secs(15);
+pub const COLD_HELLO_BUDGET: Duration = Duration::from_secs(35);
 const COLD_HELLO_ATTEMPTS: usize = 3;
 const COLD_HELLO_PAUSE: Duration = Duration::from_millis(50);
 pub use se_harness::{
-    CALL_TIMEOUT, Deadline, HELLO_TIMEOUT, IDLE_TIMEOUT, LIFECYCLE_TIMEOUT, LONG_POLL_TIMEOUT,
-    WRITE_TIMEOUT,
+    CALL_TIMEOUT, CLIENT_PEER_PROOF_TIMEOUT, Deadline, HELLO_TIMEOUT, IDLE_TIMEOUT,
+    LIFECYCLE_TIMEOUT, LONG_POLL_TIMEOUT, PEER_PROOF_TIMEOUT, WRITE_TIMEOUT,
 };
 
 #[cfg(unix)]
@@ -119,13 +119,16 @@ fn warmup_timeout_error(
     elapsed: Duration,
     warmup_budget: Duration,
 ) -> SeError {
+    let attempt_budget = CLIENT_PEER_PROOF_TIMEOUT
+        .saturating_add(HELLO_TIMEOUT)
+        .min(warmup_budget);
     SeError::new(se_types::Detail::IpcUnavailable(
         se_types::details::IpcUnavailable {
             endpoint: "protected local endpoint".into(),
             reason: format!(
                 "cold IPC handshake timed out after {attempts} attempt(s) ({}ms elapsed, {}ms/attempt, {}ms warm-up budget): {cause}",
                 elapsed.as_millis(),
-                HELLO_TIMEOUT.as_millis(),
+                attempt_budget.as_millis(),
                 warmup_budget.as_millis(),
             ),
         },
@@ -216,7 +219,7 @@ impl crate::client::BlockingIpcClient {
         maximum_reply_bytes: std::num::NonZeroU32,
         options: &ClientOptions,
     ) -> Result<BlockingConnection> {
-        let budget = Deadline::from_options(options)?;
+        let budget = Deadline::from_lifecycle_options(options)?;
         let warmup = budget.stage(COLD_HELLO_BUDGET)?;
         let warmup_budget = warmup.budget();
         let started = Instant::now();
@@ -270,10 +273,12 @@ impl crate::client::BlockingIpcClient {
             se_proc::native_ipc::observe_ipc_self_bounded(&budget.native_bound())
                 .map_err(native_error)?;
         }
-        let deadline = budget.stage(HELLO_TIMEOUT)?;
-        let mut stream = native_connect(endpoint, &deadline, false)?;
-        let bytes = wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &deadline)?;
+        let proof_deadline = budget.stage(CLIENT_PEER_PROOF_TIMEOUT)?;
+        let mut stream = native_connect(endpoint, &proof_deadline, false)?;
+        let bytes =
+            wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &proof_deadline)?;
         let challenge = auth::decode_challenge(bytes.as_bytes(), endpoint)?;
+        let deadline = budget.stage(HELLO_TIMEOUT)?;
         if challenge.version != se_types::API_VERSION {
             return Err(SeError::new(se_types::Detail::ApiVersionUnsupported(
                 se_types::details::ApiVersionUnsupported {
@@ -364,10 +369,11 @@ impl crate::client::BlockingIpcClient {
             ));
         }
         let deadline = Deadline::from_options(options)?;
-        let hello = deadline.stage(HELLO_TIMEOUT)?;
-        let mut stream = native_connect(endpoint, &hello, false)?;
-        let bytes = wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &hello)?;
+        let proof = deadline.stage(CLIENT_PEER_PROOF_TIMEOUT)?;
+        let mut stream = native_connect(endpoint, &proof, false)?;
+        let bytes = wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &proof)?;
         auth::decode_challenge(bytes.as_bytes(), endpoint)?;
+        let hello = deadline.stage(HELLO_TIMEOUT)?;
         let request = rebind::RebindRequest {
             project_id,
             agent_id,
@@ -430,10 +436,11 @@ impl crate::client::BlockingIpcClient {
         // including when the client executable has changed since host startup.
         se_proc::native_ipc::observe_ipc_self_bounded(&deadline.native_bound())
             .map_err(native_error)?;
-        let hello = deadline.stage(HELLO_TIMEOUT)?;
-        let mut stream = native_connect(endpoint, &hello, true)?;
-        let bytes = wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &hello)?;
+        let proof = deadline.stage(CLIENT_PEER_PROOF_TIMEOUT)?;
+        let mut stream = native_connect(endpoint, &proof, true)?;
+        let bytes = wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &proof)?;
         let challenge = auth::decode_challenge(bytes.as_bytes(), endpoint)?;
+        let hello = deadline.stage(HELLO_TIMEOUT)?;
         let peer = se_proc::native_ipc::observe_ipc_self_bounded(&hello.native_bound())
             .map_err(native_error)?;
         let nonce = auth::fresh_nonce()?;
@@ -608,7 +615,9 @@ impl BlockingConnection {
             crate::IpcResult::Bootstrap(_) => {
                 Err(SeError::invalid("IPC response", "plain operation output"))
             }
-            crate::IpcResult::Error(error) => Err(error.body().clone().into()),
+            crate::IpcResult::Error(error) => {
+                Err(error.body().clone().with_committed(error.committed).into())
+            }
         }
     }
     fn exchange_payload(

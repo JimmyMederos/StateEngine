@@ -74,6 +74,71 @@ pub fn inspect_phase(home: &Path, bound: Option<&Deadline>) -> Result<Phase> {
 pub(super) fn inspect_short(home: &Path, generated_at: String) -> Result<Phase> {
     phase(home, generated_at, Files::open_retained, None)
 }
+type StatusPhase = Setup<(Files, (SqliteReader, ReadPhase, Option<std::fs::File>))>;
+fn endpoint_absent(home: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(home.join("endpoint.json")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+/// Read-only status open: when the home is cleanly stopped (`endpoint.json` is
+/// absent, exclusive lock on `runtime.lock` succeeds, and no
+/// `-wal`/`-shm`/`-journal` sidecars exist), open SQLite with `immutable=1`
+/// while holding that exclusive lock so status reads leave the stopped home
+/// untouched and exclude both hosts and direct writers. Falls back to normal
+/// read-only open on contention, stale endpoint, or any sidecar.
+pub(super) fn inspect_status_short(home: &Path, generated_at: String) -> Result<StatusPhase> {
+    inspect_with_files(
+        home,
+        generated_at,
+        |files, options| {
+            let lock = endpoint_absent(home)
+                .then(|| {
+                    super::files::DirectLease::try_exclusive_lock_if_present(
+                        files,
+                        &home.join("runtime.lock"),
+                    )
+                })
+                .flatten();
+            let (read, held) = if lock.is_some()
+                && endpoint_absent(home)
+                && SqliteFactory::sidecars_absent(home)
+            {
+                let opened = SqliteFactory::open_immutable_reader_with_phase(options)?;
+                if SqliteFactory::sidecars_absent(home) {
+                    (opened, lock)
+                } else {
+                    drop((opened, lock));
+                    (SqliteFactory::open_reader_with_phase(options)?, None)
+                }
+            } else {
+                drop(lock);
+                (SqliteFactory::open_reader_with_phase(options)?, None)
+            };
+            Ok(match read {
+                Read::Present {
+                    value: (reader, phase),
+                } => Read::Present {
+                    value: (reader, phase, held),
+                },
+                Read::Absent { checked } => Read::Absent { checked },
+                Read::Unreadable {
+                    source,
+                    reason,
+                    error,
+                } => Read::Unreadable {
+                    source,
+                    reason,
+                    error,
+                },
+                Read::Unknown { what } => Read::Unknown { what },
+            })
+        },
+        |files| recovery::missing_database(files, false, false),
+        Files::open_retained,
+        None,
+    )
+}
 fn phase(
     home: &Path,
     at: String,
@@ -107,6 +172,23 @@ fn inspect_with<T>(
     files: fn(&Path) -> StoreResult<Files>,
     bound: Option<&Deadline>,
 ) -> Result<Setup<(Files, T)>> {
+    inspect_with_files(
+        home,
+        generated_at,
+        |_, options| open(options),
+        missing_database,
+        files,
+        bound,
+    )
+}
+fn inspect_with_files<T>(
+    home: &Path,
+    generated_at: String,
+    open: impl FnOnce(&Files, &StoreOptions) -> StoreResult<Read<T>>,
+    missing_database: impl FnOnce(&Files) -> Result<()>,
+    files: fn(&Path) -> StoreResult<Files>,
+    bound: Option<&Deadline>,
+) -> Result<Setup<(Files, T)>> {
     match std::fs::symlink_metadata(home) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(missing(
@@ -130,10 +212,13 @@ fn inspect_with<T>(
     let files = files(home).map_err(|e| store_error(&e))?;
     let busy_timeout = Duration::from_millis(250);
     let maximum_wait = bound.map(Deadline::remaining).transpose()?;
-    match open(&StoreOptions {
-        state_directory: home.to_owned(),
-        busy_timeout: maximum_wait.map_or(busy_timeout, |wait| wait.min(busy_timeout)),
-    })
+    match open(
+        &files,
+        &StoreOptions {
+            state_directory: home.to_owned(),
+            busy_timeout: maximum_wait.map_or(busy_timeout, |wait| wait.min(busy_timeout)),
+        },
+    )
     .map_err(|e| store_error(&e))?
     {
         Read::Absent { checked } => {

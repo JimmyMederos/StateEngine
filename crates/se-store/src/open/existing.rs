@@ -23,6 +23,21 @@ impl SqliteFactory {
             Ok(reader)
         })
     }
+    /// True only when `state.db-wal`, `state.db-shm`, and `state.db-journal`
+    /// are all positively absent (`NotFound`). Any existing sidecar, link, or
+    /// unreadable metadata returns `false` so callers fall back to normal
+    /// SQLite open and never ignore uncheckpointed WAL frames.
+    pub fn sidecars_absent(home: &std::path::Path) -> bool {
+        ["state.db-wal", "state.db-shm", "state.db-journal"]
+            .iter()
+            .all(|name| {
+                matches!(
+                    std::fs::symlink_metadata(home.join(name)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            })
+    }
+
     /// Open and validate one existing store on its first finite read pin.
     /// The returned reader shares its capacity with the phase; close or consume
     /// the phase before IPC, writer custody or any asynchronous wait.
@@ -33,6 +48,29 @@ impl SqliteFactory {
             o,
             crate::read_slots::ReadSlots::default(),
             false,
+            |r, db| {
+                let slot = r.slots.acquire()?;
+                let phase = r.read_phase_on(slot, db)?;
+                Ok((r, phase))
+            },
+        )
+    }
+
+    /// Open an existing checkpointed store in read-only `immutable=1` mode
+    /// without creating `-wal` or `-shm` sidecar files. Callers must hold an
+    /// exclusive lock on `runtime.lock` for the reader's lifetime so neither a
+    /// host nor a direct writer runs concurrently. Falls back to normal read-only
+    /// open whenever any sidecar exists or the database path is non-UTF-8.
+    pub fn open_immutable_reader_with_phase(
+        o: &StoreOptions,
+    ) -> StoreResult<Read<(SqliteReader, ReadPhase)>> {
+        let immutable = Self::sidecars_absent(&o.state_directory)
+            && o.state_directory.join("state.db").to_str().is_some();
+        Self::existing_finish_mode(
+            o,
+            crate::read_slots::ReadSlots::default(),
+            false,
+            immutable,
             |r, db| {
                 let slot = r.slots.acquire()?;
                 let phase = r.read_phase_on(slot, db)?;
@@ -136,7 +174,17 @@ impl SqliteFactory {
         check_path: bool,
         finish: impl FnOnce(SqliteReader, Connection) -> StoreResult<T>,
     ) -> StoreResult<Read<T>> {
-        try_map_present(Self::existing_reader(o, slots)?, |r| {
+        Self::existing_finish_mode(o, slots, check_path, false, finish)
+    }
+    fn existing_finish_mode<T>(
+        o: &StoreOptions,
+        slots: crate::read_slots::ReadSlots,
+        check_path: bool,
+        immutable: bool,
+        finish: impl FnOnce(SqliteReader, Connection) -> StoreResult<T>,
+    ) -> StoreResult<Read<T>> {
+        try_map_present(Self::existing_reader(o, slots)?, |mut r| {
+            r.immutable = immutable;
             let db = r.connect_bound(check_path)?;
             finish(r, db).map(|value| Read::Present { value })
         })

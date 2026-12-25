@@ -2,13 +2,12 @@
 use super::*;
 pub(super) fn initial_agent(
     input: &ProjectInit,
-    store: &mut SqliteDirect,
-    lease: &DirectLease,
+    setup: &mut registration::SetupStore<'_>,
     admission: &Admission,
     configuration: &se_config::config_policy::ConfigFile,
     human_only: bool,
 ) -> Result<(AgentRow, bool, bool)> {
-    let mut snap = super::super::select::open_snapshot(store, admission)?;
+    let mut snap = super::super::select::open_snapshot(setup.store, admission)?;
     let found = project::find_saved_agent(&mut snap, &input.agent);
     let found = execute::finish_read(found, snap.close().map_err(|e| store_error(&e)))?;
     let (agent, created) = match found {
@@ -17,8 +16,7 @@ pub(super) fn initial_agent(
             project::initial_agent_op(input)?,
             "setup creates a safe saved identity without claiming human presence",
             human_only,
-            store,
-            lease,
+            setup,
             admission,
             configuration,
         )? {
@@ -34,12 +32,12 @@ pub(super) fn initial_agent(
             }
         },
     };
-    let mut row = read_saved_agent(store, admission, &agent)?;
+    let mut row = read_saved_agent(setup.store, admission, &agent)?;
     project::verify_saved_agent(&row, input)?;
     let mut profile_updated = false;
     let target_profile = input.requested_profile();
     let needs_sync = if !created && let Some(target_profile) = target_profile {
-        let mut snap = super::super::select::open_snapshot(store, admission)?;
+        let mut snap = super::super::select::open_snapshot(setup.store, admission)?;
         let res = project::agent_profile_needs_sync(
             &mut Cx {
                 read: &mut snap,
@@ -60,8 +58,7 @@ pub(super) fn initial_agent(
             project::initial_agent_profile_op(&agent, input, target_profile)?,
             "setup updates a safe preset profile without claiming human presence",
             human_only,
-            store,
-            lease,
+            setup,
             admission,
             configuration,
         )? {
@@ -73,7 +70,7 @@ pub(super) fn initial_agent(
                 ));
             }
         }
-        row = read_saved_agent(store, admission, &agent)?;
+        row = read_saved_agent(setup.store, admission, &agent)?;
         profile_updated = true;
     }
     Ok((row, created, profile_updated))
@@ -97,8 +94,7 @@ fn run_direct(
     op: AnyOp,
     reason: &str,
     human_only: bool,
-    store: &mut SqliteDirect,
-    lease: &DirectLease,
+    setup: &mut registration::SetupStore<'_>,
     admission: &Admission,
     configuration: &se_config::config_policy::ConfigFile,
 ) -> Result<AnyOutput> {
@@ -111,16 +107,19 @@ fn run_direct(
         }
     };
     match crate::route::direct::execute(
-        store,
-        lease,
+        setup.store,
+        setup.lease,
         admission,
         &terminal,
         &kernel,
         op,
         &CliSelections::default(),
     )? {
-        crate::route::direct::Outcome::Complete(output)
-        | crate::route::direct::Outcome::Committed { output, .. } => Ok(output),
+        crate::route::direct::Outcome::Complete(output) => Ok(output),
+        crate::route::direct::Outcome::Committed { output, .. } => {
+            setup.committed = true;
+            Ok(output)
+        }
         crate::route::direct::Outcome::Custody(_) => Err(scope::unreadable(
             "initial agent",
             "setup operation unexpectedly returned a custody plan",

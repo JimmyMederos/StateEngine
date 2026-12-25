@@ -83,7 +83,8 @@ impl IpcListener {
                     preauth_slot: None,
                     incoming_slot: oldest.incoming_slot,
                     connections: Arc::clone(&self.connections),
-                    deadline: deadline.stage(WRITE_TIMEOUT)?,
+                    proof_deadline: deadline.stage(WRITE_TIMEOUT)?,
+                    cancelled: Arc::new(AtomicBool::new(false)),
                 };
                 self.startup_refusals.spawn_on(
                     async move {

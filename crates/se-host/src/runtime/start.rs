@@ -220,7 +220,7 @@ fn prepare(
         files.readback(&lock_path).map_err(|e| store_error(&e))?,
         "runtime lock",
     )?;
-    acquire_runtime_lease(&lock, &deadline)?;
+    acquire_runtime_lease(&lock, &options.state_directory, &deadline)?;
     let store_options = se_store::StoreOptions {
         state_directory: options.state_directory.clone(),
         busy_timeout: HOST_STORE_BUSY_TIMEOUT,
@@ -538,13 +538,17 @@ pub(crate) fn now_unix_micros() -> Result<i64> {
 
 fn acquire_runtime_lease(
     lock: &std::fs::File,
+    state_directory: &std::path::Path,
     deadline: &crate::client::lease::Deadline,
 ) -> Result<()> {
-    // A finite direct read can win the gap between the parent's rendezvous
-    // observation and this child acquiring its writer lease. Wait inside the
-    // original preparation deadline; no store work precedes exclusive custody.
-    // A competing writer must refuse immediately so its parent can rendezvous
-    // with the winner instead of leaving a successor queued behind its lease.
+    // A finite direct read or stopped-home `se status` exclusive read can win
+    // the gap between the parent's rendezvous observation and this child
+    // acquiring its writer lease. Wait inside the preparation deadline; no
+    // store work precedes exclusive custody. When no live `endpoint.json` is
+    // published, retry an exclusive conflict with capped backoff within
+    // `deadline` so a transient stopped-home status read does not fail `se up`.
+    let endpoint = state_directory.join("endpoint.json");
+    let mut exclusive_pause = Duration::from_millis(2);
     loop {
         deadline.remaining()?;
         match lock.try_lock() {
@@ -558,13 +562,22 @@ fn acquire_runtime_lease(
                         )
                     })?,
                     Err(std::fs::TryLockError::WouldBlock) => {
-                        return Err(SeError::new(se_types::Detail::StateConflict(
-                            se_types::details::StateConflict {
-                                subject: "runtime lease".into(),
-                                reason: "Another writer holds the runtime lease".into(),
-                                next_step: "Use se status for this data home; use the existing host or retry se up after it stops".into(),
-                            },
-                        )));
+                        let endpoint_absent = matches!(
+                            std::fs::symlink_metadata(&endpoint),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                        );
+                        if !endpoint_absent {
+                            return Err(SeError::new(se_types::Detail::StateConflict(
+                                se_types::details::StateConflict {
+                                    subject: "runtime lease".into(),
+                                    reason: "Another writer holds the runtime lease".into(),
+                                    next_step: "Use se status for this data home; use the existing host or retry se up after it stops".into(),
+                                },
+                            )));
+                        }
+                        std::thread::sleep(deadline.remaining()?.min(exclusive_pause));
+                        exclusive_pause = (exclusive_pause * 2).min(Duration::from_millis(20));
+                        continue;
                     }
                     Err(std::fs::TryLockError::Error(error)) => {
                         return Err(se_core::scope::unreadable(
@@ -588,12 +601,107 @@ fn acquire_runtime_lease(
 
 #[cfg(test)]
 mod tests {
-    use super::HOST_STORE_BUSY_TIMEOUT;
-    use std::time::Duration;
+    use super::{HOST_STORE_BUSY_TIMEOUT, acquire_runtime_lease};
+    use crate::client::{ClientOptions, lease::Deadline};
+    use std::{
+        fs::{self, File},
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    type Check = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> std::io::Result<Self> {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "se-host-start-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn the_host_store_wait_rides_out_a_checkpoint_truncate() {
         assert_eq!(HOST_STORE_BUSY_TIMEOUT.as_millis(), 1000);
         assert!(HOST_STORE_BUSY_TIMEOUT <= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn acquire_runtime_lease_waits_for_transient_exclusive_lock_when_endpoint_absent() -> Check {
+        let dir = TempDir::new("transient-excl")?;
+        let lock_path = dir.0.join("runtime.lock");
+        File::create(&lock_path)?;
+
+        let holder = File::open(&lock_path)?;
+        holder.try_lock()?;
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            drop(holder);
+        });
+
+        let contender = File::open(&lock_path)?;
+        let deadline = Deadline::from_options(&ClientOptions {
+            expected_generation: None,
+            timeout: Duration::from_secs(5),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })?;
+        let started = Instant::now();
+        acquire_runtime_lease(&contender, &dir.0, &deadline)?;
+        assert!(
+            started.elapsed() >= Duration::from_millis(120),
+            "expected wait while exclusive lock was held, elapsed={:?}",
+            started.elapsed()
+        );
+        releaser
+            .join()
+            .map_err(|_| "exclusive lock holder panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn acquire_runtime_lease_refuses_immediately_when_endpoint_is_present() -> Check {
+        let dir = TempDir::new("live-excl")?;
+        let lock_path = dir.0.join("runtime.lock");
+        File::create(&lock_path)?;
+        fs::write(dir.0.join("endpoint.json"), b"{}")?;
+
+        let holder = File::open(&lock_path)?;
+        holder.try_lock()?;
+
+        let contender = File::open(&lock_path)?;
+        let deadline = Deadline::from_options(&ClientOptions {
+            expected_generation: None,
+            timeout: Duration::from_secs(5),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })?;
+        let started = Instant::now();
+        let error = acquire_runtime_lease(&contender, &dir.0, &deadline)
+            .err()
+            .ok_or("published endpoint with exclusive lock must refuse immediately")?;
+        assert_eq!(error.code(), se_types::Code::StateConflict);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "refusal with endpoint.json present should not sleep for transient wait: {:?}",
+            started.elapsed()
+        );
+        drop(holder);
+        Ok(())
     }
 }

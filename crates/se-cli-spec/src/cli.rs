@@ -314,6 +314,7 @@ fn input_command_project(name: &str, c: Command) -> Command {
             .arg(value("profile").help("Named permission profile for the first agent only (does not change home defaults)"))
             .arg(toggle("external").help("Mark the first agent eligible for owner-approved external seat leases"))
             .arg(toggle("no_provider_mcp").long("no-provider-mcp").help("Skip configuring provider MCP settings (claude mcp add / codex mcp add)"))
+            .arg(toggle("no_config_write").long("no-config-write").help("Register the project without creating or modifying home config.toml"))
             .arg(toggle("launch").hide(true))
             .arg(toggle("adopt").help("Capture sessions started directly in Claude Code or Codex")),
         "project.move" => c.arg(
