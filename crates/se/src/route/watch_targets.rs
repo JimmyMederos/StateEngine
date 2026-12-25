@@ -137,7 +137,8 @@ fn saved_targets(snapshot: &mut impl Snapshot, project: &ProjectId) -> Result<Ve
         for row in page.items() {
             let principal = match &row.current.body {
                 EventBody::PrincipalRegistered { principal, .. }
-                | EventBody::PrincipalRenamed { principal, .. } => principal,
+                | EventBody::PrincipalRenamed { principal, .. }
+                | EventBody::PrincipalRoleUpdated { principal, .. } => principal,
                 _ => {
                     return Err(scope::unreadable(
                         "watch targets",

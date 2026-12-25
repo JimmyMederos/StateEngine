@@ -33,6 +33,7 @@ fn prepared(
         session: session.clone(),
         agent: agent.clone(),
         provider: Provider::Claude,
+        harness: None,
         surface: Some(surface),
         native_ref: fresh_reference(Provider::Claude, session),
         consent: Consent::Capture,

@@ -19,6 +19,7 @@ use serde_json::Value;
 pub(crate) enum Field {
     Model,
     Profile,
+    Role,
     CanCreate,
     External,
     ProviderSetting(&'static str),
@@ -27,7 +28,11 @@ impl Field {
     pub(crate) fn default_value(self) -> Option<Value> {
         match self {
             Self::CanCreate => Some(Value::Bool(false)),
-            Self::Model | Self::Profile | Self::External | Self::ProviderSetting(_) => None,
+            Self::Model
+            | Self::Profile
+            | Self::Role
+            | Self::External
+            | Self::ProviderSetting(_) => None,
         }
     }
     pub(crate) fn parse(key: &str) -> Result<(&str, Self)> {
@@ -57,12 +62,13 @@ impl Field {
             .strip_prefix("agent.")
             .and_then(|key| key.rsplit_once('.'))
             .filter(|(selector, _)| !selector.is_empty())
-            .ok_or_else(|| invalid_key("agent.<AGENT>.model, .profile, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window"))?;
+            .ok_or_else(|| invalid_key("agent.<AGENT>.model, .profile, .role, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window"))?;
         Ok((
             selector,
             match field {
                 "model" => Self::Model,
                 "profile" => Self::Profile,
+                "role" => Self::Role,
                 "can-create" => Self::CanCreate,
                 "external" => Self::External,
                 "model_provider" => Self::ProviderSetting("model_provider"),
@@ -72,13 +78,24 @@ impl Field {
                 "context_window" => Self::ProviderSetting("context_window"),
                 _ => {
                     return Err(invalid_key(
-                        "agent.<AGENT>.model, .profile, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window",
+                        "agent.<AGENT>.model, .profile, .role, .can-create, .external, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window",
                     ));
                 }
             },
         ))
     }
-    pub(crate) fn value(self, body: &EventBody<se_store::StoredText>) -> Result<Value> {
+    pub(crate) fn value_with_original(
+        self,
+        body: &EventBody<se_store::StoredText>,
+        original: Option<&se_store::StoredEvent>,
+    ) -> Result<Value> {
+        let role_json = |role: &str| {
+            if role.is_empty() {
+                Value::Null
+            } else {
+                Value::String(role.to_owned())
+            }
+        };
         match (self, body) {
             (Self::Model, EventBody::ProfileSaved { profile, .. }) => {
                 Ok(serde_json::json!(profile.model))
@@ -100,6 +117,24 @@ impl Field {
             (Self::External, EventBody::ProfileSaved { profile, .. }) => {
                 Ok(Value::Bool(profile.external))
             }
+            (
+                Self::Role,
+                EventBody::PrincipalRegistered { role, .. }
+                | EventBody::PrincipalRoleUpdated { role, .. },
+            ) => Ok(role_json(role)),
+            (
+                Self::Role,
+                EventBody::PrincipalRenamed {
+                    role: Some(role), ..
+                },
+            ) => Ok(role_json(role)),
+            (Self::Role, EventBody::PrincipalRenamed { role: None, .. }) => {
+                let fallback = original.and_then(|event| match &event.body {
+                    EventBody::PrincipalRegistered { role, .. } => Some(role.as_str()),
+                    _ => None,
+                });
+                Ok(fallback.map(role_json).unwrap_or(Value::Null))
+            }
             (Self::CanCreate, EventBody::GrantRecorded { active, .. }) => Ok(Value::Bool(*active)),
             _ => Err(scope::unreadable(
                 "saved agent setting",
@@ -116,6 +151,7 @@ impl Field {
             Self::Model | Self::Profile | Self::External | Self::ProviderSetting(_) => {
                 cx.read.profile(agent.clone())
             }
+            Self::Role => cx.read.principal(Actor::Agent(agent.clone())),
             Self::CanCreate => cx.read.grant(
                 Actor::Agent(agent.clone()),
                 GrantKey::AgentCanCreate(agent.clone()),
@@ -145,7 +181,7 @@ pub fn get<R: Snapshot>(input: ConfigGet, cx: &mut Cx<'_, R>) -> Result<super::C
     let mut origin = format!("agent record {agent}");
     let value = match field.record(&agent, cx)? {
         Read::Present { value } => Read::Present {
-            value: field.value(&value.current.body)?,
+            value: field.value_with_original(&value.current.body, value.original.as_deref())?,
         },
         Read::Absent { checked } => match field.default_value() {
             Some(value) => {
@@ -173,6 +209,10 @@ fn replay_target<R: Snapshot>(key: &IdempotencyKey, cx: &mut Cx<'_, R>) -> Resul
             match event.body {
                 EventBody::ProfileSaved { agent, .. } => Ok(Some(agent)),
                 EventBody::GrantRecorded {
+                    principal: Actor::Agent(agent),
+                    ..
+                }
+                | EventBody::PrincipalRoleUpdated {
                     principal: Actor::Agent(agent),
                     ..
                 } => Ok(Some(agent)),
@@ -263,6 +303,7 @@ pub fn set<R: Snapshot>(
             },
             expected,
         },
+        Field::Role => role_body(record, agent, &input.value, expected)?,
         Field::Model | Field::Profile | Field::External | Field::ProviderSetting(_) => {
             profile_body(field, record, agent, &input.value, expected, configuration)?
         }
@@ -304,6 +345,32 @@ pub fn profile_is_custom_bypass(name: &str, configuration: Option<&ConfigFile>) 
 /// which needs the owner at a human terminal whichever caller the key itself admits.
 pub(crate) fn selects_bypass(input: &ConfigSet, configuration: Option<&ConfigFile>) -> bool {
     input.key.ends_with(".profile") && profile_is_custom_bypass(&input.value, configuration)
+}
+
+fn role_body(
+    record: Read<ProjectionRecord>,
+    agent: AgentId,
+    value: &str,
+    expected: Expected,
+) -> Result<EventBody<InputText>> {
+    let saved = scope::require_present(
+        record,
+        "saved agent identity",
+        "Read the saved agent in the same project before retrying with the original --key.",
+    )?;
+    let (name, _) = super::agent::principal_name_role(&saved)?;
+    let role = if value == "null" || value.trim().is_empty() {
+        String::new()
+    } else {
+        super::inputs::role("role", value, false)?;
+        value.trim().to_owned()
+    };
+    Ok(EventBody::PrincipalRoleUpdated {
+        principal: Actor::Agent(agent),
+        name,
+        role,
+        expected,
+    })
 }
 
 fn profile_body(

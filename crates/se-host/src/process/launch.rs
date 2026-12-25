@@ -470,6 +470,7 @@ impl LaunchCoordinator {
             mcp_bearer: bearer,
             key: plan.input.idempotency_key.clone(),
             sign_in: crate::launch_sign_in::current(),
+            agent_role: plan.role.clone(),
             project_instructions: crate::project_instructions::for_launch(
                 &self.store,
                 deadline,

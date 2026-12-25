@@ -78,6 +78,7 @@ impl AnyOp {
             | Self::Uninstall(_)
             | Self::AgentCreate(_)
             | Self::AgentRename(_)
+            | Self::AgentConfigure(_)
             | Self::Resume(_)
             | Self::HandoffExport(_)
             | Self::SessionContext(_)

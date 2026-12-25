@@ -7,6 +7,7 @@ pub fn agent(value: &AgentReceipt, out: &mut impl Write) -> io::Result<()> {
         AgentOutcome::Created => "created",
         AgentOutcome::Existing => "already exists",
         AgentOutcome::Renamed => "renamed",
+        AgentOutcome::Configured => "configured",
         AgentOutcome::Unchanged => "unchanged",
     };
     writeln!(out, "Agent {}: {outcome}", value.agent.name)?;
@@ -27,6 +28,12 @@ pub fn agent(value: &AgentReceipt, out: &mut impl Write) -> io::Result<()> {
     )?;
     if let Some(model) = &value.agent.model {
         writeln!(out, "Model: {model}")?;
+    }
+    if let Some(effort) = &value.agent.reasoning_effort {
+        writeln!(out, "Reasoning effort: {}", terminal::line(effort))?;
+    }
+    if let Some(role) = &value.agent.role {
+        writeln!(out, "Role: {}", terminal::line(role))?;
     }
     writeln!(out, "No process started.")?;
     writeln!(
@@ -173,6 +180,9 @@ pub fn agent_status_at(
     match &value.agent {
         se_types::Read::Present { value } => {
             writeln!(out, "Agent {} ({})", value.name, value.id)?;
+            if let Some(role) = &value.role {
+                writeln!(out, "Role: {}", terminal::line(role))?;
+            }
             if let Some(harness) = &value.harness {
                 writeln!(out, "Harness: {harness}")?;
             }
@@ -261,6 +271,9 @@ pub(super) fn agents(
             super::labels::harness(agent.provider, agent.harness.as_deref()),
             terminal::line(&agent.profile)
         )?;
+        if let Some(role) = &agent.role {
+            writeln!(out, "{indent}  Role: {}", terminal::line(role))?;
+        }
         writeln!(out, "{indent}  Session: {}", agent.session.state)?;
         if let Some(activity) = &agent.provider_activity {
             super::read::provider::activity(activity, &format!("{indent}  "), out)?;

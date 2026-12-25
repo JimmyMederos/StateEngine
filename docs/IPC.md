@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice", "agent.change_harness", "agent.role"]
 }
 ```
 
@@ -201,6 +201,8 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"acp.elicitation_form"`: A form that an ACP agent asks its user to fill in waits as a tool approval whose `grant.kind` is `elicitation_form`, and `tool_approval_decide` accepts `form_response` (see [Forms](#forms-acpelicitation_form)).
     - `"remote.approvals"`: The `external` requests `remote_approval_list` and `remote_approval_decide` are supported, and the Owner's `remote.list` rows carry `pending_approvals` (see [Approvals on a paired machine](#approvals-on-a-paired-machine-remoteapprovals)).
     - `"remote.helper_notice"`: An agent that delegates to a paired machine receives a completion notice from its own host (see [Endings of remote helpers](#endings-of-remote-helpers-remotehelper_notice)).
+    - `"agent.change_harness"`: The Owner can atomically update a saved agent's harness, model, reasoning effort, permission profile, and/or role with `agent.configure` (with optimistic preconditions `expected_harness`, `expected_model`, `expected_profile`), and conversation resume is isolated across harness switches (see [Saved-agent reconfiguration](#saved-agent-reconfiguration-agentchange_harness)).
+    - `"agent.role"`: Saved agents support a first-class `role` on `agent.create`, `config.get`/`config.set agent.<AGENT>.role`, and `agent.configure`, preserved across renames, reported on receipts/status/list/context, and delivered in every managed start's instructions (see [Saved-agent roles](#saved-agent-roles-agentrole)).
 
 ---
 
@@ -798,5 +800,24 @@ The same check runs for `agent.create`, `agent.launch` and `delegate.start` agai
 ```
 
 `absent` means the key is not in `config.toml`. `present` with `[]` means the Owner allowed nothing on purpose. Both refuse every delegation. Setting `none` writes `allow = []`: `changed` is `true` when the key was absent or held entries, and `false` when it was already `[]`.
+
+### Saved-agent reconfiguration (`agent.change_harness`)
+
+`agent.configure` is an Owner-only write operation that atomically updates one or more saved settings on an existing agent in a single SQLite batch:
+
+- `agent` *(required)*: agent ID or registered name.
+- `harness`, `model`, `reasoning_effort`, `profile`, `role` *(all optional; at least one must be supplied)*. Passing `""` clears `model`, `reasoning_effort`, or `role`.
+- `expected_harness`, `expected_model` (`""` matches unset), `expected_profile` *(optional optimistic preconditions)*: checked against the saved profile before committing; any mismatch refuses with `code = "state-conflict"` without mutating state. Same-key idempotent retries check replay first so a lost-reply retry returns the original receipt even after later edits.
+- When `harness` resolves to a different `(provider, harness)`: `provider` and `harness` update, `external` stays unchanged, provider-specific settings (`model_provider`, `base_url`, `wire_api`, `context_window`) start fresh, `model` resets to the new harness's configured default when omitted, `reasoning_effort` clears when omitted, and `profile` is resolved and verified against the new harness (refusing without mutation when unsupported).
+- When `harness` is omitted or resolves to the same `(provider, harness)`: untouched `provider_settings` stay intact and only supplied fields change.
+- Selecting a custom non-preset sandbox-bypassing `profile` requires a verified human terminal outside every managed agent tree.
+- Each `session.prepared` records the active `harness`. After an agent switches `(provider, harness)`, `agent.launch` starts a fresh conversation on the new harness, and explicit `resume` against an older harness's session refuses cleanly instead of reopening it.
+
+### Saved-agent roles (`agent.role`)
+
+- `agent.create` accepts optional `role` *(single-line UTF-8, up to 512 bytes, no control/BiDi/invisible characters)*.
+- The Owner can read and update a saved agent's role via `config.get`/`config.set agent.<AGENT>.role` (`""` or `"null"` clears it) or atomically via `agent.configure`. Agent callers receive `owner-required`.
+- Role updates are recorded as `principal.role_updated`, emit `agent.changed` (`change: "config"`), and are preserved across `agent.rename`.
+- The latest saved role appears on `agent.create`, `agent.rename`, and `agent.configure` receipts, `agent.show`, `agent.list`, and `session.context`, and is included in the start instructions of every managed launch even when no `[projects.<name>].instructions_file` is configured.
 
 See [docs/OPS.md](OPS.md) for the complete operation inventory and [docs/USING.md](USING.md) for external seat workflows (`se agent add <name> --external`, `se external approve`, `se msg wait`).

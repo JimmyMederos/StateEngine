@@ -141,6 +141,7 @@ fn receipt_case(family: &str) -> Check {
             model: None,
             profile: None,
             idempotency_key: key.clone(),
+            role: None,
             external: false,
             temporary: false,
             idle_ttl_seconds: None,

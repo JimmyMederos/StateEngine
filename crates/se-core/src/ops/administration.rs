@@ -23,6 +23,9 @@ pub struct AgentCreate {
     /// Optional named permission profile; validated against `[delegation].allow` for agent callers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Optional saved role included in the agent's status and start instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// Owner-only option making this agent eligible for approved external seat leases.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
@@ -89,6 +92,9 @@ impl Validate for AgentCreate {
         if let Some(profile) = &self.profile {
             bounded("profile", profile, 64, false)?;
         }
+        if let Some(role) = &self.role {
+            super::inputs::role("role", role, false)?;
+        }
         Ok(())
     }
 }
@@ -104,6 +110,94 @@ impl Validate for AgentRename {
     fn validate(&self) -> Result<()> {
         bounded("agent selector", &self.agent, 128, false)?;
         name("agent name", &self.name)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfigure {
+    pub agent: String,
+    /// Native provider (`claude`, `codex`, `acp`) or named ACP harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Model override (`""` clears the saved override).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Provider reasoning effort (`""` clears the saved effort).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Named permission profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Saved agent role (`""` clears the saved role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Refuse with `state-conflict` unless the saved agent's harness matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_harness: Option<String>,
+    /// Refuse with `state-conflict` unless the saved agent's model matches (`""` matches unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_model: Option<String>,
+    /// Refuse with `state-conflict` unless the saved agent's permission profile matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_profile: Option<String>,
+    pub idempotency_key: IdempotencyKey,
+}
+impl Validate for AgentConfigure {
+    fn validate(&self) -> Result<()> {
+        bounded("agent selector", &self.agent, 128, false)?;
+        if self.harness.is_none()
+            && self.model.is_none()
+            && self.reasoning_effort.is_none()
+            && self.profile.is_none()
+            && self.role.is_none()
+        {
+            return Err(SeError::invalid(
+                "agent.configure",
+                "at least one setting to update (harness, model, reasoning_effort, profile, or role)",
+            ));
+        }
+        if let Some(harness) = &self.harness {
+            se_config::config_policy::harness::validate_name(harness)?;
+        }
+        if let Some(model) = &self.model
+            && !model.is_empty()
+        {
+            bounded("model", model, 256, false)?;
+        }
+        if let Some(effort) = &self.reasoning_effort
+            && !effort.is_empty()
+        {
+            bounded("reasoning_effort", effort, 64, false)?;
+        }
+        if let Some(profile) = &self.profile {
+            bounded("profile", profile, 64, false)?;
+        }
+        if let Some(role) = &self.role {
+            super::inputs::role("role", role, true)?;
+        }
+        if let Some(value) = &self.expected_harness {
+            se_config::config_policy::harness::validate_name(value)?;
+        }
+        if let Some(value) = &self.expected_model {
+            bounded("expected_model", value, 256, true)?;
+            if value.chars().any(char::is_control) {
+                return Err(SeError::invalid(
+                    "expected_model",
+                    "model name without control characters",
+                ));
+            }
+        }
+        if let Some(value) = &self.expected_profile {
+            bounded("expected_profile", value, 64, false)?;
+            if value.chars().any(char::is_control) {
+                return Err(SeError::invalid(
+                    "expected_profile",
+                    "profile name without control characters",
+                ));
+            }
+        }
         Ok(())
     }
 }

@@ -67,14 +67,72 @@ fn headless() -> bool {
 fn no_override(value: &bool) -> bool {
     !value
 }
-fn expected_launch_conflict(field: &str, reason: &str) -> se_types::SeError {
+fn expected_setting_conflict(op: &str, field: &str, reason: &str) -> se_types::SeError {
     se_types::SeError::new(se_types::Detail::StateConflict(
         se_types::details::StateConflict {
-            subject: format!("agent.launch ({field})"),
+            subject: format!("{op} ({field})"),
             reason: reason.into(),
-            next_step: "Inspect the agent with `agent.show` or `agent.list` to review its current harness, model, and profile before launching.".into(),
+            next_step: "Inspect the agent with `agent.show` or `agent.list` to review its current harness, model, and profile before retrying.".into(),
         },
     ))
+}
+
+/// Shared optimistic-concurrency check for saved harness, model, and permission
+/// profile preconditions (used by both `agent.launch` and `agent.configure`).
+pub(crate) fn check_expected_profile_settings(
+    op: &str,
+    expected_harness: Option<&str>,
+    expected_model: Option<&str>,
+    expected_profile: Option<&str>,
+    profile: &se_store::Profile,
+    provider: Provider,
+    configuration: &se_config::config_policy::ConfigFile,
+) -> Result<()> {
+    if let Some(expected) = expected_harness {
+        let matches = match crate::harness_selection::resolve(configuration, None, Some(expected)) {
+            Ok(binding) => binding.provider == provider && binding.harness == profile.harness,
+            Err(_) => {
+                if let Some(expected_provider) =
+                    Provider::from_id(expected).filter(|p| p.registration().selectable)
+                {
+                    expected_provider == provider && profile.harness.is_none()
+                } else {
+                    provider == Provider::Acp && profile.harness.as_deref() == Some(expected)
+                }
+            }
+        };
+        if !matches {
+            return Err(expected_setting_conflict(
+                op,
+                "expected_harness",
+                "the saved agent's harness differs from expected_harness",
+            ));
+        }
+    }
+    if let Some(expected) = expected_model {
+        let matches = if expected.is_empty() {
+            profile.model.is_none()
+        } else {
+            profile.model.as_deref() == Some(expected)
+        };
+        if !matches {
+            return Err(expected_setting_conflict(
+                op,
+                "expected_model",
+                "the saved agent's model differs from expected_model",
+            ));
+        }
+    }
+    if let Some(expected) = expected_profile
+        && profile.named_profile != expected
+    {
+        return Err(expected_setting_conflict(
+            op,
+            "expected_profile",
+            "the saved agent's permission profile differs from expected_profile",
+        ));
+    }
+    Ok(())
 }
 pub use se_store::{
     ATTENDED_RECONNECT_FAILED, ATTENDED_SETUP_EXPIRED, expired_attended_setup,
@@ -107,52 +165,15 @@ impl AgentLaunch {
         provider: Provider,
         configuration: &se_config::config_policy::ConfigFile,
     ) -> Result<()> {
-        if let Some(expected) = self.expected_harness.as_deref() {
-            let matches =
-                match crate::harness_selection::resolve(configuration, None, Some(expected)) {
-                    Ok(binding) => {
-                        binding.provider == provider && binding.harness == profile.harness
-                    }
-                    Err(_) => {
-                        if let Some(expected_provider) =
-                            Provider::from_id(expected).filter(|p| p.registration().selectable)
-                        {
-                            expected_provider == provider && profile.harness.is_none()
-                        } else {
-                            provider == Provider::Acp
-                                && profile.harness.as_deref() == Some(expected)
-                        }
-                    }
-                };
-            if !matches {
-                return Err(expected_launch_conflict(
-                    "expected_harness",
-                    "the saved agent's harness differs from expected_harness",
-                ));
-            }
-        }
-        if let Some(expected) = self.expected_model.as_deref() {
-            let matches = if expected.is_empty() {
-                profile.model.is_none()
-            } else {
-                profile.model.as_deref() == Some(expected)
-            };
-            if !matches {
-                return Err(expected_launch_conflict(
-                    "expected_model",
-                    "the saved agent's model differs from expected_model",
-                ));
-            }
-        }
-        if let Some(expected) = self.expected_profile.as_deref()
-            && profile.named_profile != expected
-        {
-            return Err(expected_launch_conflict(
-                "expected_profile",
-                "the saved agent's permission profile differs from expected_profile",
-            ));
-        }
-        Ok(())
+        check_expected_profile_settings(
+            "agent.launch",
+            self.expected_harness.as_deref(),
+            self.expected_model.as_deref(),
+            self.expected_profile.as_deref(),
+            profile,
+            provider,
+            configuration,
+        )
     }
 
     /// Route syntax is not request identity: CLI selectors and MCP IDs bind to
@@ -336,6 +357,8 @@ pub struct LaunchPlan {
     pub project: Named<ProjectId>,
     pub owner: se_types::HumanId,
     pub agent: Named<AgentId>,
+    /// Saved agent role included in the start instructions of every managed start.
+    pub role: Option<String>,
     pub cwd: NativePath,
     pub workspace: LaunchWorkspace,
     pub profile: se_store::Profile,

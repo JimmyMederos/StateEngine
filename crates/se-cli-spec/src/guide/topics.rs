@@ -143,8 +143,10 @@ A bound session always uses its authenticated project and agent. Matching caller
 assertions are optional checks; they never grant another identity or authority.
 
 Read a saved model with se config get agent.AGENT.model.
-Change it with se config set agent.AGENT.model MODEL. Saved profile and can-create fields
-are also supported. Use se help config get and se help config set for exact keys.
+Change it with se config set agent.AGENT.model MODEL. Saved profile, role, and can-create
+fields are also supported. Use se agent configure AGENT to update harness, model, reasoning
+effort, profile, and/or role atomically, and se agent add NAME --role TEXT when creating an
+agent. Use se help config get and se help config set for exact keys.
 Per-agent model_provider, base_url, wire_api, reasoning_effort and context_window
 are supported by config get/set and agent add flags (hyphenated on the CLI).
 Set the model_provider before its base_url/wire_api; clear those route fields before

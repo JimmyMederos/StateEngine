@@ -57,6 +57,7 @@ fn external_stdio_gets_only_the_new_public_session_in_both_surfaces()
         mcp_bearer: Secret::new(b"sels-never-in-environment".to_vec())?,
         key: IdempotencyKey::new("fresh-public-session")?,
         sign_in: None,
+        agent_role: None,
         project_instructions: None,
     };
     let resolved = ResolvedProfile {
@@ -159,6 +160,7 @@ fn a_named_windows_sandbox_reaches_the_providers_launch_settings()
         mcp_bearer: Secret::new(b"sels-never-in-environment".to_vec())?,
         key: IdempotencyKey::new("named-sandbox-launch")?,
         sign_in: None,
+        agent_role: None,
         project_instructions: None,
     };
     let resolved = ResolvedProfile {

@@ -267,6 +267,7 @@ fn reserve_worker(
                 session,
                 agent: worker_id.clone(),
                 provider: Provider::Claude,
+                harness: None,
                 surface: None,
                 native_ref: "remote-worker-fixture".into(),
                 consent: Consent::Capture,

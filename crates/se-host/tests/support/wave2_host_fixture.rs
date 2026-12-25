@@ -492,6 +492,7 @@ pub fn observed_adoption(
                     session: id.clone(),
                     agent: agent.clone(),
                     provider: se_store::Provider::Claude,
+                    harness: None,
                     surface: Some(se_store::SessionSurface::Observed),
                     native_ref: format!("provider-{round}"),
                     consent: se_store::Consent::Capture,

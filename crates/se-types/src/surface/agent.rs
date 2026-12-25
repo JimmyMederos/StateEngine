@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub enum AgentAction {
     Create,
     Rename,
+    Configure,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -15,6 +16,7 @@ pub enum AgentOutcome {
     Created,
     Existing,
     Renamed,
+    Configured,
     Unchanged,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -25,7 +27,11 @@ pub struct AgentReceiptValue {
     pub name: String,
     pub provider: Provider,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// Set for a temporary external agent: how many idle seconds, with no
     /// live session, pass before StateEngine retires it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

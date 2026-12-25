@@ -62,6 +62,7 @@ fn mutations(f: &Fixture) -> Result<[EventBody<InputText>; 3], Box<dyn std::erro
         EventBody::PrincipalRenamed {
             principal: Actor::Agent(f.b.clone()),
             name: "Renamed seat".into(),
+            role: None,
             expected: revision(1)?,
         },
         EventBody::ProfileSaved {

@@ -25,6 +25,7 @@ pub enum EventKind {
     ProjectRemoved,
     PrincipalRegistered,
     PrincipalRenamed,
+    PrincipalRoleUpdated,
     AgentRetired,
     AliasImported,
     ProfileSaved,
@@ -207,6 +208,13 @@ pub enum EventBody<T> {
     PrincipalRenamed {
         principal: Actor,
         name: String,
+        role: Option<String>,
+        expected: Expected,
+    },
+    PrincipalRoleUpdated {
+        principal: Actor,
+        name: String,
+        role: String,
         expected: Expected,
     },
     AgentRetired {
@@ -235,6 +243,7 @@ pub enum EventBody<T> {
         session: SessionId,
         agent: AgentId,
         provider: Provider,
+        harness: Option<String>,
         surface: Option<SessionSurface>,
         native_ref: String,
         consent: Consent,
@@ -613,6 +622,7 @@ impl<T> EventBody<T> {
             | Self::ProjectRemoved { .. }
             | Self::PrincipalRegistered { .. }
             | Self::PrincipalRenamed { .. }
+            | Self::PrincipalRoleUpdated { .. }
             | Self::AgentRetired { .. }
             | Self::AliasImported { .. }
             | Self::ProfileSaved { .. }

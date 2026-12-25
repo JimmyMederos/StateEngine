@@ -138,6 +138,8 @@ pub struct ManagedStartupHeader {
     pub agent_id: se_types::AgentId,
     pub project_name: String,
     pub project_id: se_types::ProjectId,
+    /// Saved agent role when configured; rendered on its own sanitized line.
+    pub role: Option<String>,
     pub unread_mail: StartupCount,
     pub assignments: StartupAssignments,
     /// This seat is the designated Chief of Staff in its coordination home.
@@ -214,11 +216,21 @@ impl ManagedStartupHeader {
                 )
             }
         };
-        if self.chief {
-            format!("{identity}\n{mail}\n{assignments}\n{CHIEF_NOTE}")
-        } else {
-            format!("{identity}\n{mail}\n{assignments}")
+        let mut lines = vec![identity];
+        if let Some(role) = self
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            lines.push(format!("Role: {}", label(role)));
         }
+        lines.push(mail);
+        lines.push(assignments);
+        if self.chief {
+            lines.push(CHIEF_NOTE.to_owned());
+        }
+        lines.join("\n")
     }
 }
 
@@ -283,6 +295,12 @@ pub fn project_instructions_section(instructions: Option<&str>) -> Option<String
     })
 }
 
+/// The agent's saved role as one delimited section, or `None` when absent or blank.
+pub fn agent_role_section(role: Option<&str>) -> Option<String> {
+    let text = role?.trim();
+    (!text.is_empty()).then(|| format!("## Agent role\n\n{}", se_types::terminal::line(text)))
+}
+
 /// Append the project instructions section to a rendered prompt; without
 /// instructions the prompt is returned unchanged.
 pub fn with_project_instructions(prompt: String, instructions: Option<&str>) -> String {
@@ -290,6 +308,20 @@ pub fn with_project_instructions(prompt: String, instructions: Option<&str>) -> 
         Some(section) => format!("{prompt}\n\n{section}"),
         None => prompt,
     }
+}
+
+/// Append optional saved agent role and project operator instructions sections
+/// to a rendered prompt, keeping them delimited when both are present.
+pub fn with_start_instructions(
+    mut prompt: String,
+    role: Option<&str>,
+    project: Option<&str>,
+) -> String {
+    if let Some(section) = agent_role_section(role) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&section);
+    }
+    with_project_instructions(prompt, project)
 }
 
 #[cfg(test)]

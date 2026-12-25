@@ -291,6 +291,9 @@ fn one_agent_project<R: Snapshot>(cx: &mut Cx<'_, R>) -> Read<bool> {
                         } | EventBody::PrincipalRenamed {
                             principal: Actor::Agent(_),
                             ..
+                        } | EventBody::PrincipalRoleUpdated {
+                            principal: Actor::Agent(_),
+                            ..
                         }
                     )
                 })

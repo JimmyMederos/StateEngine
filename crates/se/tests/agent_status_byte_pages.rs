@@ -237,6 +237,7 @@ fn seed_observed_agents(root: &Path, home: &Path, initialized: &serde_json::Valu
             provider: None,
             model: Some(model.clone()),
             profile: None,
+            role: None,
             idempotency_key: IdempotencyKey::new(format!("observed-page-agent-{index}"))?,
             external: false,
             temporary: false,

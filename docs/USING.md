@@ -358,6 +358,14 @@ are not shipped.
 - **Linked worktrees.** `se worktree remove PATH` safely removes a linked Git worktree
   after checking for symlinks, junctions and unreadable entries (use `--force` to remove
   a dirty worktree after those safety checks pass).
+- **Reconfiguring saved agents and roles.** Update a saved agent's harness, model,
+  reasoning effort, permission profile, or role atomically with
+  `se agent configure AGENT [--harness NAME] [--model MODEL] [--reasoning-effort EFFORT] [--profile PROFILE] [--role TEXT]`
+  (pass `""` to clear model, reasoning effort, or role). You can also set a saved role at
+  creation with `se agent add NAME --role TEXT`, or inspect and update it with
+  `se config get agent.NAME.role` and `se config set agent.NAME.role VALUE`. Saved roles
+  appear in `se agent show` / `se agent list` and are delivered in the start instructions of
+  every managed launch.
 - **External seats.** To let an external MCP client join a project without StateEngine
   launching its process, register the agent with `se agent add NAME --external`, connect
   the client through `se mcp --stdio --as NAME`. A bridge you start outside every

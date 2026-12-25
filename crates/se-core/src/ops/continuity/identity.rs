@@ -174,24 +174,7 @@ fn admit<R: Snapshot>(
 }
 
 fn principal_name_role(principal: &se_store::ProjectionRecord) -> Result<(String, Option<String>)> {
-    match &principal.current.body {
-        EventBody::PrincipalRegistered { name, role, .. } => {
-            Ok((name.clone(), (!role.is_empty()).then(|| role.clone())))
-        }
-        EventBody::PrincipalRenamed { name, .. } => Ok((
-            name.clone(),
-            principal.original.as_deref().and_then(|e| match &e.body {
-                EventBody::PrincipalRegistered { role, .. } if !role.is_empty() => {
-                    Some(role.clone())
-                }
-                _ => None,
-            }),
-        )),
-        _ => Err(scope::unreadable(
-            "continuity identity",
-            "agent registration has an invalid current head",
-        )),
-    }
+    crate::ops::agent::principal_name_role(principal)
 }
 
 fn preview_profile<R: Snapshot>(

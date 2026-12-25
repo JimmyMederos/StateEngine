@@ -32,6 +32,7 @@ pub fn metadata<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Value)> {
         | ChiefDirectiveRouted { .. } => crate::codec::facts::chief::metadata(body)?,
         PrincipalRegistered { .. }
         | PrincipalRenamed { .. }
+        | PrincipalRoleUpdated { .. }
         | AgentRetired { .. }
         | ProfileSaved { .. }
         | GrantRecorded { .. }
@@ -210,10 +211,23 @@ fn principal_process<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Value
         PrincipalRenamed {
             principal,
             name,
+            role,
+            expected,
+        } => {
+            let mut facts = json!({"principal":principal,"name":name,"expected":expected});
+            if let Some(role) = role {
+                facts["role"] = json!(role);
+            }
+            ("principal.renamed", facts)
+        }
+        PrincipalRoleUpdated {
+            principal,
+            name,
+            role,
             expected,
         } => (
-            "principal.renamed",
-            json!({"principal":principal,"name":name,"expected":expected}),
+            "principal.role_updated",
+            json!({"principal":principal,"name":name,"role":role,"expected":expected}),
         ),
         AgentRetired {
             agent,
@@ -267,15 +281,19 @@ fn session_turn<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Value)> {
             session,
             agent,
             provider,
+            harness,
             surface,
             native_ref,
             consent,
             generation,
             expected,
-        } => (
-            "session.prepared",
-            json!({"session":session,"agent":agent,"provider":provider,"surface":surface,"native_ref":native_ref,"consent":consent,"generation":generation,"expected":expected}),
-        ),
+        } => {
+            let mut facts = json!({"session":session,"agent":agent,"provider":provider,"surface":surface,"native_ref":native_ref,"consent":consent,"generation":generation,"expected":expected});
+            if let Some(harness) = harness {
+                facts["harness"] = json!(harness);
+            }
+            ("session.prepared", facts)
+        }
         SessionActivated {
             session,
             expected,

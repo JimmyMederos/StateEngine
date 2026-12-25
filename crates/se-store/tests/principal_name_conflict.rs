@@ -23,6 +23,7 @@ fn duplicate_registration_and_rename_keep_the_existing_identity_and_head() -> Ch
         EventBody::PrincipalRenamed {
             principal: Actor::Agent(fixture.b.clone()),
             name: "Sable".into(),
+            role: None,
             expected: revision(1)?,
         },
     ] {

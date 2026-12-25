@@ -316,6 +316,7 @@ ops! {
     Uninstall => Uninstall, UninstallOutput, key[idempotency_key], ("installation.uninstall",leaf(&["uninstall"]),no_mcp("Installation removal uses the local owner CLI."),Owner,false,Always,Custody,Home,None,"se.uninstall",Uninstall,&["J5"]);
     AgentCreate => AgentCreate, AgentReceipt, key[idempotency_key], ("agent.create",leaf(&["agent","add"]),tool("stateengine_agent_create","Create an agent","Save an agent/profile without launching. Requires your current create grant."),Either,false,Never,Write,Project,HostForWrites,"se.agent-receipt",AgentReceipt,&["E3","J2","J4"]);
     AgentRename => AgentRename, AgentReceipt, key[idempotency_key], ("agent.rename",leaf(&["agent","rename"]),no_mcp("owner controls identity labels"),Owner,false,Never,Write,Project,HostForWrites,"se.agent-receipt",AgentReceipt,&["J2","J3","J4"]);
+    AgentConfigure => AgentConfigure, AgentReceipt, key[idempotency_key], ("agent.configure",leaf(&["agent","configure"]),no_mcp("Only the owner configures saved agents; use se agent configure from an owner terminal."),Owner,false,Never,Write,Project,HostForWrites,"se.agent-receipt",AgentReceipt,&["J2","J3","J4"]);
     Resume => Resume, ResumeOutput, key[], ("continuity.resume",leaf(&["resume"]),tool("stateengine_resume","Restore your context","Restore your context; omitted detail names full reads. Does not acknowledge mail."),Either,false,Never,Read,Project,None,"se.resume",Resume,&["J3","J4"]);
     HandoffExport => HandoffExport, HandoffOutput, key[], ("handoff.export",leaf(&["handoff","export"]),tool("stateengine_handoff_export","Export context handoff","Export a bounded, model-agnostic context handoff from committed turns, working state and active decisions."),Either,false,Never,Read,Project,None,"se.handoff",Handoff,&["J3","J4"]);
     SessionContext => SessionContextRequest, SessionContextOutput, key[], ("session.context",CliExposure::Leaf{path:&["session","context"],hidden:true,select:Selector::Always},no_mcp("Harness/Grapt context uses the verified bound session; model tools use stateengine_resume."),Session,false,Never,Read,Session,None,"secode.session-context",SessionContext,&["J2","J3"]);
@@ -416,6 +417,10 @@ impl AnyOp {
                 agent_config::profile_is_custom_bypass(profile, configuration)
             }))
             || matches!(self, Self::AgentCreate(input)
+            if input.profile.as_deref().is_some_and(|profile| {
+                agent_config::profile_is_custom_bypass(profile, configuration)
+            }))
+            || matches!(self, Self::AgentConfigure(input)
             if input.profile.as_deref().is_some_and(|profile| {
                 agent_config::profile_is_custom_bypass(profile, configuration)
             })))

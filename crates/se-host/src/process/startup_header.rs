@@ -60,6 +60,7 @@ impl super::LaunchCoordinator {
             agent_id: plan.agent.id.clone(),
             project_name: plan.project.name.clone(),
             project_id: plan.project.id.clone(),
+            role: plan.role.clone(),
             unread_mail,
             assignments,
             chief: plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome,

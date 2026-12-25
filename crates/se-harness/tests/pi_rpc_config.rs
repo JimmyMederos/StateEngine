@@ -81,6 +81,7 @@ fn pi_rpc_extension_plan_validation_and_config_rules() -> Check {
         mcp_bearer: Secret::new(b"sels-test-bearer".to_vec())?,
         key: IdempotencyKey::new("k1")?,
         sign_in: None,
+        agent_role: None,
         project_instructions: None,
     };
     let resolved = ResolvedProfile {

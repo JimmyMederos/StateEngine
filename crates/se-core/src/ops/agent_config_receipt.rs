@@ -18,6 +18,21 @@ fn subject(body: &EventBody<StoredText>) -> Result<(&AgentId, &Expected)> {
             expected,
             ..
         } if agent == target => Ok((agent, expected)),
+        EventBody::PrincipalRegistered {
+            principal: Actor::Agent(agent),
+            expected,
+            ..
+        }
+        | EventBody::PrincipalRenamed {
+            principal: Actor::Agent(agent),
+            expected,
+            ..
+        }
+        | EventBody::PrincipalRoleUpdated {
+            principal: Actor::Agent(agent),
+            expected,
+            ..
+        } => Ok((agent, expected)),
         _ => Err(scope::unreadable(
             "agent setting receipt",
             "immutable event is not the expected saved agent setting",
@@ -47,7 +62,16 @@ pub fn committed<R: Snapshot>(
         ));
     }
     let (agent, expected) = subject(&event.body)?;
-    let value = then.field.value(&event.body)?;
+    let principal = scope::require_present(
+        cx.read
+            .principal(Actor::Agent(agent.clone()))
+            .map_err(|error| store_error(&error))?,
+        "saved agent identity",
+        scope::COMMITTED_READ_RECOVERY,
+    )?;
+    let value = then
+        .field
+        .value_with_original(&event.body, principal.original.as_deref())?;
     let revision = match expected {
         Expected::Absent => 1,
         Expected::Revision(revision) => revision
@@ -67,7 +91,9 @@ pub fn committed<R: Snapshot>(
             )?;
             checked(&prior, agent, cx.admission)?;
             ConfigPreviousValue {
-                value: then.field.value(&prior.body)?,
+                value: then
+                    .field
+                    .value_with_original(&prior.body, principal.original.as_deref())?,
                 source: ConfigPreviousSource::Stored,
             }
         }
@@ -100,24 +126,7 @@ pub fn committed<R: Snapshot>(
             "snapshot predates the committed setting",
         ));
     }
-    let principal = scope::require_present(
-        cx.read
-            .principal(Actor::Agent(agent.clone()))
-            .map_err(|error| store_error(&error))?,
-        "saved agent identity",
-        scope::COMMITTED_READ_RECOVERY,
-    )?;
-    let name = match principal.current.body {
-        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
-            name
-        }
-        _ => {
-            return Err(scope::unreadable(
-                "saved agent identity",
-                "current display name unavailable",
-            ));
-        }
-    };
+    let (name, _) = super::agent::principal_name_role(&principal)?;
     Ok(super::AgentConfigReceipt{
         commit:super::receipt::write_fields(&receipt,&event)?,storage:se_types::ConfigStorage::AgentRecord,
         project:super::receipt::named_project(cx)?,agent:super::Named{id:agent.clone(),name},key:then.key,previous,value,revision,current_revision,

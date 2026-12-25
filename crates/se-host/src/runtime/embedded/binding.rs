@@ -271,6 +271,7 @@ fn build_bind_batch(
             session: session.clone(),
             agent,
             provider: se_store::Provider::Grapt,
+            harness: None,
             surface: Some(se_store::SessionSurface::Grapt),
             native_ref: draft.conversation.0,
             consent: if draft.capture_consent {

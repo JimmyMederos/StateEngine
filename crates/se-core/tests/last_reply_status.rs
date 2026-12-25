@@ -67,6 +67,7 @@ impl TurnAppender {
                 session: session.clone(),
                 agent: worker.clone(),
                 provider: Provider::Acp,
+                harness: None,
                 surface: None,
                 native_ref: "acp-conv-1".into(),
                 consent: Consent::Capture,

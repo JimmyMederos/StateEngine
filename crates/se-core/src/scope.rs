@@ -234,6 +234,9 @@ fn matched_principal<'a>(record: &'a ProjectionRecord, selector: &str) -> Option
         }
         | EventBody::PrincipalRenamed {
             principal, name, ..
+        }
+        | EventBody::PrincipalRoleUpdated {
+            principal, name, ..
         } if (selector != "owner" && name == selector)
             || matches!(
                 &record.original.as_deref().unwrap_or(&record.current).body,

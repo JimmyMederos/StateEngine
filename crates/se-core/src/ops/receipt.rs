@@ -75,9 +75,9 @@ pub fn actor_ref<R: Snapshot>(read: &mut R, actor: &Actor) -> Result<ActorRef> {
         "Verify the event's recorded principal in this project; when completing a write, preserve its original request key and event IDs.",
     )?;
     let name = match record.current.body {
-        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
-            name
-        }
+        EventBody::PrincipalRegistered { name, .. }
+        | EventBody::PrincipalRenamed { name, .. }
+        | EventBody::PrincipalRoleUpdated { name, .. } => name,
         _ => {
             return Err(scope::unreadable(
                 "principal projection",

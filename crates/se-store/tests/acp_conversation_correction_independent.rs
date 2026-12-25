@@ -42,6 +42,7 @@ fn start(
                     session: id.clone(),
                     agent: agent.clone(),
                     provider: Provider::Acp,
+                    harness: None,
                     surface: None,
                     native_ref: native.into(),
                     consent: Consent::Capture,

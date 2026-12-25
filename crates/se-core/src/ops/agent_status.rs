@@ -114,6 +114,10 @@ fn record_agent(record: &ProjectionRecord) -> Option<AgentId> {
         | EventBody::PrincipalRenamed {
             principal: Actor::Agent(agent),
             ..
+        }
+        | EventBody::PrincipalRoleUpdated {
+            principal: Actor::Agent(agent),
+            ..
         } => Some(agent.clone()),
         _ => None,
     }
@@ -183,7 +187,7 @@ fn from_principal<R: Snapshot>(
     controlled_profile: Option<Read<ProjectionRecord>>,
     cx: &mut Cx<'_, R>,
 ) -> Result<AgentStatusOutput> {
-    let (name, role) = principal_name_role(&principal)?;
+    let (name, role) = super::agent::principal_name_role(&principal)?;
     let origin = Origin::of(&principal);
     let retired = cx
         .read
@@ -194,7 +198,7 @@ fn from_principal<R: Snapshot>(
         Err(unavailable) => return Ok(unavailable),
     };
     let provider = se_types::Provider::from(profile.provider);
-    let (session, conversation, mut resume) = super::agent_session::read(&agent, cx)?;
+    let (session, conversation, mut resume) = super::agent_session::read(&agent, &profile, cx)?;
     let never_launched = session.state == "never-launched" && session.session_id.is_none();
     let (grapt_binding, grapt_runtime) = if provider == se_types::Provider::Grapt {
         grapt_views(&session, &mut resume, cx)?
@@ -387,30 +391,6 @@ impl Origin {
             created_by: created_by.as_ref().map(|actor| actor.wire().to_owned()),
             creator_session_id: first.header.session.clone(),
         }
-    }
-}
-
-fn principal_name_role(principal: &ProjectionRecord) -> Result<(String, Option<String>)> {
-    match &principal.current.body {
-        EventBody::PrincipalRegistered { name, role, .. } => {
-            Ok((name.clone(), (!role.is_empty()).then_some(role.clone())))
-        }
-        EventBody::PrincipalRenamed { name, .. } => {
-            let role = principal
-                .original
-                .as_deref()
-                .and_then(|original| match &original.body {
-                    EventBody::PrincipalRegistered { role, .. } if !role.is_empty() => {
-                        Some(role.clone())
-                    }
-                    _ => None,
-                });
-            Ok((name.clone(), role))
-        }
-        _ => Err(scope::unreadable(
-            "saved agent identity",
-            "current registration/name unavailable",
-        )),
     }
 }
 

@@ -469,8 +469,9 @@ impl Harness for AcpHarness {
                 identity: request.identity.clone(),
                 initial: Mutex::new(Some((
                     request.key.as_str().into(),
-                    crate::harness::with_seat_prompt(
+                    crate::harness::with_seat_prompt_and_role(
                         configuration.atlas.enabled,
+                        request.agent_role.as_deref(),
                         request.project_instructions.as_deref(),
                         request.initial_input.as_str(),
                     ),
@@ -780,6 +781,7 @@ mod pinned_resolution_tests {
             mcp_bearer: Secret::new("sels-test".into())?,
             key: IdempotencyKey::new("acp-pin-test")?,
             sign_in: Default::default(),
+            agent_role: None,
             project_instructions: None,
         };
         let (_, pinned, _) = harness.resolve_settings(&request)?;

@@ -198,7 +198,9 @@ impl SqliteSnapshot {
         if event.header.scope != self.scope.admission.scope
             || !matches!(
                 event.body,
-                EventBody::PrincipalRegistered { .. } | EventBody::PrincipalRenamed { .. }
+                EventBody::PrincipalRegistered { .. }
+                    | EventBody::PrincipalRenamed { .. }
+                    | EventBody::PrincipalRoleUpdated { .. }
             )
         {
             return Err(fail(

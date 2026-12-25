@@ -262,6 +262,7 @@ fn approve_events(approval: &SeatApproval<'_>) -> Result<Vec<NewEvent>> {
                 session: approval.session_id.clone(),
                 agent: approval.agent_id.clone(),
                 provider: approval.provider,
+                harness: None,
                 surface: Some(SessionSurface::External),
                 native_ref: format!("external:{}", approval.claim_id),
                 consent: Consent::Suppressed,

@@ -114,7 +114,8 @@ fn agents(reader: &SqliteReader, inventory: &OwnerGuardInventory, owner: &HumanI
         match record {
             Read::Present { value } => match value.current.body {
                 EventBody::PrincipalRegistered { name, .. }
-                | EventBody::PrincipalRenamed { name, .. } => Some(name.to_string()),
+                | EventBody::PrincipalRenamed { name, .. }
+                | EventBody::PrincipalRoleUpdated { name, .. } => Some(name.to_string()),
                 _ => None,
             },
             _ => None,

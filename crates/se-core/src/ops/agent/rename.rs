@@ -83,22 +83,13 @@ pub fn rename<R: Snapshot>(
         "agent rename target",
         "Select an existing saved agent in this project, using its exact agent ID or registered name.",
     )?;
-    let previous_name = match &principal.current.body {
-        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
-            name.clone()
-        }
-        _ => {
-            return Err(scope::unreadable(
-                "agent rename target",
-                "current event is not principal registration or rename",
-            ));
-        }
-    };
+    let (previous_name, current_role) = super::principal_name_role(&principal)?;
     let intent = serde_json::to_value(&input)
         .map_err(|error| scope::unreadable("agent rename intent", &error.to_string()))?;
     let body = EventBody::PrincipalRenamed {
         principal: Actor::Agent(agent.clone()),
         name: input.name,
+        role: Some(current_role.unwrap_or_default()),
         expected: Expected::Revision(principal.revision),
     };
     let event = kernel.event(body, cx)?;
@@ -135,6 +126,7 @@ pub fn rename_committed<R: Snapshot>(
     let EventBody::PrincipalRenamed {
         principal: Actor::Agent(agent),
         name,
+        role,
         ..
     } = event.body
     else {
@@ -189,7 +181,12 @@ pub fn rename_committed<R: Snapshot>(
             name,
             provider,
             model: profile.model,
+            reasoning_effort: profile
+                .provider_settings
+                .reasoning_effort
+                .or(profile.effort),
             profile: profile.named_profile,
+            role: role.and_then(|value| (!value.is_empty()).then_some(value)),
             idle_ttl_seconds,
         },
         previous_name: Some(then.previous_name),

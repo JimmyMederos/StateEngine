@@ -253,6 +253,7 @@ fn other_body(
         },
         "principal.registered" => principal_registered(c, v, scope)?,
         "principal.renamed" => principal_renamed(c, v, scope)?,
+        "principal.role_updated" => principal_role_updated(c, v, scope)?,
         "agent.retired" => AgentRetired {
             agent: decode_agent(c, field(&v, "agent")?, &scope_key(c, scope, false)?)?,
             reason: field(&v, "reason")?,
@@ -356,9 +357,31 @@ fn principal_renamed(
     scope: &Scope,
 ) -> StoreResult<EventBody<StoredText>> {
     use EventBody::*;
+    let role = v
+        .get("role")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(invalid)?;
     Ok(PrincipalRenamed {
         principal: actor_field(c, &v, "principal", scope)?,
         name: field(&v, "name")?,
+        role,
+        expected: field(&v, "expected")?,
+    })
+}
+
+fn principal_role_updated(
+    c: &Connection,
+    v: serde_json::Value,
+    scope: &Scope,
+) -> StoreResult<EventBody<StoredText>> {
+    use EventBody::*;
+    Ok(PrincipalRoleUpdated {
+        principal: actor_field(c, &v, "principal", scope)?,
+        name: field(&v, "name")?,
+        role: field(&v, "role")?,
         expected: field(&v, "expected")?,
     })
 }

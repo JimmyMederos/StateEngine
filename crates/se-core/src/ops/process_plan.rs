@@ -184,7 +184,7 @@ pub fn launch<R: Snapshot>(
     let delegation_ttl = matches!(cx.admission.actor, Actor::Agent(_))
         .then(|| configuration.delegation.ttl_seconds());
     let ephemeral = refuse_retired_or_expired(kernel, &control, replayed, delegation_ttl)?;
-    let name = current_name(&control)?;
+    let (name, role) = super::agent::principal_name_role(&control.principal)?;
     let saved = scope::require_present(
         control.profile.clone(),
         "saved launch profile",
@@ -247,6 +247,7 @@ pub fn launch<R: Snapshot>(
             name: project_name,
         },
         agent: Named { id: agent, name },
+        role,
         cwd,
         workspace,
         profile,
@@ -264,17 +265,7 @@ pub fn launch<R: Snapshot>(
         lifecycle: se_types::LifecycleId::from_bytes(bytes)?,
     })
 }
-fn current_name(control: &se_store::ControlTarget) -> Result<String> {
-    match &control.principal.current.body {
-        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
-            Ok(name.clone())
-        }
-        _ => Err(scope::unreadable(
-            "launch target",
-            "principal projection has the wrong event kind",
-        )),
-    }
-}
+
 /// A temporary agent with its own worktree never starts in the project root.
 fn working_folder(
     ephemeral: Option<&se_store::EphemeralSpec>,
@@ -601,14 +592,31 @@ fn resumed_conversation<R: Snapshot>(
                 EventBody::SessionPrepared {
                     agent: owner,
                     provider,
+                    harness,
                     ..
-                } if owner == agent && *provider == profile.provider => {
+                } if owner == agent
+                    && *provider == profile.provider
+                    && *harness == profile.harness =>
+                {
                     let reference = super::session_reference::read(cx.read, value)?;
                     if original.header.door == se_store::Door::Import {
                         imported_reference(reference)?
                     } else {
                         reference
                     }
+                }
+                EventBody::SessionPrepared {
+                    agent: owner,
+                    provider,
+                    harness,
+                    ..
+                } if owner == agent
+                    && (*provider != profile.provider || *harness != profile.harness) =>
+                {
+                    return Err(SeError::invalid(
+                        "resume conversation",
+                        "the agent's harness changed since that saved session; omit --resume to start a fresh conversation on the current harness",
+                    ));
                 }
                 _ => {
                     return Err(scope::unreadable(

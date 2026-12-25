@@ -33,7 +33,8 @@ pub(super) fn available<R: Snapshot>(read: &mut R, planned: &str) -> StoreResult
         for item in page.items() {
             let name = match &item.current.body {
                 EventBody::PrincipalRegistered { name, .. }
-                | EventBody::PrincipalRenamed { name, .. } => name,
+                | EventBody::PrincipalRenamed { name, .. }
+                | EventBody::PrincipalRoleUpdated { name, .. } => name,
                 _ => return Err(invalid("principal roster contains an unexpected record")),
             };
             if name.eq_ignore_ascii_case(planned) {

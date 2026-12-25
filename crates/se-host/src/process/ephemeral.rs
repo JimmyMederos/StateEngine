@@ -341,7 +341,8 @@ impl LaunchCoordinator {
                 let capture = capture_outcome(cx.read, &target_session, capture_enabled)?;
                 let name = match &control.principal.current.body {
                     EventBody::PrincipalRegistered { name, .. }
-                    | EventBody::PrincipalRenamed { name, .. } => name.clone(),
+                    | EventBody::PrincipalRenamed { name, .. }
+                    | EventBody::PrincipalRoleUpdated { name, .. } => name.clone(),
                     _ => target_agent.as_str().to_owned(),
                 };
                 let (provider, model) = match control.profile {

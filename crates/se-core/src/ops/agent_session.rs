@@ -8,8 +8,12 @@ mod recorded;
 pub use recorded::process_from_record;
 
 type Views = (SessionView, ConversationView, ResumeCommand);
-pub(super) fn read<R: Snapshot>(agent: &AgentId, cx: &mut Cx<'_, R>) -> Result<Views> {
-    Ok(read_inner(agent, cx).unwrap_or_else(|error| {
+pub(super) fn read<R: Snapshot>(
+    agent: &AgentId,
+    profile: &se_store::Profile,
+    cx: &mut Cx<'_, R>,
+) -> Result<Views> {
+    Ok(read_inner(agent, profile, cx).unwrap_or_else(|error| {
         let mut session = unobserved_session();
         session.liveness = Read::Unreadable {
             source: "recorded agent session".into(),
@@ -56,7 +60,11 @@ pub fn unobserved_session() -> SessionView {
         permission_profile: None,
     }
 }
-fn read_inner<R: Snapshot>(agent: &AgentId, cx: &mut Cx<'_, R>) -> Result<Views> {
+fn read_inner<R: Snapshot>(
+    agent: &AgentId,
+    profile: &se_store::Profile,
+    cx: &mut Cx<'_, R>,
+) -> Result<Views> {
     let mut session = unobserved_session();
     let latest = cx
         .read
@@ -74,6 +82,8 @@ fn read_inner<R: Snapshot>(agent: &AgentId, cx: &mut Cx<'_, R>) -> Result<Views>
     let EventBody::SessionPrepared {
         session: id,
         agent: recorded_agent,
+        provider: recorded_provider,
+        harness: recorded_harness,
         surface,
         ..
     } = &first.body
@@ -118,19 +128,16 @@ fn read_inner<R: Snapshot>(agent: &AgentId, cx: &mut Cx<'_, R>) -> Result<Views>
             .to_owned(),
         ),
     };
+    let harness_changed =
+        *recorded_provider != profile.provider || *recorded_harness != profile.harness;
+    let resume = resume_advice(agent, &cx.admission.scope, harness_changed, reason);
     Ok((
         session,
         ConversationView {
             id: conversation,
             state: "unverifiable".into(),
         },
-        ResumeCommand {
-            ready: false,
-            mode: "resume".into(),
-            reason: Some(reason.into()),
-            command: None,
-            argv: None,
-        },
+        resume,
     ))
 }
 
@@ -216,5 +223,38 @@ fn current_head<'a>(
             "latest saved agent session",
             "current head has the wrong event kind",
         )),
+    }
+}
+
+fn resume_advice(
+    agent: &AgentId,
+    scope: &se_store::Scope,
+    harness_changed: bool,
+    reason: &str,
+) -> ResumeCommand {
+    if harness_changed {
+        let project = match scope {
+            se_store::Scope::Project(project) => Some(project),
+            se_store::Scope::Registry => None,
+        };
+        let command = super::AgentCommand::launch(agent, None, project, true);
+        ResumeCommand {
+            ready: false,
+            mode: "new".into(),
+            reason: Some(
+                "The agent's harness changed since its last session; launch without --resume to start a fresh conversation."
+                    .into(),
+            ),
+            command: Some(command.command),
+            argv: Some(command.argv),
+        }
+    } else {
+        ResumeCommand {
+            ready: false,
+            mode: "resume".into(),
+            reason: Some(reason.into()),
+            command: None,
+            argv: None,
+        }
     }
 }

@@ -25,6 +25,29 @@ impl AdmissionContext {
         close_read(bound, read.close())
     }
 
+    /// The bound agent's saved role, resolved on the bearer's own admission
+    /// pin even when the project has no configured instructions file.
+    pub fn mcp_agent_role(&self, secret: &se_types::Secret) -> Result<Option<String>> {
+        let (phase, seat) = self.mcp_admission(secret)?;
+        let Actor::Agent(agent) = seat.actor.clone() else {
+            return close_read(Ok(None), phase.close());
+        };
+        let mut read = phase
+            .into_snapshot(se_core::admission::read_scope(&seat))
+            .map_err(|e| store_error(&e))?;
+        let role = match read
+            .principal(Actor::Agent(agent))
+            .map_err(|e| store_error(&e))
+        {
+            Ok(se_types::Read::Present { value }) => {
+                se_core::ops::agent::principal_name_role(&value).map(|(_, role)| role)
+            }
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        };
+        close_read(role, read.close())
+    }
+
     /// The Owner's private instructions for the bearer's repository project,
     /// resolved on the bearer's own admission pin.
     pub fn mcp_project_instructions(&self, secret: &se_types::Secret) -> Result<Option<String>> {

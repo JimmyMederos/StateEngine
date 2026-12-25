@@ -259,6 +259,10 @@ pub fn agents<R: Snapshot>(
                 | EventBody::PrincipalRenamed {
                     principal: Actor::Agent(agent),
                     ..
+                }
+                | EventBody::PrincipalRoleUpdated {
+                    principal: Actor::Agent(agent),
+                    ..
                 } => agent.clone(),
                 _ => continue,
             };
@@ -294,9 +298,9 @@ pub fn control<R: Snapshot>(
         "Choose your own agent, a direct child you are currently allowed to control, or, as the project captain, any saved agent in this project.",
     )?;
     let name = match &control.principal.current.body {
-        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
-            name.clone()
-        }
+        EventBody::PrincipalRegistered { name, .. }
+        | EventBody::PrincipalRenamed { name, .. }
+        | EventBody::PrincipalRoleUpdated { name, .. } => name.clone(),
         _ => return Err(scope::unreadable("stop target", "wrong principal metadata")),
     };
     let profile = scope::require_present(

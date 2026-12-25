@@ -187,6 +187,7 @@ fn seed_discovery_credentials(
         session: discovery_session.clone(),
         agent: f.b.clone(),
         provider: se_store::Provider::Claude,
+        harness: None,
         surface: None,
         native_ref: "catalogue-protocol-fixture".into(),
         consent: se_store::Consent::Suppressed,
