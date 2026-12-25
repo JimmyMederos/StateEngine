@@ -410,11 +410,12 @@ enum Resumed {
     Local(Box<se_store::SqliteSnapshot>),
 }
 
-/// An agent session's resume is answered by its running host, which adds code
-/// context and orientation. The admission snapshot closes before the host is
-/// asked, so no read stays open across that wait. With no host the store-only
-/// answer stands; a host that fails to answer, or whose endpoint cannot be
-/// read, becomes a source failure the store-only packet fits in its budget.
+/// A resume is answered by the running host, which adds code context and
+/// orientation. The admission snapshot closes before the host is asked, so no
+/// read stays open across that wait. With no host the store-only answer
+/// stands; a host that fails to answer, or whose endpoint cannot be read,
+/// becomes a source failure the store-only packet fits in its budget. The
+/// Owner's preview is whole without the host, so there it is no failure.
 fn hosted_resume(
     ctx: RouteContext<'_>,
     op: &mut AnyOp,
@@ -432,9 +433,8 @@ fn hosted_resume(
     let AnyOp::Resume(input) = op else {
         return Ok(Resumed::Local(Box::new(snapshot)));
     };
-    if !matches!(caller.admission.actor, se_store::Actor::Agent(_))
-        || caller.admission.session.is_none()
-    {
+    let preview = matches!(caller.admission.actor, se_store::Actor::Human(_));
+    if !preview && caller.admission.session.is_none() {
         return Ok(Resumed::Local(Box::new(snapshot)));
     }
     let (failure, snapshot) = match endpoint(files) {
@@ -459,7 +459,9 @@ fn hosted_resume(
         Ok(Read::Unknown { what }) => (scope::unreadable("runtime endpoint", &what), snapshot),
         Err(error) => (error, snapshot),
     };
-    if let AnyOp::Resume(input) = op {
+    if let AnyOp::Resume(input) = op
+        && !preview
+    {
         input.source_failure = Some(
             scope::unreadable(
                 "code context and orientation from the running host",

@@ -144,6 +144,9 @@ fn short_circuit_state(state: &IndexState) -> Option<ResumeCodeState> {
 /// The map may take this long on top of the code context. The resume stops
 /// waiting there and says so; the late read is interrupted and ends alone.
 const MAP_DEADLINE: Duration = Duration::from_millis(50);
+/// How long the open work of an agent that comes back may take after that:
+/// once per resume, and worth more than any other part of it.
+const WORK_DEADLINE: Duration = Duration::from_millis(400);
 /// Attach the map to the seat's assignment context within the read deadline.
 fn orientation(
     owner: &AtlasOwnerPort,
@@ -156,6 +159,8 @@ fn orientation(
         return Orientation {
             map: None,
             map_note: Some("no bound project agent".into()),
+            work: None,
+            work_note: None,
             assignments: Vec::new(),
             more_assignments: false,
         };
@@ -178,9 +183,45 @@ fn orientation(
     Orientation {
         map,
         map_note,
+        work: None,
+        work_note: None,
         assignments,
         more_assignments,
     }
+}
+/// Add what `viewer` left unfinished in its checkout, or a note saying why
+/// that is not known; a resume never waits longer for it, nor fails without.
+fn add_work(
+    into: &mut Orientation,
+    owner: &AtlasOwnerPort,
+    admission: &Admission,
+    root: Viewed,
+    viewer: &se_types::AgentId,
+) {
+    // Without an index or a project, the map's note has said why.
+    let (Scope::Project(project), Ok(root), true) = (&admission.scope, root, into.map.is_some())
+    else {
+        return;
+    };
+    let (project, viewer) = (project.clone(), viewer.clone());
+    let deadline = Instant::now() + WORK_DEADLINE;
+    let read = move |port: &dyn AtlasReadPort| {
+        let index = port.summary(&project, root.as_ref())?;
+        let engine = port.engine(&project, Some(&index.root))?;
+        let read = || crate::atlas_queries::open_work(&engine, Some(&viewer), deadline);
+        engine.contained("the open work of a session", read)
+    };
+    let why = match owner.within(deadline, read) {
+        Bounded::Done(Ok(found)) => {
+            into.work = Some(found);
+            return;
+        }
+        Bounded::Done(Err(error)) => error.body.message(),
+        Bounded::Late => "not in time".into(),
+        Bounded::Busy => "an earlier read is still running".into(),
+        Bounded::Failed(reason) => reason,
+    };
+    into.work_note = Some(format!("not read ({why}); ask: impact --diff"));
 }
 /// The project's map, or a note saying why there is none.
 fn read_map(
@@ -246,6 +287,11 @@ pub fn attach(
     output: &mut se_core::ops::AnyOutput,
     context_bytes: Option<u32>,
 ) -> Result<()> {
+    if let (Actor::Human(_), se_core::ops::AnyOutput::Resume(value)) =
+        (&admission.actor, &mut *output)
+    {
+        return attach_preview(owner, read, admission, &mut value.value);
+    }
     let (Actor::Agent(viewer), Some(_)) = (&admission.actor, &admission.session) else {
         return Ok(());
     };
@@ -273,8 +319,9 @@ pub fn attach(
                     600,
                 )?,
             }
-            let orientation = orientation(owner, admission, root, Vec::new(), false);
-            se_core::orientation::attach_resume(&mut value.value, orientation)?;
+            let mut found = orientation(owner, admission, root.clone(), Vec::new(), false);
+            add_work(&mut found, owner, admission, root, viewer);
+            se_core::orientation::attach_resume(&mut value.value, found)?;
         }
         se_core::ops::AnyOutput::SessionContext(value) => {
             let bytes = context_bytes.ok_or_else(|| {
@@ -300,15 +347,33 @@ pub fn attach(
                 )?,
             }
             let (assignments, more) = held_assignments(read, admission, viewer);
-            se_core::orientation::attach_context(
-                &mut value.value,
-                orientation(owner, admission, root, assignments, more),
-                bytes,
-            )?;
+            let mut found = orientation(owner, admission, root.clone(), assignments, more);
+            add_work(&mut found, owner, admission, root, viewer);
+            se_core::orientation::attach_context(&mut value.value, found, bytes)?;
         }
         _ => (),
     }
     Ok(())
+}
+
+/// The Owner's look at a saved agent: the same map and open work, without the
+/// code changes, whose cursor belongs to the agent.
+fn attach_preview(
+    owner: &AtlasOwnerPort,
+    read: &mut SqliteSnapshot,
+    admission: &Admission,
+    output: &mut se_core::ops::continuity::ResumeOutput,
+) -> Result<()> {
+    let who = output.principal.clone();
+    let (project, agent) = (&who.project.id, &who.agent.id);
+    let admission = &Admission {
+        scope: Scope::Project(project.clone()),
+        ..admission.clone()
+    };
+    let root = own_root(owner, read, project, Some(agent)).map_err(|error| error.body);
+    let mut found = orientation(owner, admission, root.clone(), Vec::new(), false);
+    add_work(&mut found, owner, admission, root, agent);
+    se_core::orientation::attach_resume(output, found)
 }
 
 pub fn attach_model(

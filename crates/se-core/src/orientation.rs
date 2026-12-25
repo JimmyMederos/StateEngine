@@ -8,7 +8,7 @@ use se_types::{Result, code::Orientation};
 use sha2::{Digest, Sha256};
 
 /// Bytes an orientation may take, at most, in any packet.
-pub const ALLOCATION: usize = 1024;
+pub const ALLOCATION: usize = 1536;
 
 fn encoded(value: &Orientation) -> Result<usize> {
     serde_json::to_vec(value)
@@ -17,8 +17,8 @@ fn encoded(value: &Orientation) -> Result<usize> {
 }
 
 /// Drop whole entries until the orientation fits `limit`: assignments past
-/// the first, then hubs, then areas. `None` when even the smallest form does
-/// not fit; the caller then attaches nothing.
+/// the first, then hubs, areas and open work. `None` when even the smallest
+/// form does not fit; the caller then attaches nothing.
 fn fit(mut value: Orientation, limit: usize) -> Result<Option<Orientation>> {
     let limit = limit.min(ALLOCATION);
     loop {
@@ -36,6 +36,11 @@ fn fit(mut value: Orientation, limit: usize) -> Result<Option<Orientation>> {
             map.complete = false;
         } else if value.map.take().is_some() {
             value.map_note = Some("left out by the packet byte budget".into());
+        } else if let Some(work) = value.work.as_mut() {
+            if !work.shorten() {
+                value.work = None;
+                value.work_note = Some("left out by the packet byte budget".into());
+            }
         } else if value.assignments.pop().is_some() {
             value.more_assignments = true;
         } else {

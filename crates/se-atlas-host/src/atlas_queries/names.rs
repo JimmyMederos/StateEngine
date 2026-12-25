@@ -20,7 +20,7 @@ use std::{
 };
 
 /// How long looking for uses may take, all names together.
-const NAME_WORK: Duration = Duration::from_millis(1_500);
+pub(super) const NAME_WORK: Duration = Duration::from_millis(1_500);
 /// JSON bytes of all names together, so an answer still fits one remote
 /// reply beside what the diff reaches.
 const MAX_BYTES: usize = 64 * 1024;
@@ -97,8 +97,8 @@ pub(super) fn names(
     engine: &Root,
     texts: &[Texts<'_>],
     outlines: &Outlines<'_>,
+    deadline: Instant,
 ) -> AtlasResult<Names> {
-    let deadline = Instant::now() + NAME_WORK;
     let (deltas, more) = engine.changed_names(texts, outlines)?;
     let mut out = Names {
         found: Vec::with_capacity(deltas.len()),

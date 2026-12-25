@@ -45,35 +45,11 @@ pub(super) fn scope(
     if listed.is_empty() {
         return Ok(scope);
     }
-    let deadline = Instant::now() + SETTLE;
-    engine.settle(deadline)?;
-    let mut read = Vec::new();
-    for path in listed.iter().take(IMPACT_DIFF_PATHS) {
-        let deleted = changed.deleted.contains_key(path.as_str());
-        let text = match deleted {
-            true => None,
-            false => engine.settled_text(path.as_str(), deadline)?,
-        };
-        read.push(text);
-    }
-    let texts: Vec<Texts<'_>> = listed
-        .iter()
-        .zip(&read)
-        .filter(|(path, _)| !file_denied(path.as_str()))
-        .filter_map(|(path, current)| {
-            let path = path.as_str();
-            let base = match (changed.hunks.get(path), changed.deleted.get(path)) {
-                (Some(hunks), _) => Some(hunks.base.as_slice()),
-                (None, Some(text)) => return Some(texts(path, Some(text), None)),
-                (None, None) if changed.added.contains(path) => None,
-                // Changed as a whole: what it declared before is not known.
-                (None, None) => return None,
-            };
-            Some(texts(path, base, Some(current.as_deref()?)))
-        })
-        .collect();
+    let read = live(engine, changed, &listed, Instant::now() + SETTLE)?;
+    let texts = compared(changed, &listed, &read);
     let outlines = Outlines::read(&texts);
-    scope.names = names::names(engine, &texts, &outlines)?;
+    let deadline = Instant::now() + names::NAME_WORK;
+    scope.names = names::names(engine, &texts, &outlines, deadline)?;
     for (at, path) in listed.iter().enumerate() {
         let hunks = changed.hunks.get(path.as_str());
         let current = read.get(at).and_then(Option::as_deref);
@@ -94,6 +70,51 @@ pub(super) fn scope(
         });
     }
     Ok(scope)
+}
+
+/// The text each of the first listed files has now, once the index knows it
+/// or `deadline` passes; `None` for one that is gone or not indexed so.
+pub(super) fn live(
+    engine: &Root,
+    changed: &ChangedPaths,
+    listed: &[RelativePath],
+    deadline: Instant,
+) -> AtlasResult<Vec<Option<Vec<u8>>>> {
+    engine.settle(deadline)?;
+    let mut read = Vec::new();
+    for path in listed.iter().take(IMPACT_DIFF_PATHS) {
+        let deleted = changed.deleted.contains_key(path.as_str());
+        let text = match deleted {
+            true => None,
+            false => engine.settled_text(path.as_str(), deadline)?,
+        };
+        read.push(text);
+    }
+    Ok(read)
+}
+
+/// Each listed file's text before and after, where both are known.
+pub(super) fn compared<'a>(
+    changed: &'a ChangedPaths,
+    listed: &'a [RelativePath],
+    read: &'a [Option<Vec<u8>>],
+) -> Vec<Texts<'a>> {
+    listed
+        .iter()
+        .zip(read)
+        .filter(|(path, _)| !file_denied(path.as_str()))
+        .filter_map(|(path, current)| {
+            let path = path.as_str();
+            let base = match (changed.hunks.get(path), changed.deleted.get(path)) {
+                (Some(hunks), _) => Some(hunks.base.as_slice()),
+                (None, Some(text)) => return Some(texts(path, Some(text), None)),
+                (None, None) if changed.added.contains(path) => None,
+                // Changed as a whole: what it declared before is not known.
+                (None, None) => return None,
+            };
+            Some(texts(path, base, Some(current.as_deref()?)))
+        })
+        .collect()
 }
 
 fn texts<'a>(path: &'a str, base: Option<&'a [u8]>, current: Option<&'a [u8]>) -> Texts<'a> {

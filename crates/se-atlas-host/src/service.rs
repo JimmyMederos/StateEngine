@@ -26,7 +26,7 @@ mod settle;
 mod watch;
 pub(crate) mod wire;
 
-pub(crate) use authorship::RecentEdit;
+pub(crate) use authorship::{LatestEdit, RecentEdit};
 pub(crate) use error::report;
 pub use filter::{Reported, classify};
 pub(crate) use read::HookEdit;

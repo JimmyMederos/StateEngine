@@ -1,0 +1,96 @@
+//! What an agent that comes back should know first: the files the working tree
+//! has changed since the last commit, the lines a half-done rename left behind,
+//! and what else was edited meanwhile.
+use super::{names, touched};
+use crate::service::{LatestEdit, Root};
+use se_atlas::{errors::AtlasResult, index::store::now_unix_ms, query::outlines::Outlines};
+use se_core::ops::IMPACT_DIFF_PATHS;
+use se_types::{AgentId, code::*};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::{Duration, Instant},
+};
+
+/// Files of either kind, and leftover lines, listed at most.
+const LISTED: usize = 6;
+/// Changed files Git names, and edits the index does, read at most.
+const READ: usize = 1024;
+/// How long ago an edit still counts as recent.
+const RECENT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long to wait for the index to catch up with an edit just made.
+const SETTLE: Duration = Duration::from_millis(60);
+
+/// The open work of `viewer`'s checkout, empty when all of it is committed; an
+/// error when Git cannot say by `deadline`, never an empty answer.
+pub fn open_work(
+    engine: &Root,
+    viewer: Option<&AgentId>,
+    deadline: Instant,
+) -> AtlasResult<OpenWork> {
+    let root = &engine.spec().source;
+    let changed = se_repository::changed_paths(root, "HEAD", READ, deadline);
+    let changed = changed
+        .and_then(|found| found.ok_or_else(|| "not in time".into()))
+        .map_err(|reason| se_core::scope::unreadable("uncommitted changes", &reason))?;
+    let now = now_unix_ms();
+    let recent = i64::try_from(RECENT.as_millis()).unwrap_or(i64::MAX);
+    let edits = engine.latest_edits(now.saturating_sub(recent), READ)?;
+    let order: HashMap<&str, usize> = (0..).zip(&edits).map(|(at, e)| (&*e.path, at)).collect();
+    let mut paths: Vec<&str> = changed.paths.iter().map(String::as_str).collect();
+    paths.sort_by_key(|path| order.get(path).copied().unwrap_or(usize::MAX));
+    let file = |path: &str, edit: Option<&LatestEdit>| EditedFile {
+        path: path.to_owned(),
+        by: edit
+            .and_then(|edit| edit.author.agent())
+            .map(|(agent, name)| {
+                let own = viewer == Some(agent);
+                if own { "you".into() } else { name.to_owned() }
+            }),
+        minutes_ago: edit.map(|edit| now.abs_diff(edit.at_unix_ms) / 60_000),
+    };
+    let uncommitted = paths.iter().take(LISTED);
+    let uncommitted: Vec<EditedFile> = uncommitted
+        .map(|path| file(path, order.get(path).and_then(|at| edits.get(*at))))
+        .collect();
+    let open: BTreeSet<&str> = paths.iter().copied().collect();
+    let beside = || edits.iter().filter(|edit| !open.contains(&*edit.path));
+    let also_edited: Vec<EditedFile> = beside()
+        .take(LISTED)
+        .map(|edit| file(&edit.path, Some(edit)))
+        .collect();
+    let listed: Vec<RelativePath> = paths
+        .iter()
+        .filter_map(|path| RelativePath::new((*path).to_owned()).ok())
+        .take(IMPACT_DIFF_PATHS)
+        .collect();
+    let settled = deadline.min(Instant::now() + SETTLE);
+    let read = touched::live(engine, &changed, &listed, settled)?;
+    let texts = touched::compared(&changed, &listed, &read);
+    let outlines = Outlines::read(&texts);
+    let names = names::names(engine, &texts, &outlines, deadline)?;
+    let left = names.found.iter().flat_map(|name| {
+        let code = |one: &&NameUse| one.place == UsePlace::Code;
+        name.uses.iter().filter(code).map(|one| LeftoverLine {
+            name: name.name.clone(),
+            now: match &name.change {
+                NameChange::Renamed { to, .. } => Some(to.clone()),
+                NameChange::Removed | NameChange::Moved { .. } => None,
+            },
+            path: one.path.as_str().to_owned(),
+            line: one.line,
+        })
+    });
+    let leftovers: Vec<LeftoverLine> = left.take(LISTED).collect();
+    let lines: u64 = names.found.iter().map(|n| u64::from(n.code.lines)).sum();
+    let known = !changed.more
+        && listed.len() == paths.len()
+        && !names.more
+        && names.found.iter().all(|name| name.complete);
+    let rows = paths.len() + beside().count() - uncommitted.len() - also_edited.len();
+    Ok(OpenWork {
+        more: known.then(|| rows as u64 + lines.saturating_sub(leftovers.len() as u64)),
+        uncommitted,
+        leftovers,
+        also_edited,
+    })
+}

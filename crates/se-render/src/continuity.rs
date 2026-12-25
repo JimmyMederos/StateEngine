@@ -1,6 +1,6 @@
 use super::read::named::Names;
 use se_core::ops::continuity::{HandoffOutput, ResumeOutput};
-use se_types::Read;
+use se_types::{Read, code::EditedFile};
 use std::io::{self, Write};
 pub fn handoff(value: &HandoffOutput, out: &mut impl Write) -> io::Result<()> {
     write!(out, "{}", value.text)?;
@@ -25,6 +25,7 @@ pub(super) fn resume_at(
     status_header(value, out)?;
     working_state_section(value, &names, out)?;
     waiting_section(value, &names, out)?;
+    work_section(value, out)?;
     changed_section(value, out)?;
     assignments_section(value, home, out)?;
     orientation_section(value, out)?;
@@ -81,6 +82,52 @@ fn status_header(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
         out,
         "This reads saved context only; provider sign-in and task completion are not checked."
     )
+}
+/// What the working tree holds that no commit has yet, when Atlas attached it.
+fn work_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
+    let Some(found) = &value.orientation else {
+        return Ok(());
+    };
+    let work = match (&found.work, &found.work_note) {
+        (Some(work), _) => work,
+        (None, Some(note)) => return writeln!(out, "\nWhat is unfinished?\n  {note}"),
+        (None, None) => return Ok(()),
+    };
+    writeln!(out, "\nWhat is unfinished?")?;
+    if work.uncommitted.is_empty() {
+        writeln!(out, "  Every change is committed.")?;
+    }
+    let whose = |file: &EditedFile| {
+        let by = file.by.as_ref().map(|by| format!(" by {by}"));
+        let ago = file.minutes_ago.map(|m| match m {
+            0..60 => format!(", {m} min ago"),
+            60..2880 => format!(", {} h ago", m / 60),
+            _ => format!(", {} days ago", m / 1440),
+        });
+        format!("{}{}", by.unwrap_or_default(), ago.unwrap_or_default())
+    };
+    for file in &work.uncommitted {
+        writeln!(out, "  not committed: {}{}", file.path, whose(file))?;
+    }
+    for left in &work.leftovers {
+        let now = left.now.as_ref().map(|now| format!(", now {now}"));
+        writeln!(
+            out,
+            "  still says {}{}: {}:{}",
+            left.name,
+            now.unwrap_or_default(),
+            left.path,
+            left.line
+        )?;
+    }
+    for file in &work.also_edited {
+        writeln!(out, "  also edited: {}{}", file.path, whose(file))?;
+    }
+    match work.more {
+        Some(0) => Ok(()),
+        Some(more) => writeln!(out, "  {more} more: se atlas impact --diff"),
+        None => writeln!(out, "  There may be more: se atlas impact --diff"),
+    }
 }
 /// The Atlas map, when attached.
 fn orientation_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {

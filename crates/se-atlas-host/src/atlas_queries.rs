@@ -35,12 +35,16 @@ mod members;
 #[cfg(feature = "listener")]
 mod names;
 #[cfg(feature = "listener")]
+mod open_work;
+#[cfg(feature = "listener")]
 mod target;
 #[cfg(feature = "listener")]
 mod touched;
 
 #[cfg(feature = "listener")]
 pub use ask::{patience, settle};
+#[cfg(feature = "listener")]
+pub use open_work::open_work;
 /// One presentation path for CLI and MCP. JSON remains the typed wire family.
 pub use se_atlas::render::Surface;
 pub use se_mcp::compact;

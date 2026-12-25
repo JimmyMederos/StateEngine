@@ -357,6 +357,43 @@ pub(crate) struct RecentEdit {
     pub(crate) at_unix_ms: i64,
 }
 
+/// The latest edit of every file changed since `since` (Unix milliseconds),
+/// newest first, whoever made it. A rebuild or a checkout edits no one file.
+pub(super) fn latest(
+    conn: &Connection,
+    since: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<LatestEdit>> {
+    let mut select = conn.prepare_cached(
+        "SELECT c.path, max(c.generation), g.observed_unix_ms, a.hint_json
+         FROM changes c JOIN generations g ON g.generation = c.generation
+         LEFT JOIN authors a ON a.generation = c.generation AND a.ordinal = 0
+         WHERE c.path IS NOT NULL AND c.bulk_json IS NULL AND g.observed_unix_ms >= ?1
+         GROUP BY c.path ORDER BY max(c.generation) DESC LIMIT ?2",
+    )?;
+    let rows = select.query_map(
+        params![since, i64::try_from(limit).unwrap_or(i64::MAX)],
+        |row| {
+            let author = row
+                .get::<_, Option<String>>(3)?
+                .map_or(AuthorHint::Unknown, |json| parse(&json));
+            Ok(LatestEdit {
+                path: row.get(0)?,
+                at_unix_ms: row.get(2)?,
+                author,
+            })
+        },
+    )?;
+    rows.collect()
+}
+
+/// A file's latest edit, and who made it when that was seen.
+pub(crate) struct LatestEdit {
+    pub(crate) path: String,
+    pub(crate) at_unix_ms: i64,
+    pub(crate) author: AuthorHint,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -263,11 +263,20 @@ Answers are compact pointers: a line range and byte count show how much source a
 contains before you read it. JSON retains the full span and byte offsets. An extent
 that was not measured shows no byte count; stale revisions stay labelled.
 
-An agent's resume and its first-turn context carry a small orientation: the largest
+An agent's resume and its first-turn context say where its work stands: the files its
+checkout has changed since the last commit, latest first, with who edited each when
+StateEngine saw it; the lines that still use a name those edits renamed, moved or
+removed; and what else was edited in the last day. A small map follows: the largest
 areas of the indexed tree, the files most others import with their first declarations,
-and the open assignments the agent holds. It fits in the space the packet has left, says
-when the index is not ready or not current, and is left out rather than delaying the
-resume. `se resume` in an agent session shows it when a host is running.
+and the open assignments the agent holds. Both fit in the space the packet has left, say
+when the index is not ready or not current, and are left out rather than delaying the
+resume. `se resume` in an agent session and `se resume --preview AGENT` show them when a
+host is running.
+
+Of the saved conversation, resume shows the newest turns somebody said and the last thing
+a person asked for, however far back in the last 200 turns. Notices a provider or
+StateEngine wrote itself, such as a finished background task, are counted among what is
+left out.
 
 Launched agents are told to inspect a file or symbol with Atlas before editing it. With `hooks = true`
 in `[atlas]` (the default), managed Claude Code and Codex sessions, and sessions first

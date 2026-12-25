@@ -1,7 +1,7 @@
 //! Reads that relate a working-tree diff to the index: whether it has caught
 //! up with an edit, who else edited a file, and what Git history says.
 use crate::service::{
-    RecentEdit, authorship,
+    LatestEdit, RecentEdit, authorship,
     error::{index_error, sqlite},
     root::Root,
 };
@@ -121,6 +121,14 @@ impl Root {
         self.shared.with_reader(|reader| {
             let snapshot = reader.snapshot().map_err(|e| index_error(&e))?;
             super::wire::find::enclosing_name(snapshot.connection(), path, line)
+        })
+    }
+
+    /// The files edited since `since` (Unix milliseconds), latest first, each
+    /// with its latest edit, at most `limit`.
+    pub(crate) fn latest_edits(&self, since: i64, limit: usize) -> Result<Vec<LatestEdit>> {
+        self.shared.with_reader(|reader| {
+            authorship::latest(reader.connection(), since, limit).map_err(|e| sqlite(&e))
         })
     }
 

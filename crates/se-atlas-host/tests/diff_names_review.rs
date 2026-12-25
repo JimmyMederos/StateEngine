@@ -4,10 +4,11 @@
 
 mod support;
 
-use se_atlas_host::atlas_queries::{Surface, compact};
+use se_atlas_host::atlas_queries::{Surface, compact, open_work};
 use se_core::ops::{AnyOutput, AtlasImpact, AtlasRead};
 use se_types::code::{
-    AtlasPrincipal, AtlasText as _, ChangedName, DiffScope, NameChange, UsePlace,
+    AtlasPrincipal, AtlasText as _, ChangedName, DiffScope, EditedFile, NameChange, OpenWork,
+    UsePlace,
 };
 use serde_json::json;
 use std::{path::Path, process::Command};
@@ -558,4 +559,42 @@ fn an_old_name_that_stands_somewhere_is_shown_and_never_called_unused() -> TestR
     let near = scope.names.iter().map(|name| name.near.len());
     assert_eq!(near.sum::<usize>(), 4, "{text}");
     live.stop(STOP_TIMEOUT)
+}
+
+/// Protects: an agent that lost its context learns which files it had not
+/// committed and which line a half-done rename still needs, latest edit first.
+#[test]
+fn open_work_names_uncommitted_files_and_what_a_rename_left() -> TestResult {
+    let live = live("open-work")?;
+    let work = || -> Outcome<OpenWork> {
+        let until = std::time::Instant::now() + SETTLE_TIMEOUT;
+        Ok(open_work(live.root()?, None, until)?)
+    };
+    let clean = OpenWork {
+        more: Some(0),
+        ..OpenWork::default()
+    };
+    assert_eq!(work()?, clean);
+    live.repo.write("notes.txt", "later\n")?;
+    let renamed = GUARD.replace("fn exact_host", "fn host_matches");
+    live.repo.write("src/guard.rs", &renamed)?;
+    let found = wait_until(SETTLE_TIMEOUT, "the edits indexed", || {
+        let found = work()?;
+        let seen = |file: &EditedFile| file.minutes_ago.is_some();
+        let seen = found.uncommitted.len() == 2 && found.uncommitted.iter().all(seen);
+        Ok(seen.then_some(found))
+    })?;
+    assert!(!found.leftovers.is_empty(), "{found:?}");
+    for line in &found.leftovers {
+        assert_eq!(line.name, "exact_host");
+        assert_eq!(line.now.as_deref(), Some("host_matches"));
+        assert_eq!(line.path, "src/user.rs");
+    }
+    assert_eq!(found.also_edited, []);
+    git(live.repo.path(), &["add", "-A"])?;
+    git(live.repo.path(), &["commit", "-q", "-m", "done"])?;
+    let after = work()?;
+    assert_eq!(after.uncommitted, []);
+    assert_eq!(after.also_edited.len(), 2, "{after:?}");
+    Ok(())
 }
