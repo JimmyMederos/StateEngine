@@ -161,8 +161,14 @@ impl Session {
                 method,
                 outcome,
                 error_meta,
-            } => self.response(id, method, outcome, error_meta),
+            } => {
+                self.response(id, method, outcome, error_meta)?;
+                self.withdraw_ended_forms().await
+            }
             Message::Request { id, method, params } => {
+                if method == crate::acp::elicitation::METHOD {
+                    return self.handle_form_request(id, params).await;
+                }
                 if method != "session/request_permission" {
                     return self
                         .connection

@@ -12,6 +12,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 mod connection;
+mod negotiated;
 mod watch;
 use connection::Connection;
 
@@ -122,6 +123,10 @@ impl Client {
             RemoteRequest::Reply(r) => (RemoteVerb::Send, std::slice::from_ref(&r.target)),
             RemoteRequest::Replies(r) => (RemoteVerb::Send, std::slice::from_ref(&r.target)),
             RemoteRequest::ResolveContact(r) => (RemoteVerb::Send, std::slice::from_ref(&r.target)),
+            RemoteRequest::ApprovalList(r) => (RemoteVerb::List, r.targets.as_slice()),
+            // The destination answers from its record of this agent's launch.
+            RemoteRequest::HelperOutcome(_) => return Ok(invocation),
+            RemoteRequest::ApprovalDecide(r) => (RemoteVerb::Send, std::slice::from_ref(&r.target)),
             RemoteRequest::Atlas(_) => {
                 return Err(unavailable("unexpected remote Atlas scope path"));
             }
@@ -276,6 +281,30 @@ impl RemoteClient for Client {
                 Err(error) => Err(error),
             }
         })
+    }
+    fn capabilities(&self) -> RemoteFuture<'_, RemoteCapabilities> {
+        Box::pin(async move { Ok(self.connection().await?.peer()) })
+    }
+    fn approvals(
+        &self,
+        call: RemoteCallContext,
+        request: RemoteApprovalList,
+    ) -> RemoteFuture<'_, RemoteApprovalListResult> {
+        Box::pin(self.list_approvals(call, request))
+    }
+    fn decide_approval(
+        &self,
+        call: RemoteCallContext,
+        request: RemoteApprovalDecide,
+    ) -> RemoteFuture<'_, RemoteApprovalDecideResult> {
+        Box::pin(self.answer_approval(call, request))
+    }
+    fn helper_outcome(
+        &self,
+        call: RemoteCallContext,
+        request: RemoteHelperOutcome,
+    ) -> RemoteFuture<'_, RemoteHelperOutcomeResult> {
+        Box::pin(self.ask_helper_outcome(call, request))
     }
     fn close(&self) -> RemoteFuture<'_, ()> {
         Box::pin(async move {

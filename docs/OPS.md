@@ -26,6 +26,8 @@ principal.
 | Machine setup | `remote add DESTINATION --name NAME` | None | Native owner IPC; system SSH discovers, stages, authorizes and verifies the destination |
 | Transport removal | `remote disconnect/forget --name NAME` | None | Native owner IPC; closes only source transport, preserving destination hosts and agents |
 | Session administration | `remote disable/grants/revoke` | None | Native owner IPC; never exposed to agents or the remote wire |
+| Remote approvals | `remote approvals --host NAME` | None | Owner outside every managed agent tree; read — what waits for approval there, with each full redacted request; refused for any agent by both machines |
+| Remote decisions | `remote approve\|deny --host NAME APPROVAL-ID [--option ID] [--form JSON] [--reason TEXT]` | None | Same authority plus the grant's `send` verb; one answer to one exact pending approval, bound to its agent; stale, foreign and answered IDs refuse |
 
 The remote design and its contract define the complete
 boundary. The implementation's qualification status is
@@ -37,7 +39,8 @@ source uses its admitted remote MCP tools to list, watch and send to the
 destination agents. A machine grant alone does not include launch: `remote.launch`
 and `remote.delegate` also need the destination Owner's separate launch consent
 for that agent, and `remote.delegate` needs the pair in the destination's
-`[delegation].remote_allow`. `remote.stop` needs no extra consent: the recorded
+`[delegation].remote_allow`. When a delegated worker ends, the source host sends
+the agent that started it one completion notice. `remote.stop` needs no extra consent: the recorded
 launch is its authority.
 
 For a matched terminal comparison, run `se watch --target PROJECT-ID/AGENT-ID`

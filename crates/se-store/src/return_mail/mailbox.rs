@@ -43,6 +43,8 @@ pub(crate) fn apply_mailbox(
                 rusqlite::params![encode(&record.source)?,encode(&record.peer)?,encode(&record.target)?,seq]).map_err(sql)?;
         }
         MailboxChange::Contact { record } => apply_contact(c, h, record, seq)?,
+        MailboxChange::HelperStarted { record } => super::helper::started(c, h, &record, seq)?,
+        MailboxChange::HelperEnded { helper } => super::helper::ended(c, h, &helper)?,
 
         MailboxChange::Received { record } => {
             super::admit_address(c, &record.sender)?;
@@ -114,13 +116,15 @@ impl ReadPhase {
         if self.info.schema_version < 12 {
             return Ok(false);
         }
-        self.db
+        let contacts: bool = self
+            .db
             .query_row(
-            "SELECT EXISTS(SELECT 1 FROM remote_mail_contacts) OR EXISTS(SELECT 1 FROM remote_contact_pending)",
+                "SELECT EXISTS(SELECT 1 FROM remote_mail_contacts) OR EXISTS(SELECT 1 FROM remote_contact_pending)",
                 [],
                 |r| r.get(0),
             )
-            .map_err(sql)
+            .map_err(sql)?;
+        Ok(contacts || self.has_remote_helpers(None)?)
     }
 
     pub fn remote_mail_contact(

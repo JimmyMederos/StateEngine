@@ -115,6 +115,28 @@ impl RemoteBroker {
             .remember_send(&host, source, input, result)
             .await
     }
+    #[cfg(feature = "remote")]
+    pub(crate) async fn remember_helper(
+        self: &Arc<Self>,
+        context: &crate::runtime::ExecutionContext,
+        source: &VerifiedSourceSession,
+        alias: &str,
+        delegated: &RemoteDelegateBody,
+    ) -> Result<()> {
+        let host: Arc<dyn se_remote_host::ReturnMailHost> = Arc::new(HostReturnMail {
+            broker: self.clone(),
+            context: context.clone(),
+            deadline: None,
+        });
+        let courier = self
+            .mailbox
+            .remember_helper(&host, source, alias, delegated)
+            .await?;
+        if let Some(error) = courier {
+            diagnostic!("A remote helper is saved but not followed yet: {error}");
+        }
+        Ok(())
+    }
 }
 #[cfg(feature = "remote")]
 struct HostReturnMail {
@@ -126,6 +148,9 @@ struct HostReturnMail {
 impl se_remote_host::ReturnMailHost for HostReturnMail {
     fn generation(&self) -> u64 {
         self.context.generation.get()
+    }
+    fn owner(&self) -> se_types::HumanId {
+        self.context.owner.clone()
     }
     fn enable_return_mail(&self) {
         self.context.mail_waits.enable_return_mail();

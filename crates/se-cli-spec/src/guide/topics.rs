@@ -236,7 +236,12 @@ Owner lists pairs in `[delegation].remote_allow`, separate from the local
 machine's `[delegation].allow`. The worker is one-shot, cannot delegate
 further, never exceeds the approved agent's profile, and its lifetime is capped
 by each machine. Watch or message it with the returned worker target and
-session.
+session. When it ends, the agent that sent it receives one completion notice.
+
+What waits for approval on a connected machine is the Owner's to answer, from a
+terminal: se remote approvals --host NAME lists it, and se remote approve or
+se remote deny with --host NAME and the exact approval ID answers it. Agents
+are refused.
 
 Read-only remote Atlas queries run through CLI `se remote atlas
 <find|inspect|refs|impact|outline|map|changes|trace|callers|calls|coverage> --host NAME --project PROJECT-ID`

@@ -358,7 +358,7 @@ pub(super) fn retire(
     if changed != 1 {
         return Err(invalid_transition("agent is already retired"));
     }
-    Ok(())
+    crate::remote::helper_sender_retired(c, &header.scope, agent)
 }
 
 pub(super) fn rename(x: &Ctx<'_>, principal: &Actor, name: &str) -> StoreResult<()> {

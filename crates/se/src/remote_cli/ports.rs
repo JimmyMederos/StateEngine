@@ -1,6 +1,6 @@
 //! Native execution and common CLI presentation remain owned by the caller.
 use super::Input;
-use clap::Command;
+use clap::{ArgMatches, Command};
 use se_core::ops::AnyOutput;
 use se_host::client::lease::Deadline;
 use se_types::{ErrorEnvelope, RenderCx, Result, SeError};
@@ -32,6 +32,9 @@ pub trait OwnerCommands: Sync {
         input: Input,
         bound: Deadline,
     ) -> Result<se_host::remote::OwnerOutput>;
+    /// List or answer what waits for the Owner on a paired machine: `name` is
+    /// `approvals`, `approve` or `deny`.
+    fn approvals(&self, name: &str, matches: &ArgMatches) -> io::Result<u8>;
 }
 
 pub trait Presentation {

@@ -194,14 +194,7 @@ fn text_frame(
                 ));
             }
             *frame.last_request = Some(id);
-            let mutation = matches!(
-                invocation.request,
-                RemoteRequest::Send(_)
-                    | RemoteRequest::Reply(_)
-                    | RemoteRequest::Launch(_)
-                    | RemoteRequest::Stop(_)
-                    | RemoteRequest::Delegate(_)
-            );
+            let mutation = invocation.request.mutation().is_some();
             let admission = match frame.slot.limits.request(mutation) {
                 Ok(admission) => admission,
                 Err(error) => {

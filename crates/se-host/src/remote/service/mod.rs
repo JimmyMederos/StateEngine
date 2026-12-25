@@ -3,10 +3,12 @@ use super::read::SecurityStoreRead;
 use super::*;
 use se_types::{Result, SeError};
 use std::{sync::Arc, time::Duration};
+mod approvals;
 mod atlas;
 mod delegate;
 mod destination;
 mod failure;
+mod helper;
 mod launch;
 mod list;
 mod send;
@@ -129,6 +131,18 @@ impl listener::RemoteService for Service {
                     .atlas(request)
                     .await
                     .map(|value| wire::Reply::Atlas(Box::new(value))),
+                RemoteRequest::HelperOutcome(_) => self
+                    .helper_outcome(request)
+                    .await
+                    .map(|value| wire::Reply::HelperOutcome(Box::new(value))),
+                RemoteRequest::ApprovalList(_) => self
+                    .approvals(request)
+                    .await
+                    .map(|value| wire::Reply::ApprovalList(Box::new(value))),
+                RemoteRequest::ApprovalDecide(_) => self
+                    .decide_approval(request)
+                    .await
+                    .map(|value| wire::Reply::ApprovalDecide(Box::new(value))),
                 RemoteRequest::Watch(_) => Err(SeError::invalid(
                     "watch request",
                     "the retained bounded subscription path",

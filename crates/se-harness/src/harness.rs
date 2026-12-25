@@ -65,6 +65,17 @@ pub mod binding {
         }
     }
 
+    /// The Owner's answer to a parked form.
+    #[derive(Clone, Copy, Debug)]
+    pub enum FormAnswer<'a> {
+        Accept(&'a serde_json::Map<String, serde_json::Value>),
+        Decline(Option<&'a str>),
+    }
+
+    pub(crate) fn no_forms() -> SeError {
+        SeError::invalid("form", "a harness that asks its user to fill in forms")
+    }
+
     #[derive(Clone, Copy, Default)]
     pub struct StopPolicy {
         pub signal: Option<Signal>,
@@ -98,6 +109,15 @@ pub mod binding {
                     "this provider binding has no pending approval queue",
                 ))
             })
+        }
+        /// Answer a parked request whose grant is a form. Only ACP agents send them.
+        fn answer_form<'a>(
+            &'a self,
+            _harness_request_id: &'a str,
+            _answer: FormAnswer<'a>,
+            _cx: crate::CallContext,
+        ) -> crate::HostFuture<'a, ()> {
+            Box::pin(async { Err(no_forms()) })
         }
     }
 }
@@ -391,6 +411,16 @@ impl HarnessBinding {
         cx: CallContext,
     ) -> HostFuture<'a, ()> {
         self.value.resolve_approval(harness_request_id, answer, cx)
+    }
+
+    #[cfg(feature = "listener")]
+    pub fn answer_form<'a>(
+        &'a self,
+        harness_request_id: &'a str,
+        answer: binding::FormAnswer<'a>,
+        cx: CallContext,
+    ) -> HostFuture<'a, ()> {
+        self.value.answer_form(harness_request_id, answer, cx)
     }
 }
 

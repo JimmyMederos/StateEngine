@@ -110,7 +110,7 @@ pub(super) async fn serve(
 )]
 fn headers(
     request: &tokio_tungstenite::tungstenite::handshake::server::Request,
-    response: tokio_tungstenite::tungstenite::handshake::server::Response,
+    mut response: tokio_tungstenite::tungstenite::handshake::server::Response,
 ) -> std::result::Result<
     tokio_tungstenite::tungstenite::handshake::server::Response,
     tokio_tungstenite::tungstenite::handshake::server::ErrorResponse,
@@ -128,6 +128,12 @@ fn headers(
         && !headers.contains_key("authorization")
         && !headers.contains_key("sec-websocket-extensions");
     if valid {
+        response.headers_mut().insert(
+            REMOTE_CAPABILITIES_HEADER,
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                RemoteCapabilities::HEADER_VALUE,
+            ),
+        );
         Ok(response)
     } else {
         let mut response = tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(

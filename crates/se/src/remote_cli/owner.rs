@@ -102,24 +102,16 @@ fn run<H: OwnerCommands + Presentation + 'static>(
     if name == "init" && !m.get_flag("help") {
         return init::run(m, json, &mut stdout, &mut stderr, host);
     }
+    if matches!(name, "approvals" | "approve" | "deny")
+        && !m.get_flag("help")
+        && !m.get_flag("version")
+    {
+        drop((stdout, stderr));
+        return host.approvals(name, m);
+    }
     let result = (|| {
         if m.get_flag("help") {
-            let mut command = grammar::command();
-            command.build();
-            let command = command
-                .find_subcommand("remote")
-                .and_then(|c| c.find_subcommand(name))
-                .ok_or_else(|| invalid("known control help"))?;
-            return Ok((
-                Some(
-                    HelpOutput {
-                        path: vec!["remote".into(), name.into()],
-                        usage: command.clone().render_long_help().to_string(),
-                    }
-                    .into(),
-                ),
-                None,
-            ));
+            return Ok((Some(control_help(name)?.into()), None));
         }
         if m.get_flag("version") || m.get_one::<String>("project").is_some() {
             return Err(invalid(
@@ -192,6 +184,18 @@ fn run<H: OwnerCommands + Presentation + 'static>(
             &mut stderr,
         ),
     }
+}
+fn control_help(name: &str) -> Result<HelpOutput> {
+    let mut command = grammar::command();
+    command.build();
+    let command = command
+        .find_subcommand("remote")
+        .and_then(|c| c.find_subcommand(name))
+        .ok_or_else(|| invalid("known control help"))?;
+    Ok(HelpOutput {
+        path: vec!["remote".into(), name.into()],
+        usage: command.clone().render_long_help().to_string(),
+    })
 }
 fn write_owner_json(out: impl Write, output: se_host::OperationOutput) -> io::Result<()> {
     terminal::write_json_line(

@@ -1,4 +1,5 @@
 //! Owner-only live tool-approval CLI (`se approve [TARGET]` and `se deny <TARGET>`).
+use se_core::ops::PendingApprovalView;
 use se_host::external::{ExternalRequest, ToolApprovalDecideOutput, ToolApprovalListOutput};
 use se_types::{Result, SeError, terminal};
 use std::{
@@ -6,6 +7,11 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
+
+#[cfg(feature = "remote")]
+mod paired;
+#[cfg(feature = "remote")]
+pub(crate) use paired::run as run_remote;
 
 pub(crate) fn run(sub: &clap::ArgMatches, approve: bool) -> io::Result<u8> {
     let mut stdout = io::stdout().lock();
@@ -18,19 +24,16 @@ pub(crate) fn run(sub: &clap::ArgMatches, approve: bool) -> io::Result<u8> {
         option: sub.get_one::<String>("option").cloned(),
         action: match (approve, sub.get_one::<String>("target").cloned()) {
             (true, None) => ApprovalAction::List,
-            (true, Some(target)) => ApprovalAction::Approve(target),
+            (true, Some(target)) => ApprovalAction::Approve {
+                target,
+                form: sub.get_one::<String>("form").cloned(),
+            },
             (false, target) => ApprovalAction::Deny {
                 target,
                 reason: sub.get_one::<String>("reason").cloned(),
             },
         },
-        output: if json {
-            OutputMode::Json
-        } else if sub.get_flag("quiet") {
-            OutputMode::Quiet
-        } else {
-            OutputMode::Human
-        },
+        output: OutputMode::of(sub),
     };
     let result = dispatch(opts, &mut stdout);
     crate::external::finish(result, json, &mut stdout, &mut stderr)
@@ -38,7 +41,10 @@ pub(crate) fn run(sub: &clap::ArgMatches, approve: bool) -> io::Result<u8> {
 
 enum ApprovalAction {
     List,
-    Approve(String),
+    Approve {
+        target: String,
+        form: Option<String>,
+    },
     Deny {
         target: Option<String>,
         reason: Option<String>,
@@ -50,6 +56,18 @@ enum OutputMode {
     Human,
     Json,
     Quiet,
+}
+
+impl OutputMode {
+    fn of(matches: &clap::ArgMatches) -> Self {
+        if matches.get_flag("json") {
+            Self::Json
+        } else if matches.get_flag("quiet") {
+            Self::Quiet
+        } else {
+            Self::Human
+        }
+    }
 }
 
 struct ApprovalOptions {
@@ -80,8 +98,8 @@ fn dispatch(opts: ApprovalOptions, stdout: &mut impl Write) -> Result<()> {
     let cx =
         crate::bootstrap::Bootstrap::resolve_owner(home, false, json, "tool approval control")?;
     let explicit_id = match &action {
-        ApprovalAction::Approve(t) => t.starts_with("apr_"),
-        ApprovalAction::Deny {
+        ApprovalAction::Approve { target: t, .. }
+        | ApprovalAction::Deny {
             target: Some(t), ..
         } => t.starts_with("apr_"),
         _ => false,
@@ -93,13 +111,14 @@ fn dispatch(opts: ApprovalOptions, stdout: &mut impl Write) -> Result<()> {
     };
     let request = match action {
         ApprovalAction::List => ExternalRequest::ToolApprovalList { project },
-        ApprovalAction::Approve(target) => ExternalRequest::ToolApprovalDecide {
+        ApprovalAction::Approve { target, form } => ExternalRequest::ToolApprovalDecide {
             project,
             target,
             approve: true,
             reason: None,
             exact_id: false,
             option_id,
+            form_response: form.as_deref().map(form_answers).transpose()?,
         },
         ApprovalAction::Deny {
             target: Some(target),
@@ -111,6 +130,7 @@ fn dispatch(opts: ApprovalOptions, stdout: &mut impl Write) -> Result<()> {
             reason,
             exact_id: false,
             option_id,
+            form_response: None,
         },
         ApprovalAction::Deny { target: None, .. } => {
             return Err(SeError::invalid(
@@ -121,6 +141,16 @@ fn dispatch(opts: ApprovalOptions, stdout: &mut impl Write) -> Result<()> {
     };
     let out = crate::external::send_owner_external(&cx, request, Duration::from_secs(30))?;
     render_output(&out.schema, out.value, &cx.home, output, stdout)
+}
+
+/// The `--form` answers as the host takes them.
+pub(crate) fn form_answers(text: &str) -> Result<se_host::external::FormResponse> {
+    serde_json::from_str(text).map_err(|_| {
+        SeError::invalid(
+            "--form",
+            "a JSON object with one entry per field, such as '{\"name\": \"value\", \"count\": 3}'",
+        )
+    })
 }
 
 fn render_output(
@@ -161,17 +191,30 @@ fn write_list(
         OutputMode::Quiet => return Ok(()),
         OutputMode::Human => {}
     }
-    if listed.approvals.is_empty() {
+    write_waiting(
+        &listed.approvals,
+        listed.omitted_approvals,
+        stdout,
+        |item, out| se_render::approval::pending(item, home, out),
+    )
+}
+
+fn write_waiting<W: Write>(
+    approvals: &[PendingApprovalView],
+    omitted: u64,
+    stdout: &mut W,
+    show: impl Fn(&PendingApprovalView, &mut W) -> io::Result<()>,
+) -> io::Result<()> {
+    if approvals.is_empty() {
         return writeln!(stdout, "No pending tool approvals.");
     }
-    for item in &listed.approvals {
-        se_render::approval::pending(item, home, stdout)?;
+    for item in approvals {
+        show(item, stdout)?;
     }
-    if listed.omitted_approvals > 0 {
+    if omitted > 0 {
         writeln!(
             stdout,
-            "{} newer approvals did not fit in this list. Answer some of these, then run it again.",
-            listed.omitted_approvals
+            "{omitted} newer approvals did not fit in this list. Answer some of these, then run it again."
         )?;
     }
     Ok(())
@@ -187,13 +230,21 @@ fn write_decision(
         OutputMode::Quiet => return Ok(()),
         OutputMode::Human => {}
     }
+    write_answered(&decided.decision, &decided.approval, stdout)
+}
+
+fn write_answered(
+    decision: &str,
+    approval: &PendingApprovalView,
+    stdout: &mut impl Write,
+) -> io::Result<()> {
     writeln!(
         stdout,
         "{} {} for {} ({} — {})",
-        terminal::line(&decided.decision),
-        terminal::line(&decided.approval.approval_id),
-        terminal::line(&decided.approval.agent_name),
-        terminal::line(&decided.approval.tool),
-        terminal::line(&decided.approval.summary),
+        terminal::line(decision),
+        terminal::line(&approval.approval_id),
+        terminal::line(&approval.agent_name),
+        terminal::line(&approval.tool),
+        terminal::line(&approval.summary),
     )
 }

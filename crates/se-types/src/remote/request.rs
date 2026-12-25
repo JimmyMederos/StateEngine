@@ -263,6 +263,9 @@ pub enum RemoteRequest {
     Replies(RemoteReplies),
     ResolveContact(RemoteResolveContact),
     Atlas(Box<super::RemoteAtlas>),
+    HelperOutcome(super::RemoteHelperOutcome),
+    ApprovalList(super::RemoteApprovalList),
+    ApprovalDecide(Box<super::RemoteApprovalDecide>),
 }
 impl RemoteRequest {
     pub fn validate(&self) -> Result<()> {
@@ -274,8 +277,31 @@ impl RemoteRequest {
             Self::Delegate(v) => v.validate(),
             Self::Reply(v) => v.validate(),
             Self::Replies(v) => v.validate(),
-            Self::ResolveContact(_) => Ok(()),
+            Self::ResolveContact(_) | Self::HelperOutcome(_) => Ok(()),
             Self::Atlas(v) => v.validate(),
+            Self::ApprovalList(v) => v.validate(),
+            Self::ApprovalDecide(v) => v.validate(),
+        }
+    }
+
+    /// The operation and key of a request that changes the destination. Once
+    /// sent, its outcome without a reply is unknown, never failed.
+    pub fn mutation(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Send(v) => Some(("remote.send", v.idempotency_key.as_str())),
+            Self::Reply(v) => Some(("remote.reply", v.idempotency_key.as_str())),
+            Self::Launch(v) => Some(("remote.launch", v.idempotency_key.as_str())),
+            Self::Stop(v) => Some(("remote.stop", v.idempotency_key.as_str())),
+            Self::Delegate(v) => Some(("remote.delegate", v.idempotency_key.as_str())),
+            // An approval takes one answer, so its own ID is the key.
+            Self::ApprovalDecide(v) => Some(("remote.approval_decide", v.approval_id.as_str())),
+            Self::List(_)
+            | Self::Watch(_)
+            | Self::Replies(_)
+            | Self::ResolveContact(_)
+            | Self::Atlas(_)
+            | Self::HelperOutcome(_)
+            | Self::ApprovalList(_) => None,
         }
     }
 }

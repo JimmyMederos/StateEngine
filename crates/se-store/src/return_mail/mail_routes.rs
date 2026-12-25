@@ -7,13 +7,15 @@ impl ReadPhase {
         if self.info.schema_version < 12 {
             return Ok(false);
         }
-        self.db
+        let routes: bool = self
+            .db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM remote_mail_catalog WHERE source_address=?)",
                 [encode(source)?],
                 |r| r.get(0),
             )
-            .map_err(sql)
+            .map_err(sql)?;
+        Ok(routes || self.has_remote_helpers(Some(source))?)
     }
     pub fn remote_mail_catalog(
         &self,
@@ -78,25 +80,42 @@ impl ReadPhase {
                 "remote pending-contact schema or finite page limit",
             ));
         }
-        let mut q=self.db.prepare("SELECT facts,event_seq FROM remote_contact_pending WHERE source_address=? AND event_seq>? ORDER BY event_seq LIMIT ?").map_err(sql)?;
-        let rows = q
-            .query_map(
-                rusqlite::params![
-                    encode(source)?,
-                    i64::try_from(after).map_err(invalid)?,
-                    i64::from(limit) + 1
-                ],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)?;
-        let more = rows.len() > usize::from(limit);
-        let pending = rows
-            .into_iter()
-            .take(usize::from(limit))
-            .map(|(facts, seq)| Ok((decode(facts)?, u64::try_from(seq).map_err(invalid)?)))
-            .collect::<StoreResult<Vec<_>>>()?;
-        Ok((pending, more))
+        facts_page(
+            &self.db,
+            "SELECT facts,event_seq FROM remote_contact_pending WHERE source_address=? AND event_seq>? ORDER BY event_seq LIMIT ?",
+            source,
+            after,
+            limit,
+        )
     }
+}
+
+/// One page of a source's saved facts in event order, and whether more follow.
+pub(super) fn facts_page<T: serde::de::DeserializeOwned>(
+    db: &Connection,
+    query: &str,
+    source: &RemoteAgentAddress,
+    after: u64,
+    limit: u16,
+) -> StoreResult<(Vec<(T, u64)>, bool)> {
+    let mut q = db.prepare(query).map_err(sql)?;
+    let rows = q
+        .query_map(
+            rusqlite::params![
+                encode(source)?,
+                i64::try_from(after).map_err(invalid)?,
+                i64::from(limit) + 1
+            ],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .map_err(sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql)?;
+    let more = rows.len() > usize::from(limit);
+    let page = rows
+        .into_iter()
+        .take(usize::from(limit))
+        .map(|(facts, seq)| Ok((decode(facts)?, u64::try_from(seq).map_err(invalid)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
+    Ok((page, more))
 }

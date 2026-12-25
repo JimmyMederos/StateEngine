@@ -1,4 +1,4 @@
-use super::{RemoteAttribution, RemoteCursorSet, RemoteTarget};
+use super::{RemoteAgentApprovals, RemoteAttribution, RemoteCursorSet, RemoteTarget};
 use crate::{Cursor, LifecycleId, MessageId, Omission, Page, Provider, Read, Receipt, SessionId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,10 @@ pub struct RemoteAgentView {
     pub provider: Provider,
     pub status: Read<RemoteAgentStatus>,
     pub pending: Read<u64>,
+    /// Filled in by the source host for its Owner only, from the approvals the
+    /// destination reports: unknown when it does not report any, never empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approvals: Option<Read<RemoteAgentApprovals>>,
 }
 /// Wire responses add one schema to the same body consumed by local CLI/MCP.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

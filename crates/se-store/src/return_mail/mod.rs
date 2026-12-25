@@ -2,6 +2,7 @@
 mod sender;
 pub(crate) use sender::sender;
 mod contact_receipt;
+mod helper;
 mod mail_routes;
 mod mailbox;
 mod mailbox_model;
@@ -11,6 +12,9 @@ mod reply_read;
 mod return_validate;
 
 pub use contact_receipt::ContactReceiptQuery;
+pub use helper::HelperEnding;
+pub(crate) use helper::sender_retired;
+use helper::validate_endings;
 pub(crate) use mailbox::apply_mailbox;
 pub use mailbox_model::*;
 pub use push::OutgoingReply;

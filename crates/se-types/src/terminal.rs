@@ -14,7 +14,15 @@ pub fn line(value: &str) -> Cow<'_, str> {
 
 /// Sanitize one untrusted line and truncate on a UTF-8 boundary past `max_bytes`.
 pub fn preview_line(value: &str, max_bytes: usize, suffix: &str) -> String {
-    let clean = line(value);
+    clip(line(value), max_bytes, suffix)
+}
+
+/// Sanitize untrusted prose, keeping its lines, and truncate it the same way.
+pub fn preview_text(value: &str, max_bytes: usize, suffix: &str) -> String {
+    clip(text(value), max_bytes, suffix)
+}
+
+fn clip(clean: Cow<'_, str>, max_bytes: usize, suffix: &str) -> String {
     if clean.len() <= max_bytes {
         return clean.into_owned();
     }

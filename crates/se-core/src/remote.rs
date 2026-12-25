@@ -1,10 +1,12 @@
 //! Closed delegated exposure. No remote grant becomes local Owner/session authority.
 use crate::scope;
 mod delegate;
+mod helper;
 mod launch;
 mod launch_receipt;
 mod stop;
 pub use delegate::{admit_source_delegate, delegate_key, plan_delegate, saved_worker};
+pub use helper::authorize_helper_outcome;
 pub use launch::{admit_source_launch, launch_key, launch_review, plan_launch, profile_access};
 pub use launch_receipt::{launch_activated, read_launch_receipt};
 use se_store::{
@@ -27,7 +29,8 @@ pub struct RemoteAdmission {
     targets: Vec<RemoteTarget>,
     /// Project-scoped read-only remote admission (e.g. remote Atlas).
     project: Option<se_types::ProjectId>,
-    /// Stop only: the principal's own recorded launch of the requested session.
+    /// Stop and helper outcome only: the principal's own recorded launch of the
+    /// requested session.
     launched: Option<se_store::remote::LaunchAttribution>,
 }
 impl RemoteAdmission {
@@ -43,6 +46,19 @@ impl RemoteAdmission {
     pub fn project(&self) -> Option<&se_types::ProjectId> {
         self.project.as_ref()
     }
+    pub fn launched(&self) -> Option<&se_store::remote::LaunchAttribution> {
+        self.launched.as_ref()
+    }
+}
+/// For requests that a recorded launch admits instead of a scope verb.
+fn require_current(grant: &GrantRecord, now: i64) -> Result<()> {
+    if grant.state == GrantState::Active && grant.expires_at_us > now {
+        return Ok(());
+    }
+    Err(scope::unreadable(
+        "remote grant",
+        "machine session is expired or revoked; the machine owner can explicitly reconnect with se remote add",
+    ))
 }
 /// The native call must be this exact grant's one-target, sessionless project call.
 fn admitted<R: se_store::Snapshot>(

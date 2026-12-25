@@ -7,7 +7,9 @@ This page explains what that check enforces and where it stops.
 ## What StateEngine checks
 
 Owner-only operations include approving an external seat (`se external approve`, and a bridge
-approving its own claim), changing delegation policy (`se config set delegation.*`),
+approving its own claim), reading and answering what waits for approval here (`se approve`,
+`se deny`) or on a paired machine (`se remote approvals`, `se remote approve`,
+`se remote deny`), changing delegation policy (`se config set delegation.*`),
 `se doctor --fix`, `se diagnostic-bundle` and the host's `Rebind`
 handshake (see [IPC.md](IPC.md)). They run only when every check below passes:
 

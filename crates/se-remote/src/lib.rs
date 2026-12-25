@@ -21,6 +21,29 @@ use se_types::Result;
 pub use se_types::remote::*;
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
+/// The far host never said it takes approval requests, so what waits there is
+/// unknown.
+pub fn approvals_unsupported() -> se_types::SeError {
+    se_types::SeError::new(se_types::Detail::CapabilityInvalid(
+        se_types::details::CapabilityInvalid {
+            subject: REMOTE_APPROVALS.into(),
+            reason: "that machine's StateEngine does not report approvals to paired machines, so whether any wait there is unknown".into(),
+            next_step: "Update StateEngine on that machine and restart its host, or run `se approve` there.".into(),
+        },
+    ))
+}
+
+/// The far host never said it reports how a paired agent's helpers ended.
+pub fn helper_notice_unsupported() -> se_types::SeError {
+    se_types::SeError::new(se_types::Detail::CapabilityInvalid(
+        se_types::details::CapabilityInvalid {
+            subject: REMOTE_HELPER_NOTICE.into(),
+            reason: "that machine's StateEngine does not report how its helpers ended to paired machines".into(),
+            next_step: "Update StateEngine on that machine and restart its host, or follow the helper with `se remote watch`.".into(),
+        },
+    ))
+}
+
 pub type RemoteFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 /// Allocated by the accepting host, never read from wire or a remote actor.
@@ -149,6 +172,31 @@ pub trait RemoteClient: Send + Sync {
                 "a destination supporting read-only remote Atlas queries; update both installations",
             ))
         })
+    }
+    /// What the connected host supports beyond the base protocol.
+    fn capabilities(&self) -> RemoteFuture<'_, RemoteCapabilities> {
+        Box::pin(async { Ok(RemoteCapabilities::default()) })
+    }
+    fn approvals(
+        &self,
+        _call: RemoteCallContext,
+        _request: RemoteApprovalList,
+    ) -> RemoteFuture<'_, RemoteApprovalListResult> {
+        Box::pin(async { Err(approvals_unsupported()) })
+    }
+    fn decide_approval(
+        &self,
+        _call: RemoteCallContext,
+        _request: RemoteApprovalDecide,
+    ) -> RemoteFuture<'_, RemoteApprovalDecideResult> {
+        Box::pin(async { Err(approvals_unsupported()) })
+    }
+    fn helper_outcome(
+        &self,
+        _call: RemoteCallContext,
+        _request: RemoteHelperOutcome,
+    ) -> RemoteFuture<'_, RemoteHelperOutcomeResult> {
+        Box::pin(async { Err(helper_notice_unsupported()) })
     }
     /// Join this connector's network tasks during owning-host shutdown. A
     /// transport adapter must provide its own closure witness, never a no-op.

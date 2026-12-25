@@ -31,6 +31,7 @@ pub(super) enum ToolApprovalRequest {
         reason: Option<String>,
         exact_id: bool,
         option_id: Option<String>,
+        form_response: Option<crate::external::FormResponse>,
     },
 }
 
@@ -205,6 +206,7 @@ impl AdmissionContext {
                 reason,
                 exact_id,
                 option_id,
+                form_response,
             } => {
                 let op = if approve {
                     "approval.approve"
@@ -216,7 +218,7 @@ impl AdmissionContext {
                     Some(_) if !target.starts_with("apr_") => self.coordination_home(pin)?,
                     _ => None,
                 };
-                Ok(ExternalCall::ToolApprovalDecide {
+                Ok(ExternalCall::ToolApprovalDecide(Box::new(ToolDecision {
                     project,
                     chief_home,
                     target,
@@ -224,9 +226,32 @@ impl AdmissionContext {
                     approve,
                     option_id,
                     reason,
-                })
+                    form_response,
+                })))
             }
         }
+    }
+
+    /// The Owner's own terminal or client, outside every managed agent: the
+    /// same rule as for approvals on this machine.
+    pub(super) fn admit_remote_approval(
+        &self,
+        pin: &mut AdmissionPin,
+        caller: OwnerCaller<'_>,
+        host: String,
+        ask: RemoteApprovalAsk,
+    ) -> Result<ExternalCall> {
+        let op = match &ask {
+            RemoteApprovalAsk::List(_) => "remote.approval_list",
+            RemoteApprovalAsk::Decide(_) => "remote.approval_decide",
+        };
+        let (admission, terminal) = self.verified_owner(pinned(pin)?, caller, op)?;
+        Ok(ExternalCall::RemoteApproval(Box::new(RemoteApprovalCall {
+            admission,
+            terminal,
+            host,
+            ask,
+        })))
     }
 
     /// The coordination home a list of one project also covers.
@@ -272,6 +297,15 @@ impl AdmissionContext {
         caller: OwnerCaller<'_>,
         op: &str,
     ) -> Result<()> {
+        self.verified_owner(phase, caller, op).map(|_| ())
+    }
+
+    fn verified_owner(
+        &self,
+        phase: &mut se_store::ReadPhase,
+        caller: OwnerCaller<'_>,
+        op: &str,
+    ) -> Result<(Admission, se_core::admission::HumanTerminal)> {
         if caller.2.is_some() {
             return Err(SeError::invalid(
                 "external owner control",
@@ -287,7 +321,7 @@ impl AdmissionContext {
         phase: &mut se_store::ReadPhase,
         (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
         op: &str,
-    ) -> Result<()> {
+    ) -> Result<(Admission, se_core::admission::HumanTerminal)> {
         let proof = CallerProof {
             peer,
             connection,
@@ -295,12 +329,13 @@ impl AdmissionContext {
             grant,
             presence,
         };
-        let (admission, _) = self.caller(phase, proof, OwnerInventoryMode::Strict)?;
+        let (admission, terminal) = self.caller(phase, proof, OwnerInventoryMode::Strict)?;
         if !matches!(admission.actor, Actor::Human(_)) || admission.session.is_some() {
             return Err(SeError::new(se_types::Detail::OwnerRequired(
                 se_types::details::OwnerRequired { op: op.into() },
             )));
         }
-        crate::client::presence::OwnerPresence::require_owner_cli(presence, peer, op)
+        crate::client::presence::OwnerPresence::require_owner_cli(presence, peer, op)?;
+        Ok((admission, terminal))
     }
 }

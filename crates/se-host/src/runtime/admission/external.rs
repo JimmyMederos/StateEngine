@@ -2,86 +2,16 @@
 //! and out-of-band Owner external-seat controls.
 use super::*;
 use crate::external::{
-    EXTERNAL_SESSION_CAPABILITY, ExternalClaimBootstrap, ExternalRequest, PendingClaimHandle,
+    EXTERNAL_SESSION_CAPABILITY, ExternalClaimBootstrap, ExternalRequest,
     lifecycle::resolve_external_agent, wait::WaitPrincipal,
 };
 use se_store::{EventBody, SessionSurface};
 use se_types::{AgentId, ProjectId, Result, SeError, SessionId};
 use std::sync::Arc;
 
+mod call;
 mod owner;
-
-/// Admitted external IPC request ready for async execution in `serve.rs`.
-pub(crate) enum ExternalCall {
-    ClaimOpen {
-        handle: PendingClaimHandle,
-    },
-    ClaimWait {
-        claim_id: String,
-        peer_binding: Vec<u8>,
-        connection_nonce: [u8; 32],
-    },
-    /// `chief_home` keeps the Chief of Staff's seat beside a project scope.
-    List {
-        project: Option<ProjectId>,
-        chief_home: Option<ProjectId>,
-    },
-    Approve {
-        claim_id: String,
-    },
-    ApproveTarget {
-        project: Option<ProjectId>,
-        target: String,
-    },
-    Revoke {
-        project: ProjectId,
-        agent: String,
-    },
-    MailWait {
-        principal: WaitPrincipal,
-        after: Option<se_types::Cursor>,
-        timeout_ms: u64,
-    },
-    /// The Owner waiting as an external seat that has no live lease.
-    SeatMailWait {
-        project: ProjectId,
-        agent: AgentId,
-        after: Option<se_types::Cursor>,
-        timeout_ms: u64,
-    },
-    SessionActivity {
-        lease: crate::external::ActiveLease,
-        state: crate::external::ActivityState,
-        session_pinned: bool,
-    },
-    ToolApprovalList {
-        project: Option<ProjectId>,
-        chief_home: Option<ProjectId>,
-    },
-    ToolApprovalDecide {
-        project: Option<ProjectId>,
-        chief_home: Option<ProjectId>,
-        target: String,
-        exact_id: bool,
-        approve: bool,
-        option_id: Option<String>,
-        reason: Option<String>,
-    },
-}
-
-impl ExternalCall {
-    /// Calls that mint or retire a seat run to completion on the host even if
-    /// their client disconnects, so a committed seat is always recorded or rolled back.
-    pub(crate) fn must_complete(&self) -> bool {
-        matches!(
-            self,
-            Self::Approve { .. }
-                | Self::ApproveTarget { .. }
-                | Self::Revoke { .. }
-                | Self::ToolApprovalDecide { .. }
-        )
-    }
-}
+pub(crate) use call::*;
 
 impl AdmissionContext {
     pub(super) fn external_caller(
@@ -326,102 +256,119 @@ impl AdmissionContext {
     ) -> Result<ExternalCall> {
         request.validate()?;
         let mut pin = Some(self.reads.read_phase().map_err(|e| store_error(&e))?);
-        let res = (|| {
-            self.check_generation(owner::pinned(&mut pin)?)?;
-            let caller = (peer, connection, override_authority, grant, presence);
-            let mut require_owner = |op: &str| -> Result<()> {
-                self.require_external_owner(owner::pinned(&mut pin)?, caller, op)
-            };
-            match request {
-                ExternalRequest::ClaimOpen => {
-                    self.admit_claim_open(peer, connection, override_authority, grant)
-                }
-                ExternalRequest::ClaimWait { claim_id } => {
-                    self.admit_claim_wait(peer, connection, override_authority, grant, claim_id)
-                }
-                ExternalRequest::List { project } => {
-                    require_owner("external.list")?;
-                    let chief_home = self.listing_home(&mut pin, project.as_ref())?;
-                    Ok(ExternalCall::List {
-                        project,
-                        chief_home,
-                    })
-                }
-                ExternalRequest::Approve { claim_id } => {
-                    require_owner("external.approve")?;
-                    Ok(ExternalCall::Approve { claim_id })
-                }
-                ExternalRequest::ApproveTarget { project, target } => {
-                    require_owner("external.approve")?;
-                    Ok(ExternalCall::ApproveTarget { project, target })
-                }
-                ExternalRequest::Revoke { project, agent } => {
-                    require_owner("external.revoke")?;
-                    let project = project.ok_or_else(|| {
-                        SeError::new(se_types::Detail::ProjectRequired(
-                            se_types::details::ProjectRequired { choices: vec![] },
-                        ))
-                    })?;
-                    Ok(ExternalCall::Revoke { project, agent })
-                }
-                ExternalRequest::MailWait {
+        let caller = (peer, connection, override_authority, grant, presence);
+        let res = owner::pinned(&mut pin)
+            .and_then(|phase| self.check_generation(phase))
+            .and_then(|()| self.admit_pinned(&mut pin, caller, request));
+        crate::runtime::executor::close_read(res, pin.map_or(Ok(()), se_store::ReadPhase::close))
+    }
+
+    /// Admit one request inside the caller's read, which may be closed and
+    /// reopened by a check that must not hold it.
+    fn admit_pinned(
+        &self,
+        pin: &mut owner::AdmissionPin,
+        caller: OwnerCaller<'_>,
+        request: ExternalRequest,
+    ) -> Result<ExternalCall> {
+        let (peer, connection, override_authority, grant, _) = caller;
+        let mut require_owner = |op: &str| -> Result<()> {
+            self.require_external_owner(owner::pinned(pin)?, caller, op)
+        };
+        match request {
+            ExternalRequest::ClaimOpen => {
+                self.admit_claim_open(peer, connection, override_authority, grant)
+            }
+            ExternalRequest::ClaimWait { claim_id } => {
+                self.admit_claim_wait(peer, connection, override_authority, grant, claim_id)
+            }
+            ExternalRequest::List { project } => {
+                require_owner("external.list")?;
+                let chief_home = self.listing_home(pin, project.as_ref())?;
+                Ok(ExternalCall::List {
+                    project,
+                    chief_home,
+                })
+            }
+            ExternalRequest::Approve { claim_id } => {
+                require_owner("external.approve")?;
+                Ok(ExternalCall::Approve { claim_id })
+            }
+            ExternalRequest::ApproveTarget { project, target } => {
+                require_owner("external.approve")?;
+                Ok(ExternalCall::ApproveTarget { project, target })
+            }
+            ExternalRequest::Revoke { project, agent } => {
+                require_owner("external.revoke")?;
+                let project = project.ok_or_else(|| {
+                    SeError::new(se_types::Detail::ProjectRequired(
+                        se_types::details::ProjectRequired { choices: vec![] },
+                    ))
+                })?;
+                Ok(ExternalCall::Revoke { project, agent })
+            }
+            ExternalRequest::RemoteApprovalList { host, request } => {
+                self.admit_remote_approval(pin, caller, host, RemoteApprovalAsk::List(request))
+            }
+            ExternalRequest::RemoteApprovalDecide { host, request } => {
+                self.admit_remote_approval(pin, caller, host, RemoteApprovalAsk::Decide(request))
+            }
+            ExternalRequest::MailWait {
+                project,
+                agent,
+                session_id,
+                after,
+                timeout_ms,
+            } => self.admit_mail_wait(
+                pin,
+                caller,
+                owner::MailWaitInput {
                     project,
                     agent,
-                    session_id,
+                    expected_session_id: session_id,
                     after,
                     timeout_ms,
-                } => self.admit_mail_wait(
-                    &mut pin,
-                    caller,
-                    owner::MailWaitInput {
-                        project,
-                        agent,
-                        expected_session_id: session_id,
-                        after,
-                        timeout_ms,
-                    },
-                ),
-                ExternalRequest::SessionActivity {
-                    project,
-                    agent,
-                    session_id,
-                    state,
-                } => {
-                    let session_pinned = session_id.is_some();
-                    self.admit_session_activity(&mut pin, caller, project, agent, session_id)
-                        .map(|lease| ExternalCall::SessionActivity {
-                            lease,
-                            state,
-                            session_pinned,
-                        })
-                }
-                ExternalRequest::ToolApprovalList { project } => self.admit_tool_approval(
-                    &mut pin,
-                    caller,
-                    owner::ToolApprovalRequest::List { project },
-                ),
-                ExternalRequest::ToolApprovalDecide {
+                },
+            ),
+            ExternalRequest::SessionActivity {
+                project,
+                agent,
+                session_id,
+                state,
+            } => {
+                let session_pinned = session_id.is_some();
+                self.admit_session_activity(pin, caller, project, agent, session_id)
+                    .map(|lease| ExternalCall::SessionActivity {
+                        lease,
+                        state,
+                        session_pinned,
+                    })
+            }
+            ExternalRequest::ToolApprovalList { project } => {
+                self.admit_tool_approval(pin, caller, owner::ToolApprovalRequest::List { project })
+            }
+            ExternalRequest::ToolApprovalDecide {
+                project,
+                target,
+                approve,
+                reason,
+                exact_id,
+                option_id,
+                form_response,
+            } => self.admit_tool_approval(
+                pin,
+                caller,
+                owner::ToolApprovalRequest::Decide {
                     project,
                     target,
                     approve,
                     reason,
                     exact_id,
                     option_id,
-                } => self.admit_tool_approval(
-                    &mut pin,
-                    caller,
-                    owner::ToolApprovalRequest::Decide {
-                        project,
-                        target,
-                        approve,
-                        reason,
-                        exact_id,
-                        option_id,
-                    },
-                ),
-            }
-        })();
-        crate::runtime::executor::close_read(res, pin.map_or(Ok(()), se_store::ReadPhase::close))
+                    form_response,
+                },
+            ),
+        }
     }
 
     fn admit_claim_open(

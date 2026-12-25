@@ -3,6 +3,7 @@
 pub(crate) mod client;
 mod config_options;
 mod connection;
+mod elicitation;
 mod offer;
 pub(crate) mod permission;
 pub(crate) use permission::sanitize_summary;
