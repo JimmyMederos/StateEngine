@@ -222,6 +222,9 @@ pub struct HarnessRequest {
     /// The launching owner terminal's provider sign-in, laid over the host's own
     /// for this launch only; `None` when no terminal launched it (restore, MCP).
     pub sign_in: Option<crate::sign_in::SignIn>,
+    /// The agent's saved role, delivered with every managed start even when
+    /// no per-project instructions file is configured.
+    pub agent_role: Option<String>,
     /// The Owner's private instructions for this repository project, loaded
     /// from configuration before spawn; `None` when none are configured.
     pub project_instructions: Option<String>,
@@ -243,10 +246,21 @@ pub const MCP_BEARER_PURPOSE: &str = "http";
 /// harness that does not inject MCP `initialize` `instructions` (sent once at
 /// startup, not every turn), with the project's operator instructions.
 pub fn with_seat_prompt(atlas_enabled: bool, project: Option<&str>, input: &str) -> String {
+    with_seat_prompt_and_role(atlas_enabled, None, project, input)
+}
+
+/// Prepend the seat operating prompt, optional agent role, and optional project
+/// operator instructions to the first input of a launch.
+pub fn with_seat_prompt_and_role(
+    atlas_enabled: bool,
+    role: Option<&str>,
+    project: Option<&str>,
+    input: &str,
+) -> String {
     let prompt = se_mcp::prompt::seat_operating_prompt(atlas_enabled);
     format!(
         "{}\n\n{input}",
-        se_mcp::prompt::with_project_instructions(prompt, project)
+        se_mcp::prompt::with_start_instructions(prompt, role, project)
     )
 }
 /// The host's retained ends of one provider's streams. Only the platform that

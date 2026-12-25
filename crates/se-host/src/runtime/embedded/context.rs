@@ -45,20 +45,11 @@ fn read_principal_summary(
         "linked principal",
         "Restore this agent's registration before binding.",
     )?;
-    let original = principal.original.as_deref().unwrap_or(&principal.current);
-    let (mut name, role) = match &original.body {
-        EventBody::PrincipalRegistered { name, role, .. } => (name.clone(), role.clone()),
-        _ => {
-            return Err(SeError::invalid(
-                "linked principal",
-                "an original agent registration",
-            ));
-        }
-    };
-    if let EventBody::PrincipalRenamed { name: current, .. } = &principal.current.body {
-        name = current.clone();
-    }
-    Ok(PrincipalSummary { name, role })
+    let (name, role) = se_core::ops::agent::principal_name_role(&principal)?;
+    Ok(PrincipalSummary {
+        name,
+        role: role.unwrap_or_default(),
+    })
 }
 
 fn read_working_state(

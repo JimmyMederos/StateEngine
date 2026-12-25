@@ -408,6 +408,16 @@ impl se_host::McpBackend for Backend {
             && launched(self.home.clone(), crate::route::admit::seat_project)
                 .is_ok_and(|(_, row)| !matches!(row, ProjectRow::CoordinationHome { .. }))
     }
+    /// A launched seat's saved role, read locally like its Atlas guidance.
+    async fn initialize_agent_role(
+        &mut self,
+        _capability: Option<Arc<Secret>>,
+    ) -> Result<Option<String>> {
+        if std::env::var_os("SE_SESSION").is_none() {
+            return Ok(None);
+        }
+        launched(self.home.clone(), crate::route::admit::seat_role)
+    }
     /// A launched seat's project instructions, read locally like its Atlas
     /// guidance; a guest without a session, or a remote peer's seat, has none.
     async fn initialize_project_instructions(

@@ -778,6 +778,7 @@ mod image_pair_tests {
             mcp_bearer: se_types::Secret::new(vec![2; 32])?,
             key: se_types::IdempotencyKey::new("image-pair-test")?,
             sign_in: None,
+            agent_role: None,
             project_instructions: None,
         })
     }

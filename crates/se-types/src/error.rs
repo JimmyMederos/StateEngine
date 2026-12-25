@@ -59,7 +59,7 @@ pub struct WriteRetryIdentity {
 }
 
 macro_rules! codes {
-    ($($variant:ident => ($wire:literal,$class:ident) { $($field:ident:$ty:ty),* $(,)? } => $message:literal,$remedy:literal;)+) => {
+    ($($variant:ident => ($wire:literal,$class:ident,$committed:ident) { $($field:ident:$ty:ty),* $(,)? } => $message:literal,$remedy:literal;)+) => {
         $(const _: [();1] = [();($wire.len()>0 && $message.len()>0 && $remedy.len()>1) as usize];)+
         #[non_exhaustive]
         #[derive(Clone,Copy,Debug,Eq,PartialEq,Hash,Serialize,Deserialize,JsonSchema)]
@@ -74,6 +74,7 @@ macro_rules! codes {
         impl Code{
             pub const fn as_str(self)->&'static str{match self{$(Self::$variant=>$wire,)+}}
             pub const fn class(self)->Class{match self{$(Self::$variant=>Class::$class,)+}}
+            pub const fn committed(self)->ErrorCommitted{match self{$(Self::$variant=>ErrorCommitted::$committed,)+}}
             pub fn message(self,detail:&Detail)->crate::Result<String>{
                 if self!=detail.code(){return Err(SeError::invalid("detail","detail matching the error code"));}
                 Ok(detail.message())
@@ -294,6 +295,10 @@ pub struct ErrorBody {
     /// escapes it before any display.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     far: bool,
+    /// Optional explicit commit classification overriding `Code::committed()`,
+    /// used for post-commit failures or legacy envelopes that omitted `committed`.
+    #[serde(skip)]
+    committed_override: Option<ErrorCommitted>,
 }
 impl ErrorBody {
     pub fn new(detail: Detail) -> Self {
@@ -306,6 +311,7 @@ impl ErrorBody {
             retry,
             recovery: None,
             far: false,
+            committed_override: None,
         }
     }
     pub fn with_retry(mut self, retry: Retry) -> Self {
@@ -326,6 +332,15 @@ impl ErrorBody {
     }
     pub fn class(&self) -> Class {
         self.code().class()
+    }
+    pub fn committed(&self) -> ErrorCommitted {
+        self.committed_override
+            .unwrap_or_else(|| self.code().committed())
+    }
+    pub fn with_committed(mut self, committed: ErrorCommitted) -> Self {
+        self.committed_override =
+            (committed != self.detail.code().committed()).then_some(committed);
+        self
     }
     pub fn detail(&self) -> &Detail {
         &self.detail
@@ -403,6 +418,13 @@ impl SeError {
     }
     pub fn class(&self) -> Class {
         self.body.class()
+    }
+    pub fn committed(&self) -> ErrorCommitted {
+        self.body.committed()
+    }
+    pub fn with_committed(mut self, committed: ErrorCommitted) -> Self {
+        self.body = self.body.with_committed(committed);
+        self
     }
     pub fn into_body(self) -> ErrorBody {
         self.body
@@ -484,79 +506,5 @@ pub struct RenderCx<'a> {
     pub agent: Option<&'a AgentId>,
     pub commands: Option<&'a dyn RemedyCommands>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(try_from = "ErrorEnvelopeWire", into = "ErrorEnvelopeWire")]
-pub struct ErrorEnvelope {
-    body: ErrorBody,
-    message: String,
-    remedy: Remedy,
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-struct ErrorEnvelopeWire {
-    schema: String,
-    #[serde(flatten)]
-    body: ErrorBody,
-    class: Class,
-    exit: u8,
-    message: String,
-    remedy: Remedy,
-}
-impl ErrorEnvelope {
-    pub fn new(body: ErrorBody, cx: &RenderCx<'_>) -> crate::Result<Self> {
-        let message = body.detail.message_in(cx);
-        let remedy = body.remedy(cx)?;
-        Ok(Self {
-            body,
-            message,
-            remedy,
-        })
-    }
-    pub fn body(&self) -> &ErrorBody {
-        &self.body
-    }
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-    pub fn remedy(&self) -> &Remedy {
-        &self.remedy
-    }
-    /// Rebind only the terminal text; the body and its typed data stay as-is.
-    pub fn with_terminal_text(mut self, message: String, remedy_text: String) -> Self {
-        self.message = message;
-        self.remedy.text = remedy_text;
-        self
-    }
-}
-impl From<ErrorEnvelope> for ErrorEnvelopeWire {
-    fn from(value: ErrorEnvelope) -> Self {
-        Self {
-            schema: "se.error/v1".into(),
-            class: value.body.class(),
-            exit: value.body.class().exit_code(),
-            body: value.body,
-            message: value.message,
-            remedy: value.remedy,
-        }
-    }
-}
-impl TryFrom<ErrorEnvelopeWire> for ErrorEnvelope {
-    type Error = SeError;
-    fn try_from(value: ErrorEnvelopeWire) -> crate::Result<Self> {
-        if value.schema != "se.error/v1"
-            || value.class != value.body.class()
-            || value.exit != value.body.class().exit_code()
-            || value.message.is_empty()
-            || value.remedy.text.is_empty()
-        {
-            return Err(SeError::invalid(
-                "error envelope",
-                "consistent se.error/v1 code, class, exit and message",
-            ));
-        }
-        Ok(Self {
-            body: value.body,
-            message: value.message,
-            remedy: value.remedy,
-        })
-    }
-}
+mod committed;
+pub use committed::{ErrorCommitted, ErrorEnvelope};

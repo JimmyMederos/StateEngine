@@ -146,6 +146,21 @@ impl McpBackend for HttpBackend<'_> {
             None => self.router.execution.atlas.is_available(),
         }
     }
+    async fn initialize_agent_role(
+        &mut self,
+        capability: Option<Arc<Secret>>,
+    ) -> Result<Option<String>> {
+        let Some(capability) = capability else {
+            return Ok(None);
+        };
+        let context = self.router.context.clone();
+        let read = move || context.mcp_agent_role(&capability);
+        self.router
+            .execution
+            .blocking
+            .run_owned(self.deadline, read)
+            .await
+    }
     async fn initialize_project_instructions(
         &mut self,
         capability: Option<Arc<Secret>>,

@@ -144,6 +144,7 @@ impl SqliteSnapshot {
             | EventBody::ProjectMoved { .. }
             | EventBody::PrincipalRegistered { .. }
             | EventBody::PrincipalRenamed { .. }
+            | EventBody::PrincipalRoleUpdated { .. }
             | EventBody::AgentRetired { .. }
             | EventBody::AliasImported { .. }
             | EventBody::ProfileSaved { .. }

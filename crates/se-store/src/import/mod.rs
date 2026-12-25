@@ -136,41 +136,7 @@ pub(crate) fn validate_batch(c: &Connection, batch: &AtomicBatch) -> StoreResult
                 "native project mutations require the admitted owner as their actor",
             ));
         }
-        if event.header.door != Door::Import
-            || !matches!(
-                event.body,
-                ImportStarted { .. }
-                    | ImportProgress { .. }
-                    | ImportFinished { .. }
-                    | ImportUnreadable { .. }
-                    | LegacyRetained { .. }
-                    | ProjectRegistered { .. }
-                    | ProjectUpdated { .. }
-                    | ProjectRemoved { .. }
-                    | PrincipalRegistered { .. }
-                    | PrincipalRenamed { .. }
-                    | AliasImported { .. }
-                    | ProfileSaved { .. }
-                    | MessageSent { .. }
-                    | MessageDelivered { .. }
-                    | MessageRead { .. }
-                    | MessageDismissed { .. }
-                    | MessageSuperseded { .. }
-                    | DecisionProposed { .. }
-                    | DecisionRatified { .. }
-                    | DecisionRejected { .. }
-                    | DecisionRetracted { .. }
-                    | DecisionSuperseded { .. }
-                    | WorkingStateSet { .. }
-                    | SessionPrepared { .. }
-                    | SessionEnded { .. }
-                    | SessionTurn { .. }
-                    | CaptureSource { .. }
-                    | CaptureProgress { .. }
-                    | CaptureFailed { .. }
-                    | CaptureVerified { .. }
-            )
-        {
+        if event.header.door != Door::Import || !is_importable_event(&event.body) {
             return Err(invalid(
                 "import can retain user history, never credentials, grants, live sessions or process authority",
             ));
@@ -195,6 +161,45 @@ pub(crate) fn validate_batch(c: &Connection, batch: &AtomicBatch) -> StoreResult
     }
     Ok(true)
 }
+
+fn is_importable_event(body: &EventBody<InputText>) -> bool {
+    use EventBody::*;
+    matches!(
+        body,
+        ImportStarted { .. }
+            | ImportProgress { .. }
+            | ImportFinished { .. }
+            | ImportUnreadable { .. }
+            | LegacyRetained { .. }
+            | ProjectRegistered { .. }
+            | ProjectUpdated { .. }
+            | ProjectRemoved { .. }
+            | PrincipalRegistered { .. }
+            | PrincipalRenamed { .. }
+            | PrincipalRoleUpdated { .. }
+            | AliasImported { .. }
+            | ProfileSaved { .. }
+            | MessageSent { .. }
+            | MessageDelivered { .. }
+            | MessageRead { .. }
+            | MessageDismissed { .. }
+            | MessageSuperseded { .. }
+            | DecisionProposed { .. }
+            | DecisionRatified { .. }
+            | DecisionRejected { .. }
+            | DecisionRetracted { .. }
+            | DecisionSuperseded { .. }
+            | WorkingStateSet { .. }
+            | SessionPrepared { .. }
+            | SessionEnded { .. }
+            | SessionTurn { .. }
+            | CaptureSource { .. }
+            | CaptureProgress { .. }
+            | CaptureFailed { .. }
+            | CaptureVerified { .. }
+    )
+}
+
 pub(crate) fn validate_checkpoint(batch: &AtomicBatch) -> StoreResult<()> {
     let progress: Vec<_> = batch
         .events

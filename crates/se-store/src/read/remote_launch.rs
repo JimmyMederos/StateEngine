@@ -101,6 +101,10 @@ impl SqliteSnapshot {
                 principal: Actor::Agent(agent),
                 ..
             }
+            | EventBody::PrincipalRoleUpdated {
+                principal: Actor::Agent(agent),
+                ..
+            }
             | EventBody::ProfileSaved { agent, .. }
             | EventBody::SessionPrepared { agent, .. } => allowed(agent)?,
             EventBody::SessionActivated { session, .. }

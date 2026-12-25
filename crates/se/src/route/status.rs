@@ -37,6 +37,7 @@ pub struct ObserveOptions<'a> {
     pub watched: Option<&'a AnyOutput>,
     pub defer_git: bool,
     pub request: ProjectStatus,
+    pub stopped_lock_held: bool,
 }
 
 pub fn observe_snapshot<S: Snapshot>(
@@ -68,25 +69,31 @@ pub fn observe_snapshot_watched<S: Snapshot>(
     output.project = Read::Absent {
         checked: "no project selected; use --project or enter a registered repository".into(),
     };
-    // The shared native lock is held for the observation. Its acquisition proves
-    // that no host currently holds its required exclusive writer lease.
-    let lease = super::files::DirectLease::acquire(
-        files,
-        &cx.home.join("runtime.lock"),
-        se_store::LeaseIdentity {
-            store: Some(snap.info().id),
-            generation: admission.generation,
-            mode: se_store::LeaseMode::DirectClient,
-        },
-    )
-    .map_err(|e| store_error(&e))?;
-    if lease.is_some() {
+    // Hold a shared native lock unless the caller already holds the exclusive
+    // stopped-status lock on `runtime.lock` (re-locking on another descriptor
+    // would self-contend). Either proves no host holds its exclusive writer lease.
+    let (lease_held, _lease) = if options.stopped_lock_held {
+        (true, None)
+    } else {
+        let lease = super::files::DirectLease::acquire(
+            files,
+            &cx.home.join("runtime.lock"),
+            se_store::LeaseIdentity {
+                store: Some(snap.info().id),
+                generation: admission.generation,
+                mode: se_store::LeaseMode::DirectClient,
+            },
+        )
+        .map_err(|e| store_error(&e))?;
+        (lease.is_some(), lease)
+    };
+    if lease_held {
         output.runtime.state = "stopped".into();
     }
     if let Scope::Project(project) = &admission.scope {
         observe_project(cx, snap, files, admission, project, &options, &mut output)?;
     }
-    observe_runtime(files, owner, lease.is_some(), generated, &mut output)?;
+    observe_runtime(files, owner, lease_held, generated, &mut output)?;
     output.repository_request = Some(options.request);
     Ok(output.into())
 }
@@ -105,6 +112,7 @@ fn observe_project<S: Snapshot>(
         watched,
         defer_git,
         ref request,
+        stopped_lock_held: _,
     } = *options;
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = watched;
@@ -365,7 +373,6 @@ fn git_observation(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn complete_deferred_git(
     cx: &Bootstrap,
     files: &Files,

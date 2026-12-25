@@ -187,81 +187,7 @@ impl ReadPhase {
             .map_err(sql)?;
         let seq = seq.ok_or_else(denied)?;
         let event = crate::read::load_event(&self.db, seq, &self.info)?;
-        match event.body {
-            EventBody::ProjectRegistered { roots, .. }
-            | EventBody::ProjectUpdated { roots, .. } => Ok(roots),
-            EventBody::ProjectMoved { to, .. } => Ok(vec![to]),
-            EventBody::ProjectRemoved { .. }
-            | EventBody::CoordinationHomeCreated { .. }
-            | EventBody::ChiefDesignated { .. }
-            | EventBody::ProjectAttached { .. }
-            | EventBody::ProjectAttachmentRevoked { .. }
-            | EventBody::ChiefDirectiveRouted { .. }
-            | EventBody::ProjectCaptainChanged { .. }
-            | EventBody::CaptainMessageRouted { .. }
-            | EventBody::AssignmentOpened { .. }
-            | EventBody::AssignmentTransitioned { .. }
-            | EventBody::ChannelRecorded { .. }
-            | EventBody::RemoteSecurity { .. }
-            | EventBody::RemoteMessageAttributed { .. }
-            | EventBody::RemoteLaunchAttributed { .. }
-            | EventBody::RemoteDelegateAttributed { .. }
-            | EventBody::RemoteMailboxRecorded { .. }
-            | EventBody::PrincipalRegistered { .. }
-            | EventBody::PrincipalRenamed { .. }
-            | EventBody::AgentRetired { .. }
-            | EventBody::AliasImported { .. }
-            | EventBody::ProfileSaved { .. }
-            | EventBody::GrantRecorded { .. }
-            | EventBody::SessionPrepared { .. }
-            | EventBody::SessionActivated { .. }
-            | EventBody::SessionEnded { .. }
-            | EventBody::SessionRevoked { .. }
-            | EventBody::CredentialIssued { .. }
-            | EventBody::CredentialActivated { .. }
-            | EventBody::CredentialRotated { .. }
-            | EventBody::CredentialRevoked { .. }
-            | EventBody::MessageSent { .. }
-            | EventBody::WorkMessageSent { .. }
-            | EventBody::MessageDelivered { .. }
-            | EventBody::MessageRead { .. }
-            | EventBody::MessageDismissed { .. }
-            | EventBody::MessageSuperseded { .. }
-            | EventBody::DecisionProposed { .. }
-            | EventBody::DecisionRatified { .. }
-            | EventBody::DecisionRejected { .. }
-            | EventBody::DecisionRetracted { .. }
-            | EventBody::DecisionSuperseded { .. }
-            | EventBody::SessionTurn { .. }
-            | EventBody::SessionTurnPublished { .. }
-            | EventBody::CaptureSource { .. }
-            | EventBody::CaptureProgress { .. }
-            | EventBody::CaptureVerified { .. }
-            | EventBody::CaptureFailed { .. }
-            | EventBody::CaptureSuppressed { .. }
-            | EventBody::ProcessRegistered { .. }
-            | EventBody::ProcessTransition { .. }
-            | EventBody::WorkingStateSet { .. }
-            | EventBody::CursorRecorded { .. }
-            | EventBody::CursorAcknowledged { .. }
-            | EventBody::EffectRequested { .. }
-            | EventBody::EffectOffered { .. }
-            | EventBody::EffectSettled { .. }
-            | EventBody::IntegrationRecorded { .. }
-            | EventBody::RuntimeOwnerEstablished { .. }
-            | EventBody::RuntimeHandoverRecorded { .. }
-            | EventBody::BackupRecorded { .. }
-            | EventBody::ImportStarted { .. }
-            | EventBody::ImportProgress { .. }
-            | EventBody::ImportFinished { .. }
-            | EventBody::ImportUnreadable { .. }
-            | EventBody::LegacyRetained { .. }
-            | EventBody::TurnErased { .. }
-            | EventBody::MessageErased { .. }
-            | EventBody::ErasureRequested { .. }
-            | EventBody::ErasureCompleted { .. }
-            | EventBody::RecoveryRecorded { .. } => Err(denied()),
-        }
+        project_roots_from_body(event.body, denied)
     }
 
     /// Which of `targets` this grant reaches with `verb`: inside its scope, in
@@ -385,5 +311,88 @@ impl ReadPhase {
                 Ok(RemoteTarget { project, agent })
             })
             .collect()
+    }
+}
+
+fn project_roots_from_body(
+    body: EventBody<StoredText>,
+    denied: impl FnOnce() -> Box<StoreError>,
+) -> StoreResult<Vec<crate::Root>> {
+    match body {
+        EventBody::ProjectRegistered { roots, .. } | EventBody::ProjectUpdated { roots, .. } => {
+            Ok(roots)
+        }
+        EventBody::ProjectMoved { to, .. } => Ok(vec![to]),
+        EventBody::ProjectRemoved { .. }
+        | EventBody::CoordinationHomeCreated { .. }
+        | EventBody::ChiefDesignated { .. }
+        | EventBody::ProjectAttached { .. }
+        | EventBody::ProjectAttachmentRevoked { .. }
+        | EventBody::ChiefDirectiveRouted { .. }
+        | EventBody::ProjectCaptainChanged { .. }
+        | EventBody::CaptainMessageRouted { .. }
+        | EventBody::AssignmentOpened { .. }
+        | EventBody::AssignmentTransitioned { .. }
+        | EventBody::ChannelRecorded { .. }
+        | EventBody::RemoteSecurity { .. }
+        | EventBody::RemoteMessageAttributed { .. }
+        | EventBody::RemoteLaunchAttributed { .. }
+        | EventBody::RemoteDelegateAttributed { .. }
+        | EventBody::RemoteMailboxRecorded { .. }
+        | EventBody::PrincipalRegistered { .. }
+        | EventBody::PrincipalRenamed { .. }
+        | EventBody::PrincipalRoleUpdated { .. }
+        | EventBody::AgentRetired { .. }
+        | EventBody::AliasImported { .. }
+        | EventBody::ProfileSaved { .. }
+        | EventBody::GrantRecorded { .. }
+        | EventBody::SessionPrepared { .. }
+        | EventBody::SessionActivated { .. }
+        | EventBody::SessionEnded { .. }
+        | EventBody::SessionRevoked { .. }
+        | EventBody::CredentialIssued { .. }
+        | EventBody::CredentialActivated { .. }
+        | EventBody::CredentialRotated { .. }
+        | EventBody::CredentialRevoked { .. }
+        | EventBody::MessageSent { .. }
+        | EventBody::WorkMessageSent { .. }
+        | EventBody::MessageDelivered { .. }
+        | EventBody::MessageRead { .. }
+        | EventBody::MessageDismissed { .. }
+        | EventBody::MessageSuperseded { .. }
+        | EventBody::DecisionProposed { .. }
+        | EventBody::DecisionRatified { .. }
+        | EventBody::DecisionRejected { .. }
+        | EventBody::DecisionRetracted { .. }
+        | EventBody::DecisionSuperseded { .. }
+        | EventBody::SessionTurn { .. }
+        | EventBody::SessionTurnPublished { .. }
+        | EventBody::CaptureSource { .. }
+        | EventBody::CaptureProgress { .. }
+        | EventBody::CaptureVerified { .. }
+        | EventBody::CaptureFailed { .. }
+        | EventBody::CaptureSuppressed { .. }
+        | EventBody::ProcessRegistered { .. }
+        | EventBody::ProcessTransition { .. }
+        | EventBody::WorkingStateSet { .. }
+        | EventBody::CursorRecorded { .. }
+        | EventBody::CursorAcknowledged { .. }
+        | EventBody::EffectRequested { .. }
+        | EventBody::EffectOffered { .. }
+        | EventBody::EffectSettled { .. }
+        | EventBody::IntegrationRecorded { .. }
+        | EventBody::RuntimeOwnerEstablished { .. }
+        | EventBody::RuntimeHandoverRecorded { .. }
+        | EventBody::BackupRecorded { .. }
+        | EventBody::ImportStarted { .. }
+        | EventBody::ImportProgress { .. }
+        | EventBody::ImportFinished { .. }
+        | EventBody::ImportUnreadable { .. }
+        | EventBody::LegacyRetained { .. }
+        | EventBody::TurnErased { .. }
+        | EventBody::MessageErased { .. }
+        | EventBody::ErasureRequested { .. }
+        | EventBody::ErasureCompleted { .. }
+        | EventBody::RecoveryRecorded { .. } => Err(denied()),
     }
 }

@@ -84,7 +84,7 @@ Every message on the local IPC stream is framed as:
 
 ## 3. Three-Step Mutual-Auth Handshake
 
-All three handshake frames are bounded by `MAX_ENDPOINT_BYTES` (16 KiB) and a 5-second handshake timeout (`HELLO_TIMEOUT`).
+Handshake peer executable proofs are bounded by a 20-second cold-disk budget (`PEER_PROOF_TIMEOUT`), and the subsequent `ClientHello` / `ServerHello` exchange is bounded by `MAX_ENDPOINT_BYTES` (16 KiB) and a 5-second handshake timeout (`HELLO_TIMEOUT`).
 
 ### Step 1: Host -> Client (`ServerChallenge`)
 
@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice", "agent.change_harness", "agent.role", "errors.committed", "init.no_config_write"]
 }
 ```
 
@@ -201,6 +201,10 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"acp.elicitation_form"`: A form that an ACP agent asks its user to fill in waits as a tool approval whose `grant.kind` is `elicitation_form`, and `tool_approval_decide` accepts `form_response` (see [Forms](#forms-acpelicitation_form)).
     - `"remote.approvals"`: The `external` requests `remote_approval_list` and `remote_approval_decide` are supported, and the Owner's `remote.list` rows carry `pending_approvals` (see [Approvals on a paired machine](#approvals-on-a-paired-machine-remoteapprovals)).
     - `"remote.helper_notice"`: An agent that delegates to a paired machine receives a completion notice from its own host (see [Endings of remote helpers](#endings-of-remote-helpers-remotehelper_notice)).
+    - `"agent.change_harness"`: The Owner can atomically update a saved agent's harness, model, reasoning effort, permission profile, and/or role with `agent.configure` (with optimistic preconditions `expected_harness`, `expected_model`, `expected_profile`), and conversation resume is isolated across harness switches (see [Saved-agent reconfiguration](#saved-agent-reconfiguration-agentchange_harness)).
+    - `"agent.role"`: Saved agents support a first-class `role` on `agent.create`, `config.get`/`config.set agent.<AGENT>.role`, and `agent.configure`, preserved across renames, reported on receipts/status/list/context, and delivered in every managed start's instructions (see [Saved-agent roles](#saved-agent-roles-agentrole)).
+    - `"errors.committed"`: Every `se.error/v1` error envelope carries `committed: "no" | "yes" | "unknown"` classifying whether a store write committed (`"yes"` only when a store commit is guaranteed, `"no"` only for pre-commit refusals, `"unknown"` for ambiguous/transport/timeout/partial failures; older hosts omit the field and clients should default it to `"unknown"`).
+    - `"init.no_config_write"`: `project.init` accepts `no_config_write: true` to register a project and initial agent without creating or modifying home `config.toml` (refused if `preset` is also set or if an unconfigured catalog harness would require adding a `[harnesses.*]` entry).
 
 ---
 
@@ -287,6 +291,7 @@ Error (`state: "error"`):
       "retry": { "kind": "never" },
       "class": "unauthorized",
       "exit": 1,
+      "committed": "no",
       "message": "`project.init` is an owner command; agent sessions can't run it",
       "remedy": {
         "text": "Use an owner terminal; unsetting SE_SESSION alone does not establish authority",
@@ -297,7 +302,7 @@ Error (`state: "error"`):
 }
 ```
 
-(`ErrorEnvelope` flattens `ErrorBody` into the envelope root, so `"code"`, `"detail"` (the typed per-code payload object), `"retry"`, and optional `"recovery"` / `"far"` appear alongside `"schema"`, `"class"`, `"exit"`, `"message"`, and `"remedy"`.)
+(`ErrorEnvelope` flattens `ErrorBody` into the envelope root, so `"code"`, `"detail"` (the typed per-code payload object), `"retry"`, and optional `"recovery"` / `"far"` appear alongside `"schema"`, `"class"`, `"exit"`, `"committed"` (`"no" | "yes" | "unknown"`), `"message"`, and `"remedy"`.)
 
 ---
 
@@ -722,6 +727,7 @@ Check for `"project.init_options"` before sending the additive `project.init` fi
   - `profile` *(optional `String`)*: sets the initial agent's permission profile alone without changing `[providers.*].profile` defaults in `config.toml` or emitting warnings for other agents. Passing both `preset` and `profile` with different values refuses with `usage-invalid-value`. Custom non-preset bypass profiles still require verified human-terminal presence.
   - `external` *(optional `bool`, default `false`)*: marks a newly created initial agent eligible for owner-approved external seat leases. Re-running `project.init` with `external: true` against an existing non-external agent refuses with guidance to run `se config set agent.<name>.external true`.
   - `no_provider_mcp` *(optional `bool`, default `false`)*: instructs the `se init` CLI to skip `claude mcp add` / `codex mcp add`.
+  - `no_config_write` *(optional `bool`, default `false`, requires `"init.no_config_write"`)*: registers the project and initial agent in the store without creating or modifying home `config.toml`. Refused when combined with `preset` or with an unconfigured catalog harness that would require adding a `[harnesses.*]` entry.
 - **`config.set` / `config.get agent.<AGENT>.external` (`agent.external_config`):**
   - Owner-only (`OwnerRequired` for any managed agent, even on its own record).
   - `config.set` accepts `"true"` or `"false"`, updates `profile.external` atomically inside `ProfileSaved` while preserving all other profile fields, revision checks, and idempotent replay.
@@ -798,5 +804,25 @@ The same check runs for `agent.create`, `agent.launch` and `delegate.start` agai
 ```
 
 `absent` means the key is not in `config.toml`. `present` with `[]` means the Owner allowed nothing on purpose. Both refuse every delegation. Setting `none` writes `allow = []`: `changed` is `true` when the key was absent or held entries, and `false` when it was already `[]`.
+
+### Saved-agent reconfiguration (`agent.change_harness`)
+
+`agent.configure` is an Owner-only write operation that atomically updates one or more saved settings on an existing agent in a single SQLite batch:
+
+- `agent` *(required)*: agent ID or registered name.
+- `harness`, `model`, `reasoning_effort`, `profile`, `role` *(all optional; at least one must be supplied)*. Passing `""` clears `model`, `reasoning_effort`, or `role`.
+- `expected_harness`, `expected_model` (`""` matches unset), `expected_profile` *(optional optimistic preconditions)*: checked against the saved profile before committing; any mismatch refuses with `code = "state-conflict"` without mutating state. Same-key idempotent retries check replay first so a lost-reply retry succeeds even after later edits: the replayed receipt returns the originally committed member(s), and for a single-member configure (profile-only or role-only) reads the untouched member from current state.
+- A combined profile + role `agent.configure` commits `profile.saved` and `principal.role_updated` in one atomic batch and emits two `agent.changed` (`change: "config"`) frames (one per event).
+- When `harness` resolves to a different `(provider, harness)`: `provider` and `harness` update, `external` stays unchanged, provider-specific settings (`model_provider`, `base_url`, `wire_api`, `context_window`) start fresh, `model` resets to the new harness's configured default when omitted, `reasoning_effort` clears when omitted, and `profile` is resolved and verified against the new harness (refusing without mutation when unsupported).
+- When `harness` is omitted or resolves to the same `(provider, harness)`: untouched `provider_settings` stay intact and only supplied fields change.
+- Selecting a custom non-preset sandbox-bypassing `profile` requires a verified human terminal outside every managed agent tree.
+- Each `session.prepared` records the active `harness`. After an agent switches `(provider, harness)`, `agent.launch` starts a fresh conversation on the new harness, and explicit `resume` against an older harness's session refuses cleanly instead of reopening it.
+
+### Saved-agent roles (`agent.role`)
+
+- `agent.create` accepts optional `role` *(single-line UTF-8, up to 512 bytes, no control/BiDi/invisible characters)*.
+- The Owner can read and update a saved agent's role via `config.get`/`config.set agent.<AGENT>.role` (`""` or `"null"` clears it) or atomically via `agent.configure`. Agent callers receive `owner-required`.
+- Role updates are recorded as `principal.role_updated`, emit `agent.changed` (`change: "config"`), and are preserved across `agent.rename`.
+- The latest saved role appears on `agent.create`, `agent.rename`, and `agent.configure` receipts, `agent.show`, `agent.list`, and `session.context`, and is included in the start instructions of every managed launch even when no `[projects.<name>].instructions_file` is configured.
 
 See [docs/OPS.md](OPS.md) for the complete operation inventory and [docs/USING.md](USING.md) for external seat workflows (`se agent add <name> --external`, `se external approve`, `se msg wait`).

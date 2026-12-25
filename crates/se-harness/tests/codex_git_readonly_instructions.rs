@@ -89,6 +89,7 @@ fn build_thread(
         mcp_bearer: Secret::new(vec![2; 32])?,
         key: IdempotencyKey::new("codex-git-note")?,
         sign_in: None,
+        agent_role: None,
         project_instructions: None,
     };
     let resolved = ResolvedProfile {
@@ -226,6 +227,7 @@ fn codex_git_write_workspace_profile_omits_git_readonly_note() -> Check {
         mcp_bearer: Secret::new(vec![2; 32])?,
         key: IdempotencyKey::new("codex-git-write")?,
         sign_in: None,
+        agent_role: None,
         project_instructions: None,
     };
     let resolved = ResolvedProfile {

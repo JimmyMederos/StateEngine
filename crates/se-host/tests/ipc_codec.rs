@@ -297,3 +297,67 @@ fn cli_selections_are_preserved_only_for_operations() -> Check {
     assert!(wire::decode_call(&serde_json::to_vec(&body)?).is_err());
     Ok(())
 }
+
+/// Protects: keyless post-send failures never claim `committed: "no"`, legacy
+/// error envelopes omitting `committed` stay `Unknown` when unpacked, and client
+/// peer-proof/cold-hello budgets give the server room to deliver its 20s refusal.
+#[test]
+fn uncertain_keyless_and_legacy_error_envelope_preserve_unknown_committed() -> Check {
+    use se_host::client::{
+        lease::{CLIENT_PEER_PROOF_TIMEOUT, COLD_HELLO_BUDGET, PEER_PROOF_TIMEOUT},
+        operation::uncertain,
+    };
+    use se_types::{ErrorCommitted, ErrorEnvelope, RenderCx, SeError};
+    use std::time::Duration;
+
+    // Keyless write (e.g. msg ack) with unreadable reply after send must not report "no".
+    let decode_err = SeError::invalid("CLI IPC", "a complete closed core family output");
+    assert_eq!(decode_err.committed(), ErrorCommitted::No);
+    let after_send = uncertain(None, decode_err);
+    assert_eq!(after_send.committed(), ErrorCommitted::Unknown);
+
+    // Already-confirmed post-commit errors stay "yes".
+    let confirmed = SeError::invalid("CLI IPC", "post-commit").with_committed(ErrorCommitted::Yes);
+    assert_eq!(uncertain(None, confirmed).committed(), ErrorCommitted::Yes);
+
+    // Legacy host IPC error reply omitting `committed` preserves Unknown end-to-end.
+    let env = ErrorEnvelope::new(
+        SeError::invalid("field", "valid").into_body(),
+        &RenderCx::default(),
+    )?;
+    let mut env_json = serde_json::to_value(&env)?;
+    env_json
+        .as_object_mut()
+        .ok_or("envelope must be an object")?
+        .remove("committed");
+    let raw_response = serde_json::json!({
+        "version": se_types::API_VERSION,
+        "generation": 1,
+        "request_id": 7,
+        "result": { "state": "error", "value": env_json }
+    });
+    let decoded = wire::decode_response(
+        &serde_json::to_vec(&raw_response)?,
+        se_types::API_VERSION,
+        se_types::Generation::new(1)?,
+        7,
+        4096,
+    )?;
+    let se_host::IpcResult::Error(decoded_env) = decoded.result else {
+        return Err("expected IpcResult::Error".into());
+    };
+    assert_eq!(decoded_env.committed, ErrorCommitted::Unknown);
+    let unpacked: SeError = decoded_env
+        .body()
+        .clone()
+        .with_committed(decoded_env.committed)
+        .into();
+    assert_eq!(unpacked.committed(), ErrorCommitted::Unknown);
+
+    // Client peer-proof headroom exceeds server 20s timeout; cold hello budget is 35s.
+    assert_eq!(PEER_PROOF_TIMEOUT, Duration::from_secs(20));
+    assert_eq!(CLIENT_PEER_PROOF_TIMEOUT, Duration::from_secs(25));
+    assert_eq!(COLD_HELLO_BUDGET, Duration::from_secs(35));
+    assert!(CLIENT_PEER_PROOF_TIMEOUT > PEER_PROOF_TIMEOUT);
+    Ok(())
+}

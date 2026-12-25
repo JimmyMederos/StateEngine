@@ -76,6 +76,18 @@ pub(super) fn decode(
             name: required(m, "name")?,
             idempotency_key: key()?,
         }),
+        "agent.configure" => AnyOp::AgentConfigure(AgentConfigure {
+            agent: required(m, "agent")?,
+            harness: text(m, "harness"),
+            model: text(m, "model"),
+            reasoning_effort: text(m, "reasoning-effort"),
+            profile: text(m, "profile"),
+            role: text(m, "role"),
+            expected_harness: text(m, "expected-harness"),
+            expected_model: text(m, "expected-model"),
+            expected_profile: text(m, "expected-profile"),
+            idempotency_key: key()?,
+        }),
         _ => return Ok(None),
     };
     Ok(Some(op))
@@ -105,6 +117,7 @@ fn create(m: &ArgMatches, idempotency_key: IdempotencyKey) -> Result<AnyOp> {
             .transpose()?,
         model: text(m, "model"),
         profile: text(m, "profile"),
+        role: text(m, "role"),
         external: flag(m, "external"),
         temporary: flag(m, "temporary"),
         idle_ttl_seconds: text(m, "idle-ttl")

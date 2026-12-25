@@ -131,6 +131,11 @@ fn entity_revision(c: &Connection, e: &NewEvent, s: &[u8]) -> StoreResult<u64> {
             principal,
             expected: want,
             ..
+        }
+        | PrincipalRoleUpdated {
+            principal,
+            expected: want,
+            ..
         } => {
             let a = actor_key(c, principal, s, false)?;
             match &e.header.scope {

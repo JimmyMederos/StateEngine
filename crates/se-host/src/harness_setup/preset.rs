@@ -78,6 +78,14 @@ pub(crate) fn normalize_init_harness(
     let Some(name) = input.harness.as_deref() else {
         return Ok(());
     };
+    if input.no_config_write.is_skip() {
+        se_core::harness_selection::check_no_config_write_harness(configuration, name)?;
+        let binding =
+            se_core::harness_selection::resolve(configuration, input.provider, Some(name))?;
+        input.provider = Some(binding.provider);
+        input.harness = binding.harness;
+        return Ok(());
+    }
     let binding = resolve_preview_harness(&mut configuration.clone(), input.provider, name)?;
     input.provider = Some(binding.provider);
     input.harness = binding.harness;
@@ -94,9 +102,15 @@ pub(crate) fn preview_preset_and_harness(
         None => return Ok(()),
     };
     let mut preview = configuration.clone();
-    apply_init_profiles(&mut preview, input.provider, input.preset)?;
+    if input.no_config_write.is_write() {
+        apply_init_profiles(&mut preview, input.provider, input.preset)?;
+    }
     let (resolved_provider, acp_harness) = if let Some(name) = input.harness.as_deref() {
-        let binding = resolve_preview_harness(&mut preview, input.provider, name)?;
+        let binding = if input.no_config_write.is_skip() {
+            se_core::harness_selection::resolve(&preview, input.provider, Some(name))?
+        } else {
+            resolve_preview_harness(&mut preview, input.provider, name)?
+        };
         (binding.provider, binding.harness)
     } else {
         (input.provider.unwrap_or(preview.launch.provider), None)
@@ -122,6 +136,13 @@ pub(crate) async fn prepare_init_configuration(
     changed: &mut Vec<String>,
 ) -> Result<ConfigFile> {
     preview_preset_and_harness(&configuration, input)?;
+    if input.no_config_write.is_skip() {
+        if let Some(name) = input.harness.as_deref() {
+            se_core::harness_selection::check_no_config_write_harness(&configuration, name)?;
+            se_core::harness_selection::resolve(&configuration, input.provider, Some(name))?;
+        }
+        return Ok(configuration);
+    }
     if let Some(name) = input.harness.as_deref() {
         if !is_selectable_builtin(name) && !configuration.harnesses.contains_key(name) {
             configuration = super::live::ensure_harness_for_owner(

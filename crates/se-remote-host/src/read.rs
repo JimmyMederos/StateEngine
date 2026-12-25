@@ -144,9 +144,9 @@ struct Identity {
 }
 fn identity(principal: ProjectionRecord, profile: Read<ProjectionRecord>) -> Result<Identity> {
     let name = match principal.current.body {
-        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
-            name
-        }
+        EventBody::PrincipalRegistered { name, .. }
+        | EventBody::PrincipalRenamed { name, .. }
+        | EventBody::PrincipalRoleUpdated { name, .. } => name,
         _ => {
             return Err(scope::unreadable(
                 "remote metadata",

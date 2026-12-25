@@ -279,6 +279,7 @@ fn make_request(cwd: &Path, seed: u8) -> Check<HarnessRequest> {
         mcp_bearer: Secret::new(b"sels-synthetic-review-bearer".to_vec())?,
         key: IdempotencyKey::new(format!("review-key-{seed}"))?,
         sign_in: None,
+        agent_role: None,
         project_instructions: None,
     })
 }

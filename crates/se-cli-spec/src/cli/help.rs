@@ -116,6 +116,9 @@ pub(super) fn command(name: &str) -> Option<&'static str> {
             "Create an agent without launching it. Owners create permanent seats. Agent callers create temporary children subject to the delegation TTL"
         }
         "agent.rename" => "Rename a saved agent's display name",
+        "agent.configure" => {
+            "Atomically update a saved agent's harness, model, reasoning effort, profile, and/or role"
+        }
         "continuity.resume" => {
             "Read the current session's saved context; owners use --preview AGENT"
         }

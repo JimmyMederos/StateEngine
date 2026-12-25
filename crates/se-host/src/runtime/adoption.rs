@@ -169,6 +169,7 @@ impl HostedRouter {
                         provider: Some(kind.policy()),
                         model: None,
                         profile: None,
+                        role: None,
                         idempotency_key: format!("observe-agent-{selected}").parse()?,
                         external: false,
                         temporary: false,

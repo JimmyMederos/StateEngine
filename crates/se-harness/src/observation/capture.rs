@@ -4,79 +4,70 @@ use sha2::{Digest, Sha256};
 
 pub(super) fn observe(plan: &mut AgentObservationPlan, deadline: Instant) -> Result<()> {
     if plan.row.provider == se_types::Provider::Grapt {
-        // This provider's canonical source is authenticated HTTP, not a file.
-        // Current service facts are joined by the owning runtime separately.
-        plan.row.resume.ready = false;
-        plan.row.resume.mode = "compatible-service-required".into();
-        let mut reason = se_core::ops::AgentCommand::GRAPT_RESUME_UNAVAILABLE.to_owned();
-        if let Read::Unreadable {
-            reason: failure, ..
-        } = &plan.capture
-        {
-            reason.push_str(&format!(" Capture is unverified: {failure}"));
-        }
-        plan.row.resume.reason = Some(reason);
-        plan.row.resume.command = None;
-        plan.row.resume.argv = None;
-        plan.row.conversation.state = "retained".into();
+        observe_grapt(plan);
         return Ok(());
     }
     let target = plan
         .identity
-        .as_ref()
+        .clone()
         .ok_or_else(|| invalid("a launched session target"))?;
+    let session_provider = plan.recorded_provider.unwrap_or(plan.row.provider);
     let running = matches!(plan.row.session.state.as_str(), "running" | "stopping");
-    plan.row.resume.mode = if running { "running" } else { "resume" }.into();
+    let stopped = plan.row.session.state == "stopped"
+        && matches!(
+            plan.row.session.recorded_state.as_deref(),
+            Some("ended" | "revoked")
+        )
+        && matches!(&plan.row.session.process_state, Read::Present { value } if value == "exited");
+    plan.row.resume.mode = if running {
+        "running"
+    } else if plan.resume_harness == ResumeHarness::Changed {
+        "new"
+    } else {
+        "resume"
+    }
+    .into();
     plan.row.resume.command = None;
     plan.row.resume.argv = None;
-    let verified: std::result::Result<(), String> = match &plan.capture {
-        Read::Present { value } if plan.row.provider == se_types::Provider::Acp => {
-            verify_acp(plan, value).map_err(|e| e.to_string())
+    let verified: std::result::Result<(), String> = if session_provider == se_types::Provider::Grapt
+    {
+        plan.row.conversation.state = "retained".into();
+        Ok(())
+    } else {
+        match &plan.capture {
+            Read::Present { value } if session_provider == se_types::Provider::Acp => {
+                verify_acp(plan, value).map_err(|e| e.to_string())
+            }
+            Read::Present { value } => verify(value, deadline).map_err(|e| e.to_string()),
+            Read::Absent { .. } if plan.row.conversation.id.is_none() => {
+                plan.row.conversation.state = "none".into();
+                if plan.resume_harness == ResumeHarness::Changed {
+                    apply_harness_changed_advice(plan, &target, running, stopped);
+                } else {
+                    plan.row.resume.ready = false;
+                    plan.row.resume.mode = if running { "running" } else { "new" }.into();
+                    plan.row.resume.reason =
+                        Some("No provider conversation has been recorded for this agent.".into());
+                }
+                return Ok(());
+            }
+            Read::Absent { .. } => Err(
+                "No capture source has been recorded for this session; its conversation cannot be verified for resume."
+                    .into(),
+            ),
+            Read::Unknown { what } => Err(what.clone()),
+            Read::Unreadable { reason, .. } => Err(reason.clone()),
         }
-        Read::Present { value } => verify(value, deadline).map_err(|e| e.to_string()),
-        Read::Absent { .. } if plan.row.conversation.id.is_none() => {
-            plan.row.conversation.state = "none".into();
-            plan.row.resume.ready = false;
-            plan.row.resume.mode = if running { "running" } else { "new" }.into();
-            plan.row.resume.reason =
-                Some("No provider conversation has been recorded for this agent.".into());
-            return Ok(());
-        }
-        Read::Absent { .. } => Err(
-            "No capture source has been recorded for this session; its conversation cannot be verified for resume."
-                .into(),
-        ),
-        Read::Unknown { what } => Err(what.clone()),
-        Read::Unreadable { reason, .. } => Err(reason.clone()),
     };
     match verified {
         Ok(()) => {
-            plan.row.conversation.state = "saved".into();
-            let stopped = plan.row.session.state == "stopped"
-                && matches!(
-                    plan.row.session.recorded_state.as_deref(),
-                    Some("ended" | "revoked")
-                )
-                && matches!(&plan.row.session.process_state, Read::Present { value } if value == "exited");
-            plan.row.resume.ready = stopped;
-            plan.row.resume.reason = if stopped {
-                None
-            } else if plan.row.session.state == "stopped" {
-                Some("The exact provider process exited; session or native-scope cleanup is still pending. Reconcile before resuming the saved conversation.".into())
-            } else if let Read::Unreadable { reason, .. } = &plan.row.session.liveness {
-                Some(reason.clone())
+            if session_provider != se_types::Provider::Grapt {
+                plan.row.conversation.state = "saved".into();
+            }
+            if plan.resume_harness == ResumeHarness::Changed {
+                apply_harness_changed_advice(plan, &target, running, stopped);
             } else {
-                Some(if plan.row.provider==se_types::Provider::Acp { "The canonical protocol prefix is retained; stop or reconcile the existing scope before loading and verifying its saved conversation." } else { "The captured conversation prefix is verified; stop or reconcile the existing scope before resuming its saved conversation." }.into())
-            };
-            if stopped {
-                let command = se_core::ops::AgentCommand::launch(
-                    &target.agent,
-                    None,
-                    Some(&target.project),
-                    false,
-                );
-                plan.row.resume.command = Some(command.command);
-                plan.row.resume.argv = Some(command.argv);
+                apply_verified_resume(plan, &target, session_provider, stopped);
             }
         }
         Err(reason) => {
@@ -88,14 +79,103 @@ pub(super) fn observe(plan: &mut AgentObservationPlan, deadline: Instant) -> Res
                 ));
             }
             plan.row.conversation.state = "unverifiable".into();
-            plan.row.resume.ready = false;
-            plan.row.resume.reason = Some(reason);
-            plan.row.resume.command = None;
-            plan.row.resume.argv = None;
+            if plan.resume_harness == ResumeHarness::Changed {
+                apply_harness_changed_advice(plan, &target, running, stopped);
+            } else {
+                plan.row.resume.ready = false;
+                plan.row.resume.reason = Some(reason);
+                plan.row.resume.command = None;
+                plan.row.resume.argv = None;
+            }
         }
     }
     Ok(())
 }
+fn observe_grapt(plan: &mut AgentObservationPlan) {
+    // This provider's canonical source is authenticated HTTP, not a file.
+    // Current service facts are joined by the owning runtime separately.
+    plan.row.resume.ready = false;
+    plan.row.resume.mode = "compatible-service-required".into();
+    let mut reason = se_core::ops::AgentCommand::GRAPT_RESUME_UNAVAILABLE.to_owned();
+    if let Read::Unreadable {
+        reason: failure, ..
+    } = &plan.capture
+    {
+        reason.push_str(&format!(" Capture is unverified: {failure}"));
+    }
+    plan.row.resume.reason = Some(reason);
+    plan.row.resume.command = None;
+    plan.row.resume.argv = None;
+    plan.row.conversation.state = "retained".into();
+}
+
+fn apply_verified_resume(
+    plan: &mut AgentObservationPlan,
+    target: &SessionIdentity,
+    session_provider: se_types::Provider,
+    stopped: bool,
+) {
+    plan.row.resume.ready = stopped;
+    plan.row.resume.reason = if stopped {
+        None
+    } else if plan.row.session.state == "stopped" {
+        Some("The exact provider process exited; session or native-scope cleanup is still pending. Reconcile before resuming the saved conversation.".into())
+    } else if let Read::Unreadable { reason, .. } = &plan.row.session.liveness {
+        Some(reason.clone())
+    } else {
+        Some(
+            if session_provider == se_types::Provider::Acp {
+                "The canonical protocol prefix is retained; stop or reconcile the existing scope before loading and verifying its saved conversation."
+            } else {
+                "The captured conversation prefix is verified; stop or reconcile the existing scope before resuming its saved conversation."
+            }
+            .into(),
+        )
+    };
+    if stopped {
+        let command =
+            se_core::ops::AgentCommand::launch(&target.agent, None, Some(&target.project), false);
+        plan.row.resume.command = Some(command.command);
+        plan.row.resume.argv = Some(command.argv);
+    }
+}
+
+fn apply_harness_changed_advice(
+    plan: &mut AgentObservationPlan,
+    target: &SessionIdentity,
+    running: bool,
+    stopped: bool,
+) {
+    plan.row.resume.ready = false;
+    if running {
+        plan.row.resume.mode = "running".into();
+        plan.row.resume.reason = Some(
+            "The agent's harness changed while this session is still running; stop it, then launch without --resume to start a fresh conversation."
+                .into(),
+        );
+        plan.row.resume.command = None;
+        plan.row.resume.argv = None;
+    } else if stopped {
+        plan.row.resume.mode = "new".into();
+        plan.row.resume.reason = Some(se_core::ops::HARNESS_CHANGED_REASON.into());
+        let command =
+            se_core::ops::AgentCommand::launch(&target.agent, None, Some(&target.project), true);
+        plan.row.resume.command = Some(command.command);
+        plan.row.resume.argv = Some(command.argv);
+    } else {
+        plan.row.resume.mode = "new".into();
+        plan.row.resume.reason = Some(if plan.row.session.state == "stopped" {
+            "The exact provider process exited; session or native-scope cleanup is still pending. Reconcile, then launch without --resume on the new harness.".into()
+        } else if let Read::Unreadable { reason, .. } = &plan.row.session.liveness {
+            reason.clone()
+        } else {
+            "The agent's harness changed; stop or reconcile the existing scope, then launch without --resume to start a fresh conversation.".into()
+        });
+        plan.row.resume.command = None;
+        plan.row.resume.argv = None;
+    }
+}
+
 fn verify(evidence: &SourceEvidence, deadline: Instant) -> Result<()> {
     const MAX_RANGE: u64 = 4 * 1024 * 1024;
     if evidence.length == 0 || evidence.length > MAX_RANGE {

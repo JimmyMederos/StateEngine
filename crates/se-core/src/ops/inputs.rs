@@ -20,6 +20,35 @@ pub fn bounded(field: &str, value: &str, maximum: usize, allow_empty: bool) -> R
     }
     Ok(())
 }
+
+/// Maximum UTF-8 byte length for a saved agent role.
+pub const MAX_ROLE_BYTES: usize = 512;
+
+/// Validate a saved agent role: single-line bounded UTF-8 text without control,
+/// BiDi, or invisible characters. Leading/trailing spaces are trimmed before
+/// checking emptiness.
+pub fn role(field: &str, value: &str, allow_empty: bool) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        if allow_empty {
+            return Ok(());
+        }
+        return Err(SeError::invalid(
+            field,
+            "non-empty single-line role text (at most 512 bytes)",
+        ));
+    }
+    if trimmed.len() > MAX_ROLE_BYTES {
+        return Err(SeError::too_large(field, MAX_ROLE_BYTES, trimmed.len()));
+    }
+    if trimmed.contains('\0') || se_types::terminal::line(trimmed) != trimmed {
+        return Err(SeError::invalid(
+            field,
+            "single-line UTF-8 text without control, BiDi, or invisible characters",
+        ));
+    }
+    Ok(())
+}
 pub fn name(field: &str, value: &str) -> Result<()> {
     bounded(field, value, 64, false)?;
     if !value
@@ -97,6 +126,9 @@ pub struct ProjectInit {
     /// Skip configuring provider MCP settings (`claude mcp add` / `codex mcp add`).
     #[serde(default, skip_serializing_if = "ProviderMcpSetup::is_configure")]
     pub no_provider_mcp: ProviderMcpSetup,
+    /// Register the project and initial agent without creating or modifying home `config.toml`.
+    #[serde(default, skip_serializing_if = "HomeConfigWrite::is_write")]
+    pub no_config_write: HomeConfigWrite,
     #[serde(default)]
     pub launch: bool,
     #[serde(default)]
@@ -131,6 +163,42 @@ impl<'de> Deserialize<'de> for ProviderMcpSetup {
 impl JsonSchema for ProviderMcpSetup {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "ProviderMcpSetup".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": "boolean"})
+    }
+}
+/// Whether `se init` may create/update home `config.toml` or leaves it untouched.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HomeConfigWrite {
+    #[default]
+    Write,
+    Skip,
+}
+impl HomeConfigWrite {
+    pub fn from_skip(skip: bool) -> Self {
+        if skip { Self::Skip } else { Self::Write }
+    }
+    pub fn is_write(&self) -> bool {
+        matches!(self, Self::Write)
+    }
+    pub fn is_skip(&self) -> bool {
+        matches!(self, Self::Skip)
+    }
+}
+impl Serialize for HomeConfigWrite {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_bool(self.is_skip())
+    }
+}
+impl<'de> Deserialize<'de> for HomeConfigWrite {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        bool::deserialize(d).map(Self::from_skip)
+    }
+}
+impl JsonSchema for HomeConfigWrite {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "HomeConfigWrite".into()
     }
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({"type": "boolean"})
@@ -372,6 +440,13 @@ impl Validate for ProjectInit {
         name("agent", &self.agent)?;
         if let Some(model) = &self.model {
             bounded("model", model, 128, false)?;
+        }
+        if self.no_config_write.is_skip() && self.preset.is_some() {
+            return Err(SeError::new(se_types::Detail::UsageConflictingFlags(
+                se_types::details::UsageConflictingFlags {
+                    flags: vec!["--no-config-write".into(), "--preset".into()],
+                },
+            )));
         }
         if let Some(profile) = &self.profile {
             bounded("profile", profile, 64, false)?;

@@ -86,6 +86,24 @@ pub fn seat_project(
     })
 }
 
+/// A launched seat's saved role, read locally on the seat's own pin for MCP
+/// `initialize` even when the project has no configured instructions file.
+pub fn seat_role(home: &std::path::Path, secret: &se_types::Secret) -> Result<Option<String>> {
+    seat_read(home, secret, |phase, seat, _| {
+        let se_store::Actor::Agent(agent) = seat.actor.clone() else {
+            return super::execute::finish_read(
+                Ok(None),
+                phase.close().map_err(|e| store_error(&e)),
+            );
+        };
+        let mut read = phase
+            .into_snapshot(se_core::admission::read_scope(&seat))
+            .map_err(|e| store_error(&e))?;
+        let role = se_core::ops::agent::read_agent_role(&mut read, agent);
+        super::execute::finish_read(role, read.close().map_err(|e| store_error(&e)))
+    })
+}
+
 /// A launched seat's instructions source, resolved like [`seat_project`] on
 /// the seat's own pin, with the protected Owner's registry visibility.
 pub fn seat_instructions(

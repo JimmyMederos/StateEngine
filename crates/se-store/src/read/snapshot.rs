@@ -176,7 +176,7 @@ impl Snapshot for SqliteSnapshot {
     fn profile(&mut self, agent: AgentId) -> StoreResult<Read<ProjectionRecord>> {
         let p = self.project_bytes()?;
         let a = self.agent_bytes(&agent)?;
-        self.head("profiles", "project_id=? AND agent_id=?", &[&p, &a], None)
+        self.profile_head(&p, &a, &agent, &|seq| self.record(seq))
     }
     fn grant(&mut self, principal: Actor, grant: GrantKey) -> StoreResult<Read<ProjectionRecord>> {
         self.require_local_port()?;

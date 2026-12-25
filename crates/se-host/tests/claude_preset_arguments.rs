@@ -69,6 +69,7 @@ fn request(
         mcp_bearer: Secret::new(vec![2; 32])?,
         key: IdempotencyKey::new("preset-arguments")?,
         sign_in: None,
+        agent_role: None,
         project_instructions: None,
     })
 }

@@ -254,9 +254,12 @@ async fn connection(
     stream: crate::AcceptedIpcStream,
     mut shutdown: watch::Receiver<Option<Deadline>>,
 ) -> Result<ConnectionEnd> {
+    router.check_open()?;
+    let Some(pending) = until_shutdown(stream.handshake(), &mut shutdown).await? else {
+        return Ok(ConnectionEnd::Cancelled);
+    };
     let hello = options(HELLO_TIMEOUT)?;
-    let Some(peer) =
-        until_shutdown(router.authenticate_stream(stream, &hello), &mut shutdown).await?
+    let Some(peer) = until_shutdown(router.authenticate(pending, &hello), &mut shutdown).await?
     else {
         return Ok(ConnectionEnd::Cancelled);
     };

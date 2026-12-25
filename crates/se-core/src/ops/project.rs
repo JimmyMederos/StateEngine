@@ -417,16 +417,7 @@ pub fn find_saved_agent<R: Snapshot>(
             .principals(setup_read_budget(after)?)
             .map_err(|e| crate::store_error::store_error(&e))?;
         for record in page.items() {
-            if let EventBody::PrincipalRegistered {
-                principal: Actor::Agent(agent),
-                name,
-                ..
-            }
-            | EventBody::PrincipalRenamed {
-                principal: Actor::Agent(agent),
-                name,
-                ..
-            } = &record.current.body
+            if let Some((agent, name)) = super::agent::principal_agent_name(&record.current.body)
                 && name == agent_name
                 && found.replace(agent.clone()).is_some()
             {
@@ -654,6 +645,7 @@ pub fn initial_agent_op(input: &super::ProjectInit) -> Result<super::AnyOp> {
         provider: input.provider,
         model: input.model.clone(),
         profile: input.requested_profile().map(str::to_owned),
+        role: None,
         idempotency_key: phase_key(&input.idempotency_key, "agent")?,
         external: input.external,
         temporary: false,

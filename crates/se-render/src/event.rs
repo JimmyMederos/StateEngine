@@ -157,6 +157,7 @@ fn title(kind: &str) -> &str {
         "working_state.set" => "Working notes saved",
         "principal.registered" => "Identity registered",
         "principal.renamed" => "Identity renamed",
+        "principal.role_updated" => "Identity role updated",
         "agent.retired" => "Temporary agent retired",
         "profile.saved" => "Agent settings saved",
         "grant.recorded" => "Agent creation permission changed",
@@ -266,7 +267,9 @@ fn summary_fields(kind: &str) -> &'static [(&'static str, &'static str)] {
             ("Text", "/body/text"),
         ],
         "working_state.set" => &[("Agent", "/agent/name"), ("Text", "/body/text")],
-        "principal.registered" | "principal.renamed" => &[("Name", "/name"), ("Role", "/role")],
+        "principal.registered" | "principal.renamed" | "principal.role_updated" => {
+            &[("Name", "/name"), ("Role", "/role")]
+        }
         "agent.retired" => &[
             ("Agent", "/agent/name"),
             ("Reason", "/reason"),

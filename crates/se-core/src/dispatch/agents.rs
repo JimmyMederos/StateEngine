@@ -184,3 +184,22 @@ pub(super) fn plan_agent_rename<R: Snapshot>(
         then: crate::ports::Then::AgentRename(then),
     })
 }
+
+pub(super) fn plan_agent_configure<R: Snapshot>(
+    kernel: &Kernel,
+    input: crate::ops::AgentConfigure,
+    terminal: &crate::admission::HumanTerminal,
+    cx: &mut Cx<'_, R>,
+) -> Result<PlanStep> {
+    let configuration = kernel.configuration.as_ref().ok_or_else(|| {
+        SeError::new(se_types::Detail::Internal(se_types::details::Internal {
+            report_id: "agent-configuration-not-bound".into(),
+            location: "Kernel::with_configuration".into(),
+        }))
+    })?;
+    let (batch, then) = crate::ops::agent::configure(kernel, input, configuration, terminal, cx)?;
+    Ok(OpStep::Commit {
+        batch,
+        then: crate::ports::Then::AgentConfigure(then),
+    })
+}

@@ -333,3 +333,33 @@ fn concurrent_initializers_converge_on_one_permanent_winner() -> Check {
     exact_inventory(&home)?;
     Ok(())
 }
+
+#[test]
+fn exclusive_status_lock_refuses_when_absent_or_shared_locked() -> Check {
+    let home = Home::new()?;
+    let files = files::Files::create_or_adopt_empty(&home.0)?;
+    let lock_path = home.0.join("runtime.lock");
+    assert!(files::DirectLease::try_exclusive_lock_if_present(&files, &lock_path).is_none());
+    assert!(!lock_path.exists(), "must never create runtime.lock");
+
+    let setup = files::setup_lock(&files)?.ok_or("initial setup lock")?;
+    drop(setup);
+    assert!(lock_path.exists());
+
+    let held = files::DirectLease::try_exclusive_lock_if_present(&files, &lock_path);
+    assert!(held.is_some());
+    drop(held);
+
+    let shared = fs::File::open(&lock_path)?;
+    shared.try_lock_shared()?;
+    assert!(
+        files::DirectLease::try_exclusive_lock_if_present(&files, &lock_path).is_none(),
+        "held shared direct-writer lock must block exclusive immutable status lock"
+    );
+    drop(shared);
+    assert!(
+        files::DirectLease::try_exclusive_lock_if_present(&files, &lock_path).is_some(),
+        "exclusive immutable status lock must succeed once shared lock drops"
+    );
+    Ok(())
+}

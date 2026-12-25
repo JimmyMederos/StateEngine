@@ -288,6 +288,7 @@ pub(super) fn prepare_session(
                     session: session.clone(),
                     agent: f.a.clone(),
                     provider: Provider::Claude,
+                    harness: se_store::SessionHarness::Recorded(None),
                     surface: None,
                     native_ref: conversation.as_str().into(),
                     consent: Consent::Capture,

@@ -23,9 +23,16 @@ use std::time::Duration;
 #[path = "init/repository.rs"]
 mod repository;
 
-fn mcp_setup_error(mut error: SeError) -> SeError {
+fn mcp_setup_error(mut error: SeError, committed: bool) -> SeError {
+    if committed {
+        error.body = error.body.with_committed(se_types::ErrorCommitted::Yes);
+    }
     error.body = error.body.with_remedy(se_types::Remedy {
-        text: "Project registration was saved. Resolve the reported MCP configuration issue, then retry se init.".into(),
+        text: if committed {
+            "Project registration was saved. Resolve the reported MCP configuration issue, then retry se init.".into()
+        } else {
+            "Resolve the reported MCP configuration issue, then retry se init.".into()
+        },
         command: None,
     });
     error
@@ -140,6 +147,9 @@ fn preset_profile(
     input: &ProjectInit,
     fresh_home: bool,
 ) -> Result<()> {
+    if input.no_config_write.is_skip() {
+        return Ok(());
+    }
     if let Some(preset) = input.preset {
         project::ensure_preset_profile(configuration, input.provider, preset)?;
     } else {
@@ -304,6 +314,7 @@ fn configure_provider_mcp(
     repository: &repository::Repository,
     configuration: &ConfigFile,
     value: &mut AnyOutput,
+    committed: bool,
 ) -> Result<()> {
     let AnyOutput::ProjectInit(output) = value else {
         return Err(SeError::invalid(
@@ -316,7 +327,7 @@ fn configure_provider_mcp(
     let provider = output.value.agent.provider;
     output.value.changed.extend(
         se_host::provider_mcp::configure(&repository.path, configuration, provider, alternate_home)
-            .map_err(mcp_setup_error)?,
+            .map_err(|error| mcp_setup_error(error, committed))?,
     );
     Ok(())
 }
@@ -354,6 +365,24 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
         Some(observed.native_observation()),
         &options,
     )?;
+    let live_committed = matches!(
+        &value,
+        AnyOutput::ProjectInit(output)
+            if !matches!(output.value.outcome, InitOutcome::AlreadyPresent)
+                || matches!(output.value.agent.outcome, IdentityOutcome::Created)
+                || output.value.changed.iter().any(|entry| {
+                    entry == "registered the project owner"
+                        || (entry.starts_with("updated ")
+                            && entry.contains(" permission profile to "))
+                })
+    );
+    let mark_committed = |e: SeError| {
+        if live_committed {
+            e.with_committed(se_types::ErrorCommitted::Yes)
+        } else {
+            e
+        }
+    };
     if let AnyOutput::ProjectInit(output) = &mut value {
         let created = !matches!(output.value.outcome, InitOutcome::AlreadyPresent);
         if created && (repository.nonempty || repository.git.is_some()) {
@@ -378,27 +407,43 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
             &output.value.project.id,
             true,
         )
-        .ok_or_else(|| scope::unreadable("first launch command", AgentCommand::HOME_UNAVAILABLE))?;
+        .ok_or_else(|| {
+            mark_committed(scope::unreadable(
+                "first launch command",
+                AgentCommand::HOME_UNAVAILABLE,
+            ))
+        })?;
         output.value.next = super::command_hint::next(command, "Launch your first agent");
     }
     if let Some(plan) = adoption {
-        super::adoption::install(cx, &repository.path, plan, &mut value)?;
+        super::adoption::install(cx, &repository.path, plan, &mut value).map_err(mark_committed)?;
     }
     if no_provider_mcp.is_configure() {
-        configure_provider_mcp(cx, repository, configuration, &mut value)?;
+        configure_provider_mcp(cx, repository, configuration, &mut value, live_committed)?;
     }
     Ok(value)
 }
 pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
+    use se_core::ops::inputs::Validate;
+    input.validate()?;
     // Fresh home initialization defaults to the `full` preset unless the owner
-    // explicitly picks a stricter level (`--preset default|locked`). Re-init on
-    // an existing home preserves its configured preset unless `--preset` is passed.
-    let fresh_home = matches!(cx.config.origin, crate::config::Origin::BuiltIn)
-        && matches!(
-            setup::inspect_for_init(&cx.home, receipt::timestamp(execute::now_us()?)?, false),
-            Ok(setup::Setup::Absent(_))
-        );
-    if input.preset.is_none() && input.profile.is_none() && fresh_home {
+    // explicitly picks a stricter level (`--preset default|locked`) or skips
+    // config writes (`--no-config-write`). Re-init on an existing home
+    // preserves its configured preset unless `--preset` is passed.
+    let store_absent = matches!(
+        setup::inspect_for_init(&cx.home, receipt::timestamp(execute::now_us()?)?, false),
+        Ok(setup::Setup::Absent(_))
+    );
+    #[cfg(windows)]
+    if store_absent {
+        se_config::check_windows_home_path_length(&cx.home)?;
+    }
+    let fresh_home = matches!(cx.config.origin, crate::config::Origin::BuiltIn) && store_absent;
+    if input.no_config_write.is_write()
+        && input.preset.is_none()
+        && input.profile.is_none()
+        && fresh_home
+    {
         input.preset = Some(se_config::config_policy::Preset::Full);
     }
     let (configuration, repository, adoption) = prepare_input(cx, &mut input, fresh_home)?;
@@ -452,15 +497,23 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
     });
     let closed = store.close().map_err(|e| store_error(&e));
     match result {
-        Ok(mut value) => {
-            closed?;
+        Ok((mut value, committed)) => {
+            let mark_committed = |e: SeError| {
+                if committed {
+                    e.with_committed(se_types::ErrorCommitted::Yes)
+                } else {
+                    e
+                }
+            };
+            closed.map_err(mark_committed)?;
             if let Some(plan) = adoption {
-                super::adoption::install(cx, &repository.path, plan, &mut value)?;
+                super::adoption::install(cx, &repository.path, plan, &mut value)
+                    .map_err(mark_committed)?;
             }
             // Harness health checks may start the host; release setup custody first.
             drop(lease);
             if input.no_provider_mcp.is_configure() {
-                configure_provider_mcp(cx, &repository, &configuration, &mut value)?;
+                configure_provider_mcp(cx, &repository, &configuration, &mut value, committed)?;
             }
             trigger_background_atlas_index(cx, &repository, &configuration, &value);
             Ok(value)

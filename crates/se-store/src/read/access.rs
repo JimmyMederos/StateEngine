@@ -198,7 +198,9 @@ impl SqliteSnapshot {
         if event.header.scope != self.scope.admission.scope
             || !matches!(
                 event.body,
-                EventBody::PrincipalRegistered { .. } | EventBody::PrincipalRenamed { .. }
+                EventBody::PrincipalRegistered { .. }
+                    | EventBody::PrincipalRenamed { .. }
+                    | EventBody::PrincipalRoleUpdated { .. }
             )
         {
             return Err(fail(
@@ -300,6 +302,61 @@ impl SqliteSnapshot {
             } else {
                 self.record(seq)
             }
+        })
+    }
+    /// One current profile head plus its original `profile.saved` event when
+    /// updated past revision 1, so legacy session checks can compare against
+    /// the agent's initial harness without a schema change.
+    pub(super) fn profile_head(
+        &self,
+        p: &[u8],
+        a: &[u8],
+        agent: &AgentId,
+        load: &dyn Fn(i64) -> StoreResult<StoredEvent>,
+    ) -> StoreResult<Read<ProjectionRecord>> {
+        let row: Option<(u64, i64)> = self
+            .db
+            .query_row(
+                "SELECT revision,last_seq FROM profiles WHERE project_id=? AND agent_id=?",
+                rusqlite::params![p, a],
+                |r| {
+                    Ok((
+                        crate::sql_value::value(r, 0)?,
+                        crate::sql_value::value(r, 1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| self.read_sql(error))?;
+        let Some((revision, seq)) = row else {
+            return Ok(self.absent("profiles"));
+        };
+        let original = if revision > 1 {
+            let first = self
+                .db
+                .query_row(
+                    "SELECT e.seq FROM events e INDEXED BY events_scope_seq JOIN aux_data a ON a.event_seq=e.seq WHERE e.project_id=?1 AND e.seq>=COALESCE((SELECT first_seq FROM principals WHERE project_id=?1 AND principal_id=?3),0) AND e.seq<?4 AND e.kind='profile.saved' AND e.entity_revision=1 AND json_extract(a.facts,'$.agent')=?2 ORDER BY e.seq ASC LIMIT 1",
+                    rusqlite::params![p, agent.as_str(), a, seq],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|error| self.read_sql(error))?;
+            let Some(first_seq) = first else {
+                return Err(fail(
+                    StoreErrorCode::Unreadable,
+                    "edited agent profile is missing its initial profile.saved event",
+                ));
+            };
+            Some(Box::new(load(first_seq)?))
+        } else {
+            None
+        };
+        Ok(Read::Present {
+            value: ProjectionRecord {
+                revision: codec::revision(revision)?,
+                current: load(seq)?,
+                original,
+            },
         })
     }
     /// One current head plus its original event, each loaded by `load`, which

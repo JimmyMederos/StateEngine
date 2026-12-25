@@ -139,18 +139,26 @@ fn prepare<S: Snapshot>(
             .to_owned(),
         ),
     };
-    if !matches!(&first.body, EventBody::SessionPrepared {session:found, agent, ..}
-        if found == &session && agent == &row.id && row.conversation.id == reference)
-    {
+    let EventBody::SessionPrepared {
+        session: found,
+        agent,
+        provider: recorded_provider,
+        ..
+    } = &first.body
+    else {
+        return Err(invalid("the original session/agent/conversation binding"));
+    };
+    if found != &session || agent != &row.id || row.conversation.id != reference {
         return Err(invalid("the original session/agent/conversation binding"));
     }
+    let session_provider = se_types::Provider::from(*recorded_provider);
     let (process, control_failure, recorded_exit) =
         resolve_session_process(row, &session, &head, read)?;
     let capture = capture_evidence(
         project,
         &session,
         &row.id,
-        row.provider,
+        session_provider,
         row.conversation.id.as_deref(),
         read,
     )
@@ -159,6 +167,7 @@ fn prepare<S: Snapshot>(
         control_failure,
         setup_expired: se_core::ops::agent_launch::expired_attended_setup(&head),
         setup_retryable: se_core::ops::agent_launch::retryable_attended_setup(&head),
+        recorded_provider: Some(session_provider),
         ..AgentObservationPlan::new(
             project.clone(),
             row.clone(),

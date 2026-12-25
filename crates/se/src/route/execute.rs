@@ -136,6 +136,54 @@ pub(super) struct RouteContext<'a> {
     pub(super) observation_deadline: std::time::Instant,
 }
 
+type OpenedStore = (
+    Files,
+    se_store::SqliteReader,
+    se_store::ReadPhase,
+    Option<std::fs::File>,
+);
+
+fn open_store_for_op(
+    cx: &Bootstrap,
+    op: &AnyOp,
+    allow_immutable: bool,
+) -> Result<ControlFlow<AnyOutput, OpenedStore>> {
+    let timestamp = se_core::ops::receipt::timestamp(now_us()?)?;
+    if matches!(op, AnyOp::ProjectStatus(_)) {
+        if allow_immutable {
+            return match setup::inspect_status_short(&cx.home, timestamp)? {
+                setup::Setup::Absent(output) => Ok(ControlFlow::Break((*output).into())),
+                setup::Setup::Present((files, (reader, phase, lock))) => {
+                    Ok(ControlFlow::Continue((files, reader, phase, lock)))
+                }
+            };
+        }
+        return match setup::inspect_short(&cx.home, timestamp)? {
+            setup::Setup::Absent(output) => Ok(ControlFlow::Break((*output).into())),
+            setup::Setup::Present((files, (reader, phase))) => {
+                Ok(ControlFlow::Continue((files, reader, phase, None)))
+            }
+        };
+    }
+    match setup::inspect_short(&cx.home, timestamp)? {
+        setup::Setup::Absent(_)
+            if matches!(op, AnyOp::DoctorInspect(_) | AnyOp::DoctorRepair(_)) =>
+        {
+            super::doctor::uninitialized(cx, op).map(ControlFlow::Break)
+        }
+        setup::Setup::Absent(_) => {
+            #[cfg(windows)]
+            if matches!(op, AnyOp::RuntimeUp(_)) {
+                se_config::check_windows_home_path_length(&cx.home)?;
+            }
+            Err(setup::required(cx))
+        }
+        setup::Setup::Present((files, (reader, phase))) => {
+            Ok(ControlFlow::Continue((files, reader, phase, None)))
+        }
+    }
+}
+
 fn dispatch_with_cold_recovery(
     cx: &Bootstrap,
     op: AnyOp,
@@ -147,21 +195,38 @@ fn dispatch_with_cold_recovery(
         ControlFlow::Break(output) => return Ok(output),
         ControlFlow::Continue(op) => op,
     };
-    let (files, (reader, mut phase)) =
-        match setup::inspect_short(&cx.home, se_core::ops::receipt::timestamp(now_us()?)?)? {
-            setup::Setup::Absent(output) if matches!(op, AnyOp::ProjectStatus(_)) => {
-                return Ok((*output).into());
-            }
-            setup::Setup::Absent(_)
-                if matches!(op, AnyOp::DoctorInspect(_) | AnyOp::DoctorRepair(_)) =>
-            {
-                return super::doctor::uninitialized(cx, &op);
-            }
-            setup::Setup::Absent(_) => {
-                return Err(setup::required(cx));
-            }
-            setup::Setup::Present(reader) => reader,
+    let mut allow_immutable = true;
+    loop {
+        let opened = match open_store_for_op(cx, &op, allow_immutable)? {
+            ControlFlow::Break(output) => return Ok(output),
+            ControlFlow::Continue(opened) => opened,
         };
+        match dispatch_opened(
+            cx,
+            op,
+            opened,
+            observation_deadline,
+            recover_cold,
+            diagnostic,
+        )? {
+            ControlFlow::Break(output) => return Ok(output),
+            ControlFlow::Continue(retry_op) => {
+                op = retry_op;
+                allow_immutable = false;
+            }
+        }
+    }
+}
+
+fn dispatch_opened(
+    cx: &Bootstrap,
+    mut op: AnyOp,
+    opened: OpenedStore,
+    observation_deadline: std::time::Instant,
+    recover_cold: bool,
+    diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<ControlFlow<AnyOutput, AnyOp>> {
+    let (files, reader, mut phase, stopped_lock) = opened;
     // The host verifier admits a prepared launch's first fixed hook after C3.
     // End this finite read pin before stdin or forwarding; ordinary operations
     // still require active-session admission below.
@@ -169,7 +234,7 @@ fn dispatch_with_cold_recovery(
         admit::hook_session(cx, &files, phase)?;
         drop(reader);
         let input = crate::hook::read_native(hook.event, &mut std::io::stdin().lock())?;
-        return super::hook::forward(cx, &files, input, diagnostic);
+        return super::hook::forward(cx, &files, input, diagnostic).map(ControlFlow::Break);
     }
     let owner = if matches!(op, AnyOp::ProjectStatus(_)) {
         Some(phase.runtime_owner().map_err(|e| store_error(&e))?)
@@ -212,37 +277,37 @@ fn dispatch_with_cold_recovery(
         selections: &selections,
         observation_deadline,
     };
-    if let (Some(seat), None) = (cx.selections.act_as.as_deref(), seat_without_session) {
-        // A session-only seat operation needs the seat's live lease, which only
-        // a running host holds: forward it for the host to narrow, or refuse.
-        // An unknown seat is named before the host's availability.
-        let checked = admit::seat_owner(&caller, &op)
-            .and_then(|()| se_core::external_seat::check_operation(op.meta().name))
-            .and_then(|()| se_core::external_seat::resolve(&mut snapshot, seat, true));
-        snapshot.close().map_err(|e| store_error(&e))?;
-        checked?;
-        return match endpoint(&files)? {
-            Read::Present { .. } => {
-                super::hosted::forward(cx, &files, &reader, &caller, op, &selections, diagnostic)
-            }
-            Read::Absent { .. } => Err(se_core::external_seat::no_live_session(op.meta().name)),
-            Read::Unreadable { source, reason, .. } => Err(scope::unreadable(&source, &reason)),
-            Read::Unknown { what } => Err(scope::unreadable("runtime endpoint", &what)),
-        };
-    }
     if matches!(op, AnyOp::ProjectStatus(_)) {
-        return super::status_dispatch::dispatch(ctx, &op, snapshot, owner);
+        let held = stopped_lock.is_some();
+        let result = super::status_dispatch::dispatch(ctx, &op, snapshot, owner, held);
+        let sidecars_clean = !held || SqliteFactory::sidecars_absent(&cx.home);
+        // Release the immutable reader and exclusive stopped-home lock as soon
+        // as SQLite reads finish so deferred Git observation never holds
+        // `runtime.lock`.
+        drop((reader, stopped_lock));
+        if !sidecars_clean {
+            return Ok(ControlFlow::Continue(op));
+        }
+        let mut output = result?;
+        if held {
+            super::status::complete_deferred_git(cx, &files, &mut output, None);
+        }
+        return Ok(ControlFlow::Break(output));
+    }
+    if let (Some(seat), None) = (cx.selections.act_as.as_deref(), seat_without_session) {
+        return forward_session_seat(ctx, op, snapshot, seat, diagnostic).map(ControlFlow::Break);
     }
     if matches!(op, AnyOp::DoctorInspect(_) | AnyOp::DoctorRepair(_)) {
         snapshot.close().map_err(|e| store_error(&e))?;
-        return super::doctor::execute(cx, &files, &reader, &caller, op, diagnostic);
+        return super::doctor::execute(cx, &files, &reader, &caller, op, diagnostic)
+            .map(ControlFlow::Break);
     }
     let host_required = matches!(
         op.meta().runtime,
         RuntimeNeed::Host | RuntimeNeed::HostAutoStart
     );
     if op.meta().effect == Effect::Read && !host_required {
-        return dispatch_read(ctx, op, snapshot, diagnostic);
+        return dispatch_read(ctx, op, snapshot, diagnostic).map(ControlFlow::Break);
     }
     let identity = snapshot
         .info()
@@ -250,6 +315,39 @@ fn dispatch_with_cold_recovery(
     // End the finite auth/selection pin before stdin, IPC, writer or custody work.
     snapshot.close().map_err(|e| store_error(&e))?;
     dispatch_write(ctx, op, identity, host_required, recover_cold, diagnostic)
+        .map(ControlFlow::Break)
+}
+
+fn forward_session_seat(
+    ctx: RouteContext<'_>,
+    op: AnyOp,
+    snapshot: se_store::SqliteSnapshot,
+    seat: &str,
+    diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<AnyOutput> {
+    let mut snapshot = snapshot;
+    // A session-only seat operation needs the seat's live lease, which only
+    // a running host holds: forward it for the host to narrow, or refuse.
+    // An unknown seat is named before the host's availability.
+    let checked = admit::seat_owner(ctx.caller, &op)
+        .and_then(|()| se_core::external_seat::check_operation(op.meta().name))
+        .and_then(|()| se_core::external_seat::resolve(&mut snapshot, seat, true));
+    snapshot.close().map_err(|e| store_error(&e))?;
+    checked?;
+    match endpoint(ctx.files)? {
+        Read::Present { .. } => super::hosted::forward(
+            ctx.cx,
+            ctx.files,
+            ctx.reader,
+            ctx.caller,
+            op,
+            ctx.selections,
+            diagnostic,
+        ),
+        Read::Absent { .. } => Err(se_core::external_seat::no_live_session(op.meta().name)),
+        Read::Unreadable { source, reason, .. } => Err(scope::unreadable(&source, &reason)),
+        Read::Unknown { what } => Err(scope::unreadable("runtime endpoint", &what)),
+    }
 }
 
 /// Routes that answer before the store is opened: setup, recovery and
@@ -607,12 +705,16 @@ fn execute_direct(
         "initialized direct store",
         "Restore access to the initialized store in this same data home before retrying with the original --key; do not recreate or replace the store.",
     )?;
-    let configuration = if let AnyOp::AgentCreate(input) = &op
-        && let Some(harness) = input.harness.as_deref()
+    let harness_prep = match &op {
+        AnyOp::AgentCreate(input) => input.harness.as_deref().map(|h| (h, input.provider)),
+        AnyOp::AgentConfigure(input) => input.harness.as_deref().map(|h| (h, None)),
+        _ => None,
+    };
+    let configuration = if let Some((harness, provider)) = harness_prep
         && matches!(caller.admission.actor, se_store::Actor::Human(_))
         && caller.admission.session.is_none()
     {
-        super::harness_setup::prepare_direct_agent_harness(cx, ctx.files, harness, input.provider)?
+        super::harness_setup::prepare_direct_agent_harness(cx, ctx.files, harness, provider)?
     } else {
         cx.config.value.clone()
     };

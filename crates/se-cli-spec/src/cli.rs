@@ -316,6 +316,7 @@ fn input_command_project(name: &str, c: Command) -> Command {
             .arg(value("profile").help("Named permission profile for the first agent only (does not change home defaults)"))
             .arg(toggle("external").help("Mark the first agent eligible for owner-approved external seat leases"))
             .arg(toggle("no_provider_mcp").long("no-provider-mcp").help("Skip configuring provider MCP settings (claude mcp add / codex mcp add)"))
+            .arg(toggle("no_config_write").long("no-config-write").help("Register the project without creating or modifying home config.toml"))
             .arg(toggle("launch").hide(true))
             .arg(toggle("adopt").help("Capture sessions started directly in Claude Code or Codex")),
         "project.move" => c.arg(
@@ -374,6 +375,7 @@ fn input_command_agent(name: &str, c: Command) -> Command {
             .arg(value("provider").value_parser(provider_value_parser()).help(format!("Provider for the new agent: {}", provider_list())))
             .arg(value("model").help("Model for the new agent"))
             .arg(value("profile").help("Named permission profile for the new agent"))
+            .arg(value("role").help("Saved role included in status and start instructions"))
             .arg(value("model-provider").help("Per-agent Codex model provider name"))
             .arg(value("base-url").help("Non-secret provider endpoint; requires --model-provider"))
             .arg(value("wire-api").help("Provider wire protocol: responses"))
@@ -404,6 +406,16 @@ fn input_command_agent(name: &str, c: Command) -> Command {
         "agent.rename" => c
             .arg(positional("agent", 1, true).help("Saved agent name or ID to rename"))
             .arg(positional("name", 2, true).help("New display name for the saved agent")),
+        "agent.configure" => c
+            .arg(positional("agent", 1, true).help("Saved agent name or ID to configure"))
+            .arg(value("harness").help(format!("Switch harness ({} or a configured protocol harness)", harness_list())))
+            .arg(value("model").help("Model override (pass empty string to clear)"))
+            .arg(value("reasoning-effort").help("Reasoning effort (pass empty string to clear)"))
+            .arg(value("profile").help("Named permission profile"))
+            .arg(value("role").help("Saved agent role (pass empty string to clear)"))
+            .arg(value("expected-harness").help("Refuse with state-conflict unless the saved harness matches"))
+            .arg(value("expected-model").help("Refuse with state-conflict unless the saved model matches (empty string matches unset)"))
+            .arg(value("expected-profile").help("Refuse with state-conflict unless the saved permission profile matches")),
         _ => c,
     }
 }

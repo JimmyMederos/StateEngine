@@ -194,6 +194,20 @@ impl Kernel {
         self.batch_with_identity(identity, event, cx)
     }
 
+    fn prepare_plan<R: Snapshot>(
+        &self,
+        op: &crate::ops::AnyOp,
+        cx: &Cx<'_, R>,
+        terminal: &crate::admission::HumanTerminal,
+    ) -> Result<Option<PlanStep>> {
+        if let Some(output) = crate::ops::metadata_output(op)? {
+            return Ok(Some(OpStep::Complete(output)));
+        }
+        op.validate()?;
+        crate::admission::admit_call(op, cx.admission, terminal, self.configuration.as_ref())?;
+        Ok(None)
+    }
+
     /// The host releases the finite snapshot/worker after this returns, awaits
     /// only the store completion, then opens a fresh admitted continuation read.
     pub fn plan<R: Snapshot>(
@@ -202,12 +216,10 @@ impl Kernel {
         cx: &mut Cx<'_, R>,
         terminal: &crate::admission::HumanTerminal,
     ) -> Result<PlanStep> {
-        use crate::{ops::AnyOp, ops::delegate::step_start, ports::CustodyPlan};
-        if let Some(output) = crate::ops::metadata_output(&op)? {
-            return Ok(OpStep::Complete(output));
+        use crate::{ops::AnyOp, ports::CustodyPlan};
+        if let Some(step) = self.prepare_plan(&op, cx, terminal)? {
+            return Ok(step);
         }
-        op.validate()?;
-        crate::admission::admit_call(&op, cx.admission, terminal, self.configuration.as_ref())?;
         match op {
             AnyOp::AtlasAsk(input) => plan_atlas_read(crate::ops::AtlasRead::Ask(input)),
             AnyOp::AtlasFind(input) => plan_atlas_read(crate::ops::AtlasRead::Find(input)),
@@ -227,8 +239,9 @@ impl Kernel {
             | AnyOp::RemoteWatch(_)
             | AnyOp::RemoteSend(_)
             | AnyOp::RemoteLaunch(_)
-            | AnyOp::RemoteStop(_) => Err(remote_refused()),
-            AnyOp::RemoteDelegate(_) | AnyOp::RemoteAtlas(_) => Err(remote_refused()),
+            | AnyOp::RemoteStop(_)
+            | AnyOp::RemoteDelegate(_)
+            | AnyOp::RemoteAtlas(_) => Err(remote_refused()),
             AnyOp::Resume(input) => plan_resume(self, input, cx),
             AnyOp::HandoffExport(input) => plan_handoff_export(self, input, cx),
             AnyOp::SessionContext(input) => plan_session_context(self, input, cx),
@@ -236,7 +249,7 @@ impl Kernel {
             AnyOp::AgentLaunch(input) => plan_agent_launch(self, input, cx),
             AnyOp::AgentStop(input) => plan_agent_stop(input, cx),
             AnyOp::AgentWake(input) => plan_agent_wake(input, cx),
-            AnyOp::DelegateStart(i) => step_start(self, i, self.configuration.as_ref(), cx),
+            AnyOp::DelegateStart(input) => plan_delegate_start(self, input, cx),
             AnyOp::DelegateCancel(i) => crate::ops::delegate::step_cancel(i, cx),
             AnyOp::ProjectRemove(input) => plan_project_remove(input, cx),
             AnyOp::AgentShow(input) => plan_agent_show(input, cx),
@@ -265,6 +278,7 @@ impl Kernel {
             AnyOp::ConfigList(input) => plan_config_list(self, input),
             AnyOp::AgentCreate(input) => plan_agent_create(self, input, cx),
             AnyOp::AgentRename(input) => plan_agent_rename(self, input, cx),
+            AnyOp::AgentConfigure(input) => plan_agent_configure(self, input, terminal, cx),
             AnyOp::MessageRead(input) => plan_message_read(self, input, cx),
             AnyOp::MessageAck(input) => plan_message_ack(self, input, cx),
             AnyOp::MessageDismiss(input) => plan_message_dismiss(self, input, cx),
@@ -331,6 +345,9 @@ impl Kernel {
             Then::AgentRename(then) => {
                 Ok(crate::ops::agent::rename_committed(then, receipt, cx)?.into())
             }
+            Then::AgentConfigure(then) => {
+                Ok(crate::ops::agent::configure_committed(then, receipt, cx)?.into())
+            }
             Then::Capture(then) => Ok(crate::ops::hook::committed(then, receipt, cx)?.into()),
             Then::MessageMark(then) => crate::ops::message_mark::committed(cx, then, receipt),
             Then::MessageSend(then) => {
@@ -392,4 +409,12 @@ where
     T: Into<crate::ops::AnyOutput>,
 {
     result.map(|value| OpStep::Complete(value.into()))
+}
+
+fn plan_delegate_start<R: Snapshot>(
+    kernel: &Kernel,
+    input: crate::ops::DelegateStart,
+    cx: &mut Cx<'_, R>,
+) -> Result<PlanStep> {
+    crate::ops::delegate::step_start(kernel, input, kernel.configuration.as_ref(), cx)
 }

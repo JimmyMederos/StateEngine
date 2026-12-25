@@ -18,6 +18,10 @@ pub(super) fn prepare(cx: &Bootstrap, input: &ProjectInit) -> Result<ConfigFile>
     let Some(name) = input.harness.as_deref() else {
         return Ok(cx.config.value.clone());
     };
+    if input.no_config_write.is_skip() {
+        se_core::harness_selection::check_no_config_write_harness(&cx.config.value, name)?;
+        return Ok(cx.config.value.clone());
+    }
     let config_file = match &cx.config.origin {
         Origin::File(path) => Some(path.as_path()),
         Origin::BuiltIn => None,
