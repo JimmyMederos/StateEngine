@@ -149,10 +149,7 @@ fn extract_content_text(content: &Value, kind: &str) -> Result<String> {
                     // These known blocks carry no visible chat prose. They remain
                     // in the source evidence digest; no text prefix is truncated.
                     Some("thinking" | "redacted_thinking" | "tool_use" | "fallback")
-                        if kind == "assistant" =>
-                    {
-                        ()
-                    }
+                        if kind == "assistant" => {}
                     Some("image") if kind == "user" => (),
                     _ => return Err(unknown_block("content", block)),
                 }
