@@ -251,9 +251,12 @@ pub(super) fn dispatch(
         ))
     });
     #[cfg(any(windows, target_os = "macos"))]
-    let defer_git = pending.is_some() && matches!(op, AnyOp::ProjectStatus(input) if !input.fresh);
+    let defer_git_for_watch =
+        pending.is_some() && matches!(op, AnyOp::ProjectStatus(input) if !input.fresh);
+    #[cfg(any(windows, target_os = "macos"))]
+    let defer_git = stopped_lock_held || defer_git_for_watch;
     #[cfg(not(any(windows, target_os = "macos")))]
-    let defer_git = false;
+    let defer_git = stopped_lock_held;
     let result = super::status::observe_snapshot_watched(
         cx,
         &mut snapshot,
@@ -268,10 +271,10 @@ pub(super) fn dispatch(
         },
     );
     #[cfg(any(windows, target_os = "macos"))]
-    let early = early_status(&pending, op, defer_git && result.is_ok());
+    let early = early_status(&pending, op, defer_git_for_watch && result.is_ok());
     let result = result.and_then(|mut output| {
         #[cfg(any(windows, target_os = "macos"))]
-        complete_deferred_status(cx, files, &mut output, &early, defer_git);
+        complete_deferred_status(cx, files, &mut output, &early, defer_git_for_watch);
         #[cfg(not(any(windows, target_os = "macos")))]
         let _ = &mut output;
         super::session_observation::prepare(

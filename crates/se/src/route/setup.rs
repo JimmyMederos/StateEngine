@@ -75,21 +75,35 @@ pub(super) fn inspect_short(home: &Path, generated_at: String) -> Result<Phase> 
     phase(home, generated_at, Files::open_retained, None)
 }
 type StatusPhase = Setup<(Files, (SqliteReader, ReadPhase, Option<std::fs::File>))>;
-/// Read-only status open: when the home is cleanly stopped (exclusive lock on
-/// `runtime.lock` succeeds) and no `-wal`/`-shm`/`-journal` sidecars exist,
-/// open SQLite with `immutable=1` while holding that exclusive lock so status
-/// reads leave the stopped home untouched and exclude both hosts and direct
-/// writers. Falls back to normal read-only open on contention or any sidecar.
+fn endpoint_absent(home: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(home.join("endpoint.json")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+/// Read-only status open: when the home is cleanly stopped (`endpoint.json` is
+/// absent, exclusive lock on `runtime.lock` succeeds, and no
+/// `-wal`/`-shm`/`-journal` sidecars exist), open SQLite with `immutable=1`
+/// while holding that exclusive lock so status reads leave the stopped home
+/// untouched and exclude both hosts and direct writers. Falls back to normal
+/// read-only open on contention, stale endpoint, or any sidecar.
 pub(super) fn inspect_status_short(home: &Path, generated_at: String) -> Result<StatusPhase> {
     inspect_with_files(
         home,
         generated_at,
         |files, options| {
-            let lock = super::files::DirectLease::try_exclusive_lock_if_present(
-                files,
-                &home.join("runtime.lock"),
-            );
-            let (read, held) = if lock.is_some() && SqliteFactory::sidecars_absent(home) {
+            let lock = endpoint_absent(home)
+                .then(|| {
+                    super::files::DirectLease::try_exclusive_lock_if_present(
+                        files,
+                        &home.join("runtime.lock"),
+                    )
+                })
+                .flatten();
+            let (read, held) = if lock.is_some()
+                && endpoint_absent(home)
+                && SqliteFactory::sidecars_absent(home)
+            {
                 let opened = SqliteFactory::open_immutable_reader_with_phase(options)?;
                 if SqliteFactory::sidecars_absent(home) {
                     (opened, lock)

@@ -536,8 +536,6 @@ pub(crate) fn now_unix_micros() -> Result<i64> {
         .map_err(|_| SeError::invalid("system clock", "representable Unix microseconds"))
 }
 
-const TRANSIENT_EXCLUSIVE_LEASE_WAIT: Duration = Duration::from_secs(2);
-
 fn acquire_runtime_lease(
     lock: &std::fs::File,
     state_directory: &std::path::Path,
@@ -547,10 +545,9 @@ fn acquire_runtime_lease(
     // the gap between the parent's rendezvous observation and this child
     // acquiring its writer lease. Wait inside the preparation deadline; no
     // store work precedes exclusive custody. When no live `endpoint.json` is
-    // published, retry an exclusive conflict with bounded backoff before
-    // refusing so a transient stopped-home status read does not fail `se up`.
+    // published, retry an exclusive conflict with capped backoff within
+    // `deadline` so a transient stopped-home status read does not fail `se up`.
     let endpoint = state_directory.join("endpoint.json");
-    let exclusive_deadline = std::time::Instant::now() + TRANSIENT_EXCLUSIVE_LEASE_WAIT;
     let mut exclusive_pause = Duration::from_millis(2);
     loop {
         deadline.remaining()?;
@@ -569,9 +566,7 @@ fn acquire_runtime_lease(
                             std::fs::symlink_metadata(&endpoint),
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound
                         );
-                        let exclusive_remaining =
-                            exclusive_deadline.saturating_duration_since(std::time::Instant::now());
-                        if !endpoint_absent || exclusive_remaining.is_zero() {
+                        if !endpoint_absent {
                             return Err(SeError::new(se_types::Detail::StateConflict(
                                 se_types::details::StateConflict {
                                     subject: "runtime lease".into(),
@@ -580,12 +575,7 @@ fn acquire_runtime_lease(
                                 },
                             )));
                         }
-                        std::thread::sleep(
-                            deadline
-                                .remaining()?
-                                .min(exclusive_remaining)
-                                .min(exclusive_pause),
-                        );
+                        std::thread::sleep(deadline.remaining()?.min(exclusive_pause));
                         exclusive_pause = (exclusive_pause * 2).min(Duration::from_millis(20));
                         continue;
                     }

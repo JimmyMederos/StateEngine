@@ -369,7 +369,12 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
         &value,
         AnyOutput::ProjectInit(output)
             if !matches!(output.value.outcome, InitOutcome::AlreadyPresent)
-                || !output.value.changed.is_empty()
+                || matches!(output.value.agent.outcome, IdentityOutcome::Created)
+                || output.value.changed.iter().any(|entry| {
+                    entry == "registered the project owner"
+                        || (entry.starts_with("updated ")
+                            && entry.contains(" permission profile to "))
+                })
     );
     let mark_committed = |e: SeError| {
         if live_committed {

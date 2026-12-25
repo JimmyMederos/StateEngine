@@ -280,10 +280,19 @@ fn dispatch_opened(
     if matches!(op, AnyOp::ProjectStatus(_)) {
         let held = stopped_lock.is_some();
         let result = super::status_dispatch::dispatch(ctx, &op, snapshot, owner, held);
-        if held && !SqliteFactory::sidecars_absent(&cx.home) {
+        let sidecars_clean = !held || SqliteFactory::sidecars_absent(&cx.home);
+        // Release the immutable reader and exclusive stopped-home lock as soon
+        // as SQLite reads finish so deferred Git observation never holds
+        // `runtime.lock`.
+        drop((reader, stopped_lock));
+        if !sidecars_clean {
             return Ok(ControlFlow::Continue(op));
         }
-        return result.map(ControlFlow::Break);
+        let mut output = result?;
+        if held {
+            super::status::complete_deferred_git(cx, &files, &mut output, None);
+        }
+        return Ok(ControlFlow::Break(output));
     }
     if let (Some(seat), None) = (cx.selections.act_as.as_deref(), seat_without_session) {
         return forward_session_seat(ctx, op, snapshot, seat, diagnostic).map(ControlFlow::Break);

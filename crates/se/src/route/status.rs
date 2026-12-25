@@ -373,7 +373,6 @@ fn git_observation(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn complete_deferred_git(
     cx: &Bootstrap,
     files: &Files,
