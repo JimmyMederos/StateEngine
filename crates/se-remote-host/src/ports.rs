@@ -72,6 +72,8 @@ pub type ReturnMailReadJob =
 /// Narrow host runtime port for source-side return-mail couriers.
 pub trait ReturnMailHost: Send + Sync {
     fn generation(&self) -> u64;
+    /// The local Owner, as whom this host writes its own notices.
+    fn owner(&self) -> se_types::HumanId;
     fn enable_return_mail(&self);
     fn check_open(&self) -> Result<()>;
     fn resolve_binding<'a>(

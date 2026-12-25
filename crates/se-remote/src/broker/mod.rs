@@ -1,6 +1,7 @@
 //! Source-host broker for typed list, watch and send operations.
 //! It holds protected credentials, never exposes them through IPC, and
 //! starts no listener or provider process. Installation is explicit and optional.
+mod approvals;
 mod bindings;
 mod call;
 mod launch;

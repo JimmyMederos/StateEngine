@@ -1,6 +1,6 @@
 //! Bounded handshake I/O and a deadline observer around the standard WS parser.
 //! The observer never accepts/decodes a message: tungstenite owns validation.
-use super::{REMOTE_FRAME_BYTES, REMOTE_PREAUTH_BYTES};
+use super::{REMOTE_FRAME_BYTES, REMOTE_PREAUTH_BYTES, RemoteCapabilities};
 use std::future::Future;
 use std::{
     io,
@@ -137,6 +137,7 @@ pub struct FramedIo<S> {
     inner: S,
     head: Head,
     observer: Observer,
+    peer: RemoteCapabilities,
 }
 impl<S> FramedIo<S> {
     pub fn new(inner: S) -> Self {
@@ -144,7 +145,16 @@ impl<S> FramedIo<S> {
             inner,
             head: Head::default(),
             observer: Observer::default(),
+            peer: RemoteCapabilities::default(),
         }
+    }
+
+    /// What the host at the other end named in its Upgrade reply.
+    pub fn peer(&self) -> RemoteCapabilities {
+        self.peer
+    }
+    pub fn set_peer(&mut self, peer: RemoteCapabilities) {
+        self.peer = peer;
     }
 }
 impl<S: AsyncRead + Unpin> AsyncRead for FramedIo<S> {

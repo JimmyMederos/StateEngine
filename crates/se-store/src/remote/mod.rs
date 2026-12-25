@@ -2,7 +2,9 @@
 mod apply;
 mod changes;
 mod delegate;
-pub(crate) use delegate::{apply as apply_delegate, validate_create as validate_delegate};
+pub(crate) use delegate::{
+    apply as apply_delegate, principal_key, validate_create as validate_delegate,
+};
 mod launch;
 mod launch_continue;
 mod launch_permission;
@@ -17,10 +19,12 @@ pub use receipt::RemoteMessageReceipt;
 mod read;
 mod source;
 pub use crate::return_mail::{
-    ContactReceiptQuery, MailContact, MailRoute, MailboxChange, OutgoingReply, PendingContact,
-    ReplyPage, ReplyQuery, ReturnAttribution,
+    ContactReceiptQuery, HelperEnding, MailContact, MailRoute, MailboxChange, OutgoingReply,
+    PendingContact, RemoteHelper, RemoteHelperId, ReplyPage, ReplyQuery, ReturnAttribution,
 };
-pub(crate) use crate::return_mail::{apply_mailbox, enqueue_reply, reply_route};
+pub(crate) use crate::return_mail::{
+    apply_mailbox, enqueue_reply, reply_route, sender_retired as helper_sender_retired,
+};
 pub use changes::{Change, ChangeKind, ChangePage, ChangeRequest};
 pub(crate) use read::grant as grant_at;
 pub(crate) use source::{admit_address, admit_source, remember_source};

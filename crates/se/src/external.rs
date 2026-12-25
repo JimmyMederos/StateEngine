@@ -124,7 +124,8 @@ fn transport_command() -> Command {
             Command::new("approve")
                 .about("List or approve pending tool-approval requests")
                 .arg(Arg::new("target").required(false))
-                .arg(Arg::new("option").long("option").requires("target")),
+                .arg(Arg::new("option").long("option").requires("target"))
+                .arg(Arg::new("form").long("form").requires("target")),
         )
         .subcommand(
             Command::new("deny")

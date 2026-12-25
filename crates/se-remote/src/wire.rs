@@ -41,6 +41,9 @@ pub enum Reply {
     Replies(Box<RemoteRepliesResult>),
     Contact(Box<RemoteContactResult>),
     Atlas(Box<RemoteAtlasResult>),
+    HelperOutcome(Box<RemoteHelperOutcomeResult>),
+    ApprovalList(Box<RemoteApprovalListResult>),
+    ApprovalDecide(Box<RemoteApprovalDecideResult>),
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(

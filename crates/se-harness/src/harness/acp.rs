@@ -634,7 +634,8 @@ impl AdapterBinding for Arc<Binding> {
                 observed.active_input.is_none()
                     && !observed.cancelling
                     && observed.failure.is_none()
-                    && observed.permissions.is_empty(),
+                    && observed.permissions.is_empty()
+                    && !observed.form_open,
             ),
             mail_pending: completed,
             capture_pending: (completed && capture)
@@ -696,6 +697,18 @@ impl AdapterBinding for Arc<Binding> {
         Box::pin(async move {
             self.session
                 .resolve_approval(harness_request_id, answer, cx)
+                .await
+        })
+    }
+    fn answer_form<'a>(
+        &'a self,
+        harness_request_id: &'a str,
+        answer: crate::harness::binding::FormAnswer<'a>,
+        cx: CallContext,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            self.session
+                .answer_form(harness_request_id, answer, cx)
                 .await
         })
     }

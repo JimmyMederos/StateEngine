@@ -45,39 +45,7 @@ impl Security {
                 "source identity differs from the machine session subject",
             ));
         }
-        let (verb, targets) = match &invocation.request {
-            RemoteRequest::List(v) => (RemoteVerb::List, v.targets.as_slice()),
-            RemoteRequest::Atlas(_) => (RemoteVerb::List, &[][..]),
-            RemoteRequest::Watch(v) => (RemoteVerb::Watch, v.targets.as_slice()),
-            RemoteRequest::Send(v) => (RemoteVerb::Send, std::slice::from_ref(&v.target)),
-            RemoteRequest::Launch(v) => (RemoteVerb::Launch, std::slice::from_ref(&v.target)),
-            RemoteRequest::Stop(v) => (RemoteVerb::Stop, std::slice::from_ref(&v.target)),
-            RemoteRequest::Delegate(v) => (RemoteVerb::Launch, std::slice::from_ref(&v.target)),
-            RemoteRequest::Reply(v) => {
-                if invocation.source.is_none() {
-                    return Err(refused(
-                        "a mail reply requires the authenticated source agent that received the original; use its current session",
-                    ));
-                }
-                (RemoteVerb::Send, std::slice::from_ref(&v.target))
-            }
-            RemoteRequest::Replies(v) => {
-                if invocation.source.is_none() {
-                    return Err(refused(
-                        "return mail requires an authenticated source agent address; use its current launched session",
-                    ));
-                }
-                (RemoteVerb::Send, std::slice::from_ref(&v.target))
-            }
-            RemoteRequest::ResolveContact(v) => {
-                if invocation.source.is_none() {
-                    return Err(refused(
-                        "send-receipt recovery requires an authenticated source agent address; use its current launched session",
-                    ));
-                }
-                (RemoteVerb::Send, std::slice::from_ref(&v.target))
-            }
-        };
+        let (verb, targets) = asked(invocation.source.as_ref(), &invocation.request)?;
         let attribution = RemoteAttribution {
             host: self.host,
             store: grant.store.clone(),
@@ -87,30 +55,7 @@ impl Security {
             authority_revision: grant.authority_revision.value.get(),
             source: invocation.source,
         };
-        // Delegation is admitted by its anchor's launch consent; it has none of its own.
-        let consent = match &invocation.request {
-            RemoteRequest::Launch(input) => Some(&input.target),
-            RemoteRequest::Delegate(input) => Some(&input.target),
-            _ => None,
-        };
-        let admission = if let Some(target) = consent {
-            let permission = se_core::scope::require_present(
-                self.store
-                    .read(|phase| phase.remote_launch_permission(&grant.grant, target))?,
-                "remote launch consent",
-                "Ask the destination Owner to allow this saved agent with se remote permissions --name <saved-alias> --launch in a terminal.",
-            )?;
-            se_core::remote::authorize_launch(grant, target, permission, now()?)?
-        } else if let RemoteRequest::Stop(input) = &invocation.request {
-            let launched = self.store.read(|phase| {
-                phase.remote_launched_session(&attribution, &input.target, &input.session)
-            })?;
-            se_core::remote::authorize_stop(grant, input, &attribution, launched, now()?)?
-        } else if let RemoteRequest::Atlas(input) = &invocation.request {
-            self.authorize_atlas(grant, input)?
-        } else {
-            se_core::remote::authorize(grant, verb, targets, now()?)?
-        };
+        let admission = self.admit(grant, (verb, targets), &attribution, &invocation.request)?;
         if let RemoteRequest::Watch(watch) = &invocation.request
             && (watch
                 .cursors
@@ -135,6 +80,53 @@ impl Security {
             fence: device.fence.clone(),
             source_fences,
         })
+    }
+    /// Launch and delegation need the anchor's launch consent, a stop or an
+    /// outcome its recorded launch, and everything else the grant's own scope.
+    fn admit(
+        &self,
+        grant: GrantRecord,
+        (verb, targets): (RemoteVerb, &[RemoteTarget]),
+        attribution: &RemoteAttribution,
+        request: &RemoteRequest,
+    ) -> Result<se_core::remote::RemoteAdmission> {
+        let launched = |target, session| {
+            self.store
+                .read(|phase| phase.remote_launched_session(attribution, target, session))
+        };
+        let consented = |grant: GrantRecord, target: &RemoteTarget| {
+            let permission = se_core::scope::require_present(
+                self.store
+                    .read(|phase| phase.remote_launch_permission(&grant.grant, target))?,
+                "remote launch consent",
+                "Ask the destination Owner to allow this saved agent with se remote permissions --name <saved-alias> --launch in a terminal.",
+            )?;
+            se_core::remote::authorize_launch(grant, target, permission, now()?)
+        };
+        match request {
+            RemoteRequest::Launch(input) => consented(grant, &input.target),
+            // A delegated worker has no consent of its own.
+            RemoteRequest::Delegate(input) => consented(grant, &input.target),
+            RemoteRequest::Stop(input) => {
+                let launched = launched(&input.target, &input.session)?;
+                se_core::remote::authorize_stop(grant, input, attribution, launched, now()?)
+            }
+            RemoteRequest::HelperOutcome(input) => {
+                let launched = launched(&input.target, &input.session)?;
+                se_core::remote::authorize_helper_outcome(grant, input, launched, now()?)
+            }
+            RemoteRequest::Atlas(input) => self.authorize_atlas(grant, input),
+            RemoteRequest::List(_)
+            | RemoteRequest::Watch(_)
+            | RemoteRequest::Send(_)
+            | RemoteRequest::Reply(_)
+            | RemoteRequest::Replies(_)
+            | RemoteRequest::ResolveContact(_)
+            | RemoteRequest::ApprovalList(_)
+            | RemoteRequest::ApprovalDecide(_) => {
+                se_core::remote::authorize(grant, verb, targets, now()?)
+            }
+        }
     }
     fn authorize_atlas(
         &self,
@@ -234,6 +226,63 @@ impl Security {
             .await?;
         Ok(())
     }
+}
+/// The verb and exact targets a request needs, refused here when its kind of
+/// caller may never send it.
+fn asked<'a>(
+    source: Option<&RemoteSourceSession>,
+    request: &'a RemoteRequest,
+) -> Result<(RemoteVerb, &'a [RemoteTarget])> {
+    let agent_only = |reason: &str| source.map(|_| ()).ok_or_else(|| refused(reason));
+    // An approval waits for the Owner, so no agent reads or answers one,
+    // whether it runs on this machine or on the paired one.
+    let owner_only = || match source {
+        None => Ok(()),
+        Some(_) => Err(refused(
+            "only the Owner reads and answers approvals, and this request comes from an agent",
+        )),
+    };
+    Ok(match request {
+        RemoteRequest::List(v) => (RemoteVerb::List, v.targets.as_slice()),
+        RemoteRequest::Atlas(_) => (RemoteVerb::List, &[]),
+        RemoteRequest::Watch(v) => (RemoteVerb::Watch, v.targets.as_slice()),
+        RemoteRequest::Send(v) => (RemoteVerb::Send, std::slice::from_ref(&v.target)),
+        RemoteRequest::Launch(v) => (RemoteVerb::Launch, std::slice::from_ref(&v.target)),
+        RemoteRequest::Stop(v) => (RemoteVerb::Stop, std::slice::from_ref(&v.target)),
+        RemoteRequest::Delegate(v) => (RemoteVerb::Launch, std::slice::from_ref(&v.target)),
+        RemoteRequest::Reply(v) => {
+            agent_only(
+                "a mail reply requires the authenticated source agent that received the original; use its current session",
+            )?;
+            (RemoteVerb::Send, std::slice::from_ref(&v.target))
+        }
+        RemoteRequest::Replies(v) => {
+            agent_only(
+                "return mail requires an authenticated source agent address; use its current launched session",
+            )?;
+            (RemoteVerb::Send, std::slice::from_ref(&v.target))
+        }
+        RemoteRequest::ResolveContact(v) => {
+            agent_only(
+                "send-receipt recovery requires an authenticated source agent address; use its current launched session",
+            )?;
+            (RemoteVerb::Send, std::slice::from_ref(&v.target))
+        }
+        RemoteRequest::HelperOutcome(v) => {
+            agent_only(
+                "only the agent that started a helper is told how it ended; use its current launched session",
+            )?;
+            (RemoteVerb::List, std::slice::from_ref(&v.target))
+        }
+        RemoteRequest::ApprovalList(v) => {
+            owner_only()?;
+            (RemoteVerb::List, v.targets.as_slice())
+        }
+        RemoteRequest::ApprovalDecide(v) => {
+            owner_only()?;
+            (RemoteVerb::Send, std::slice::from_ref(&v.target))
+        }
+    })
 }
 struct RenewalPending<'a> {
     state: &'a Mutex<State>,

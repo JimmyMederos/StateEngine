@@ -134,6 +134,16 @@ pub const CAPABILITY_MCP_MSG_WAIT: &str = "mcp.msg_wait";
 /// `delegation.allow` and `delegation.remote_allow` take named ACP harnesses, and
 /// `config.get` tells an unset list from an empty one.
 pub const CAPABILITY_DELEGATION_HARNESS_ALLOW: &str = "delegation.harness_allow";
+/// An ACP agent's form waits in the approval queue with the grant `elicitation_form`,
+/// and `tool_approval_decide` accepts `form_response`.
+pub const CAPABILITY_ACP_ELICITATION_FORM: &str = "acp.elicitation_form";
+/// The Owner reads and answers approvals of paired machines through
+/// `remote_approval_list` and `remote_approval_decide`, and `remote.list`
+/// tells the Owner what waits on each remote agent, or that it is unknown.
+pub const CAPABILITY_REMOTE_APPROVALS: &str = se_types::remote::REMOTE_APPROVALS;
+/// An agent that starts a helper with `remote.delegate` gets one `done` mail
+/// when that helper ends, as with a local `delegate.start`.
+pub const CAPABILITY_REMOTE_HELPER_NOTICE: &str = se_types::remote::REMOTE_HELPER_NOTICE;
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
@@ -154,6 +164,9 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     crate::events::EVENTS_LIVE_UPDATES_CAPABILITY,
     CAPABILITY_AGENT_LIST_FILTERS,
     CAPABILITY_HOST_ALWAYS_ON,
+    CAPABILITY_ACP_ELICITATION_FORM,
+    CAPABILITY_REMOTE_APPROVALS,
+    CAPABILITY_REMOTE_HELPER_NOTICE,
 ];
 
 pub struct ClientHello {

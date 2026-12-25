@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice"]
 }
 ```
 
@@ -198,6 +198,9 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"events.live_updates"`: `events.subscribe` accepts the kinds `project.changed`, `agent.changed`, `approval.requested` and `approval.decided`, and may send a `live_gap` control frame (see [Live updates](#live-updates-eventslive_updates)).
     - `"agent.list_filters"`: `agent.list` accepts `only_temp` and `only_active`, and external seats report a derived `state` (see [Agent list filters and seat states](#agent-list-filters-and-seat-states-agentlist_filters)).
     - `"host.always_on"`: The host can be stopped only if idle, waits for a launch in progress before it refuses an Owner's connection, names helpers that outlived `agent.stop`, and accepts published turns with unknown token counts (see [An always-on host](#an-always-on-host-hostalways_on)).
+    - `"acp.elicitation_form"`: A form that an ACP agent asks its user to fill in waits as a tool approval whose `grant.kind` is `elicitation_form`, and `tool_approval_decide` accepts `form_response` (see [Forms](#forms-acpelicitation_form)).
+    - `"remote.approvals"`: The `external` requests `remote_approval_list` and `remote_approval_decide` are supported, and the Owner's `remote.list` rows carry `pending_approvals` (see [Approvals on a paired machine](#approvals-on-a-paired-machine-remoteapprovals)).
+    - `"remote.helper_notice"`: An agent that delegates to a paired machine receives a completion notice from its own host (see [Endings of remote helpers](#endings-of-remote-helpers-remotehelper_notice)).
 
 ---
 
@@ -231,7 +234,7 @@ After `ServerHello`, the connection enters a sequential request/response loop (o
 - `cli_selections` *(optional)*: Omitted when `null`. CLI routing metadata (never widens authority). `act_as` (`se --as SEAT`) narrows an `owner_proof` caller to one registered external seat: the host repeats the Owner check, resolves an external-eligible agent in the selected project and admits any operation an agent may run, as that agent. Operations on the seat's own mail, working state, history and Atlas act with no session; every other operation uses the seat's live lease session and is refused when the seat has none. Owner operations, `remote.*` (which need the seat's own connection credential) and provider hook frames refuse `act_as`.
 - `request`: Tagged union (`kind` + `input`):
   - `"operation"`: `{ "name": "<op>", "arguments": { ... }, "key": "<idempotency-key>" | null }`
-  - `"external"`: External seat lifecycle, blocking mail wait and turn state (`claim_open`, `claim_wait`, `list`, `approve`, `approve_target` (`{ "project": ProjectId | null, "target": String }`: an exact pending claim ID, else the one pending claim for that agent name or ID; zero or several refuse and list them), `revoke`, `mail_wait`, `session_activity`), and the Owner's tool approvals (`tool_approval_list`, `tool_approval_decide`, see [Tool approvals](#tool-approvals)).
+  - `"external"`: External seat lifecycle, blocking mail wait and turn state (`claim_open`, `claim_wait`, `list`, `approve`, `approve_target` (`{ "project": ProjectId | null, "target": String }`: an exact pending claim ID, else the one pending claim for that agent name or ID; zero or several refuse and list them), `revoke`, `mail_wait`, `session_activity`), the Owner's tool approvals (`tool_approval_list`, `tool_approval_decide`, see [Tool approvals](#tool-approvals)), and the same for a paired machine (`remote_approval_list`, `remote_approval_decide`, see [Approvals on a paired machine](#approvals-on-a-paired-machine-remoteapprovals)).
     - **Native external-harness binding flow (Linux and Windows):** A non-`se` external harness binary binds a registered `--external` seat with zero Owner privilege as follows:
       1. Connect with `authority` set to a valid `external_claim` object, for example `{ "kind": "external_claim", "proof": { "project": "prj_01000000-0000-7000-8000-000000000001", "cwd": { "encoding": "unix_bytes", "units": [47, 116, 109, 112] }, "agent": "worker", "connection_nonce": [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] } }` (or `"project": null` to resolve from `cwd`). The host checks same native OS principal, current host generation, registered project, and external-eligible agent, and records the peer's observed executable path and `peer_image_sha256` (on macOS, non-`se` claims are refused until mapped-image proof is available).
       2. Send `claim_open` to read back `{ "claim_id", "project_id", "agent_id", "agent_name", "scope", "peer_executable", "peer_image_sha256", "expires_at_us" }`, then park on `claim_wait` with that `claim_id` on the same connection.
@@ -555,7 +558,7 @@ The output schema is `se.approval-list/v1`:
   - `omitted`: what was left out, as `{ "field": "<JSON pointer>", "bytes": n }`. `bytes` is absent when the harness itself did not send the value. A `reason` of `earlier_update_differs` means that nothing was cut: the field shows what the request says, but the harness's own earlier update for the same call says something else, kept in `metadata` as `earlier.<field>`. A `field` of `*` totals the omissions past the first 32. Absent when nothing was left out.
 - `request_complete` is `true` only when `request` is present and `omitted` is empty. A redacted value does not make a request incomplete. With `tool_approvals.bound`, `omitted` also names an action the harness left out: `/raw_input/command`, `/raw_input/fileChanges` or `/raw_input/permissions` for Codex, and `/raw_input` (or `/name`, for a tool without a name) for the others. A title or name alone is not an action. Offer only a denial for these.
 - `grant` says what a yes gives and for how long. Hosts without `tool_approvals.bound` omit it.
-  - `kind`: `"tool_call"` for the call in `request`, or `"permissions"` for the permissions in `request.raw_input.permissions`.
+  - `kind`: `"tool_call"` for the call in `request`, `"permissions"` for the permissions in `request.raw_input.permissions`, or `"elicitation_form"` for a [form](#forms-acpelicitation_form), which grants nothing.
   - `scope`: `"once"` for this one request, or `"turn"` for every call until the agent's current turn ends. Codex permission requests are `permissions` for the `turn`; every other request is a `tool_call` allowed `once`.
 - Terminal control, bidirectional and invisible format characters arrive escaped as visible text such as `\\u{1b}`. Line breaks and tabs in `request` stay as they are.
 - **Bounds:** one `request` is at most 65,536 bytes of JSON and 32 levels deep. The longest values are cut first. The whole list is at most 229,376 bytes, so it fits the default `maximum_reply_bytes` of 262,144; do not negotiate less.
@@ -587,6 +590,7 @@ The output schema is `se.approval-list/v1`:
   - With `approve: true` it must name an `allow_once` option, with `approve: false` a `reject_once` one. The persistent kinds are refused, because they also decide later calls.
   - Without it, a yes needs exactly one `allow_once` option and is refused when there are several. A no sends the only `reject_once` option. When there is none, or several, the agent gets `cancelled`; a `reject_always` is never sent in its place.
   - Harnesses other than ACP agents offer no options and refuse any `option_id` with `usage-invalid-value`.
+- `form_response` *(optional)*: the answers to a [form](#forms-acpelicitation_form). Send it only to a host that advertises `acp.elicitation_form`; older hosts refuse the unknown field.
 - `project`: `ProjectId | null`. When present, an approval in another project is refused.
 - `approve`: `true` gives exactly what the approval's `grant` states: one `tool_call` `once`, or the requested `permissions` for the `turn`. It never changes the harness's own policy beyond that.
 - `reason`: `String | null`, at most 512 bytes without control characters, recorded with the decision.
@@ -594,6 +598,120 @@ The output schema is `se.approval-list/v1`:
 The output schema is `se.approval-decide/v1`: `{ "approval": { ... }, "decision": "approved" | "denied" }`. `approval` has the list entry's shape, `grant` included, without `request`.
 
 **One decision per approval:** these requests take no idempotency key. The first decision claims the approval. A second one, while the first is being delivered or after it is settled, is refused with `usage-invalid-value` and never reaches the harness. So is a decision for a request the harness no longer holds exactly as it was shown. With `tool_approvals.acp_exact` that includes an ACP call whose `kind`, `title`, `name`, `rawInput`, `locations` or `content` a later update changed; updates that report only progress, or repeat the same details, change nothing. The turn's history records the cancelled approval. After an uncertain reply, list again: an approval that is gone was settled, or its session ended; one still listed can be decided again.
+
+#### Forms (`acp.elicitation_form`)
+
+An ACP agent may ask its user to fill in a form (`elicitation/create` with mode `form`). The form waits with the tool approvals, under an `approval_id` of its own, and is announced by the same `approval.requested` and `approval.decided`:
+
+```json
+{
+  "approval_id": "apr_0123456789abcdef",
+  "provider": "acp",
+  "tool": "elicitation_form",
+  "summary": "Which branch?",
+  "summary_complete": false,
+  "grant": { "kind": "elicitation_form", "scope": "once" },
+  "request": {
+    "kind": "elicitation_form",
+    "raw_input": {
+      "message": "Which branch?",
+      "requestedSchema": {
+        "type": "object",
+        "properties": { "branch": { "type": "string" } },
+        "required": ["branch"]
+      }
+    }
+  },
+  "request_complete": true
+}
+```
+
+- The other fields of the entry are those of any approval, and `message` and `requestedSchema` are redacted, escaped and bounded as every `request` is. `summary` is the message alone, so `summary_complete` is always `false`: show the user the fields too. When `request_complete` is `false`, part of the form is missing. Offer only a denial.
+- **Answering:** `tool_approval_decide` with `approve: true` needs `form_response`, a JSON object of at most 32,768 bytes with one entry per answered field: `{ "branch": "dev" }`.
+  - Each entry must be a field of the form and match its schema: the type, `enum`, `oneOf` and `anyOf` choices, `minLength` and `maxLength`, `minimum` and `maximum`, `minItems`, `maxItems` and `uniqueItems`. Every `required` field needs an entry. `pattern`, `format` and `default` are shown and not checked. A field of a type this host does not know takes no answer, so a form that requires one can only be denied.
+  - Answers that do not match, or `approve: true` without `form_response`, are refused with `usage-invalid-value`. Nothing is sent and the form keeps waiting.
+  - `approve: false` declines the form and takes no `form_response`. `reason` goes to the agent and into the turn's history.
+  - A form offers no `options` and refuses `option_id`. Any other approval refuses `form_response`.
+  - The answers go to the agent as they are. The turn's history records that the Owner answered, not what. Tell the user not to enter secrets, because the agent reads them.
+- **Never automatic:** no preset, `full` included, fills in a form. A session whose profile never asks the Owner does not announce form support to its agent, and declines a form that comes anyway. A form that names no session, arrives between turns or is the ninth to wait at once gets `cancel`.
+- **Refused requests:** any other mode, such as `url`, gets the JSON-RPC error `-32602`. So does a form over 65,536 bytes, more than 32 levels deep, with more than 64 fields, or with a malformed schema. None of these reaches the queue.
+- **One answer:** the agent gets exactly one. If the turn or session ends first, that one is `cancel` and the approval is gone.
+
+### Approvals on a paired machine (`remote.approvals`)
+
+The Owner can read and answer, from here, what waits for the Owner on a machine paired with `se remote add`. Both requests go to the local host, which asks the paired one over the saved SSH connection.
+
+**Authorization:** both need the same verified Owner as [Tool approvals](#tool-approvals), `presence` included. The host checks that before it looks up `host`. Managed sessions and external seats are refused with `owner-required`, `act_as` with `usage-invalid-value`, and there is no MCP tool. The paired machine checks again: it refuses these requests from any connection that acts for an agent, reads its own current grant for this machine, and hides its Chief of Staff's coordination home. Listing needs the grant's `list` verb, deciding its `send` verb.
+
+#### `remote_approval_list`
+
+```json
+{ "kind": "external", "input": { "op": "remote_approval_list", "host": "box", "request": { "targets": [], "compact": false } } }
+```
+
+- `host`: the name the machine was added under.
+- `targets`: at most 64 `{ "project": ProjectId, "agent": AgentId }`. Empty selects every agent this machine may list there.
+- `compact`: `true` leaves out each `request`.
+
+The output schema is `se.remote-approval-list/v1`: `{ "approvals": [ ... ], "omitted_requests": 0, "omitted_approvals": 0 }`, with the entries and meanings of `se.approval-list/v1`. IDs, tools, summaries, completeness, grants and times are that machine's own. The list is at most 131,072 bytes, or 65,536 when `compact`. This host escapes all text in it once more. Names, options, pointers and the `title`, `kind`, `name` and `cwd` of a `request` must then fit on one line, so a line break, a tab or a joiner in one arrives escaped too and sets `terminal_escaped`.
+
+#### `remote_approval_decide`
+
+```json
+{
+  "kind": "external",
+  "input": {
+    "op": "remote_approval_decide",
+    "host": "box",
+    "request": {
+      "target": { "project": "prj_01...", "agent": "ag_01..." },
+      "approval_id": "apr_0123456789abcdef",
+      "approve": true,
+      "option_id": "yes"
+    }
+  }
+}
+```
+
+- `target` and `approval_id`: from the listed entry. The ID is always exact; an agent name is refused, and so is the ID of another agent's approval.
+- `approve`, `reason`, `option_id` and `form_response`: as in `tool_approval_decide`. The last three are optional.
+
+The output schema is `se.remote-approval-decide/v1`: `{ "approval": { ... }, "decision": "approved" | "denied", "attribution": { ... } }`. `attribution` names the grant that machine admitted.
+
+| `code` | When |
+|---|---|
+| `owner-required` | the caller is not the verified Owner |
+| `usage-invalid-value` | the ID is malformed, unknown, already answered, withdrawn or another agent's; or the answer does not fit the request |
+| `source-unreadable` | the grant is revoked or expired, or does not cover that agent or verb |
+| `capability-invalid` | the paired machine does not support `remote.approvals`, or this machine's saved scope does not cover the agent |
+| `commit-outcome-unknown` | the reply was lost after the answer was sent |
+
+An approval takes one answer, so after `commit-outcome-unknown` the same ID is safe to send again: either it still waits, or it is refused as answered. List again to see which.
+
+**Agent rows:** for the Owner, each `remote.list` row carries `pending_approvals`:
+
+- `{ "state": "present", "value": { "waiting": [ ... ], "complete": true } }`: the entries without `request`. `complete: false` means the machine had more than fit, so this agent may have others.
+- `{ "state": "unknown", "what": "..." }`: that machine's StateEngine does not report approvals. This never means that none wait.
+- `{ "state": "unreadable", ... }`: the machine did not answer within 5 seconds or refused. The rest of the list is still good.
+
+An agent's `remote.list` leaves the field out.
+
+**Between the machines:** the paired host names its own support for `remote.approvals` and `remote.helper_notice` in the `x-stateengine-capabilities` header of its Upgrade reply. A host that sends no such header is never asked. `ServerHello.capabilities` describes the local host only.
+
+### Endings of remote helpers (`remote.helper_notice`)
+
+When an agent starts a temporary helper with `remote.delegate`, its own host records who asked and follows that helper. Once the paired machine has retired it, the agent receives one mail, as for a local `delegate.start`:
+
+```text
+[StateEngine automated notice] Temporary agent tmp-tester-1a2b3c4d (ag_01...) finished.
+Machine: box (paired; any command below runs there)
+...
+```
+
+- The mail comes from the Owner with the automated label, has the kind `done` and wakes the agent. The first two lines are written here from what this host recorded. What follows is the paired machine's own account, at most 8,192 bytes, with terminal controls escaped.
+- **Once:** one commit sends the mail and ends the wait, under a key made from the helper's identity. A restart, a reconnect or a repeated delegation with the same key neither loses nor repeats it.
+- **No known ending:** the kind is `note` and the text says why how it ended is unknown. That is the case when the machine has no such helper any more, when it is too old to report endings and the helper's lifetime ended 10 minutes ago, or when it has not answered for a day past that lifetime.
+- **Nobody to tell:** a delegation by the Owner sends no mail. When the sending agent is retired, its waits end with it. While it has no running session the wait is kept, and goes on with its next one.
 
 ### Project initialization options & external agent config
 

@@ -1,5 +1,6 @@
 //! Keyset pages give every retained contact a turn without resident route tasks.
 use super::*;
+use se_store::{StoreResult, remote::RemoteHelper};
 use std::{collections::HashSet, time::Duration};
 use tokio::{task::JoinSet, time::Instant};
 
@@ -7,15 +8,21 @@ use tokio::{task::JoinSet, time::Instant};
 /// pending contact instead waits out a delay that doubles to the ceiling.
 const SCAN: Duration = Duration::from_secs(2);
 const FAILURE_CEILING: Duration = Duration::from_secs(60);
+/// The longest a running helper goes unasked, which bounds how late its sender
+/// hears that it ended.
+const LATER_CEILING: Duration = Duration::from_secs(15);
 /// Hard memory ceiling on retained per-route backoff entries.
 const MAX_HELD_JOBS: usize = 1024;
 /// Maximum concurrent in-flight peer exchanges across pages so slow timeouts
 /// never stall healthy routes.
 const MAX_IN_FLIGHT: usize = 8;
+/// Rows read from one catalog at a time.
+const PAGE: u16 = 20;
 
 enum Job {
     Recover(PendingContact),
     Exchange(Route),
+    Follow(RemoteHelper),
 }
 impl Job {
     /// The peer exchange this job attempts, stable across scans.
@@ -29,33 +36,55 @@ impl Job {
                 &c.request_key,
             )),
             Self::Exchange(r) => serde_json::to_string(&("exchange", &r.peer, &r.target)),
+            Self::Follow(h) => serde_json::to_string(&("follow", &h.peer, &h.target, &h.session)),
         }
         .map_err(|_| poisoned())
+    }
+}
+
+/// Why a job waits before its next attempt.
+#[derive(Clone)]
+enum Hold {
+    Failed(se_types::ErrorBody),
+    Later,
+}
+impl Hold {
+    fn ceiling(&self) -> Duration {
+        match self {
+            Self::Failed(_) => FAILURE_CEILING,
+            Self::Later => LATER_CEILING,
+        }
+    }
+    fn error(self) -> Option<se_types::ErrorBody> {
+        match self {
+            Self::Failed(error) => Some(error),
+            Self::Later => None,
+        }
     }
 }
 
 struct HeldEntry {
     backoff: se_types::Backoff,
     retry_at: Instant,
-    error: se_types::ErrorBody,
+    hold: Hold,
     seen_cycle: u64,
 }
 
-/// Bounded per-route failure backoff. Tracks `seen_cycle` per failed entry so
+/// Bounded per-route backoff. Tracks `seen_cycle` per failed entry so
 /// catalog scans never allocate a per-cycle set over every healthy route.
 #[derive(Default)]
 struct Held {
     jobs: HashMap<String, HeldEntry>,
 }
 impl Held {
-    /// The retained refusal while this job still waits, else `None`.
-    fn waiting(&mut self, key: &str, now: Instant, cycle: u64) -> Option<se_types::ErrorBody> {
+    /// Why this job still waits, else `None`.
+    fn waiting(&mut self, key: &str, now: Instant, cycle: u64) -> Option<Hold> {
         let entry = self.jobs.get_mut(key)?;
         entry.seen_cycle = cycle;
-        (entry.retry_at > now).then(|| entry.error.clone())
+        (entry.retry_at > now).then(|| entry.hold.clone())
     }
-    fn finished(&mut self, key: String, failure: Option<&se_types::ErrorBody>, cycle: u64) {
-        let Some(error) = failure else {
+    fn finished(&mut self, key: String, hold: Option<Hold>, cycle: u64) {
+        let Some(hold) = hold else {
             self.jobs.remove(&key);
             return;
         };
@@ -74,13 +103,16 @@ impl Held {
             }
         }
         let entry = self.jobs.entry(key).or_insert_with(|| HeldEntry {
-            backoff: se_types::Backoff::new(SCAN, FAILURE_CEILING),
+            backoff: se_types::Backoff::new(SCAN, hold.ceiling()),
             retry_at: now,
-            error: error.clone(),
+            hold: hold.clone(),
             seen_cycle: cycle,
         });
+        if std::mem::discriminant(&entry.hold) != std::mem::discriminant(&hold) {
+            entry.backoff = se_types::Backoff::new(SCAN, hold.ceiling());
+        }
         entry.retry_at = now + entry.backoff.failed();
-        entry.error = error.clone();
+        entry.hold = hold;
         entry.seen_cycle = cycle;
     }
     /// After a full pass, forget routes and contacts that were neither seen nor in flight.
@@ -91,7 +123,7 @@ impl Held {
 }
 
 struct CourierPool {
-    running: JoinSet<(String, Result<()>)>,
+    running: JoinSet<(String, Result<Progress>)>,
     in_flight: HashSet<String>,
     in_flight_ids: HashMap<tokio::task::Id, String>,
 }
@@ -105,7 +137,7 @@ impl CourierPool {
     }
     fn record_join(
         &mut self,
-        result: std::result::Result<(String, Result<()>), tokio::task::JoinError>,
+        result: std::result::Result<(String, Result<Progress>), tokio::task::JoinError>,
         held: &mut Held,
         cycle: u64,
     ) -> Option<se_types::ErrorBody> {
@@ -113,9 +145,13 @@ impl CourierPool {
             Ok((key, outcome)) => {
                 self.in_flight.remove(&key);
                 self.in_flight_ids.retain(|_, k| k != &key);
-                let body = outcome.err().map(SeError::into_body);
-                held.finished(key, body.as_ref(), cycle);
-                body
+                let hold = match outcome {
+                    Ok(Progress::Done) => None,
+                    Ok(Progress::Later) => Some(Hold::Later),
+                    Err(error) => Some(Hold::Failed(error.into_body())),
+                };
+                held.finished(key, hold.clone(), cycle);
+                hold.and_then(Hold::error)
             }
             Err(join_error) => {
                 let body = refused(
@@ -124,7 +160,7 @@ impl CourierPool {
                 .into_body();
                 if let Some(key) = self.in_flight_ids.remove(&join_error.id()) {
                     self.in_flight.remove(&key);
-                    held.finished(key, Some(&body), cycle);
+                    held.finished(key, Some(Hold::Failed(body.clone())), cycle);
                 }
                 Some(body)
             }
@@ -147,25 +183,100 @@ impl CourierPool {
     }
 }
 
-fn interleave_jobs(routes: Vec<Route>, pending: Vec<(PendingContact, u64)>) -> Vec<Job> {
-    let mut routes = routes.into_iter();
-    let mut pending = pending.into_iter();
-    let mut jobs = Vec::with_capacity(40);
-    // Interleave recovery and delivery so neither stream can starve the other.
-    loop {
-        let next_pending = pending.next();
-        let next_route = routes.next();
-        if next_pending.is_none() && next_route.is_none() {
-            break;
-        }
-        if let Some((contact, _)) = next_pending {
-            jobs.push(Job::Recover(contact));
-        }
-        if let Some(route) = next_route {
-            jobs.push(Job::Exchange(route));
+/// One catalog's place in the current pass.
+#[derive(Clone)]
+enum Place<C> {
+    At(C),
+    Read,
+}
+impl<C> Place<C> {
+    fn page<T>(
+        &self,
+        read: impl FnOnce(&C) -> StoreResult<(Vec<T>, bool)>,
+    ) -> StoreResult<(Vec<T>, bool)> {
+        match self {
+            Self::At(cursor) => read(cursor),
+            Self::Read => Ok((Vec::new(), false)),
         }
     }
-    jobs
+    fn after(last: Option<C>, more: bool) -> Self {
+        match last {
+            Some(cursor) if more => Self::At(cursor),
+            _ => Self::Read,
+        }
+    }
+}
+
+/// One finite pass over everything saved for a source.
+struct Pass {
+    routes: Place<Option<Route>>,
+    pending: Place<u64>,
+    helpers: Place<u64>,
+    empty: bool,
+    /// How much had been saved when the pass began.
+    saved: u64,
+}
+impl Pass {
+    fn new(saved: u64) -> Self {
+        Self {
+            routes: Place::At(None),
+            pending: Place::At(0),
+            helpers: Place::At(0),
+            empty: true,
+            saved,
+        }
+    }
+    fn over(&self) -> bool {
+        matches!(
+            (&self.routes, &self.pending, &self.helpers),
+            (Place::Read, Place::Read, Place::Read)
+        )
+    }
+    /// The next page of each catalog, taking turns so that none starves another.
+    async fn jobs(
+        &mut self,
+        host: &dyn ReturnMailHost,
+        source: RemoteAgentAddress,
+    ) -> Result<Vec<Job>> {
+        let places = (
+            self.routes.clone(),
+            self.pending.clone(),
+            self.helpers.clone(),
+        );
+        let (routes, pending, helpers) = background_read(host, move |p| {
+            Ok((
+                places
+                    .0
+                    .page(|after| p.remote_mail_catalog(&source, after.as_ref(), PAGE))?,
+                places
+                    .1
+                    .page(|after| p.remote_pending_contact_page(&source, *after, PAGE))?,
+                places
+                    .2
+                    .page(|after| p.remote_helper_page(&source, *after, PAGE))?,
+            ))
+        })
+        .await?;
+        self.routes = Place::after(routes.0.last().cloned().map(Some), routes.1);
+        self.pending = Place::after(pending.0.last().map(|(_, seq)| *seq), pending.1);
+        self.helpers = Place::after(helpers.0.last().map(|(_, seq)| *seq), helpers.1);
+        let mut streams: [std::vec::IntoIter<Job>; 3] = [
+            pending
+                .0
+                .into_iter()
+                .map(|(c, _)| Job::Recover(c))
+                .collect(),
+            routes.0.into_iter().map(Job::Exchange).collect(),
+            helpers.0.into_iter().map(|(h, _)| Job::Follow(h)).collect(),
+        ]
+        .map(|jobs: Vec<Job>| jobs.into_iter());
+        let mut jobs = Vec::with_capacity(streams.iter().map(ExactSizeIterator::len).sum());
+        while streams.iter().any(|stream| stream.len() > 0) {
+            jobs.extend(streams.iter_mut().filter_map(Iterator::next));
+        }
+        self.empty &= jobs.is_empty();
+        Ok(jobs)
+    }
 }
 
 impl CourierPool {
@@ -183,13 +294,18 @@ impl CourierPool {
             let result = tokio::time::timeout(Duration::from_secs(10), async {
                 source.context().check_current()?;
                 match job {
-                    Job::Recover(contact) => {
+                    Job::Recover(contact) => mailboxes
+                        .recover_contact(host.as_ref(), &source, contact)
+                        .await
+                        .map(|()| Progress::Done),
+                    Job::Exchange(route) => mailboxes
+                        .mail_cycle(host.as_ref(), &source, &route)
+                        .await
+                        .map(|()| Progress::Done),
+                    Job::Follow(helper) => {
                         mailboxes
-                            .recover_contact(host.as_ref(), &source, contact)
+                            .follow_helper(host.as_ref(), &source, &helper)
                             .await
-                    }
-                    Job::Exchange(route) => {
-                        mailboxes.mail_cycle(host.as_ref(), &source, &route).await
                     }
                 }
             })
@@ -210,17 +326,15 @@ impl Mailboxes {
         self: Arc<Self>,
         host: Arc<dyn ReturnMailHost>,
         source: VerifiedSourceSession,
+        name: String,
         status: Arc<Mutex<Option<se_types::ErrorBody>>>,
     ) -> Result<()> {
-        let mut route_cursor = None;
-        let mut pending_cursor = 0;
         let mut scan_failure = None;
-        let mut routes_done = false;
-        let mut pending_done = false;
         let mut held = Held::default();
         let mut pool = CourierPool::new();
         let mut cycle: u64 = 1;
         let mut scan = se_types::Backoff::new(SCAN, FAILURE_CEILING);
+        let mut pass = Pass::new(self.saved.load(Ordering::Acquire));
         loop {
             if host.check_open().is_err() || source.context().check_current().is_err() {
                 return Ok(());
@@ -229,27 +343,10 @@ impl Mailboxes {
                 *status.lock().map_err(|_| poisoned())? = Some(body.clone());
                 scan_failure.get_or_insert(body);
             }
-            let address = source.source().address();
-            let after = route_cursor.clone();
-            let pages = background_read(host.as_ref(), move |p| {
-                Ok((
-                    if routes_done {
-                        (Vec::new(), false)
-                    } else {
-                        p.remote_mail_catalog(&address, after.as_ref(), 20)?
-                    },
-                    if pending_done {
-                        (Vec::new(), false)
-                    } else {
-                        p.remote_pending_contact_page(&address, pending_cursor, 20)?
-                    },
-                ))
-            })
-            .await;
-            let ((routes, more_routes), (pending, more_pending)) = match pages {
-                Ok(pages) => {
+            let jobs = match pass.jobs(host.as_ref(), source.source().address()).await {
+                Ok(jobs) => {
                     scan.succeeded();
-                    pages
+                    jobs
                 }
                 Err(error) => {
                     *status.lock().map_err(|_| poisoned())? = Some(error.into_body());
@@ -257,26 +354,14 @@ impl Mailboxes {
                     continue;
                 }
             };
-            routes_done = !more_routes;
-            pending_done = !more_pending;
-            route_cursor = if more_routes {
-                routes.last().cloned()
-            } else {
-                None
-            };
-            pending_cursor = if more_pending {
-                pending.last().map_or(0, |(_, seq)| *seq)
-            } else {
-                0
-            };
             let now = Instant::now();
-            for job in interleave_jobs(routes, pending) {
+            for job in jobs {
                 let key = job.key()?;
                 if pool.in_flight.contains(&key) {
                     continue;
                 }
-                if let Some(error) = held.waiting(&key, now, cycle) {
-                    scan_failure.get_or_insert(error);
+                if let Some(hold) = held.waiting(&key, now, cycle) {
+                    scan_failure = scan_failure.or(hold.error());
                     continue;
                 }
                 while pool.running.len() >= MAX_IN_FLIGHT {
@@ -294,19 +379,18 @@ impl Mailboxes {
                 *status.lock().map_err(|_| poisoned())? = Some(body.clone());
                 scan_failure.get_or_insert(body);
             }
-            if !more_routes && !more_pending {
-                *status.lock().map_err(|_| poisoned())? = scan_failure.take();
-                routes_done = false;
-                pending_done = false;
-                held.end_cycle(cycle, &pool.in_flight);
-                cycle = cycle.wrapping_add(1).max(1);
+            if !pass.over() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
             }
-            let pause = if more_routes || more_pending {
-                Duration::from_millis(25)
-            } else {
-                SCAN
-            };
-            tokio::time::sleep(pause).await;
+            *status.lock().map_err(|_| poisoned())? = scan_failure.take();
+            held.end_cycle(cycle, &pool.in_flight);
+            cycle = cycle.wrapping_add(1).max(1);
+            if pass.empty && pool.running.is_empty() && self.end_idle(&name, pass.saved)? {
+                return Ok(());
+            }
+            tokio::time::sleep(SCAN).await;
+            pass = Pass::new(self.saved.load(Ordering::Acquire));
         }
     }
 }
@@ -320,7 +404,7 @@ mod tests {
         let mut held = Held::default();
         let err = refused("peer unreachable").into_body();
         for i in 0..(MAX_HELD_JOBS + 256) {
-            held.finished(format!("route-{i}"), Some(&err), 1);
+            held.finished(format!("route-{i}"), Some(Hold::Failed(err.clone())), 1);
         }
         assert!(held.jobs.len() <= MAX_HELD_JOBS);
         let kept = held.jobs.keys().next().cloned();
@@ -340,7 +424,7 @@ mod tests {
         pool.in_flight.insert(key.clone());
         let handle = pool.running.spawn(async move {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            (key, Ok(()))
+            (key, Ok(Progress::Done))
         });
         let id = handle.id();
         pool.in_flight_ids.insert(id, "route-abort".to_owned());

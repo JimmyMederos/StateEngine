@@ -174,7 +174,7 @@ pub(super) async fn transport(
         // Fixed Host/SNI localhost, no Origin/cookies/credential header, and no redirect.
         // TCP goes only to the already validated address; no URI DNS lookup occurs.
         let uri = format!("ws://localhost{path}");
-        let (socket, _) = tokio_tungstenite::client_async_with_config(uri, io, Some(ws_config)).await
+        let (socket, reply) = tokio_tungstenite::client_async_with_config(uri, io, Some(ws_config)).await
             .map_err(|error| match error {
                 tokio_tungstenite::tungstenite::Error::Io(_)
                 | tokio_tungstenite::tungstenite::Error::ConnectionClosed
@@ -182,7 +182,7 @@ pub(super) async fn transport(
                 | tokio_tungstenite::tungstenite::Error::Protocol(tokio_tungstenite::tungstenite::error::ProtocolError::HandshakeIncomplete) => unavailable("native client WebSocket Upgrade interrupted"),
                 _ => auth::refused("native client WebSocket Upgrade or protocol refused; correct the explicit route before retrying"),
             })?;
-        Ok::<_, SeError>(socket)
+        Ok::<_, SeError>(se_remote::channel::upgraded(socket, &reply))
     }).await.map_err(|_| unavailable("TCP/HTTP header deadline exceeded (10seconds)"))??;
     Ok(socket)
 }

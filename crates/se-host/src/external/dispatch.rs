@@ -109,25 +109,13 @@ pub(crate) async fn execute(
             project,
             chief_home,
         } => execute_tool_approval_list(router, project.as_ref(), chief_home.as_ref()),
-        ExternalCall::ToolApprovalDecide {
-            project,
-            chief_home,
-            target,
-            exact_id,
-            approve,
-            option_id,
-            reason,
-        } => {
-            let decision = crate::OwnerDecision {
-                project: project.as_ref(),
-                chief_home: chief_home.as_ref(),
-                target: &target,
-                exact_id,
-                approve,
-                option_id: option_id.as_deref(),
-                reason: reason.as_deref(),
-            };
-            execute_tool_approval_decide(router, decision, deadline).await
+        ExternalCall::ToolApprovalDecide(decision) => {
+            execute_tool_approval_decide(router, decision.as_owner(), deadline).await
+        }
+        ExternalCall::RemoteApproval(call) => {
+            crate::runtime::remote::approvals::execute(&router.execution, *call, deadline)
+                .await
+                .map(DispatchOutput::plain)
         }
         ExternalCall::SessionActivity {
             lease,
@@ -204,7 +192,7 @@ fn execute_tool_approval_list(
     let approvals = custody.list_approvals(project, chief_home)?;
     Ok(DispatchOutput::plain(encode(
         "se.approval-list/v1",
-        &crate::approvals::bounded_list(approvals)?,
+        &crate::approvals::bounded_list(approvals, crate::approvals::MAX_LIST_BYTES)?,
     )?))
 }
 

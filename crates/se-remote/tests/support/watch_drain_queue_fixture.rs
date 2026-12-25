@@ -24,6 +24,7 @@ impl Queue {
                 terminal: StdMutex::new(None),
             }),
             tasks: tokio::sync::Mutex::new(Vec::new()),
+            peer: RemoteCapabilities::default(),
         });
         let (guard, rx) = connection.subscribe(call, invocation)?;
         Ok(Self {

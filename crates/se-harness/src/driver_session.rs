@@ -3,7 +3,7 @@
 use crate::{
     CallContext,
     acp::{ActiveProgress, CompletedTurn, Observation, OfferFailure},
-    harness::binding::{ApprovalAnswer, PendingApproval},
+    harness::binding::{ApprovalAnswer, FormAnswer, PendingApproval},
 };
 use se_types::Result;
 use serde_json::Value;
@@ -138,6 +138,17 @@ impl DriverSession {
                     .resolve_approval(harness_request_id, decision, reason, cx)
                     .await
             }
+        }
+    }
+    pub async fn answer_form(
+        &self,
+        harness_request_id: &str,
+        answer: FormAnswer<'_>,
+        cx: CallContext,
+    ) -> Result<()> {
+        match self {
+            Self::Acp(session) => session.answer_form(harness_request_id, answer, cx).await,
+            Self::PiRpc(_) => Err(crate::harness::binding::no_forms()),
         }
     }
     pub fn completed(&self, request: u64) -> Result<CompletedTurn> {

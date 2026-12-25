@@ -33,6 +33,7 @@ fn omission(value: &Omission) -> String {
 }
 pub(super) fn list(value: &RemoteListOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "Agents (project = workspace; agent = saved worker):")?;
+    let mut unread = None;
     for row in value.agents.items() {
         writeln!(
             out,
@@ -45,8 +46,41 @@ pub(super) fn list(value: &RemoteListOutput, out: &mut impl Write) -> io::Result
             terminal::line(&fact(&row.status, status)),
             terminal::line(&fact(&row.pending, u64::to_string))
         )?;
+        match &row.pending_approvals {
+            Some(Read::Present { value }) => approvals(value, out)?,
+            Some(other) => unread = Some(other),
+            None => {}
+        }
+    }
+    if let Some(unread) = unread {
+        let why = fact(unread, |_| String::new());
+        writeln!(out, "Waiting for your approval: {}", terminal::line(&why))?;
     }
     super::read::omissions(&value.agents, out)
+}
+fn approvals(value: &RemoteAgentApprovals, out: &mut impl Write) -> io::Result<()> {
+    for item in &value.waiting {
+        writeln!(
+            out,
+            "    needs your approval: {}  {} — {}",
+            terminal::line(&item.approval_id),
+            terminal::line(&item.tool),
+            terminal::line(&item.summary)
+        )?;
+    }
+    if !value.complete {
+        writeln!(
+            out,
+            "    More approvals wait on that machine than fit here, so this agent may have others."
+        )?;
+    }
+    if value.waiting.is_empty() && value.complete {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "    Read and answer them with `se remote approvals` and the same --host."
+    )
 }
 fn short_status(value: &RemoteAgentStatus) -> &'static str {
     match value {

@@ -2,6 +2,7 @@
 use super::*;
 
 pub(crate) fn validate_returns(c: &Connection, batch: &AtomicBatch) -> StoreResult<bool> {
+    validate_endings(batch)?;
     if !batch.events.iter().any(|event| {
         matches!(
             &event.body,

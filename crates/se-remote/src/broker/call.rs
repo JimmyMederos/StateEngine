@@ -1,5 +1,8 @@
 //! Closed per-call scope checks and client dispatch.
-use super::*;
+use super::{
+    approvals::{attach, waiting},
+    *,
+};
 impl<B: Budget> RemoteBroker<B> {
     /// Native admission precedes this call; human key selection also requires
     /// the verified current console/ancestry observation.
@@ -125,7 +128,15 @@ impl<B: Budget> RemoteBroker<B> {
         let call = call_context(source);
         call.invocation(&b.config.device, RemoteRequest::List(request.clone()))?;
         let client = self.connection(b, &call).await?;
-        let result = client.list(call_context(source), request.clone()).await?;
+        let (result, waiting) =
+            tokio::join!(client.list(call_context(source), request.clone()), async {
+                // Only the Owner hears what waits for the Owner.
+                match source {
+                    None => Some(waiting(client.as_ref(), &request.targets).await),
+                    Some(_) => None,
+                }
+            });
+        let mut result = result?;
         call.check_current()?;
         check_size(&result, request.budget)?;
         if result.schema != RemoteListResult::SCHEMA
@@ -138,6 +149,9 @@ impl<B: Budget> RemoteBroker<B> {
             return Err(refused(
                 "remote list returned a mismatched schema or target",
             ));
+        }
+        if let Some(waiting) = waiting {
+            attach(result.body.agents.items_mut(), &waiting);
         }
         Ok(result.body.into())
     }

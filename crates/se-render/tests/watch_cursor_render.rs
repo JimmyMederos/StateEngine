@@ -103,6 +103,7 @@ fn sample_watch_snapshot(
             },
         },
         pending: Read::Present { value: 2 },
+        pending_approvals: None,
     };
     Ok(Box::new(RemoteResponse {
         schema: RemoteListResult::SCHEMA.into(),

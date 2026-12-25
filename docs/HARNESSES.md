@@ -136,7 +136,10 @@ permission request without preset filtering, and even then StateEngine still pic
 only an `"allow once"` option and cancels any request that does not offer exactly one.
 When an agent offers several `"allow once"` options, StateEngine never picks for you:
 the request waits for the Owner, who names one with `se approve <approval> --option <id>`
-(`se deny` takes `--option` too). For Gemini CLI under `default` and `full`, StateEngine sets
+(`se deny` takes `--option` too). An agent that supports forms may also ask you to fill one in.
+No preset answers a form: it waits for the Owner, who runs
+`se approve <approval> --form '{"FIELD": ANSWER}'` or `se deny <approval>`. Under a profile
+that never asks, the form is declined. For Gemini CLI under `default` and `full`, StateEngine sets
 `GEMINI_CLI_TRUST_WORKSPACE=true` for the Owner-registered project folder so Gemini
 loads its StateEngine MCP server (this also permits repo-local `.gemini/settings.json`;
 Gemini remains unavailable under `locked`). For Antigravity under `default`,

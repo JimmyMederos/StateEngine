@@ -93,6 +93,8 @@ pub enum ActiveSessionProfile {
 pub struct OwnerDecision<'a> {
     pub project: Option<&'a se_types::ProjectId>,
     pub chief_home: Option<&'a se_types::ProjectId>,
+    /// The agent an approval ID must belong to, when the caller names one.
+    pub agent: Option<&'a se_types::AgentId>,
     /// An approval ID or, unless `exact_id`, an agent with one pending approval.
     pub target: &'a str,
     pub exact_id: bool,
@@ -100,6 +102,8 @@ pub struct OwnerDecision<'a> {
     /// One of the request's offered `options`, by its listed `id`.
     pub option_id: Option<&'a str>,
     pub reason: Option<&'a str>,
+    /// The Owner's answers, when the request is a form.
+    pub form_response: Option<&'a serde_json::Map<String, serde_json::Value>>,
 }
 
 /// The launch/stop/remove coordinator's entry: it resolves a core custody plan

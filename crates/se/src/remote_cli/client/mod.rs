@@ -632,6 +632,7 @@ mod tests {
                 value: RemoteAgentStatus::Running { session, lifecycle },
             },
             pending: Read::Present { value: 0 },
+            pending_approvals: None,
         };
         Ok(RemoteWatchOutput {
             observation_clock: None,

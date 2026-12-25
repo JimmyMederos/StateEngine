@@ -1,5 +1,5 @@
 //! Public provenance for native source-side return delivery; no credentials.
-use se_types::{Cursor, MessageId, remote::*};
+use se_types::{Cursor, MessageId, SessionId, remote::*};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,9 +47,53 @@ pub struct ReturnAttribution {
     pub principal: RemotePrincipalId,
 }
 
+/// One temporary helper that `source` started on `peer`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteHelperId {
+    pub source: RemoteAgentAddress,
+    pub peer: RemoteHostId,
+    pub target: RemoteTarget,
+    pub session: SessionId,
+}
+
+/// A helper whose ending its sender has yet to hear. The event that records it
+/// carries the sending agent and that agent's session.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteHelper {
+    pub source: RemoteAgentAddress,
+    pub peer: RemoteHostId,
+    pub target: RemoteTarget,
+    pub session: SessionId,
+    /// The helper's display name, already safe to print.
+    pub name: String,
+    /// The saved name of the paired machine.
+    pub alias: String,
+    /// When the destination's own lifetime limit has passed for certain.
+    pub expires_at_us: i64,
+}
+impl RemoteHelper {
+    pub fn id(&self) -> RemoteHelperId {
+        RemoteHelperId {
+            source: self.source.clone(),
+            peer: self.peer,
+            target: self.target.clone(),
+            session: self.session.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MailboxChange {
+    HelperStarted {
+        record: RemoteHelper,
+    },
+    /// Its sender was told how it ended, in the same commit.
+    HelperEnded {
+        helper: RemoteHelperId,
+    },
     Pending {
         record: PendingContact,
     },

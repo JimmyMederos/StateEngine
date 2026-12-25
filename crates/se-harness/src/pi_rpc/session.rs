@@ -167,6 +167,7 @@ impl Session {
                     .map(super::permission::PendingPermission::view)
                     .collect()
             }),
+            form_open: false,
             completed: state.completed.iter().map(|c| c.request).collect(),
             autonomous_pending: false,
             last_prompt_error: None,

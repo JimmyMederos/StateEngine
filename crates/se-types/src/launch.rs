@@ -50,3 +50,13 @@ impl LaunchDetails {
         }
     }
 }
+
+/// Terminal reason why a temporary agent was retired.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RetirementReason {
+    Completed,
+    Cancelled,
+    ParentEnded,
+    Expired,
+}
