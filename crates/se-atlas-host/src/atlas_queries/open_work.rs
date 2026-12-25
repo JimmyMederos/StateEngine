@@ -3,7 +3,11 @@
 //! and what else was edited meanwhile.
 use super::{names, touched};
 use crate::service::{LatestEdit, Root};
-use se_atlas::{errors::AtlasResult, index::store::now_unix_ms, query::outlines::Outlines};
+use se_atlas::{
+    errors::AtlasResult,
+    index::{extract::is_module_source, store::now_unix_ms},
+    query::outlines::Outlines,
+};
 use se_core::ops::IMPACT_DIFF_PATHS;
 use se_types::{AgentId, code::*};
 use std::{
@@ -82,9 +86,11 @@ pub fn open_work(
     });
     let leftovers: Vec<LeftoverLine> = left.take(LISTED).collect();
     let lines: u64 = names.found.iter().map(|n| u64::from(n.code.lines)).sum();
-    // A file whose text the index does not have yet, or that has no whole
-    // outline, may have lost names nobody looked for.
-    let compared = texts.len() == listed.len() && outlines.cover(&texts);
+    // A source file whose text the index does not have yet, or that has no
+    // whole outline, may have lost names nobody looked for.
+    let read: BTreeSet<&str> = texts.iter().map(|text| text.path).collect();
+    let unread = |path: &str| is_module_source(path) && !read.contains(path);
+    let compared = !listed.iter().any(|path| unread(path.as_str())) && outlines.cover(&texts);
     let known = !changed.more
         && compared
         && edits.len() < READ

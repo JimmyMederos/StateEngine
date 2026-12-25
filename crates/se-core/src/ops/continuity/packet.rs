@@ -498,22 +498,19 @@ fn trim_turn(
     needed: usize,
 ) -> Result<bool> {
     if !result.recent_turns.is_empty() {
-        // After a cursor the newest reply goes last; otherwise what the
-        // person last asked for does, while anything else can go first.
+        // What the person last asked for outlasts the other turns, and after
+        // a cursor the newest reply outlasts even that.
         let turns = &result.recent_turns;
-        let (last, asked) = (turns.len() - 1, input.since.is_none());
-        let protected = if asked {
-            let said = |turn: &RecentTurn| conversation::person(&turn.role, &turn.preview);
-            turns.iter().rposition(said).filter(|_| last > 0)
-        } else {
-            turns.iter().rposition(|turn| turn.role == "assistant")
-        };
-        let index = match protected {
-            Some(0) if asked => 1,
-            Some(0) => last,
-            _ => 0,
-        };
-        if protected == Some(0) && last == 0 {
+        let last = turns.len() - 1;
+        let said = |turn: &RecentTurn| conversation::person(&turn.role, &turn.preview);
+        let asked = turns.iter().rposition(said);
+        let reply = || turns.iter().rposition(|turn| turn.role == "assistant");
+        let reply = input.since.as_ref().and_then(|_| reply());
+        let index = (0..=last)
+            .find(|at| Some(*at) != asked && Some(*at) != reply)
+            .or(asked)
+            .unwrap_or(0);
+        if reply == Some(0) && last == 0 {
             let turn = &mut result.recent_turns[0];
             let shown = turn.preview.len() + turn.tail.len();
             let limit = shown.saturating_sub(needed - input.byte_budget as usize + 8);

@@ -453,6 +453,10 @@ fn unrelated_private_head_cannot_block_bound_continuity() -> Check {
 #[test]
 fn the_last_request_outlives_the_replies_a_small_packet_leaves_out() -> Check {
     let mut h = Harness::new()?;
+    let start = h.resume(
+        h.scope(&h.f.a, Some(h.a.clone())),
+        resume_request(8192, None),
+    )??;
     h.say(6, Role::User, "please finish the export")?;
     for at in 7..19 {
         h.say(
@@ -478,6 +482,21 @@ fn the_last_request_outlives_the_replies_a_small_packet_leaves_out() -> Check {
     let left_out = seen.omissions.iter().find(|o| o.section == "recent_turns");
     let left_out = left_out.and_then(|o| o.count).ok_or("nothing left out")?;
     assert_eq!(left_out + shown.len() as u64, 19);
+    // The same when only what is new since then is asked for.
+    let mut ask = resume_request(6144, None);
+    ask.since = Some(start.cursor);
+    let seen = h.resume(h.scope(&h.f.a, Some(h.a.clone())), ask)??;
+    let shown: Vec<&str> = seen.recent_turns.iter().map(|t| &*t.preview).collect();
+    assert_eq!(
+        shown.first(),
+        Some(&"please finish the export"),
+        "{shown:?}"
+    );
+    assert!(
+        shown
+            .last()
+            .is_some_and(|last| last.starts_with("reply 18"))
+    );
     h.finish()
 }
 
@@ -488,7 +507,7 @@ fn resume_shows_what_was_said_and_last_asked_for_not_the_notices() -> Check {
     let mut h = Harness::new()?;
     let notice = "<task-notification> a background task ended";
     let asked = "<command-name>/ship</command-name>\n<command-args>the export</command-args>";
-    let bare = "<command-name>/compact</command-name>\n<command-args></command-args>";
+    let bare = "<command-name>/compact</command-name>\n<command-args>keep it short</command-args>";
     let turns = [
         (Role::User, asked),
         (Role::Assistant, "I will start with the parser"),

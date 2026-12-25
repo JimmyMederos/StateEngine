@@ -29,6 +29,7 @@ pub enum Bounded<T> {
 #[derive(Default)]
 pub struct ReadSlot {
     busy: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
 }
 
 /// Frees the slot when the read ends, even by unwinding.
@@ -52,17 +53,24 @@ impl ReadSlot {
     }
 
     /// The same, but a read that finds the slot taken waits for it as long
-    /// as its deadline allows.
+    /// as its deadline allows. Only one waits, as it keeps its caller's
+    /// thread; any further one is told so at once.
     pub fn queued<T: Send + 'static>(
         &self,
         deadline: Instant,
         read: impl FnOnce() -> T + Send + 'static,
     ) -> Bounded<T> {
-        while self.busy.swap(true, Ordering::AcqRel) {
-            if Instant::now() >= deadline {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            if self.waiting.swap(true, Ordering::AcqRel) {
                 return Bounded::Busy;
             }
-            thread::sleep(POLL);
+            let _waiting = Release(Arc::clone(&self.waiting));
+            while self.busy.swap(true, Ordering::AcqRel) {
+                if Instant::now() >= deadline {
+                    return Bounded::Busy;
+                }
+                thread::sleep(POLL);
+            }
         }
         self.run(deadline, read)
     }
@@ -95,5 +103,37 @@ impl ReadSlot {
                 Bounded::Failed("the read thread stopped without an answer".into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Many agents that come back at once must not keep every thread of the
+    /// host: one reads, one waits its turn, the rest go on without.
+    #[test]
+    fn one_read_waits_for_the_slot_and_a_further_one_does_not() {
+        let slot = Arc::new(ReadSlot::default());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (go, held) = mpsc::channel::<()>();
+        let queue = |read: Box<dyn FnOnce() -> u8 + Send>| {
+            let slot = Arc::clone(&slot);
+            thread::spawn(move || slot.queued(deadline, read))
+        };
+        let until = |flag: &AtomicBool| {
+            while !flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(POLL);
+            }
+        };
+        let first = queue(Box::new(move || held.recv().map_or(0, |()| 1)));
+        until(&slot.busy);
+        let second = queue(Box::new(|| 2));
+        until(&slot.waiting);
+        assert!(matches!(slot.queued(deadline, || 3), Bounded::Busy));
+        assert!(go.send(()).is_ok());
+        assert!(matches!(first.join(), Ok(Bounded::Done(1))));
+        assert!(matches!(second.join(), Ok(Bounded::Done(2))));
+        assert!(matches!(slot.queued(deadline, || 4), Bounded::Done(4)));
     }
 }

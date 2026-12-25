@@ -208,25 +208,32 @@ fn add_work(
     let read = move |port: &dyn AtlasReadPort| {
         let root = root.map_err(se_types::SeError::from)?;
         let index = port.summary(&project, root.as_ref())?;
+        if matches!(index.state, IndexState::Disabled | IndexState::NotBuilt) {
+            return Ok(None);
+        }
         if !crate::atlas_queries::readable(&index) {
-            return Err(se_core::scope::unreadable("index", "it is not built yet"));
+            let progress = "it is not ready; se status shows its progress";
+            return Err(se_core::scope::unreadable("code index", progress));
         }
         let engine = port.engine(&project, Some(&index.root))?;
         let until = deadline - WORK_MARGIN;
         let read = || crate::atlas_queries::open_work(&engine, viewer.as_ref(), until);
-        engine.contained("the open work of a session", read)
+        engine
+            .contained("the open work of a session", read)
+            .map(Some)
     };
     let why = match owner.queued(deadline, read) {
+        // Nothing to say where Atlas is off, as the map's note does.
         Bounded::Done(Ok(found)) => {
-            into.work = Some(found);
+            into.work = found;
             return;
         }
         Bounded::Done(Err(error)) => error.body.message(),
-        Bounded::Late => "not in time".into(),
-        Bounded::Busy => "others were read first".into(),
+        Bounded::Late => "not in time; ask: impact --diff".into(),
+        Bounded::Busy => "others were read first; ask: impact --diff".into(),
         Bounded::Failed(reason) => reason,
     };
-    into.work_note = Some(format!("not read ({why}); ask: impact --diff"));
+    into.work_note = Some(format!("not read: {why}"));
 }
 /// The project's map, or a note saying why there is none.
 fn read_map(

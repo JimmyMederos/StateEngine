@@ -25,7 +25,9 @@ impl<'a> Outlines<'a> {
     /// version it has, so none could lose a name unseen.
     pub fn cover(&self, files: &[Texts<'_>]) -> bool {
         let held = |side: &HashMap<&str, Extracted>, path: &str, text: Option<&[u8]>| {
-            text.is_none() || side.get(path).is_some_and(whole)
+            // What is no text at all, such as an image, declares nothing.
+            let known = |found: &Extracted| found.flags & flags::BINARY != 0 || whole(found);
+            text.is_none() || side.get(path).is_some_and(known)
         };
         let mut code = files.iter().filter(|file| is_module_source(file.path));
         code.all(|file| {

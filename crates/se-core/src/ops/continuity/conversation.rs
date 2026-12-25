@@ -26,6 +26,16 @@ const AUTOMATED: [&str; 14] = [
     "Tool loaded.",
 ];
 
+/// Slash commands that set up the provider, whatever is written after them.
+const SETTINGS: [&str; 6] = [
+    "/compact<",
+    "/model<",
+    "/effort<",
+    "/rename<",
+    "/resume<",
+    "/add-dir<",
+];
+
 /// At most `limit` turns, oldest first: the newest that somebody said, and in
 /// place of the oldest of them a person's last words when they are further
 /// back. Every turn left out is counted.
@@ -112,10 +122,18 @@ pub(super) fn person(role: &str, text: &str) -> bool {
 
 fn automated(text: &str) -> bool {
     let text = text.trim_start();
-    // A slash command is a request when the person wrote something after it.
+    // A slash command is a request when the person wrote something after it
+    // that is not for the provider itself.
     if text.starts_with("<command-") {
-        let written = text.split_once("<command-args>").map(|(_, rest)| rest);
-        return written.is_none_or(|rest| rest.trim_start().starts_with("</command-args>"));
+        let after = |tag| {
+            text.split_once(tag)
+                .map_or("", |(_, rest)| rest.trim_start())
+        };
+        let own = SETTINGS
+            .iter()
+            .any(|name| after("<command-name>").starts_with(name));
+        let written = after("<command-args>");
+        return own || written.is_empty() || written.starts_with("</command-args>");
     }
     AUTOMATED.iter().any(|start| text.starts_with(start))
 }

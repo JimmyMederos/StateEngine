@@ -7,8 +7,7 @@ mod support;
 use se_atlas_host::atlas_queries::{Surface, compact, open_work};
 use se_core::ops::{AnyOutput, AtlasImpact, AtlasRead};
 use se_types::code::{
-    AtlasPrincipal, AtlasText as _, ChangedName, DiffScope, EditedFile, NameChange, OpenWork,
-    UsePlace,
+    AtlasPrincipal, AtlasText as _, ChangedName, DiffScope, NameChange, OpenWork, UsePlace,
 };
 use serde_json::json;
 use std::{path::Path, process::Command};
@@ -576,16 +575,16 @@ fn open_work_names_uncommitted_files_and_what_a_rename_left() -> TestResult {
         ..OpenWork::default()
     };
     assert_eq!(work()?, clean);
-    live.repo.write("notes.txt", "later\n")?;
+    // A file with no names to lose, known to Git alone, leaves no doubt.
+    live.repo.write("shot.png", "\u{0}\u{1}pixels")?;
     let renamed = GUARD.replace("fn exact_host", "fn host_matches");
     live.repo.write("src/guard.rs", &renamed)?;
     let found = wait_until(SETTLE_TIMEOUT, "the edits indexed", || {
         let found = work()?;
-        let seen = |file: &EditedFile| file.minutes_ago.is_some();
-        let seen = found.uncommitted.len() == 2 && found.uncommitted.iter().all(seen);
-        Ok(seen.then_some(found))
+        Ok((!found.leftovers.is_empty()).then_some(found))
     })?;
-    assert!(!found.leftovers.is_empty(), "{found:?}");
+    assert_eq!((found.changed, found.more), (Some(2), Some(0)), "{found:?}");
+    assert_eq!(found.uncommitted[0].path, "src/guard.rs", "latest first");
     for line in &found.leftovers {
         assert_eq!(line.name, "exact_host");
         assert_eq!(line.now.as_deref(), Some("host_matches"));
@@ -596,6 +595,7 @@ fn open_work_names_uncommitted_files_and_what_a_rename_left() -> TestResult {
     git(live.repo.path(), &["commit", "-q", "-m", "done"])?;
     let after = work()?;
     assert_eq!(after.uncommitted, []);
-    assert_eq!(after.also_edited.len(), 2, "{after:?}");
+    assert_eq!(after.changed, Some(0));
+    assert_eq!(after.also_edited[0].path, "src/guard.rs", "{after:?}");
     Ok(())
 }

@@ -389,10 +389,11 @@ mod tests {
             files.iter().map(whole).collect(),
             false,
             index.clone(),
-            Duration::from_millis(50),
+            // Long enough to begin a walk on a busy machine.
+            Duration::from_millis(400),
             |target| {
                 calls.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(800));
                 Ok(target.clone())
             },
             |target, walked| {
