@@ -1,5 +1,6 @@
 //! A question is about the checkout it is asked from: by the command, and by
-//! an MCP server that a harness starts there without a session.
+//! an MCP server that a harness starts there without a session. What an agent
+//! left open in its checkout is shown to the Owner from the same index.
 #![cfg(target_os = "linux")]
 
 #[path = "../../test-support/home_reaper.rs"]
@@ -108,8 +109,9 @@ fn until(expected: &str, ask: impl Fn() -> Case<String>) -> Case<String> {
     }
 }
 
-/// An empty folder of its own, and what stops its host and deletes it again.
-fn scratch(name: &str) -> Case<(PathBuf, host_guard::HostGuard, Scratch)> {
+/// An empty folder of its own, and what deletes it again and, before that,
+/// stops its host.
+fn scratch(name: &str) -> Case<(PathBuf, Scratch, host_guard::HostGuard)> {
     let root = std::env::temp_dir().join(format!("se-{name}-{}", std::process::id()));
     fs::create_dir_all(&root)?;
     let root = root.canonicalize()?;
@@ -117,14 +119,14 @@ fn scratch(name: &str) -> Case<(PathBuf, host_guard::HostGuard, Scratch)> {
     let mut down = se(&root, &root);
     down.arg("down");
     let host = host_guard::HostGuard::arm(down, &root.join("state"), true)?;
-    Ok((root, host, scratch))
+    Ok((root, scratch, host))
 }
 
 /// Every kind of question waits for an index that is only being opened, so
 /// the very first one in a new worktree is answered.
 #[test]
 fn the_first_question_in_a_new_worktree_is_answered() -> Case<()> {
-    let (root, _host, _scratch) = scratch("first")?;
+    let (root, _scratch, _host) = scratch("first")?;
     let main = project(&root, "main")?;
     for kind in ["find", "refs", "impact"] {
         let (tree, name) = (root.join(kind), format!("only_in_{kind}"));
@@ -148,7 +150,7 @@ fn the_first_question_in_a_new_worktree_is_answered() -> Case<()> {
 
 #[test]
 fn a_question_is_about_the_checkout_it_is_asked_from() -> Case<()> {
-    let (root, _host, _scratch) = scratch("asked")?;
+    let (root, _scratch, _host) = scratch("asked")?;
     fs::create_dir_all(root.join("stranger/deep"))?;
 
     // The only project answers for a folder outside it, and says so first.
@@ -185,7 +187,7 @@ fn a_question_is_about_the_checkout_it_is_asked_from() -> Case<()> {
 /// silence.
 #[test]
 fn a_worktree_around_a_project_in_a_subfolder_is_told_apart() -> Case<()> {
-    let (root, _host, _scratch) = scratch("inside")?;
+    let (root, _scratch, _host) = scratch("inside")?;
     let whole = root.join("whole");
     fs::create_dir_all(whole.join("part/src"))?;
     fs::write(whole.join("part/src/lib.rs"), "pub fn shared() {}\n")?;
@@ -209,5 +211,50 @@ fn a_worktree_around_a_project_in_a_subfolder_is_told_apart() -> Case<()> {
         let refused = guest(&root, &folder, "shared")?;
         assert!(refused.contains("a registered project"), "{refused}");
     }
+    Ok(())
+}
+
+/// The Owner's look at a saved agent names what its checkout holds open. It is
+/// refused as before without a known agent, and a host that died takes only
+/// that part away.
+#[test]
+fn the_owner_sees_what_a_saved_agent_left_open() -> Case<()> {
+    let (root, _scratch, _host) = scratch("left")?;
+    let main = project(&root, "main")?;
+    let code = |name: &str| format!("mod user;\npub fn {name}() -> &'static str {{ \"main\" }}\n");
+    fs::write(main.join("src/lib.rs"), code("shared"))?;
+    fs::write(main.join("src/user.rs"), "fn it() { crate::shared(); }\n")?;
+    git(&main, &["add", "-A"])?;
+    git(&main, &["commit", "-q", "-m", "two"])?;
+    let run = |args: &[&str]| -> Case<String> {
+        let done = se(&root, &main).args(args).output()?;
+        Ok(String::from_utf8([done.stdout, done.stderr].concat())?)
+    };
+    run(&["agent", "add", "helper", "--external"])?;
+    run(&["up"])?;
+    let look = || run(&["resume", "--preview", "helper"]);
+    until("Every change is committed.", look)?;
+
+    fs::write(main.join("src/lib.rs"), code("common"))?;
+    let seen = until("still says shared, now common: src/user.rs:1", look)?;
+    assert!(seen.contains("not committed: src/lib.rs"), "{seen}");
+    assert!(!seen.contains("is committed"), "{seen}");
+
+    for (args, says) in [
+        (&["resume"][..], "--preview"),
+        (&["resume", "--preview", "nobody"][..], "nobody"),
+    ] {
+        let refused = run(args)?;
+        assert!(refused.contains(says), "{refused}");
+        assert!(!refused.contains("no longer binds"), "{refused}");
+    }
+
+    let status: Value = serde_json::from_str(&run(&["status", "--json"])?)?;
+    let pid = status.pointer("/runtime/process/pid").ok_or("no host")?;
+    let mut kill = Command::new("kill");
+    assert!(kill.args(["-9", &pid.to_string()]).status()?.success());
+    let saved = look()?;
+    assert!(saved.contains("Saved agent context"), "{saved}");
+    assert!(!saved.contains("What is unfinished?"), "{saved}");
     Ok(())
 }

@@ -1,4 +1,5 @@
 use super::{
+    conversation,
     identity::Identity,
     read::{self, Gathered},
     types::*,
@@ -497,18 +498,22 @@ fn trim_turn(
     needed: usize,
 ) -> Result<bool> {
     if !result.recent_turns.is_empty() {
-        let protected = input.since.as_ref().and_then(|_| {
-            result
-                .recent_turns
-                .iter()
-                .rposition(|turn| turn.role == "assistant")
-        });
-        let index = if protected == Some(0) {
-            result.recent_turns.len() - 1
+        // After a cursor the newest reply goes last; otherwise what the
+        // person last asked for does, while anything else can go first.
+        let turns = &result.recent_turns;
+        let (last, asked) = (turns.len() - 1, input.since.is_none());
+        let protected = if asked {
+            let said = |turn: &RecentTurn| conversation::person(&turn.role, &turn.preview);
+            turns.iter().rposition(said).filter(|_| last > 0)
         } else {
-            0
+            turns.iter().rposition(|turn| turn.role == "assistant")
         };
-        if protected == Some(0) && result.recent_turns.len() == 1 {
+        let index = match protected {
+            Some(0) if asked => 1,
+            Some(0) => last,
+            _ => 0,
+        };
+        if protected == Some(0) && last == 0 {
             let turn = &mut result.recent_turns[0];
             let shown = turn.preview.len() + turn.tail.len();
             let limit = shown.saturating_sub(needed - input.byte_budget as usize + 8);
@@ -551,7 +556,7 @@ fn trim_turn(
         // Preserve actual store-read byte accounting; model input has its
         // own exact UTF-8 byte_size after this packet selection.
         fields.returned = result.recent_turns.len() as u64;
-        let omission = if index == 0 {
+        let omission = if index == 0 || index < last {
             &mut fields.omitted_before
         } else {
             &mut fields.omitted_after

@@ -571,6 +571,7 @@ fn open_work_names_uncommitted_files_and_what_a_rename_left() -> TestResult {
         Ok(open_work(live.root()?, None, until)?)
     };
     let clean = OpenWork {
+        changed: Some(0),
         more: Some(0),
         ..OpenWork::default()
     };

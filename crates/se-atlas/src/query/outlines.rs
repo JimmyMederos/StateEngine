@@ -4,7 +4,7 @@ use super::{
     names::Texts,
     threads::{FILE_READERS, in_order},
 };
-use crate::index::extract::{Extracted, extract, is_module_source};
+use crate::index::extract::{Extracted, extract, flags, is_module_source};
 use std::collections::HashMap;
 
 /// By path. A file that is no source code, or lacks a version, is in neither.
@@ -14,7 +14,25 @@ pub struct Outlines<'a> {
     pub(super) current: HashMap<&'a str, Extracted>,
 }
 
+/// Whether an outline names everything its text declares.
+pub(super) fn whole(extracted: &Extracted) -> bool {
+    let unreliable = flags::BINARY | flags::MINIFIED | flags::TRUNCATED | flags::EXTRACT_FAILED;
+    extracted.flags & unreliable == 0
+}
+
 impl<'a> Outlines<'a> {
+    /// Whether every source file among `files` has a whole outline of each
+    /// version it has, so none could lose a name unseen.
+    pub fn cover(&self, files: &[Texts<'_>]) -> bool {
+        let held = |side: &HashMap<&str, Extracted>, path: &str, text: Option<&[u8]>| {
+            text.is_none() || side.get(path).is_some_and(whole)
+        };
+        let mut code = files.iter().filter(|file| is_module_source(file.path));
+        code.all(|file| {
+            held(&self.base, file.path, file.base) && held(&self.current, file.path, file.current)
+        })
+    }
+
     pub fn read(files: &[Texts<'a>]) -> Self {
         let code = files.iter().filter(|file| is_module_source(file.path));
         let texts: Vec<(&Texts<'a>, bool, &[u8])> = code

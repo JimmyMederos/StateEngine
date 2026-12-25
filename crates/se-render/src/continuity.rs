@@ -94,7 +94,7 @@ fn work_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
         (None, None) => return Ok(()),
     };
     writeln!(out, "\nWhat is unfinished?")?;
-    if work.uncommitted.is_empty() {
+    if work.changed == Some(0) {
         writeln!(out, "  Every change is committed.")?;
     }
     let whose = |file: &EditedFile| {

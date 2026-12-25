@@ -26,7 +26,9 @@ mod settle;
 mod watch;
 pub(crate) mod wire;
 
-pub(crate) use authorship::{LatestEdit, RecentEdit};
+pub(crate) use authorship::RecentEdit;
+#[cfg(feature = "listener")]
+pub(crate) use diff_reads::LatestEdit;
 pub(crate) use error::report;
 pub use filter::{Reported, classify};
 pub(crate) use read::HookEdit;

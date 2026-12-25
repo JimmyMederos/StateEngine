@@ -8,8 +8,11 @@ use std::{
         mpsc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// How often a waiting read looks whether the slot is free.
+const POLL: Duration = Duration::from_millis(5);
 
 /// What a bounded read gave its caller.
 #[derive(Debug)]
@@ -45,6 +48,31 @@ impl ReadSlot {
         if self.busy.swap(true, Ordering::AcqRel) {
             return Bounded::Busy;
         }
+        self.run(deadline, read)
+    }
+
+    /// The same, but a read that finds the slot taken waits for it as long
+    /// as its deadline allows.
+    pub fn queued<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Bounded<T> {
+        while self.busy.swap(true, Ordering::AcqRel) {
+            if Instant::now() >= deadline {
+                return Bounded::Busy;
+            }
+            thread::sleep(POLL);
+        }
+        self.run(deadline, read)
+    }
+
+    /// Run `read` on the slot the caller has just taken.
+    fn run<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Bounded<T> {
         let release = Release(Arc::clone(&self.busy));
         let (send, receive) = mpsc::sync_channel(1);
         let spawned = thread::Builder::new()

@@ -218,6 +218,9 @@ fn what_a_tool_shows_never_ends_the_capture() -> Result<()> {
     let said = json!([{"type":"tool_result", "content":[{"type":"image", "source":base64}]}, {"type":"text", "text":"look"}]);
     let said = decode(user(said))?.ok_or_else(|| se_types::SeError::invalid("turn", "text"))?;
     assert_eq!(said.text.as_str(), "look");
+    // A file the person attached, such as a PDF.
+    let attached = json!([{"type":"document", "source":base64}]);
+    assert!(decode(user(attached))?.is_none());
     Ok(())
 }
 

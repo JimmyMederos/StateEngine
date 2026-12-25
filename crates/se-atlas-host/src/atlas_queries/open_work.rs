@@ -82,12 +82,18 @@ pub fn open_work(
     });
     let leftovers: Vec<LeftoverLine> = left.take(LISTED).collect();
     let lines: u64 = names.found.iter().map(|n| u64::from(n.code.lines)).sum();
+    // A file whose text the index does not have yet, or that has no whole
+    // outline, may have lost names nobody looked for.
+    let compared = texts.len() == listed.len() && outlines.cover(&texts);
     let known = !changed.more
+        && compared
+        && edits.len() < READ
         && listed.len() == paths.len()
         && !names.more
         && names.found.iter().all(|name| name.complete);
     let rows = paths.len() + beside().count() - uncommitted.len() - also_edited.len();
     Ok(OpenWork {
+        changed: (!changed.more).then_some(paths.len() as u64),
         more: known.then(|| rows as u64 + lines.saturating_sub(leftovers.len() as u64)),
         uncommitted,
         leftovers,

@@ -92,6 +92,9 @@ pub struct AtlasOwnerPort {
     /// Optional enrichment reads, so a resume never waits past its deadline.
     #[cfg(feature = "listener")]
     enrichment: ReadSlot,
+    /// The open work of resumed agents, one after the other.
+    #[cfg(feature = "listener")]
+    work: ReadSlot,
 }
 impl AtlasOwnerPort {
     pub(crate) fn observe_project(
@@ -205,6 +208,18 @@ impl AtlasOwnerPort {
         };
         self.enrichment
             .within(deadline, move || read(reader.as_ref()))
+    }
+    /// The same behind any such read already running, on a slot of its own.
+    #[cfg(feature = "listener")]
+    pub(crate) fn queued<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        read: impl FnOnce(&dyn AtlasReadPort) -> T + Send + 'static,
+    ) -> Bounded<T> {
+        let Some(reader) = self.reader.get().cloned() else {
+            return Bounded::Failed(no_controller().body.message());
+        };
+        self.work.queued(deadline, move || read(reader.as_ref()))
     }
     #[cfg(feature = "listener")]
     pub fn install(&self, reader: Arc<dyn AtlasReadPort>) -> Result<()> {

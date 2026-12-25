@@ -147,6 +147,8 @@ const MAP_DEADLINE: Duration = Duration::from_millis(50);
 /// How long the open work of an agent that comes back may take after that:
 /// once per resume, and worth more than any other part of it.
 const WORK_DEADLINE: Duration = Duration::from_millis(400);
+/// The end of that time, kept for handing over what was found until then.
+const WORK_MARGIN: Duration = Duration::from_millis(60);
 /// Attach the map to the seat's assignment context within the read deadline.
 fn orientation(
     owner: &AtlasOwnerPort,
@@ -196,29 +198,32 @@ fn add_work(
     owner: &AtlasOwnerPort,
     admission: &Admission,
     root: Viewed,
-    viewer: &se_types::AgentId,
+    viewer: Option<&se_types::AgentId>,
 ) {
-    // Without an index or a project, the map's note has said why.
-    let (Scope::Project(project), Ok(root), true) = (&admission.scope, root, into.map.is_some())
-    else {
+    let Scope::Project(project) = &admission.scope else {
         return;
     };
-    let (project, viewer) = (project.clone(), viewer.clone());
+    let (project, viewer) = (project.clone(), viewer.cloned());
     let deadline = Instant::now() + WORK_DEADLINE;
     let read = move |port: &dyn AtlasReadPort| {
+        let root = root.map_err(se_types::SeError::from)?;
         let index = port.summary(&project, root.as_ref())?;
+        if !crate::atlas_queries::readable(&index) {
+            return Err(se_core::scope::unreadable("index", "it is not built yet"));
+        }
         let engine = port.engine(&project, Some(&index.root))?;
-        let read = || crate::atlas_queries::open_work(&engine, Some(&viewer), deadline);
+        let until = deadline - WORK_MARGIN;
+        let read = || crate::atlas_queries::open_work(&engine, viewer.as_ref(), until);
         engine.contained("the open work of a session", read)
     };
-    let why = match owner.within(deadline, read) {
+    let why = match owner.queued(deadline, read) {
         Bounded::Done(Ok(found)) => {
             into.work = Some(found);
             return;
         }
         Bounded::Done(Err(error)) => error.body.message(),
         Bounded::Late => "not in time".into(),
-        Bounded::Busy => "an earlier read is still running".into(),
+        Bounded::Busy => "others were read first".into(),
         Bounded::Failed(reason) => reason,
     };
     into.work_note = Some(format!("not read ({why}); ask: impact --diff"));
@@ -320,7 +325,7 @@ pub fn attach(
                 )?,
             }
             let mut found = orientation(owner, admission, root.clone(), Vec::new(), false);
-            add_work(&mut found, owner, admission, root, viewer);
+            add_work(&mut found, owner, admission, root, Some(viewer));
             se_core::orientation::attach_resume(&mut value.value, found)?;
         }
         se_core::ops::AnyOutput::SessionContext(value) => {
@@ -348,7 +353,7 @@ pub fn attach(
             }
             let (assignments, more) = held_assignments(read, admission, viewer);
             let mut found = orientation(owner, admission, root.clone(), assignments, more);
-            add_work(&mut found, owner, admission, root, viewer);
+            add_work(&mut found, owner, admission, root, Some(viewer));
             se_core::orientation::attach_context(&mut value.value, found, bytes)?;
         }
         _ => (),
@@ -372,7 +377,8 @@ fn attach_preview(
     };
     let root = own_root(owner, read, project, Some(agent)).map_err(|error| error.body);
     let mut found = orientation(owner, admission, root.clone(), Vec::new(), false);
-    add_work(&mut found, owner, admission, root, agent);
+    // The Owner reads this, so nobody's edits are "you".
+    add_work(&mut found, owner, admission, root, None);
     se_core::orientation::attach_resume(output, found)
 }
 

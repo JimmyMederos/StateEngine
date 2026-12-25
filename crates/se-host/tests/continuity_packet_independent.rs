@@ -134,6 +134,24 @@ impl Harness {
             },
         ))
     }
+    /// Record one more turn, the `at`th of the transcript.
+    fn say(&mut self, at: u64, role: Role, text: &str) -> Check {
+        let marker = format!("said-{at}");
+        let (f, a, source) = (&self.f, &self.a, self.source);
+        let mut batch = capture::capture(f, a, source, b"first", at * 10, at + 1, &marker)?;
+        for event in &mut batch.events {
+            if let EventBody::SessionTurn {
+                role: turn,
+                text: body,
+                ..
+            } = &mut event.body
+            {
+                (*turn, *body) = (role, InputText::Inline(text.into()));
+            }
+        }
+        self.direct.append(batch, &*self.lease)?;
+        Ok(())
+    }
     fn resume(
         &self,
         scope: ReadScope,
@@ -431,51 +449,68 @@ fn unrelated_private_head_cannot_block_bound_continuity() -> Check {
     h.finish()
 }
 
+/// Many replies past one request: the oldest replies give way, not the request.
+#[test]
+fn the_last_request_outlives_the_replies_a_small_packet_leaves_out() -> Check {
+    let mut h = Harness::new()?;
+    h.say(6, Role::User, "please finish the export")?;
+    for at in 7..19 {
+        h.say(
+            at,
+            Role::Assistant,
+            &format!("reply {at} {}", "x".repeat(700)),
+        )?;
+    }
+    let mut ask = resume_request(6144, None);
+    ask.limit = 20;
+    let seen = h.resume(h.scope(&h.f.a, Some(h.a.clone())), ask)??;
+    let shown: Vec<&str> = seen.recent_turns.iter().map(|t| &*t.preview).collect();
+    assert_eq!(
+        shown.first(),
+        Some(&"please finish the export"),
+        "{shown:?}"
+    );
+    assert!(
+        shown
+            .last()
+            .is_some_and(|last| last.starts_with("reply 18"))
+    );
+    let left_out = seen.omissions.iter().find(|o| o.section == "recent_turns");
+    let left_out = left_out.and_then(|o| o.count).ok_or("nothing left out")?;
+    assert_eq!(left_out + shown.len() as u64, 19);
+    h.finish()
+}
+
 /// Bug: an agent that lost its context was shown its last three turns, which
 /// were notices its own program had written, and never what it was asked for.
 #[test]
 fn resume_shows_what_was_said_and_last_asked_for_not_the_notices() -> Check {
     let mut h = Harness::new()?;
     let notice = "<task-notification> a background task ended";
+    let asked = "<command-name>/ship</command-name>\n<command-args>the export</command-args>";
+    let bare = "<command-name>/compact</command-name>\n<command-args></command-args>";
     let turns = [
-        (Role::User, "please finish the export"),
+        (Role::User, asked),
         (Role::Assistant, "I will start with the parser"),
         (Role::Assistant, "the parser is done"),
+        (Role::User, bare),
+        (Role::User, "[Request interrupted by user]"),
         (Role::User, notice),
         (Role::Assistant, "the writer is next"),
         (Role::User, notice),
         (Role::User, notice),
     ];
     for ((role, text), at) in turns.into_iter().zip(6..) {
-        let marker = format!("said-{at}");
-        let mut batch = capture::capture(&h.f, &h.a, h.source, b"first", at * 10, at + 1, &marker)?;
-        for event in &mut batch.events {
-            if let EventBody::SessionTurn {
-                role: turn,
-                text: body,
-                ..
-            } = &mut event.body
-            {
-                (*turn, *body) = (role, InputText::Inline(text.into()));
-            }
-        }
-        h.direct.append(batch, &*h.lease)?;
+        h.say(at, role, text)?;
     }
     let mut ask = resume_request(8192, None);
     ask.limit = 3;
     let seen = h.resume(h.scope(&h.f.a, Some(h.a.clone())), ask)??;
     let shown = |turn: &RecentTurn| turn.preview.clone();
     let shown: Vec<String> = seen.recent_turns.iter().map(shown).collect();
-    assert_eq!(
-        shown,
-        [
-            "please finish the export",
-            "the parser is done",
-            "the writer is next"
-        ]
-    );
+    assert_eq!(shown, [asked, "the parser is done", "the writer is next"]);
     let left_out = seen.omissions.iter().find(|o| o.section == "recent_turns");
-    assert_eq!(left_out.and_then(|o| o.count), Some(10), "of thirteen");
+    assert_eq!(left_out.and_then(|o| o.count), Some(12), "of fifteen");
     assert!(!seen.complete);
     h.finish()
 }

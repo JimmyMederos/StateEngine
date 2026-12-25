@@ -4,11 +4,11 @@
 //! that makes the whole file count as changed.
 use super::{
     made::{Judge, settled_symbol},
-    outlines::Outlines,
+    outlines::{Outlines, whole},
 };
 use crate::index::{
     Result, decode,
-    extract::{Extracted, Grammar, Symbol, SymbolKind, find_words, flags, is_module_source, lex},
+    extract::{Extracted, Grammar, Symbol, SymbolKind, find_words, is_module_source, lex},
     store::Reader,
 };
 use std::{
@@ -308,8 +308,7 @@ fn declared<'a>(
     extracted: &Extracted,
     kind_of: &mut KindOf<'_>,
 ) -> Option<Vec<Declared<'a>>> {
-    let unreliable = flags::BINARY | flags::MINIFIED | flags::TRUNCATED | flags::EXTRACT_FAILED;
-    if extracted.flags & unreliable != 0 {
+    if !whole(extracted) {
         return None;
     }
     let text = decode::text(bytes)?;

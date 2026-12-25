@@ -482,8 +482,10 @@ fn fallback_snapshot(ctx: RouteContext<'_>, op: &AnyOp) -> Result<se_store::Sqli
     let observed = super::admit::observe(ctx.cx, &mut phase, ctx.files)?;
     let original = &ctx.caller.admission;
     let mut admission = observed.admission;
-    if (&admission.actor, &admission.scope, &admission.session)
-        != (&original.actor, &original.scope, &original.session)
+    // The Owner's project came from the command, not from the credential.
+    let owner = matches!(original.actor, se_store::Actor::Human(_));
+    if (&admission.actor, &admission.session) != (&original.actor, &original.session)
+        || !owner && admission.scope != original.scope
     {
         return Err(scope::unreadable(
             "session credential",
@@ -493,7 +495,11 @@ fn fallback_snapshot(ctx: RouteContext<'_>, op: &AnyOp) -> Result<se_store::Sqli
     let mut snapshot = phase
         .into_snapshot(se_core::admission::read_scope(&admission))
         .map_err(|e| store_error(&e))?;
-    super::select::apply(ctx.cx, &mut snapshot, &mut admission, op)?;
+    if owner {
+        admission.scope = original.scope.clone();
+    } else {
+        super::select::apply(ctx.cx, &mut snapshot, &mut admission, op)?;
+    }
     if let se_store::Scope::Project(project) = &admission.scope {
         snapshot
             .select_project(project.clone())

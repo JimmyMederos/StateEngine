@@ -45,7 +45,10 @@ pub struct AssignmentLink {
 /// holds that no commit has, and what else was edited beside it.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OpenWork {
-    /// Files that differ from the last commit, latest edit first.
+    /// How many files differ from the last commit; `None` when Git named
+    /// only some of them.
+    pub changed: Option<u64>,
+    /// Those files, latest edit first.
     pub uncommitted: Vec<EditedFile>,
     /// Lines that still say a name those edits renamed, moved or removed.
     pub leftovers: Vec<LeftoverLine>,

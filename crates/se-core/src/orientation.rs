@@ -149,3 +149,54 @@ pub fn attach_model_input(text: &mut String, value: Orientation, byte_budget: u3
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use se_types::code::{EditedFile, LeftoverLine, OpenWork};
+
+    /// Bug: with every uncommitted file trimmed away, the rest read as a
+    /// checkout whose every change is committed.
+    #[test]
+    fn trimmed_open_work_still_counts_what_it_leaves_out() -> Result<()> {
+        let file = |n: u8| EditedFile {
+            path: format!("src/file{n}.rs"),
+            by: None,
+            minutes_ago: Some(u64::from(n)),
+        };
+        let left = LeftoverLine {
+            name: "old".into(),
+            now: Some("new".into()),
+            path: "src/user.rs".into(),
+            line: 7,
+        };
+        let whole = Orientation {
+            map: None,
+            map_note: None,
+            work: Some(OpenWork {
+                changed: Some(5),
+                uncommitted: (0..5).map(file).collect(),
+                leftovers: vec![left; 3],
+                also_edited: (5..8).map(file).collect(),
+                more: Some(0),
+            }),
+            work_note: None,
+            assignments: Vec::new(),
+            more_assignments: false,
+        };
+        for limit in 0..=ALLOCATION {
+            let Some(fitted) = fit(whole.clone(), limit)? else {
+                continue;
+            };
+            assert!(encoded(&fitted)? <= limit);
+            let Some(work) = fitted.work else {
+                assert!(fitted.work_note.is_some(), "silent at {limit} bytes");
+                continue;
+            };
+            let shown = work.uncommitted.len() + work.leftovers.len() + work.also_edited.len();
+            assert_eq!(work.more, Some(11 - shown as u64));
+            assert_eq!(work.changed, Some(5));
+        }
+        Ok(())
+    }
+}
