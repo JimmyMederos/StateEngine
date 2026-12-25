@@ -115,7 +115,8 @@ impl LaunchCoordinator {
                 )?;
                 let name = match &control.principal.current.body {
                     EventBody::PrincipalRegistered { name, .. }
-                    | EventBody::PrincipalRenamed { name, .. } => name.clone(),
+                    | EventBody::PrincipalRenamed { name, .. }
+                    | EventBody::PrincipalRoleUpdated { name, .. } => name.clone(),
                     _ => return Err(error("recovery principal", "current name unavailable")),
                 };
                 let registration = control

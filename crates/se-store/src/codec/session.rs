@@ -90,11 +90,13 @@ fn prepared_body(
             |r| r.get(0),
         )
         .map_err(sql)?;
+    let (surface, harness) = prepared_metadata(c, seq)?;
     Ok(EventBody::SessionPrepared {
         session,
         agent,
         provider: parse_provider(&row.get::<_, String>("provider").map_err(sql)?)?,
-        surface: prepared_surface(c, seq)?,
+        harness,
+        surface,
         native_ref: String::from_utf8(reference).map_err(invalid)?,
         consent: parse_consent(&row.get::<_, String>("consent").map_err(sql)?)?,
         generation: u64::try_from(row.get::<_, i64>("generation").map_err(sql)?)
@@ -142,13 +144,30 @@ fn activated_body(
     })
 }
 
-// Legacy preparations have no aux row. Missing metadata is unrecorded, while
-// malformed or unknown present values remain unreadable.
-fn prepared_surface(c: &Connection, seq: i64) -> StoreResult<Option<SessionSurface>> {
+fn deserialize_present_harness<'de, D>(
+    deserializer: D,
+) -> std::result::Result<SessionHarness, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(SessionHarness::Recorded(
+        <Option<String> as serde::Deserialize>::deserialize(deserializer)?,
+    ))
+}
+
+// Legacy preparations have no aux row or omit `"harness"`. Absent metadata
+// decodes as `SessionHarness::Unrecorded`, explicit `null` or string decodes
+// as `SessionHarness::Recorded`, and malformed values remain unreadable.
+fn prepared_metadata(
+    c: &Connection,
+    seq: i64,
+) -> StoreResult<(Option<SessionSurface>, SessionHarness)> {
     #[derive(serde::Deserialize)]
     struct Metadata {
         #[serde(default)]
         surface: Option<SessionSurface>,
+        #[serde(default, deserialize_with = "deserialize_present_harness")]
+        harness: SessionHarness,
     }
     let facts: Option<String> = c
         .query_row(
@@ -158,12 +177,11 @@ fn prepared_surface(c: &Connection, seq: i64) -> StoreResult<Option<SessionSurfa
         )
         .optional()
         .map_err(sql)?;
-    facts
-        .map(|facts| {
-            serde_json::from_str::<Metadata>(&facts)
-                .map(|value| value.surface)
-                .map_err(invalid)
-        })
-        .transpose()
-        .map(Option::flatten)
+    match facts {
+        Some(facts) => {
+            let value = serde_json::from_str::<Metadata>(&facts).map_err(invalid)?;
+            Ok((value.surface, value.harness))
+        }
+        None => Ok((None, SessionHarness::Unrecorded)),
+    }
 }

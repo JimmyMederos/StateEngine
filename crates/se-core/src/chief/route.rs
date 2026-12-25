@@ -99,6 +99,7 @@ impl AnyOp {
             | Uninstall(_)
             | AgentCreate(_)
             | AgentRename(_)
+            | AgentConfigure(_)
             | Resume(_)
             | HandoffExport(_)
             | SessionContext(_)

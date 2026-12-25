@@ -20,6 +20,35 @@ pub fn bounded(field: &str, value: &str, maximum: usize, allow_empty: bool) -> R
     }
     Ok(())
 }
+
+/// Maximum UTF-8 byte length for a saved agent role.
+pub const MAX_ROLE_BYTES: usize = 512;
+
+/// Validate a saved agent role: single-line bounded UTF-8 text without control,
+/// BiDi, or invisible characters. Leading/trailing spaces are trimmed before
+/// checking emptiness.
+pub fn role(field: &str, value: &str, allow_empty: bool) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        if allow_empty {
+            return Ok(());
+        }
+        return Err(SeError::invalid(
+            field,
+            "non-empty single-line role text (at most 512 bytes)",
+        ));
+    }
+    if trimmed.len() > MAX_ROLE_BYTES {
+        return Err(SeError::too_large(field, MAX_ROLE_BYTES, trimmed.len()));
+    }
+    if trimmed.contains('\0') || se_types::terminal::line(trimmed) != trimmed {
+        return Err(SeError::invalid(
+            field,
+            "single-line UTF-8 text without control, BiDi, or invisible characters",
+        ));
+    }
+    Ok(())
+}
 pub fn name(field: &str, value: &str) -> Result<()> {
     bounded(field, value, 64, false)?;
     if !value

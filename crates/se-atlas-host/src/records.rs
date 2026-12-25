@@ -239,7 +239,8 @@ fn principal_name<R: Snapshot>(read: &mut R, actor: Actor) -> Result<Option<Stri
     match visible(read.principal(actor))? {
         Read::Present { value } => match value.current.body {
             EventBody::PrincipalRegistered { name, .. }
-            | EventBody::PrincipalRenamed { name, .. } => Ok(Some(name)),
+            | EventBody::PrincipalRenamed { name, .. }
+            | EventBody::PrincipalRoleUpdated { name, .. } => Ok(Some(name)),
             _ => Err(scope::unreadable(
                 "Atlas record actor",
                 "principal metadata has an unexpected event kind",

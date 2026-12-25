@@ -599,12 +599,16 @@ fn execute_direct(
         "initialized direct store",
         "Restore access to the initialized store in this same data home before retrying with the original --key; do not recreate or replace the store.",
     )?;
-    let configuration = if let AnyOp::AgentCreate(input) = &op
-        && let Some(harness) = input.harness.as_deref()
+    let harness_prep = match &op {
+        AnyOp::AgentCreate(input) => input.harness.as_deref().map(|h| (h, input.provider)),
+        AnyOp::AgentConfigure(input) => input.harness.as_deref().map(|h| (h, None)),
+        _ => None,
+    };
+    let configuration = if let Some((harness, provider)) = harness_prep
         && matches!(caller.admission.actor, se_store::Actor::Human(_))
         && caller.admission.session.is_none()
     {
-        super::harness_setup::prepare_direct_agent_harness(cx, ctx.files, harness, input.provider)?
+        super::harness_setup::prepare_direct_agent_harness(cx, ctx.files, harness, provider)?
     } else {
         cx.config.value.clone()
     };

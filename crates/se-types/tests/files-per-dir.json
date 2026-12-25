@@ -3,7 +3,7 @@
  "default_directory_files": 12,
  "directories": {
   "crates/se-host/src/runtime": 98,
-  "crates/se-core/src/ops": 105,
+  "crates/se-core/src/ops": 106,
   "crates/se-host/src/process": 74,
   "crates/se-host/src/remote": 30,
   "crates/se-harness/src/harness": 58,

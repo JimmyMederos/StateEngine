@@ -265,13 +265,7 @@ impl SqliteSnapshot {
             MoveHistory::Include => self.moved_from_roots(&p)?,
             MoveHistory::Skip => Vec::new(),
         };
-        let profile = self.head_with(
-            "profiles",
-            "project_id=? AND agent_id=?",
-            &[&p, &a],
-            None,
-            &load,
-        )?;
+        let profile = self.profile_head(&p, &a, &target, &load)?;
         let sessions = self.control_heads(
             "SELECT revision,last_seq,first_seq FROM sessions WHERE project_id=? AND agent_id=? AND state IN ('prepared','active') ORDER BY first_seq",
             &p,
@@ -424,7 +418,8 @@ impl SqliteSnapshot {
             .map_err(|error| context(error, &self.path, StoreIoStage::ReadSnapshot))?;
         let about_target = e.header.scope == self.scope.admission.scope
             && match &e.body {
-                EventBody::PrincipalRenamed { principal, .. } => {
+                EventBody::PrincipalRenamed { principal, .. }
+                | EventBody::PrincipalRoleUpdated { principal, .. } => {
                     *principal == Actor::Agent(target.clone())
                 }
                 EventBody::ProfileSaved { agent, .. } => agent == target,

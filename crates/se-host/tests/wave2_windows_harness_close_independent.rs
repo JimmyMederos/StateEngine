@@ -323,6 +323,7 @@ fn build_harness_request(
         mcp_bearer: Secret::new(vec![19; 32])?,
         key: IdempotencyKey::new("independent-idle-close")?,
         sign_in: None,
+        agent_role: None,
         project_instructions: None,
     })
 }

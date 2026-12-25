@@ -71,13 +71,14 @@ fn apply_prepared(
     fields: (
         se_types::AgentId,
         Provider,
+        SessionHarness,
         Option<SessionSurface>,
         String,
         Consent,
         u64,
     ),
 ) -> StoreResult<SessionHead> {
-    let ((p, scope, seq), (agent, backend, surface, native_ref, capture, generation)) =
+    let ((p, scope, seq), (agent, backend, harness, surface, native_ref, capture, generation)) =
         (keys, fields);
     if want != Expected::Absent {
         return Err(invalid("session preparation requires an absent session"));
@@ -88,7 +89,11 @@ fn apply_prepared(
     {
         return Err(invalid("session generation/native reference bounds"));
     }
-    codec::aux(c, seq, serde_json::json!({"surface": surface}))?;
+    let mut meta = serde_json::json!({"surface": surface});
+    if let SessionHarness::Recorded(name) = harness {
+        meta["harness"] = serde_json::json!(name);
+    }
+    codec::aux(c, seq, meta)?;
     let a = key(c, "agent", agent.as_str(), scope, false)?;
     if h.door != Door::Import {
         principal::refuse_retired(c, p, &a)?;
@@ -324,6 +329,7 @@ pub(super) fn apply(
             session,
             agent,
             provider: backend,
+            harness,
             surface,
             native_ref,
             consent: capture,
@@ -343,7 +349,9 @@ pub(super) fn apply(
                     true => Control::Lifecycle,
                     false => Control::Resume,
                 },
-                (agent, backend, surface, native_ref, capture, generation),
+                (
+                    agent, backend, harness, surface, native_ref, capture, generation,
+                ),
             )?,
             "prepared",
         ),

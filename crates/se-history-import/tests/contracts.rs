@@ -281,6 +281,34 @@ fn imports_claude_and_codex_around_corrupt_rows_and_retains_resume_facts() -> Ch
     assert_eq!(codex_resume.provider, "codex");
     assert_eq!(codex_resume.state, "unsupported");
     assert!(codex_resume.native_reference.is_none());
+    store.snapshot(
+        &fixture.admission(
+            Scope::Project(source.project.clone()),
+            Actor::Human(source.owner.clone()),
+        ),
+        Box::new(|snap: &mut SqliteSnapshot| {
+            for (session_id, expected_provider) in [
+                (claude.clone(), Provider::Claude),
+                (codex.clone(), Provider::Codex),
+            ] {
+                let Read::Present { value } =
+                    snap.session(session_id).map_err(|e| store_error(&e))?
+                else {
+                    return Err(SeError::invalid("session", "imported session present"));
+                };
+                let prepared = value.original.as_deref().unwrap_or(&value.current);
+                let EventBody::SessionPrepared {
+                    provider, harness, ..
+                } = &prepared.body
+                else {
+                    return Err(SeError::invalid("session", "imported SessionPrepared"));
+                };
+                assert_eq!(*provider, expected_provider);
+                assert_eq!(*harness, SessionHarness::Recorded(None));
+            }
+            Ok(())
+        }),
+    )?;
     assert_eq!(fs::read_to_string(&source.turns)?, bytes);
     Store::finish(store)
 }

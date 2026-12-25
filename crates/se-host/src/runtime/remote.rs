@@ -185,6 +185,7 @@ impl KeptRequest {
             | AnyOp::Uninstall(_)
             | AnyOp::AgentCreate(_)
             | AnyOp::AgentRename(_)
+            | AnyOp::AgentConfigure(_)
             | AnyOp::Resume(_)
             | AnyOp::HandoffExport(_)
             | AnyOp::SessionContext(_)

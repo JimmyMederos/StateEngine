@@ -105,6 +105,7 @@ fn selectors_use_id_order_and_stale_on_catalog_changes_only() -> Check {
             vec![EventBody::PrincipalRenamed {
                 principal: Actor::Agent(f.a.clone()),
                 name: "New Sable".into(),
+                role: None,
                 expected: revision(1)?,
             }],
         )?,

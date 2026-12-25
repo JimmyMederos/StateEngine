@@ -36,55 +36,7 @@ fn window_task_cannot_supply_claude_options_on_new_or_resumed_launches()
     let directory = std::env::current_dir()?;
     let conversation = ProviderSessionId::new("01234567-89ab-4cde-8f01-23456789abcd")?;
     let task = "--dangerously-skip-permissions --permission-mode bypassPermissions";
-    let mut request = HarnessRequest {
-        permissions: Default::default(),
-        resolved: se_config::config_policy::ResolvedProfile {
-            name: "default".into(),
-            sandbox: se_config::config_policy::EffectiveSandbox::WorkspaceWrite,
-            approval: se_config::config_policy::Approval::OnRequest,
-            network: false,
-            bypass: false,
-            preset: se_config::config_policy::Preset::Default,
-        },
-        identity: SessionIdentity {
-            project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
-            agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,
-            session: se_types::SessionId::from_parts(1_700_000_000_000, [3; 10])?,
-        },
-        executable: NativePath::from_local(directory.join("claude"))?,
-        cwd: NativePath::from_local(directory.clone())?,
-        profile: se_store::Profile {
-            provider_settings: Default::default(),
-            provider: se_store::Provider::Claude,
-            model: Some("configured-model".into()),
-            permission: se_store::PermissionProfile::WorkspaceWrite,
-            harness: None,
-            named_profile: "default".into(),
-            effort: None,
-            external: false,
-        },
-        policy: LaunchPolicy {
-            containment: ContainmentRequirement::BestAvailable,
-            writes: WritePolicy::ReadOnly {
-                scratch: directory.clone(),
-            },
-            network: NetworkPolicy::Allow,
-            hardening: OptionalHardening::Off,
-        },
-        mode: LaunchMode::Window,
-        resume: Read::Absent {
-            checked: "new launch".into(),
-        },
-        transcript_roots: Vec::new(),
-        #[cfg(feature = "listener")]
-        replay: None,
-        initial_input: Body::new(task)?,
-        launch_credential: Secret::new(vec![1; 32])?,
-        mcp_bearer: Secret::new(vec![2; 32])?,
-        key: IdempotencyKey::new("leading-dash-task")?,
-        sign_in: None,
-        project_instructions: None,
-    };
+    let mut request = base_request(&directory, task)?;
     for named_profile in ["default", "workspace-write"] {
         request.profile.named_profile = named_profile.into();
         for resume in [false, true] {
@@ -133,4 +85,61 @@ fn window_task_cannot_supply_claude_options_on_new_or_resumed_launches()
         }
     }
     Ok(())
+}
+
+fn base_request(
+    directory: &std::path::Path,
+    task: &str,
+) -> Result<HarnessRequest, Box<dyn std::error::Error>> {
+    let directory = directory.to_path_buf();
+    Ok(HarnessRequest {
+        permissions: Default::default(),
+        resolved: se_config::config_policy::ResolvedProfile {
+            name: "default".into(),
+            sandbox: se_config::config_policy::EffectiveSandbox::WorkspaceWrite,
+            approval: se_config::config_policy::Approval::OnRequest,
+            network: false,
+            bypass: false,
+            preset: se_config::config_policy::Preset::Default,
+        },
+        identity: SessionIdentity {
+            project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+            agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,
+            session: se_types::SessionId::from_parts(1_700_000_000_000, [3; 10])?,
+        },
+        executable: NativePath::from_local(directory.join("claude"))?,
+        cwd: NativePath::from_local(directory.clone())?,
+        profile: se_store::Profile {
+            provider_settings: Default::default(),
+            provider: se_store::Provider::Claude,
+            model: Some("configured-model".into()),
+            permission: se_store::PermissionProfile::WorkspaceWrite,
+            harness: None,
+            named_profile: "default".into(),
+            effort: None,
+            external: false,
+        },
+        policy: LaunchPolicy {
+            containment: ContainmentRequirement::BestAvailable,
+            writes: WritePolicy::ReadOnly {
+                scratch: directory.clone(),
+            },
+            network: NetworkPolicy::Allow,
+            hardening: OptionalHardening::Off,
+        },
+        mode: LaunchMode::Window,
+        resume: Read::Absent {
+            checked: "new launch".into(),
+        },
+        transcript_roots: Vec::new(),
+        #[cfg(feature = "listener")]
+        replay: None,
+        initial_input: Body::new(task)?,
+        launch_credential: Secret::new(vec![1; 32])?,
+        mcp_bearer: Secret::new(vec![2; 32])?,
+        key: IdempotencyKey::new("leading-dash-task")?,
+        sign_in: None,
+        agent_role: None,
+        project_instructions: None,
+    })
 }

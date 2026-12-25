@@ -332,32 +332,12 @@ fn recorded(
             ..
         } => change_captain(x, &target, captain)?,
         b @ ProjectRegistered { .. } => register_project(x, b)?,
-        b @ PrincipalRegistered { .. } => principal::register(&x, b, authority)?,
-        PrincipalRenamed {
-            principal, name, ..
-        } => principal::rename(&x, &principal, &name)?,
-        AgentRetired {
-            agent,
-            final_session,
-            ..
-        } => principal::retire(
-            c,
-            header,
-            s,
-            x.project()?,
-            &agent,
-            final_session.as_ref(),
-            seq,
-        )?,
-        ProfileSaved { agent, profile, .. } => {
-            principal::save_profile(&x, &agent, &profile, authority)?
-        }
-        GrantRecorded {
-            principal,
-            key: grant,
-            active,
-            ..
-        } => principal::record_grant(&x, &principal, &grant, active)?,
+        b @ (PrincipalRegistered { .. }
+        | PrincipalRenamed { .. }
+        | PrincipalRoleUpdated { .. }
+        | AgentRetired { .. }
+        | ProfileSaved { .. }
+        | GrantRecorded { .. }) => principal::apply(&x, b, authority)?,
         b @ RuntimeOwnerEstablished { .. } => runtime_owner(x, b, authority.lease)?,
         DecisionProposed { .. }
         | DecisionRatified { .. }

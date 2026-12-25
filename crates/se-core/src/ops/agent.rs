@@ -1,7 +1,89 @@
 //! Atomic durable identity/profile creation; starting a process is a separate
 //! custody operation. Configuration here is an already resolved adapter fact.
+mod configure;
 mod rename;
+pub use configure::{AgentConfigureThen, configure, configure_committed};
 pub use rename::{AgentRenameThen, rename, rename_committed};
+
+/// Return `(agent_id, display_name)` when `body` is a project agent principal event.
+pub fn principal_agent_name(body: &EventBody<se_store::StoredText>) -> Option<(&AgentId, &str)> {
+    match body {
+        EventBody::PrincipalRegistered {
+            principal: Actor::Agent(agent),
+            name,
+            ..
+        }
+        | EventBody::PrincipalRenamed {
+            principal: Actor::Agent(agent),
+            name,
+            ..
+        }
+        | EventBody::PrincipalRoleUpdated {
+            principal: Actor::Agent(agent),
+            name,
+            ..
+        } => Some((agent, name.as_str())),
+        _ => None,
+    }
+}
+
+/// Authoritative `(display_name, optional_role)` from a principal projection.
+/// Preserves updated roles across renames and falls back to the original
+/// registration role for legacy renames recorded without a carried role.
+pub fn principal_name_role(
+    principal: &se_store::ProjectionRecord,
+) -> Result<(String, Option<String>)> {
+    let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+    match &principal.current.body {
+        EventBody::PrincipalRegistered { name, role, .. }
+        | EventBody::PrincipalRoleUpdated { name, role, .. } => Ok((name.clone(), non_empty(role))),
+        EventBody::PrincipalRenamed { name, role, .. } => {
+            let resolved = match role {
+                Some(role) => non_empty(role),
+                None => principal
+                    .original
+                    .as_deref()
+                    .and_then(|original| match &original.body {
+                        EventBody::PrincipalRegistered { role, .. } => non_empty(role),
+                        _ => None,
+                    }),
+            };
+            Ok((name.clone(), resolved))
+        }
+        _ => Err(scope::unreadable(
+            "saved agent identity",
+            "current registration/name unavailable",
+        )),
+    }
+}
+
+/// Read a saved agent's optional role from `read`, returning `Ok(None)` only
+/// when the principal record is genuinely absent. `Unknown` and `Unreadable`
+/// reads fail honestly instead of collapsing to `None`.
+pub fn read_agent_role<R: Snapshot>(read: &mut R, agent: AgentId) -> Result<Option<String>> {
+    let principal = read
+        .principal(Actor::Agent(agent))
+        .map_err(|error| store_error(&error))?;
+    role_from_principal_read(principal)
+}
+
+/// Extract an optional saved role from a principal read without collapsing
+/// `Unknown` or `Unreadable` reads to `None`.
+pub fn role_from_principal_read(
+    read: se_types::Read<se_store::ProjectionRecord>,
+) -> Result<Option<String>> {
+    match read {
+        se_types::Read::Absent { .. } => Ok(None),
+        other => {
+            let principal = scope::require_present(
+                other,
+                "saved agent role",
+                "Restore access to this agent's principal record before retrying.",
+            )?;
+            principal_name_role(&principal).map(|(_, role)| role)
+        }
+    }
+}
 
 use super::{administration::AgentCreate, inputs::Validate};
 use crate::{
@@ -48,32 +130,7 @@ pub fn create<R: Snapshot>(
             "original owner registration is unavailable",
         ));
     };
-    let (delegated, parent) = match &cx.admission.actor {
-        Actor::Human(human) if human == owner => (None, None),
-        Actor::Agent(caller) => {
-            let caller = caller.clone();
-            if input.temporary || input.can_create {
-                return Err(SeError::new(Detail::OwnerRequired(
-                    details::OwnerRequired {
-                        op: "agent.create with temporary or can_create".into(),
-                    },
-                )));
-            }
-            super::delegate::require_delegate_authority("agent.create", cx)?;
-            let (parent, parent_rev) = caller_profile(&caller, cx)?;
-            (
-                Some(delegated_write(configuration, None, Some(parent_rev))),
-                Some(parent),
-            )
-        }
-        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
-            return Err(SeError::new(Detail::OwnerRequired(
-                details::OwnerRequired {
-                    op: "agent.create".into(),
-                },
-            )));
-        }
-    };
+    let (delegated, parent) = authorize_agent_creator(owner, &input, configuration, cx)?;
     let idle_lifetime = input.idle_lifetime()?;
     let normalized = serde_json::to_value(&input)
         .map_err(|error| scope::unreadable("agent creation intent", &error.to_string()))?;
@@ -90,7 +147,11 @@ pub fn create<R: Snapshot>(
             owner: owner.clone(),
             created_by: Some(cx.admission.actor.clone()),
             name: input.name,
-            role: String::new(),
+            role: input
+                .role
+                .as_deref()
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default(),
             ephemeral: match delegated {
                 Some(policy) => Some(EphemeralSpec {
                     one_shot: false,
@@ -131,6 +192,38 @@ pub fn create<R: Snapshot>(
     }
     batch.delegated = delegated;
     Ok((batch, AgentCreateThen { request: key }))
+}
+
+fn authorize_agent_creator<R: Snapshot>(
+    owner: &se_types::HumanId,
+    input: &AgentCreate,
+    configuration: &ConfigFile,
+    cx: &mut Cx<'_, R>,
+) -> Result<(Option<se_store::DelegatedWrite>, Option<Profile>)> {
+    match &cx.admission.actor {
+        Actor::Human(human) if human == owner => Ok((None, None)),
+        Actor::Agent(caller) => {
+            let caller = caller.clone();
+            if input.temporary || input.can_create {
+                return Err(SeError::new(Detail::OwnerRequired(
+                    details::OwnerRequired {
+                        op: "agent.create with temporary or can_create".into(),
+                    },
+                )));
+            }
+            super::delegate::require_delegate_authority("agent.create", cx)?;
+            let (parent, parent_rev) = caller_profile(&caller, cx)?;
+            Ok((
+                Some(delegated_write(configuration, None, Some(parent_rev))),
+                Some(parent),
+            ))
+        }
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => Err(SeError::new(
+            Detail::OwnerRequired(details::OwnerRequired {
+                op: "agent.create".into(),
+            }),
+        )),
+    }
 }
 
 pub(crate) fn permission_of(resolved: &ResolvedProfile) -> PermissionProfile {
@@ -564,6 +657,7 @@ pub fn committed<R: Snapshot>(
     let EventBody::PrincipalRegistered {
         principal: Actor::Agent(agent),
         name,
+        role,
         ephemeral,
         ..
     } = event.body
@@ -622,7 +716,12 @@ pub fn committed<R: Snapshot>(
             name,
             provider,
             model: profile.model,
+            reasoning_effort: profile
+                .provider_settings
+                .reasoning_effort
+                .or(profile.effort),
             profile: profile.named_profile,
+            role: (!role.is_empty()).then_some(role),
             idle_ttl_seconds: super::tenure::idle_ttl(ephemeral.as_ref()),
         },
         previous_name: None,

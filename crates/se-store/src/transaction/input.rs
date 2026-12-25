@@ -48,6 +48,7 @@ pub(super) fn maintenance_only<T>(body: &EventBody<T>) -> bool {
         | ProjectRemoved { .. }
         | PrincipalRegistered { .. }
         | PrincipalRenamed { .. }
+        | PrincipalRoleUpdated { .. }
         | AgentRetired { .. }
         | AliasImported { .. }
         | ProfileSaved { .. }

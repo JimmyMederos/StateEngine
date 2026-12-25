@@ -134,7 +134,8 @@ pub(super) fn owner_project(context: &Context, cx: &NodeContext) -> Result<Optio
         )?;
         match owner.current.body {
             EventBody::PrincipalRegistered { name, .. }
-            | EventBody::PrincipalRenamed { name, .. } => Ok(name),
+            | EventBody::PrincipalRenamed { name, .. }
+            | EventBody::PrincipalRoleUpdated { name, .. } => Ok(name),
             _ => Err(scope::unreadable(
                 "current owner name",
                 "registered owner metadata is missing",

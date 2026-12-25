@@ -134,9 +134,9 @@ fn agent_name<R: Snapshot>(cx: &mut Cx<'_, R>, agent: &AgentId) -> Result<String
         "Reconnect to the project that registered this agent; its principal is not retained in this snapshot.",
     )?;
     match &principal.current.body {
-        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
-            Ok(name.clone())
-        }
+        EventBody::PrincipalRegistered { name, .. }
+        | EventBody::PrincipalRenamed { name, .. }
+        | EventBody::PrincipalRoleUpdated { name, .. } => Ok(name.clone()),
         _ => Err(scope::unreadable(
             "identity agent",
             "the admitted agent projection is not a principal registration",

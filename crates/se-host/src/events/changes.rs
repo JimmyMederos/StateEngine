@@ -25,6 +25,7 @@ pub(super) fn event_kinds(wanted: &[EventStreamKind]) -> Vec<EventKind> {
         kinds.extend([
             EventKind::PrincipalRegistered,
             EventKind::PrincipalRenamed,
+            EventKind::PrincipalRoleUpdated,
             EventKind::ProfileSaved,
             EventKind::GrantRecorded,
             EventKind::AgentRetired,
@@ -110,16 +111,13 @@ fn changed(change: &StoredChange) -> Option<Changed> {
             ..
         } => None,
         EventBody::ProfileSaved { agent, .. } => configured(change, agent),
-        EventBody::GrantRecorded { principal, .. } => configured(change, agent_of(principal)?),
+        EventBody::PrincipalRoleUpdated { principal, .. }
+        | EventBody::GrantRecorded { principal, .. } => configured(change, agent_of(principal)?),
         EventBody::AgentRetired {
             agent,
             reason,
             final_session,
-        } => {
-            let session = final_session.as_ref();
-            let facts = json!({ "change": "retired", "reason": reason, "session_id": session });
-            agent_change(change, agent, session, facts)
-        }
+        } => retired(change, agent, reason, final_session.as_ref()),
         EventBody::SessionActivated { session, .. } => seat_change(change, session, "connected"),
         EventBody::SessionEnded { session, .. } => seat_change(change, session, "ended"),
         EventBody::SessionRevoked { session, .. } => seat_change(change, session, "revoked"),
@@ -184,6 +182,16 @@ fn changed(change: &StoredChange) -> Option<Changed> {
         | EventBody::ErasureCompleted { .. }
         | EventBody::RecoveryRecorded { .. } => None,
     }
+}
+
+fn retired(
+    change: &StoredChange,
+    agent: &AgentId,
+    reason: &se_store::RetirementReason,
+    session: Option<&SessionId>,
+) -> Option<Changed> {
+    let facts = json!({ "change": "retired", "reason": reason, "session_id": session });
+    agent_change(change, agent, session, facts)
 }
 
 fn named(project: &ProjectId, action: &str, name: &str) -> Option<Changed> {

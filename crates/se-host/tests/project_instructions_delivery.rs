@@ -64,6 +64,7 @@ fn request(
         mcp_bearer: Secret::new(b"sels-fixture-bearer".to_vec())?,
         key: IdempotencyKey::new("project-instructions")?,
         sign_in: None,
+        agent_role: None,
         project_instructions: project_instructions.map(str::to_owned),
     })
 }

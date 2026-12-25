@@ -25,6 +25,7 @@ pub enum EventKind {
     ProjectRemoved,
     PrincipalRegistered,
     PrincipalRenamed,
+    PrincipalRoleUpdated,
     AgentRetired,
     AliasImported,
     ProfileSaved,
@@ -78,6 +79,18 @@ pub enum EventKind {
     ErasureRequested,
     ErasureCompleted,
     RecoveryRecorded,
+}
+
+/// Recorded harness binding on a `SessionPrepared` event.
+///
+/// Legacy pre-reconfiguration sessions omitted `"harness"` from `aux_data`
+/// (`Unrecorded`), whereas new sessions always write `"harness"` (explicit
+/// `null` for native/generic `[acp]` harnesses, or the named harness string).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum SessionHarness {
+    #[default]
+    Unrecorded,
+    Recorded(Option<String>),
 }
 
 #[derive(Clone)]
@@ -207,6 +220,13 @@ pub enum EventBody<T> {
     PrincipalRenamed {
         principal: Actor,
         name: String,
+        role: Option<String>,
+        expected: Expected,
+    },
+    PrincipalRoleUpdated {
+        principal: Actor,
+        name: String,
+        role: String,
         expected: Expected,
     },
     AgentRetired {
@@ -235,6 +255,7 @@ pub enum EventBody<T> {
         session: SessionId,
         agent: AgentId,
         provider: Provider,
+        harness: SessionHarness,
         surface: Option<SessionSurface>,
         native_ref: String,
         consent: Consent,
@@ -613,6 +634,7 @@ impl<T> EventBody<T> {
             | Self::ProjectRemoved { .. }
             | Self::PrincipalRegistered { .. }
             | Self::PrincipalRenamed { .. }
+            | Self::PrincipalRoleUpdated { .. }
             | Self::AgentRetired { .. }
             | Self::AliasImported { .. }
             | Self::ProfileSaved { .. }

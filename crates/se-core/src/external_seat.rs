@@ -141,6 +141,11 @@ pub fn resolve<R: Snapshot>(
                     principal: Actor::Agent(id),
                     name,
                     ..
+                }
+                | EventBody::PrincipalRoleUpdated {
+                    principal: Actor::Agent(id),
+                    name,
+                    ..
                 } => (id.clone(), name.clone()),
                 _ => continue,
             };

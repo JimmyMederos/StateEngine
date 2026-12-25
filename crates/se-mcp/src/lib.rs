@@ -137,6 +137,14 @@ pub trait McpBackend {
     ) -> impl Future<Output = Result<Option<String>>> + Send {
         async { Ok(None) }
     }
+    /// The bound agent's saved role, appended to MCP `initialize` `instructions`
+    /// even when the project has no configured instructions file.
+    fn initialize_agent_role(
+        &mut self,
+        _capability: Option<Arc<Secret>>,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
     /// Optional bound seat identity prepended to MCP `initialize` `instructions`.
     /// Must stay strictly host-less (in-process state only; never start or
     /// attach a host).
@@ -168,6 +176,40 @@ pub async fn dispatch(
     match dispatch_inner(body, capability, backend).await {
         McpReply::Accepted => McpReply::Accepted,
         McpReply::Json(reply) => McpReply::Json(budgeted(reply, backend.response_limit())),
+    }
+}
+
+async fn handle_initialize(
+    id: Value,
+    params: &Value,
+    capability: Option<Arc<Secret>>,
+    backend: &mut impl McpBackend,
+) -> Value {
+    let unbound_note = unbound_note(backend, capability.as_ref());
+    let presented = capability.clone();
+    match backend.witness_initialization(capability).await {
+        Ok(()) => {
+            let atlas = backend.initialize_atlas(presented.clone()).await;
+            let role = backend.initialize_agent_role(presented.clone()).await;
+            let project = backend.initialize_project_instructions(presented).await;
+            let identity = backend.initialize_seat_identity();
+            let result = initialize(
+                params,
+                atlas,
+                identity.as_ref(),
+                role,
+                project,
+                unbound_note,
+            );
+            success(id, result)
+        }
+        Err(error) => rpc_error(
+            id,
+            SESSION_REQUIRED,
+            &format!(
+                "{error}. Use the paired headers from one current StateEngine launch; stop and relaunch the affected agent in the same project if its configuration is stale."
+            ),
+        ),
     }
 }
 
@@ -215,26 +257,7 @@ async fn dispatch_inner(
     // explicit first-use pair; every tool still checks its current capability.
     match method {
         "initialize" => {
-            let unbound_note = unbound_note(backend, capability.as_ref());
-            let presented = capability.clone();
-            let reply = match backend.witness_initialization(capability).await {
-                Ok(()) => {
-                    let atlas = backend.initialize_atlas(presented.clone()).await;
-                    let project = backend.initialize_project_instructions(presented).await;
-                    let identity = backend.initialize_seat_identity();
-                    let result =
-                        initialize(&params, atlas, identity.as_ref(), project, unbound_note);
-                    success(id, result)
-                }
-                Err(error) => rpc_error(
-                    id,
-                    SESSION_REQUIRED,
-                    &format!(
-                        "{error}. Use the paired headers from one current StateEngine launch; stop and relaunch the affected agent in the same project if its configuration is stale."
-                    ),
-                ),
-            };
-            return McpReply::Json(reply);
+            return McpReply::Json(handle_initialize(id, &params, capability, backend).await);
         }
         "ping" => return McpReply::Json(success(id, json!({}))),
         "tools/list" | "tools/call" => (),
@@ -307,6 +330,7 @@ fn initialize(
     params: &Value,
     atlas_enabled: bool,
     identity: Option<&crate::prompt::SeatIdentityHeader>,
+    role: Result<Option<String>>,
     project: Result<Option<String>>,
     unbound_note: Option<&'static str>,
 ) -> Value {
@@ -315,8 +339,15 @@ fn initialize(
         .iter()
         .find(|known| Some(**known) == requested)
         .unwrap_or(&PROTOCOLS[0]);
-    // Instructions that cannot be loaded are named to the seat with their
-    // cause (the file itself, or the configuration or project read), never dropped.
+    // Role and project instructions that cannot be loaded are named to the seat
+    // with their cause (the role record, file, configuration or project read),
+    // never silently dropped.
+    let role = role.unwrap_or_else(|error| {
+        Some(format!(
+            "This agent's saved role could not be loaded: {}. Tell the Owner.",
+            se_types::terminal::line(&error.to_string())
+        ))
+    });
     let project = project.unwrap_or_else(|error| {
         Some(format!(
             "This project's instructions could not be loaded: {}. Tell the Owner.",
@@ -332,7 +363,11 @@ fn initialize(
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
         "serverInfo": {"name": "stateengine", "version": env!("CARGO_PKG_VERSION")},
-        "instructions": crate::prompt::with_project_instructions(prompt, project.as_deref()),
+        "instructions": crate::prompt::with_start_instructions(
+            prompt,
+            role.as_deref(),
+            project.as_deref(),
+        ),
     })
 }
 

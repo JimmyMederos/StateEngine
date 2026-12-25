@@ -15,6 +15,47 @@ pub(super) fn require_ephemeral_schema(c: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+pub(super) fn apply(
+    x: &Ctx<'_>,
+    body: EventBody<InputText>,
+    authority: &ApplyAuthority<'_>,
+) -> StoreResult<()> {
+    use EventBody::*;
+    match body {
+        b @ PrincipalRegistered { .. } => register(x, b, authority),
+        PrincipalRenamed {
+            principal, name, ..
+        } => rename(x, &principal, &name),
+        PrincipalRoleUpdated {
+            principal,
+            name,
+            role,
+            ..
+        } => update_role(x, &principal, &name, &role),
+        AgentRetired {
+            agent,
+            final_session,
+            ..
+        } => retire(
+            x.c,
+            x.header,
+            x.s,
+            x.project()?,
+            &agent,
+            final_session.as_ref(),
+            x.seq,
+        ),
+        ProfileSaved { agent, profile, .. } => save_profile(x, &agent, &profile, authority),
+        GrantRecorded {
+            principal,
+            key: grant,
+            active,
+            ..
+        } => record_grant(x, &principal, &grant, active),
+        _ => Err(invalid("principal apply dispatch")),
+    }
+}
+
 pub(super) fn register(
     x: &super::Ctx<'_>,
     body: EventBody<InputText>,
@@ -27,6 +68,7 @@ pub(super) fn register(
         owner,
         created_by,
         name,
+        role,
         ephemeral,
         ..
     } = body
@@ -45,6 +87,9 @@ pub(super) fn register(
     }
     if name.is_empty() || name.len() > 64 {
         return Err(invalid("principal name bounds"));
+    }
+    if header.door != Door::Import {
+        validate_role(&role)?;
     }
     if matches!(principal, Actor::Agent(_))
         && (!name.as_bytes()[0].is_ascii_alphanumeric()
@@ -361,16 +406,75 @@ pub(super) fn retire(
     crate::remote::helper_sender_retired(c, &header.scope, agent)
 }
 
+pub(super) fn validate_role(role: &str) -> StoreResult<()> {
+    if role.len() > 512 || role.contains('\0') || se_types::terminal::line(role) != role {
+        return Err(invalid(
+            "principal role must be single-line UTF-8 text of at most 512 bytes without control or BiDi characters",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn rename(x: &Ctx<'_>, principal: &Actor, name: &str) -> StoreResult<()> {
     if x.header.door != Door::Import && !x.owner()? {
         return Err(scope_mismatch("only the owner may rename a principal"));
     }
     name_available(x.c, &x.header.scope, principal, name)?;
     let actor = x.actor(principal)?;
+    if x.header.door != Door::Import {
+        refuse_retired(x.c, x.project()?, &actor)?;
+    }
     x.c.execute(
         "UPDATE principals SET display_name=?,revision=?,last_seq=? WHERE project_id=? AND principal_id=?",
         crate::sql_value::sql_params![name, x.revision, x.seq, x.project()?, actor],
     ).map_err(sql)?;
+    Ok(())
+}
+
+pub(super) fn update_role(
+    x: &Ctx<'_>,
+    principal: &Actor,
+    name: &str,
+    role: &str,
+) -> StoreResult<()> {
+    if x.header.door != Door::Import && !x.owner()? {
+        return Err(scope_mismatch(
+            "only the owner may change a principal's role",
+        ));
+    }
+    if !matches!(principal, Actor::Agent(_)) {
+        return Err(invalid("role update requires a project agent principal"));
+    }
+    validate_role(role)?;
+    let actor = x.actor(principal)?;
+    let project = x.project()?;
+    if x.header.door != Door::Import {
+        refuse_retired(x.c, project, &actor)?;
+    }
+    let current_name: Option<String> = x
+        .c
+        .query_row(
+            "SELECT display_name FROM principals WHERE project_id=? AND principal_id=? AND principal_kind='agent'",
+            crate::sql_value::sql_params![project, &actor],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some(current_name) = current_name else {
+        return Err(reference_missing(
+            "role update target agent is not registered in this project",
+        ));
+    };
+    if current_name != name {
+        return Err(invalid_transition(
+            "role update display name differs from the current principal name",
+        ));
+    }
+    x.c.execute(
+        "UPDATE principals SET revision=?,last_seq=? WHERE project_id=? AND principal_id=?",
+        crate::sql_value::sql_params![x.revision, x.seq, project, actor],
+    )
+    .map_err(sql)?;
     Ok(())
 }
 
@@ -390,6 +494,9 @@ pub(super) fn save_profile(
         return Err(invalid("bypass needs an explicit named profile"));
     }
     let a = identity::key(x.c, "agent", agent.as_str(), x.s, true)?;
+    if x.header.door != Door::Import {
+        refuse_retired(x.c, x.project()?, &a)?;
+    }
     if x.header.door != Door::Import && !x.owner()? {
         let creator = match &x.header.actor {
             Actor::Agent(_) => authority.local_creation,

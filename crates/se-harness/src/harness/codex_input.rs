@@ -228,6 +228,7 @@ pub fn thread(launch: &CodexLaunch<'_>) -> Result<(&'static str, Value)> {
 /// `None` when this Codex cannot report its configuration; a request without
 /// a project section is never touched.
 fn thread_developer_instructions(launch: &CodexLaunch<'_>) -> Option<String> {
+    let role = launch.request.agent_role.as_deref();
     let project = launch.request.project_instructions.as_deref();
     let git_writable = matches!(
         &launch.request.policy.writes,
@@ -238,15 +239,17 @@ fn thread_developer_instructions(launch: &CodexLaunch<'_>) -> Option<String> {
         .then_some(
             "Sandbox note: Codex keeps .git read-only in this mode, so git add and git commit will fail with permission denied. Leave your edits in the workspace for the owner to commit, and never clone the repo elsewhere or report a commit SHA you did not create.",
         );
-    match (
-        se_mcp::prompt::project_instructions_section(project),
-        git_readonly,
-    ) {
-        (Some(section), Some(note)) => Some(format!("{section}\n\n{note}")),
-        (Some(section), None) => Some(section),
-        (None, Some(note)) => Some(note.to_owned()),
-        (None, None) => None,
+    let mut sections = Vec::with_capacity(3);
+    if let Some(section) = se_mcp::prompt::agent_role_section(role) {
+        sections.push(section);
     }
+    if let Some(section) = se_mcp::prompt::project_instructions_section(project) {
+        sections.push(section);
+    }
+    if let Some(note) = git_readonly {
+        sections.push(note.to_owned());
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 pub fn developer_instructions(effective: Option<&Value>, params: &mut Value) -> Result<()> {
     let Some(section) = params.get("developerInstructions").and_then(Value::as_str) else {

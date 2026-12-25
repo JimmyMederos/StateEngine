@@ -560,6 +560,24 @@ impl McpBackend for ExternalBackend {
         )))
     }
 
+    /// Read the external seat's saved role locally once Owner-approved.
+    async fn initialize_agent_role(
+        &mut self,
+        _capability: Option<Arc<Secret>>,
+    ) -> Result<Option<String>> {
+        if !self.external_seat_approved() {
+            return Ok(None);
+        }
+        let (home, project, agent) = (
+            &self.spec.state_home,
+            &self.spec.project_id,
+            self.spec.agent_id.clone(),
+        );
+        crate::route::select::owner_read(home, project, move |s| {
+            se_core::ops::agent::read_agent_role(s, agent)
+        })
+    }
+
     /// Read locally, like the seat identity, and only once the Owner approved
     /// this seat: an external seat is started locally, never by a remote peer.
     async fn initialize_project_instructions(

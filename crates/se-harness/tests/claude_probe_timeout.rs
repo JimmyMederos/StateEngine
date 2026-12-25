@@ -153,6 +153,7 @@ fn request(claude: &Path) -> Check<HarnessRequest> {
         mcp_bearer: Secret::new(vec![2; 32])?,
         key: IdempotencyKey::new("probe-timeout")?,
         sign_in: None,
+        agent_role: None,
         project_instructions: None,
     })
 }

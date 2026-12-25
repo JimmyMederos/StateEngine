@@ -8,7 +8,7 @@ use se_types::{
 };
 
 mod body;
-pub use body::{EventBody, EventKind, SessionLifecycle};
+pub use body::{EventBody, EventKind, SessionHarness, SessionLifecycle};
 
 /// Kernel-observed incarnation which received a replacement session grant.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

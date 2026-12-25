@@ -85,22 +85,24 @@ fn agent(row: &ProjectionRecord, project: &se_types::ProjectId) -> Result<api::A
     let original = row.original.as_deref().unwrap_or(&row.current);
     let EventBody::PrincipalRegistered {
         principal: Actor::Agent(agent),
-        name,
-        role,
         ..
     } = &original.body
     else {
         return Err(invalid());
     };
-    let name = match &row.current.body {
-        EventBody::PrincipalRenamed {
-            principal: Actor::Agent(current),
-            name,
-            ..
-        } if current == agent => name,
-        EventBody::PrincipalRegistered { .. } => name,
-        _ => return Err(invalid()),
+    let matches_agent = match &row.current.body {
+        EventBody::PrincipalRegistered { principal, .. }
+        | EventBody::PrincipalRenamed { principal, .. }
+        | EventBody::PrincipalRoleUpdated { principal, .. } => {
+            *principal == Actor::Agent(agent.clone())
+        }
+        _ => false,
     };
+    if !matches_agent {
+        return Err(invalid());
+    }
+    let (name, role) = se_core::ops::agent::principal_name_role(row).map_err(|_| invalid())?;
+    let role = role.unwrap_or_default();
     id(agent.as_str())?;
     if name.len() > 256 || role.len() > 2048 {
         return Err(invalid());

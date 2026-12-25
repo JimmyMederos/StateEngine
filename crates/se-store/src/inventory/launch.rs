@@ -113,7 +113,8 @@ impl ReadPhase {
                 let facts = self.client_target_facts(&target)?;
                 let agent_name = match facts.principal.current.body {
                     EventBody::PrincipalRegistered { name, .. }
-                    | EventBody::PrincipalRenamed { name, .. } => name,
+                    | EventBody::PrincipalRenamed { name, .. }
+                    | EventBody::PrincipalRoleUpdated { name, .. } => name,
                     _ => return Err(invalid("launch inventory principal metadata is unreadable")),
                 };
                 let mut saved = None;

@@ -10,6 +10,7 @@ pub enum Then {
     AgentConfig(crate::ops::agent_config::AgentConfigThen),
     AgentCreate(crate::ops::agent::AgentCreateThen),
     AgentRename(crate::ops::agent::AgentRenameThen),
+    AgentConfigure(crate::ops::agent::AgentConfigureThen),
     ProjectMove(crate::ops::project::ProjectMoveThen),
     Capture(crate::ops::hook::CaptureThen),
     MessageSend(MessageSendThen),

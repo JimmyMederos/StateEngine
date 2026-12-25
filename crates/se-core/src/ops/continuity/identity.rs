@@ -60,7 +60,7 @@ pub(super) fn resolve_handoff<R: Snapshot>(
         "handoff agent",
         "Select a registered agent in this admitted project.",
     )?;
-    let (name, _role) = principal_name_role(&principal)?;
+    let (name, _role) = crate::ops::agent::principal_name_role(&principal)?;
     let session_id = match (&cx.admission.actor, &cx.admission.session) {
         (Actor::Agent(caller), Some(bound)) if caller == &agent => Some(bound.clone()),
         (
@@ -110,7 +110,7 @@ pub(super) fn resolve<R: Snapshot>(
         "continuity agent",
         "Select a registered agent in this admitted project.",
     )?;
-    let (name, role) = principal_name_role(&principal)?;
+    let (name, role) = crate::ops::agent::principal_name_role(&principal)?;
     let profile = if is_preview {
         preview_profile(&agent, cx)?
     } else {
@@ -169,27 +169,6 @@ fn admit<R: Snapshot>(
         | (Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _, _) => Err(SeError::invalid(
             "continuity authority",
             "a bound session, or owner CLI --preview AGENT without a session",
-        )),
-    }
-}
-
-fn principal_name_role(principal: &se_store::ProjectionRecord) -> Result<(String, Option<String>)> {
-    match &principal.current.body {
-        EventBody::PrincipalRegistered { name, role, .. } => {
-            Ok((name.clone(), (!role.is_empty()).then(|| role.clone())))
-        }
-        EventBody::PrincipalRenamed { name, .. } => Ok((
-            name.clone(),
-            principal.original.as_deref().and_then(|e| match &e.body {
-                EventBody::PrincipalRegistered { role, .. } if !role.is_empty() => {
-                    Some(role.clone())
-                }
-                _ => None,
-            }),
-        )),
-        _ => Err(scope::unreadable(
-            "continuity identity",
-            "agent registration has an invalid current head",
         )),
     }
 }

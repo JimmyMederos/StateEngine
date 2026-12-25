@@ -69,9 +69,9 @@ pub fn plan_cancel<R: Snapshot>(
         })));
     }
     let name = match &control.principal.current.body {
-        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
-            name.clone()
-        }
+        EventBody::PrincipalRegistered { name, .. }
+        | EventBody::PrincipalRenamed { name, .. }
+        | EventBody::PrincipalRoleUpdated { name, .. } => name.clone(),
         _ => target.as_str().to_owned(),
     };
     let final_session = match control.latest_session {

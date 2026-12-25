@@ -136,6 +136,7 @@ impl LedgerDecode<'_> {
                     expected: want,
                     principal,
                     name: str_at(row, "agent_name")?.into(),
+                    role: None,
                 }
             }
             "agent.alias_added" => {

@@ -119,9 +119,9 @@ pub fn plan<R: Snapshot>(input: AgentWake, cx: &mut Cx<'_, R>) -> Result<WakePla
         return Err(process_plan::retired_agent_refusal("agent.wake"));
     }
     let name = match &control.principal.current.body {
-        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
-            name.clone()
-        }
+        EventBody::PrincipalRegistered { name, .. }
+        | EventBody::PrincipalRenamed { name, .. }
+        | EventBody::PrincipalRoleUpdated { name, .. } => name.clone(),
         _ => return Err(scope::unreadable("wake target", "wrong principal metadata")),
     };
     Ok(WakePlan {

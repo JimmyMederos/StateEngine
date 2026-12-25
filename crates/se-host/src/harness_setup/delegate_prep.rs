@@ -22,6 +22,12 @@ pub(crate) async fn prepare_for_call(
             None,
             false,
         ),
+        Some(se_core::ops::AnyOp::AgentConfigure(input)) => (
+            None,
+            input.harness.as_deref().map(str::to_owned),
+            None,
+            false,
+        ),
         Some(se_core::ops::AnyOp::DelegateStart(input)) => (
             input.provider,
             input.harness.as_deref().map(str::to_owned),

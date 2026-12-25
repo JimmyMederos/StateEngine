@@ -220,6 +220,7 @@ pub fn init<R: Snapshot>(
             provider: input.provider,
             model: None,
             profile: None,
+            role: None,
             external: false,
             temporary: false,
             idle_ttl_seconds: None,
