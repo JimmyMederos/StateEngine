@@ -431,5 +431,54 @@ fn unrelated_private_head_cannot_block_bound_continuity() -> Check {
     h.finish()
 }
 
+/// Bug: an agent that lost its context was shown its last three turns, which
+/// were notices its own program had written, and never what it was asked for.
+#[test]
+fn resume_shows_what_was_said_and_last_asked_for_not_the_notices() -> Check {
+    let mut h = Harness::new()?;
+    let notice = "<task-notification> a background task ended";
+    let turns = [
+        (Role::User, "please finish the export"),
+        (Role::Assistant, "I will start with the parser"),
+        (Role::Assistant, "the parser is done"),
+        (Role::User, notice),
+        (Role::Assistant, "the writer is next"),
+        (Role::User, notice),
+        (Role::User, notice),
+    ];
+    for ((role, text), at) in turns.into_iter().zip(6..) {
+        let marker = format!("said-{at}");
+        let mut batch = capture::capture(&h.f, &h.a, h.source, b"first", at * 10, at + 1, &marker)?;
+        for event in &mut batch.events {
+            if let EventBody::SessionTurn {
+                role: turn,
+                text: body,
+                ..
+            } = &mut event.body
+            {
+                (*turn, *body) = (role, InputText::Inline(text.into()));
+            }
+        }
+        h.direct.append(batch, &*h.lease)?;
+    }
+    let mut ask = resume_request(8192, None);
+    ask.limit = 3;
+    let seen = h.resume(h.scope(&h.f.a, Some(h.a.clone())), ask)??;
+    let shown = |turn: &RecentTurn| turn.preview.clone();
+    let shown: Vec<String> = seen.recent_turns.iter().map(shown).collect();
+    assert_eq!(
+        shown,
+        [
+            "please finish the export",
+            "the parser is done",
+            "the writer is next"
+        ]
+    );
+    let left_out = seen.omissions.iter().find(|o| o.section == "recent_turns");
+    assert_eq!(left_out.and_then(|o| o.count), Some(10), "of thirteen");
+    assert!(!seen.complete);
+    h.finish()
+}
+
 #[path = "support/continuity_delta.rs"]
 mod delta;

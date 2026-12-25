@@ -2,6 +2,7 @@
 //! context. Authority, clock and the finite store snapshot come from adapters.
 mod commands;
 mod compact;
+mod conversation;
 mod cursor;
 pub mod handoff;
 pub use cursor::resume_since;

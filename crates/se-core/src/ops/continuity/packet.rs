@@ -10,6 +10,9 @@ use se_types::{
 };
 use sha2::{Digest, Sha256};
 
+/// What the Atlas host may add to an assembled packet.
+const CODE_ROOM: usize = crate::atlas_resume::ALLOCATION + crate::orientation::ALLOCATION;
+
 pub(super) fn fit_handoff<T>(
     state: &mut T,
     budget: usize,
@@ -69,6 +72,11 @@ pub(super) fn resume<R: Snapshot>(
         content.command.clear();
         content.argv.clear();
     }
+    // The provider's own bookkeeping gives way first, so what the code index
+    // attaches after this finds room.
+    while wire_bytes("se.resume/v1", &result)? + CODE_ROOM > input.byte_budget as usize
+        && drop_last_transcript_event(&mut result)
+    {}
     let compact_recovery = input.byte_budget <= 4096;
     fit(
         &input,
