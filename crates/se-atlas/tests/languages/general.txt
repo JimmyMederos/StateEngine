@@ -380,7 +380,7 @@ contract Vault is IVault {
 11 method lock
 12 method chargeFee
 @@ calls chargeFee 11
-@@ sources/coin.move
+@@ move/coin.move
 module shop::coin {
     use std::signer;
     // fun ghost() {}

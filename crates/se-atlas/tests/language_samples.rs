@@ -122,6 +122,15 @@ fn every_language_lists_exactly_what_its_sample_defines() {
 #[test]
 fn every_language_finds_its_callers_and_nothing_in_comments_or_strings() -> TestResult {
     let all = samples();
+    // Two folders told apart by capitals alone are one on macOS and Windows.
+    let mut spelled = std::collections::HashMap::new();
+    for folder in all
+        .iter()
+        .flat_map(|one| one.path.rmatch_indices('/').map(|(at, _)| &one.path[..at]))
+    {
+        let first = *spelled.entry(folder.to_lowercase()).or_insert(folder);
+        assert_eq!(first, folder, "one folder on some disks");
+    }
     let files: Vec<(&str, &str)> = all
         .iter()
         .map(|sample| (sample.path, sample.text.as_str()))

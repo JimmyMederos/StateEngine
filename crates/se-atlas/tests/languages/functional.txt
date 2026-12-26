@@ -35,7 +35,7 @@ waterRow' n = go n
 14 function plant
 18 function waterRow'
 @@ calls waterRow' 16
-@@ src/Main/View.elm
+@@ elm/Main/View.elm
 module Main.View exposing (view)
 import Html exposing (text)
 -- ghost x = x

@@ -79,7 +79,7 @@ $size = cart_size([]);
 14 method count
 20 function cart_size
 @@ calls cart_size 16 26
-@@ lib/Shop/Ledger.pm
+@@ perl/Shop/Ledger.pm
 package Shop::Ledger;
 use strict;
 use Shop::Entry;
