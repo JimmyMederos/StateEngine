@@ -192,9 +192,11 @@ fn invalid_dtos_never_admit() {
     let mut plan = fixture();
     plan.owner.push('\0');
     cases.push(plan);
-    let mut plan = fixture();
-    plan.files[0].path = plan.state_home.join("state.db").display().to_string();
-    cases.push(plan);
+    for name in ["state.db", "runtime.lock", "runtime-start.lock"] {
+        let mut plan = fixture();
+        plan.files[0].path = plan.state_home.join(name).display().to_string();
+        cases.push(plan);
+    }
     let mut plan = fixture();
     plan.files[0].path = plan.state_home.join("backups/copy").display().to_string();
     cases.push(plan);

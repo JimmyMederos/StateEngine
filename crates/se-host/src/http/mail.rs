@@ -350,6 +350,7 @@ impl Waits {
     }
     pub(crate) fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::Release);
+        self.commits.send_modify(|_| {}); // Recheck admission without advancing the revision.
         #[cfg(feature = "remote")]
         if let Some(control) = self.remote_control.get() {
             control.request_close();

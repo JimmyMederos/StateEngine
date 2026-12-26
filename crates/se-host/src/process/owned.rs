@@ -390,6 +390,109 @@ impl Work {
     }
 }
 
+/// A completed job keeps its reply and join handle. Only a control
+/// request needs to reconstruct the original stop and capture context.
+pub(super) enum JobState {
+    Active(Box<Work>),
+    Settled(Box<StopFacts>),
+}
+pub(super) struct StopFacts {
+    meta: LifecycleMetadata,
+    admission: Admission,
+    custody: Custody,
+    retirement: Retirement,
+    session: Session,
+    capture: Capture,
+    process: Option<se_core::ops::ProcessView>,
+    grapt: Option<Box<super::grapt::Prepared>>,
+}
+
+impl JobState {
+    pub fn active(&self) -> Option<&Work> {
+        match self {
+            Self::Active(work) => Some(work),
+            Self::Settled(_) => None,
+        }
+    }
+
+    pub fn capture_owed(&self) -> bool {
+        match self {
+            Self::Active(w) => w.meta.capture && w.session.activated() && !w.capture.flushed(),
+            Self::Settled(s) => s.meta.capture && s.session.activated() && !s.capture.flushed(),
+        }
+    }
+}
+
+pub(super) type StateLock = tokio::sync::OwnedMutexGuard<JobState>;
+pub(super) struct Locked<'a> {
+    pub job: &'a supervisor::Job,
+    pub state: StateLock,
+}
+impl Locked<'_> {
+    pub fn active(&mut self) -> Option<&mut Work> {
+        match &mut *self.state {
+            JobState::Active(work) => Some(work),
+            JobState::Settled(_) => None,
+        }
+    }
+
+    pub fn control(&mut self) -> se_types::Result<&mut Work> {
+        if let JobState::Settled(facts) = &mut *self.state {
+            let mut work = Work::recovered(facts.meta.clone(), facts.admission.clone());
+            work.custody = std::mem::take(&mut facts.custody);
+            work.retirement = std::mem::take(&mut facts.retirement);
+            work.session = std::mem::take(&mut facts.session);
+            work.capture = std::mem::take(&mut facts.capture);
+            work.grapt = facts.grapt.take().map(|managed| *managed);
+            work.process_view = facts.process.take().or_else(|| {
+                self.job
+                    .ready
+                    .borrow()
+                    .as_ref()?
+                    .as_ref()
+                    .ok()
+                    .map(|r| r.process.clone())
+            });
+            *self.state = JobState::Active(Box::new(work));
+        }
+        self.active()
+            .ok_or_else(|| error("job control", "missing stop facts"))
+    }
+}
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        if self.job.settled.load(std::sync::atomic::Ordering::Acquire)
+            && let JobState::Active(work) = &mut *self.state
+        {
+            // Release the work even on cancellation of a stop retry. An
+            // incomplete capture still needs its source and exit witness.
+            work.custody.exit_watch = None;
+            work.custody.fence = None;
+            work.capture.transcript = None;
+            let replayed = matches!(&*self.job.ready.borrow(), Some(Ok(_)));
+            let owed = work.meta.capture && work.session.activated() && !work.capture.flushed();
+            *self.state = JobState::Settled(Box::new(StopFacts {
+                meta: work.meta.clone(),
+                admission: work.cleanup_admission.clone(),
+                custody: std::mem::take(&mut work.custody),
+                retirement: std::mem::take(&mut work.retirement),
+                session: std::mem::take(&mut work.session),
+                capture: std::mem::take(&mut work.capture),
+                process: if replayed {
+                    None
+                } else {
+                    work.process_view.take()
+                },
+                grapt: if owed {
+                    work.grapt.take().map(Box::new)
+                } else {
+                    None
+                },
+            }));
+        }
+    }
+}
+
 #[cfg(test)]
 mod session_phase_tests {
     use super::{Session, SessionPhase};

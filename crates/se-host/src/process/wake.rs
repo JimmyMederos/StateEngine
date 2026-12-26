@@ -21,53 +21,39 @@ use se_store::{
 use se_types::Result;
 use std::{sync::atomic::Ordering, time::Duration};
 
-/// One offer read: every committed mail offer for the admitted target
-/// session, oldest first, until the finite window completes.
-fn offers_for<R: Snapshot>(
+/// Only the newest offer matters. The exclusive floor is a store-owned
+/// position, so a stale incarnation cannot masquerade as a new delivery.
+fn latest_offer<R: Snapshot>(
     cx: &mut Cx<'_, R>,
-    agent: &se_types::AgentId,
-    session: &se_types::SessionId,
-) -> Result<Vec<StoredEvent>> {
-    let mut result = Vec::new();
-    let mut after = None;
-    for _ in 0..16 {
-        let page = cx
-            .read
-            .history(
-                HistoryQuery {
-                    agent: Some(agent.clone()),
-                    session: Some(session.clone()),
-                    kinds: vec![EventKind::EffectOffered],
-                    families: vec![],
-                    transcript: TranscriptFilter::All,
-                    since: None,
-                    direction: HistoryDirection::OldestFirst,
-                },
-                crate::read_budget(after.clone(), 1000, 2 * 1024 * 1024, Duration::from_secs(1)),
-            )
-            .map_err(|e| store_error(&e))?;
-        result.extend(
-            page.items()
-                .iter()
-                .filter(|e| matches!(e.body, EventBody::EffectOffered { .. }))
-                .cloned(),
-        );
-        if let Some(next) = page.next() {
-            after = Some(next.clone());
-            continue;
+    agent: se_types::AgentId,
+    session: se_types::SessionId,
+    since: Option<se_store::StorePosition>,
+) -> Result<Option<StoredEvent>> {
+    let page = cx
+        .read
+        .history(
+            HistoryQuery {
+                agent: Some(agent),
+                session: Some(session),
+                kinds: vec![EventKind::EffectOffered],
+                families: vec![],
+                transcript: TranscriptFilter::All,
+                since,
+                direction: HistoryDirection::NewestFirst,
+            },
+            crate::read_budget(None, 1, 2 * 1024 * 1024, Duration::from_secs(1)),
+        )
+        .map_err(|e| store_error(&e))?;
+    match page.items().first() {
+        Some(event) if matches!(event.body, EventBody::EffectOffered { .. }) => {
+            Ok(Some(event.clone()))
         }
-        if !page.window().complete() {
-            return Err(scope::unreadable(
-                "wake offer window",
-                "the finite offer window is incomplete",
-            ));
-        }
-        return Ok(result);
+        None if page.window().complete() => Ok(None),
+        _ => Err(scope::unreadable(
+            "wake offer window",
+            "the latest offer could not be established",
+        )),
     }
-    Err(scope::unreadable(
-        "wake offer window",
-        "more than 16000 offers for one session; narrow the history",
-    ))
 }
 impl LaunchCoordinator {
     pub(super) async fn agent_wake(
@@ -77,10 +63,9 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<WakeResult> {
         let jobs = self.running_jobs(&plan)?;
-        if jobs.is_empty() {
+        let Some(job) = jobs.first() else {
             return Ok(wake_refused(&plan.agent));
-        }
-        let job = jobs[0].clone();
+        };
         let lifecycle = WakeLifecycle {
             state: "running".into(),
             session: Some(job.session.clone()),
@@ -92,17 +77,14 @@ impl LaunchCoordinator {
             session: Some(job.session.clone()),
             generation: self.store.generation.get(),
         };
-        let (agent, session) = (plan.agent.id.clone(), job.session.clone());
-        let (base_agent, base_session) = (agent.clone(), session.clone());
-        let baseline: Vec<se_store::StorePosition> = self
+        let (base_agent, base_session) = (plan.agent.id.clone(), job.session.clone());
+        let baseline = self
             .store
             .read(admission.clone(), deadline, move |cx| {
-                offers_for(cx, &base_agent, &base_session)
+                latest_offer(cx, base_agent, base_session, None)
             })
             .await?
-            .into_iter()
-            .map(|event| event.position)
-            .collect();
+            .map(|event| event.position);
         if let Some(chief) = &plan.directive {
             self.still_directed(chief, &plan, deadline).await?;
         }
@@ -124,10 +106,8 @@ impl LaunchCoordinator {
         let notified = std::time::Instant::now();
         self.await_offer(&WakeWait {
             plan: &plan,
-            job: &job,
+            job,
             lifecycle,
-            agent,
-            session,
             baseline,
             admission,
             stage,
@@ -205,7 +185,8 @@ impl LaunchCoordinator {
             .values()
             .filter(|job| {
                 !job.settled.load(Ordering::Acquire)
-                    && job.target == (plan.project.id.clone(), plan.agent.id.clone())
+                    && job.target.0 == plan.project.id
+                    && job.target.1 == plan.agent.id
             })
             .cloned()
             .collect())
@@ -214,44 +195,57 @@ impl LaunchCoordinator {
     /// reporting the committed evidence or the elapsed wait window.
     async fn await_offer(&self, wait: &WakeWait<'_>) -> Result<WakeResult> {
         let mut latest_negative: Option<OfferReport> = None;
+        let mut commits = self.store.mail_waits.commits.subscribe();
+        let mut progress = wait.job.progress.subscribe();
+        let grace = (wait.notified + Duration::from_secs(1)).min(wait.stage.at());
         loop {
-            let (loop_agent, loop_session) = (wait.agent.clone(), wait.session.clone());
+            commits.borrow_and_update();
+            progress.borrow_and_update();
+            // Only report settlement from a snapshot opened after the exit.
+            let settled = wait.job.settled.load(Ordering::Acquire);
+            let since = wait.baseline.clone();
+            let (loop_agent, loop_session) = (wait.plan.agent.id.clone(), wait.job.session.clone());
             let newest: Option<StoredEvent> = match self
                 .store
                 .read(wait.admission.clone(), &wait.stage, move |cx| {
-                    offers_for(cx, &loop_agent, &loop_session)
+                    latest_offer(cx, loop_agent, loop_session, since)
                 })
                 .await
             {
-                Ok(events) => events.into_iter().last(),
+                Ok(event) => event,
                 // The stage clock ended inside the read: report the elapsed
                 // window instead of an error.
                 Err(_) if wait.stage.at() <= std::time::Instant::now() => break,
                 Err(error) => return Err(error),
-            }
-            .filter(|event| !wait.baseline.contains(&event.position));
-            if let Some(event) = newest {
-                match classify_offer(&event) {
-                    Some(Ok(offer)) => {
-                        return Ok(WakeResult {
-                            outcome: WakeOutcome::Offered,
-                            agent: wait.plan.agent.clone(),
-                            lifecycle: wait.lifecycle.clone(),
-                            offer: Some(offer),
-                            detail: None,
-                            remedy: None,
-                        });
-                    }
-                    Some(Err(report)) => latest_negative = Some(report),
-                    None => {}
+            };
+            match newest.as_ref().and_then(classify_offer) {
+                Some(Ok(offer)) => {
+                    return Ok(WakeResult {
+                        outcome: WakeOutcome::Offered,
+                        agent: wait.plan.agent.clone(),
+                        lifecycle: wait.lifecycle.clone(),
+                        offer: Some(offer),
+                        detail: None,
+                        remedy: None,
+                    });
                 }
+                Some(Err(report)) => latest_negative = Some(report),
+                None => {}
             }
-            if wait.job.settled.load(Ordering::Acquire) {
+            // A pass finishing during the snapshot may have committed
+            // its offer after our read pin. Check it before reporting absence.
+            if progress
+                .has_changed()
+                .map_err(|e| error("wake delivery", e))?
+            {
+                continue;
+            }
+            if settled {
                 return Ok(pending(
                     wait.plan.agent.clone(),
                     WakeLifecycle {
                         state: "not_running".into(),
-                        session: Some(wait.session.clone()),
+                        session: Some(wait.job.session.clone()),
                         lifecycle: Some(wait.job.lifecycle.clone()),
                     },
                     latest_negative,
@@ -261,43 +255,20 @@ impl LaunchCoordinator {
             // The supervisor clears the flag when its delivery pass finishes.
             // A second without a committed offer then proves this window will
             // not produce one.
-            if !wait.job.mail_pending.load(Ordering::Acquire)
-                && wait.notified.elapsed() >= Duration::from_millis(1000)
-            {
-                // Committed negative or unknown evidence outranks the
-                // supervisor's view of why nothing new was offered.
-                let explain = latest_negative.is_none();
-                let mut result = pending(
-                    wait.plan.agent.clone(),
-                    wait.lifecycle.clone(),
-                    latest_negative,
-                    "no positive mail offer was committed after the delivery pass finished; the mail stays queued for the agent's next read",
-                );
-                if explain
-                    && let Ok(state) = wait.job.state.try_lock()
-                    && state.grapt.is_none()
-                    && !state
-                        .binding
-                        .as_ref()
-                        .and_then(|b| b.get::<crate::harness::ClaudeBinding>())
-                        .is_some_and(|b| b.attended)
-                    && let Some((detail, remedy)) = unoffered_wake_hint(
-                        &wait.plan.agent.id,
-                        &wait.plan.project.id,
-                        &self.options.home,
-                        state.mail.flight.as_ref().map(super::mail::Flight::offered),
-                        state.mail.turn.is_idle(),
-                        state.mail.turn.is_failed(),
-                    )
-                {
-                    result.detail = Some(detail);
-                    result.remedy = Some(remedy);
-                }
-                return Ok(result);
+            let before_grace = std::time::Instant::now() < grace;
+            if !before_grace && !wait.job.mail_pending.load(Ordering::Acquire) {
+                return Ok(wait.unoffered(&self.options.home, latest_negative));
             }
-            match wait.stage.remaining() {
-                Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                Err(_) => break,
+            // Delivery may finish without a commit. Its notification and
+            // the one grace boundary keep that outcome prompt, too.
+            let until = if before_grace { grace } else { wait.stage.at() };
+            tokio::select! {
+                changed = commits.changed() => changed.map_err(|e| error("wake commits", e))?,
+                changed = progress.changed() => changed.map_err(|e| error("wake delivery", e))?,
+                () = tokio::time::sleep_until(until.into()) => {}
+            }
+            if wait.stage.remaining().is_err() {
+                break;
             }
         }
         Ok(pending(
@@ -365,13 +336,47 @@ struct WakeWait<'a> {
     plan: &'a WakePlan,
     job: &'a Arc<super::supervisor::Job>,
     lifecycle: WakeLifecycle,
-    agent: se_types::AgentId,
-    session: se_types::SessionId,
-    baseline: Vec<se_store::StorePosition>,
+    baseline: Option<se_store::StorePosition>,
     admission: se_store::Admission,
     stage: Deadline,
     notified: std::time::Instant,
 }
+impl WakeWait<'_> {
+    fn unoffered(&self, home: &std::path::Path, negative: Option<OfferReport>) -> WakeResult {
+        // Committed negative or unknown evidence outranks the
+        // supervisor's view of why nothing new was offered.
+        let explain = negative.is_none();
+        let mut result = pending(
+            self.plan.agent.clone(),
+            self.lifecycle.clone(),
+            negative,
+            "no positive mail offer was committed after the delivery pass finished; the mail stays queued for the agent's next read",
+        );
+        if explain
+            && let Ok(guard) = self.job.state.try_lock()
+            && let Some(state) = guard.active()
+            && state.grapt.is_none()
+            && !state
+                .binding
+                .as_ref()
+                .and_then(|b| b.get::<crate::harness::ClaudeBinding>())
+                .is_some_and(|b| b.attended)
+            && let Some((detail, remedy)) = unoffered_wake_hint(
+                &self.plan.agent.id,
+                &self.plan.project.id,
+                home,
+                state.mail.flight.as_ref().map(super::mail::Flight::offered),
+                state.mail.turn.is_idle(),
+                state.mail.turn.is_failed(),
+            )
+        {
+            result.detail = Some(detail);
+            result.remedy = Some(remedy);
+        }
+        result
+    }
+}
+
 fn wake_refused(agent: &se_types::Named<se_types::AgentId>) -> WakeResult {
     WakeResult {
         outcome: WakeOutcome::Refused,
