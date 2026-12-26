@@ -22,9 +22,14 @@ impl HttpBackend<'_> {
             return Ok(false);
         }
         let context = self.router.context.clone();
-        let read = move || context.mcp_bound_project(&capability);
-        let pool = &self.router.execution.blocking;
-        let bound = pool.run_owned(self.deadline, read).await?;
+        let bound = self
+            .router
+            .execution
+            .blocking
+            .run_owned(self.deadline, move || {
+                context.mcp_bound_project(&capability)
+            })
+            .await?;
         Ok(!matches!(
             bound,
             Some((_, ProjectRow::CoordinationHome { .. }))
@@ -119,17 +124,18 @@ impl McpBackend for HttpBackend<'_> {
         if self.session_proof.is_some() || self.malformed_proof {
             self.active_principal(Arc::clone(&capability)).await?;
         }
-        let wait;
-        let deadline = if let se_core::ops::AnyOp::MessageWait(ref input) = operation {
-            wait = crate::runtime::serve::long_poll_options(Duration::from_secs(
+        if let se_core::ops::AnyOp::MessageWait(ref input) = operation {
+            let wait_deadline = crate::runtime::serve::long_poll_options(Duration::from_secs(
                 input.bounded_timeout_seconds().saturating_add(10),
             ))?;
-            &wait
-        } else {
-            self.deadline
-        };
+            return self
+                .router
+                .mcp_call(capability, operation, &wait_deadline)
+                .await
+                .map(|output| output.value);
+        }
         self.router
-            .mcp_call(capability, operation, deadline)
+            .mcp_call(capability, operation, self.deadline)
             .await
             .map(|output| output.value)
     }

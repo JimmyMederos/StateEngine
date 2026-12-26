@@ -66,6 +66,7 @@ impl LaunchCoordinator {
         let jobs = self.jobs.0.lock().map_err(|_| poisoned())?;
         let mut live: Vec<_> = jobs
             .values()
+            .filter(|job| !job.settled.load(Ordering::Acquire))
             .map(|job| LiveWork::Agent {
                 project: job.target.0.clone(),
                 agent: job.target.1.clone(),
@@ -104,7 +105,7 @@ impl LaunchCoordinator {
 }
 
 #[cfg(all(test, feature = "listener", target_os = "linux"))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{CustodyExecutor as _, runtime::test_support::*};
     use se_core::{
@@ -118,7 +119,7 @@ mod tests {
 
     /// A saved agent in a project with a root; the fixture's own has none, so
     /// nothing could be launched there.
-    fn rooted_agent() -> Fallible<Fixture> {
+    pub(in crate::process) fn rooted_agent() -> Fallible<Fixture> {
         let mut f = Fixture::new()?;
         seed(&f)?;
         f.project = ProjectId::from_parts(1_700_000_000_000 + serial(), [73; 10])?;
@@ -157,7 +158,7 @@ mod tests {
 
     /// The Owner's plans to launch the agent and to delegate, as admission
     /// makes them.
-    async fn planned(
+    pub(in crate::process) async fn planned(
         coordinator: &LaunchCoordinator,
         admission: &Admission,
         agent: &AgentId,
@@ -232,7 +233,6 @@ mod tests {
                         .0
                         .lock()
                         .map_err(|_| "poisoned")?
-                        .active
                         .is_empty()
                 );
                 assert_eq!(coordinator.live_work(true)?, std::slice::from_ref(live));

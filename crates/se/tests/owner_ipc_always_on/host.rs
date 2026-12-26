@@ -161,8 +161,11 @@ fn a_launch_during_endpoint_retirement_does_not_queue_a_replacement_host() -> Ch
     let refusal = owner.refused(&["launch", "worker", "--detach", "--task", "begin"])?;
     assert_eq!(refusal["code"], "state-conflict", "{refusal}");
     assert!(!owner.home.join("endpoint.json").try_exists()?);
-    drop(stopping);
+    // Explicit startup is independent. With a live host a pending
+    // conditional stop must not block a launch that can use it.
+    owner.json(&["up"])?;
     owner.launch("worker")?;
+    drop(stopping);
     owner.json(&["down"])?;
     Ok(())
 }

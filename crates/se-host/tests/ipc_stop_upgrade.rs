@@ -117,7 +117,7 @@ fn copied_server(
 
 #[cfg(target_os = "linux")]
 #[test]
-fn an_unreaped_server_is_unavailable_even_when_stop_can_still_match_its_birth() -> Check {
+fn an_unreaped_server_is_unavailable_for_both_operation_and_stop() -> Check {
     use std::os::{fd::AsFd, unix::net::UnixStream};
     let home = Home::new()?;
     let (mut child, record, _) = copied_server(&home, true)?;
@@ -145,7 +145,13 @@ fn an_unreaped_server_is_unavailable_even_when_stop_can_still_match_its_birth() 
             }
             std::thread::yield_now();
         }
-        se_proc::native_ipc::verify_ipc_stop_server(socket.as_fd(), owner, &limit)?;
+        let refusal = se_proc::native_ipc::verify_ipc_stop_server(socket.as_fd(), owner, &limit)
+            .err()
+            .ok_or("stop accepted an unreaped server")?;
+        assert_eq!(
+            refusal.code,
+            se_proc::native_ipc::IpcNativeErrorCode::PeerChanged
+        );
         let error = NativeIpcPlatform
             .verify_server_bounded(socket.as_fd(), &record, &limit)
             .err()

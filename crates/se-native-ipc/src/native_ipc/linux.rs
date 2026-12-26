@@ -35,7 +35,7 @@ pub(super) fn credentials(channel: BorrowedIpc<'_>) -> IpcNativeResult<(u32, u32
     }
     Ok((info.uid, info.pid as u32))
 }
-fn start(pid: u32) -> IpcNativeResult<u64> {
+fn birth(pid: u32) -> IpcNativeResult<(u64, u8)> {
     let mut bytes = Vec::new();
     File::open(format!("/proc/{pid}/stat"))
         .and_then(|f| {
@@ -55,12 +55,23 @@ fn start(pid: u32) -> IpcNativeResult<u64> {
             "invalid native process stat",
         )
     })?;
-    facts.start_ticks().map_err(|_| {
+    let state = facts
+        .state()
+        .map_err(|_| refuse(IpcNativeErrorCode::Unreadable, "invalid process state"))?;
+    let start = facts.start_ticks().map_err(|_| {
         refuse(
             IpcNativeErrorCode::Unreadable,
             "invalid process start ticks",
         )
-    })
+    })?;
+    Ok((start, state))
+}
+
+fn live_start(pid: u32) -> IpcNativeResult<u64> {
+    match birth(pid)? {
+        (_, b'Z' | b'X' | b'x') => Err(refuse(IpcNativeErrorCode::PeerChanged, "IPC peer exited")),
+        (ticks, _) => Ok(ticks),
+    }
 }
 
 /// One process incarnation and the executable it runs, without reading that
@@ -79,7 +90,7 @@ fn facts(pid: u32, uid: u32) -> IpcNativeResult<ProcessFacts> {
             "invalid peer process ID",
         ));
     }
-    let start_ticks = start(pid)?;
+    let (start_ticks, _) = birth(pid)?;
     let path = Path::new("/proc").join(pid.to_string());
     let owner = fs::metadata(&path).map_err(|e| error("read peer native owner", e))?;
     if owner.uid() != uid {
@@ -229,7 +240,7 @@ pub(super) fn verify_stop_start(
     uid: u32,
     expected: &StartIdentity,
 ) -> IpcNativeResult<()> {
-    let before = start(pid)?;
+    let before = live_start(pid)?;
     let path = Path::new("/proc").join(pid.to_string());
     let owner = fs::metadata(&path).map_err(|e| error("read stop target owner", e))?;
     if expected
@@ -237,7 +248,7 @@ pub(super) fn verify_stop_start(
             start_ticks: before,
         })
         || owner.uid() != uid
-        || start(pid)? != before
+        || live_start(pid)? != before
     {
         return Err(refuse(
             IpcNativeErrorCode::PeerChanged,

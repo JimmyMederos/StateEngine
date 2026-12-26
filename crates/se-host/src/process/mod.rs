@@ -195,11 +195,7 @@ impl LaunchCoordinator {
             &job.session,
             crate::events::live::ApprovalOutcome::SessionEnded,
         );
-        let mut jobs = self.jobs.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !job.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            jobs.retire(job);
-            drop(jobs);
-            job.progress.send_replace(());
+        if job.mark_settled() {
             self.dec_activity();
         }
     }

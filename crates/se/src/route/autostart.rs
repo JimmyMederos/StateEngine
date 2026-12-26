@@ -17,9 +17,6 @@ pub(crate) fn endpoint(
     bound: &Deadline,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<se_host::EndpointRecord> {
-    // Hold through bootstrap. A stop that wins first refuses this start
-    // instead of letting it queue behind endpoint retirement and revive it.
-    let _start = transition(files, Transition::AutomaticStart)?;
     endpoint_with_origin(
         cx,
         files,
@@ -100,6 +97,7 @@ pub(super) fn endpoint_with_origin(
     let started = std::time::Instant::now();
     let mut failure: Option<Box<StartupFailure>> = None;
     let mut abort_requested = false;
+    let mut start_guard = None;
     let mut migrating: Option<Deadline> = None;
     loop {
         let bound = migrating.as_ref().unwrap_or(call_bound);
@@ -111,6 +109,9 @@ pub(super) fn endpoint_with_origin(
             Err(error) => match endpoint_route_error(files, error, &mut failure) {
                 Some(error) => return Err(error),
                 None => {
+                    if origin == StartupOrigin::Automatic && start_guard.is_none() {
+                        start_guard = Some(transition(files, Transition::AutomaticStart)?);
+                    }
                     pause(bound);
                     continue;
                 }
@@ -141,6 +142,12 @@ pub(super) fn endpoint_with_origin(
                     return Err(retain(error, Some(failed)));
                 }
                 if origin == StartupOrigin::Automatic {
+                    // A live host needs no start permission. Re-route after
+                    // acquiring it, as another starter may have won.
+                    if start_guard.is_none() {
+                        start_guard = Some(transition(files, Transition::AutomaticStart)?);
+                        continue;
+                    }
                     refuse_inside_agent_job(cx)?;
                 }
                 let machine = super::identity::require_machine(files)?;

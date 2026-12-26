@@ -138,6 +138,9 @@ pub(super) fn verify_stop_start(
 ) -> IpcNativeResult<()> {
     let before = process(pid)?;
     let after = process(pid)?;
+    if before.pbi_status == libc::SZOMB || after.pbi_status == libc::SZOMB {
+        return Err(refuse(IpcNativeErrorCode::PeerChanged, "IPC peer exited"));
+    }
     let micros = u32::try_from(before.pbi_start_tvusec).map_err(|_| {
         refuse(
             IpcNativeErrorCode::Unreadable,

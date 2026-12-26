@@ -52,7 +52,7 @@ impl LaunchCoordinator {
         };
         let mut observation_failed = false;
         let mut failure = se_types::Backoff::new(FAILURE_FIRST, FAILURE_CEILING);
-        let wake = job.state.lock().await.wake.clone();
+        let wake = job.wake.clone();
         loop {
             // Register and arm the notification before reading shared state so
             // any wake fired during this pass triggers immediately instead of
@@ -113,10 +113,10 @@ impl LaunchCoordinator {
         mail_retry: &mut MailRetry,
         observation_failed: &mut bool,
     ) -> Pass {
-        let mut state = job.state.lock().await;
-        if state.custody.released {
+        let mut locked = job.lock().await;
+        let Some(state) = locked.active().filter(|w| !w.custody.released) else {
             return Pass::Done;
-        }
+        };
         let mut deadline = match Deadline::idle() {
             Ok(value) => value,
             Err(error) => {
@@ -130,45 +130,40 @@ impl LaunchCoordinator {
             state.cleanup.failure = Some(error.body);
             return Pass::Done;
         }
-        if let Some(pass) = self.cleanup_unstarted(job, &mut state, &deadline).await {
+        if let Some(pass) = self.cleanup_unstarted(job, state, &deadline).await {
             return pass;
         }
-        if state.launch.recover_provider && !self.recover_control(&mut state, job, &deadline).await
-        {
+        if state.launch.recover_provider && !self.recover_control(state, job, &deadline).await {
             return Pass::Done;
         }
         if state.launch.recover_provider {
             return Pass::RetrySoon;
         }
-        let capability_retry_at = self.maintain_grapt_capability(&state, &deadline).await;
+        let capability_retry_at = self.maintain_grapt_capability(state, &deadline).await;
         let (capture_failed, approval_retry_at) =
-            self.maintain_capture(job, &mut state, &mut deadline).await;
+            self.maintain_capture(job, state, &mut deadline).await;
         // Capture and mail each have a bounded maintenance window.
         // Release between them so an already queued stop acquires the
         // agent before another window starts; accepted work is joined.
-        drop(state);
-        let mut state = job.state.lock().await;
-        if state.custody.released {
+        drop(locked);
+        let mut locked = job.lock().await;
+        let Some(state) = locked.active().filter(|w| !w.custody.released) else {
             return Pass::Done;
-        }
-        let result = self.exit_observation(&state, &deadline).await;
+        };
+        let result = self.exit_observation(state, &deadline).await;
         if result.is_ok() && std::mem::take(observation_failed) {
             observation_fault(job, None);
         }
         match result {
             Ok(StopObservation::Complete(witness)) => {
-                if self
-                    .finish_observed(job, &mut state, *witness, &deadline)
-                    .await
-                {
+                if self.finish_observed(job, state, *witness, &deadline).await {
                     Pass::Done
                 } else {
                     Pass::RetrySoon
                 }
             }
             Ok(_) => {
-                let notice_failed = match self.settle_initial_turn(&mut state, job, &deadline).await
-                {
+                let notice_failed = match self.settle_initial_turn(state, job, &deadline).await {
                     Ok(StopOutcome::Settled) => return Pass::Done,
                     Ok(StopOutcome::RetrySoon) => return Pass::RetrySoon,
                     Ok(StopOutcome::NotNeeded) => false,
@@ -183,15 +178,15 @@ impl LaunchCoordinator {
                 };
                 #[cfg(unix)]
                 match self
-                    .maybe_stop_pty_disconnected(&mut state, job, &deadline)
+                    .maybe_stop_pty_disconnected(state, job, &deadline)
                     .await
                 {
                     StopOutcome::Settled => return Pass::Done,
                     StopOutcome::RetrySoon => return Pass::RetrySoon,
                     StopOutcome::NotNeeded => {}
                 }
-                let pace_at = self.mail_pass(job, &mut state, mail_retry, &deadline).await;
-                let nudge_at = self.nudge(&mut state, job, &deadline).await;
+                let pace_at = self.mail_pass(job, state, mail_retry, &deadline).await;
+                let nudge_at = self.nudge(state, job, &deadline).await;
                 Pass::Wait {
                     observation_failed: capture_failed || notice_failed,
                     approval_retry_at,

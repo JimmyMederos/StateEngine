@@ -349,16 +349,17 @@ impl LaunchCoordinator {
             )
             .await?
         };
-        let mut work = if ctx.release {
+        let mut locked = if ctx.release {
             job.control_state(ctx.deadline).await?
         } else {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(ctx.deadline.at()),
-                job.state.lock(),
+                job.lock(),
             )
             .await
             .map_err(|_| StopOutcomeError::from(lifecycle_busy(admitted_here.is_some())))?
         };
+        let work = locked.control()?;
         if ctx
             .expected_session_id
             .as_ref()
@@ -380,27 +381,27 @@ impl LaunchCoordinator {
         );
         row.target.process = work.process_view.clone();
         if work.custody.ownership_release.is_some() {
-            self.fill_release(row, &work, ctx.deadline).await?;
+            self.fill_release(row, work, ctx.deadline).await?;
             return Ok(());
         }
         if ctx.release {
             work.custody.key = Some(ctx.key.clone());
             work.admission = ctx.admission.clone();
-            self.release_target(&mut work, row, ctx.deadline).await?;
+            self.release_target(work, row, ctx.deadline).await?;
             self.settle(&job);
             return Ok(());
         }
         if work.custody.released {
-            if let Err(error) = self.flush_capture(&mut work, ctx.deadline).await
+            if let Err(error) = self.flush_capture(work, ctx.deadline).await
                 && work.capture.failure().is_none()
             {
                 return Err(StopOutcomeError::from(error));
             }
-            self.retire_capture(&mut work, ctx.deadline).await?;
-            return Ok(self.fill_exited(row, &work, true, ctx.deadline).await?);
+            self.retire_capture(work, ctx.deadline).await?;
+            return Ok(self.fill_exited(row, work, true, ctx.deadline).await?);
         }
         self.stop_and_finish(
-            &mut work,
+            work,
             ctx.key,
             ctx.admission.clone(),
             ctx.fence,
@@ -409,7 +410,7 @@ impl LaunchCoordinator {
         )
         .await?;
         self.settle(&job);
-        Ok(self.fill_exited(row, &work, false, ctx.deadline).await?)
+        Ok(self.fill_exited(row, work, false, ctx.deadline).await?)
     }
     /// A witnessed exit, and the temporary agents that outlived it.
     async fn fill_exited(
@@ -474,7 +475,10 @@ impl LaunchCoordinator {
         Ok(jobs
             .values()
             .filter(|job| &job.target.0 == project && &job.target.1 == agent)
-            .max_by(|a, b| a.lifecycle.as_str().cmp(b.lifecycle.as_str()))
+            .max_by(|a, b| {
+                (!a.settled.load(Ordering::Acquire), a.lifecycle.as_str())
+                    .cmp(&(!b.settled.load(Ordering::Acquire), b.lifecycle.as_str()))
+            })
             .cloned())
     }
 }
@@ -614,9 +618,10 @@ fn latest_process_is_other_or_absent(
 /// diagnostic is not that proof. A job busy in another attempt is unfinished.
 fn own_stop_unfinished(job: &Job) -> bool {
     !job.settled.load(Ordering::Acquire)
-        || job.state.try_lock().map_or(true, |work| {
-            !(work.capture.flushed() || !work.meta.capture || !work.session.activated())
-        })
+        || job
+            .state
+            .try_lock()
+            .map_or(true, |state| state.capture_owed())
 }
 
 /// Distinguishes pre-mutation `expected_session_id` refusals (promoted to a

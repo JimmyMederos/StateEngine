@@ -79,13 +79,17 @@ impl LaunchCoordinator {
         Ok(initial_task)
     }
     fn spawn_monitor(self: &Arc<Self>, job: &Arc<Job>, subject: &'static str) -> Result<()> {
-        let (coordinator, owned) = (self.clone(), job.clone());
-        let task = self.store.pool.handle().spawn(async move {
-            coordinator.monitor_protected(owned).await;
-        });
-        *job.task
+        let mut slot = job
+            .task
             .lock()
-            .map_err(|_| error(subject, "poisoned task slot"))? = Some(task);
+            .map_err(|_| error(subject, "poisoned task slot"))?;
+        if job.settled.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let (coordinator, owned) = (self.clone(), job.clone());
+        *slot = Some(self.store.pool.handle().spawn(async move {
+            coordinator.monitor_protected(owned).await;
+        }));
         Ok(())
     }
     fn record_exited_debt(
@@ -454,16 +458,16 @@ impl LaunchCoordinator {
         } else {
             None
         };
-        let job = Arc::new(Job::new(key.clone(), work, [0; 32], codex_login));
+        let job = Arc::new(Job::new(work, [0; 32], codex_login));
         let mut jobs = self
             .jobs
             .0
             .lock()
             .map_err(|_| error("recovered custody registry", "poisoned"))?;
-        if jobs.active.contains_key(&key) {
+        if jobs.contains_key(&key) {
             return Err(error("recovered lifecycle", "already retained"));
         }
-        jobs.active.insert(key, job.clone());
+        jobs.insert(key, job.clone());
         let was_orphan = self
             .orphans
             .lock()

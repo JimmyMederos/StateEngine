@@ -284,7 +284,7 @@ impl LaunchCoordinator {
             return Ok(false);
         };
         let wait = deadline.stage(std::time::Duration::from_secs(10))?;
-        let mut work = match crate::runtime::pool::within(&wait, job.state.lock()).await {
+        let mut locked = match crate::runtime::pool::within(&wait, job.lock()).await {
             Ok(work) => work,
             Err(err) if matches!(err.body.detail(), se_types::Detail::DeadlineExceeded(_)) => {
                 return Err(super::settling(
@@ -295,6 +295,7 @@ impl LaunchCoordinator {
             }
             Err(err) => return Err(err),
         };
+        let work = locked.control()?;
         let Some(witness) = work.custody.witness().cloned() else {
             return Ok(false);
         };
@@ -303,7 +304,7 @@ impl LaunchCoordinator {
                 self.capture.wait_until_open(deadline).await?;
             }
             work.admission = work.cleanup_admission.clone();
-            self.finish(&mut work, witness, deadline).await?;
+            self.finish(work, witness, deadline).await?;
             self.settle(&job);
             if let Ok(mut fault) = job.fault.lock() {
                 *fault = None;
@@ -430,10 +431,10 @@ impl LaunchCoordinator {
             self.interrupt_startup(&job, &key, admission.clone(), &None, deadline)
                 .await?;
         }
-        let mut work = if stop {
+        let mut locked = if stop {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline.at()),
-                job.state.lock(),
+                job.lock(),
             )
             .await
             .map_err(|_| {
@@ -446,6 +447,7 @@ impl LaunchCoordinator {
         } else {
             job.control_state(deadline).await?
         };
+        let work = locked.control()?;
         if work.meta.lifecycle != expected || work.custody.ownership_release.is_some() {
             return Err(error(
                 "takeover selection",
@@ -456,7 +458,7 @@ impl LaunchCoordinator {
             && !work.custody.released
             && let Some(witness) = work.custody.reconciled_witness().cloned()
         {
-            self.finish(&mut work, witness, deadline).await?;
+            self.finish(work, witness, deadline).await?;
         }
         if work.custody.released && work.custody.witness().is_some() {
             let mut report = empty_report(
@@ -500,7 +502,7 @@ impl LaunchCoordinator {
                 expected: &expected,
                 deadline,
             };
-            self.stop_takeover_work(&ctx, &mut work, inspected, &mut report)
+            self.stop_takeover_work(&ctx, work, inspected, &mut report)
                 .await?;
         }
         Ok(report)

@@ -183,7 +183,11 @@ impl LaunchCoordinator {
             .map_err(|_| error("wake registry", "launch registry is poisoned"))?;
         Ok(registry
             .values()
-            .filter(|job| job.target.0 == plan.project.id && job.target.1 == plan.agent.id)
+            .filter(|job| {
+                !job.settled.load(Ordering::Acquire)
+                    && job.target.0 == plan.project.id
+                    && job.target.1 == plan.agent.id
+            })
             .cloned()
             .collect())
     }
@@ -193,10 +197,12 @@ impl LaunchCoordinator {
         let mut latest_negative: Option<OfferReport> = None;
         let mut commits = self.store.mail_waits.commits.subscribe();
         let mut progress = wait.job.progress.subscribe();
-        let grace = wait.notified + Duration::from_secs(1);
+        let grace = (wait.notified + Duration::from_secs(1)).min(wait.stage.at());
         loop {
             commits.borrow_and_update();
             progress.borrow_and_update();
+            // Only report settlement from a snapshot opened after the exit.
+            let settled = wait.job.settled.load(Ordering::Acquire);
             let since = wait.baseline.clone();
             let (loop_agent, loop_session) = (wait.plan.agent.id.clone(), wait.job.session.clone());
             let newest: Option<StoredEvent> = match self
@@ -234,7 +240,7 @@ impl LaunchCoordinator {
             {
                 continue;
             }
-            if wait.job.settled.load(Ordering::Acquire) {
+            if settled {
                 return Ok(pending(
                     wait.plan.agent.clone(),
                     WakeLifecycle {
@@ -255,7 +261,7 @@ impl LaunchCoordinator {
             }
             // Delivery may finish without a commit. Its notification and
             // the one grace boundary keep that outcome prompt, too.
-            let until = if before_grace { grace } else { wait.stage.at() }.min(wait.stage.at());
+            let until = if before_grace { grace } else { wait.stage.at() };
             tokio::select! {
                 changed = commits.changed() => changed.map_err(|e| error("wake commits", e))?,
                 changed = progress.changed() => changed.map_err(|e| error("wake delivery", e))?,
@@ -347,7 +353,8 @@ impl WakeWait<'_> {
             "no positive mail offer was committed after the delivery pass finished; the mail stays queued for the agent's next read",
         );
         if explain
-            && let Ok(state) = self.job.state.try_lock()
+            && let Ok(guard) = self.job.state.try_lock()
+            && let Some(state) = guard.active()
             && state.grapt.is_none()
             && !state
                 .binding
