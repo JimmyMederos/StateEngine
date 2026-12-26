@@ -601,6 +601,57 @@ fn open_work_names_uncommitted_files_and_what_a_rename_left() -> TestResult {
 }
 
 #[test]
+fn open_work_omits_previously_indexed_file_after_added_to_atlasignore() -> TestResult {
+    let mut live = live_with(
+        "open-work-atlasignore-history",
+        &[
+            ("src/keep.rs", "pub fn keep_fn() {}\n"),
+            ("src/secret_later.rs", "pub fn secret_v1() {}\n"),
+        ],
+    )?;
+    let work = || -> Outcome<OpenWork> {
+        let until = std::time::Instant::now() + SETTLE_TIMEOUT;
+        Ok(open_work(live.root()?, None, until)?)
+    };
+    live.repo
+        .write("src/secret_later.rs", "pub fn secret_v2() {}\n")?;
+    wait_until(SETTLE_TIMEOUT, "secret_later edit recorded", || {
+        let found = work()?;
+        Ok(found
+            .uncommitted
+            .iter()
+            .any(|f| f.path == "src/secret_later.rs" && f.minutes_ago.is_some())
+            .then_some(()))
+    })?;
+    git(live.repo.path(), &["add", "-A"])?;
+    git(live.repo.path(), &["commit", "-q", "-m", "edit secret"])?;
+    let before = work()?;
+    assert!(
+        before
+            .also_edited
+            .iter()
+            .any(|f| f.path == "src/secret_later.rs"),
+        "expected secret_later in also_edited before ignoring: {before:?}"
+    );
+    live.repo.write(".atlasignore", "src/secret_later.rs\n")?;
+    git(live.repo.path(), &["add", ".atlasignore"])?;
+    git(live.repo.path(), &["commit", "-q", "-m", "ignore secret"])?;
+    wait_until(SETTLE_TIMEOUT, "atlasignore applied to open_work", || {
+        let found = work()?;
+        Ok((!found
+            .also_edited
+            .iter()
+            .any(|f| f.path == "src/secret_later.rs")
+            && !found
+                .uncommitted
+                .iter()
+                .any(|f| f.path == "src/secret_later.rs"))
+        .then_some(()))
+    })?;
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
 fn atlasignored_tracked_file_edited_on_disk_never_leaks_into_live_search_via_diff() -> TestResult {
     let live = live_with(
         "atlasignore-diff-live",

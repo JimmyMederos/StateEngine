@@ -745,10 +745,9 @@ fn compact_text(
             render::outline(&value.value.answer, max_bytes, surface)?,
             false,
         ),
-        AnyOutput::AtlasTrace(value) => (
-            render::trace(&value.value.answer, max_bytes, surface)?,
-            false,
-        ),
+        AnyOutput::AtlasTrace(value) => {
+            render::trace_checked(&value.value.answer, max_bytes, surface)?
+        }
         AnyOutput::AtlasMap(value) => (render::map(&value.value.answer, max_bytes)?, false),
         AnyOutput::AtlasCoverage(value) => {
             (render::coverage(&value.value.answer, max_bytes)?, false)

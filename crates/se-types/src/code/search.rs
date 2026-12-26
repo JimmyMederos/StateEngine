@@ -197,7 +197,7 @@ pub struct TextSearchStats {
     /// Matches, and guesses, that come after this page.
     pub omitted_matches: u64,
     /// Every match found, on this page or not.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub matches: u64,
     /// There may be matches beyond those counted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -213,6 +213,10 @@ pub struct TextSearchStats {
 
 // Serde hands the field by reference.
 fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+fn is_zero_u64(count: &u64) -> bool {
     *count == 0
 }
 

@@ -21,10 +21,18 @@ const CODE: usize = 110;
 const NAMED: usize = 4;
 
 pub fn trace(answer: &Answer<Read<Trace>>, max: usize, surface: Surface) -> AtlasResult<String> {
+    trace_checked(answer, max, surface).map(|(text, _)| text)
+}
+
+pub fn trace_checked(
+    answer: &Answer<Read<Trace>>,
+    max: usize,
+    surface: Surface,
+) -> AtlasResult<(String, bool)> {
     let fit = Fit { max, surface };
     let value = match available(&answer.data) {
         Ok(value) => value,
-        Err(text) => return finish(text, &answer.index, true, None, fit),
+        Err(text) => return finish(text, &answer.index, true, None, fit).map(|s| (s, false)),
     };
     let room = max.saturating_sub(footer(&answer.index).len());
     let text = |cut: usize| {
@@ -58,7 +66,7 @@ pub fn trace(answer: &Answer<Read<Trace>>, max: usize, surface: Surface) -> Atla
         Some(_) => &said_above(&answer.index),
         None => &answer.index,
     };
-    finish(text(cut), index, true, None, fit)
+    Ok((finish(text(cut), index, true, None, fit)?, cut > 0))
 }
 
 /// What ends a "none found" that is only so far.

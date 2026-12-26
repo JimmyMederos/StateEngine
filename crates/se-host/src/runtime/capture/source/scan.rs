@@ -592,4 +592,114 @@ mod tests {
         }
         assert!(rejected, "non-media >4 MiB line must still fail too_large");
     }
+
+    #[test]
+    fn assistant_tool_use_base64_data_under_4mib_is_preserved_verbatim()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let payload_a = format!("{}AAA", "B".repeat(96 * 1024));
+        let payload_b = format!("{}BBB", "B".repeat(96 * 1024));
+        let make_line = |payload: &str, id: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant",
+                    "sessionId": "shot-unit",
+                    "uuid": id,
+                    "message": {
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": id,
+                            "name": "upload_blob",
+                            "input": { "data": payload }
+                        }]
+                    }
+                })
+            )
+        };
+        let line_a = make_line(&payload_a, "tu-1");
+        let line_b = make_line(&payload_b, "tu-2");
+        assert!(line_a.len() < LINE);
+        let feed = |raw: &str| -> Result<Vec<u8>> {
+            let mut buf = LineBuffer::default();
+            let mut done = false;
+            for byte in raw.bytes() {
+                done = buf.push(byte, "test")?;
+            }
+            assert!(done);
+            Ok(buf.bytes().to_vec())
+        };
+        let kept_a = feed(&line_a)?;
+        let kept_b = feed(&line_b)?;
+        assert_eq!(kept_a, line_a.as_bytes());
+        assert_eq!(kept_b, line_b.as_bytes());
+        assert_ne!(kept_a, kept_b);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_screenshot_with_escaped_slashes_elides_cleanly()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut payload = String::with_capacity(LINE + 256 * 1024);
+        while payload.len() < LINE + 128 * 1024 {
+            payload.push_str(r"ABCD\/EFGH\/1234\/");
+        }
+        let raw = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"shot-unit\",\"uuid\":\"u-slash\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-1\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{payload}\"}}}}]}}]}}}}\n"
+        );
+        assert!(raw.len() > LINE);
+        let mut buf = LineBuffer::default();
+        let mut done = false;
+        for byte in raw.bytes() {
+            done = buf.push(byte, "test")?;
+        }
+        assert!(done);
+        assert_eq!(buf.raw_len(), raw.len());
+        assert!(buf.bytes().len() < 128 * 1024);
+        let parsed: serde_json::Value = serde_json::from_slice(buf.bytes())?;
+        assert_eq!(parsed["uuid"], "u-slash");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_non_media_data_alongside_valid_media_block_is_rejected() {
+        let big_b64 = "A".repeat(LINE + 128 * 1024);
+        let raw = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "shot-unit",
+                "uuid": "u-smuggle",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": "iVBORw0KGgo="
+                            }
+                        },
+                        {
+                            "type": "text",
+                            "data": big_b64
+                        }
+                    ]
+                }
+            })
+        );
+        let mut buf = LineBuffer::default();
+        let mut rejected = false;
+        for byte in raw.bytes() {
+            if buf.push(byte, "test").is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "oversized non-media data field alongside tiny valid media block must be rejected"
+        );
+    }
 }

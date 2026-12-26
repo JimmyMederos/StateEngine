@@ -27,6 +27,7 @@ pub(super) fn text_checked(
     let several = output.answers.len() > 1;
     let mut headings = Vec::new();
     let mut bodies = Vec::new();
+    let mut truncated = false;
     for answer in &output.answers {
         let heading = heading(answer, several);
         // The host fitted each reply to less than this, so it renders whole;
@@ -36,11 +37,13 @@ pub(super) fn text_checked(
             .max(INSPECT_MIN_BYTES as usize);
         headings.push(heading);
         // Its heading says all there is.
-        bodies.push(if answer.read_as == ReadAs::DefinesName {
-            String::new()
+        let (piece, body_cut) = if answer.read_as == ReadAs::DefinesName {
+            (String::new(), false)
         } else {
             body(&answer.reply, room, explain, surface)?
-        });
+        };
+        truncated |= body_cut;
+        bodies.push(piece);
     }
     if several {
         share_footer(&mut bodies);
@@ -48,7 +51,6 @@ pub(super) fn text_checked(
     let taken: usize = headings.iter().map(String::len).sum();
     let room = fair(&bodies, max_bytes.saturating_sub(taken));
     let mut text = String::new();
-    let mut truncated = false;
     for (heading, body) in headings.iter().zip(&bodies) {
         text.push_str(heading);
         let (piece, was_cut) = cut_checked(body, room, several);
@@ -125,26 +127,28 @@ fn body(
     max_bytes: usize,
     explain: bool,
     surface: Surface,
-) -> AtlasResult<String> {
+) -> AtlasResult<(String, bool)> {
     Ok(match reply {
         AskReply::Inspect(found) => {
             let mut text = crate::inspect(found, max_bytes, surface)?;
             if found.index().is_some_and(building) {
                 text.push_str(BUILDING);
             }
-            text
+            (text, false)
         }
         AskReply::Find(found) => {
             let mut text = render::search(&found.answer, max_bytes, explain, surface)?;
             if building(&found.answer.index) {
                 text.push_str(LIVE);
             }
-            text
+            (text, false)
         }
-        AskReply::Files(found) => files(found),
-        AskReply::Trace(found) => render::trace(&found.answer, max_bytes, surface)
-            .or_else(|error| refused(&error.body))?,
-        AskReply::Refused(error) => refused(error)?,
+        AskReply::Files(found) => (files(found), false),
+        AskReply::Trace(found) => match render::trace_checked(&found.answer, max_bytes, surface) {
+            Ok(rendered) => rendered,
+            Err(error) => (refused(&error.body)?, false),
+        },
+        AskReply::Refused(error) => (refused(error)?, false),
     })
 }
 
@@ -282,5 +286,99 @@ mod tests {
             bodies,
             ["one\n", "two\nindex: updating\n", "three\nindex: current\n"]
         );
+    }
+
+    #[test]
+    fn compact_trace_truncation_reports_truncated_for_trace_and_ask() -> se_types::Result<()> {
+        let project = se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+        let root = RootId::from_parts(1_700_000_000_000, [2; 10])?;
+        let mut places = vec![TracePlace {
+            path: RelativePath::new("src/root.rs")?,
+            name: "root_fn".into(),
+            kind: Some(SymbolKind::Function),
+            lines: (1, 10),
+            role: None,
+            level: 0,
+            unfollowed: false,
+        }];
+        let mut calls = Vec::new();
+        for idx in 1..=20u32 {
+            places.push(TracePlace {
+                path: RelativePath::new(format!("src/caller_{idx}.rs"))?,
+                name: format!("caller_function_with_long_name_{idx}"),
+                kind: Some(SymbolKind::Function),
+                lines: (idx, idx + 5),
+                role: None,
+                level: 1,
+                unfollowed: false,
+            });
+            calls.push(TraceCall {
+                from: idx,
+                to: 0,
+                line: idx + 1,
+                text: format!("root_fn(argument_one_{idx}, argument_two_{idx});"),
+                link: TraceLink::Calls,
+                certain: true,
+                choices: 1,
+                more: 0,
+            });
+        }
+        let answer = Answer {
+            index: IndexSummary {
+                project,
+                root,
+                epoch: None,
+                generation: None,
+                state: IndexState::Current,
+                coverage: Coverage::default(),
+                memory: None,
+                worktree: None,
+            },
+            epoch_retired: false,
+            snapshot_advanced: false,
+            data: se_types::Read::Present {
+                value: Trace {
+                    from: None,
+                    to: Some(TraceEnd {
+                        name: "root_fn".into(),
+                        places: vec![0],
+                        omitted: 0,
+                        declarations: 1,
+                    }),
+                    places,
+                    calls,
+                    ways: None,
+                    depth: 1,
+                    omitted_calls: 0,
+                    unclear_uses: 0,
+                    outside_names: 0,
+                    files_read: 21,
+                    unparsed: None,
+                    own_read: Some(true),
+                    complete: true,
+                },
+            },
+        };
+        let trace_out: se_core::ops::AnyOutput = se_core::ops::AtlasTraceOutput {
+            answer: answer.clone(),
+        }
+        .into();
+        let (_, trace_cut) = crate::compact_checked(&trace_out, 512, false, Surface::Cli)?
+            .ok_or_else(|| SeError::invalid("trace", "compact text"))?;
+        assert!(trace_cut, "compact AtlasTrace truncation must report cut");
+
+        let ask_out: se_core::ops::AnyOutput = AtlasAskOutput {
+            answers: vec![AskAnswer {
+                question: QueryText::new("who calls root_fn")?,
+                read_as: ReadAs::Callers,
+                missing: None,
+                reply: AskReply::Trace(Box::new(se_core::ops::AtlasTraceOutput { answer })),
+            }],
+        }
+        .into();
+        let (_, ask_cut) = crate::compact_checked(&ask_out, 1_100, false, Surface::Cli)?
+            .ok_or_else(|| SeError::invalid("ask", "compact text"))?;
+        assert!(ask_cut, "compact AtlasAsk trace truncation must report cut");
+        Ok(())
     }
 }

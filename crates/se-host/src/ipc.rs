@@ -307,55 +307,215 @@ mod listener;
 #[cfg(feature = "listener")]
 pub use listener::*;
 
-/// Downgrade newly added `Language::Named(_)` variants to `None` when replying
+/// Downgrade newly added Atlas wire fields and enum variants when replying
 /// to an older client that did not advertise `CAPABILITY_ATLAS_ASK`.
 #[cfg(feature = "listener")]
-pub(crate) fn downgrade_legacy_languages(output: &mut se_core::ops::AnyOutput) {
+pub(crate) fn downgrade_legacy_atlas_output(output: &mut se_core::ops::AnyOutput) {
     use se_core::ops::{AnyOutput, AskReply};
     use se_types::remote::RemoteAtlasBody;
-    fn downgrade_outline(
-        answer: &mut se_types::code::Answer<se_types::Read<se_types::code::Outline>>,
-    ) {
-        if let se_types::Read::Present { value } = &mut answer.data
-            && matches!(value.language, Some(se_types::code::Language::Named(_)))
-        {
-            value.language = None;
-        }
-    }
     match output {
+        AnyOutput::AtlasFind(v) => downgrade_find(&mut v.value.answer),
         AnyOutput::AtlasOutline(v) => downgrade_outline(&mut v.value.answer),
-        AnyOutput::AtlasInspect(v) => {
-            if let Some(outline) = &mut v.value.outline {
-                downgrade_outline(outline);
-            }
-        }
+        AnyOutput::AtlasRefs(v) => downgrade_refs(&mut v.value.answer),
+        AnyOutput::AtlasImpact(v) => downgrade_impact(&mut v.value.answer, v.value.diff.as_mut()),
+        AnyOutput::AtlasChanges(v) => downgrade_index(&mut v.value.answer.index),
+        AnyOutput::AtlasMap(v) => downgrade_index(&mut v.value.answer.index),
+        AnyOutput::AtlasInspect(v) => downgrade_inspect(
+            &mut v.value.focus,
+            v.value.outline.as_mut(),
+            v.value.refs.as_mut(),
+            v.value.impact.as_mut(),
+            v.value.changes.as_mut(),
+        ),
         AnyOutput::AtlasAsk(v) => {
             for answer in &mut v.value.answers {
-                if let AskReply::Inspect(inspect) = &mut answer.reply
-                    && let Some(outline) = &mut inspect.outline
-                {
-                    downgrade_outline(outline);
+                match &mut answer.reply {
+                    AskReply::Find(found) => downgrade_find(&mut found.answer),
+                    AskReply::Inspect(inspect) => downgrade_inspect(
+                        &mut inspect.focus,
+                        inspect.outline.as_mut(),
+                        inspect.refs.as_mut(),
+                        inspect.impact.as_mut(),
+                        inspect.changes.as_mut(),
+                    ),
+                    AskReply::Trace(trace) => downgrade_index(&mut trace.answer.index),
+                    AskReply::Files(_) | AskReply::Refused(_) => {}
                 }
+            }
+        }
+        AnyOutput::ProjectStatus(v) => {
+            if let Some(summary) = &mut v.value.atlas.summary {
+                downgrade_index(summary);
             }
         }
         AnyOutput::RemoteAtlas(v) => match &mut v.value {
+            RemoteAtlasBody::Find(f) => downgrade_find(&mut f.answer),
             RemoteAtlasBody::Outline(o) => downgrade_outline(&mut o.answer),
-            RemoteAtlasBody::Inspect(i) => {
-                if let Some(outline) = &mut i.outline {
-                    downgrade_outline(outline);
-                }
-            }
-            _ => {}
+            RemoteAtlasBody::Refs(r) => downgrade_refs(&mut r.answer),
+            RemoteAtlasBody::Impact(i) => downgrade_impact(&mut i.answer, i.diff.as_mut()),
+            RemoteAtlasBody::Changes(c) => downgrade_index(&mut c.answer.index),
+            RemoteAtlasBody::Map(m) => downgrade_index(&mut m.answer.index),
+            RemoteAtlasBody::Inspect(i) => downgrade_inspect(
+                &mut i.focus,
+                i.outline.as_mut(),
+                i.refs.as_mut(),
+                i.impact.as_mut(),
+                i.changes.as_mut(),
+            ),
+            RemoteAtlasBody::Trace(t) => downgrade_index(&mut t.answer.index),
+            RemoteAtlasBody::Coverage(c) => downgrade_index(&mut c.answer.index),
         },
         _ => {}
+    }
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_index(index: &mut se_types::code::IndexSummary) {
+    index
+        .coverage
+        .reasons
+        .retain(|reason| *reason != se_types::code::CoverageReason::OtherFolder);
+    index.coverage.untied_lines = None;
+    index.coverage.said_lines = None;
+    index.coverage.type_read = None;
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_candidate(candidate: &mut se_types::code::InspectCandidate) {
+    candidate.container = None;
+    candidate.uses = None;
+    candidate.blocks.clear();
+    candidate.more_blocks = 0;
+    candidate.apart = false;
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_outline(answer: &mut se_types::code::Answer<se_types::Read<se_types::code::Outline>>) {
+    downgrade_index(&mut answer.index);
+    if let se_types::Read::Present { value } = &mut answer.data {
+        value.link = false;
+        if matches!(value.language, Some(se_types::code::Language::Named(_))) {
+            value.language = None;
+        }
+        for symbol in &mut value.symbols {
+            symbol.members = None;
+        }
+    }
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_find(
+    answer: &mut se_types::code::Answer<se_types::Read<se_types::code::SearchResults>>,
+) {
+    downgrade_index(&mut answer.index);
+    if let se_types::Read::Present { value } = &mut answer.data {
+        for hit in value.page.items_mut() {
+            if let se_types::code::HitTarget::Code(code) = &mut hit.target {
+                code.enclosing_name = None;
+            }
+            hit.reason.matched.clear();
+        }
+        if let Some(stats) = &mut value.text {
+            stats.matches = 0;
+            stats.matches_at_least = false;
+            stats.guesses = 0;
+            stats.lower_ranked_files = 0;
+        }
+    }
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_refs(
+    answer: &mut se_types::code::Answer<
+        se_types::Read<se_types::Page<se_types::code::ReferenceHit>>,
+    >,
+) {
+    downgrade_index(&mut answer.index);
+    if let se_types::Read::Present { value } = &mut answer.data {
+        for hit in value.items_mut() {
+            if let se_types::code::ReferenceHit::Code(site) = hit {
+                site.in_test = None;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_impact(
+    answer: &mut se_types::code::Answer<se_types::Read<se_types::code::Impact>>,
+    diff: Option<&mut se_types::code::DiffScope>,
+) {
+    downgrade_index(&mut answer.index);
+    if let Some(scope) = diff {
+        for symbol in &mut scope.symbols {
+            downgrade_candidate(symbol);
+        }
+        scope.names.clear();
+        scope.more_names = false;
+    }
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_inspect(
+    focus: &mut Option<se_types::code::InspectFocus>,
+    outline: Option<&mut se_types::code::Answer<se_types::Read<se_types::code::Outline>>>,
+    refs: Option<
+        &mut se_types::code::Answer<se_types::Read<se_types::Page<se_types::code::ReferenceHit>>>,
+    >,
+    impact: Option<&mut se_types::code::Answer<se_types::Read<se_types::code::Impact>>>,
+    changes: Option<
+        &mut se_types::code::Answer<se_types::Read<se_types::Page<se_types::code::CodeChange>>>,
+    >,
+) {
+    if let Some(focus) = focus {
+        match focus {
+            se_types::code::InspectFocus::Definition(def) => {
+                downgrade_candidate(&mut def.candidate);
+                def.also.clear();
+                def.also_total = 0;
+            }
+            se_types::code::InspectFocus::Candidates { items, members, .. } => {
+                for item in items {
+                    downgrade_candidate(item);
+                }
+                *members = 0;
+            }
+        }
+    }
+    if let Some(outline) = outline {
+        downgrade_outline(outline);
+    }
+    if let Some(refs) = refs {
+        downgrade_refs(refs);
+    }
+    if let Some(impact) = impact {
+        downgrade_impact(impact, None);
+    }
+    if let Some(changes) = changes {
+        downgrade_index(&mut changes.index);
     }
 }
 
 #[cfg(all(test, feature = "listener"))]
 mod legacy_compat_tests {
     use super::*;
-    use se_core::ops::{AnyOutput, AtlasOutlineOutput};
-    use se_types::{Read, Result, code::*};
+    use se_core::ops::{AnyOutput, AtlasFindOutput, AtlasOutlineOutput};
+    use se_types::{Page, Read, Result, code::*};
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyTextSearchStats {
+        scanned_files: u32,
+        matching_files: u32,
+        binary_files: u32,
+        non_utf8_files: u32,
+        oversized_files: u32,
+        changed_files: u32,
+        unavailable_files: u32,
+        time_limited_files: u32,
+        line_limited_files: u32,
+        omitted_matches: u64,
+    }
 
     #[test]
     fn downgrade_legacy_languages_strips_named_only() -> Result<()> {
@@ -390,9 +550,9 @@ mod legacy_compat_tests {
                             },
                             link: false,
                             language: Some(lang),
-                            coverage: FileCoverage::Indexed,
                             symbols: Vec::new(),
                             records: Vec::new(),
+                            coverage: FileCoverage::Indexed,
                             complete: true,
                             next: None,
                         },
@@ -403,24 +563,165 @@ mod legacy_compat_tests {
         };
 
         let mut ruby = make(Language::parse("ruby")?)?;
-        downgrade_legacy_languages(&mut ruby);
-        let AnyOutput::AtlasOutline(ruby_out) = ruby else {
-            panic!("expected outline");
-        };
-        let Read::Present { value } = ruby_out.value.answer.data else {
-            panic!("expected present");
-        };
-        assert_eq!(value.language, None);
+        downgrade_legacy_atlas_output(&mut ruby);
+        match ruby {
+            AnyOutput::AtlasOutline(v) => match v.value.answer.data {
+                Read::Present { value } => assert_eq!(value.language, None),
+                _ => panic!("expected present outline"),
+            },
+            _ => panic!("expected AtlasOutline"),
+        }
 
         let mut rust = make(Language::Rust)?;
-        downgrade_legacy_languages(&mut rust);
-        let AnyOutput::AtlasOutline(rust_out) = rust else {
-            panic!("expected outline");
+        downgrade_legacy_atlas_output(&mut rust);
+        match rust {
+            AnyOutput::AtlasOutline(v) => match v.value.answer.data {
+                Read::Present { value } => assert_eq!(value.language, Some(Language::Rust)),
+                _ => panic!("expected present outline"),
+            },
+            _ => panic!("expected AtlasOutline"),
+        }
+        Ok(())
+    }
+
+    fn sample_find_output() -> Result<AnyOutput> {
+        let project = se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+        let root = RootId::from_parts(1_700_000_000_000, [2; 10])?;
+        let hit = SearchHit {
+            target: HitTarget::Code(CodeHit {
+                pointer: CodePointer {
+                    file: FileId([4; 16]),
+                    path: RelativePath::new("src/lib.rs")?,
+                    span: None,
+                    content_hash: None,
+                    freshness: SnapshotFreshness::Current,
+                },
+                symbol: None,
+                name: "demo".into(),
+                kind: Some(SymbolKind::Function),
+                method: FindMethod::Text,
+                accuracy: Some(Accuracy::LexicalBinding),
+                enclosing_name: Some("outer".into()),
+            }),
+            reason: HitReason {
+                mode: SearchMode::Literal,
+                match_tier: 1,
+                last_touch_unix_ms: None,
+                edited_by: None,
+                cited_messages: 0,
+                text_only: true,
+                related: true,
+                matched: vec!["demo".into()],
+            },
+            rank_version: 1,
+            body: None,
         };
-        let Read::Present { value } = rust_out.value.answer.data else {
-            panic!("expected present");
+        let page = Page::new(
+            vec![hit],
+            serde_json::from_value(serde_json::json!({
+                "limit": 20,
+                "complete": true,
+                "omitted": {"count": 0, "reason": null}
+            }))
+            .map_err(|e| se_types::SeError::invalid("window", &e.to_string()))?,
+            None,
+        )?;
+        let mut coverage = Coverage::default();
+        coverage.reasons.push(CoverageReason::OtherFolder);
+        coverage.untied_lines = Some(3);
+        coverage.said_lines = Some((4, true));
+        coverage.type_read = Some(("Foo".into(), 1));
+        Ok(AtlasFindOutput {
+            answer: Answer {
+                index: IndexSummary {
+                    project,
+                    root,
+                    epoch: None,
+                    generation: None,
+                    state: IndexState::Current,
+                    coverage,
+                    memory: None,
+                    worktree: None,
+                },
+                epoch_retired: false,
+                snapshot_advanced: false,
+                data: Read::Present {
+                    value: SearchResults {
+                        mode: SearchMode::Literal,
+                        fallback_from: None,
+                        page,
+                        truncated_candidates: Some(0),
+                        full: false,
+                        bodies_omitted: 0,
+                        text: Some(TextSearchStats {
+                            scanned_files: 5,
+                            matching_files: 1,
+                            binary_files: 0,
+                            non_utf8_files: 0,
+                            oversized_files: 0,
+                            changed_files: 0,
+                            unavailable_files: 0,
+                            time_limited_files: 0,
+                            line_limited_files: 0,
+                            omitted_matches: 0,
+                            matches: 7,
+                            matches_at_least: true,
+                            guesses: 2,
+                            lower_ranked_files: 3,
+                        }),
+                    },
+                },
+            },
+        }
+        .into())
+    }
+
+    #[test]
+    fn downgrade_legacy_atlas_find_matches_base_text_search_stats_schema() -> Result<()> {
+        let mut output = sample_find_output()?;
+        downgrade_legacy_atlas_output(&mut output);
+        let AnyOutput::AtlasFind(found) = output else {
+            panic!("expected AtlasFind");
         };
-        assert_eq!(value.language, Some(Language::Rust));
+        let wire = serde_json::to_value(&found.value)
+            .map_err(|e| se_types::SeError::invalid("find wire", &e.to_string()))?;
+        let text_stats = wire["data"]["value"]["text"].clone();
+        let legacy: LegacyTextSearchStats = serde_json::from_value(text_stats)
+            .map_err(|e| se_types::SeError::invalid("legacy stats", &e.to_string()))?;
+        assert_eq!(legacy.scanned_files, 5);
+        assert_eq!(legacy.matching_files, 1);
+        assert_eq!(
+            (
+                legacy.binary_files,
+                legacy.non_utf8_files,
+                legacy.oversized_files,
+                legacy.changed_files,
+                legacy.unavailable_files,
+                legacy.time_limited_files,
+                legacy.line_limited_files,
+                legacy.omitted_matches,
+            ),
+            (0, 0, 0, 0, 0, 0, 0, 0)
+        );
+        assert!(
+            wire["data"]["value"]["page"]["items"][0]["target"]["Code"]
+                .get("enclosing_name")
+                .is_none()
+        );
+        assert!(
+            wire["data"]["value"]["page"]["items"][0]["reason"]
+                .get("matched")
+                .is_none()
+        );
+        let cov = &wire["index"]["coverage"];
+        assert!(cov.get("untied_lines").is_none());
+        assert!(cov.get("said_lines").is_none());
+        assert!(cov.get("type_read").is_none());
+        assert!(
+            cov["reasons"]
+                .as_array()
+                .is_some_and(|reasons| !reasons.iter().any(|r| r == "OtherFolder"))
+        );
         Ok(())
     }
 }

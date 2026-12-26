@@ -453,7 +453,7 @@ impl AdmittedExchange {
                     .connection
                     .client_supports(crate::CAPABILITY_ATLAS_ASK)
                 {
-                    crate::ipc::downgrade_legacy_languages(&mut completed.output);
+                    crate::ipc::downgrade_legacy_atlas_output(&mut completed.output);
                 }
                 completed.host_phases.admission = self.admission;
                 completed.host_phases.admitted_to_encode_us =

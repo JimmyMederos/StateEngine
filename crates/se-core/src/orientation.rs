@@ -124,8 +124,46 @@ fn note_omitted_work(output: &mut ResumeOutput, base: usize) -> Result<()> {
         output.attention.pop();
         output.budget.used_bytes = base as u64;
     }
-    let _ = converge_resume_budget(output, usize::MAX);
-    Ok(())
+    if converge_resume_budget(output, limit)? {
+        return Ok(());
+    }
+    while trim_for_budget(output) {
+        if converge_resume_budget(output, limit)? {
+            return Ok(());
+        }
+    }
+    let bytes = wire_bytes("se.resume/v1", output)?;
+    Err(se_types::SeError::too_large("resume packet", limit, bytes))
+}
+
+fn trim_for_budget(output: &mut ResumeOutput) -> bool {
+    if let se_types::Read::Present { value } = &mut output.transcript.transcript_events
+        && value.pop().is_some()
+    {
+        if let se_types::Read::Present { value: omitted } =
+            &mut output.transcript.transcript_events_omitted
+        {
+            *omitted = omitted.saturating_add(1);
+        }
+        return true;
+    }
+    if !output.recent_turns.is_empty() {
+        output.recent_turns.remove(0);
+        return true;
+    }
+    if output.summary.pop().is_some() {
+        return true;
+    }
+    if output.attention.pop().is_some() {
+        return true;
+    }
+    if let se_types::Read::Present { value } = &mut output.working_state
+        && value.value.text.pop().is_some()
+    {
+        value.complete = false;
+        return true;
+    }
+    false
 }
 
 fn converge_resume_budget(output: &mut ResumeOutput, limit: usize) -> Result<bool> {
@@ -266,7 +304,7 @@ mod tests {
         let mut output = ResumeOutput {
             schema_version: 1,
             resume_status: "ready".into(),
-            summary: String::new(),
+            summary: "alice in demo. No open assignments. 0 unread messages.".into(),
             assignments: Vec::new(),
             more_assignments: false,
             captain: None,
@@ -336,12 +374,16 @@ mod tests {
         };
         attach_resume(&mut output, orientation)?;
         assert!(
-            output.orientation.is_some()
-                || !output.complete
-                || output.omissions.iter().any(|o| o.section == "open_work")
-                || !output.attention.is_empty(),
-            "OpenWork must never be silently discarded"
+            !output.complete,
+            "OpenWork omitted on exact-fit packet must mark complete = false"
         );
+        let final_bytes = wire_bytes("se.resume/v1", &output)?;
+        assert!(
+            final_bytes <= output.budget.limit_bytes as usize,
+            "final packet ({final_bytes}) must stay within budget ({})",
+            output.budget.limit_bytes
+        );
+        assert_eq!(output.budget.used_bytes, final_bytes as u64);
         Ok(())
     }
 }

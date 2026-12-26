@@ -23,7 +23,7 @@ pub use pages::{
 };
 use pointer::{extent, location, pointer};
 use se_types::{OmissionReason, Read, code::*, terminal};
-pub use trace::trace;
+pub use trace::{trace, trace_checked};
 /// Hits shown under one file; the rest of that file's hits on the page are
 /// counted, so one noisy file cannot fill the screen.
 pub const HITS_PER_FILE: usize = 3;

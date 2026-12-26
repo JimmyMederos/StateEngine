@@ -62,7 +62,14 @@ pub fn open_work(
     let live_read = touched::live(engine, &changed, &listed, settled)?;
     let live_incomplete = live_read.incomplete;
     // Asked again: the edits just waited for are the latest.
-    let edits = engine.latest_edits(since, READ)?;
+    let raw_edits = engine.latest_edits(since, READ)?;
+    let edits_truncated = raw_edits.len() >= READ;
+    let edit_excluded = engine.excludes_paths(raw_edits.iter().map(|edit| edit.path.as_str()));
+    let edits: Vec<LatestEdit> = raw_edits
+        .into_iter()
+        .zip(edit_excluded)
+        .filter_map(|(edit, skip)| (!skip).then_some(edit))
+        .collect();
     let paths = ranked(&edits);
     let file = |path: &str, edit: Option<&LatestEdit>| EditedFile {
         path: path.to_owned(),
@@ -109,7 +116,7 @@ pub fn open_work(
     let known = !changed.more
         && !live_incomplete
         && compared
-        && edits.len() < READ
+        && !edits_truncated
         && listed.len() == paths.len()
         && !names.more
         && names.found.iter().all(|name| name.complete);
