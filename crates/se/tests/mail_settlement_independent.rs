@@ -349,6 +349,7 @@ impl Mailbox<'_> {
             };
             assert!(conflict.reason.contains("settled"));
             assert!(conflict.next_step.contains("fresh"));
+            assert_eq!(refusal.committed(), se_types::ErrorCommitted::Yes);
         }
         Ok(())
     }

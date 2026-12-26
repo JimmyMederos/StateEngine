@@ -56,7 +56,8 @@ pub(crate) async fn wait_mail(
                 reason: "the authenticated session differs from the requested session_id".into(),
                 next_step: "Inspect the active session before retrying mail_wait.".into(),
             },
-        )));
+        ))
+        .with_committed(se_types::ErrorCommitted::No));
     }
     let pins = Pins {
         session: first.session.clone(),

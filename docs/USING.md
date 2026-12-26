@@ -381,7 +381,8 @@ are not shipped.
   outside any StateEngine-managed agent tree (StateEngine child seats are refused) using
   `se external approve NAME` (the agent's one pending claim) or `se external approve
   CLAIM_ID`; `se external list` shows every pending claim. Revoke at any time with
-  `se external revoke NAME`.
+  `se external revoke NAME`. Pass `--no-role` with `--as` to omit the agent's saved role from
+  MCP `initialize` instructions while keeping seat identity and project instructions intact.
   Destructive operations (`forget`, `restore`, `remove`, `uninstall` without `--yes`, and
   `doctor --fix`) still require a human terminal. External seats enforce per-agent exclusivity against
   managed launches, expire after 8 hours or on bridge disconnect/host restart, and use

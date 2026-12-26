@@ -27,6 +27,7 @@ pub fn expected_session_conflict(reason: &str) -> SeError {
                     .into(),
         },
     ))
+    .with_committed(se_types::ErrorCommitted::No)
 }
 
 /// Verify `expected` matches the target agent's live work, or its latest ended
@@ -124,7 +125,8 @@ impl ExpectedLifecycle {
                         "Ask the Owner of that machine to run se stop AGENT in a terminal there."
                             .into(),
                 },
-            )));
+            ))
+            .with_committed(se_types::ErrorCommitted::No));
         }
         Ok(())
     }
@@ -144,7 +146,8 @@ impl ExpectedLifecycle {
                         reason: "the recorded lifecycle has no exit record, and newer work now runs on this agent".into(),
                         next_step: "Ask the Owner of that machine to run se stop AGENT in a terminal there and check its processes.".into(),
                     },
-                ))),
+                ))
+                .with_committed(se_types::ErrorCommitted::No)),
             },
             se_types::Read::Absent { checked } => {
                 Err(scope::unreadable("recorded lifecycle", checked))

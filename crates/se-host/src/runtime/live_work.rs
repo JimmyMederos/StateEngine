@@ -201,6 +201,7 @@ pub(super) fn refusal(context: &ExecutionContext, live: &[LiveWork]) -> SeError 
         ),
         next_step: "Stop these agents, revoke these seats or let the requests finish, then try again. An unconditional se down ends all of them.".into(),
     }))
+    .with_committed(se_types::ErrorCommitted::No)
 }
 
 #[cfg(all(test, feature = "listener", target_os = "linux"))]

@@ -151,6 +151,7 @@ fn conflict(subject: &str, reason: String, next_step: &str) -> SeError {
         reason,
         next_step: next_step.into(),
     }))
+    .with_committed(se_types::ErrorCommitted::No)
 }
 
 /// An existing home is reported and nothing is written; naming a different

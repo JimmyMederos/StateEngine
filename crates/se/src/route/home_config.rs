@@ -277,13 +277,14 @@ pub(super) fn forward_live(
             &options,
         );
     }
-    Err(SeError::new(Detail::StateConflict(
-        se_types::details::StateConflict {
+    Err(
+        SeError::new(Detail::StateConflict(se_types::details::StateConflict {
             subject: subject.into(),
             reason: "another setup or removal holds this home's lease".into(),
             next_step: format!("Wait for that operation to finish, then retry {command}"),
-        },
-    )))
+        }))
+        .with_committed(se_types::ErrorCommitted::No),
+    )
 }
 
 pub(super) fn try_exclusive_home(cx: &Bootstrap) -> Result<Option<DirectLease>> {

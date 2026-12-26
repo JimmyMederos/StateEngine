@@ -22,12 +22,13 @@ fn run(options: crate::grammar::McpOptions) -> Result<u8> {
         .build()
         .map_err(|error| se_core::scope::unreadable("MCP runtime", &error.to_string()))?;
     if let Some(agent) = options.external_as {
-        let mut backend = external::ExternalBackend::connect(
-            options.home,
+        let mut backend = external::ExternalBackend::connect(external::ExternalConnectOptions {
+            home: options.home,
             agent,
-            options.project,
-            options.require_approval,
-        )?;
+            project: options.project,
+            require_approval: options.require_approval,
+            no_role: options.no_role,
+        })?;
         return crate::mcp_stdio::serve(|bytes| {
             Ok(
                 match runtime.block_on(se_host::mcp::dispatch(bytes, None, &mut backend)) {

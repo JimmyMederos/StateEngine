@@ -25,6 +25,14 @@ use std::{
     time::Duration,
 };
 
+pub(super) struct ExternalConnectOptions {
+    pub home: Option<PathBuf>,
+    pub agent: String,
+    pub project: Option<String>,
+    pub require_approval: bool,
+    pub no_role: bool,
+}
+
 struct ExternalSeatSpec {
     state_home: PathBuf,
     project_id: ProjectId,
@@ -37,6 +45,8 @@ struct ExternalSeatSpec {
     /// seat is seen to end on a live host (an Owner revoke or expiry), so
     /// the bridge never approves itself again after that.
     require_approval: bool,
+    /// Omit the saved agent role from MCP `initialize` instructions (`--no-role`).
+    no_role: bool,
     /// The data home to name in `se external approve`, when it is not the
     /// default one another terminal would select.
     approve_home: Option<PathBuf>,
@@ -111,12 +121,14 @@ impl Drop for ExternalBackend {
 }
 
 impl ExternalBackend {
-    pub fn connect(
-        home: Option<PathBuf>,
-        agent: String,
-        project: Option<String>,
-        require_approval: bool,
-    ) -> Result<Self> {
+    pub fn connect(options: ExternalConnectOptions) -> Result<Self> {
+        let ExternalConnectOptions {
+            home,
+            agent,
+            project,
+            require_approval,
+            no_role,
+        } = options;
         let state_home = crate::bootstrap::state_home(home)?;
         let approve_home = super::approve_hint::home(&state_home);
         let cwd = std::env::current_dir()
@@ -157,6 +169,7 @@ impl ExternalBackend {
             cwd,
             chief,
             require_approval,
+            no_role,
             approve_home,
         };
         Ok(Self {
@@ -560,12 +573,13 @@ impl McpBackend for ExternalBackend {
         )))
     }
 
-    /// Read the external seat's saved role locally once Owner-approved.
+    /// Read the external seat's saved role locally once Owner-approved, unless
+    /// `--no-role` suppressed role injection for this bridge.
     async fn initialize_agent_role(
         &mut self,
         _capability: Option<Arc<Secret>>,
     ) -> Result<Option<String>> {
-        if !self.external_seat_approved() {
+        if self.spec.no_role || !self.external_seat_approved() {
             return Ok(None);
         }
         let (home, project, agent) = (
