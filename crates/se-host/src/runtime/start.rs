@@ -573,7 +573,8 @@ fn acquire_runtime_lease(
                                     reason: "Another writer holds the runtime lease".into(),
                                     next_step: "Use se status for this data home; use the existing host or retry se up after it stops".into(),
                                 },
-                            )));
+                            ))
+                            .with_committed(se_types::ErrorCommitted::No));
                         }
                         std::thread::sleep(deadline.remaining()?.min(exclusive_pause));
                         exclusive_pause = (exclusive_pause * 2).min(Duration::from_millis(20));

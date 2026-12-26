@@ -170,7 +170,11 @@ fn rendezvous(
             error: refusal,
             unreachable: true,
         }) => {
-            match discovery::route(cx) {
+            let wait = match bound.remaining() {
+                Ok(remaining) => remaining.min(se_host::DEFAULT_ROUTE_WAIT),
+                Err(error) => return Err(rendezvous.refuse(cx, Phase::Deadline(error))),
+            };
+            match discovery::route_within(cx, wait) {
                 // A held lease is a live host that answered nothing: the original
                 // refusal names what to do, and retrying would report a second
                 // failure as if it were the first.
@@ -241,12 +245,13 @@ pub fn foreground(
             let bound = Deadline::from_options(&options)?;
             let process = discovery::authenticate(cx, &files, &endpoint, &options, &bound)?;
             return Err(SeError::new(se_types::Detail::StateConflict(
-            se_types::details::StateConflict {
-                subject: "foreground host".into(),
-                reason: format!("A StateEngine host is already running for this home (PID {}).", process.pid),
-                next_step: "Run se status with the same --home to inspect and use the existing host, or se down before starting a foreground host.".into(),
-            },
-        )));
+                se_types::details::StateConflict {
+                    subject: "foreground host".into(),
+                    reason: format!("A StateEngine host is already running for this home (PID {}).", process.pid),
+                    next_step: "Run se status with the same --home to inspect and use the existing host, or se down before starting a foreground host.".into(),
+                },
+            ))
+            .with_committed(se_types::ErrorCommitted::No));
         }
         se_host::EndpointRoute::Start { recovery } => recovery,
     };

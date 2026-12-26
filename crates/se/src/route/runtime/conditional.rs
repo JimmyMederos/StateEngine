@@ -10,6 +10,7 @@ fn conflict(reason: String, next_step: &str) -> SeError {
         reason,
         next_step: next_step.into(),
     }))
+    .with_committed(se_types::ErrorCommitted::No)
 }
 
 /// Refuse before anything is sent when this is not the described host, or it

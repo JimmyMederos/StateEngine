@@ -58,7 +58,8 @@ pub fn admit_source_launch<R: Snapshot>(
             subject: "remote launch".into(),
             reason: "a temporary agent, or one whose registration is unreadable, cannot launch remote agents".into(),
             next_step: "Return your result to the parent agent; a saved agent with remote access can launch it.".into(),
-        })));
+        }))
+        .with_committed(se_types::ErrorCommitted::No));
     }
     require_delegate_authority("remote.launch", cx)?;
     let configuration = configuration.ok_or_else(|| {

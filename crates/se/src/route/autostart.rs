@@ -54,7 +54,7 @@ pub(super) fn endpoint_with_origin(
         if let Err(error) = bound.remaining() {
             return Err(endpoint_deadline_exceeded(cx, started, error, failure));
         }
-        let route = match se_host::route_endpoint(&cx.home, expected) {
+        let route = match se_host::route_endpoint_within(&cx.home, expected, Duration::ZERO) {
             Ok(route) => route,
             Err(error) => match endpoint_route_error(files, error, &mut failure) {
                 Some(error) => return Err(error),
@@ -230,19 +230,20 @@ fn endpoint_route_error(
     error: SeError,
     failure: &mut Option<Box<StartupFailure>>,
 ) -> Option<SeError> {
-    // A held lease with no publication is a concurrent bootstrap
-    // or writer. A malformed/mismatched present record still refuses.
-    let unpublished = if error.code() == se_types::Code::StateConflict {
+    // A held lease with no publication is a concurrent bootstrap or writer.
+    // If endpoint.json appeared right after the zero-wait probe, loop to pick
+    // it up; a malformed/mismatched present record still refuses.
+    let retryable_unpublished = matches!(
+        error.body.detail(),
+        se_types::Detail::StateConflict(conflict)
+            if conflict.reason.contains("no endpoint is published")
+    );
+    if retryable_unpublished {
         match execute::endpoint(files) {
-            Ok(Read::Absent { .. }) => true,
-            Ok(_) => false,
+            Ok(Read::Absent { .. } | Read::Present { .. }) => return None,
+            Ok(Read::Unreadable { .. } | Read::Unknown { .. }) => (),
             Err(read_error) => return Some(retain(read_error, failure.take())),
         }
-    } else {
-        false
-    };
-    if unpublished {
-        return None;
     }
     Some(retain(error, failure.take()))
 }
@@ -425,5 +426,118 @@ mod tests {
                 "{trees:?}: {definite}"
             );
         }
+    }
+
+    #[test]
+    fn acquire_setup_returns_none_promptly_when_endpoint_appears_mid_wait()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::route::files::{DirectLease, Files, setup_lock};
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "se-files-lease-midwait-{}-{nonce}",
+            std::process::id()
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&dir)?;
+
+        let files = Files::create(&dir)?;
+        let held = setup_lock(&files)?.ok_or("expected initial setup_lock")?;
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let endpoint = dir.join("endpoint.json");
+        let bg = std::thread::spawn(move || -> std::result::Result<(), String> {
+            std::thread::sleep(Duration::from_millis(80));
+            std::fs::write(&endpoint, b"{}").map_err(|e| e.to_string())?;
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !done_bg.load(Ordering::Acquire) && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(held);
+            Ok(())
+        });
+
+        let started = Instant::now();
+        let identity = se_store::LeaseIdentity {
+            store: None,
+            generation: 1,
+            mode: se_store::LeaseMode::DirectClient,
+        };
+        let got = DirectLease::acquire_setup(files, identity)?;
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::Release);
+        bg.join().map_err(|_| "lock holder panicked")??;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            got.is_none(),
+            "expected Ok(None) once endpoint.json appeared"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "acquire_setup waited too long after endpoint.json appeared: {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn acquire_within_honors_short_wait_when_locked_without_endpoint()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::route::files::{DirectLease, Files, setup_lock};
+        use std::time::{Duration, Instant};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "se-files-lease-shortwait-{}-{nonce}",
+            std::process::id()
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&dir)?;
+
+        let files = Files::create(&dir)?;
+        let held = setup_lock(&files)?.ok_or("expected initial setup_lock")?;
+        let started = Instant::now();
+        let identity = se_store::LeaseIdentity {
+            store: None,
+            generation: 1,
+            mode: se_store::LeaseMode::DirectClient,
+        };
+        let got = DirectLease::acquire_within(
+            files,
+            &dir.join("runtime.lock"),
+            identity,
+            Duration::from_millis(50),
+        )?;
+        let elapsed = started.elapsed();
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(got.is_none());
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "acquire_within(50ms) waited too long: {elapsed:?}"
+        );
+        Ok(())
     }
 }

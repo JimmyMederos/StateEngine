@@ -593,7 +593,7 @@ fn running_image<'p>(
 }
 
 fn lock_runtime(files: &route::files::Files) -> Result<std::fs::File> {
-    route::files::setup_lock(files)
+    route::files::setup_lock_waiting(files, std::time::Duration::ZERO)
         .map_err(|e| se_core::store_error::store_error(&e))?
         .ok_or_else(|| SeError::new(Detail::StateConflict(details::StateConflict {
             subject: "uninstall runtime custody".into(),

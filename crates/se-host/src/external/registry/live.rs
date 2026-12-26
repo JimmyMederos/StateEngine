@@ -23,7 +23,8 @@ impl RegistryState {
                 reason: "this host is stopping, so it takes no new claim or seat".into(),
                 next_step: "Wait a few seconds, start a host with `se up` if none runs, then connect the bridge again.".into(),
             },
-        )))
+        ))
+        .with_committed(se_types::ErrorCommitted::No))
     }
 
     /// Every live seat and pending claim, and every agent whose seat is being

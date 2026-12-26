@@ -189,7 +189,8 @@ impl LaunchCoordinator {
             .read(admission.clone(), deadline, move |cx| {
                 se_core::ops::delegate::committed_worker(&receipt, cx)
             })
-            .await?;
+            .await
+            .map_err(|err| err.with_committed(se_types::ErrorCommitted::Yes))?;
         Ok((agent, name, created))
     }
 
@@ -254,7 +255,7 @@ impl LaunchCoordinator {
     ) -> Result<LaunchReply> {
         let launch_err = match reply {
             Ok(reply) => return Ok(reply),
-            Err(error) => error,
+            Err(error) => error.with_committed(se_types::ErrorCommitted::Yes),
         };
         if !newly_created {
             return Err(launch_err);
@@ -270,14 +271,16 @@ impl LaunchCoordinator {
                     "launch failed ({}); the worktree of temporary agent {agent} was not cleaned up. {left}",
                     launch_err.body
                 ),
-            )),
+            )
+            .with_committed(se_types::ErrorCommitted::Yes)),
             Err(cleanup_err) => Err(error(
                 "delegate.start",
                 format!(
                     "launch failed ({}); cleanup of temporary agent {agent} also failed ({}) and it remains active until TTL",
                     launch_err.body, cleanup_err.body
                 ),
-            )),
+            )
+            .with_committed(se_types::ErrorCommitted::Yes)),
         }
     }
 

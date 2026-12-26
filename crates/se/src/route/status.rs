@@ -75,7 +75,7 @@ pub fn observe_snapshot_watched<S: Snapshot>(
     let (lease_held, _lease) = if options.stopped_lock_held {
         (true, None)
     } else {
-        let lease = super::files::DirectLease::acquire(
+        let lease = super::files::DirectLease::acquire_within(
             files,
             &cx.home.join("runtime.lock"),
             se_store::LeaseIdentity {
@@ -83,6 +83,7 @@ pub fn observe_snapshot_watched<S: Snapshot>(
                 generation: admission.generation,
                 mode: se_store::LeaseMode::DirectClient,
             },
+            std::time::Duration::from_millis(50),
         )
         .map_err(|e| store_error(&e))?;
         (lease.is_some(), lease)

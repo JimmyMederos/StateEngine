@@ -412,6 +412,8 @@ join a project with the same tools as a launched agent, over stdio MCP.
    approves its own claim (also after client restarts; a still-running bridge
    waits after a revoke, expiry or host restart). Inside an agent tree, or with
    --require-approval, it prints a pending claim ID to stderr and waits.
+   Pass --no-role with --as to omit the agent's saved role from MCP initialize
+   instructions while keeping seat identity and project instructions intact.
 3. Inspect and approve a waiting claim out of band (Owner authority outside any
    StateEngine-managed agent tree — human terminal or the owner's own standalone
    agent; StateEngine child seats are refused; not an MCP tool):

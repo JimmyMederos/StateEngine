@@ -4,9 +4,19 @@ use super::endpoint::endpoint_recovery_error;
 use crate::{EndpointRecord, IpcEndpoint, client::endpoint as codec};
 use se_core::ops::EndpointRecovery;
 use se_proc::NativeStateFiles;
-use se_types::{Detail, NativePath, Result, SeError, details};
+use se_types::{Detail, ErrorCommitted, NativePath, Result, SeError, details};
 use sha2::{Digest, Sha256};
-use std::{fs::TryLockError, io::Read, path::Path};
+use std::{
+    fs::TryLockError,
+    io::Read,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+/// Default bounded wait when routing against a contended `runtime.lock` with
+/// no published `endpoint.json` (for example a brief stopped-home status read
+/// or a starting host before publication).
+pub const DEFAULT_ROUTE_WAIT: Duration = Duration::from_secs(5);
 
 pub enum EndpointRoute {
     Start { recovery: Option<EndpointRecovery> },
@@ -20,6 +30,16 @@ pub enum EndpointRoute {
 pub fn route_endpoint(
     directory: &Path,
     expected_address: Option<&IpcEndpoint>,
+) -> Result<EndpointRoute> {
+    route_endpoint_within(directory, expected_address, DEFAULT_ROUTE_WAIT)
+}
+
+/// Like [`route_endpoint`], bounding any wait on a contended `runtime.lock`
+/// while `endpoint.json` is absent to `wait`.
+pub fn route_endpoint_within(
+    directory: &Path,
+    expected_address: Option<&IpcEndpoint>,
+    wait: Duration,
 ) -> Result<EndpointRoute> {
     if cfg!(unix) && expected_address.is_none() {
         return Err(SeError::invalid(
@@ -38,42 +58,61 @@ pub fn route_endpoint(
                 "missing protected runtime.lock; run se init",
             )
         })?;
-    match lock.try_lock() {
-        Ok(()) => {
-            let recovery = match read(&files)? {
-                Some((_, bytes)) => Some(retain(&files, &bytes)?),
-                None => None,
-            };
-            // The native child takes its own exclusive lease. The old record
-            // remains retained even if a concurrent starter wins that lease.
-            drop(lock);
-            Ok(EndpointRoute::Start { recovery })
-        }
-        Err(TryLockError::WouldBlock) => {
-            let (record, _) = read(&files)?.ok_or_else(|| {
-                busy(
-                    directory,
-                    "a host or writer holds the lease but no endpoint is published",
-                )
-            })?;
-            let matches = match expected_address {
-                Some(expected) => &record.address == expected,
-                None => cfg!(windows) && matches!(&record.address, IpcEndpoint::WindowsPipe(_)),
-            };
-            if !matches {
-                return Err(busy(
-                    directory,
-                    "the lease is held and the protected endpoint names a mismatched address",
-                ));
+    let deadline = Instant::now() + wait;
+    let mut pause = Duration::from_millis(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                let recovery = match read(&files)? {
+                    Some((_, bytes)) => Some(retain(&files, &bytes)?),
+                    None => None,
+                };
+                // The native child takes its own exclusive lease. The old record
+                // remains retained even if a concurrent starter wins that lease.
+                drop(lock);
+                return Ok(EndpointRoute::Start { recovery });
             }
-            Ok(EndpointRoute::Live(record))
+            Err(TryLockError::WouldBlock) => {
+                if let Some((record, _)) = read(&files)? {
+                    return match_live_endpoint(directory, expected_address, record);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(busy(
+                        directory,
+                        "a host or writer holds the lease but no endpoint is published",
+                    ));
+                }
+                std::thread::sleep(remaining.min(pause));
+                pause = (pause * 2).min(Duration::from_millis(20));
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(se_core::scope::unreadable(
+                    "exclusive runtime lease",
+                    &error.to_string(),
+                )
+                .with_cause(error));
+            }
         }
-        Err(TryLockError::Error(error)) => Err(se_core::scope::unreadable(
-            "exclusive runtime lease",
-            &error.to_string(),
-        )
-        .with_cause(error)),
     }
+}
+
+fn match_live_endpoint(
+    directory: &Path,
+    expected_address: Option<&IpcEndpoint>,
+    record: EndpointRecord,
+) -> Result<EndpointRoute> {
+    let matches = match expected_address {
+        Some(expected) => &record.address == expected,
+        None => cfg!(windows) && matches!(&record.address, IpcEndpoint::WindowsPipe(_)),
+    };
+    if !matches {
+        return Err(busy(
+            directory,
+            "the lease is held and the protected endpoint names a mismatched address",
+        ));
+    }
+    Ok(EndpointRoute::Live(record))
 }
 fn read(files: &NativeStateFiles) -> Result<Option<(EndpointRecord, Vec<u8>)>> {
     let Some(file) = files
@@ -227,6 +266,7 @@ fn busy(directory: &Path, reason: &str) -> SeError {
             directory.display()
         ),
     }))
+    .with_committed(ErrorCommitted::No)
 }
 fn native_error(error: se_proc::StateFileError) -> SeError {
     se_core::scope::unreadable("protected runtime endpoint recovery", &error.to_string())

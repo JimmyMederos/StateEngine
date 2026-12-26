@@ -160,7 +160,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice", "agent.change_harness", "agent.role", "errors.committed", "init.no_config_write"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice", "agent.change_harness", "agent.role", "errors.committed", "init.no_config_write", "mcp.no_role"]
 }
 ```
 
@@ -205,6 +205,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"agent.role"`: Saved agents support a first-class `role` on `agent.create`, `config.get`/`config.set agent.<AGENT>.role`, and `agent.configure`, preserved across renames, reported on receipts/status/list/context, and delivered in every managed start's instructions (see [Saved-agent roles](#saved-agent-roles-agentrole)).
     - `"errors.committed"`: Every `se.error/v1` error envelope carries `committed: "no" | "yes" | "unknown"` classifying whether a store write committed (`"yes"` only when a store commit is guaranteed, `"no"` only for pre-commit refusals, `"unknown"` for ambiguous/transport/timeout/partial failures; older hosts omit the field and clients should default it to `"unknown"`).
     - `"init.no_config_write"`: `project.init` accepts `no_config_write: true` to register a project and initial agent without creating or modifying home `config.toml` (refused if `preset` is also set or if an unconfigured catalog harness would require adding a `[harnesses.*]` entry).
+    - `"mcp.no_role"`: `se mcp --stdio --as <agent>` accepts `--no-role` to omit the agent's saved role from MCP `initialize` instructions while keeping seat identity and project instructions intact.
 
 ---
 

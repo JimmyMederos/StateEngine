@@ -60,6 +60,7 @@ pub(crate) fn retired_agent_refusal(op: &str) -> SeError {
             next_step: "This temporary agent is retired; export its history with se handoff export --from <agent> or start a new helper with se delegate --task <task> --handoff-from <agent>.".into(),
         },
     ))
+    .with_committed(se_types::ErrorCommitted::No)
 }
 
 fn refuse_retired_or_expired(
@@ -108,13 +109,14 @@ fn refuse_retired_or_expired(
             super::receipt::event_time(registration)
         };
         if kernel.facts()?.occurred_at_us.saturating_sub(created) >= ttl_us {
-            return Err(SeError::new(Detail::StateConflict(
-                se_types::details::StateConflict {
+            return Err(
+                SeError::new(Detail::StateConflict(se_types::details::StateConflict {
                     subject: "agent.launch".into(),
                     reason: "the agent's launch lifetime has expired".into(),
                     next_step: "Start a new child for this work.".into(),
-                },
-            )));
+                }))
+                .with_committed(se_types::ErrorCommitted::No),
+            );
         }
     }
     Ok(ephemeral)
