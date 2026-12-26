@@ -767,6 +767,8 @@ fn mcp_as_no_role_omits_saved_role_preserving_identity_and_project_instructions(
     let instructions_file = fx.root.join("project-instructions.md");
     let project_note = "Always verify lock ordering before merge.";
     fs::write(&instructions_file, format!("{project_note}\n"))?;
+    #[cfg(unix)]
+    let instructions_file = fs::canonicalize(&instructions_file)?;
     let config_path = fx.home.join("config.toml");
     let mut cfg = fs::read_to_string(&config_path)?;
     let escaped = instructions_file
