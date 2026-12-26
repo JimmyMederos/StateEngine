@@ -30,7 +30,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         qualified
             .control
             .request(
-                reqwest::Method::POST,
+                http::Method::POST,
                 &["api", "session", &managed.session, "interrupt"],
                 Some(&json!({})),
                 deadline,
@@ -93,7 +93,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         qualified
             .control
             .request(
-                reqwest::Method::POST,
+                http::Method::POST,
                 &["api", "session", &managed.session, "reconcile"],
                 Some(&json!({})),
                 deadline,
