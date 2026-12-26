@@ -146,7 +146,13 @@ pub fn invocation(
         .as_ref()
         .or(request.profile.effort.as_ref())
     {
-        arguments.extend(["--effort".into(), effort.into()]);
+        // Keep option-like labels inside the value, even for a parser
+        // that would otherwise treat the next argument as another flag.
+        if effort.starts_with('-') {
+            arguments.push(format!("--effort={effort}").into());
+        } else {
+            arguments.extend(["--effort".into(), effort.into()]);
+        }
     }
     if request.mode == se_proc::LaunchMode::Window {
         // Task text is a positional prompt, even when it resembles a permission
@@ -603,6 +609,42 @@ mod transcript_location_tests {
             agent_role: None,
             project_instructions: None,
         })
+    }
+
+    #[test]
+    fn claude_forwards_provider_defined_effort_as_one_value()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let cwd = std::env::temp_dir();
+        let mut request = request(&cwd, false, vec![])?;
+        let conversation = ProviderSessionId::new("01234567-89ab-4cde-8f01-23456789abcd")?;
+        let invoke = |request: &HarnessRequest| {
+            invocation(
+                &ClaudeLaunch {
+                    request,
+                    se_executable: &cwd,
+                    state_home: &cwd,
+                    launch_directory: &cwd,
+                    mcp_port: 1,
+                    conversation: &conversation,
+                    resume: false,
+                },
+                vec![],
+            )
+        };
+        for label in ["xhigh", "future level"] {
+            request.profile.provider_settings.reasoning_effort = Some(label.into());
+            assert!(
+                invoke(&request)?
+                    .arguments
+                    .windows(2)
+                    .any(|pair| pair == ["--effort", label])
+            );
+        }
+        request.profile.provider_settings.reasoning_effort = Some("--debug".into());
+        let args = invoke(&request)?.arguments;
+        assert!(args.iter().any(|arg| arg == "--effort=--debug"));
+        assert!(!args.iter().any(|arg| arg == "--debug"));
+        Ok(())
     }
 
     #[test]

@@ -96,9 +96,8 @@ fn private_group(gid: libc::gid_t, path: &Path) -> Result<bool> {
     }
 }
 pub(super) fn validate(file: &File, path: &Path) -> Result<()> {
-    // Other agents can create siblings while NSS proves a private group. A
-    // changed directory epoch requires a complete fresh proof, never reuse of
-    // the old permissions/account result. Persistent drift still refuses.
+    // If the pinned directory's access policy changes during account
+    // lookup, validate it afresh. Persistent drift still refuses.
     let mut result = validate_once(file, path);
     for _ in 0..2 {
         if !matches!(&result, Err(error) if error.code == StateFileErrorCode::SourceChanged) {
@@ -112,8 +111,15 @@ fn validate_once(file: &File, path: &Path) -> Result<()> {
     let meta = file
         .metadata()
         .map_err(|e| io_error("inspect existing ancestor", path, e))?;
-    // SAFETY: immutable query of this process's actual OS user.
-    if !meta.is_dir() || (meta.uid() != 0 && meta.uid() != unsafe { libc::geteuid() }) {
+    proof::validate(file, &meta, path)
+}
+
+fn requires_private_group(
+    meta: &std::fs::Metadata,
+    user: libc::uid_t,
+    path: &Path,
+) -> Result<bool> {
+    if !meta.is_dir() || (meta.uid() != 0 && meta.uid() != user) {
         return Err(unsafe_path(
             "ancestor owner is not root or current user",
             path,
@@ -121,20 +127,14 @@ fn validate_once(file: &File, path: &Path) -> Result<()> {
     }
     if meta.mode() & 0o002 != 0 {
         if meta.mode() & 0o1000 != 0 {
-            return Ok(());
+            return Ok(false);
         }
         return Err(unsafe_path(
             "ancestor is world-writable without sticky protection",
             path,
         ));
     }
-    if meta.mode() & 0o020 != 0 && !proof::private_group(file, &meta, path)? {
-        return Err(unsafe_path(
-            "ancestor is writable by a group other than the user's private primary group",
-            path,
-        ));
-    }
-    Ok(())
+    Ok(meta.mode() & 0o020 != 0)
 }
 
 // gr_mem lists supplemental members; another account may also use this GID

@@ -342,7 +342,7 @@ pub(crate) async fn hold_approved_bridge(
 /// host task so peer EOF cancelling `ClaimWait` can never drop the cleanup
 /// before durable revocation settles. Cleanup ownership stays in `active_binding`
 /// and `registry.active` until revocation succeeds.
-async fn close_bridge_and_revoke(
+pub(crate) async fn close_bridge_and_revoke(
     router: &HostedRouter,
     claim_id: Option<&str>,
     active_binding: &Arc<Mutex<ActiveConnectionBinding>>,

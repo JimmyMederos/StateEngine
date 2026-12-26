@@ -26,7 +26,7 @@ impl TurnState {
     pub(super) fn is_failed(self) -> bool {
         self == Self::Failed
     }
-    pub(super) fn settled_for_one_shot(self) -> bool {
+    pub(super) fn settled(self) -> bool {
         matches!(self, Self::Idle | Self::Failed)
     }
 }

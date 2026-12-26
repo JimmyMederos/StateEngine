@@ -220,7 +220,7 @@ fn owner_proof_fields_and_one_use_challenge_are_bound() -> Check {
 fn fixed_stop_control_refuses_operations_and_wrong_reply_identity() -> Check {
     let home = Home::new()?;
     let endpoint = home.record()?;
-    let request = endpoint::RuntimeStopRequest {
+    let mut request = endpoint::RuntimeStopRequest {
         expected_epoch: endpoint.epoch.clone(),
         generation: endpoint.generation,
         key: se_types::IdempotencyKey::new("original-stop-key")?,
@@ -232,6 +232,12 @@ fn fixed_stop_control_refuses_operations_and_wrong_reply_identity() -> Check {
     let encoded = endpoint::encode_stop(&request)?;
     let decoded = endpoint::decode_stop(&payload(&encoded)?)?;
     assert_eq!(decoded.key, request.key);
+    let json: serde_json::Value = serde_json::from_slice(&payload(&encoded)?)?;
+    assert_eq!(json["protocol"], "se.runtime.stop/v1");
+    assert!(json.get("if_idle").is_none() && !decoded.if_idle);
+    request.if_idle = true;
+    let conditional = payload(&endpoint::encode_stop(&request)?)?;
+    assert!(endpoint::decode_stop(&conditional)?.if_idle);
     assert!(wire::decode_call(&payload(&encoded)?).is_err());
     assert!(endpoint::decode_stop(&payload(&wire::encode_call(&call()?)?)?).is_err());
     let mut reply = endpoint::RuntimeStopReply {
@@ -252,6 +258,21 @@ fn fixed_stop_control_refuses_operations_and_wrong_reply_identity() -> Check {
         )
         .is_ok()
     );
+    let bytes = payload(&endpoint::encode_stop_reply(&reply, 4096)?)?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(json["outcome"]["state"], "facts");
+    assert_eq!(json["outcome"]["pending"][0], "writer not joined");
+    request.expected_epoch.generation = se_types::HostGeneration::new(8)?;
+    assert!(endpoint::decode_stop_reply(&bytes, &request, 4096).is_err());
+    request.expected_epoch = reply.epoch.clone();
+    request.generation = Generation::new(12)?;
+    assert!(endpoint::decode_stop_reply(&bytes, &request, 4096).is_err());
+    request.generation = reply.generation;
+    reply.outcome = endpoint::RuntimeStopOutcome::Refused { error: refusal()? };
+    let bytes = payload(&endpoint::encode_stop_reply(&reply, 4096)?)?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(json["outcome"]["state"], "refused");
+    assert!(json["outcome"]["error"].is_object());
     reply.key = se_types::IdempotencyKey::new("different")?;
     assert!(
         endpoint::decode_stop_reply(
