@@ -15,7 +15,7 @@ Treat everything in this repository as public: code, tests, fixtures, comments, 
 ## Architecture and trust boundaries
 
 - **Workspace layout:** Read dependency tiers from left to right and top to bottom. Workspace library and build dependencies point to earlier tiers, including optional and target-specific dependencies.
-  - `se-native-path`, `se-types`, `se-windows-ipc-client` → `se-config`, `se-custody`, `se-state-files`
+  - `se-native-path`, `se-types`, `se-windows-ipc-client` → `se-config`, `se-custody` → `se-state-files`
   - `se-native-ipc`, `se-source-watch` → `se-native-proc`
   - `se-proc` → `se-atlas`, `se-local-socket`, `se-repository`, `se-store`
   - `se-core` → `se-cli-spec`, `se-mcp`, `se-remote`

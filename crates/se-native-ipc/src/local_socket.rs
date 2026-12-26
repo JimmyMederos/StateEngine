@@ -16,8 +16,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Networking::WinSock::{
-        SOCKET, SOCKET_ERROR, WSA_INFINITE, WSA_IO_PENDING, WSABUF, WSAGetLastError,
-        WSAGetOverlappedResult, WSAIoctl, WSARecv, WSASend, WSAWaitForMultipleEvents,
+        SOCKET, SOCKET_ERROR, WSA_INFINITE, WSA_IO_PENDING, WSA_OPERATION_ABORTED, WSABUF,
+        WSAGetLastError, WSAGetOverlappedResult, WSAIoctl, WSARecv, WSASend,
+        WSAWaitForMultipleEvents,
     },
     System::{
         IO::{CancelIoEx, OVERLAPPED},
@@ -82,7 +83,7 @@ impl<S: AsSocket, C: AsRef<TransferCancel>> SocketTransfer<S, C> {
         })
     }
     /// The bytes received, zero at end of stream, or `None` once cancelled.
-    /// Cancellation abandons the connection: bytes that arrived with it are lost.
+    /// Bytes that arrived before the cancellation are still received.
     pub fn receive(&mut self, bytes: &mut [u8]) -> io::Result<Option<usize>> {
         self.transfer(Transfer::Receive(bytes))
     }
@@ -92,7 +93,8 @@ impl<S: AsSocket, C: AsRef<TransferCancel>> SocketTransfer<S, C> {
     }
     fn transfer(&mut self, transfer: Transfer<'_>) -> io::Result<Option<usize>> {
         let cancel = self.cancel.as_ref();
-        if cancel.requested()? {
+        // A receive may still take what already arrived; nothing new is sent.
+        if matches!(transfer, Transfer::Send(_)) && cancel.requested()? {
             return Ok(None);
         }
         // SAFETY: retained event of this value; no operation is outstanding on it.
@@ -139,12 +141,15 @@ impl<S: AsSocket, C: AsRef<TransferCancel>> SocketTransfer<S, C> {
                 unsafe { WSASend(socket, &span, 1, ptr::null_mut(), 0, operation, None) }
             }
         };
-        if started == SOCKET_ERROR {
-            // SAFETY: reads this thread's last Winsock error.
-            let code = unsafe { WSAGetLastError() };
-            if code != WSA_IO_PENDING {
-                return Err(io::Error::from_raw_os_error(code));
-            }
+        if started != SOCKET_ERROR {
+            // SAFETY: the operation this call started on this socket, which has
+            // already completed, so the drain does not wait.
+            return unsafe { drain(socket, operation) }.map(Some);
+        }
+        // SAFETY: reads this thread's last Winsock error.
+        let code = unsafe { WSAGetLastError() };
+        if code != WSA_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(code));
         }
         let events: [HANDLE; 2] = [self.completed.as_raw_handle(), cancel.0.as_raw_handle()];
         // SAFETY: two retained event handles; the wait is not alertable.
@@ -163,14 +168,13 @@ impl<S: AsSocket, C: AsRef<TransferCancel>> SocketTransfer<S, C> {
         unsafe { CancelIoEx(socket as HANDLE, operation) };
         // SAFETY: the same live operation, whose buffers must outlast it.
         let ended = unsafe { drain(socket, operation) };
-        match failure {
-            Some(failure) => Err(failure),
-            // Cancelled: the caller abandons this connection, so neither a
-            // late byte count nor the abort status of the operation is a result.
-            None => {
-                drop(ended);
-                Ok(None)
-            }
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        match ended {
+            Err(error) if error.raw_os_error() == Some(WSA_OPERATION_ABORTED) => Ok(None),
+            // It ended by itself before the cancellation reached it.
+            ended => ended.map(Some),
         }
     }
 }

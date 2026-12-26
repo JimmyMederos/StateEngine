@@ -32,7 +32,7 @@
 //! * every `.rs` file under `src/` must be loaded by the module graph rustc
 //!   walks from the crate's Cargo targets, and no `cfg` that never holds may
 //!   keep uncompiled code in the tree;
-//! * only the eight quarantined FFI crates may allow `unsafe_code`, each
+//! * only the six quarantined FFI crates may allow `unsafe_code`, each
 //!   denying undocumented unsafe blocks; every other member inherits the
 //!   workspace `forbid`.
 //!

@@ -186,9 +186,12 @@ impl NativePipeStream {
         self.bound.remaining()?;
         // SAFETY: zero is the documented initial OVERLAPPED state; the event
         // and stack record stay alive until this exact operation is drained.
-        let mut operation: OVERLAPPED = unsafe { zeroed() };
+        let mut record: OVERLAPPED = unsafe { zeroed() };
         // ReadFile and WriteFile reset this event before they start the operation.
-        operation.hEvent = self.event.as_raw_handle();
+        record.hEvent = self.event.as_raw_handle();
+        // Windows writes the record while the operation is pending, so every use
+        // below shares this one pointer and the record is not named again.
+        let operation = ptr::from_mut(&mut record);
         let length = length.min(u32::MAX as usize) as u32;
         // SAFETY: pointers come from the live borrowed slice, the unique pipe
         // handle remains owned, and wait drains OVERLAPPED before any return.
@@ -201,7 +204,7 @@ impl NativePipeStream {
                     bytes.as_mut_ptr(),
                     length,
                     ptr::null_mut(),
-                    &mut operation,
+                    operation,
                 )
             },
             // SAFETY: readable live slice and OVERLAPPED/event remain retained until wait drains this operation.
@@ -211,7 +214,7 @@ impl NativePipeStream {
                     bytes.as_ptr(),
                     length,
                     ptr::null_mut(),
-                    &mut operation,
+                    operation,
                 )
             },
         };
@@ -233,17 +236,29 @@ impl NativePipeStream {
         }
         // The caller's slice and OVERLAPPED remain live until completion or
         // cancellation has been drained, including timeout/error paths.
-        wait(
-            self.handle.as_raw_handle(),
-            &mut operation,
-            reading,
-            &self.bound,
-        )
+        // SAFETY: the operation this call started on this handle with this event.
+        unsafe {
+            wait(
+                self.handle.as_raw_handle(),
+                operation,
+                self.event.as_raw_handle(),
+                reading,
+                &self.bound,
+            )
+        }
     }
 }
-fn wait(
+/// Wait for the end of `operation` and return its byte count, cancelling it
+/// first when `bound` ends.
+///
+/// # Safety
+/// `operation` must be a record started on `handle` and not yet drained, whose
+/// completion signals `event`. The record, the event and the operation's buffer
+/// must stay live for this call, and only this pointer may reach the record.
+unsafe fn wait(
     handle: HANDLE,
-    operation: &mut OVERLAPPED,
+    operation: *mut OVERLAPPED,
+    event: HANDLE,
     reading: bool,
     bound: &IpcIoBound,
 ) -> io::Result<usize> {
@@ -283,9 +298,8 @@ fn wait(
             }
         };
         // SAFETY: the event belongs to the retained operation and the wait is bounded by its original deadline.
-        let outcome = unsafe {
-            WaitForSingleObject(operation.hEvent, remaining.as_millis().clamp(1, 10) as u32)
-        };
+        let outcome =
+            unsafe { WaitForSingleObject(event, remaining.as_millis().clamp(1, 10) as u32) };
         if outcome == WAIT_FAILED {
             let reason = io::Error::last_os_error();
             // SAFETY: cancel and join this exact operation before its buffers/event can be dropped.

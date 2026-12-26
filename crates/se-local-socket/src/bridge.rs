@@ -2,37 +2,109 @@
 use se_proc::native_ipc::local_socket::{SocketTransfer, TransferCancel};
 use std::{
     io::{self, Write},
+    net::Shutdown,
     path::Path,
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, ready},
+    thread::JoinHandle,
 };
+use tokio::{
+    io::{
+        AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, duplex,
+    },
+    runtime::Handle,
+    sync::Notify,
+};
+use uds_windows::UnixStream;
 
-/// tokio has no Windows AF_UNIX stream, so a connection is bridged to an
-/// in-process duplex by two worker threads over one socket. Each blocks on its
-/// own transfer without a timeout, so an idle connection stays valid and costs
-/// no wakes. Dropping the bridge cancels both transfers at once, and the
-/// dropped duplex ends any wait on the host side.
+#[cfg(test)]
+mod tests;
+
+const BUFFER: usize = 64 * 1024;
+
+type Transfer = SocketTransfer<Arc<UnixStream>, Arc<TransferCancel>>;
+
+/// tokio has no Windows AF_UNIX stream, so a connection is bridged to the host
+/// by two worker threads over one socket. Each blocks on its own transfer
+/// without a timeout, so an idle connection stays valid and costs no wakes.
+///
+/// Each direction has its own in-process pipe, so a worker that ends always
+/// wakes the host side of its direction. A clean end closes only that
+/// direction. A failure ends both: the host reads what already arrived, and
+/// then every call reports the failure. Dropping the bridge cancels both
+/// transfers at once, and the dropped pipes end any wait on the host side.
 pub struct Bridge {
-    inner: tokio::io::DuplexStream,
-    cancel: Arc<TransferCancel>,
+    incoming: DuplexStream,
+    outgoing: DuplexStream,
+    ending: Arc<Ending>,
 }
 
-impl Drop for Bridge {
-    fn drop(&mut self) {
+/// How a connection ended, shared by the host side and both workers.
+struct Ending {
+    cancel: Arc<TransferCancel>,
+    /// The peer closed its direction cleanly.
+    closed: AtomicBool,
+    /// The first failure of either worker.
+    failure: OnceLock<io::Error>,
+    /// Wakes the outbound worker while it waits for the host.
+    failed: Notify,
+}
+
+impl Ending {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            cancel: Arc::new(TransferCancel::new()?),
+            closed: AtomicBool::new(false),
+            failure: OnceLock::new(),
+            failed: Notify::new(),
+        })
+    }
+
+    /// Record a worker's failure before anything it wakes can look for it.
+    fn fail(&self, error: io::Error) {
+        self.failure.get_or_init(|| error);
+        self.cancel();
+        self.failed.notify_one();
+    }
+
+    fn cancel(&self) {
         if let Err(error) = self.cancel.cancel() {
             let _ = writeln!(
                 io::stderr().lock(),
                 "local socket bridge: its workers were not cancelled: {error}"
             );
         }
-        // Dropping inner wakes any worker waiting on the duplex.
+    }
+
+    /// The recorded failure, repeated for each call that meets it.
+    fn failure(&self) -> Option<io::Error> {
+        self.failure.get().map(|error| match error.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(error.kind(), error.to_string()),
+        })
+    }
+
+    fn check(&self) -> io::Result<()> {
+        self.failure().map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        // The dropped pipes then wake any worker waiting on the host.
+        self.ending.cancel();
     }
 }
 
 impl Bridge {
     async fn finish_start(
         self,
-        first: std::thread::JoinHandle<()>,
-        second: io::Result<std::thread::JoinHandle<()>>,
+        first: JoinHandle<()>,
+        second: io::Result<JoinHandle<()>>,
     ) -> io::Result<Self> {
         if let Err(error) = second {
             drop(self);
@@ -48,128 +120,148 @@ impl Bridge {
     }
 }
 
-impl tokio::io::AsyncRead for Bridge {
+impl AsyncRead for Bridge {
     fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let (room, before) = (buf.remaining(), buf.filled().len());
+        ready!(Pin::new(&mut self.incoming).poll_read(cx, buf))?;
+        let drained = room > 0 && buf.filled().len() == before;
+        if drained && !self.ending.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(self.ending.failure().unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the inbound socket worker stopped before the peer closed",
+                )
+            })));
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
-impl tokio::io::AsyncWrite for Bridge {
+impl AsyncWrite for Bridge {
     fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    ) -> Poll<io::Result<usize>> {
+        self.ending.check()?;
+        let written = ready!(Pin::new(&mut self.outgoing).poll_write(cx, buf));
+        // A worker that ended during the wait broke the pipe; report its cause.
+        Poll::Ready(written.map_err(|broken| self.ending.failure().unwrap_or(broken)))
     }
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.ending.check()?;
+        Pin::new(&mut self.outgoing).poll_flush(cx)
     }
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.ending.check()?;
+        Pin::new(&mut self.outgoing).poll_shutdown(cx)
     }
 }
 
 pub(crate) async fn open(path: &Path) -> io::Result<Bridge> {
     let path = path.to_owned();
-    let stream = tokio::task::spawn_blocking(move || uds_windows::UnixStream::connect(path))
+    let stream = tokio::task::spawn_blocking(move || UnixStream::connect(path))
         .await
         .map_err(io::Error::other)??;
+    start(stream).await
+}
+
+async fn start(stream: UnixStream) -> io::Result<Bridge> {
     let socket = Arc::new(stream);
-    let (ours, theirs) = tokio::io::duplex(64 * 1024);
-    let (mut from_host, mut to_host) = tokio::io::split(theirs);
-    let cancel = Arc::new(TransferCancel::new()?);
-    let mut receiver = SocketTransfer::new(Arc::clone(&socket), Arc::clone(&cancel))?;
-    let mut sender = SocketTransfer::new(Arc::clone(&socket), Arc::clone(&cancel))?;
-    let inbound = tokio::runtime::Handle::current();
-    let outbound = inbound.clone();
+    let (incoming, to_host) = duplex(BUFFER);
+    let (outgoing, from_host) = duplex(BUFFER);
+    let ending = Arc::new(Ending::new()?);
+    let receiver = Transfer::new(Arc::clone(&socket), Arc::clone(&ending.cancel))?;
+    let sender = Transfer::new(Arc::clone(&socket), Arc::clone(&ending.cancel))?;
+    let runtime = Handle::current();
     let first = std::thread::Builder::new()
         .name("se-codex-socket-in".into())
-        .spawn(move || {
-            use tokio::io::AsyncWriteExt;
-            let mut buffer = vec![0_u8; 64 * 1024];
-            // End of stream, a socket failure and cancellation all end the pump.
-            while let Ok(Some(read @ 1..)) = receiver.receive(&mut buffer) {
-                if inbound
-                    .block_on(to_host.write_all(&buffer[..read]))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            let _ = inbound.block_on(to_host.shutdown());
+        .spawn({
+            let (runtime, ending) = (runtime.clone(), Arc::clone(&ending));
+            move || pump_in(&runtime, receiver, to_host, &ending)
         })?;
     let second = std::thread::Builder::new()
         .name("se-codex-socket-out".into())
-        .spawn(move || {
-            use tokio::io::AsyncReadExt;
-            let mut buffer = vec![0_u8; 64 * 1024];
-            'pump: while let Ok(read @ 1..) = outbound.block_on(from_host.read(&mut buffer)) {
-                let mut sent = 0;
-                while sent < read {
-                    match sender.send(&buffer[sent..read]) {
-                        Ok(Some(written @ 1..)) => sent += written,
-                        Ok(_) | Err(_) => break 'pump,
-                    }
-                }
-            }
-            // Half-close: the server's last frames still reach the host.
-            let _ = socket.shutdown(std::net::Shutdown::Write);
+        .spawn({
+            let ending = Arc::clone(&ending);
+            move || pump_out(&runtime, from_host, sender, &socket, &ending)
         });
     Bridge {
-        inner: ours,
-        cancel,
+        incoming,
+        outgoing,
+        ending,
     }
     .finish_start(first, second)
     .await
 }
 
-#[cfg(test)]
-#[test]
-fn failed_start_releases_a_full_duplex_on_current_thread() -> io::Result<()> {
-    use std::{sync::mpsc, thread};
-    use tokio::io::AsyncWriteExt;
-
-    let (sender, finished) = mpsc::channel();
-    thread::Builder::new().spawn(move || {
-        let check = || -> io::Result<()> {
-            tokio::runtime::Builder::new_current_thread()
-                .build()?
-                .block_on(async {
-                    let (inner, mut writer) = tokio::io::duplex(64 * 1024);
-                    writer.write_all(&vec![0; 64 * 1024]).await?;
-                    let runtime = tokio::runtime::Handle::current();
-                    let first = thread::Builder::new().spawn(move || {
-                        assert!(runtime.block_on(writer.write_all(b"next")).is_err());
-                    })?;
-                    let bridge = Bridge {
-                        inner,
-                        cancel: Arc::new(TransferCancel::new()?),
-                    };
-                    let result = bridge
-                        .finish_start(first, Err(io::Error::other("worker start failed")))
-                        .await;
-                    assert!(
-                        matches!(result, Err(error) if error.to_string() == "worker start failed")
-                    );
-                    Ok(())
-                })
-        };
-        if sender.send(check()).is_err() {
-            eprintln!("socket teardown check exceeded its deadline");
+/// Move bytes from the peer to the host until the peer closes, the connection
+/// fails or the host drops the bridge.
+fn pump_in(runtime: &Handle, mut receiver: Transfer, mut to_host: DuplexStream, ending: &Ending) {
+    let mut buffer = vec![0_u8; BUFFER];
+    loop {
+        match receiver.receive(&mut buffer) {
+            // The host may still send, so this ends one direction only.
+            Ok(Some(0)) => return ending.closed.store(true, Ordering::Release),
+            Ok(Some(read)) => {
+                // Refused only once the host has dropped the bridge.
+                if runtime
+                    .block_on(to_host.write_all(&buffer[..read]))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Ok(None) => return,
+            Err(error) => return ending.fail(error),
         }
-    })?;
-    finished
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .map_err(io::Error::other)?
+    }
+}
+
+/// Move bytes from the host to the peer until the host closes its direction or
+/// the connection fails.
+fn pump_out(
+    runtime: &Handle,
+    mut from_host: DuplexStream,
+    mut sender: Transfer,
+    socket: &UnixStream,
+    ending: &Ending,
+) {
+    let mut buffer = vec![0_u8; BUFFER];
+    loop {
+        let read = runtime.block_on(async {
+            tokio::select! {
+                read = from_host.read(&mut buffer) => Some(read),
+                () = ending.failed.notified() => None,
+            }
+        });
+        let moved = match read {
+            None => return,
+            // Half-close: the server's last frames still reach the host.
+            Some(Ok(0)) => socket.shutdown(Shutdown::Write).map(|()| false),
+            Some(Ok(read)) => send_all(&mut sender, &buffer[..read]),
+            Some(Err(error)) => Err(error),
+        };
+        match moved {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => return ending.fail(error),
+        }
+    }
+}
+
+/// Whether every byte was sent; a cancelled connection stops early.
+fn send_all(sender: &mut Transfer, mut bytes: &[u8]) -> io::Result<bool> {
+    while !bytes.is_empty() {
+        match sender.send(bytes)? {
+            Some(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Some(sent) => bytes = &bytes[sent..],
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
 }
