@@ -101,6 +101,8 @@ fn cache() -> &'static Mutex<Cache> {
 /// Executables larger than this refuse before any content read. The streaming
 /// counter also rejects growth beyond the cap during an observation.
 const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+/// Large sequential reads; the deadline is still checked between blocks.
+const READ_BLOCK: usize = 512 * 1024;
 
 /// Open an executable selected by a peer, a process table or a cache before
 /// `hash_image` proves it a regular file. On Unix the open never blocks: a
@@ -224,7 +226,7 @@ fn read_content(file: &mut File, bound: &IpcIoBound) -> IpcNativeResult<(u64, Sh
     use std::io::Read;
     let mut read = 0u64;
     let mut hasher = Hasher::new();
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = vec![0; READ_BLOCK];
     loop {
         bound
             .remaining()

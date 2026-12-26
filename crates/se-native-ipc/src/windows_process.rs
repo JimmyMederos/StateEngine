@@ -1,5 +1,6 @@
 //! Shared Windows process-query primitives. Callers retain their handles/token buffers;
 //! typed adapters add their own operation context without copying native walks.
+use se_native_path::windows::sid::{ProcessUser, ProcessUserError};
 pub use se_native_path::windows::{acl, allocation};
 pub use se_state_files::windows_attributes::{self as attributes, Error};
 mod creation;
@@ -19,7 +20,6 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    ptr,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -64,72 +64,33 @@ pub unsafe fn sid_text(sid: PSID) -> Result<String> {
 /// # Safety
 /// `process` must be a valid query-capable Windows process handle (or current-process pseudo handle).
 pub unsafe fn process_sid(process: HANDLE) -> Result<String> {
-    let mut raw = ptr::null_mut();
-    // SAFETY: retained query-capable process and writable owned-token output.
-    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) } == 0 {
-        return Err(last("open native process owner token"));
+    // SAFETY: this function's safety contract covers the token query.
+    unsafe { ProcessUser::of(process) }
+        .map(|user| user.text().to_owned())
+        .map_err(user_error)
+}
+/// This process's own user SID, read from its token once.
+pub fn current_sid() -> Result<&'static str> {
+    ProcessUser::current()
+        .map(ProcessUser::text)
+        .map_err(user_error)
+}
+fn user_error(cause: ProcessUserError) -> Error {
+    Error {
+        operation: cause.operation,
+        source: cause.source,
     }
-    // SAFETY: OpenProcessToken transferred sole ownership of `raw` on success.
-    let token = unsafe { handle(raw, "open native process owner token") }?;
-    let mut bytes = 0;
-    // SAFETY: documented sizing call with null buffer and writable length output.
-    unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            ptr::null_mut(),
-            0,
-            &mut bytes,
-        );
-    }
-    if bytes < size_of::<TOKEN_USER>() as u32 || bytes > 65536 {
-        return Err(invalid(
-            "read native process owner",
-            "native token-user size exceeds bounds",
-        ));
-    }
-    let capacity = bytes;
-    let mut storage = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
-    // SAFETY: retained token and aligned initialized buffer of the exact queried capacity.
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            storage.as_mut_ptr().cast(),
-            capacity,
-            &mut bytes,
-        )
-    } == 0
-    {
-        return Err(last("read native process owner"));
-    }
-    if bytes < size_of::<TOKEN_USER>() as u32 || bytes > capacity {
-        return Err(invalid(
-            "read native process owner",
-            "native token-user size changed",
-        ));
-    }
-    // SAFETY: successful aligned TOKEN_USER output remains retained through SID conversion.
-    unsafe { sid_text((*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
 }
 /// # Safety
 /// `process` must be a valid query-capable Windows process handle (or current-process pseudo handle).
 pub unsafe fn process_start(process: HANDLE) -> Result<u64> {
-    // SAFETY: FILETIME is native POD; all outputs are initialized before use.
-    let (mut created, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
-        unsafe { zeroed() };
-    // SAFETY: retained process query handle and four aligned writable outputs.
-    if unsafe { GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user) } == 0 {
-        return Err(last("read native process start"));
-    }
-    let value = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    if value == 0 {
-        return Err(invalid(
-            "read native process start",
-            "native process creation clock is zero",
-        ));
-    }
-    Ok(value)
+    // SAFETY: this function's safety contract covers the clock query.
+    unsafe { se_native_path::windows::process::creation_filetime(process) }.map_err(|source| {
+        Error {
+            operation: "read native process start",
+            source,
+        }
+    })
 }
 pub fn parents() -> Result<BTreeMap<u32, u32>> {
     // SAFETY: CreateToolhelp32Snapshot transfers a newly opened snapshot handle on success.

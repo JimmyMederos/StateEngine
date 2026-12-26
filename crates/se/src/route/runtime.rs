@@ -377,12 +377,8 @@ pub(super) fn down_endpoint(
 ) -> Result<AnyOutput> {
     use se_host::client::endpoint::RuntimeStopOutcome;
     let bound = Deadline::from_lifecycle_options(options)?;
-    se_proc::native_ipc::restore_image_cache(
-        files.0.root(),
-        endpoint.image_sha256,
-        &bound.native_bound(),
-    )
-    .map_err(|error| scope::unreadable("protected executable cache", &error.to_string()))?;
+    crate::ipc::restore_host_image(files.0.root(), endpoint, &bound)
+        .map_err(|error| scope::unreadable("protected executable cache", &error.to_string()))?;
     let mut options = se_host::client::ClientOptions {
         expected_generation: options.expected_generation,
         timeout: options.timeout,
