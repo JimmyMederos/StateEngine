@@ -133,9 +133,9 @@ settings file is unreadable or malformed, setup refuses without changing it.
 
 Only explicitly registered project roots participate. Adopted sessions appear with the
 `observed` surface in status. Incoming mail uses the provider's native wake or input
-queue; an offer is not a recipient read receipt. One-shot `claude -p` and Claude Agent SDK
-runs are recorded too, but mail never wakes them: it stays unread in the inbox.
-StateEngine does not own or stop these user-started processes. Uninstall removes unchanged integration entries, preserves
+queue; an offer is not a recipient read receipt. Mail never wakes one-shot `claude -p` and
+Claude Agent SDK runs: it stays unread in the inbox. StateEngine does not own or stop
+these user-started processes. Uninstall removes unchanged integration entries, preserves
 later user edits and revokes project adoption.
 
 ## Atlas code navigation
