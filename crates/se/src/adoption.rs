@@ -15,6 +15,8 @@ use se_host::{
 use se_types::Result;
 #[cfg(any(target_os = "linux", windows))]
 use se_types::{NativePath, SeError};
+#[cfg(any(target_os = "linux", windows))]
+use std::ffi::OsStr;
 use std::ffi::OsString;
 #[cfg(any(target_os = "linux", windows))]
 use std::{
@@ -112,6 +114,9 @@ fn registered(
         Some("capture") => Action::Capture,
         Some("stop") => Action::Stop,
         Some("end") => Action::End,
+        Some("mail") if unattended(kind(args), std::env::var_os(ATTENDED).as_deref()) => {
+            return Ok(0);
+        }
         Some("mail") => Action::Mail,
         _ => return Ok(0),
     };
@@ -171,6 +176,16 @@ fn registered(
     }
     forward_lifecycle(&cx, input)?;
     Ok(0)
+}
+/// Claude sets this to `0` for its hooks in `claude -p` and SDK runs.
+#[cfg(any(target_os = "linux", windows))]
+const ATTENDED: &str = "CLAUDE_CODE_SESSION_ATTENDED";
+/// Whether waiting for mail would hang the session: Claude does not finish an
+/// unattended run while a hook still waits. A Codex hook can only have the
+/// variable from a Claude it was started in, so it says nothing about Codex.
+#[cfg(any(target_os = "linux", windows))]
+fn unattended(kind: Option<Kind>, attended: Option<&OsStr>) -> bool {
+    kind == Some(Kind::Claude) && attended.is_some_and(|value| value == "0")
 }
 /// The conversation and transcript a hook payload names, or `None` when it
 /// ran in another folder or names no provider conversation id.
@@ -329,4 +344,14 @@ mod tests {
         assert!(producer.contains("op: \"IPC owner\".into()"));
         assert!(managed_ancestry_refusal(&owner("IPC owner")));
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[test]
+fn only_an_unattended_claude_run_skips_the_wait_for_mail() {
+    let says = |value: &'static str| Some(OsStr::new(value));
+    assert!(unattended(Some(Kind::Claude), says("0")));
+    assert!(!unattended(Some(Kind::Claude), says("1")), "a window");
+    assert!(!unattended(Some(Kind::Claude), None), "an older Claude");
+    assert!(!unattended(Some(Kind::Codex), says("0")), "only inherited");
 }
