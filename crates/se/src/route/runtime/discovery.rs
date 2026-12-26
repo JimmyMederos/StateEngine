@@ -50,7 +50,6 @@ pub(super) fn authenticate(
                     next_step: "Run se up again for this same data home; a released lease starts the replacement host and re-adopts the preserved provider. If it refuses again, run se down for this same home before retrying; the endpoint and saved conversations are preserved.".into(),
                 },
             ))
-            .with_committed(se_types::ErrorCommitted::No)
             .with_cause(error)
         } else {
             error

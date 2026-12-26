@@ -131,8 +131,7 @@ impl LaunchCoordinator {
                     reason: "this session's stop was already admitted and its exit is not yet observed".into(),
                     next_step: "Repeat this stop later to observe the exit, or ask the Owner of that machine to run se stop AGENT in a terminal there.".into(),
                 },
-            ))
-            .with_committed(se_types::ErrorCommitted::No));
+            )));
         }
         if from != ProcessState::StopRequested {
             self.change(

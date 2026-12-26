@@ -58,12 +58,13 @@ pub(super) fn refuse_live_external_seat(plan: &LaunchPlan, home: &std::path::Pat
             AgentCommand::HOME_UNAVAILABLE
         ),
     };
-    Err(SeError::new(Detail::StateConflict(details::StateConflict {
-        subject: plan.agent.name.clone(),
-        reason: "a live external seat holds this agent, and --force does not end it".into(),
-        next_step,
-    }))
-    .with_committed(se_types::ErrorCommitted::No))
+    Err(SeError::new(Detail::StateConflict(
+        details::StateConflict {
+            subject: plan.agent.name.clone(),
+            reason: "a live external seat holds this agent, and --force does not end it".into(),
+            next_step,
+        },
+    )))
 }
 
 fn confirmation(plan: &LaunchPlan, home: &std::path::Path, reason: String) -> Result<SeError> {

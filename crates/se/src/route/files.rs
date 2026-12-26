@@ -62,6 +62,41 @@ pub fn setup_lock(files: &Files) -> StoreResult<Option<File>> {
     }
 }
 
+/// Acquire the exclusive setup/uninstall `runtime.lock`, waiting with bounded
+/// backoff when `endpoint.json` is absent. When `endpoint.json` is present or
+/// appears mid-wait, returns `Ok(None)` promptly (at most `live_wait` if
+/// already present, immediately if it appears mid-wait).
+pub fn setup_lock_waiting(files: &Files, live_wait: Duration) -> StoreResult<Option<File>> {
+    let started = Instant::now();
+    let stopped_deadline = started + STOPPED_LEASE_WAIT;
+    let live_deadline = started + live_wait;
+    let mut saw_absent = false;
+    let mut pause = Duration::from_millis(2);
+    loop {
+        if let Some(file) = setup_lock(files)? {
+            return Ok(Some(file));
+        }
+        if !endpoint_absent(files) {
+            if saw_absent {
+                return Ok(None);
+            }
+            let remaining = live_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(2)));
+            continue;
+        }
+        saw_absent = true;
+        let remaining = stopped_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(remaining.min(pause));
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
 /// Ordinary transactions share the OS lock; setup holds it exclusively before
 /// credential mutation through registration and close. Existence is no lease.
 /// Callers may borrow an existing protected root for the lifetime of the lease.
@@ -90,37 +125,8 @@ impl<F: Borrow<Files>> DirectLease<F> {
                 "setup lease requires DirectClient mode",
             ));
         }
-        // A stopped-home `se status` or direct writer briefly holds `runtime.lock`
-        // while `endpoint.json` is absent. Wait with bounded backoff when stopped;
-        // when `endpoint.json` is present (or appears mid-wait), return `Ok(None)`
-        // promptly so the caller forwards to the live host.
-        let started = Instant::now();
-        let stopped_deadline = started + STOPPED_LEASE_WAIT;
-        let live_deadline = started + LIVE_SETUP_WAIT;
-        let mut saw_absent = false;
-        let mut pause = Duration::from_millis(2);
-        let file = loop {
-            if let Some(file) = setup_lock(files.borrow())? {
-                break file;
-            }
-            if !endpoint_absent(files.borrow()) {
-                if saw_absent {
-                    return Ok(None);
-                }
-                let remaining = live_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Ok(None);
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(2)));
-                continue;
-            }
-            saw_absent = true;
-            let remaining = stopped_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            std::thread::sleep(remaining.min(pause));
-            pause = (pause * 2).min(Duration::from_millis(20));
+        let Some(file) = setup_lock_waiting(files.borrow(), LIVE_SETUP_WAIT)? else {
+            return Ok(None);
         };
         Ok(Some(Self {
             files,
@@ -150,6 +156,14 @@ impl<F: Borrow<Files>> DirectLease<F> {
         lock_file: &Path,
         identity: LeaseIdentity,
     ) -> StoreResult<Option<Self>> {
+        Self::acquire_within(files, lock_file, identity, STOPPED_LEASE_WAIT)
+    }
+    pub fn acquire_within(
+        files: F,
+        lock_file: &Path,
+        identity: LeaseIdentity,
+        stopped_wait: Duration,
+    ) -> StoreResult<Option<Self>> {
         if identity.mode != se_store::LeaseMode::DirectClient {
             return Err(fail(
                 StoreErrorCode::ScopeMismatch,
@@ -171,9 +185,8 @@ impl<F: Borrow<Files>> DirectLease<F> {
         };
         // A stopped-home `se status` briefly holds an exclusive lock on
         // `runtime.lock`. When no live host endpoint is present, retry with
-        // bounded backoff so concurrent direct writers do not spuriously fail
-        // against a transient status read.
-        let deadline = Instant::now() + STOPPED_LEASE_WAIT;
+        // bounded backoff up to `stopped_wait`.
+        let deadline = Instant::now() + stopped_wait;
         let mut pause = Duration::from_millis(2);
         loop {
             match file.try_lock_shared() {

@@ -307,7 +307,7 @@ pub fn committed<S: MailSnapshot>(
                 next_step: "Use a fresh reservation request and fresh notice/effect identities for remaining unread mail; preserve the settled receipt as history".into(),
             },
         ))
-        .with_committed(se_types::ErrorCommitted::No));
+        .with_committed(se_types::ErrorCommitted::Yes));
     }
     let mut reservation = readback(cx, &then.target, record)?;
     reservation.more_pending = then.more_pending;

@@ -1,8 +1,10 @@
 //! Real-binary CLI, live IPC, and stdio MCP integration checks for:
-//! - bounded wait on transient stopped-home `runtime.lock` contention across
-//!   `se config set`, `se up`, and `se up --foreground`,
+//! - deterministic bounded wait on transient stopped-home `runtime.lock`
+//!   contention across `se config set`, `se down`, `se up`, `se up --foreground`,
+//!   and concurrent `se status --all`,
 //! - `committed: "no"` on pre-write `state-conflict` refusals over direct CLI
-//!   and live IPC, and
+//!   and live IPC, and `committed: "yes"` (never `"no"`) on post-commit
+//!   `delegate.start` failures and replays, and
 //! - `se mcp --stdio --as <agent> --no-role` plus `"mcp.no_role"` capability.
 #[path = "../../test-support/provider_home.rs"]
 mod provider_home;
@@ -18,15 +20,88 @@ use se_types::{Code, ErrorCommitted, IdempotencyKey, Secret};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Arc, atomic::AtomicBool},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    process::{Child, ChildStdout, Command, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type Check = Result<(), Box<dyn std::error::Error>>;
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> Result<&mut Child, Box<dyn std::error::Error>> {
+        self.0
+            .as_mut()
+            .ok_or_else(|| "child already consumed".into())
+    }
+
+    fn wait_with_output(mut self) -> std::io::Result<Output> {
+        let Some(child) = self.0.take() else {
+            return Err(std::io::Error::other("child already consumed"));
+        };
+        child.wait_with_output()
+    }
+
+    fn wait_bounded(
+        mut self,
+        timeout: Duration,
+    ) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
+        let Some(mut child) = self.0.take() else {
+            return Err("child already consumed".into());
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("child did not exit within {timeout:?}").into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn read_line_timeout(
+    stdout: ChildStdout,
+    timeout: Duration,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let res = reader.read_line(&mut line).map(|_| line);
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(line)) => Ok(line),
+        Ok(Err(err)) => Err(err.into()),
+        Err(err) => Err(format!("timed out reading child stdout line ({timeout:?}): {err}").into()),
+    }
+}
 
 struct Fixture {
     root: PathBuf,
@@ -177,64 +252,166 @@ fn send_op(
     conn.exchange(env, &options)
 }
 
-fn hold_exclusive_lock_for(
-    home: &Path,
-    hold: Duration,
-) -> Result<std::thread::JoinHandle<()>, Box<dyn std::error::Error>> {
+fn lock_runtime_exclusive(home: &Path) -> Result<fs::File, Box<dyn std::error::Error>> {
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(home.join("runtime.lock"))?;
     lock.try_lock()?;
-    Ok(std::thread::spawn(move || {
-        std::thread::sleep(hold);
+    Ok(lock)
+}
+
+/// Deterministically prove `se` waits on a held stopped-home `runtime.lock`:
+/// hold the exclusive lock, spawn `se`, sleep 280 ms while verifying the child
+/// is still waiting (not exited/failed), then release the lock and assert success.
+fn run_while_lock_held(
+    fx: &Fixture,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut full = args.to_vec();
+    full.push("--json");
+    let lock = lock_runtime_exclusive(&fx.home)?;
+    let mut child = ChildGuard::new(
+        fx.command(cwd, &full)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    std::thread::sleep(Duration::from_millis(280));
+    if let Some(status) = child.as_mut()?.try_wait()? {
         drop(lock);
-    }))
+        let mut out = String::new();
+        let mut err = String::new();
+        if let Some(mut s) = child.as_mut()?.stdout.take() {
+            let _ = s.read_to_string(&mut out);
+        }
+        if let Some(mut s) = child.as_mut()?.stderr.take() {
+            let _ = s.read_to_string(&mut err);
+        }
+        return Err(format!(
+            "se {args:?} exited early while runtime.lock was still held (status={status}): stdout={out} stderr={err}"
+        )
+        .into());
+    }
+    drop(lock);
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "se {args:?} failed after lock release (status={}): stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
 }
 
 #[test]
-fn stopped_home_transient_lock_waits_for_config_up_and_foreground() -> Check {
+fn stopped_home_transient_lock_waits_for_config_down_up_and_foreground() -> Check {
     let fx = Fixture::new("transient-lock")?;
     let repo = fx.make_repo("repo")?;
     fx.json(&repo, &["init", "--no-provider-mcp"])?;
 
-    // 1. `se config set delegation.allow none` uses `DirectLease::acquire_setup`,
-    //    which previously failed after 50 ms on a stopped-home lock.
-    let holder = hold_exclusive_lock_for(&fx.home, Duration::from_millis(180))?;
-    let cfg = fx.json(&repo, &["config", "set", "delegation.allow", "none"])?;
-    holder.join().map_err(|_| "config lock holder panicked")?;
+    // 1. `se config set` (`DirectLease::acquire_setup`) waits past 280 ms while locked.
+    let cfg = run_while_lock_held(&fx, &repo, &["config", "set", "delegation.allow", "none"])?;
     assert_eq!(cfg["key"], "delegation.allow", "{cfg}");
 
-    // 2. `se up` waits through a transient stopped-home lock and starts.
-    let holder = hold_exclusive_lock_for(&fx.home, Duration::from_millis(180))?;
-    let up = fx.json(&repo, &["up"])?;
-    holder.join().map_err(|_| "up lock holder panicked")?;
+    // 2. `se down` on a stopped home (`route_endpoint` + `already_down`) waits cleanly.
+    let down = run_while_lock_held(&fx, &repo, &["down"])?;
+    assert_eq!(down["already_down"], true, "{down}");
+
+    // 3. `se up` waits through a held stopped-home lock and starts.
+    let up = run_while_lock_held(&fx, &repo, &["up"])?;
     assert_eq!(up["state"], "running", "{up}");
     fx.json(&repo, &["down"])?;
 
-    // 3. `se up --foreground` routes via `route_endpoint` (5 s bounded wait)
-    //    instead of failing immediately against a transient stopped-home lock.
-    let holder = hold_exclusive_lock_for(&fx.home, Duration::from_millis(180))?;
-    let mut fg = fx
-        .command(&repo, &["up", "--foreground", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = fg.stdout.take().ok_or("foreground stdout missing")?;
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    holder
-        .join()
-        .map_err(|_| "foreground lock holder panicked")?;
+    // 4. `se up --foreground` waits while lock is held, then emits ready JSON.
+    let lock = lock_runtime_exclusive(&fx.home)?;
+    let mut fg = ChildGuard::new(
+        fx.command(&repo, &["up", "--foreground", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    std::thread::sleep(Duration::from_millis(280));
+    assert!(
+        fg.as_mut()?.try_wait()?.is_none(),
+        "se up --foreground exited early while runtime.lock was held"
+    );
+    drop(lock);
+    let stdout = fg
+        .as_mut()?
+        .stdout
+        .take()
+        .ok_or("foreground stdout missing")?;
+    let line = read_line_timeout(stdout, Duration::from_secs(15))?;
     let ready: Value = serde_json::from_str(&line)
         .map_err(|e| format!("foreground did not emit ready JSON ({e}): line={line:?}"))?;
     assert_eq!(ready["state"], "running", "{ready}");
 
     fx.json(&repo, &["down"])?;
-    let status = fg.wait()?;
+    let status = fg.wait_bounded(Duration::from_secs(15))?;
     assert!(status.success(), "foreground host exited with {status}");
+    Ok(())
+}
+
+#[test]
+fn concurrent_stopped_status_all_does_not_fail_config_set_or_up() -> Check {
+    let fx = Fixture::new("status-vs-up")?;
+    let repo = fx.make_repo("repo")?;
+    fx.json(&repo, &["init", "--no-provider-mcp"])?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let starting = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let starting_bg = Arc::clone(&starting);
+    let root = fx.root.clone();
+    let home = fx.home.clone();
+    let cwd = repo.clone();
+    let poller = std::thread::spawn(move || -> Result<(), String> {
+        while !stop_bg.load(Ordering::Acquire) {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+            cmd.current_dir(&cwd)
+                .env_remove("SE_SESSION")
+                .env_remove("SE_HOME")
+                .env_remove("SE_CONFIG")
+                .env_remove("SE_PROJECT")
+                .arg("--home")
+                .arg(&home)
+                .args(["status", "--all", "--json"]);
+            provider_home::isolate(&mut cmd, &root);
+            let out = cmd.output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                // During `se up` / `se down`, a status snapshot opened just before
+                // endpoint publication may honestly refuse a snapshot/endpoint
+                // skew; while the home stays stopped, every status must succeed.
+                if !starting_bg.load(Ordering::Acquire) {
+                    return Err(format!(
+                        "stopped-home se status --all failed: stdout={} stderr={}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    });
+
+    for value in ["none", "claude", "none"] {
+        let out = fx.json(&repo, &["config", "set", "delegation.allow", value])?;
+        assert_eq!(out["key"], "delegation.allow", "{out}");
+    }
+    starting.store(true, Ordering::Release);
+    let up = fx.json(&repo, &["up"])?;
+    assert_eq!(up["state"], "running", "{up}");
+    fx.json(&repo, &["down"])?;
+
+    stop.store(true, Ordering::Release);
+    poller.join().map_err(|_| "status poller panicked")??;
     Ok(())
 }
 
@@ -272,7 +449,6 @@ fn pre_write_state_conflicts_report_committed_no_on_cli_and_ipc() -> Check {
         .ok_or("missing temp-ext id")?
         .to_owned();
 
-    // Direct CLI JSON checks on stopped home.
     let bogus_session = se_types::SessionId::from_parts(1_700_000_000_000, [7; 10])?;
     let bogus_session = bogus_session.as_str();
     let cfg_mismatch = fx.refused(
@@ -306,7 +482,6 @@ fn pre_write_state_conflicts_report_committed_no_on_cli_and_ipc() -> Check {
     );
     assert_eq!(cancel_mismatch["committed"], "no", "{cancel_mismatch}");
 
-    // Retire temp-ext, then verify configure refusal reports committed == "no".
     fx.json(&repo, &["delegate", "cancel", "temp-ext"])?;
     let retired_cfg = fx.refused(
         &repo,
@@ -315,7 +490,6 @@ fn pre_write_state_conflicts_report_committed_no_on_cli_and_ipc() -> Check {
     assert_eq!(retired_cfg["code"], "state-conflict", "{retired_cfg}");
     assert_eq!(retired_cfg["committed"], "no", "{retired_cfg}");
 
-    // Add a live temp agent for IPC delegate.cancel precondition check.
     let temp_live = fx.json(
         &repo,
         &[
@@ -444,19 +618,110 @@ fn verify_live_ipc_conflicts(
     Ok(())
 }
 
+/// Proves that once `delegate.start` commits its temporary worker in
+/// `create_delegate`, neither an initial post-create launch failure nor a
+/// same-key replay hitting `retired_agent_refusal` emits `committed: "no"`.
+#[cfg(unix)]
+#[test]
+fn post_commit_delegate_failure_and_replay_never_report_committed_no() -> Check {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new("post-commit-delegate")?;
+    let repo = fx.make_repo("repo")?;
+    fx.json(&repo, &["init", "--no-provider-mcp"])?;
+
+    let stub = fx.root.join("fail-session-acp.py");
+    fs::write(
+        &stub,
+        r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "synthetic post-create launch failure"}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+
+    fx.json(
+        &repo,
+        &[
+            "harness",
+            "add",
+            "fail-acp",
+            "--command",
+            &stub.display().to_string(),
+        ],
+    )?;
+    fx.json(&repo, &["config", "set", "delegation.allow", "fail-acp"])?;
+    fx.json(&repo, &["up"])?;
+
+    // 1. Initial call: `create_delegate` commits the temporary worker, then
+    //    `session/new` fails and `settle_delegate` retires it.
+    let first = fx.refused(
+        &repo,
+        &[
+            "delegate",
+            "--task",
+            "post-commit check",
+            "--harness",
+            "fail-acp",
+            "--key",
+            "post-commit-delegate-key",
+        ],
+    )?;
+    assert_eq!(
+        first["committed"], "yes",
+        "initial post-create failure: {first}"
+    );
+
+    // 2. Restart host so the in-memory request cache is cold; same-key replay
+    //    re-enters `delegate_start` -> `settle_delegate` and must report
+    //    `committed: "yes"` (never `"no"`).
+    fx.json(&repo, &["down"])?;
+    fx.json(&repo, &["up"])?;
+    let replay = fx.refused(
+        &repo,
+        &[
+            "delegate",
+            "--task",
+            "post-commit check",
+            "--harness",
+            "fail-acp",
+            "--key",
+            "post-commit-delegate-key",
+        ],
+    )?;
+    assert_eq!(replay["committed"], "yes", "post-commit replay: {replay}");
+
+    fx.json(&repo, &["down"])?;
+    Ok(())
+}
+
 fn mcp_initialize_instructions(
     fx: &Fixture,
     repo: &Path,
     args: &[&str],
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let mut child = fx
-        .command(repo, args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().ok_or("mcp stdin missing")?;
-    let stdout = child.stdout.take().ok_or("mcp stdout missing")?;
+    let mut child = ChildGuard::new(
+        fx.command(repo, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let mut stdin = child.as_mut()?.stdin.take().ok_or("mcp stdin missing")?;
+    let stdout = child.as_mut()?.stdout.take().ok_or("mcp stdout missing")?;
     let init_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -470,9 +735,7 @@ fn mcp_initialize_instructions(
     writeln!(stdin, "{init_req}")?;
     stdin.flush()?;
 
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let line = read_line_timeout(stdout, Duration::from_secs(15))?;
     drop(stdin);
     let out = child.wait_with_output()?;
     if !out.status.success() {
@@ -501,7 +764,6 @@ fn mcp_as_no_role_omits_saved_role_preserving_identity_and_project_instructions(
         .ok_or("missing project.id")?
         .to_owned();
 
-    // Configure private project instructions outside the project repository.
     let instructions_file = fx.root.join("project-instructions.md");
     let project_note = "Always verify lock ordering before merge.";
     fs::write(&instructions_file, format!("{project_note}\n"))?;
@@ -531,7 +793,6 @@ fn mcp_as_no_role_omits_saved_role_preserving_identity_and_project_instructions(
         ],
     )?;
 
-    // `--no-role` without `--as` must refuse as invalid usage.
     let (ok, stdout, stderr) = fx.run(&repo, &["mcp", "--stdio", "--no-role"])?;
     assert!(!ok, "expected --no-role without --as to fail: {stdout}");
     let combined = format!("{stdout}{stderr}");
@@ -542,7 +803,6 @@ fn mcp_as_no_role_omits_saved_role_preserving_identity_and_project_instructions(
 
     fx.json(&repo, &["up"])?;
 
-    // Default `se mcp --stdio --as ext-reviewer` includes role, seat identity, and project instructions.
     let with_role =
         mcp_initialize_instructions(&fx, &repo, &["mcp", "--stdio", "--as", "ext-reviewer"])?;
     assert!(
@@ -558,7 +818,6 @@ fn mcp_as_no_role_omits_saved_role_preserving_identity_and_project_instructions(
         "default initialize must include project instructions: {with_role}"
     );
 
-    // With `--no-role`: omits saved role while preserving seat identity and project instructions.
     let without_role = mcp_initialize_instructions(
         &fx,
         &repo,

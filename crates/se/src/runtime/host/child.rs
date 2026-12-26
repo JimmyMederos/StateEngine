@@ -307,7 +307,6 @@ pub(super) fn configuration_changed() -> se_types::SeError {
             next_step: "Run the command again; the host then starts from the saved configuration".into(),
         },
     ))
-    .with_committed(se_types::ErrorCommitted::No)
 }
 /// Loads and validates the selected configuration and resolves the blocking
 /// job budget before any native identity or runtime work begins.

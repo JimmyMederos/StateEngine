@@ -19,12 +19,7 @@ pub(super) fn observe<R: ReadStore>(
         "already-down native exclusion",
         "Restore the protected runtime lock before retrying se down.",
     )?;
-    lock.try_lock().map_err(|error| {
-        scope::unreadable(
-            "already-down native exclusion",
-            &format!("The runtime or a direct writer still holds this home: {error}. Run se status for this home and retry se down after the current owner completes; the missing endpoint does not prove exit."),
-        )
-    })?;
+    acquire_exclusion(&lock, files, &bound)?;
     // The exclusive native lease prevents publication or a custody commit
     // between the fresh endpoint, complete inventory and process readbacks.
     match execute::endpoint(files)? {
@@ -77,4 +72,51 @@ pub(super) fn observe<R: ReadStore>(
         },
     }
     .into()))
+}
+
+fn acquire_exclusion(lock: &std::fs::File, files: &Files, bound: &Deadline) -> Result<()> {
+    let wait = bound.remaining()?.min(se_host::DEFAULT_ROUTE_WAIT);
+    let deadline = std::time::Instant::now() + wait;
+    let mut pause = std::time::Duration::from_millis(2);
+    let endpoint = files.0.root().join("endpoint.json");
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let absent = matches!(
+                    std::fs::symlink_metadata(&endpoint),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+                if !absent {
+                    if !matches!(execute::endpoint(files)?, Read::Absent { .. }) {
+                        return Err(scope::unreadable(
+                            "already-down endpoint readback",
+                            "The protected endpoint changed while acquiring exclusion. Run se status for this home and retry se down; its endpoint was preserved.",
+                        ));
+                    }
+                    return Err(scope::unreadable(
+                        "already-down native exclusion",
+                        "The runtime or a direct writer still holds this home. Run se status for this home and retry se down after the current owner completes; the missing endpoint does not prove exit.",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(scope::unreadable(
+                        "already-down native exclusion",
+                        "The runtime or a direct writer still holds this home: would block. Run se status for this home and retry se down after the current owner completes; the missing endpoint does not prove exit.",
+                    ));
+                }
+                std::thread::sleep(remaining.min(pause));
+                pause = (pause * 2).min(std::time::Duration::from_millis(20));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(scope::unreadable(
+                    "already-down native exclusion",
+                    &format!(
+                        "The runtime or a direct writer still holds this home: {error}. Run se status for this home and retry se down after the current owner completes; the missing endpoint does not prove exit."
+                    ),
+                ));
+            }
+        }
+    }
 }

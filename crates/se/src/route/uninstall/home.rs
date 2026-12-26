@@ -370,7 +370,7 @@ fn retire(cx: &Bootstrap, effects: &mut Vec<FileEffect>, confirmed: bool) -> Res
         ));
     };
     let files = route::files::Files::open(&cx.home).map_err(|e| store_error(&e))?;
-    let _lease = route::files::setup_lock(&files)
+    let _lease = route::files::setup_lock_waiting(&files, std::time::Duration::ZERO)
         .map_err(|e| store_error(&e))?
         .ok_or_else(|| {
             scope::unreadable(
