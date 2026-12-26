@@ -69,18 +69,6 @@ struct_excessive_bools = "warn"
 [profile.release]
 panic = "unwind"
 
-[profile.release.package.se-atlas]
-opt-level = 3
-
-[profile.release.package.regex-automata]
-opt-level = 3
-
-[profile.release.package.memchr]
-opt-level = 3
-
-[profile.release.package.blake3]
-opt-level = 3
-
 # Native IPC refuses to hash a peer executable over 512 MiB; full debug info
 # makes a development `se` about 625 MiB and fails launch tests on size alone.
 # Keep line tables and drop the rest, as CI does, so a failed assertion still
@@ -100,7 +88,6 @@ opt-level = 3
 [profile.distribution]
 inherits = "release"
 opt-level = "s"
-strip = "symbols"
 lto = "fat"
 codegen-units = 1
 

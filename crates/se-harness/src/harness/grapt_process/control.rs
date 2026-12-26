@@ -297,13 +297,10 @@ impl Control {
             .ok_or_else(|| unreadable("Grapt credential", "invalid retained fields"))?;
         let operation = format!("{} {}", request.method, url.path());
         let failure = |reason: &str| {
+            let detail = format!("{operation}: error sending request: {reason}");
             unreadable(
                 "Grapt authenticated control",
-                private_reason(
-                    format!("{operation}: error sending request: {reason}"),
-                    secret,
-                    body,
-                ),
+                private_reason(detail, secret, body),
             )
         };
         deadline.remaining()?;
@@ -316,12 +313,15 @@ impl Control {
         let limit = response_limit(status);
         let mut bytes = Vec::new();
         let mut incoming = response.into_body();
-        let read_error = || unreadable("Grapt control read", "error decoding response body");
+        let read_error = |error: &dyn std::error::Error| {
+            let detail = format!("error decoding response body: {}", transport_reason(error));
+            unreadable("Grapt control read", private_reason(detail, secret, body))
+        };
         while let Some(frame) = timeout_at(until, incoming.frame())
             .await
-            .map_err(|_| read_error())?
+            .map_err(|error| read_error(&error))?
         {
-            let frame = frame.map_err(|_| read_error())?;
+            let frame = frame.map_err(|error| read_error(&error))?;
             let Ok(chunk) = frame.into_data() else {
                 continue;
             };
