@@ -748,12 +748,12 @@ mod tests {
     #[test]
     fn a_logged_request_with_a_screenshot_never_stops_the_capture()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // In the order Claude writes the fields, which decides what is cut.
         let line = |kind: &str, image: usize| {
-            let image = serde_json::json!({"type":"image", "source":{"type":"base64",
-                "media_type":"image/png", "data":"A".repeat(image)}});
-            let record = serde_json::json!({"type":kind, "sessionId":"shot-unit", "uuid":"u-1",
-                "message":{"role":"user", "content":[image, {"type":"text", "text":"look"}]}});
-            format!("{record}\n")
+            let image = "A".repeat(image);
+            format!(
+                r#"{{"type":"{kind}","sessionId":"shot-unit","message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{image}"}}}},{{"type":"text","text":"look"}}]}}}}"#
+            ) + "\n"
         };
         for (kind, image) in [
             ("api-request-blob", 96 * 1024),
