@@ -23,6 +23,8 @@ pub fn initialize() -> Value {
     }, "capabilities": {"experimentalApi":true}})
 }
 
+const USER_APPROVALS_REVIEWER: &str = "user";
+
 fn approval(policy: &ResolvedProfile) -> &'static str {
     match policy.approval {
         Approval::Never => "never",
@@ -190,6 +192,7 @@ pub fn thread(launch: &CodexLaunch<'_>) -> Result<(&'static str, Value)> {
     let mut params = json!({
         "cwd": cwd,
         "approvalPolicy":approval(launch.resolved),
+        "approvalsReviewer": USER_APPROVALS_REVIEWER,
         "sandbox":mode(launch.resolved), "config":config,
         // Resumption otherwise restores the prior launch's scratch directory
         // as an implicit writable root, even when config overrides are supplied.
@@ -239,16 +242,14 @@ fn thread_developer_instructions(launch: &CodexLaunch<'_>) -> Option<String> {
         .then_some(
             "Sandbox note: Codex keeps .git read-only in this mode, so git add and git commit will fail with permission denied. Leave your edits in the workspace for the owner to commit, and never clone the repo elsewhere or report a commit SHA you did not create.",
         );
-    let mut sections = Vec::with_capacity(3);
-    if let Some(section) = se_mcp::prompt::agent_role_section(role) {
-        sections.push(section);
-    }
-    if let Some(section) = se_mcp::prompt::project_instructions_section(project) {
-        sections.push(section);
-    }
-    if let Some(note) = git_readonly {
-        sections.push(note.to_owned());
-    }
+    let sections: Vec<_> = [
+        se_mcp::prompt::agent_role_section(role),
+        se_mcp::prompt::project_instructions_section(project),
+        git_readonly.map(str::to_owned),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 pub fn developer_instructions(effective: Option<&Value>, params: &mut Value) -> Result<()> {
@@ -295,8 +296,12 @@ pub fn verify_thread(
     let mut wanted = vec![
         ("approvalPolicy", json!(approval(launch.resolved))),
         ("sandbox", expected),
-        ("cwd", json!(path(&launch.request.cwd.to_local()?)?)),
+        ("cwd", json!(path(&cwd)?)),
     ];
+    // Codex app-server v2 echoes `approvalsReviewer` at the top level; older builds omit it.
+    if launch.resolved.approval != Approval::Never && result.get("approvalsReviewer").is_some() {
+        wanted.push(("approvalsReviewer", json!(USER_APPROVALS_REVIEWER)));
+    }
     let settings = &launch.request.profile.provider_settings;
     if let Some(provider) = &settings.model_provider {
         wanted.push(("modelProvider", json!(provider)));
@@ -310,8 +315,7 @@ pub fn verify_thread(
             let actual = result.get(field);
             (actual != Some(&wanted)).then(|| {
                 format!(
-                    "{field}: expected {}, provider echoed {}",
-                    wanted,
+                    "{field}: expected {wanted}, provider echoed {}",
                     actual.map_or_else(|| "nothing".to_owned(), Value::to_string)
                 )
             })
@@ -433,8 +437,7 @@ pub fn invocation_naming(
     // Values are TOML-compatible scalar/array literals. No string interpolation
     // into shell commands and no per-launch replacement config home.
     for (key, value) in settings {
-        arguments.push("-c".into());
-        arguments.push(format!("{key}={value}").into());
+        arguments.extend(["-c".into(), format!("{key}={value}").into()]);
     }
     arguments.extend([
         "app-server".into(),
@@ -483,12 +486,10 @@ pub fn scoped_control_socket(
     use sha2::{Digest, Sha256};
     const LIMIT: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
     let mut hasher = Sha256::new();
-    let home_bytes = state_home.as_os_str().as_encoded_bytes();
-    let login_bytes = codex_home.as_os_str().as_encoded_bytes();
-    hasher.update((home_bytes.len() as u64).to_le_bytes());
-    hasher.update(home_bytes);
-    hasher.update((login_bytes.len() as u64).to_le_bytes());
-    hasher.update(login_bytes);
+    for bytes in [state_home, codex_home].map(|p| p.as_os_str().as_encoded_bytes()) {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
     let key = se_types::hex_lower(&hasher.finalize());
     let short = &key[..16];
     let preferred = state_home.join("cs").join(short).join("s");
