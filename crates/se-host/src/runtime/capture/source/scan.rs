@@ -742,4 +742,35 @@ mod tests {
             "escaped duplicate key in source object must disable media elision"
         );
     }
+
+    /// Claude also logs the request a screenshot went out with. That line is
+    /// no user record, and refusing it stops the capture for good.
+    #[test]
+    fn a_logged_request_with_a_screenshot_never_stops_the_capture()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let line = |kind: &str, image: usize| {
+            let image = serde_json::json!({"type":"image", "source":{"type":"base64",
+                "media_type":"image/png", "data":"A".repeat(image)}});
+            let record = serde_json::json!({"type":kind, "sessionId":"shot-unit", "uuid":"u-1",
+                "message":{"role":"user", "content":[image, {"type":"text", "text":"look"}]}});
+            format!("{record}\n")
+        };
+        for (kind, image) in [
+            ("api-request-blob", 96 * 1024),
+            ("a-later-kind", 96 * 1024),
+            ("user", 96 * 1024),
+            ("api-request-blob", LINE + 1),
+        ] {
+            let mut buf = LineBuffer::default();
+            let mut done = false;
+            for byte in line(kind, image).bytes() {
+                done = buf.push(byte, "test")?;
+            }
+            assert!(done, "{kind}");
+            let kept: serde_json::Value = serde_json::from_slice(buf.bytes())?;
+            assert_eq!(kept["type"], kind);
+            assert_eq!(kept["message"]["content"][1]["text"], "look");
+        }
+        Ok(())
+    }
 }

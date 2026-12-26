@@ -13,6 +13,8 @@ const MEDIA_DATA_KEEP: usize = 64 * 1024;
 /// `"data"` appears before `"type": "base64"`.
 const MEDIA_UNCONFIRMED_START: usize = LINE - 256 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
+/// The kind of a logged request. It repeats the images of its message.
+const REQUEST: &str = "api-request-blob";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum KeyTag {
@@ -39,6 +41,8 @@ enum PendingKey {
 enum TypeTag {
     None,
     User,
+    /// The request a message went out with, which Claude logs beside it.
+    Request,
     ToolResult,
     Media,
     Base64,
@@ -192,8 +196,11 @@ impl LineBuffer {
         if byte != b'\n' {
             return Ok(false);
         }
-        if self.invalid_elision
-            || (self.raw_len > LINE && !(self.stripped_media && has_claude_base64_media(&self.buf)))
+        // A line within the limit is taken whatever it is: refusing it would stop
+        // the capture for good, and only a long image can be missing from it.
+        if self.raw_len > LINE
+            && (self.invalid_elision
+                || !(self.stripped_media && has_claude_base64_media(&self.buf)))
         {
             return Err(SeError::too_large(label, LINE, self.raw_len));
         }
@@ -357,6 +364,7 @@ impl LineBuffer {
                 } else {
                     match self.str_buf.as_slice() {
                         b"user" => TypeTag::User,
+                        kind if kind == REQUEST.as_bytes() => TypeTag::Request,
                         b"tool_result" => TypeTag::ToolResult,
                         b"image" | b"document" => TypeTag::Media,
                         b"base64" => TypeTag::Base64,
@@ -630,7 +638,7 @@ impl LineBuffer {
                 (3, ElidedChild::Source) => closed.kind == TypeTag::Media,
                 (3, ElidedChild::MediaBlock) => closed.kind == TypeTag::ToolResult,
                 (1, _) => closed.key == KeyTag::Message && closed.kind != TypeTag::Tainted,
-                (0, _) => closed.kind == TypeTag::User,
+                (0, _) => matches!(closed.kind, TypeTag::User | TypeTag::Request),
                 _ => false,
             };
             if !valid {
@@ -665,7 +673,8 @@ fn has_claude_base64_media(buf: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(buf) else {
         return false;
     };
-    if value.get("type").and_then(serde_json::Value::as_str) != Some("user") {
+    let kind = value.get("type").and_then(serde_json::Value::as_str);
+    if !matches!(kind, Some("user" | REQUEST)) {
         return false;
     }
     let Some(blocks) = value
