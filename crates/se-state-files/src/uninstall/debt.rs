@@ -110,9 +110,10 @@ impl UninstallHelperCleanup {
             // SAFETY: the successful OpenProcess above transferred unique ownership to `raw`.
             let process = unsafe { native::handle(raw, "pin pending helper process") }?;
             // SAFETY: `process` is a retained query-capable process handle pinned above.
-            let start =
-                unsafe { se_native_ipc::windows_process::process_start(process.as_raw_handle()) }
-                    .map_err(|e| error(e.operation, e.source))?;
+            let start = unsafe {
+                se_native_path::windows::process::creation_filetime(process.as_raw_handle())
+            }
+            .map_err(|e| error("read native process start", e))?;
             if start == self.creation_filetime && !native::exited(&process)? {
                 return Ok(HelperCleanupOutcome::StillRunning);
             }

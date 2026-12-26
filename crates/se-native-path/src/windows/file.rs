@@ -45,6 +45,25 @@ pub fn file_id(file: &File) -> io::Result<FileId> {
     })
 }
 
+/// The attributes of a retained object and, for a reparse point, its tag.
+pub fn attribute_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+    // SAFETY: native POD is initialized before its exact sized query.
+    let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { zeroed() };
+    // SAFETY: retained file and aligned writable output of the documented size.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut tag).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(tag)
+}
+
 /// Create an independent handle to a retained file object without pathname lookup.
 pub fn reopen(file: &File, access: u32, share: u32, flags: u32) -> io::Result<File> {
     // SAFETY: the retained file supplies a live handle; only the successful

@@ -13,13 +13,13 @@ fn pair() -> IpcNativeResult<(NativePipeStream, OwnedHandle)> {
     let name = std::ffi::OsString::from(format!(r"\\.\pipe\se-eof-review-{suffix}"));
     let reservation = NativePipeReservation::create(&name)?;
     Ok((
-        NativePipeStream {
-            handle: reservation._server,
-            bound: IpcIoBound {
+        NativePipeStream::new(
+            reservation._server,
+            IpcIoBound {
                 deadline: Instant::now() + Duration::from_secs(10),
                 cancelled: Arc::new(AtomicBool::new(false)),
             },
-        },
+        )?,
         reservation._client,
     ))
 }

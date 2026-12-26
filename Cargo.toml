@@ -15,7 +15,6 @@ members = [
     "crates/se-state-files",
     "crates/se-native-path",
     "crates/se-custody",
-    "crates/se-uninstall",
     "crates/se-grapt-service",
     "crates/se-local-socket",
     "crates/se-windows-ipc-client",

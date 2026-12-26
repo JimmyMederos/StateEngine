@@ -11,20 +11,10 @@ se-proc = { path = "../se-proc" }
 tokio = { workspace = true, features = ["net"] }
 
 [target.'cfg(windows)'.dependencies]
+se-native-path = { path = "../se-native-path" }
 tokio = { workspace = true, features = ["rt", "io-util"] }
 uds_windows = "1.2.1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
-[lints.rust]
-unsafe_code = "allow"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
-unreachable = "deny"
-ignore_without_reason = "deny"
-too_many_lines = "warn"
-cognitive_complexity = "warn"
-too_many_arguments = "warn"
-struct_excessive_bools = "warn"
+[lints]
+workspace = true

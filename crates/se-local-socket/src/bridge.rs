@@ -1,22 +1,29 @@
 //! A Windows AF_UNIX connection as a tokio stream.
-use std::{io, path::Path, sync::Arc, time::Duration};
+use se_proc::native_ipc::local_socket::{SocketTransfer, TransferCancel};
+use std::{
+    io::{self, Write},
+    path::Path,
+    sync::Arc,
+};
 
 /// tokio has no Windows AF_UNIX stream, so a connection is bridged to an
-/// in-process duplex by two worker threads over one nonblocking socket. They
-/// wait on readiness, never a socket timeout, so an idle connection stays
-/// valid. Dropping the bridge cancels both: each re-checks within one tick, and
-/// the dropped duplex ends any wait on the host side.
+/// in-process duplex by two worker threads over one socket. Each blocks on its
+/// own transfer without a timeout, so an idle connection stays valid and costs
+/// no wakes. Dropping the bridge cancels both transfers at once, and the
+/// dropped duplex ends any wait on the host side.
 pub struct Bridge {
     inner: tokio::io::DuplexStream,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
+    cancel: Arc<TransferCancel>,
 }
-
-const BRIDGE_TICK: Duration = Duration::from_millis(250);
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        self.cancel
-            .store(true, std::sync::atomic::Ordering::Release);
+        if let Err(error) = self.cancel.cancel() {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "local socket bridge: its workers were not cancelled: {error}"
+            );
+        }
         // Dropping inner wakes any worker waiting on the duplex.
     }
 }
@@ -74,78 +81,50 @@ impl tokio::io::AsyncWrite for Bridge {
 }
 
 pub(crate) async fn open(path: &Path) -> io::Result<Bridge> {
-    use std::os::windows::io::AsRawSocket;
-    use std::sync::atomic::{AtomicBool, Ordering};
     let path = path.to_owned();
     let stream = tokio::task::spawn_blocking(move || uds_windows::UnixStream::connect(path))
         .await
         .map_err(io::Error::other)??;
-    stream.set_nonblocking(true)?;
     let socket = Arc::new(stream);
-    let raw = socket.as_raw_socket();
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
     let (mut from_host, mut to_host) = tokio::io::split(theirs);
-    let cancel = Arc::new(AtomicBool::new(false));
-    // Wait for readiness one tick at a time; false once cancelled or failed.
-    let ready = move |stop: &AtomicBool, write: bool| loop {
-        if stop.load(Ordering::Acquire) {
-            return false;
-        }
-        match super::ready::socket_ready(raw, write, BRIDGE_TICK) {
-            Ok(true) => return true,
-            Ok(false) => {}
-            Err(_) => return false,
-        }
-    };
+    let cancel = Arc::new(TransferCancel::new()?);
+    let mut receiver = SocketTransfer::new(Arc::clone(&socket), Arc::clone(&cancel))?;
+    let mut sender = SocketTransfer::new(Arc::clone(&socket), Arc::clone(&cancel))?;
     let inbound = tokio::runtime::Handle::current();
     let outbound = inbound.clone();
-    let (reader, stop_in) = (Arc::clone(&socket), Arc::clone(&cancel));
     let first = std::thread::Builder::new()
         .name("se-codex-socket-in".into())
         .spawn(move || {
-            use std::io::Read;
             use tokio::io::AsyncWriteExt;
             let mut buffer = vec![0_u8; 64 * 1024];
-            while ready(&stop_in, false) {
-                match (&*reader).read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        if inbound
-                            .block_on(to_host.write_all(&buffer[..read]))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => break,
+            // End of stream, a socket failure and cancellation all end the pump.
+            while let Ok(Some(read @ 1..)) = receiver.receive(&mut buffer) {
+                if inbound
+                    .block_on(to_host.write_all(&buffer[..read]))
+                    .is_err()
+                {
+                    break;
                 }
             }
             let _ = inbound.block_on(to_host.shutdown());
         })?;
-    let (writer, stop_out) = (Arc::clone(&socket), Arc::clone(&cancel));
     let second = std::thread::Builder::new()
         .name("se-codex-socket-out".into())
         .spawn(move || {
-            use std::io::Write;
             use tokio::io::AsyncReadExt;
             let mut buffer = vec![0_u8; 64 * 1024];
             'pump: while let Ok(read @ 1..) = outbound.block_on(from_host.read(&mut buffer)) {
                 let mut sent = 0;
                 while sent < read {
-                    if !ready(&stop_out, true) {
-                        break 'pump;
-                    }
-                    match (&*writer).write(&buffer[sent..read]) {
-                        Ok(0) => break 'pump,
-                        Ok(written) => sent += written,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => break 'pump,
+                    match sender.send(&buffer[sent..read]) {
+                        Ok(Some(written @ 1..)) => sent += written,
+                        Ok(_) | Err(_) => break 'pump,
                     }
                 }
             }
             // Half-close: the server's last frames still reach the host.
-            let _ = writer.shutdown(std::net::Shutdown::Write);
+            let _ = socket.shutdown(std::net::Shutdown::Write);
         });
     Bridge {
         inner: ours,
@@ -175,7 +154,7 @@ fn failed_start_releases_a_full_duplex_on_current_thread() -> io::Result<()> {
                     })?;
                     let bridge = Bridge {
                         inner,
-                        cancel: Arc::default(),
+                        cancel: Arc::new(TransferCancel::new()?),
                     };
                     let result = bridge
                         .finish_start(first, Err(io::Error::other("worker start failed")))
@@ -191,6 +170,6 @@ fn failed_start_releases_a_full_duplex_on_current_thread() -> io::Result<()> {
         }
     })?;
     finished
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(std::time::Duration::from_secs(5))
         .map_err(io::Error::other)?
 }

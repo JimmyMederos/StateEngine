@@ -109,11 +109,7 @@ fn run(
         cancelled: Arc::new(AtomicBool::new(false)),
     };
     let bound = Deadline::from_options(&options)?;
-    se_proc::native_ipc::restore_image_cache(
-        &context.home,
-        endpoint.image_sha256,
-        &bound.native_bound(),
-    )?;
+    crate::ipc::restore_host_image(&context.home, &endpoint, &bound)?;
     let options = ClientOptions {
         timeout: end
             .checked_duration_since(Instant::now())

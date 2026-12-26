@@ -1,13 +1,13 @@
 //! A repair may remove grants, but must not manufacture owner or SYSTEM access.
 //! Require explicit unconditional full-control grants rather than inferring token
 //! groups, evaluating conditional ACEs, or discarding a deny during replacement.
-use super::{User, equal, security, sid};
+use super::{current_user, equal, security, sid};
 use crate::state_files::{Result, io_error, unsafe_path};
 use std::{fs::File, path::Path};
 use windows_sys::Win32::{Security::*, Storage::FileSystem::*};
 
 pub(super) fn require_existing_access(file: &File, path: &Path, directory: bool) -> Result<()> {
-    let user = User::current(path)?;
+    let user = current_user(path)?;
     let system = sid("S-1-5-18", path)?;
     let descriptor = security(file, path, true)?;
     let dacl = descriptor.dacl().ok_or_else(|| {

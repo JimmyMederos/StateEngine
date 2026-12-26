@@ -101,9 +101,23 @@ fn create(name: &OsStr) -> IpcNativeResult<OwnedHandle> {
 }
 pub struct NativePipeStream {
     handle: OwnedHandle,
+    /// Completion event of the one operation `&mut self` allows at a time. Each
+    /// operation is drained before its call returns, so the event is idle here.
+    event: OwnedHandle,
     bound: IpcIoBound,
 }
 impl NativePipeStream {
+    fn new(handle: OwnedHandle, bound: IpcIoBound) -> IpcNativeResult<Self> {
+        // SAFETY: null descriptor/name select a new noninherited unnamed manual-reset event.
+        let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        // SAFETY: the successful event creation above transferred unique ownership to `raw`.
+        let event = unsafe { owned(raw, "create IPC I/O event") }?;
+        Ok(Self {
+            handle,
+            event,
+            bound,
+        })
+    }
     pub fn connect(name: &OsStr, bound: IpcIoBound) -> IpcNativeResult<Self> {
         let name = wide(name)?;
         loop {
@@ -128,8 +142,7 @@ impl NativePipeStream {
                 // SAFETY: the successful CreateFileW above transferred unique ownership to `raw`.
                 let handle = unsafe { owned(raw, "open IPC pipe") }?;
                 security::verify(handle.as_raw_handle())?;
-                let stream = Self { handle, bound };
-                return Ok(stream);
+                return Self::new(handle, bound);
             }
             // SAFETY: reads the error of the immediately preceding native call on this thread.
             // SAFETY: reads this thread's immediately preceding native operation error.
@@ -171,14 +184,11 @@ impl NativePipeStream {
             return Ok(0);
         }
         self.bound.remaining()?;
-        // SAFETY: null descriptor/name select a new noninherited unnamed event.
-        let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-        // SAFETY: the successful event creation above transferred unique ownership to `raw`.
-        let event = unsafe { owned(raw, "create IPC I/O event") }.map_err(|e| e.source)?;
         // SAFETY: zero is the documented initial OVERLAPPED state; the event
         // and stack record stay alive until this exact operation is drained.
         let mut operation: OVERLAPPED = unsafe { zeroed() };
-        operation.hEvent = event.as_raw_handle();
+        // ReadFile and WriteFile reset this event before they start the operation.
+        operation.hEvent = self.event.as_raw_handle();
         let length = length.min(u32::MAX as usize) as u32;
         // SAFETY: pointers come from the live borrowed slice, the unique pipe
         // handle remains owned, and wait drains OVERLAPPED before any return.
@@ -513,10 +523,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(10),
             cancelled: Arc::new(AtomicBool::new(false)),
         };
-        let mut server = NativePipeStream {
-            handle: server_handle,
-            bound,
-        };
+        let mut server = NativePipeStream::new(server_handle, bound)?;
         let mut buffer = [0u8; 16];
         let reader = std::thread::spawn(move || server.read(&mut buffer));
         // Let the overlapped read become pending before the peer goes away;

@@ -1,7 +1,8 @@
 //! Protected native state files, file ownership/identity custody, and OS entropy.
 //!
 //! Extracted from `se-proc` so filesystem security and staging primitives live
-//! in a focused OS crate without process-supervision or IPC coupling.
+//! in a focused OS crate without process-supervision or IPC coupling. The
+//! Windows uninstall carrier lives beside the installation custody it consumes.
 
 #[cfg(unix)]
 pub mod advisory_lock;
@@ -11,6 +12,8 @@ mod file_identity;
 mod file_revision;
 pub mod native_error;
 pub mod state_files;
+#[cfg(windows)]
+pub mod uninstall;
 #[cfg(windows)]
 pub mod windows_attributes;
 
@@ -38,3 +41,10 @@ pub use state_files::{
     PermissionRepairPin, PermissionRepairWitness, PermissionSnapshot, ProtectedStateStaging,
     StateFileError, StateFileErrorCode, is_empty_unprotected_user_home,
 };
+
+// The shared native policy fixture names this crate as its other users do.
+#[cfg(all(test, windows))]
+extern crate self as se_state_files;
+#[cfg(all(test, windows))]
+#[path = "../../test-support/windows_policy_common.rs"]
+mod windows_policy_fixture;

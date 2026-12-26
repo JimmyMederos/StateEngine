@@ -5,7 +5,7 @@ use std::{
     mem::size_of,
     os::windows::{
         ffi::OsStringExt,
-        io::{AsRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr,
 };
@@ -18,12 +18,14 @@ pub(super) fn last(operation: &'static str) -> UninstallNativeError {
 /// `raw` must be null, `INVALID_HANDLE_VALUE`, or a newly created/opened handle
 /// whose sole ownership is transferred to this call.
 pub(super) unsafe fn handle(raw: HANDLE, operation: &'static str) -> Result<OwnedHandle> {
-    // SAFETY: this function's safety contract guarantees `raw`'s precondition.
-    unsafe { se_native_ipc::windows_process::handle(raw, operation) }
-        .map_err(|e| error(e.operation, e.source))
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(last(operation));
+    }
+    // SAFETY: the caller transfers sole ownership of this successful native handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 pub(super) fn wide(path: &Path) -> Result<Vec<u16>> {
-    se_state_files::state_files::windows::wide(path).map_err(custody)
+    crate::state_files::windows::wide(path).map_err(custody)
 }
 pub(super) fn open_image(path: &Path, delete: bool) -> Result<File> {
     let file = se_native_path::windows::file::open_image_file(&wide(path)?, delete)

@@ -1,8 +1,8 @@
 //! Safe process runtime, orchestration, validation, and policy facade.
 //!
 //! All low-level OS/FFI `unsafe` primitives live in `se-native-proc`,
-//! `se-state-files`, `se-native-ipc`, `se-source-watch`, and `se-uninstall`;
-//! this crate enforces `unsafe_code = "forbid"` via workspace lints.
+//! `se-state-files`, `se-native-ipc`, and `se-source-watch`; this crate enforces
+//! `unsafe_code = "forbid"` via workspace lints.
 
 // Shared native fixture helpers use the same crate path in unit and integration tests.
 #[cfg(test)]
@@ -33,7 +33,7 @@ pub use reboot_proof::{
 };
 pub use se_native_ipc as native_ipc;
 #[cfg(windows)]
-pub use se_uninstall::{
+pub use se_state_files::uninstall::{
     HelperCleanupOutcome, NativeUninstallCarrier, UNINSTALL_CARRIER_ENTRY, UninstallHelperCleanup,
     UninstallNativeError, uninstall_carrier_entry,
 };

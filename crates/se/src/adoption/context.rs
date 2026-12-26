@@ -61,12 +61,8 @@ pub(crate) fn lookup(
         cancelled: Arc::new(AtomicBool::new(false)),
     };
     let bound = se_host::client::lease::Deadline::from_options(&options)?;
-    se_proc::native_ipc::restore_image_cache(
-        &cx.home,
-        endpoint.image_sha256,
-        &bound.native_bound(),
-    )
-    .map_err(|e| se_core::scope::unreadable("native hook image cache", &e.to_string()))?;
+    crate::ipc::restore_host_image(&cx.home, &endpoint, &bound)
+        .map_err(|e| se_core::scope::unreadable("native hook image cache", &e.to_string()))?;
     let output = crate::ipc::exchange_output(
         &endpoint,
         route::execute::credential(cx, &files)?,
