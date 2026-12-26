@@ -432,27 +432,9 @@ impl LaunchCoordinator {
             return self.find_lifecycle_job(project, agent, &expected.lifecycle);
         }
         if let Some(expected_session) = &target.expected_session_id {
-            return self.find_session_job(project, agent, expected_session);
+            return self.find_matching_job(project, agent, |job| &job.session == expected_session);
         }
         self.find_job(project, agent)
-    }
-    fn find_session_job(
-        &self,
-        project: &se_types::ProjectId,
-        agent: &se_types::AgentId,
-        session: &se_types::SessionId,
-    ) -> Result<Option<Arc<Job>>> {
-        let jobs = self
-            .jobs
-            .0
-            .lock()
-            .map_err(|_| error("process supervisors", "poisoned retained registry"))?;
-        Ok(jobs
-            .values()
-            .find(|job| {
-                &job.target.0 == project && &job.target.1 == agent && &job.session == session
-            })
-            .cloned())
     }
     pub(super) fn find_lifecycle_job(
         &self,
@@ -460,6 +442,15 @@ impl LaunchCoordinator {
         agent: &se_types::AgentId,
         lifecycle: &se_types::LifecycleId,
     ) -> Result<Option<Arc<Job>>> {
+        self.find_matching_job(project, agent, |job| &job.lifecycle == lifecycle)
+    }
+
+    fn find_matching_job(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+        matches: impl Fn(&Job) -> bool,
+    ) -> Result<Option<Arc<Job>>> {
         let jobs = self
             .jobs
             .0
@@ -467,11 +458,10 @@ impl LaunchCoordinator {
             .map_err(|_| error("process supervisors", "poisoned retained registry"))?;
         Ok(jobs
             .values()
-            .find(|job| {
-                &job.target.0 == project && &job.target.1 == agent && &job.lifecycle == lifecycle
-            })
+            .find(|job| &job.target.0 == project && &job.target.1 == agent && matches(job))
             .cloned())
     }
+
     pub(super) fn find_job(
         &self,
         project: &se_types::ProjectId,
@@ -484,10 +474,7 @@ impl LaunchCoordinator {
         Ok(jobs
             .values()
             .filter(|job| &job.target.0 == project && &job.target.1 == agent)
-            .max_by(|a, b| {
-                (!a.settled.load(Ordering::Acquire), a.lifecycle.as_str())
-                    .cmp(&(!b.settled.load(Ordering::Acquire), b.lifecycle.as_str()))
-            })
+            .max_by(|a, b| a.lifecycle.as_str().cmp(b.lifecycle.as_str()))
             .cloned())
     }
 }

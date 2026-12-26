@@ -131,6 +131,42 @@ fn record_unfinished_launch(home: &Path) -> Fallible<PathBuf> {
     Ok(path)
 }
 
+#[test]
+fn down_reopens_owner_admission_after_launch_publication() -> Check {
+    let owner = Owner::new("down-in-launch")?;
+    owner.json(&["up"])?;
+    let record = record_unfinished_launch(&owner.home)?;
+    std::thread::scope(|threads| -> Check {
+        let release = threads.spawn(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            fs::remove_file(record)
+        });
+        let stopped = owner.json(&["down"]);
+        release.join().map_err(|_| "launch publisher panicked")??;
+        stopped?;
+        assert!(!owner.home.join("endpoint.json").try_exists()?);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_launch_during_endpoint_retirement_does_not_queue_a_replacement_host() -> Check {
+    let owner = Owner::new("launch-during-down")?;
+    owner.add_harnesses(&["asks"])?;
+    owner.add_agent("worker", "asks")?;
+    owner.json(&["up"])?;
+    owner.json(&["down"])?;
+    let stopping = fs::File::open(owner.home.join("runtime-start.lock"))?;
+    stopping.try_lock()?;
+    let refusal = owner.refused(&["launch", "worker", "--detach", "--task", "begin"])?;
+    assert_eq!(refusal["code"], "state-conflict", "{refusal}");
+    assert!(!owner.home.join("endpoint.json").try_exists()?);
+    drop(stopping);
+    owner.launch("worker")?;
+    owner.json(&["down"])?;
+    Ok(())
+}
+
 /// What the running host says to a stop asked for only while it is idle.
 fn refused_stop(home: &Path) -> Fallible<se_types::ErrorEnvelope> {
     let endpoint = decode_endpoint(&fs::read(home.join("endpoint.json"))?)?;

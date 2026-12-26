@@ -17,9 +17,24 @@ use std::{
 #[ignore = "owned copied-image server, run only by the upgrade consumer"]
 fn ipc_upgrade_server_fixture() -> Check {
     let root = std::env::var_os("SE_IPC_UPGRADE_JUDGE_HOME").ok_or("fixture admission absent")?;
+    let record_path = std::path::Path::new(&root).join("endpoint");
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("SE_IPC_CRASH_FIXTURE").is_some() {
+        let mut record = Home::new()?.record()?;
+        let path = record_path.with_extension("sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        record.address = IpcEndpoint::UnixSocket(se_types::NativePath::from_local(path)?);
+        fs::write(
+            record_path.with_extension("pending"),
+            endpoint::encode_endpoint(&record)?.as_bytes(),
+        )?;
+        fs::rename(record_path.with_extension("pending"), &record_path)?;
+        let (mut socket, _) = listener.accept()?;
+        std::io::Read::read_exact(&mut socket, &mut [0])?;
+        return Ok(());
+    }
     let home = Home::new()?;
     let (rt, mut server, record) = listener(&home)?;
-    let record_path = std::path::Path::new(&root).join("endpoint");
     fs::write(
         record_path.with_extension("pending"),
         endpoint::encode_endpoint(&record)?.as_bytes(),
@@ -53,16 +68,21 @@ fn ipc_upgrade_server_fixture() -> Check {
     outcome
 }
 
-#[test]
-fn stop_keeps_exact_process_proof_across_real_executable_replacement() -> Check {
-    let home = Home::new()?;
+fn copied_server(
+    home: &Home,
+    crash: bool,
+) -> Result<(std::process::Child, EndpointRecord, std::path::PathBuf), Box<dyn std::error::Error>> {
     let image = home.0.join(if cfg!(windows) {
         "installed-host.exe"
     } else {
         "installed-host"
     });
     fs::copy(std::env::current_exe()?, &image)?;
-    let child = Command::new(&image)
+    let mut command = Command::new(&image);
+    if crash {
+        command.env("SE_IPC_CRASH_FIXTURE", "1");
+    }
+    let child = command
         .args([
             "--exact",
             "ipc_upgrade_server_fixture",
@@ -92,6 +112,57 @@ fn stop_keeps_exact_process_proof_across_real_executable_replacement() -> Check 
     }
     let record = endpoint::decode_endpoint(&fs::read(&path)?)?;
     assert_eq!(record.epoch.owner.fields().pid.get(), child.id());
+    Ok((child, record, image))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unreaped_server_is_unavailable_even_when_stop_can_still_match_its_birth() -> Check {
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let home = Home::new()?;
+    let (mut child, record, _) = copied_server(&home, true)?;
+    let IpcEndpoint::UnixSocket(path) = &record.address else {
+        return Err("expected a Unix socket".into());
+    };
+    let socket = UnixStream::connect(path.to_local()?)?;
+    let owner = &record.epoch.owner;
+    let limit = bound(Duration::from_secs(5));
+    child.kill()?;
+    // Keep the child unreaped until both proofs have inspected the same PID.
+    let proof = (|| -> Check {
+        loop {
+            limit.remaining()?;
+            if matches!(
+                se_proc::read_process_until(
+                    owner.fields().machine.clone(),
+                    se_proc::ProcessId(child.id()),
+                    limit.deadline
+                )
+                .map_err(|e| format!("{e:?}"))?,
+                se_proc::ProcessRead::ExitedRecord { .. }
+            ) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        se_proc::native_ipc::verify_ipc_stop_server(socket.as_fd(), owner, &limit)?;
+        let error = NativeIpcPlatform
+            .verify_server_bounded(socket.as_fd(), &record, &limit)
+            .err()
+            .ok_or("an exited peer was admitted")?;
+        if error.code() != se_types::Code::IpcUnavailable {
+            return Err(format!("expected endpoint recovery, got {error}").into());
+        }
+        Ok(())
+    })();
+    child.wait()?;
+    proof
+}
+
+#[test]
+fn stop_keeps_exact_process_proof_across_real_executable_replacement() -> Check {
+    let home = Home::new()?;
+    let (child, record, image) = copied_server(&home, false)?;
     fs::rename(&image, image.with_extension("previous"))?;
     fs::write(
         &image,

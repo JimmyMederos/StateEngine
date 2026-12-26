@@ -22,14 +22,9 @@ impl HttpBackend<'_> {
             return Ok(false);
         }
         let context = self.router.context.clone();
-        let bound = self
-            .router
-            .execution
-            .blocking
-            .run_owned(self.deadline, move || {
-                context.mcp_bound_project(&capability)
-            })
-            .await?;
+        let read = move || context.mcp_bound_project(&capability);
+        let pool = &self.router.execution.blocking;
+        let bound = pool.run_owned(self.deadline, read).await?;
         Ok(!matches!(
             bound,
             Some((_, ProjectRow::CoordinationHome { .. }))
@@ -45,23 +40,28 @@ impl HttpBackend<'_> {
         // The verified first-use handshake lets launch finish preparing. A
         // provider's first tool request can arrive before activation commits;
         // hold that request within its original budget, without executing it.
+        let mut commits = self.router.execution.mail_waits.commits.subscribe();
         loop {
+            commits.borrow_and_update();
+            self.router.check_open()?;
             self.check_session(Arc::clone(&capability)).await?;
-            match self
+            let result = self
                 .router
                 .mcp_principal(Arc::clone(&capability), self.deadline)
-                .await
+                .await;
+            if !matches!(&result, Err(e) if matches!(e.body.detail(), se_types::Detail::SessionNotActive(_)))
             {
-                Err(error)
-                    if matches!(error.body.detail(), se_types::Detail::SessionNotActive(_)) =>
-                {
-                    // Each read is closed before yielding, and the next pass
-                    // revalidates both purposes, scope and activation state.
-                    tokio::time::sleep(self.deadline.remaining()?.min(Duration::from_millis(25)))
-                        .await;
-                }
-                result => return result,
+                return result;
             }
+            // Close each read before waiting. The next pass verifies both proofs again.
+            if let Ok(changed) =
+                tokio::time::timeout(self.deadline.remaining()?, commits.changed()).await
+            {
+                changed.map_err(|e| {
+                    se_core::scope::unreadable("activation commits", &e.to_string())
+                })?;
+            }
+            self.deadline.remaining()?;
         }
     }
 }
@@ -119,18 +119,17 @@ impl McpBackend for HttpBackend<'_> {
         if self.session_proof.is_some() || self.malformed_proof {
             self.active_principal(Arc::clone(&capability)).await?;
         }
-        if let se_core::ops::AnyOp::MessageWait(ref input) = operation {
-            let wait_deadline = crate::runtime::serve::long_poll_options(Duration::from_secs(
+        let wait;
+        let deadline = if let se_core::ops::AnyOp::MessageWait(ref input) = operation {
+            wait = crate::runtime::serve::long_poll_options(Duration::from_secs(
                 input.bounded_timeout_seconds().saturating_add(10),
             ))?;
-            return self
-                .router
-                .mcp_call(capability, operation, &wait_deadline)
-                .await
-                .map(|output| output.value);
-        }
+            &wait
+        } else {
+            self.deadline
+        };
         self.router
-            .mcp_call(capability, operation, self.deadline)
+            .mcp_call(capability, operation, deadline)
             .await
             .map(|output| output.value)
     }

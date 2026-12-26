@@ -242,7 +242,19 @@ fn dispatch_opened(
         None
     };
     let owner_mode = se_host::owner_mode_for(&op, Some(&cx.selections));
-    let mut caller = admit::observe_with_mode(cx, &mut phase, &files, owner_mode, None)?;
+    let mut caller = match admit::observe_with_mode(cx, &mut phase, &files, owner_mode, None) {
+        Ok(caller) => caller,
+        Err(error) if matches!(op, AnyOp::RuntimeDown(_)) => {
+            // Never wait on a pinned view of the launch. The next pass
+            // repeats the complete owner and process-tree checks.
+            phase.close().map_err(|e| store_error(&e))?;
+            if super::runtime_control::retry_launch(&error, observation_deadline) {
+                return Ok(ControlFlow::Continue(op));
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     let mut snapshot = phase
         .into_snapshot(se_core::admission::read_scope(&caller.admission))
         .map_err(|e| store_error(&e))?;

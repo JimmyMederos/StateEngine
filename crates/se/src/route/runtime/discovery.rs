@@ -3,27 +3,26 @@
 use super::*;
 
 pub(super) fn route(cx: &Bootstrap) -> Result<se_host::EndpointRoute> {
-    route_within(cx, se_host::DEFAULT_ROUTE_WAIT)
+    let expected = crate::route::autostart::endpoint_expected(&cx.home)?;
+    se_host::route_endpoint(&cx.home, expected.as_ref())
 }
 
-pub(super) fn route_within(
-    cx: &Bootstrap,
-    wait: std::time::Duration,
-) -> Result<se_host::EndpointRoute> {
-    #[cfg(unix)]
-    let expected = se_host::IpcEndpoint::UnixSocket(se_types::NativePath::from_local(
-        crate::config::unix_socket_paths()?
-            .expected_path(&cx.home)
-            .map_err(|error| {
-                scope::unreadable("expected runtime socket address", &error.to_string())
-                    .with_cause(error)
-            })?,
-    )?);
-    #[cfg(unix)]
-    let expected = Some(&expected);
-    #[cfg(windows)]
-    let expected = None;
-    se_host::route_endpoint_within(&cx.home, expected, wait)
+/// A killed host can lose its socket just before it releases runtime.lock.
+/// Give it a short grace period. Only an exclusive lease authorizes recovery.
+pub(super) fn after_disconnect(cx: &Bootstrap, bound: &Deadline) -> Result<se_host::EndpointRoute> {
+    use std::time::{Duration, Instant};
+    let expected = crate::route::autostart::endpoint_expected(&cx.home)?;
+    let until = Instant::now() + Duration::from_millis(250);
+    let mut pause = se_types::Backoff::new(Duration::from_millis(2), Duration::from_millis(20));
+    loop {
+        let wait = bound.remaining()?.min(se_host::DEFAULT_ROUTE_WAIT);
+        let route = se_host::route_endpoint_within(&cx.home, expected.as_ref(), wait)?;
+        let grace = until.saturating_duration_since(Instant::now());
+        if !matches!(route, se_host::EndpointRoute::Live(_)) || grace.is_zero() {
+            return Ok(route);
+        }
+        std::thread::sleep(pause.failed().min(grace).min(bound.remaining()?));
+    }
 }
 
 pub(super) fn authenticate(

@@ -66,7 +66,6 @@ impl LaunchCoordinator {
         let jobs = self.jobs.0.lock().map_err(|_| poisoned())?;
         let mut live: Vec<_> = jobs
             .values()
-            .filter(|job| !job.settled.load(Ordering::Acquire))
             .map(|job| LiveWork::Agent {
                 project: job.target.0.clone(),
                 agent: job.target.1.clone(),
@@ -233,6 +232,7 @@ mod tests {
                         .0
                         .lock()
                         .map_err(|_| "poisoned")?
+                        .active
                         .is_empty()
                 );
                 assert_eq!(coordinator.live_work(true)?, std::slice::from_ref(live));

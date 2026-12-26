@@ -450,6 +450,7 @@ impl LaunchCoordinator {
             retry.at = None;
             retry.backoff.succeeded();
         }
+        job.progress.send_replace(());
         held
     }
 }

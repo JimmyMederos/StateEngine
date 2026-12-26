@@ -47,9 +47,33 @@ pub(super) struct LaunchHandoff {
 }
 
 #[derive(Default)]
-pub(super) struct Jobs(pub Mutex<BTreeMap<String, Arc<Job>>>);
+pub(super) struct Jobs(pub Mutex<Registry>);
+
+type Reply = Option<std::result::Result<LaunchResult, ErrorBody>>;
+
+#[derive(Default)]
+pub(super) struct Registry {
+    pub active: BTreeMap<String, Arc<Job>>,
+    replay: BTreeMap<String, ([u8; 32], watch::Receiver<Reply>)>,
+}
+
+impl Registry {
+    pub fn values(&self) -> impl Iterator<Item = &Arc<Job>> {
+        self.active.values()
+    }
+
+    pub fn retire(&mut self, job: &Job) {
+        // A recovered lifecycle has no local launch request to replay.
+        if self.active.remove(&job.key).is_some() && job.plan.is_some() {
+            self.replay
+                .insert(job.key.clone(), (job.intent, job.ready.subscribe()));
+        }
+    }
+}
+
 pub(super) struct Job {
-    pub(super) intent: [u8; 32],
+    key: String,
+    intent: [u8; 32],
     pub target: (se_types::ProjectId, se_types::AgentId),
     pub session: se_types::SessionId,
     pub lifecycle: se_types::LifecycleId,
@@ -62,8 +86,9 @@ pub(super) struct Job {
     pub plan: Option<Arc<LaunchPlan>>,
     pub takeover: Option<se_core::ops::agent_launch::TakeoverReport>,
     pub state: AsyncMutex<Work>,
-    pub ready: watch::Sender<Option<std::result::Result<LaunchResult, ErrorBody>>>,
+    pub ready: watch::Sender<Reply>,
     pub settled: AtomicBool,
+    pub progress: watch::Sender<()>,
     pub mail_pending: AtomicBool,
     pub mail_reoffer: AtomicBool,
     /// A Chief of Staff wake's re-offer: it runs only if, when the offer is
@@ -76,6 +101,42 @@ pub(super) struct Job {
     pub fault: Mutex<Option<String>>,
 }
 impl Job {
+    pub(super) fn new(
+        key: String,
+        work: Work,
+        intent: [u8; 32],
+        codex_login: Option<CodexBinding>,
+    ) -> Self {
+        Self {
+            key,
+            intent,
+            recovered_exited: work.custody.reconciled(),
+            fault: Mutex::new(work.launch.recover_provider.then(|| {
+                format!(
+                    "Restoring {:?} provider control for agent {} ({}) in its original session {}",
+                    work.meta.provider, work.meta.agent.name, work.meta.agent.id, work.meta.session
+                )
+            })),
+            target: (work.meta.project.id.clone(), work.meta.agent.id.clone()),
+            session: work.meta.session.clone(),
+            lifecycle: work.meta.lifecycle.clone(),
+            provider: work.meta.provider,
+            codex_login: Mutex::new(codex_login),
+            plan: work.launch.plan.clone(),
+            takeover: work.launch.takeover.clone(),
+            wake: work.wake.clone(),
+            state: AsyncMutex::new(work),
+            ready: watch::channel(None).0,
+            settled: AtomicBool::new(false),
+            progress: watch::channel(()).0,
+            mail_pending: AtomicBool::new(true),
+            mail_reoffer: AtomicBool::new(false),
+            chief_reoffer: Mutex::new(None),
+            capture_pending: AtomicBool::new(false),
+            task: Mutex::new(None),
+        }
+    }
+
     /// Inspection and release do not interrupt startup. Leave time to return a
     /// named refusal instead of spending the caller's IPC clock on its lock.
     pub(super) async fn control_state(
@@ -113,14 +174,13 @@ impl Job {
             .map_err(|_| refused())
     }
 }
-struct AdmittedJob {
-    job: Arc<Job>,
-    created: bool,
+enum AdmittedJob {
+    New(Arc<Job>),
+    Running(Arc<Job>),
+    Replay(watch::Receiver<Reply>),
 }
 
-fn ready_reply(
-    ready: &watch::Receiver<Option<std::result::Result<LaunchResult, ErrorBody>>>,
-) -> Option<Result<LaunchReply>> {
+fn ready_reply(ready: &watch::Receiver<Reply>) -> Option<Result<LaunchReply>> {
     ready.borrow().clone().map(|result| {
         result
             .map(LaunchReply::from)
@@ -161,23 +221,20 @@ impl LaunchCoordinator {
                 "shutdown began before lifecycle reservation",
             ));
         }
-        if let Some(job) = jobs.get(&key) {
-            if job.intent != intent {
-                return Err(SeError::invalid(
-                    "launch request key",
-                    "the original arguments and target",
-                ));
-            }
-            return Ok(AdmittedJob {
-                job: job.clone(),
-                created: false,
-            });
+        let mismatch =
+            || SeError::invalid("launch request key", "the original arguments and target");
+        if let Some(job) = jobs.active.get(&key) {
+            return (job.intent == intent)
+                .then(|| AdmittedJob::Running(job.clone()))
+                .ok_or_else(mismatch);
+        }
+        if let Some((saved, reply)) = jobs.replay.get(&key) {
+            return (*saved == intent)
+                .then(|| AdmittedJob::Replay(reply.clone()))
+                .ok_or_else(mismatch);
         }
         let target = (plan.project.id.clone(), plan.agent.id.clone());
-        if jobs
-            .values()
-            .any(|job| job.target == target && !job.settled.load(Ordering::Acquire))
-        {
+        if jobs.values().any(|job| job.target == target) {
             return Err(SeError::invalid(
                 "launch target",
                 "stop or finish the existing launch before starting a different request",
@@ -188,53 +245,25 @@ impl LaunchCoordinator {
         let bound = (self.options.maximum_sessions as usize)
             .saturating_mul(4)
             .max(16);
-        if jobs.len() >= bound
-            && let Some(old) = jobs
-                .iter()
-                .find(|(_, j)| j.settled.load(Ordering::Acquire))
-                .map(|(k, _)| k.clone())
-        {
-            jobs.remove(&old);
+        if jobs.active.len() + jobs.replay.len() >= bound {
+            jobs.replay.pop_first();
         }
-        if jobs.len() >= bound {
+        if jobs.active.len() >= bound {
             return Err(SeError::invalid(
                 "launch capacity",
                 "resolve retained active/cleanup jobs before launching more agents",
             ));
         }
-        let lifecycle = plan.lifecycle.clone();
-        let plan = Arc::new(plan);
-        let mut work = Work::new(plan.clone(), admission);
-        work.launch.takeover = takeover.clone();
+        let mut work = Work::new(Arc::new(plan), admission);
+        work.launch.takeover = takeover;
         #[cfg(feature = "remote")]
         {
             work.remote_permit = permit;
         }
-        let wake = work.wake.clone();
-        let job = Arc::new(Job {
-            recovered_exited: false,
-            intent,
-            target,
-            session: work.meta.session.clone(),
-            lifecycle,
-            provider: work.meta.provider,
-            codex_login: Mutex::new(None),
-            plan: Some(plan),
-            takeover,
-            state: AsyncMutex::new(work),
-            ready: watch::channel(None).0,
-            settled: AtomicBool::new(false),
-            mail_pending: AtomicBool::new(true),
-            mail_reoffer: AtomicBool::new(false),
-            chief_reoffer: Mutex::new(None),
-            capture_pending: AtomicBool::new(false),
-            wake,
-            task: Mutex::new(None),
-            fault: Mutex::new(None),
-        });
-        jobs.insert(key, job.clone());
+        let job = Arc::new(Job::new(key.clone(), work, intent, None));
+        jobs.active.insert(key, job.clone());
         self.inc_activity();
-        Ok(AdmittedJob { job, created: true })
+        Ok(AdmittedJob::New(job))
     }
     fn spawn_launch_task(
         self: &Arc<Self>,
@@ -291,8 +320,9 @@ impl LaunchCoordinator {
                         }
                         let cleanup = Deadline::idle().and_then(|value| value.stage(std::time::Duration::from_secs(6)));
                         let result = match cleanup { Ok(cleanup) => coordinator.cleanup_failed(&mut state, &cleanup).await, Err(error) => Err(error) };
+                        let cleaned = result.is_ok();
                         let failure = match result {
-                            Ok(()) => { owned.settled.store(true, Ordering::Release); coordinator.dec_activity(); original.body }
+                            Ok(()) => original.body,
                             Err(cleanup) => {
                                 state.cleanup.failure = Some(cleanup.body.clone());
                                 if matches!(original.body.detail(), se_types::Detail::LaunchFailed(_)) {
@@ -307,7 +337,9 @@ impl LaunchCoordinator {
                             None => failure,
                         };
                         owned.ready.send_replace(Some(Err(failure)));
-                        if !owned.settled.load(Ordering::Acquire) {
+                        if cleaned {
+                            coordinator.settle(&owned);
+                        } else {
                             drop(state);
                             coordinator.monitor_protected(owned.clone()).await;
                         }
@@ -375,18 +407,27 @@ impl LaunchCoordinator {
             #[cfg(feature = "remote")]
             permit,
         )?;
-        if admitted.created {
-            self.spawn_launch_task(
-                &admitted.job,
-                retained_deadline,
-                launch_guard,
-                handoff.images,
-                handoff.qualified_command,
-            )?;
-        } else {
-            drop(launch_guard);
-        }
-        let job = &admitted.job;
+        let job = match admitted {
+            AdmittedJob::New(job) => {
+                self.spawn_launch_task(
+                    &job,
+                    retained_deadline,
+                    launch_guard,
+                    handoff.images,
+                    handoff.qualified_command,
+                )?;
+                job
+            }
+            AdmittedJob::Running(job) => {
+                drop(launch_guard);
+                job
+            }
+            AdmittedJob::Replay(reply) => {
+                return ready_reply(&reply).ok_or_else(|| {
+                    unreadable("launch replay", "the settled request has no reply")
+                })?;
+            }
+        };
         let mut ready = job.ready.subscribe();
         loop {
             if let Some(reply) = ready_reply(&ready) {
