@@ -1,6 +1,6 @@
 //! Bounded retained jobs keyed by the admitted original request. A cancelled
 //! connection drops only its waiter; the job keeps process and commit custody.
-use super::launch::Work;
+use super::owned::{JobState, Locked, StateLock, Work};
 use super::*;
 use crate::client::lease::Deadline;
 use se_core::ops::{
@@ -48,8 +48,15 @@ pub(super) struct LaunchHandoff {
 
 #[derive(Default)]
 pub(super) struct Jobs(pub Mutex<BTreeMap<String, Arc<Job>>>);
+type Reply = Option<std::result::Result<LaunchResult, ErrorBody>>;
+
+struct PendingLaunch {
+    plan: Arc<LaunchPlan>,
+    takeover: Option<se_core::ops::agent_launch::TakeoverReport>,
+}
+
 pub(super) struct Job {
-    pub(super) intent: [u8; 32],
+    intent: [u8; 32],
     pub target: (se_types::ProjectId, se_types::AgentId),
     pub session: se_types::SessionId,
     pub lifecycle: se_types::LifecycleId,
@@ -59,11 +66,11 @@ pub(super) struct Job {
     pub codex_login: Mutex<Option<CodexBinding>>,
     pub recovered_exited: bool,
     /// Immutable metadata shared with Work; pending replies never wait on its lock.
-    pub plan: Option<Arc<LaunchPlan>>,
-    pub takeover: Option<se_core::ops::agent_launch::TakeoverReport>,
-    pub state: AsyncMutex<Work>,
-    pub ready: watch::Sender<Option<std::result::Result<LaunchResult, ErrorBody>>>,
+    pending: Mutex<Option<Box<PendingLaunch>>>,
+    pub state: Arc<AsyncMutex<JobState>>,
+    pub ready: watch::Sender<Reply>,
     pub settled: AtomicBool,
+    pub progress: watch::Sender<()>,
     pub mail_pending: AtomicBool,
     pub mail_reoffer: AtomicBool,
     /// A Chief of Staff wake's re-offer: it runs only if, when the offer is
@@ -76,15 +83,82 @@ pub(super) struct Job {
     pub fault: Mutex<Option<String>>,
 }
 impl Job {
+    pub(super) fn new(work: Work, intent: [u8; 32], codex_login: Option<CodexBinding>) -> Self {
+        Self {
+            intent,
+            recovered_exited: work.custody.reconciled(),
+            fault: Mutex::new(work.launch.recover_provider.then(|| {
+                format!(
+                    "Restoring {:?} provider control for agent {} ({}) in its original session {}",
+                    work.meta.provider, work.meta.agent.name, work.meta.agent.id, work.meta.session
+                )
+            })),
+            target: (work.meta.project.id.clone(), work.meta.agent.id.clone()),
+            session: work.meta.session.clone(),
+            lifecycle: work.meta.lifecycle.clone(),
+            provider: work.meta.provider,
+            codex_login: Mutex::new(codex_login),
+            pending: Mutex::new(work.launch.plan.as_ref().map(|plan| {
+                Box::new(PendingLaunch {
+                    plan: plan.clone(),
+                    takeover: work.launch.takeover.clone(),
+                })
+            })),
+            wake: work.wake.clone(),
+            state: Arc::new(AsyncMutex::new(JobState::Active(Box::new(work)))),
+            ready: watch::channel(None).0,
+            settled: AtomicBool::new(false),
+            progress: watch::channel(()).0,
+            mail_pending: AtomicBool::new(true),
+            mail_reoffer: AtomicBool::new(false),
+            chief_reoffer: Mutex::new(None),
+            capture_pending: AtomicBool::new(false),
+            task: Mutex::new(None),
+        }
+    }
+
+    pub fn profile(&self) -> Result<Option<String>> {
+        let pending = self
+            .pending
+            .lock()
+            .map_err(|_| error("launch profile", "poisoned slot"))?;
+        Ok(pending
+            .as_ref()
+            .map(|launch| launch.plan.resolved.name.clone()))
+    }
+    pub fn mark_settled(&self) -> bool {
+        if self.settled.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.progress.send_replace(());
+        true
+    }
+
+    pub async fn lock(&self) -> Locked<'_> {
+        Locked {
+            job: self,
+            state: self.state.clone().lock_owned().await,
+        }
+    }
+
+    fn evictable(&self) -> bool {
+        self.settled.load(Ordering::Acquire)
+            && self.task.lock().is_ok_and(|task| {
+                task.as_ref()
+                    .is_none_or(tokio::task::JoinHandle::is_finished)
+            })
+    }
+
     /// Inspection and release do not interrupt startup. Leave time to return a
     /// named refusal instead of spending the caller's IPC clock on its lock.
-    pub(super) async fn control_state(
-        &self,
-        deadline: &Deadline,
-    ) -> Result<tokio::sync::MutexGuard<'_, Work>> {
+    pub(super) async fn control_state(&self, deadline: &Deadline) -> Result<Locked<'_>> {
         deadline.remaining()?;
-        if let Ok(work) = self.state.try_lock() {
-            return Ok(work);
+        if let Ok(state) = self.state.clone().try_lock_owned() {
+            return Ok(Locked { job: self, state });
         }
         let refused = || {
             let pending = self.wake.awaiting_window.load(Ordering::Acquire);
@@ -108,19 +182,17 @@ impl Job {
             return Err(refused());
         }
         let bound = deadline.stage(Duration::from_secs(1))?;
-        timeout_at(Instant::from_std(bound.at()), self.state.lock())
+        timeout_at(Instant::from_std(bound.at()), self.lock())
             .await
             .map_err(|_| refused())
     }
 }
-struct AdmittedJob {
-    job: Arc<Job>,
-    created: bool,
+enum AdmittedJob {
+    New(Arc<Job>, StateLock),
+    Running(Arc<Job>),
 }
 
-fn ready_reply(
-    ready: &watch::Receiver<Option<std::result::Result<LaunchResult, ErrorBody>>>,
-) -> Option<Result<LaunchReply>> {
+fn ready_reply(ready: &watch::Receiver<Reply>) -> Option<Result<LaunchReply>> {
     ready.borrow().clone().map(|result| {
         result
             .map(LaunchReply::from)
@@ -161,17 +233,12 @@ impl LaunchCoordinator {
                 "shutdown began before lifecycle reservation",
             ));
         }
+        let mismatch =
+            || SeError::invalid("launch request key", "the original arguments and target");
         if let Some(job) = jobs.get(&key) {
-            if job.intent != intent {
-                return Err(SeError::invalid(
-                    "launch request key",
-                    "the original arguments and target",
-                ));
-            }
-            return Ok(AdmittedJob {
-                job: job.clone(),
-                created: false,
-            });
+            return (job.intent == intent)
+                .then(|| AdmittedJob::Running(job.clone()))
+                .ok_or_else(mismatch);
         }
         let target = (plan.project.id.clone(), plan.agent.id.clone());
         if jobs
@@ -191,7 +258,7 @@ impl LaunchCoordinator {
         if jobs.len() >= bound
             && let Some(old) = jobs
                 .iter()
-                .find(|(_, j)| j.settled.load(Ordering::Acquire))
+                .find(|(_, j)| j.evictable())
                 .map(|(k, _)| k.clone())
         {
             jobs.remove(&old);
@@ -202,43 +269,28 @@ impl LaunchCoordinator {
                 "resolve retained active/cleanup jobs before launching more agents",
             ));
         }
-        let lifecycle = plan.lifecycle.clone();
-        let plan = Arc::new(plan);
-        let mut work = Work::new(plan.clone(), admission);
-        work.launch.takeover = takeover.clone();
+        let mut work = Work::new(Arc::new(plan), admission);
+        work.launch.takeover = takeover;
         #[cfg(feature = "remote")]
         {
             work.remote_permit = permit;
         }
-        let wake = work.wake.clone();
-        let job = Arc::new(Job {
-            recovered_exited: false,
-            intent,
-            target,
-            session: work.meta.session.clone(),
-            lifecycle,
-            provider: work.meta.provider,
-            codex_login: Mutex::new(None),
-            plan: Some(plan),
-            takeover,
-            state: AsyncMutex::new(work),
-            ready: watch::channel(None).0,
-            settled: AtomicBool::new(false),
-            mail_pending: AtomicBool::new(true),
-            mail_reoffer: AtomicBool::new(false),
-            chief_reoffer: Mutex::new(None),
-            capture_pending: AtomicBool::new(false),
-            wake,
-            task: Mutex::new(None),
-            fault: Mutex::new(None),
-        });
+        let job = Arc::new(Job::new(work, intent, None));
+        // Own startup before publishing the slot. A concurrent stop can
+        // neither settle an unanswered launch nor race its first action.
+        let startup = job
+            .state
+            .clone()
+            .try_lock_owned()
+            .map_err(|e| error("new launch", e))?;
         jobs.insert(key, job.clone());
         self.inc_activity();
-        Ok(AdmittedJob { job, created: true })
+        Ok(AdmittedJob::New(job, startup))
     }
     fn spawn_launch_task(
         self: &Arc<Self>,
         job: &Arc<Job>,
+        startup: StateLock,
         retained_deadline: Deadline,
         launch_guard: tokio::sync::OwnedMutexGuard<()>,
         images: Option<crate::harness::grapt_process::ImagePair>,
@@ -246,15 +298,23 @@ impl LaunchCoordinator {
     ) -> Result<()> {
         let (coordinator, owned) = (self.clone(), job.clone());
         let sign_in = crate::launch_sign_in::current(); // `None` for a host restore.
+        let mut slot = job
+            .task
+            .lock()
+            .map_err(|_| error("launch task", "poisoned task slot"))?;
         let task = self.store.pool.handle().spawn(async move {
             let completed = crate::runtime::tasks::caught(async {
                 let deadline = retained_deadline;
-                let mut state = owned.state.lock().await;
+                let mut locked = Locked { job: &owned, state: startup };
+                let Some(state) = locked.active() else {
+                    owned.ready.send_replace(Some(Err(error("launch", "lifecycle already closed").body)));
+                    return;
+                };
                 let mut launch_guard = Some(launch_guard);
                 let start = crate::launch_sign_in::scope(
                     sign_in,
                     Box::pin(coordinator.start(
-                        &mut state,
+                        state,
                         &mut launch_guard,
                         images,
                         qualified_command,
@@ -270,17 +330,17 @@ impl LaunchCoordinator {
                 match started {
                     Ok(output) => {
                         owned.ready.send_replace(Some(Ok(output)));
-                        drop(state);
+                        drop(locked);
                         coordinator.monitor_protected(owned.clone()).await;
                     }
                     Err(original) => {
                         if let Some(timing) = &mut timing {
                             timing.freeze();
                         }
-                        match coordinator.retain_expired_window(&mut state).await {
+                        match coordinator.retain_expired_window(state).await {
                             Ok(true) => {
-                                owned.ready.send_replace(Some(Err(coordinator.expired_window_error(&state).body)));
-                                drop(state);
+                                owned.ready.send_replace(Some(Err(coordinator.expired_window_error(state).body)));
+                                drop(locked);
                                 coordinator.monitor_protected(owned.clone()).await;
                                 return;
                             }
@@ -290,9 +350,10 @@ impl LaunchCoordinator {
                             }
                         }
                         let cleanup = Deadline::idle().and_then(|value| value.stage(std::time::Duration::from_secs(6)));
-                        let result = match cleanup { Ok(cleanup) => coordinator.cleanup_failed(&mut state, &cleanup).await, Err(error) => Err(error) };
+                        let result = match cleanup { Ok(cleanup) => coordinator.cleanup_failed(state, &cleanup).await, Err(error) => Err(error) };
+                        let cleaned = result.is_ok();
                         let failure = match result {
-                            Ok(()) => { owned.settled.store(true, Ordering::Release); coordinator.dec_activity(); original.body }
+                            Ok(()) => original.body,
                             Err(cleanup) => {
                                 state.cleanup.failure = Some(cleanup.body.clone());
                                 if matches!(original.body.detail(), se_types::Detail::LaunchFailed(_)) {
@@ -307,8 +368,10 @@ impl LaunchCoordinator {
                             None => failure,
                         };
                         owned.ready.send_replace(Some(Err(failure)));
-                        if !owned.settled.load(Ordering::Acquire) {
-                            drop(state);
+                        if cleaned {
+                            coordinator.settle(&owned);
+                        } else {
+                            drop(locked);
                             coordinator.monitor_protected(owned.clone()).await;
                         }
                     }
@@ -320,10 +383,7 @@ impl LaunchCoordinator {
                 owned.ready.send_replace(Some(Err(failure.body)));
             }
         });
-        *job.task
-            .lock()
-            .map_err(|_| SeError::invalid("launch task", "unpoisoned retained task slot"))? =
-            Some(task);
+        *slot = Some(task);
         Ok(())
     }
     pub(super) async fn launch_prepared(
@@ -375,18 +435,34 @@ impl LaunchCoordinator {
             #[cfg(feature = "remote")]
             permit,
         )?;
-        if admitted.created {
-            self.spawn_launch_task(
-                &admitted.job,
-                retained_deadline,
-                launch_guard,
-                handoff.images,
-                handoff.qualified_command,
-            )?;
-        } else {
-            drop(launch_guard);
-        }
-        let job = &admitted.job;
+        let job = match admitted {
+            AdmittedJob::New(job, startup) => {
+                self.spawn_launch_task(
+                    &job,
+                    startup,
+                    retained_deadline,
+                    launch_guard,
+                    handoff.images,
+                    handoff.qualified_command,
+                )?;
+                job
+            }
+            AdmittedJob::Running(job) => {
+                drop(launch_guard);
+                job
+            }
+        };
+        self.wait_for_launch(&job, deadline, &waiter, attended)
+            .await
+    }
+
+    async fn wait_for_launch(
+        &self,
+        job: &Job,
+        deadline: &Deadline,
+        waiter: &Deadline,
+        attended: bool,
+    ) -> Result<LaunchReply> {
         let mut ready = job.ready.subscribe();
         loop {
             if let Some(reply) = ready_reply(&ready) {
@@ -406,17 +482,20 @@ impl LaunchCoordinator {
                     } else {
                         LaunchPendingState::Starting
                     };
-                    let plan = job.plan.as_deref().ok_or_else(|| {
-                        error(
-                            "launch pending metadata",
-                            "the original launch plan is unavailable; inspect the retained lifecycle",
-                        )
-                    })?;
+                    let pending = job
+                        .pending
+                        .lock()
+                        .map_err(|_| error("launch metadata", "poisoned slot"))?;
+                    let Some(launch) = pending.as_ref() else {
+                        return ready_reply(&ready).ok_or_else(|| {
+                            error("launch pending metadata", "missing launch reply")
+                        })?;
+                    };
                     return Ok(LaunchReply::Pending(Box::new(LaunchPending::new(
-                        plan,
+                        &launch.plan,
                         state,
                         &self.options.home,
-                        job.takeover.clone(),
+                        launch.takeover.clone(),
                     ))));
                 }
                 Err(_) => {
@@ -427,5 +506,249 @@ impl LaunchCoordinator {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::runtime::test_support::{
+        Check, bound, coordinator_options, prepared_host, present, release_host, request, revision,
+        session,
+    };
+    use live_work::tests::{planned, rooted_agent};
+    use se_core::ops::{
+        AgentShow, AnyOutput, agent_status,
+        agent_stop::StopTarget,
+        stop_plan::{ControlAgent, ExpectedLifecycle, StopPlan},
+    };
+    use se_store::{EventBody, InputText, WriterClient};
+
+    #[test]
+    fn settled_launch_drops_plan_but_replays_and_joins_the_monitor() -> Check {
+        let f = rooted_agent()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let c = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+            let admission = c.owner_project_admission(&f.project);
+            let (plan, _) = planned(&c, &admission, &f.a).await?;
+            let AdmittedJob::New(job, startup) = c.admit_job(
+                plan.clone(),
+                admission.clone(),
+                None,
+                #[cfg(feature = "remote")]
+                None,
+            )?
+            else {
+                return Err("expected a new job".into());
+            };
+            assert!(job.state.try_lock().is_err());
+            let original = SeError::invalid("fixture launch", "refused before reservation");
+            let reason = original.body.message();
+            let weak = Arc::downgrade(
+                startup
+                    .active()
+                    .ok_or("closed startup")?
+                    .launch
+                    .plan
+                    .as_ref()
+                    .ok_or("missing plan")?,
+            );
+            assert!(weak.upgrade().is_some());
+            let locked = Locked {
+                job: &job,
+                state: startup,
+            };
+            job.ready.send_replace(Some(Err(original.body)));
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let done = Arc::new(AtomicBool::new(false));
+            let finished = done.clone();
+            *job.task.lock().map_err(|_| "task slot poisoned")? = Some(tokio::spawn(async move {
+                if wait.await.is_ok() {
+                    finished.store(true, Ordering::Release);
+                }
+            }));
+            c.settle(&job);
+            drop(locked);
+            assert!(weak.upgrade().is_none());
+            assert!(!job.evictable());
+            let replay = c
+                .launch_prepared(
+                    plan,
+                    admission,
+                    &bound()?,
+                    LaunchHandoff {
+                        images: None,
+                        qualified_command: None,
+                        takeover: None,
+                    },
+                    #[cfg(feature = "remote")]
+                    None,
+                )
+                .await
+                .err()
+                .ok_or("lost original refusal")?;
+            assert_eq!(replay.body.message(), reason);
+            let deadline = bound()?;
+            let drain = c.shutdown(&deadline);
+            tokio::pin!(drain);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut drain)
+                    .await
+                    .is_err()
+            );
+            release.send(()).map_err(|_| "monitor disappeared")?;
+            assert!(drain.await?.complete);
+            assert!(done.load(Ordering::Acquire));
+            release_host(&f, host).await
+        })
+    }
+
+    fn recovered(plan: &LaunchPlan, admission: Admission) -> Work {
+        use se_proc::{
+            ContainmentGuarantee, EnumerationExtent, Population, RemainingScope, RootWitness,
+            ScopeExitBasis, ScopeIdentity, ScopeObservation, StopWitness, UncontainedReason,
+        };
+        let mut work = Work::recovered(owned::LifecycleMetadata::from_launch(plan), admission);
+        let scope = ScopeIdentity::LinuxPrepared { nonce: [8; 16] };
+        work.custody.mark_reconciled(StopWitness {
+            lifecycle: plan.lifecycle.clone(),
+            root: RootWitness::UnpublishedScope,
+            scope: scope.clone(),
+            scope_exit: ScopeObservation {
+                scope,
+                remaining: RemainingScope {
+                    population: Population::Empty,
+                    known_live: vec![],
+                    extent: EnumerationExtent::Complete,
+                    observed_at_unix_ns: 1_700_000_000_000_000_000,
+                },
+                exit_basis: Some(ScopeExitBasis::ObservedEmpty),
+            },
+            observed_at_unix_ns: 1_700_000_000_000_000_000,
+            guarantee: ContainmentGuarantee::Uncontained {
+                reason: UncontainedReason::NoDelegation,
+            },
+        });
+        work.custody.released = true;
+        work.retirement.session_retired = true;
+        work.retirement.process_retired = true;
+        work.session.phase = owned::SessionPhase::Inactive;
+        work.meta.capture = true;
+        work.meta.provider = se_store::Provider::Acp;
+        work.capture
+            .set_failure(SeError::invalid("capture", "closed protocol").body, false);
+        work
+    }
+
+    #[test]
+    fn recovered_exit_survives_settlement_for_status_relaunch_and_scoped_capture_retry() -> Check {
+        let f = rooted_agent()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(check_recovery(&f, &rt))
+    }
+
+    async fn check_recovery(
+        f: &crate::runtime::test_support::Fixture,
+        rt: &tokio::runtime::Runtime,
+    ) -> Check {
+        let host = prepared_host(f, rt).await?;
+        let c = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+        let admission = c.owner_project_admission(&f.project);
+        let (plan, _) = planned(&c, &admission, &f.a).await?;
+        let job = c.retain_recovered(recovered(&plan, admission.clone()))?;
+        let locked = job.lock().await;
+        c.settle(&job);
+        drop(locked);
+        let mut record = plan.control.principal.clone();
+        record.current.body = EventBody::ProcessRegistered {
+            identity: Box::new(se_store::ProcessIdentityRecord {
+                record: plan.lifecycle.clone(),
+                principal: se_store::Actor::Agent(f.a.clone()),
+                session: Some(plan.session.clone()),
+                root_identity: se_store::RootIdentityState::Unpublished,
+                instance: se_store::RecordedIdentity::Absent {
+                    reason: "preparation".into(),
+                },
+                custody: se_store::NativeCustody {
+                    format_version: 1,
+                    record: vec![],
+                },
+                containment: se_store::ContainmentFact::NotLaunched,
+            }),
+            initial: se_store::ProcessState::Starting,
+        };
+        assert!(
+            c.close_recovered_exit(&plan, &record, true, &bound()?)
+                .await?
+        );
+        let input = AgentShow {
+            target_agent_id: Some(f.a.clone()),
+        };
+        let mut output = c
+            .store
+            .read(admission.clone(), &bound()?, move |cx| {
+                agent_status::show(input, cx)
+            })
+            .await?;
+        let mut row = present(output.agent)?;
+        row.session.session_id = Some(plan.session.clone());
+        output.agent = se_types::Read::Present { value: row };
+        let AnyOutput::AgentShow(show) = c.observe_provider_output(output.into())? else {
+            return Err("not agent status".into());
+        };
+        assert!(
+            matches!(present(show.value.agent)?.provider_activity,Some(se_types::Read::Absent {checked}) if checked.contains("settled"))
+        );
+        let newer = session::session()?;
+        for (key, event) in [
+            ("prepare-newer", session::prepared(f, &newer, &f.a)),
+            (
+                "retire-newer",
+                EventBody::SessionRevoked {
+                    session: newer,
+                    expected: revision(1)?,
+                    reason: InputText::Inline("cancelled".into()),
+                },
+            ),
+        ] {
+            c.store
+                .writer
+                .submit(f.batch(admission.clone(), Some(request(key)?), vec![event])?)?
+                .await?;
+        }
+        let target = ControlAgent {
+            target: StopTarget {
+                project: plan.project,
+                agent: plan.agent,
+                session_id: Some(plan.session.clone()),
+                launch_id: None,
+                provider: se_types::Provider::Acp,
+                process: None,
+            },
+            control: plan.control,
+            expected: Some(ExpectedLifecycle {
+                session: plan.session,
+                lifecycle: plan.lifecycle,
+            }),
+            expected_session_id: None,
+        };
+        let stop = StopPlan {
+            input: serde_json::from_value(
+                serde_json::json!({"target_agent_id":f.a,"idempotency_key":"retry-capture"}),
+            )?,
+            projects: vec![],
+            targets: vec![target],
+        };
+        let retry = c.stop_selected(stop, admission, None, &bound()?).await?;
+        assert_eq!(retry.result, "capture-incomplete", "{retry:?}");
+        assert!(job.state.lock().await.capture_owed());
+        drop(c);
+        release_host(f, host).await
     }
 }

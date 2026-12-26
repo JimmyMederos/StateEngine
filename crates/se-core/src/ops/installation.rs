@@ -185,6 +185,7 @@ impl UninstallPlan {
     fn validate_owned_paths(&self) -> Result<()> {
         let protected_files = [
             "runtime.lock",
+            "runtime-start.lock",
             "state.db",
             "state.db-wal",
             "state.db-shm",
