@@ -1,7 +1,7 @@
 //! Session and capability provisioning are authenticated, original-identity
 //! operations. A disconnected write is reconciled by reading that same object.
 use super::*;
-use reqwest::Method;
+use http::Method;
 use se_harness::grapt_process::{Control, Images, sandbox};
 use se_proc::{NetworkPolicy, WritePolicy};
 use serde_json::{Value, json};
