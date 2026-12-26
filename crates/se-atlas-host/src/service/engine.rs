@@ -727,6 +727,55 @@ mod tests {
         Ok(())
     }
 
+    /// Protects: an agent that asks right after its edit, before the disk
+    /// reported it (macOS), is not told that what it moved to a new file is
+    /// gone, and never waits for a file that is kept out.
+    #[test]
+    fn an_edit_nobody_reported_is_indexed_before_the_answer() -> TestResult {
+        let (shared, scratch) = fresh_root("unreported-edit")?;
+        let at = |path: &str| scratch.0.join("source").join(path);
+        std::fs::write(at("old.rs"), "fn moved() {}\n")?;
+        std::fs::write(at("same.rs"), "fn same() {}\n")?;
+        let mut engine = Engine::open(&shared)?;
+        engine.rebuild = false;
+        shared.dirty()?.lose();
+        engine.flush();
+        if let Some(watcher) = engine.watcher.take() {
+            watcher.stop();
+        }
+        std::fs::remove_file(at("old.rs"))?;
+        std::fs::write(at("new.rs"), "fn moved() {}\n")?;
+        std::fs::write(at("same.rs"), "fn same() { moved() }\n")?;
+        std::fs::write(at(".env"), "PRIVATE=1\n")?;
+        std::fs::write(at(".atlasignore"), "out.rs\n")?;
+        std::fs::write(at("out.rs"), "fn out() {}\n")?;
+        let paths = [
+            ".atlasignore",
+            ".env",
+            "new.rs",
+            "old.rs",
+            "out.rs",
+            "same.rs",
+        ];
+        let far = Instant::now() + Duration::from_secs(60);
+        let texts = std::thread::scope(|scope| {
+            let asked = scope.spawn(|| shared.settled_texts(&paths, far));
+            while !asked.is_finished() {
+                engine.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            asked.join()
+        });
+        let texts = texts.map_err(|_| "the question panicked")??;
+        assert!(Instant::now() < far);
+        let known: Vec<&str> = (paths.iter().zip(&texts))
+            .filter_map(|(path, text)| text.as_ref().map(|_| *path))
+            .collect();
+        assert_eq!(known, [".atlasignore", "new.rs", "same.rs"]);
+        assert_eq!(file_count(&engine.store, "old.rs")?, 0);
+        Ok(())
+    }
+
     #[test]
     fn a_parked_reconcile_without_a_watch_recovers_on_the_unwatched_cadence() -> TestResult {
         let (shared, _scratch) = fresh_root("reconcile-unwatched")?;

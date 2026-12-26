@@ -81,14 +81,11 @@ pub(super) fn live(
     deadline: Instant,
 ) -> AtlasResult<Vec<Option<Vec<u8>>>> {
     engine.settle(deadline)?;
-    let mut read = Vec::new();
-    for path in listed.iter().take(IMPACT_DIFF_PATHS) {
-        let deleted = changed.deleted.contains_key(path.as_str());
-        let text = match deleted {
-            true => None,
-            false => engine.settled_text(path.as_str(), deadline)?,
-        };
-        read.push(text);
+    let paths = listed.iter().take(IMPACT_DIFF_PATHS);
+    let paths: Vec<&str> = paths.map(RelativePath::as_str).collect();
+    let mut read = engine.shared.settled_texts(&paths, deadline)?;
+    for (text, path) in read.iter_mut().zip(&paths) {
+        text.take_if(|_| changed.deleted.contains_key(*path));
     }
     Ok(read)
 }

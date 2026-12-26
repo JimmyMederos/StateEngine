@@ -38,10 +38,24 @@ pub fn open_work(
         .map_err(|reason| se_core::scope::unreadable("uncommitted changes", &reason))?;
     let now = now_unix_ms();
     let recent = i64::try_from(RECENT.as_millis()).unwrap_or(i64::MAX);
-    let edits = engine.latest_edits(now.saturating_sub(recent), READ)?;
-    let order: HashMap<&str, usize> = (0..).zip(&edits).map(|(at, e)| (&*e.path, at)).collect();
-    let mut paths: Vec<&str> = changed.paths.iter().map(String::as_str).collect();
-    paths.sort_by_key(|path| order.get(path).copied().unwrap_or(usize::MAX));
+    let since = now.saturating_sub(recent);
+    // The latest edited first; those the index saw no edit of come last.
+    let ranked = |edits: &[LatestEdit]| {
+        let order: HashMap<&str, usize> = (0..).zip(edits).map(|(at, e)| (&*e.path, at)).collect();
+        let mut paths: Vec<&str> = changed.paths.iter().map(String::as_str).collect();
+        paths.sort_by_key(|path| order.get(path).copied().unwrap_or(usize::MAX));
+        paths
+    };
+    let listed: Vec<RelativePath> = ranked(&engine.latest_edits(since, READ)?)
+        .into_iter()
+        .filter_map(|path| RelativePath::new(path.to_owned()).ok())
+        .take(IMPACT_DIFF_PATHS)
+        .collect();
+    let settled = deadline.min(Instant::now() + SETTLE);
+    let read = touched::live(engine, &changed, &listed, settled)?;
+    // Asked again: the edits just waited for are the latest.
+    let edits = engine.latest_edits(since, READ)?;
+    let paths = ranked(&edits);
     let file = |path: &str, edit: Option<&LatestEdit>| EditedFile {
         path: path.to_owned(),
         by: edit
@@ -54,7 +68,7 @@ pub fn open_work(
     };
     let uncommitted = paths.iter().take(LISTED);
     let uncommitted: Vec<EditedFile> = uncommitted
-        .map(|path| file(path, order.get(path).and_then(|at| edits.get(*at))))
+        .map(|path| file(path, edits.iter().find(|edit| edit.path == *path)))
         .collect();
     let open: BTreeSet<&str> = paths.iter().copied().collect();
     let beside = || edits.iter().filter(|edit| !open.contains(&*edit.path));
@@ -62,13 +76,6 @@ pub fn open_work(
         .take(LISTED)
         .map(|edit| file(&edit.path, Some(edit)))
         .collect();
-    let listed: Vec<RelativePath> = paths
-        .iter()
-        .filter_map(|path| RelativePath::new((*path).to_owned()).ok())
-        .take(IMPACT_DIFF_PATHS)
-        .collect();
-    let settled = deadline.min(Instant::now() + SETTLE);
-    let read = touched::live(engine, &changed, &listed, settled)?;
     let texts = touched::compared(&changed, &listed, &read);
     let outlines = Outlines::read(&texts);
     let names = names::names(engine, &texts, &outlines, deadline)?;

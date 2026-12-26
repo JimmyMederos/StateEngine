@@ -90,7 +90,7 @@ pub(crate) fn find(
         let checked_files = answer_files(&outcome, &request.changed);
         let stale = overlay::stale_files(conn, &source, &checked_files, now_ns());
         if !stale.is_empty() {
-            report(shared, &stale);
+            report(shared, stale.iter().map(String::as_str));
             request.changed.extend(stale.iter().cloned());
             outcome = run(&request)?;
         }
@@ -136,7 +136,7 @@ fn unsettled(index: &IndexSummary, dirty: &Dirty) -> bool {
 }
 
 /// Hand files found changed to the writer.
-fn report(shared: &Shared, stale: &[String]) {
+pub(crate) fn report<'p>(shared: &Shared, stale: impl Iterator<Item = &'p str>) {
     if let Ok(mut set) = shared.dirty() {
         for path in stale {
             set.mark(path, Change::Modified);

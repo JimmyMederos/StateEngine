@@ -3,7 +3,8 @@
 use crate::service::{
     RecentEdit, authorship,
     error::{index_error, sqlite},
-    root::Root,
+    root::{Root, Shared},
+    wire::find::report,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use se_atlas::{
@@ -29,51 +30,96 @@ use std::{
 /// How often a wait for the writer looks again.
 const SETTLE_POLL: Duration = Duration::from_millis(15);
 
-impl Root {
-    /// The live text of `path`, read whole through custody, once the index
-    /// describes exactly that text. `None` when it is not indexed, cannot be
-    /// read whole, or the writer has not caught up with it by `deadline`.
-    pub(crate) fn settled_text(&self, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>> {
-        let Some(source) = self.shared.source() else {
-            return Ok(None);
+/// How the index stands to one file as it is on disk now.
+enum Seen {
+    /// Its whole text, which the index describes.
+    Known(Vec<u8>),
+    /// Another text, or a file that is gone.
+    Behind,
+    /// Not in the index, though the file is there.
+    Unlisted,
+    /// Nothing to wait for: gone from both, or never read whole.
+    Never,
+}
+
+impl Shared {
+    /// The live text of each path, read whole through custody, once the index
+    /// describes exactly that text. `None` for one that is gone, not indexed,
+    /// cannot be read whole, or that the writer has not caught up with by
+    /// `deadline`.
+    ///
+    /// A disk may report an edit only after the question about it (macOS), so
+    /// what the index does not know as it is now is handed to the writer.
+    pub(crate) fn settled_texts(
+        &self,
+        paths: &[&str],
+        deadline: Instant,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut texts = vec![None; paths.len()];
+        let Some(source) = self.source() else {
+            return Ok(texts);
         };
+        let mut waiting: Vec<usize> = (0..paths.len()).collect();
+        let mut handed = false;
         loop {
-            let live = match source.read_guarded_file(path) {
-                Ok(GuardedRead::Source(live)) if !live.prefix_only => Some(live.bytes),
-                Ok(_) => return Ok(None),
-                // It changed while it was read, so the next read is the newer text.
-                Err(_) => None,
-            };
-            let indexed = self.indexed_hash(path)?;
-            if let Some(live) = live {
-                let hash = blake3::hash(&live);
-                if indexed.is_none() || indexed.as_deref() == Some(hash.as_bytes().as_slice()) {
-                    return Ok(indexed.map(|_| live));
+            let mut behind = Vec::new();
+            for at in waiting {
+                let path = paths[at];
+                // Asked first: what the writer is done with, the index has.
+                let pending = !handed || self.dirty()?.holds(path);
+                match self.seen(&source, path)? {
+                    Seen::Known(text) => texts[at] = Some(text),
+                    Seen::Never => {}
+                    // The writer looked and left it out.
+                    Seen::Unlisted if !pending => {}
+                    Seen::Unlisted | Seen::Behind => behind.push(at),
                 }
             }
-            if Instant::now() >= deadline {
-                return Ok(None);
+            if behind.is_empty() || Instant::now() >= deadline {
+                return Ok(texts);
             }
+            if !handed {
+                report(self, behind.iter().map(|at| paths[*at]));
+                handed = true;
+            }
+            waiting = behind;
             std::thread::sleep(SETTLE_POLL);
         }
     }
 
+    fn seen(&self, source: &IndexSourceRoot, path: &str) -> Result<Seen> {
+        let live = source.read_guarded_file(path);
+        let indexed: Option<Vec<u8>> = self.with_reader(|reader| {
+            reader
+                .connection()
+                .prepare_cached("SELECT hash FROM files WHERE path = ?1")
+                .and_then(|mut select| select.query_row([path], |row| row.get(0)).optional())
+                .map_err(|e| sqlite(&e))
+        })?;
+        Ok(match (live, indexed) {
+            (Ok(GuardedRead::Source(live)), _) if live.prefix_only => Seen::Never,
+            (Ok(GuardedRead::Source(live)), Some(hash)) => {
+                match blake3::hash(&live.bytes).as_bytes().as_slice() == hash {
+                    true => Seen::Known(live.bytes),
+                    false => Seen::Behind,
+                }
+            }
+            (Ok(GuardedRead::Source(_)), None) => Seen::Unlisted,
+            (Ok(GuardedRead::Absent), Some(_)) => Seen::Behind,
+            (Ok(_), _) => Seen::Never,
+            // It changed while it was read, so the next read is the newer text.
+            (Err(_), _) => Seen::Behind,
+        })
+    }
+}
+
+impl Root {
     /// Wait until no reported edit is unindexed, or `deadline`.
     pub(crate) fn settle(&self, deadline: Instant) -> Result<()> {
         while !self.shared.dirty()?.is_empty() && Instant::now() < deadline {
             std::thread::sleep(SETTLE_POLL);
         }
         Ok(())
-    }
-
-    fn indexed_hash(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        self.shared.with_reader(|reader| {
-            reader
-                .connection()
-                .prepare_cached("SELECT hash FROM files WHERE path = ?1 AND hash IS NOT NULL")
-                .and_then(|mut select| select.query_row([path], |row| row.get(0)).optional())
-                .map_err(|e| sqlite(&e))
-        })
     }
 
     /// What a diff did to the names its files declare, and whether some of
