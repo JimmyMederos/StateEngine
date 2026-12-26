@@ -370,6 +370,23 @@ pub(crate) fn downgrade_legacy_atlas_output(output: &mut se_core::ops::AnyOutput
 }
 
 #[cfg(feature = "listener")]
+pub(crate) fn downgrade_legacy_atlas_error(
+    mut error: se_types::SeError,
+    supports_atlas_ask: bool,
+) -> se_types::SeError {
+    if supports_atlas_ask {
+        return error;
+    }
+    if let se_types::Detail::AtlasNoSuchFolder(detail) = error.body.detail() {
+        let path = detail.path.clone();
+        error.body = error.body.with_detail(se_types::Detail::AtlasPathUnknown(
+            se_types::details::AtlasPathUnknown { path },
+        ));
+    }
+    error
+}
+
+#[cfg(feature = "listener")]
 fn downgrade_index(index: &mut se_types::code::IndexSummary) {
     index
         .coverage
@@ -722,6 +739,39 @@ mod legacy_compat_tests {
                 .as_array()
                 .is_some_and(|reasons| !reasons.iter().any(|r| r == "OtherFolder"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn downgrade_legacy_atlas_error_maps_no_such_folder_for_legacy_clients_only() -> Result<()> {
+        let make_err = || {
+            se_types::SeError::new(se_types::Detail::AtlasNoSuchFolder(
+                se_types::details::AtlasNoSuchFolder {
+                    path: "missing/dir".into(),
+                },
+            ))
+            .with_committed(se_types::ErrorCommitted::Unknown)
+            .with_cause(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing dir",
+            ))
+        };
+
+        let modern = downgrade_legacy_atlas_error(make_err(), true);
+        assert!(matches!(
+            modern.body.detail(),
+            se_types::Detail::AtlasNoSuchFolder(d) if d.path == "missing/dir"
+        ));
+        assert_eq!(modern.body.committed(), se_types::ErrorCommitted::Unknown);
+        assert!(modern.cause.is_some());
+
+        let legacy = downgrade_legacy_atlas_error(make_err(), false);
+        assert!(matches!(
+            legacy.body.detail(),
+            se_types::Detail::AtlasPathUnknown(d) if d.path == "missing/dir"
+        ));
+        assert_eq!(legacy.body.committed(), se_types::ErrorCommitted::Unknown);
+        assert!(legacy.cause.is_some());
         Ok(())
     }
 }

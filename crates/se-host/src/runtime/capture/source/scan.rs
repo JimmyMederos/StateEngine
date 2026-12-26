@@ -702,4 +702,44 @@ mod tests {
             "oversized non-media data field alongside tiny valid media block must be rejected"
         );
     }
+
+    #[test]
+    fn oversized_media_with_trailing_null_type_is_rejected() {
+        let big_b64 = "A".repeat(LINE + 128 * 1024);
+        let raw = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"shot-unit\",\"uuid\":\"u-null\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{big_b64}\",\"type\":null}}}}]}}}}\n"
+        );
+        let mut buf = LineBuffer::default();
+        let mut rejected = false;
+        for byte in raw.bytes() {
+            if buf.push(byte, "test").is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "trailing non-string type:null must invalidate earlier type:base64"
+        );
+    }
+
+    #[test]
+    fn oversized_media_with_escaped_type_key_is_rejected() {
+        let big_b64 = "A".repeat(LINE + 128 * 1024);
+        let raw = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"shot-unit\",\"uuid\":\"u-esc\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"\\u0074ype\":\"url\",\"media_type\":\"image/png\",\"data\":\"{big_b64}\"}}}}]}}}}\n"
+        );
+        let mut buf = LineBuffer::default();
+        let mut rejected = false;
+        for byte in raw.bytes() {
+            if buf.push(byte, "test").is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "escaped duplicate key in source object must disable media elision"
+        );
+    }
 }

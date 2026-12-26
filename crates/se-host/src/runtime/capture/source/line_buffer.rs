@@ -42,6 +42,7 @@ enum TypeTag {
     ToolResult,
     Media,
     Base64,
+    Tainted,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -291,6 +292,7 @@ impl LineBuffer {
                 overflow: true,
             };
         } else if byte == b'\\' {
+            self.taint_current_object();
             self.mode = ScanMode::InKey {
                 escaped: true,
                 overflow: true,
@@ -348,6 +350,7 @@ impl LineBuffer {
         } else if byte == b'"' {
             if self.depth_overflow == 0
                 && let Some(Frame::Object(frame)) = self.stack.last_mut()
+                && frame.kind != TypeTag::Tainted
             {
                 frame.kind = if overflow {
                     TypeTag::None
@@ -452,6 +455,27 @@ impl LineBuffer {
         Ok(())
     }
 
+    fn taint_current_object(&mut self) {
+        if self.depth_overflow == 0
+            && let Some(Frame::Object(frame)) = self.stack.last_mut()
+        {
+            frame.kind = TypeTag::Tainted;
+        }
+    }
+
+    fn consume_non_string_value(&mut self) {
+        if self.depth_overflow == 0
+            && let Some(Frame::Object(frame)) = self.stack.last_mut()
+            && frame.phase == MemberPhase::AwaitingValue
+        {
+            if frame.pending_key == PendingKey::Type && frame.kind != TypeTag::Tainted {
+                frame.kind = TypeTag::None;
+            }
+            frame.phase = MemberPhase::AfterKey;
+            frame.pending_key = PendingKey::None;
+        }
+    }
+
     fn next_container_key(&mut self) -> KeyTag {
         if self.depth_overflow > 0 {
             return KeyTag::Other;
@@ -461,6 +485,9 @@ impl LineBuffer {
             Some(Frame::Array { .. }) => KeyTag::ArrayElem,
             Some(Frame::Object(frame)) => {
                 let tag = if frame.phase == MemberPhase::AwaitingValue {
+                    if frame.pending_key == PendingKey::Type && frame.kind != TypeTag::Tainted {
+                        frame.kind = TypeTag::None;
+                    }
                     match frame.pending_key {
                         PendingKey::Message => KeyTag::Message,
                         PendingKey::Content => KeyTag::Content,
@@ -561,6 +588,7 @@ impl LineBuffer {
                     frame.pending_key = PendingKey::None;
                 }
             }
+            _ if !byte.is_ascii_whitespace() => self.consume_non_string_value(),
             _ => {}
         }
         Ok(())
@@ -601,7 +629,7 @@ impl LineBuffer {
                 (5, ElidedChild::Source) => closed.kind == TypeTag::Media,
                 (3, ElidedChild::Source) => closed.kind == TypeTag::Media,
                 (3, ElidedChild::MediaBlock) => closed.kind == TypeTag::ToolResult,
-                (1, _) => closed.key == KeyTag::Message,
+                (1, _) => closed.key == KeyTag::Message && closed.kind != TypeTag::Tainted,
                 (0, _) => closed.kind == TypeTag::User,
                 _ => false,
             };

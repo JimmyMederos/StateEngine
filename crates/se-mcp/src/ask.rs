@@ -146,7 +146,7 @@ fn body(
         AskReply::Files(found) => (files(found), false),
         AskReply::Trace(found) => match render::trace_checked(&found.answer, max_bytes, surface) {
             Ok(rendered) => rendered,
-            Err(error) => (refused(&error.body)?, false),
+            Err(error) => (refused(&error.body)?, true),
         },
         AskReply::Refused(error) => (refused(error)?, false),
     })
@@ -379,6 +379,115 @@ mod tests {
         let (_, ask_cut) = crate::compact_checked(&ask_out, 1_100, false, Surface::Cli)?
             .ok_or_else(|| SeError::invalid("ask", "compact text"))?;
         assert!(ask_cut, "compact AtlasAsk trace truncation must report cut");
+        Ok(())
+    }
+
+    fn sample_trace_place(
+        path: &str,
+        name: String,
+        line: u32,
+        level: u32,
+    ) -> se_types::Result<TracePlace> {
+        Ok(TracePlace {
+            path: RelativePath::new(path)?,
+            name,
+            kind: Some(SymbolKind::Function),
+            lines: (line, line + 10),
+            role: None,
+            level,
+            unfollowed: false,
+        })
+    }
+
+    #[test]
+    fn ask_trace_render_error_reports_truncated_for_require_complete() -> se_types::Result<()> {
+        let project = se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+        let root = RootId::from_parts(1_700_000_000_000, [2; 10])?;
+        let long_path = format!("src/{}very_long_module_name.rs", "deep_dir/".repeat(24));
+        let mut places = Vec::new();
+        let mut calls = Vec::new();
+        for idx in 0..=40u32 {
+            places.push(sample_trace_place(
+                &long_path,
+                format!("step_{idx}_{}", "a".repeat(160)),
+                10 + idx * 10,
+                idx,
+            )?);
+        }
+        for idx in 0..40u32 {
+            calls.push(TraceCall {
+                from: idx,
+                to: idx + 1,
+                line: 12 + idx * 10,
+                text: format!("step_{}({});", idx + 1, "x".repeat(120)),
+                link: TraceLink::Calls,
+                certain: true,
+                choices: 1,
+                more: 0,
+            });
+        }
+        let answer = Answer {
+            index: IndexSummary {
+                project,
+                root,
+                epoch: None,
+                generation: None,
+                state: IndexState::Current,
+                coverage: Coverage::default(),
+                memory: None,
+                worktree: None,
+            },
+            epoch_retired: false,
+            snapshot_advanced: false,
+            data: se_types::Read::Present {
+                value: Trace {
+                    from: Some(TraceEnd {
+                        name: "step_0".into(),
+                        places: vec![0],
+                        omitted: 0,
+                        declarations: 1,
+                    }),
+                    to: Some(TraceEnd {
+                        name: "step_40".into(),
+                        places: vec![40],
+                        omitted: 0,
+                        declarations: 1,
+                    }),
+                    places,
+                    calls,
+                    ways: Some(TraceWays::Found(vec![(0..40).collect()])),
+                    depth: 40,
+                    omitted_calls: 0,
+                    unclear_uses: 0,
+                    outside_names: 0,
+                    files_read: 1,
+                    unparsed: None,
+                    own_read: Some(true),
+                    complete: true,
+                },
+            },
+        };
+        let room = INSPECT_MIN_BYTES as usize;
+        assert!(
+            render::trace_checked(&answer, room, Surface::Cli).is_err(),
+            "test fixture must trigger trace_checked Err path"
+        );
+        let ask_out: se_core::ops::AnyOutput = AtlasAskOutput {
+            answers: vec![AskAnswer {
+                question: QueryText::new("path from step_0 to step_40")?,
+                read_as: ReadAs::CallPath,
+                missing: None,
+                reply: AskReply::Trace(Box::new(se_core::ops::AtlasTraceOutput { answer })),
+            }],
+        }
+        .into();
+        let (rendered, cut) = crate::compact_checked(&ask_out, room, false, Surface::Cli)?
+            .ok_or_else(|| SeError::invalid("ask", "compact text"))?;
+        assert!(
+            rendered.contains("no answer:"),
+            "expected refusal:\n{rendered}"
+        );
+        assert!(cut, "trace render error inside ask must report truncated");
         Ok(())
     }
 }

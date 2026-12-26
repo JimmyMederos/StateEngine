@@ -447,12 +447,12 @@ impl AdmittedExchange {
             .flat_map(|completed| &completed.capture_commits)
             .map(|commit| commit.event_id.clone())
             .collect();
+        let supports_atlas_ask = connection
+            .connection
+            .client_supports(crate::CAPABILITY_ATLAS_ASK);
         let result = match output {
             Ok(mut completed) => {
-                if !connection
-                    .connection
-                    .client_supports(crate::CAPABILITY_ATLAS_ASK)
-                {
+                if !supports_atlas_ask {
                     crate::ipc::downgrade_legacy_atlas_output(&mut completed.output);
                 }
                 completed.host_phases.admission = self.admission;
@@ -460,7 +460,10 @@ impl AdmittedExchange {
                     Some(timings::micros(self.admitted_at.elapsed()));
                 encode_executed(completed).map(|o| IpcResult::Output(Box::new(o)))
             }
-            Err(error) => envelope(&error).map(IpcResult::Error),
+            Err(error) => {
+                let error = crate::ipc::downgrade_legacy_atlas_error(error, supports_atlas_ask);
+                envelope(&error).map(IpcResult::Error)
+            }
         };
         let response_error = |error: SeError| {
             let error = committed

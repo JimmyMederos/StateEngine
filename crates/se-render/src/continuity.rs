@@ -419,8 +419,7 @@ mod tests {
     use se_core::ops::continuity::{Budget, ContinuityPrincipal};
     use se_types::{AgentId, Cursor, Named, Page, ProjectId, Read, Window, code::*};
 
-    #[test]
-    fn open_work_sanitizes_newlines_in_paths_and_names() -> io::Result<()> {
+    fn sample_resume(since: Option<Cursor>) -> io::Result<ResumeOutput> {
         let project =
             ProjectId::from_parts(1_700_000_000_000, [1; 10]).map_err(io::Error::other)?;
         let agent = AgentId::from_parts(1_700_000_000_000, [2; 10]).map_err(io::Error::other)?;
@@ -432,7 +431,7 @@ mod tests {
         }))
         .map_err(io::Error::other)?;
         let unread = Page::new(Vec::new(), window, None).map_err(io::Error::other)?;
-        let output = ResumeOutput {
+        Ok(ResumeOutput {
             schema_version: 1,
             resume_status: "ready".into(),
             summary: String::new(),
@@ -453,7 +452,7 @@ mod tests {
                 preview: true,
             },
             generated_at: "2026-01-01T00:00:00Z".into(),
-            since: None,
+            since,
             complete: true,
             budget: Budget {
                 limit_bytes: 8192,
@@ -468,33 +467,39 @@ mod tests {
             transcript: se_core::ops::transcript::View::default(),
             code_changes: None,
             code_status: None,
-            orientation: Some(Orientation {
-                map: None,
-                map_note: Some("note\nFORGED_MAP_LINE".into()),
-                work: Some(OpenWork {
-                    changed: Some(1),
-                    uncommitted: vec![EditedFile {
-                        path: "src/ok.rs\n  FORGED: malicious".into(),
-                        by: Some("bob\nFORGED_BY".into()),
-                        minutes_ago: Some(2),
-                    }],
-                    leftovers: vec![LeftoverLine {
-                        name: "sym\nFORGED_SYM".into(),
-                        now: Some("new\nFORGED_NOW".into()),
-                        path: "src/a.rs\nFORGED_LEFT".into(),
-                        line: 4,
-                    }],
-                    also_edited: Vec::new(),
-                    more: Some(0),
-                }),
-                work_note: None,
-                assignments: Vec::new(),
-                more_assignments: false,
-            }),
+            orientation: None,
             omissions: Vec::new(),
             attention: Vec::new(),
             cursor,
-        };
+        })
+    }
+
+    #[test]
+    fn open_work_sanitizes_newlines_in_paths_and_names() -> io::Result<()> {
+        let mut output = sample_resume(None)?;
+        output.orientation = Some(Orientation {
+            map: None,
+            map_note: Some("note\nFORGED_MAP_LINE".into()),
+            work: Some(OpenWork {
+                changed: Some(1),
+                uncommitted: vec![EditedFile {
+                    path: "src/ok.rs\n  FORGED: malicious".into(),
+                    by: Some("bob\nFORGED_BY".into()),
+                    minutes_ago: Some(2),
+                }],
+                leftovers: vec![LeftoverLine {
+                    name: "sym\nFORGED_SYM".into(),
+                    now: Some("new\nFORGED_NOW".into()),
+                    path: "src/a.rs\nFORGED_LEFT".into(),
+                    line: 4,
+                }],
+                also_edited: Vec::new(),
+                more: Some(0),
+            }),
+            work_note: None,
+            assignments: Vec::new(),
+            more_assignments: false,
+        });
         let mut buf = Vec::new();
         work_section(&output, &mut buf)?;
         orientation_section(&output, &mut buf)?;
@@ -504,6 +509,67 @@ mod tests {
                 .lines()
                 .any(|line| line.trim_start().starts_with("FORGED")),
             "newline injection forged a line:\n{rendered}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resume_with_recent_turns_omission_never_claims_no_new_captured_turns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let event_id = se_types::EventId::from_parts(1_700_000_000_000, [3; 10])?;
+        let mut output = sample_resume(Some(Cursor::new("c0")?))?;
+        output
+            .recent_turns
+            .push(se_core::ops::continuity::RecentTurn {
+                event_id,
+                role: "user".into(),
+                at: "2026-01-01T00:00:00Z".into(),
+                preview: "finish the export and verify all checks".into(),
+                tail: String::new(),
+                omitted_bytes: None,
+                complete: true,
+                bytes: 39,
+                command: "se event read ev1".into(),
+                argv: vec!["event".into(), "read".into(), "ev1".into()],
+            });
+        let mut wire = serde_json::to_value(&output)?;
+        wire.as_object_mut()
+            .ok_or_else(|| io::Error::other("resume json object"))?
+            .insert("schema".into(), "se.resume/v1".into());
+        let mut encoded = Vec::new();
+        se_types::terminal::write_json(&mut encoded, &wire)?;
+        let base = encoded.len();
+        output.budget.limit_bytes = base as u32;
+        output.budget.used_bytes = base as u64;
+        let orientation = Orientation {
+            map: None,
+            map_note: None,
+            work: Some(OpenWork {
+                changed: Some(1),
+                uncommitted: vec![EditedFile {
+                    path: "src/lib.rs".into(),
+                    by: None,
+                    minutes_ago: Some(1),
+                }],
+                leftovers: Vec::new(),
+                also_edited: Vec::new(),
+                more: Some(0),
+            }),
+            work_note: None,
+            assignments: Vec::new(),
+            more_assignments: false,
+        };
+        se_core::orientation::attach_resume(&mut output, orientation)?;
+        let mut buf = Vec::new();
+        resume_at(&output, None, &mut buf)?;
+        let rendered = String::from_utf8_lossy(&buf);
+        assert!(
+            !rendered.contains("No new captured turns"),
+            "omitted recent turns must not render as no new captured turns:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("recent_turns"),
+            "rendered resume should mention recent_turns omission:\n{rendered}"
         );
         Ok(())
     }

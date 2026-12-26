@@ -345,6 +345,13 @@ impl ErrorBody {
     pub fn detail(&self) -> &Detail {
         &self.detail
     }
+    pub fn with_detail(mut self, detail: Detail) -> Self {
+        let committed = self.committed();
+        self.detail = Box::new(detail);
+        self.committed_override =
+            (committed != self.detail.code().committed()).then_some(committed);
+        self
+    }
     pub fn retry(&self) -> &Retry {
         &self.retry
     }

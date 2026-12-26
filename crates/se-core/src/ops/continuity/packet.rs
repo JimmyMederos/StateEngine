@@ -273,7 +273,7 @@ fn refresh(result: &mut ResumeOutput, data: &Gathered) {
         && result.unread.window().complete()
         && data.window.complete();
 }
-fn add_omission(
+pub(crate) fn add_omission(
     result: &mut ResumeOutput,
     section: &str,
     count: Option<u64>,

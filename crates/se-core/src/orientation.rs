@@ -147,10 +147,6 @@ fn trim_for_budget(output: &mut ResumeOutput) -> bool {
         }
         return true;
     }
-    if !output.recent_turns.is_empty() {
-        output.recent_turns.remove(0);
-        return true;
-    }
     if output.summary.pop().is_some() {
         return true;
     }
@@ -161,6 +157,27 @@ fn trim_for_budget(output: &mut ResumeOutput) -> bool {
         && value.value.text.pop().is_some()
     {
         value.complete = false;
+        return true;
+    }
+    if !output.recent_turns.is_empty() {
+        let omitted = output.recent_turns.remove(0);
+        crate::ops::continuity::packet::add_omission(
+            output,
+            "recent_turns",
+            Some(1),
+            crate::ops::AgentCommand {
+                command: omitted.command,
+                argv: omitted.argv,
+            },
+            "stateengine_event_read",
+        );
+        return true;
+    }
+    if let Some(omission) = output.omissions.iter_mut().find(|item| {
+        item.section == "recent_turns" && (!item.command.is_empty() || !item.argv.is_empty())
+    }) {
+        omission.command.clear();
+        omission.argv.clear();
         return true;
     }
     false
@@ -296,15 +313,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn attach_resume_never_silently_discards_open_work_on_tight_budget() -> Result<()> {
+    fn sample_resume(summary: &str, since: Option<se_types::Cursor>) -> Result<ResumeOutput> {
         let project = se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
         let agent = se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?;
         let cursor = se_types::Cursor::new("c1")?;
-        let mut output = ResumeOutput {
+        Ok(ResumeOutput {
             schema_version: 1,
             resume_status: "ready".into(),
-            summary: "alice in demo. No open assignments. 0 unread messages.".into(),
+            summary: summary.into(),
             assignments: Vec::new(),
             more_assignments: false,
             captain: None,
@@ -322,7 +338,7 @@ mod tests {
                 preview: false,
             },
             generated_at: "2026-01-01T00:00:00Z".into(),
-            since: None,
+            since,
             complete: true,
             budget: crate::ops::continuity::Budget {
                 limit_bytes: 1,
@@ -350,11 +366,11 @@ mod tests {
             omissions: Vec::new(),
             attention: Vec::new(),
             cursor,
-        };
-        let base = wire_bytes("se.resume/v1", &output)?;
-        output.budget.limit_bytes = base as u32;
-        output.budget.used_bytes = base as u64;
-        let orientation = Orientation {
+        })
+    }
+
+    fn sample_open_work() -> Orientation {
+        Orientation {
             map: None,
             map_note: None,
             work: Some(OpenWork {
@@ -371,8 +387,19 @@ mod tests {
             work_note: None,
             assignments: Vec::new(),
             more_assignments: false,
-        };
-        attach_resume(&mut output, orientation)?;
+        }
+    }
+
+    #[test]
+    fn attach_resume_never_silently_discards_open_work_on_tight_budget() -> Result<()> {
+        let mut output = sample_resume(
+            "alice in demo. No open assignments. 0 unread messages.",
+            None,
+        )?;
+        let base = wire_bytes("se.resume/v1", &output)?;
+        output.budget.limit_bytes = base as u32;
+        output.budget.used_bytes = base as u64;
+        attach_resume(&mut output, sample_open_work())?;
         assert!(
             !output.complete,
             "OpenWork omitted on exact-fit packet must mark complete = false"
@@ -384,6 +411,43 @@ mod tests {
             output.budget.limit_bytes
         );
         assert_eq!(output.budget.used_bytes, final_bytes as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn trim_for_budget_records_recent_turns_omission_when_dropping_turn() -> Result<()> {
+        let event_id = se_types::EventId::from_parts(1_700_000_000_000, [3; 10])?;
+        let mut output = sample_resume("", Some(se_types::Cursor::new("c0")?))?;
+        output
+            .recent_turns
+            .push(crate::ops::continuity::RecentTurn {
+                event_id,
+                role: "user".into(),
+                at: "2026-01-01T00:00:00Z".into(),
+                preview: "finish the export and verify all checks".into(),
+                tail: String::new(),
+                omitted_bytes: None,
+                complete: true,
+                bytes: 39,
+                command: "se event read ev1".into(),
+                argv: vec!["event".into(), "read".into(), "ev1".into()],
+            });
+        let base = wire_bytes("se.resume/v1", &output)?;
+        output.budget.limit_bytes = base as u32;
+        output.budget.used_bytes = base as u64;
+        attach_resume(&mut output, sample_open_work())?;
+        assert!(!output.complete);
+        assert!(output.recent_turns.is_empty());
+        assert!(
+            output
+                .omissions
+                .iter()
+                .any(|o| o.section == "recent_turns" && o.count == Some(1)),
+            "dropped recent turn must record recent_turns omission: {:?}",
+            output.omissions
+        );
+        let final_bytes = wire_bytes("se.resume/v1", &output)?;
+        assert!(final_bytes <= output.budget.limit_bytes as usize);
         Ok(())
     }
 }
