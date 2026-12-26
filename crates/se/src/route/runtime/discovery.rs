@@ -3,6 +3,13 @@
 use super::*;
 
 pub(super) fn route(cx: &Bootstrap) -> Result<se_host::EndpointRoute> {
+    route_within(cx, se_host::DEFAULT_ROUTE_WAIT)
+}
+
+pub(super) fn route_within(
+    cx: &Bootstrap,
+    wait: std::time::Duration,
+) -> Result<se_host::EndpointRoute> {
     #[cfg(unix)]
     let expected = se_host::IpcEndpoint::UnixSocket(se_types::NativePath::from_local(
         crate::config::unix_socket_paths()?
@@ -16,7 +23,7 @@ pub(super) fn route(cx: &Bootstrap) -> Result<se_host::EndpointRoute> {
     let expected = Some(&expected);
     #[cfg(windows)]
     let expected = None;
-    se_host::route_endpoint(&cx.home, expected)
+    se_host::route_endpoint_within(&cx.home, expected, wait)
 }
 
 pub(super) fn authenticate(
@@ -43,6 +50,7 @@ pub(super) fn authenticate(
                     next_step: "Run se up again for this same data home; a released lease starts the replacement host and re-adopts the preserved provider. If it refuses again, run se down for this same home before retrying; the endpoint and saved conversations are preserved.".into(),
                 },
             ))
+            .with_committed(se_types::ErrorCommitted::No)
             .with_cause(error)
         } else {
             error

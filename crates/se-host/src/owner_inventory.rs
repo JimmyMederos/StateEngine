@@ -261,6 +261,7 @@ pub(crate) fn live_pending_conflict() -> se_types::SeError {
         },
     ))
     .with_retry(se_types::Retry::After(std::time::Duration::from_secs(1)))
+    .with_committed(se_types::ErrorCommitted::No)
     .into()
 }
 

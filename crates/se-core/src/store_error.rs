@@ -40,6 +40,7 @@ fn principal_name_conflict(
             reason: "this name belongs to an existing human in the selected project".into(),
             next_step: "Choose another name for the new agent.".into(),
         }))
+        .with_committed(se_types::ErrorCommitted::No)
         .with_cause(error.clone());
     };
     let command = match se_types::Argv::from_op(&ExistingAgent { project, agent }) {

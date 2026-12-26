@@ -55,6 +55,7 @@ pub(super) fn session_precondition_conflict(op: &str, reason: &str) -> SeError {
             next_step: "Inspect the agent's active external seat (`external.list` or `agent.show`) to obtain its current session_id before retrying.".into(),
         },
     ))
+    .with_committed(se_types::ErrorCommitted::No)
 }
 
 pub(super) fn check_bound_session(

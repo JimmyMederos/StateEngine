@@ -12,6 +12,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+const STOPPED_LEASE_WAIT: Duration = Duration::from_secs(5);
+const LIVE_SETUP_WAIT: Duration = Duration::from_millis(50);
+
+fn endpoint_absent(files: &Files) -> bool {
+    matches!(
+        std::fs::symlink_metadata(files.0.root().join("endpoint.json")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 /// Persistent home-local exclusion for setup and uninstall. Never replace a
 /// published lock: every cooperating operation must retain the same inode.
 pub fn setup_lock(files: &Files) -> StoreResult<Option<File>> {
@@ -80,18 +90,37 @@ impl<F: Borrow<Files>> DirectLease<F> {
                 "setup lease requires DirectClient mode",
             ));
         }
-        // Status/hooks may briefly hold shared reads. Each acquisition stays
-        // nonblocking, and contention never extends this original short bound.
-        let deadline = Instant::now() + Duration::from_millis(50);
+        // A stopped-home `se status` or direct writer briefly holds `runtime.lock`
+        // while `endpoint.json` is absent. Wait with bounded backoff when stopped;
+        // when `endpoint.json` is present (or appears mid-wait), return `Ok(None)`
+        // promptly so the caller forwards to the live host.
+        let started = Instant::now();
+        let stopped_deadline = started + STOPPED_LEASE_WAIT;
+        let live_deadline = started + LIVE_SETUP_WAIT;
+        let mut saw_absent = false;
+        let mut pause = Duration::from_millis(2);
         let file = loop {
             if let Some(file) = setup_lock(files.borrow())? {
                 break file;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !endpoint_absent(files.borrow()) {
+                if saw_absent {
+                    return Ok(None);
+                }
+                let remaining = live_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(2)));
+                continue;
+            }
+            saw_absent = true;
+            let remaining = stopped_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Ok(None);
             }
-            std::thread::sleep(remaining.min(Duration::from_millis(2)));
+            std::thread::sleep(remaining.min(pause));
+            pause = (pause * 2).min(Duration::from_millis(20));
         };
         Ok(Some(Self {
             files,
@@ -142,10 +171,9 @@ impl<F: Borrow<Files>> DirectLease<F> {
         };
         // A stopped-home `se status` briefly holds an exclusive lock on
         // `runtime.lock`. When no live host endpoint is present, retry with
-        // short bounded backoff so concurrent direct writers do not spuriously
-        // fail against a millisecond status read.
-        let endpoint = files.borrow().0.root().join("endpoint.json");
-        let deadline = Instant::now() + Duration::from_millis(750);
+        // bounded backoff so concurrent direct writers do not spuriously fail
+        // against a transient status read.
+        let deadline = Instant::now() + STOPPED_LEASE_WAIT;
         let mut pause = Duration::from_millis(2);
         loop {
             match file.try_lock_shared() {
@@ -157,11 +185,7 @@ impl<F: Borrow<Files>> DirectLease<F> {
                     }));
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    let endpoint_absent = matches!(
-                        std::fs::symlink_metadata(&endpoint),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                    );
-                    if !endpoint_absent {
+                    if !endpoint_absent(files.borrow()) {
                         return Ok(None);
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());

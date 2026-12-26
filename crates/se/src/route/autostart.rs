@@ -54,7 +54,7 @@ pub(super) fn endpoint_with_origin(
         if let Err(error) = bound.remaining() {
             return Err(endpoint_deadline_exceeded(cx, started, error, failure));
         }
-        let route = match se_host::route_endpoint(&cx.home, expected) {
+        let route = match se_host::route_endpoint_within(&cx.home, expected, Duration::ZERO) {
             Ok(route) => route,
             Err(error) => match endpoint_route_error(files, error, &mut failure) {
                 Some(error) => return Err(error),

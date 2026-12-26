@@ -156,6 +156,8 @@ pub const CAPABILITY_AGENT_ROLE: &str = "agent.role";
 pub const CAPABILITY_ERRORS_COMMITTED: &str = "errors.committed";
 /// `project.init` accepts `no_config_write` to register a project without touching home `config.toml`.
 pub const CAPABILITY_INIT_NO_CONFIG_WRITE: &str = "init.no_config_write";
+/// `se mcp --stdio --as <agent>` accepts `--no-role` to omit the saved agent role from MCP `initialize` instructions.
+pub const CAPABILITY_MCP_NO_ROLE: &str = "mcp.no_role";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
@@ -183,6 +185,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_AGENT_ROLE,
     CAPABILITY_ERRORS_COMMITTED,
     CAPABILITY_INIT_NO_CONFIG_WRITE,
+    CAPABILITY_MCP_NO_ROLE,
 ];
 
 pub struct ClientHello {

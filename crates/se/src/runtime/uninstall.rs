@@ -479,7 +479,8 @@ fn observe(
                         "has not durably completed or released its native custody"
                     }),
                 next_step: "Run se down with this same --home to finish ordinary stop and session/capture cleanup, then retry se uninstall; if down reports unproved custody, resolve that named process through se stop before retrying. No installation effects were attempted".into(),
-            })));
+            }))
+            .with_committed(se_types::ErrorCommitted::No));
             }
             (
                 route::owner::from_inventory(&inventory)?,
@@ -599,7 +600,8 @@ fn lock_runtime(files: &route::files::Files) -> Result<std::fs::File> {
             subject: "uninstall runtime custody".into(),
             reason: "setup, another writer or a live runtime holds this home's exclusive lease".into(),
             next_step: "Run se down with this same --home, or wait for the named writer to finish, then retry the current installer or se uninstall; no installation effects were attempted".into(),
-        })))
+        }))
+        .with_committed(se_types::ErrorCommitted::No))
 }
 
 fn initial_effects(home: &Path, stops: Vec<StopFact>) -> UninstallEffects {

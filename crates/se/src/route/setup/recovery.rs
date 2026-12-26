@@ -9,6 +9,7 @@ fn conflict(subject: &str, reason: String, next_step: &str) -> SeError {
         reason,
         next_step: next_step.into(),
     }))
+    .with_committed(se_types::ErrorCommitted::No)
 }
 
 /// A name is evidence of an unclaimed file, never authority to delete it.

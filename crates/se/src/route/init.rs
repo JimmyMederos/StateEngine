@@ -215,7 +215,8 @@ fn acquire_setup_lease(cx: &Bootstrap, human_only: bool) -> Result<SetupLease> {
                 "Wait for that operation, or run se down with the same --home, then retry se init"
                     .into(),
         },
-    )))
+    ))
+    .with_committed(se_types::ErrorCommitted::No))
 }
 fn reobserve_after_exclusion(
     cx: &Bootstrap,

@@ -89,6 +89,9 @@ pub(crate) fn commands(root: Command) -> Command {
         .arg(toggle("stdio").help("Read JSON-RPC on stdin and write replies on stdout"))
         .arg(toggle("require-approval").help(
             "With --as, wait for `se external approve` even when this bridge is the verified Owner",
+        ))
+        .arg(toggle("no-role").help(
+            "With --as, omit the agent's saved role from MCP initialize instructions",
         )),
     )
 }

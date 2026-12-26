@@ -165,6 +165,7 @@ fn execute_session_activity(
                         next_step: "Inspect the agent's active external seat (`external.list` or `agent.show`) to obtain its current session_id before retrying.".into(),
                     },
                 ))
+                .with_committed(se_types::ErrorCommitted::No)
             } else {
                 inactive_seat()
             }

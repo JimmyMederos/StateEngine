@@ -492,16 +492,15 @@ fn within_ancestors(ttl_seconds: u32, lineage: &se_store::DelegationLineage) -> 
         return Ok(ttl_seconds);
     };
     match left.saturating_sub(ANCESTOR_MARGIN_SECONDS) {
-        0 => Err(SeError::new(Detail::StateConflict(
-            details::StateConflict {
-                subject: "delegate.start".into(),
-                reason: format!(
-                    "a temporary agent above this one has {left}s left, too little for a new helper"
-                ),
-                next_step: "Return your result to the parent agent instead of delegating further."
-                    .into(),
-            },
-        ))),
+        0 => Err(SeError::new(Detail::StateConflict(details::StateConflict {
+            subject: "delegate.start".into(),
+            reason: format!(
+                "a temporary agent above this one has {left}s left, too little for a new helper"
+            ),
+            next_step: "Return your result to the parent agent instead of delegating further."
+                .into(),
+        }))
+        .with_committed(se_types::ErrorCommitted::No)),
         limit => Ok(ttl_seconds.min(limit)),
     }
 }
@@ -529,6 +528,7 @@ fn over_cap(active: u32, cap: u32, actor: &Actor) -> SeError {
         reason,
         next_step: next_step.into(),
     }))
+    .with_committed(se_types::ErrorCommitted::No)
 }
 
 /// An agent caller is a saved or temporary external agent holding its create
@@ -546,7 +546,8 @@ pub(crate) fn require_delegate_authority<R: Snapshot>(op: &str, cx: &mut Cx<'_, 
                 next_step: "Return your result to the parent agent, or start a temporary helper with delegate.start if your delegation tree allows another level."
                     .into(),
             },
-        )));
+        ))
+        .with_committed(se_types::ErrorCommitted::No));
     }
     require_create_grant(op, &creator, cx)
 }

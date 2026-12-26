@@ -225,6 +225,7 @@ pub struct McpOptions {
     pub external_as: Option<String>,
     pub project: Option<String>,
     pub require_approval: bool,
+    pub no_role: bool,
 }
 
 /// Streaming transport entry uses the same generated clap tree and global
@@ -243,6 +244,13 @@ pub fn mcp_options(args: &[OsString]) -> Option<se_types::Result<McpOptions>> {
             return Err(SeError::invalid(
                 "--require-approval",
                 "`--as <agent>`: only an external seat bridge waits for Owner approval",
+            ));
+        }
+        let no_role = m.get_flag("no-role");
+        if no_role && external_as.is_none() {
+            return Err(SeError::invalid(
+                "--no-role",
+                "`--as <agent>`: only an external seat bridge reads a saved agent role during initialize",
             ));
         }
         if project.is_some() && external_as.is_none() {
@@ -268,6 +276,7 @@ pub fn mcp_options(args: &[OsString]) -> Option<se_types::Result<McpOptions>> {
             external_as,
             project,
             require_approval,
+            no_role,
         })
     })();
     Some(result)
