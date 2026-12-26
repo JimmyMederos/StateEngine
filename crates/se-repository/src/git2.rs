@@ -11,6 +11,19 @@ pub(super) fn open_repository(root: &Path) -> Result<Repository, git2::Error> {
     Repository::open_ext(root, RepositoryOpenFlags::empty(), None::<&Path>)
 }
 
+/// Where the user's own ignore list would be: `core.excludesFile` of their
+/// Git settings, or Git's usual place. A repository's settings are not asked,
+/// so one that was only cloned cannot name a file to read. Runs nothing.
+pub fn user_ignore_list() -> Option<PathBuf> {
+    let set = git2::Config::open_default().and_then(|all| all.get_path("core.excludesFile"));
+    let usual = || {
+        let folder = std::env::var_os("XDG_CONFIG_HOME").filter(|folder| !folder.is_empty());
+        let home = || Some(std::env::home_dir()?.join(".config"));
+        Some(folder.map(PathBuf::from).or_else(home)?.join("git/ignore"))
+    };
+    set.ok().or_else(usual)
+}
+
 pub(super) fn check_fallback_index(root: &Path) -> Result<(), ScanError> {
     match Repository::discover_path(root, None::<&Path>) {
         Ok(git_dir) => {
@@ -393,6 +406,23 @@ impl Prepared {
     }
 }
 
+/// The working tree and index against `tree`. An index that is that tree
+/// cannot differ from it, so then only the working tree is compared.
+fn against<'a>(
+    repository: &'a Repository,
+    tree: &git2::Tree<'_>,
+    options: &mut DiffOptions,
+) -> Result<git2::Diff<'a>, git2::Error> {
+    if let Some(index) = crate::fast_scan::TreeIndex::of(repository.path(), tree.id()) {
+        let diff = repository.diff_index_to_workdir(None, Some(options))?;
+        // Otherwise it was written meanwhile, and which one was read is unknown.
+        if index.is_current(repository.path()) {
+            return Ok(diff);
+        }
+    }
+    repository.diff_tree_to_workdir_with_index(Some(tree), Some(options))
+}
+
 /// The working tree and index against `base`'s tree, untracked files
 /// included, as paths relative to `root` (which may sit below the top).
 pub(super) fn changed_paths(
@@ -429,8 +459,7 @@ pub(super) fn changed_paths(
         .context_lines(0)
         .interhunk_lines(0)
         .max_size(crate::diff::hunks::MAX_BYTES as i64);
-    let diff = repository
-        .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))
+    let diff = against(repository, &tree, &mut options)
         .map_err(|error| super::DiffError::Fallback(describe(error)))?;
     let root = root.canonicalize().map_err(|error| {
         super::DiffError::Fatal(format!("cannot identify the registered root: {error}"))
@@ -442,6 +471,8 @@ pub(super) fn changed_paths(
         paths: Vec::new(),
         more: false,
         hunks: crate::Hunks::new(),
+        deleted: std::collections::BTreeMap::new(),
+        added: std::collections::BTreeSet::new(),
     };
     let mut seen = std::collections::HashSet::new();
     for (at, delta) in diff.deltas().enumerate() {
@@ -467,15 +498,35 @@ pub(super) fn changed_paths(
         let text = text.to_owned();
         if seen.insert(text.clone()) {
             // A file whose lines cannot be read is changed as a whole.
-            if found.paths.len() < crate::diff::hunks::MAX_FILES
-                && let Ok(Some(hunks)) = file_hunks(repository, &diff, at, &delta)
-            {
-                found.hunks.insert(text.clone(), hunks);
+            if matches!(delta.status(), git2::Delta::Added | git2::Delta::Untracked) {
+                found.added.insert(text.clone());
+            }
+            if found.paths.len() < crate::diff::hunks::MAX_FILES {
+                if delta.status() == git2::Delta::Deleted
+                    && let Ok(Some(base)) = base_text(repository, &delta)
+                {
+                    found.deleted.insert(text.clone(), base);
+                } else if let Ok(Some(hunks)) = file_hunks(repository, &diff, at, &delta) {
+                    found.hunks.insert(text.clone(), hunks);
+                }
             }
             found.paths.push(text);
         }
     }
     Ok(found)
+}
+
+/// The base side of one delta, when it is a file of bounded size.
+fn base_text(
+    repository: &Repository,
+    delta: &git2::DiffDelta<'_>,
+) -> Result<Option<Vec<u8>>, git2::Error> {
+    let old = delta.old_file().id();
+    if old.is_zero() {
+        return Ok(None);
+    }
+    let base = repository.find_blob(old)?;
+    Ok((base.size() <= crate::diff::hunks::MAX_BYTES).then(|| base.content().to_vec()))
 }
 
 /// The changed lines of one delta, when it modified a text file.
@@ -485,14 +536,12 @@ fn file_hunks(
     at: usize,
     delta: &git2::DiffDelta<'_>,
 ) -> Result<Option<crate::FileHunks>, git2::Error> {
-    let old = delta.old_file().id();
-    if delta.status() != git2::Delta::Modified || old.is_zero() {
+    if delta.status() != git2::Delta::Modified {
         return Ok(None);
     }
-    let base = repository.find_blob(old)?;
-    if base.size() > crate::diff::hunks::MAX_BYTES {
+    let Some(base) = base_text(repository, delta)? else {
         return Ok(None);
-    }
+    };
     let Some(patch) = git2::Patch::from_diff(diff, at)? else {
         return Ok(None);
     };
@@ -507,7 +556,7 @@ fn file_hunks(
             return Ok(None);
         }
     }
-    Ok(runs.over(base.content().to_vec()))
+    Ok(runs.over(base))
 }
 
 #[cfg(any(windows, target_os = "macos"))]

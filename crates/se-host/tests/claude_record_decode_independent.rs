@@ -200,6 +200,30 @@ fn other_noise_payloads_and_mismatched_metadata_sessions_refuse() -> Result<()> 
     Ok(())
 }
 
+/// Bug: the first screenshot a tool returned was refused, which kept the cursor
+/// before it and ended the capture of the whole session there.
+#[test]
+fn what_a_tool_shows_never_ends_the_capture() -> Result<()> {
+    let base64 = json!({"type":"base64", "media_type":"image/png", "data":"iVBORw0KGgo="});
+    for content in [
+        json!([{"type":"image", "source":base64}]),
+        json!([{"type":"text", "text":"page 1"}, {"type":"document", "source":base64}]),
+        json!([{"type":"search_result", "source":"https://example.invalid", "title":"t", "content":[]}]),
+    ] {
+        let result = json!({"type":"tool_result", "tool_use_id":"call", "content":content});
+        assert!(decode(user(json!([result])))?.is_none(), "{result}");
+    }
+    let empty = json!({"type":"tool_result", "tool_use_id":"call"});
+    assert!(decode(user(json!([empty])))?.is_none());
+    let said = json!([{"type":"tool_result", "content":[{"type":"image", "source":base64}]}, {"type":"text", "text":"look"}]);
+    let said = decode(user(said))?.ok_or_else(|| se_types::SeError::invalid("turn", "text"))?;
+    assert_eq!(said.text.as_str(), "look");
+    // A file the person attached, such as a PDF.
+    let attached = json!([{"type":"document", "source":base64}]);
+    assert!(decode(user(attached))?.is_none());
+    Ok(())
+}
+
 #[test]
 fn malformed_tool_results_and_unknown_blocks_refuse() {
     for content in [

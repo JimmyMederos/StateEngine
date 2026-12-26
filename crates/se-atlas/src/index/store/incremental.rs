@@ -89,7 +89,9 @@ impl Store {
         match root.read_guarded_file(path)? {
             GuardedRead::Source(source) => {
                 resolver.insert(path);
-                if resolver.observe_manifest(path, &source.bytes) {
+                let mut changed = resolver.observe_manifest(path, &source.bytes);
+                changed |= path.ends_with(".json") && resolver.follow_settings(root);
+                if changed {
                     self.relink.removed = true;
                 }
                 self.update_file(resolver, path, &source)
@@ -123,8 +125,24 @@ impl Store {
             return Err(IndexError::Invalid("a policy-denied path is never indexed"));
         }
         let extracted = extract::extract(path, &source.bytes, source.prefix_only);
-        let mut record = FileRecord::new(path, source, extracted);
+        self.write_file(resolver, FileRecord::new(path, source, extracted))
+    }
+
+    /// List a link by its own path. The caller has seen that it is one.
+    pub fn index_link(&mut self, resolver: &mut Resolver, path: &str) -> Result<UpdateReport> {
+        if policy::file_denied(path) {
+            return Err(IndexError::Invalid("a policy-denied path is never indexed"));
+        }
+        // An import never resolves to a link: what it holds is not known.
+        resolver.remove(path);
+        self.write_file(resolver, FileRecord::link(path))
+    }
+
+    fn write_file(&mut self, resolver: &Resolver, mut record: FileRecord) -> Result<UpdateReport> {
+        let path = record.path.clone();
+        let path = path.as_str();
         let tx = self.connection_mut().transaction()?;
+        resolver.settle_imports(path, &mut record.extracted.imports);
         record.targets = resolve_targets(&tx, resolver, &record)?;
         let previous = file_hash(&tx, path)?;
         let file = write::upsert_file(&tx, None, &record)?;
@@ -158,6 +176,14 @@ impl Store {
             symbols,
             generation,
         })
+    }
+
+    /// Whether the index lists `path`.
+    pub fn holds(&self, path: &str) -> Result<bool> {
+        let mut select = self
+            .connection()
+            .prepare_cached("SELECT 1 FROM files WHERE path=?1")?;
+        Ok(select.exists([path])?)
     }
 
     /// Drop one file, tombstoning every posting it held.
@@ -370,8 +396,12 @@ fn in_line_order(symbols: HashMap<Vec<u8>, Existing>) -> Vec<(Vec<u8>, Existing)
     symbols
 }
 
-/// The history row of a symbol that left the file.
+/// The history row of a symbol that left the file; none for a member, whose
+/// type's own change tells it.
 fn removed_change(key: &[u8], old: Existing) -> Option<SymbolChange> {
+    if old.kind.is_some_and(SymbolKind::is_member) {
+        return None;
+    }
     Some(SymbolChange {
         key: <[u8; 32]>::try_from(key).ok()?,
         kind: ChangeKind::Removed,
@@ -413,14 +443,18 @@ fn diff_symbols(
             let name = write::intern_token(tx, &symbol.name.to_lowercase(), true)?.0;
             write::insert_symbol(&mut insert, symbol, file, parent, name, accuracy)?;
             ids[index] = Some(tx.last_insert_rowid());
-            diff.added.push(symbol.key);
-            changed.push(change(symbol, ChangeKind::Added));
+            // A member's edit is told as its type's own body change.
+            if !symbol.kind.is_member() {
+                diff.added.push(symbol.key);
+                changed.push(change(symbol, ChangeKind::Added));
+            }
             continue;
         };
-        if old.sig_hash != symbol.sig_hash {
+        let own = !symbol.kind.is_member();
+        if own && old.sig_hash != symbol.sig_hash {
             diff.signature_changed.push(symbol.key);
             changed.push(change(symbol, ChangeKind::SignatureChanged));
-        } else if old.body_hash != symbol.body_hash {
+        } else if own && old.body_hash != symbol.body_hash {
             diff.body_changed.push(symbol.key);
             changed.push(change(symbol, ChangeKind::BodyChanged));
         }
@@ -435,7 +469,7 @@ fn diff_symbols(
                 parent,
                 symbol.line,
                 symbol.end_line,
-                accuracy,
+                write::accuracy_code(symbol, accuracy),
                 exported,
                 symbol.sig,
                 symbol.sig_hash,
@@ -474,7 +508,7 @@ fn sync_imports(tx: &Transaction<'_>, file: i64, record: &FileRecord) -> Result<
         let (spelling, target, kind, re, names) = row?;
         let entry = existing
             .entry(spelling)
-            .or_insert_with(|| (BTreeSet::new(), kind, false, None));
+            .or_insert_with(|| (BTreeSet::new(), kind, re, names.clone()));
         if let Some(id) = target {
             entry.0.insert(id);
         }

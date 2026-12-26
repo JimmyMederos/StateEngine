@@ -1,14 +1,17 @@
-//! The Atlas inspect and map tools as an agent calls them: paging inputs
-//! decode, hints name tool parameters rather than CLI commands, and the wire
-//! budget is measured on the terminal-escaped reply.
-use se_core::ops::{AnyOp, AnyOutput, AtlasInspectOutput, AtlasMapOutput, decode_tool, mcp_tools};
+//! The Atlas tool as an agent calls it: paging inputs decode, hints name tool
+//! parameters rather than CLI commands, and the wire budget is measured on the
+//! terminal-escaped reply.
+use se_core::ops::{
+    AnyOp, AnyOutput, AskAnswer, AskReply, AtlasAskOutput, AtlasFindOutput, AtlasInspectOutput,
+    ReadAs, decode_operation, decode_tool, mcp_tools,
+};
 use se_mcp::{McpBackend, McpReply, dispatch};
 use se_types::{
     Read, Result, Secret,
     code::{
         Answer, CacheEpoch, CodePointer, Coverage, FileCoverage, FileId, Generation, IndexState,
         IndexSummary, InspectCandidate, InspectFocus, InspectSection, Outline, OutlineSymbol,
-        Position, RelativePath, RepoMap, RootId, SnapshotFreshness, Span, SymbolId, SymbolKind,
+        Position, QueryText, RelativePath, RootId, SnapshotFreshness, Span, SymbolId, SymbolKind,
     },
 };
 use serde_json::{Value, json};
@@ -56,6 +59,22 @@ fn answer<T>(data: Read<T>) -> std::result::Result<Answer<Read<T>>, Box<dyn std:
     })
 }
 
+/// `reply` as the tool answers one question with it.
+fn asked(
+    question: &str,
+    reply: AskReply,
+) -> std::result::Result<AnyOutput, Box<dyn std::error::Error>> {
+    Ok(AtlasAskOutput {
+        answers: vec![AskAnswer {
+            question: QueryText::new(question)?,
+            read_as: ReadAs::Name,
+            missing: None,
+            reply,
+        }],
+    }
+    .into())
+}
+
 fn span(line: u32) -> Span {
     let at = Position {
         line,
@@ -90,41 +109,40 @@ fn encoded_len(value: &Value) -> std::result::Result<usize, Box<dyn std::error::
 }
 
 #[test]
-fn inspect_and_map_tools_take_paging_inputs() -> Check {
+fn the_tool_takes_paging_inputs_and_the_commands_keep_their_rules() -> Check {
     let tools = mcp_tools()?;
-    let inspect = tools
+    let ask = tools
         .iter()
-        .find(|tool| tool.name == "stateengine_atlas_inspect")
-        .ok_or("inspect tool absent")?;
-    for field in ["section", "cursor", "include_body"] {
+        .find(|tool| tool.name == "stateengine_atlas")
+        .ok_or("stateengine_atlas absent")?;
+    for field in ["section", "cursor"] {
         assert!(
-            inspect.input_schema["properties"].get(field).is_some(),
+            ask.input_schema["properties"].get(field).is_some(),
             "{field} is not advertised"
         );
     }
-    assert!(
-        tools
-            .iter()
-            .any(|tool| tool.name == "stateengine_atlas_map")
-    );
-    let AnyOp::AtlasInspect(input) = decode_tool(
-        "stateengine_atlas_inspect",
+    let AnyOp::AtlasAsk(input) = decode_tool(
+        "stateengine_atlas",
+        json!({"query":"alpha","section":"refs","cursor":"r1_20-"}),
+    )?
+    else {
+        return Err("not a question".into());
+    };
+    assert_eq!(input.section, Some(InspectSection::Refs));
+    assert!(input.options.cursor.is_some());
+    let AnyOp::AtlasInspect(input) = decode_operation(
+        "atlas.inspect",
         json!({"target":"alpha","section":"refs","cursor":"r1_20-","include_body":false}),
+        None,
     )?
     else {
         return Err("not an inspect input".into());
     };
-    assert_eq!(input.section, Some(InspectSection::Refs));
     assert!(!input.include_body && input.options.cursor.is_some());
-    assert!(
-        decode_tool(
-            "stateengine_atlas_inspect",
-            json!({"target":"alpha","cursor":"r1_20-"})
-        )
-        .is_err()
-    );
-    assert!(decode_tool("stateengine_atlas_map", json!({})).is_ok());
-    assert!(decode_tool("stateengine_atlas_map", json!({"limit":5})).is_err());
+    let unnamed = json!({"target":"alpha","cursor":"r1_20-"});
+    assert!(decode_operation("atlas.inspect", unnamed, None).is_err());
+    assert!(decode_operation("atlas.map", json!({}), None).is_ok());
+    assert!(decode_operation("atlas.map", json!({"limit":5}), None).is_err());
     Ok(())
 }
 
@@ -138,9 +156,11 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
             name: format!("declaration_number_{line}"),
             kind: SymbolKind::Function,
             span: span(line),
+            members: None,
         })
         .collect();
     let outline = Outline {
+        link: false,
         file: CodePointer {
             file: FileId([4; 16]),
             path: path.clone(),
@@ -161,41 +181,40 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
         path: path.clone(),
         lines: (line, line),
         sig: Some("pub fn wide()".into()),
+        container: None,
+        uses: None,
+        blocks: Vec::new(),
+        more_blocks: 0,
+        apart: false,
     };
     fn unknown<T>() -> std::result::Result<Answer<Read<T>>, Box<dyn std::error::Error>> {
         answer(Read::Unknown {
             what: "fixture".into(),
         })
     }
-    let output: AnyOutput = AtlasInspectOutput {
+    let inspected = AtlasInspectOutput {
         focus: Some(InspectFocus::Candidates {
             items: vec![candidate(1), candidate(9)],
             capped: false,
+            members: 0,
         }),
         outline: Some(answer(Read::Present { value: outline })?),
         refs: Some(unknown()?),
         impact: Some(unknown()?),
         changes: Some(unknown()?),
-    }
-    .into();
+    };
+    let output = asked("wide", AskReply::Inspect(Box::new(inspected)))?;
     let mut backend = Fixed {
         output: serde_json::to_value(&output)?,
         limit: 32768,
     };
-    let reply = call(
-        &mut backend,
-        "stateengine_atlas_inspect",
-        json!({"target":"wide"}),
-    )
-    .await?;
+    let reply = call(&mut backend, "stateengine_atlas", json!({"query":"wide"})).await?;
     let text = reply["result"]["content"][0]["text"]
         .as_str()
         .ok_or("no text")?;
-    assert!(text.starts_with("# 2 definitions"), "{text}");
-    assert!(
-        text.contains("call again with section \"outline\""),
-        "{text}"
-    );
+    assert!(text.contains("\n2 definitions of wide; "), "{text}");
+    assert!(text.contains("(section \"outline\")"), "{text}");
+    assert!(!text.contains("--section"), "{text}");
     assert!(!text.contains("se atlas"), "{text}");
     Ok(())
 }
@@ -203,18 +222,12 @@ async fn inspect_hints_name_tool_parameters_never_cli_commands() -> Check {
 #[tokio::test]
 async fn the_wire_budget_counts_terminal_escapes() -> Check {
     // Each U+202E is three raw bytes but a six-byte escape on the wire.
-    let area = "\u{202e}".repeat(250);
-    let map = RepoMap {
-        files: 8,
-        current: true,
-        areas: (0..8).map(|n| (format!("{area}{n}"), 1)).collect(),
-        hubs: Vec::new(),
-        complete: true,
+    let found = AtlasFindOutput {
+        answer: answer(Read::Unknown {
+            what: "\u{202e}".repeat(2000),
+        })?,
     };
-    let output: AnyOutput = AtlasMapOutput {
-        answer: answer(Read::Present { value: map })?,
-    }
-    .into();
+    let output = asked("wide", found.into_reply())?;
     let raw = serde_json::to_vec(&output)?.len();
     let limit = 9000;
     assert!(raw < limit - 512, "fixture must fit before escaping: {raw}");
@@ -225,8 +238,8 @@ async fn the_wire_budget_counts_terminal_escapes() -> Check {
     for format in ["json", "compact"] {
         let reply = call(
             &mut backend,
-            "stateengine_atlas_map",
-            json!({"format":format}),
+            "stateengine_atlas",
+            json!({"query":"wide","format":format}),
         )
         .await?;
         // Never a reply past the cap, whichever way the answer is refused.

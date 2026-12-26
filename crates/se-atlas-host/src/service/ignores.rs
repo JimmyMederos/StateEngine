@@ -1,41 +1,40 @@
-//! Discovery's ignore rules, applied to paths the watcher reports, so a file
-//! that `.gitignore` or `.atlasignore` excludes never enters the index
-//! between reconciles. Rule files are read through custody, matched the way
-//! discovery matches them (each ancestor directory first, deeper rules
-//! last), and cached per directory until any rule file changes.
-use crate::service::filter;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use se_atlas::index::custody::{GuardedRead, IndexSourceRoot};
-use std::{collections::HashMap, path::Path};
+//! Discovery's rules, applied to paths the watcher reports, so a file left
+//! out of the index never enters it between reconciles. What each folder
+//! says is read once and kept until a rule file changes, or what the index is
+//! held to.
+use se_atlas::index::{
+    custody::IndexSourceRoot,
+    rules::{self, Level, Neighbours, Verdict},
+};
+use std::{collections::HashMap, sync::Arc};
 
-const RULE_FILES: [&str; 2] = [".gitignore", ".atlasignore"];
-/// Rule file bytes discovery accepts.
-const MAX_RULE_BYTES: usize = 64 * 1024;
+/// Files whose coming, going or change can move the verdict on others.
+const RULE_FILES: [&str; 4] = [
+    ".gitignore",
+    ".atlasignore",
+    rules::CACHE_TAG,
+    rules::PYTHON_ENVIRONMENT,
+];
 /// Directories whose rules are kept before the cache starts over.
-const MAX_CACHED: usize = 1024;
+const MAX_CACHED: usize = 4096;
 
-/// Whether `path` names an ignore rule file, whose change re-reads them all.
+/// Whether `path` names a rule or marker file, whose change re-reads them all.
 pub(crate) fn is_rule_file(path: &str) -> bool {
     let leaf = path.rsplit('/').next().unwrap_or(path);
     RULE_FILES.contains(&leaf)
 }
 
-enum DirRules {
-    Rules(Vec<Gitignore>),
-    /// An ignore file in this directory exceeded `MAX_RULE_BYTES`; fail closed
-    /// for every path inside its subtree.
-    Oversized,
-}
-
+/// What each folder said, `None` for one left out with everything below it.
 #[derive(Default)]
 pub(crate) struct Ignores {
-    global: Option<Gitignore>,
-    rules: HashMap<String, DirRules>,
+    levels: HashMap<String, Option<Arc<Level>>>,
+    /// What [`IndexSourceRoot::said`] was when they were read.
+    said: u64,
 }
 
 impl Ignores {
     pub fn clear(&mut self) {
-        self.rules.clear();
+        self.levels.clear();
     }
 
     /// Whether discovery would skip the file `path`, or a directory above it.
@@ -49,97 +48,59 @@ impl Ignores {
     }
 
     fn skipped(&mut self, source: &IndexSourceRoot, path: &str, leaf_directory: bool) -> bool {
-        let physical = source.physical_root();
-        if self.global.is_none() {
-            let patterns = filter::global_patterns();
-            self.global = build(physical, patterns.iter().map(String::as_str));
+        if self.levels.len() >= MAX_CACHED || self.said != source.said() {
+            self.levels.clear();
+            self.said = source.said();
         }
-        let parts: Vec<&str> = path.split('/').collect();
-        let mut chain = vec![String::new()];
-        for at in 0..parts.len() {
-            let entry = parts[..=at].join("/");
-            let directory = leaf_directory || at + 1 < parts.len();
-            for dir in &chain {
-                self.load(source, dir);
-            }
-            if self.matches(physical, &chain, &entry, directory) {
+        let mut chain: Vec<Arc<Level>> = Vec::new();
+        match self.level(source, &chain, "", Verdict::Keep) {
+            Some(root) => chain.push(root),
+            None => return true,
+        }
+        let ends = path.match_indices('/').map(|(at, _)| (at, true));
+        for (end, directory) in ends.chain([(path.len(), leaf_directory)]) {
+            let Some(entry) = path.get(..end) else {
+                return false;
+            };
+            let above: Vec<&Level> = chain.iter().map(Arc::as_ref).collect();
+            let verdict = rules::judge(source, &above, entry, directory);
+            if matches!(verdict, Verdict::Skip(_)) {
                 return true;
             }
             if directory {
-                chain.push(entry);
+                match self.level(source, &chain, entry, verdict) {
+                    Some(level) => chain.push(level),
+                    None => return true,
+                }
             }
         }
         false
     }
 
-    fn matches(&self, physical: &Path, chain: &[String], entry: &str, directory: bool) -> bool {
-        if chain
-            .iter()
-            .any(|dir| matches!(self.rules.get(dir), Some(DirRules::Oversized)))
-        {
-            return true;
+    /// What `folder` says, read through custody the first time.
+    fn level(
+        &mut self,
+        source: &IndexSourceRoot,
+        chain: &[Arc<Level>],
+        folder: &str,
+        verdict: Verdict,
+    ) -> Option<Arc<Level>> {
+        if let Some(known) = self.levels.get(folder) {
+            return known.clone();
         }
-        let absolute = physical.join(entry);
-        let mut ignored = self
-            .global
-            .as_ref()
-            .is_some_and(|global| global.matched(&absolute, directory).is_ignore());
-        for dir in chain {
-            let Some(DirRules::Rules(list)) = self.rules.get(dir) else {
-                continue;
-            };
-            for rules in list {
-                let matched = rules.matched(&absolute, directory);
-                if matched.is_ignore() {
-                    ignored = true;
-                } else if matched.is_whitelist() {
-                    ignored = false;
-                }
-            }
-        }
-        ignored
+        let above: Vec<&Level> = chain.iter().map(Arc::as_ref).collect();
+        let parent = folder.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let near = Neighbours {
+            inside: &|name| source.holds(folder, name),
+            beside: &|name| source.holds(parent, name),
+            repository: &|| source.judged_by(folder),
+        };
+        // A changed root fails the read that follows; nothing is kept of it.
+        let (level, _) = Level::open(source, &above, folder, verdict, &near).ok()?;
+        let level = level.ok().map(Arc::new);
+        self.levels.insert(folder.to_owned(), level.clone());
+        level
     }
-
-    /// Read one directory's rule files. An oversized rule file marks the
-    /// directory fail-closed so nothing in its subtree is indexed; an
-    /// unreadable or absent rule file applies no rules, matching discovery.
-    fn load(&mut self, source: &IndexSourceRoot, directory: &str) {
-        if self.rules.contains_key(directory) {
-            return;
-        }
-        if self.rules.len() >= MAX_CACHED {
-            self.rules.clear();
-        }
-        let base = source.physical_root().join(directory);
-        let mut rules = Vec::new();
-        for name in RULE_FILES {
-            let relative = if directory.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{directory}/{name}")
-            };
-            let Ok(GuardedRead::Source(file)) = source.read_guarded_file(&relative) else {
-                continue;
-            };
-            if file.prefix_only || file.bytes.len() > MAX_RULE_BYTES {
-                self.rules.insert(directory.to_owned(), DirRules::Oversized);
-                return;
-            }
-            let text = String::from_utf8_lossy(&file.bytes);
-            rules.extend(build(&base, text.lines()));
-        }
-        self.rules
-            .insert(directory.to_owned(), DirRules::Rules(rules));
-    }
-}
-
-fn build<'l>(base: &Path, lines: impl Iterator<Item = &'l str>) -> Option<Gitignore> {
-    let mut builder = GitignoreBuilder::new(base);
-    for line in lines {
-        // Git skips a line it cannot read; so does discovery.
-        let _ = builder.add_line(None, line);
-    }
-    builder.build().ok()
 }
 
 #[cfg(test)]
@@ -161,7 +122,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("other"))?;
         std::fs::write(
             dir.join("sub/.gitignore"),
-            format!("private/local.ts\n{}\n", "#".repeat(70_000)),
+            format!("private/local.ts\n{}\n", "#".repeat(rules::MAX_RULE_BYTES)),
         )?;
         std::fs::write(
             dir.join("sub/private/local.ts"),

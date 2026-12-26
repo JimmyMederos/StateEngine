@@ -38,12 +38,15 @@ pub(super) async fn call(
                 );
             };
             if output.family() == expected {
-                let text = if format == AtlasFormat::Json {
+                let rendered = if format == AtlasFormat::Json {
                     let mut presented = value.clone();
                     crate::presentation::compact_ids(&mut presented);
-                    Ok(se_types::terminal::json(&presented.to_string()).into_owned())
+                    Ok((
+                        se_types::terminal::json(&presented.to_string()).into_owned(),
+                        false,
+                    ))
                 } else {
-                    crate::compact(
+                    crate::compact_checked(
                         &output,
                         limit.saturating_sub(256),
                         explain,
@@ -55,9 +58,12 @@ pub(super) async fn call(
                         })
                     })
                 };
-                let rejected = required && output.atlas_exit(true) != Some(0);
-                match text {
-                    Ok(text) => json!({"content":[{"type":"text","text":text}],"isError":rejected}),
+                match rendered {
+                    Ok((text, truncated)) => {
+                        let rejected =
+                            required && (truncated || output.atlas_exit(true) != Some(0));
+                        json!({"content":[{"type":"text","text":text}],"isError":rejected})
+                    }
                     Err(error) => return failure(id, &error, limit),
                 }
             } else {

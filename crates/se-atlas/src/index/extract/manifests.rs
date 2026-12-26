@@ -3,6 +3,7 @@
 //! Parsing stays bounded, dependency-free, and panic-free: only the `module`
 //! directive from `go.mod` and `[package]` / `[lib]` names & library path from
 //! `Cargo.toml` are read.
+use super::paths::{dir_of, normalize};
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
@@ -26,7 +27,7 @@ pub(crate) fn parse_go_mod(bytes: &[u8]) -> Option<String> {
     let body = &bytes[..bytes.len().min(MAX_MANIFEST_BYTES)];
     let text = String::from_utf8_lossy(body);
     for line in text.lines() {
-        let trimmed = strip_go_comment(line).trim();
+        let trimmed = strip_comment(line, "//", b"\"`").trim();
         let Some(rest) = trimmed.strip_prefix("module") else {
             continue;
         };
@@ -62,7 +63,7 @@ pub(crate) fn parse_cargo_toml(manifest_path: &str, bytes: &[u8]) -> Option<Carg
     let mut lib_rel: Option<String> = None;
 
     for line in text.lines() {
-        let trimmed = strip_toml_comment(line).trim();
+        let trimmed = strip_comment(line, "#", b"\"'").trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -114,11 +115,12 @@ pub(crate) fn parse_cargo_toml(manifest_path: &str, bytes: &[u8]) -> Option<Carg
     })
 }
 
-/// Canonical BLAKE3 digest of all parsed Cargo and Go manifest mappings.
+/// The start of a canonical BLAKE3 digest: all parsed Cargo and Go manifest
+/// mappings.
 pub(crate) fn digest(
     manifest_crates: &std::collections::HashMap<String, CargoCrate>,
     go_modules: &std::collections::HashMap<String, (String, String)>,
-) -> [u8; 32] {
+) -> blake3::Hasher {
     let mut hasher = blake3::Hasher::new();
     let mut crates: Vec<(&str, &CargoCrate)> = manifest_crates
         .iter()
@@ -150,10 +152,12 @@ pub(crate) fn digest(
         hasher.update(dir.as_bytes());
         hasher.update(b"\0");
     }
-    *hasher.finalize().as_bytes()
+    hasher
 }
 
-fn strip_go_comment(line: &str) -> &str {
+/// `line` up to the first `marker` outside a string. Only a string in
+/// double quotes has escapes.
+fn strip_comment<'x>(line: &'x str, marker: &str, quotes: &[u8]) -> &'x str {
     let bytes = line.as_bytes();
     let mut quote: Option<u8> = None;
     let mut i = 0;
@@ -170,38 +174,9 @@ fn strip_go_comment(line: &str) -> &str {
                 }
             }
             None => {
-                if matches!(b, b'"' | b'`') {
+                if quotes.contains(&b) {
                     quote = Some(b);
-                } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                    return &line[..i];
-                }
-            }
-        }
-        i += 1;
-    }
-    line
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) => {
-                if b == b'\\' && q == b'"' {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    quote = None;
-                }
-            }
-            None => {
-                if matches!(b, b'"' | b'\'') {
-                    quote = Some(b);
-                } else if b == b'#' {
+                } else if bytes[i..].starts_with(marker.as_bytes()) {
                     return &line[..i];
                 }
             }
@@ -235,22 +210,4 @@ fn parse_toml_string(value: &str) -> Option<String> {
         }
     }
     Some(out)
-}
-
-fn dir_of(path: &str) -> &str {
-    path.rfind('/').map_or("", |at| &path[..=at])
-}
-
-fn normalize(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            part => parts.push(part),
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
 }

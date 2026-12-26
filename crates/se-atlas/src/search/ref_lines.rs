@@ -1,6 +1,8 @@
 //! Lexical-aware reference line scanning and classification for `query::refs`.
 use super::{
     confirm::{FileRead, hit_text, read_masked_lines_with},
+    ref_listed::line_use,
+    ref_members::{Member, scan_member_file},
     ref_scope::{
         FileContext, ImplTracker, LineTail, ParamScope, build_file_context, dot_receiver_before,
         prev_ident, single_arrow_param,
@@ -8,8 +10,9 @@ use super::{
 };
 use crate::index::{
     custody::IndexSourceRoot,
-    extract::{Grammar, declared::norm_segment, find_words},
+    extract::{Grammar, declared::norm_segment, find_words, generic},
 };
+use crate::query::trace::commands;
 use se_types::code::ReferenceKind as K;
 use std::collections::HashSet;
 
@@ -25,6 +28,8 @@ pub(crate) enum TargetProfile {
     Callable(bool),
     Type,
     Value,
+    /// A field or an enum value, which a bare word does not name.
+    Member(Member),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +54,14 @@ pub(crate) struct RefScanSpec<'a> {
     pub kinds: &'a [K],
 }
 
+impl RefScanSpec<'_> {
+    /// Whether a line declares the target, or only names its own package.
+    pub fn declares(&self, place: (i64, u32), code: &str) -> bool {
+        let file = self.profile == TargetProfile::File;
+        self.declarations.contains(&place) || !file && names_package(code)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LocalEntry {
     depth: i32,
@@ -56,6 +69,20 @@ struct LocalEntry {
 }
 
 pub(crate) fn scan_ref_file(
+    root: &IndexSourceRoot,
+    path: &str,
+    file_id: i64,
+    name_only: bool,
+    spec: &RefScanSpec<'_>,
+    emit: impl FnMut(u32, String, K),
+) -> FileRead {
+    match spec.profile {
+        TargetProfile::Member(member) => scan_member_file(root, path, file_id, member, spec, emit),
+        _ => scan_declared_file(root, path, file_id, name_only, spec, emit),
+    }
+}
+
+fn scan_declared_file(
     root: &IndexSourceRoot,
     path: &str,
     file_id: i64,
@@ -77,8 +104,12 @@ pub(crate) fn scan_ref_file(
         root,
         path,
         is_file,
-        |grammar, raw, masked| build_file_context(grammar, raw, masked, is_file, need_dynamic),
+        |grammar, raw, masked| {
+            build_file_context(grammar.base(), raw, masked, is_file, need_dynamic)
+        },
         |ctx, line_start, grammar, line, raw, code, comments| {
+            // A component file is read by the rules of the code it carries.
+            let grammar = grammar.base();
             let indent = code.bytes().take_while(u8::is_ascii_whitespace).count() as i32;
             let in_py_header = grammar == Grammar::Python
                 && ctx
@@ -91,8 +122,13 @@ pub(crate) fn scan_ref_file(
                     stack.retain(|e| e.depth <= indent);
                 }
             }
-            let imp = import_state(code, &mut imp_block);
-            let kind = if spec.declarations.contains(&(file_id, line)) {
+            let imp = match grammar.listed() {
+                Some(listed) => {
+                    (is_file && generic::imports::is_import(listed, raw, code)).then_some(K::Import)
+                }
+                None => import_state(code, &mut imp_block),
+            };
+            let kind = if spec.declares((file_id, line), code) {
                 None
             } else if is_file {
                 let has = |s: &str| {
@@ -110,26 +146,25 @@ pub(crate) fn scan_ref_file(
                 for (&(name, case_exact, member_filter), stack) in
                     spec.names.iter().zip(&mut locals)
                 {
-                    if let Some(k) = symbol_line(
-                        code,
-                        name,
-                        LineEnv {
-                            case_exact,
-                            member_filter,
-                            line_tail: &line_tail,
-                            impl_tracker: &impl_tracker,
-                            ctx,
-                            line_start,
-                            line,
-                            grammar,
-                            name_only,
-                            imp,
-                            depth,
-                            indent,
-                        },
-                        spec,
-                        stack,
-                    ) {
+                    let env = LineEnv {
+                        case_exact,
+                        member_filter,
+                        line_tail: &line_tail,
+                        impl_tracker: &impl_tracker,
+                        ctx,
+                        line_start,
+                        line,
+                        grammar,
+                        name_only,
+                        imp,
+                        depth,
+                        indent,
+                    };
+                    let used = match grammar.listed() {
+                        Some(listed) => line_use(listed, raw, code, name, &env, spec),
+                        None => symbol_line(code, name, env, spec, stack),
+                    };
+                    if let Some(k) = used {
                         best = pick(best, k);
                     }
                 }
@@ -152,22 +187,59 @@ pub(crate) fn scan_ref_file(
             let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
                 return false;
             };
-            emit(line, hit_text(raw), k);
+            emit(line, hit_text(raw, first_spot(spec, code)), k);
             true
         },
     )
 }
 
-struct LineEnv<'a> {
-    case_exact: bool,
-    member_filter: MemberFilter<'a>,
+/// Whether a line only names a package: `package a.notes` uses no field
+/// `notes`. Swift opens declarations with the same word.
+fn names_package(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    matches!(words.next(), Some("package" | "namespace"))
+        && words.next().is_some_and(|name| !name.contains(['(', '=']))
+        && words.next().is_none()
+}
+
+/// Where a line says `name`; a `member`'s not in a package's name, as in an
+/// import of `a.notes.B`. C# also opens statements with `using`.
+pub(crate) fn said_at(line: &str, name: &str, member: bool) -> Vec<(usize, usize)> {
+    let mut spots = find_words(line, name, true);
+    let first = line.split_whitespace().next();
+    if member && matches!(first, Some("import" | "using" | "from" | "use")) {
+        let path = line.find(['(', '=', ';']).unwrap_or(line.len());
+        let part = |end| line.get(end..path).unwrap_or_default();
+        spots.retain(|(_, end)| !part(*end).starts_with(['.', ':', '/', '\\']));
+    }
+    if member && names_package(line) {
+        spots.clear();
+    }
+    spots
+}
+
+/// Where the first of the names stands in a line. Masked code keeps every
+/// byte where it was, so the place holds for the raw line too.
+pub(super) fn first_spot(spec: &RefScanSpec<'_>, code: &str) -> usize {
+    let names = spec.names.iter();
+    let spots = names.filter_map(|&(name, case_exact, _)| {
+        find_words(code, name, case_exact)
+            .first()
+            .map(|(at, _)| *at)
+    });
+    spots.min().unwrap_or(0)
+}
+
+pub(super) struct LineEnv<'a> {
+    pub case_exact: bool,
+    pub member_filter: MemberFilter<'a>,
     line_tail: &'a LineTail,
     impl_tracker: &'a ImplTracker,
     ctx: &'a FileContext,
     line_start: usize,
     line: u32,
     grammar: Grammar,
-    name_only: bool,
+    pub name_only: bool,
     imp: Option<K>,
     depth: i32,
     indent: i32,
@@ -184,7 +256,7 @@ struct UseSite<'a> {
     verified_member: bool,
 }
 
-fn matches_member_filter(env: &LineEnv<'_>, before: &str, start: usize) -> bool {
+pub(super) fn matches_member_filter(env: &LineEnv<'_>, before: &str, start: usize) -> bool {
     match env.member_filter {
         MemberFilter::Any => true,
         MemberFilter::Receiver(want) => dot_receiver_before(before, env.line_tail) == Some(want),
@@ -259,6 +331,11 @@ fn symbol_line(
         if !matches_member_filter(&env, before, start) {
             continue;
         }
+        // `re-run-job` is one name in a shell script, and `--run-job` none.
+        let dashed = code[..start].ends_with('-') || code[end..].starts_with('-');
+        if env.grammar == Grammar::Shell && dashed {
+            continue;
+        }
         if let Some(kind) = env.imp {
             if !bad_qual(
                 code,
@@ -331,7 +408,7 @@ fn symbol_line(
     best
 }
 
-fn import_state(line: &str, block: &mut Option<(K, i32)>) -> Option<K> {
+pub(super) fn import_state(line: &str, block: &mut Option<(K, i32)>) -> Option<K> {
     let t = line.trim_start();
     let d: i32 = t
         .bytes()
@@ -374,6 +451,22 @@ fn classify_use(site: &UseSite<'_>, env: &LineEnv<'_>, spec: &RefScanSpec<'_>) -
     let call = site.after.starts_with('(')
         || site.after.starts_with("::<")
         || site.after.starts_with("!(");
+    let callable = matches!(spec.profile, TargetProfile::Callable(_));
+    let (code, start) = (site.code, site.start);
+    let end = start + site.name.len();
+    if env.grammar == Grammar::Shell && callable && commands(code, start, end) {
+        let (quals, tracker) = (spec.expected_qualifiers, env.impl_tracker);
+        let other = bad_qual(
+            code,
+            start,
+            site.before,
+            quals,
+            env.grammar,
+            tracker,
+            env.depth,
+        );
+        return (!other).then_some(K::Call);
+    }
     if site.before.ends_with("::") {
         let ok = !bad_qual(
             site.code,
@@ -426,7 +519,8 @@ fn classify_use(site: &UseSite<'_>, env: &LineEnv<'_>, spec: &RefScanSpec<'_>) -
                 || site.after.starts_with(['<', '{']);
             Some(if ty { K::TypeUse } else { K::ValueUse })
         }
-        TargetProfile::Value | TargetProfile::File => {
+        // A member's lines are read by `ref_members`.
+        TargetProfile::Value | TargetProfile::File | TargetProfile::Member(_) => {
             (!(site.shadowed && env.name_only)).then_some(K::ValueUse)
         }
     }
@@ -457,7 +551,7 @@ fn bad_qual(
     !expected.contains(&norm_segment(q))
 }
 
-fn pick(cur: Option<K>, next: K) -> Option<K> {
+pub(super) fn pick(cur: Option<K>, next: K) -> Option<K> {
     let ord = [K::ValueUse, K::TypeUse, K::Call, K::Import, K::Export];
     let r = |k| ord.iter().position(|x| *x == k);
     Some(cur.filter(|&p| r(p) >= r(next)).unwrap_or(next))

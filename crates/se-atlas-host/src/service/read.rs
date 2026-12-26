@@ -6,9 +6,14 @@ use crate::service::{
     error::index_error,
     reconcile,
     root::Root,
-    wire::{find, history, nav, outline},
+    wire::{find, history, nav, outline, trace},
 };
-use se_atlas::query::{Answer as Found, Resolved, Target, hooks::hooks, outline::OutlineRequest};
+use se_atlas::query::{
+    Answer as Found, Resolved, SymbolRef, Target,
+    hooks::hooks,
+    outline::OutlineRequest,
+    target::{Namesakes, namesakes},
+};
 use se_types::code::AtlasText as _;
 use se_types::{
     AgentId, EventId, Page, Read, Result,
@@ -16,7 +21,7 @@ use se_types::{
         Answer, AtlasActor, AtlasPrincipal, AtlasTarget, ChangesQuery, CodeChange, CoverageReason,
         FindQuery, Impact, ImpactQuery, IndexState, Outline, OutlineQuery, QueryText, RecordHit,
         RecordPointer, ReferenceHit, RefsQuery, RelativePath, RepoHub, RepoMap, ResumeCode,
-        ResumeRequest, SearchResults,
+        ResumeRequest, SearchResults, Trace, TraceQuery,
     },
 };
 use std::time::Instant;
@@ -113,11 +118,13 @@ impl Root {
         query: &FindQuery,
         records: &dyn RecordCheck,
     ) -> Result<Answer<Read<SearchResults>>> {
+        self.shared.maybe_refresh_tracked();
         let (index, dirty) = self.shared.snapshot()?;
         find::find(&self.shared, &index, &dirty, query, records)
     }
 
     pub fn refs(&self, query: &RefsQuery) -> Result<Answer<Read<Page<ReferenceHit>>>> {
+        self.shared.maybe_refresh_tracked();
         let (index, dirty) = self.shared.snapshot()?;
         nav::refs(&self.shared, &index, &dirty, query)
     }
@@ -127,8 +134,31 @@ impl Root {
         query: &ImpactQuery,
         records: &dyn RecordCheck,
     ) -> Result<Answer<Read<Impact>>> {
+        self.impact_of(self.walk_impact(query)?, query, records)
+    }
+
+    /// The walk behind [`Self::impact`], which is most of its work and checks
+    /// no record, so several may run at once.
+    pub(crate) fn walk_impact(&self, query: &ImpactQuery) -> Result<nav::ImpactWalk> {
+        self.shared.maybe_refresh_tracked();
+        nav::walk_impact(&self.shared, query)
+    }
+
+    /// The answer to `query` from its walk.
+    pub(crate) fn impact_of(
+        &self,
+        walk: nav::ImpactWalk,
+        query: &ImpactQuery,
+        records: &dyn RecordCheck,
+    ) -> Result<Answer<Read<Impact>>> {
+        nav::impact(&self.shared, walk, query, records)
+    }
+
+    /// Who calls a function, what it calls, or how one reaches another.
+    pub fn trace(&self, query: &TraceQuery) -> Result<Answer<Read<Trace>>> {
+        self.shared.maybe_refresh_tracked();
         let (index, dirty) = self.shared.snapshot()?;
-        nav::impact(&self.shared, &index, &dirty, query, records)
+        trace::trace(&self.shared, &index, &dirty, query)
     }
 
     pub fn outline(
@@ -136,6 +166,7 @@ impl Root {
         query: &OutlineQuery,
         records: &dyn RecordCheck,
     ) -> Result<Answer<Read<Outline>>> {
+        self.shared.maybe_refresh_tracked();
         let (index, dirty) = self.shared.snapshot()?;
         outline::outline(&self.shared, &index, &dirty, query, records)
     }
@@ -184,6 +215,28 @@ impl Root {
         })
     }
 
+    /// What else bears the name of resolved `symbols`.
+    pub fn namesakes(&self, symbols: &[SymbolRef]) -> Result<Namesakes> {
+        self.shared
+            .with_reader(|reader| namesakes(reader, symbols).map_err(|e| index_error(&e)))
+    }
+
+    /// Indexed paths ending in `ending`, and whether there are more.
+    #[cfg(feature = "listener")]
+    pub fn paths_ending(&self, ending: &str, limit: usize) -> Result<(Vec<String>, bool)> {
+        self.shared.with_reader(|reader| {
+            se_atlas::query::paths_ending(reader, ending, limit).map_err(|e| index_error(&e))
+        })
+    }
+
+    /// Indexed paths inside `folder`, and whether there are more.
+    #[cfg(feature = "listener")]
+    pub fn paths_inside(&self, folder: &str, limit: usize) -> Result<(Vec<String>, bool)> {
+        self.shared.with_reader(|reader| {
+            se_atlas::query::paths_inside(reader, folder, limit).map_err(|e| index_error(&e))
+        })
+    }
+
     /// The orientation map of this root, from SQL alone. `current` is false
     /// while the index builds, catches up or holds files changed since.
     /// `None` when the map could not be read before `deadline`.
@@ -210,6 +263,24 @@ impl Root {
                 .collect(),
             complete: map.more_areas == 0 && !map.more_hubs,
         }))
+    }
+
+    /// The index held to a fresh count of this root's files.
+    pub fn repo_coverage(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<Option<se_types::code::RepoCoverage>> {
+        self.shared.maybe_refresh_tracked();
+        let Some(source) = self.shared.source() else {
+            return Ok(None);
+        };
+        let (index, dirty) = self.shared.snapshot()?;
+        let current = map_is_current(&index, &dirty);
+        self.shared.with_reader(|reader| {
+            se_atlas::query::coverage::coverage(reader, &source, current, deadline)
+                .map(Some)
+                .map_err(|e| index_error(&e))
+        })
     }
 
     /// A unique definition of `name`, with its importers from SQL and its
@@ -282,10 +353,10 @@ impl Root {
         let Some(source) = self.shared.source() else {
             return Ok(None);
         };
-        if reconcile::stat(&source, path)
-            .map_err(|e| index_error(&e))?
-            .is_none()
-        {
+        let facts = reconcile::stat(&source, path).map_err(|e| index_error(&e))?;
+        // Until the index catches up, a link here still has the rows of the
+        // file it replaced.
+        if facts.is_none_or(|facts| facts == reconcile::LINK_FACTS) {
             return Ok(None);
         }
         let target = Target::File(path.to_owned());

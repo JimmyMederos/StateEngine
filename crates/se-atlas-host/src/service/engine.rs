@@ -5,20 +5,21 @@
 //! Every long loop checks for a stop between files, so shutdown is prompt.
 mod batch;
 mod git;
+mod pace;
+mod tracked;
 
 use crate::service::{
-    filter,
     ignores::Ignores,
     records,
     root::{FeedReceipt, Msg, Shared},
-    settle::{Phase, Watch},
+    settle::{Listing, NAMED, Phase, Watch},
     watch::Watcher,
 };
 use batch::ReconcileFailure;
 use se_atlas::index::{
     IndexError,
     custody::IndexSourceRoot,
-    extract::imports::Resolver,
+    extract::{flags, imports::Resolver},
     store::{BuildOptions, CompactPolicy, PathOutcome, Store, StoreIdentity},
     walk::{self, WalkOptions},
 };
@@ -36,8 +37,6 @@ use std::{
 pub const DEBOUNCE: Duration = Duration::from_millis(75);
 /// The longest a burst is held before it is written anyway.
 pub const MAX_DEBOUNCE: Duration = Duration::from_millis(500);
-/// How often an idle writer checks compaction and a failed watch.
-const IDLE_TICK: Duration = Duration::from_secs(2);
 /// How often a writer without a working watch re-arms and reconciles.
 const UNWATCHED_RECONCILE: Duration = Duration::from_secs(30);
 /// How often files that could not be read are tried again.
@@ -93,15 +92,8 @@ fn refuse_feeds(receiver: &Receiver<Msg>) {
             Msg::Feed(_, reply) => {
                 let _ = reply.send(Err(crate::service::root::stopped()));
             }
-            Msg::Wake | Msg::Head => {}
+            Msg::Wake | Msg::Head | Msg::Tracked => {}
         }
-    }
-}
-
-pub(crate) fn walk_options() -> WalkOptions {
-    WalkOptions {
-        global_patterns: filter::global_patterns(),
-        ..WalkOptions::default()
     }
 }
 
@@ -116,11 +108,13 @@ struct Engine<'a> {
     /// Files a build could not read, before a reconcile names them.
     unnamed_failed: u64,
     watcher: Option<Watcher>,
+    pace: pace::Pace,
     head: Option<Vec<u8>>,
     /// When a head change began waiting for Git's index lock.
     head_waiting: Option<Instant>,
     history: git::History,
     last_write: Instant,
+    compact_pending: bool,
     last_reconcile: Instant,
     last_retry: Instant,
     watch_backoff: Option<(Instant, u32)>,
@@ -144,8 +138,8 @@ pub(super) enum FailedOp {
 /// A listing and per-path discovery changes awaiting [`Engine::refresh`].
 #[derive(Default)]
 struct Counted {
-    /// `(complete, files, unlisted directories, oversized ignore files)` of the latest listing.
-    listing: Option<(bool, u64, u64, u64)>,
+    /// The latest listing of the whole tree.
+    listing: Option<Listing>,
     /// Files single-path writes found (+) or lost (-) since that listing.
     delta: i64,
 }
@@ -157,7 +151,8 @@ impl<'a> Engine<'a> {
             .map_err(|e| format!("cannot create the index folder: {e}"))?;
         let source = Arc::new(
             IndexSourceRoot::open(&spec.source)
-                .map_err(|e| format!("cannot open the project folder: {e}"))?,
+                .map_err(|e| format!("cannot open the project folder: {e}"))?
+                .with_ignore_list(se_repository::user_ignore_list),
         );
         let display = spec.source.display().to_string();
         let identity = StoreIdentity {
@@ -177,10 +172,12 @@ impl<'a> Engine<'a> {
             failed: BTreeMap::new(),
             unnamed_failed: 0,
             watcher: None,
+            pace: pace::Pace::default(),
             head: None,
             head_waiting: None,
             history: git::History::Settled,
             last_write: Instant::now(),
+            compact_pending: false,
             last_reconcile: Instant::now(),
             last_retry: Instant::now(),
             watch_backoff: None,
@@ -272,8 +269,11 @@ impl<'a> Engine<'a> {
 
     fn discover(&mut self) -> se_atlas::index::Result<walk::Discovery> {
         let due = self.watch_due();
-        let mut failure = match walk::discover_for_watch(&self.source, &walk_options()) {
-            Ok(discovery) => return Ok(discovery),
+        let mut failure = match walk::discover_for_watch(&self.source, &WalkOptions::default()) {
+            Ok(discovery) => {
+                self.source.judge_by(&discovery.repositories);
+                return Ok(discovery);
+            }
             Err(failure) => failure,
         };
         let expanded = cfg!(target_os = "linux")
@@ -284,7 +284,7 @@ impl<'a> Engine<'a> {
         if expanded || self.needs_watch() && due {
             self.arm(&failure.directories);
             if self.watcher.is_some() {
-                return walk::discover(&self.source, &walk_options());
+                return walk::discover(&self.source, &WalkOptions::default());
             }
         }
         Err(failure.error)
@@ -343,21 +343,27 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         self.jobs += 1;
-        set_phase(
-            self.shared,
-            Phase::Cold {
-                job: self.jobs,
-                discovered: 0,
-            },
-        );
+        let job = self.jobs;
+        let cold = |discovered| Phase::Cold { job, discovered };
+        set_phase(self.shared, cold(0));
+        let d = discovery.map_or_else(|| self.discover_watched(false), Ok)?;
+        let listing = Listing::of(&d);
+        set_phase(self.shared, cold(listing.files));
+        let turn = pace::worktree_turn(self.shared);
+        if self.shared.stopping() {
+            return Ok(());
+        }
+        self.shared
+            .cold_indexed
+            .store(0, std::sync::atomic::Ordering::Release);
         let options = BuildOptions {
-            walk: walk_options(),
+            progress: Some(self.shared.cold_indexed.clone()),
             ..BuildOptions::default()
         };
-        let d = discovery.map_or_else(|| self.discover_watched(false), Ok)?;
         let report = self
             .store
             .cold_build_with_discovery(&self.source, &options, d)?;
+        drop(turn);
         self.resolver = self.indexed_resolver()?;
         self.failed.clear();
         self.unnamed_failed = report.read_failed as u64;
@@ -367,22 +373,21 @@ impl<'a> Engine<'a> {
                 .checked_sub(RETRY_FAILED)
                 .unwrap_or(self.last_retry);
         }
-        self.record_discovery(
-            report.discovery_complete,
-            report.discovered,
-            u64::from(report.unreadable_dirs) + u64::from(report.refused_dirs),
-            u64::from(report.oversized_ignore_files),
-        );
+        self.record_discovery(listing);
         self.last_write = Instant::now();
+        self.compact_pending = true;
         self.refresh();
         settle_phase(self.shared);
         Ok(())
     }
 
     fn indexed_resolver(&self) -> se_atlas::index::Result<Resolver> {
-        let mut select = self.store.connection().prepare("SELECT path FROM files")?;
+        let mut select = self
+            .store
+            .connection()
+            .prepare("SELECT path FROM files WHERE coalesce(flags, 0) & ?1 = 0")?;
         let paths: Vec<String> = select
-            .query_map([], |row| row.get(0))?
+            .query_map([flags::LINK], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Resolver::from_root(
             &self.source,
@@ -394,11 +399,14 @@ impl<'a> Engine<'a> {
     /// Returns the generation that recorded a change to its content.
     fn index(&mut self, path: &str) -> Option<i64> {
         self.last_write = Instant::now();
-        let outcome = (0..2).find_map(|_| {
-            self.store
-                .index_path(&self.source, &mut self.resolver, path)
-                .ok()
-        });
+        self.compact_pending = true;
+        let outcome = (0..2).find_map(|_| self.write(path).ok());
+        let took = self.last_write.elapsed();
+        if took >= pace::SLOW
+            && matches!(crate::service::reconcile::stat(&self.source, path), Ok(Some((size, _))) if size > pace::LARGE)
+        {
+            self.pace.rest(path, took);
+        }
         if let Some(outcome) = outcome {
             self.failed.remove(path);
             return match outcome {
@@ -422,9 +430,22 @@ impl<'a> Engine<'a> {
         None
     }
 
+    /// Read one path into the store; a link is listed by its own name.
+    fn write(&mut self, path: &str) -> se_atlas::index::Result<PathOutcome> {
+        if self.source.is_link(path)? {
+            self.store
+                .index_link(&mut self.resolver, path)
+                .map(PathOutcome::Indexed)
+        } else {
+            self.store
+                .index_path(&self.source, &mut self.resolver, path)
+        }
+    }
+
     /// Drop one path's rows; it is no longer discovered.
     fn forget(&mut self, path: &str) {
         self.last_write = Instant::now();
+        self.compact_pending = true;
         self.resolver.remove(path);
         match self.store.remove_file(path) {
             Err(_) => {
@@ -442,7 +463,7 @@ impl<'a> Engine<'a> {
     fn serve(&mut self, receiver: &Receiver<Msg>, on_available: &impl Fn()) {
         loop {
             let recovering = self.reconcile_failure.is_some();
-            let pending = self.shared.dirty().is_ok_and(|dirty| !dirty.is_empty());
+            let pending = self.shared.dirty().is_ok_and(|dirty| self.pace.due(&dirty));
             let message = match self.wait_duration(pending) {
                 Some(wait) => receiver.recv_timeout(wait),
                 None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -452,6 +473,7 @@ impl<'a> Engine<'a> {
                 Ok(Msg::Wake) if self.debounce(receiver) => return,
                 Ok(Msg::Wake) => self.flush(),
                 Ok(Msg::Head) => self.record_head(),
+                Ok(Msg::Tracked) => self.notice_tracked(),
                 Ok(Msg::Feed(feed, reply)) => {
                     let _ = reply.send(self.feed(&feed));
                 }
@@ -477,6 +499,7 @@ impl<'a> Engine<'a> {
             match receiver.recv_timeout(DEBOUNCE.min(left)) {
                 Ok(Msg::Wake) => {}
                 Ok(Msg::Head) => self.record_head(),
+                Ok(Msg::Tracked) => self.notice_tracked(),
                 Ok(Msg::Feed(feed, reply)) => {
                     let _ = reply.send(self.feed(&feed));
                 }
@@ -515,30 +538,24 @@ impl<'a> Engine<'a> {
     }
 
     fn compact(&mut self) {
-        if self.shared.stopping() {
+        if self.shared.stopping() || !self.compact_pending {
             return;
         }
         let policy = CompactPolicy::default();
-        if self
-            .store
-            .compaction_due(&policy, self.last_write.elapsed())
-            .unwrap_or(false)
-        {
+        let idle = self.last_write.elapsed();
+        if self.store.compaction_due(&policy, idle).unwrap_or(false) {
             let _ = self.store.compact_deltas(&policy, false);
+            self.compact_pending = false;
+        } else if idle >= policy.idle_after {
+            self.compact_pending = false;
         }
     }
 
     /// Hold a listing for the next [`Self::refresh`]; it replaces any
     /// per-path count changes made before it.
-    fn record_discovery(
-        &mut self,
-        complete: bool,
-        discovered: usize,
-        unlisted: u64,
-        oversized_ignores: u64,
-    ) {
+    fn record_discovery(&mut self, found: Listing) {
         self.counted = Counted {
-            listing: Some((complete, discovered as u64, unlisted, oversized_ignores)),
+            listing: Some(found),
             delta: 0,
         };
     }
@@ -569,11 +586,8 @@ impl<'a> Engine<'a> {
         if let Ok(mut progress) = self.shared.progress() {
             // Discovery and the index count change under one lock, so a
             // reader sees both before or both after this batch.
-            if let Some((complete, files, unlisted, oversized_ignores)) = counted.listing {
-                progress.discovery_complete = complete;
-                progress.counts.discovered = files;
-                progress.counts.unlisted_directories = unlisted;
-                progress.counts.oversized_ignore_files = oversized_ignores;
+            if let Some(found) = counted.listing {
+                progress.listed(found);
             }
             progress.counts.discovered = progress
                 .counts
@@ -581,6 +595,7 @@ impl<'a> Engine<'a> {
                 .saturating_add_signed(counted.delta);
             progress.batch_running = false;
             progress.counts.failed = self.failed.len() as u64 + self.unnamed_failed;
+            progress.named.failed = self.failed.keys().take(NAMED).cloned().collect();
             match snapshot {
                 Ok(counts) => {
                     counts.apply(&mut progress);

@@ -1,0 +1,118 @@
+//! How each language names and places its tests, beyond the conventions the
+//! built-in languages use.
+use super::listed;
+use crate::index::extract::paths::split_path;
+
+/// Endings that mark a test file, as `(suffix of the stem, extensions)`.
+const SUFFIXES: &[(&str, &str)] = &[
+    ("_spec", "rb lua cr"),
+    (
+        "_test",
+        "rb exs ex dart clj cljs cljc jl nim zig odin v hs erl ml",
+    ),
+    ("Test", "php scala groovy kt java swift apex cls hs dart"),
+    ("Tests", "swift cs fs vb php scala groovy m mm hs"),
+    ("Spec", "scala groovy hs swift purs php"),
+    ("Suite", "scala"),
+    ("_SUITE", "erl"),
+    ("_tests", "erl"),
+    (".Tests", "ps1"),
+    (".t", "sol"),
+    ("_tb", "v sv vhd vhdl"),
+    ("-test", "el rkt scm lisp fish"),
+    ("-tests", "el rkt lisp"),
+    ("Test", "elm res"),
+];
+
+/// Beginnings that mark one.
+const PREFIXES: &[(&str, &str)] = &[
+    ("test-", "r el lua scm"),
+    ("test_", "r jl nim rb php"),
+    ("Test", "hs pas"),
+    ("tst-", "scm"),
+];
+
+const FOLDERS: &str = "t testing test tests spec specs";
+
+/// What is left of a test's stem once its mark is taken off.
+fn subject<'x>(stem: &'x str, ext: &str) -> Option<&'x str> {
+    let ext = ext.to_ascii_lowercase();
+    let ours = |(_, exts): &&(&str, &str)| listed(exts, &ext);
+    let mut suffixes = SUFFIXES.iter().filter(ours);
+    let mut prefixes = PREFIXES.iter().filter(ours);
+    let subject = suffixes
+        .find_map(|(suffix, _)| stem.strip_suffix(suffix))
+        .or_else(|| prefixes.find_map(|(prefix, _)| stem.strip_prefix(prefix)))?;
+    (!subject.is_empty()).then_some(subject)
+}
+
+/// Whether a file's name marks it as a test in its language.
+pub(crate) fn is_test_name(path: &str) -> bool {
+    let (dir, stem, ext) = split_path(path);
+    if matches!(ext, "bats" | "feature") {
+        return true;
+    }
+    // Perl keeps tests in `t/*.t`.
+    subject(stem, ext).is_some() || ext == "t" && dir.split('/').any(|part| listed(FOLDERS, part))
+}
+
+/// Source files a test's name says it covers, in the folders its language
+/// keeps sources in.
+pub(crate) fn sources(path: &str) -> Vec<String> {
+    let (dir, stem, ext) = split_path(path);
+    let Some(subject) = subject(stem, ext) else {
+        return Vec::new();
+    };
+    let mut dirs = vec![dir.to_owned()];
+    // The nearest folder of tests, and what stands beside it.
+    let folders: Vec<&str> = dir.split_inclusive('/').collect();
+    let tests = folders.iter().rposition(|part| {
+        let part = part.trim_end_matches('/');
+        listed(FOLDERS, &part.to_ascii_lowercase()) || part.ends_with("Tests")
+    });
+    if let Some(at) = tests {
+        let (above, below) = (folders[..at].concat(), folders[at + 1..].concat());
+        let mut beside = |source: &str, inner: &str| dirs.push(format!("{above}{source}{inner}"));
+        for source in [
+            "",
+            "lib/",
+            "src/",
+            "app/",
+            "R/",
+            "autoload/",
+            "contracts/",
+            "rtl/",
+            "web/",
+            "lisp/",
+        ] {
+            beside(source, &below);
+        }
+        // `Tests/AppTests/FooTests.swift` covers `Sources/App/Foo.swift`, and
+        // `src/test/scala/..` covers `src/main/scala/..`.
+        let (group, inner) = below.split_once('/').unwrap_or_default();
+        if !group.is_empty() {
+            beside(
+                &format!("Sources/{}/", group.trim_end_matches("Tests")),
+                inner,
+            );
+        }
+        beside("main/", &below);
+        // PHPUnit groups tests by kind: `tests/Unit/FooTest.php`.
+        if !inner.is_empty() || matches!(group, "Unit" | "Feature" | "unit") {
+            for source in ["src/", "app/", "lib/"] {
+                beside(source, inner);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        // Elixir's tests have an ending of their own.
+        for ext in [if ext == "exs" { "ex" } else { ext }, ext] {
+            let path = format!("{dir}{subject}.{ext}");
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}

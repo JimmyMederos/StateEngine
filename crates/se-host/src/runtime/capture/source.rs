@@ -5,13 +5,14 @@ use se_core::{admission::read_scope, scope, store_error::store_error};
 use se_store::{Consent, EventBody, Snapshot};
 use sha2::{Digest, Sha256};
 mod codex;
+mod line_buffer;
 pub(super) mod queue;
 mod scan;
 mod tools;
 mod verification;
+use line_buffer::{LINE, LineBuffer};
 pub(super) use verification::unresolved_at_eof;
 const CHUNK: usize = 256 * 1024;
-const LINE: usize = 4 * 1024 * 1024;
 struct Cursor {
     provider: se_store::Provider,
     revision: se_store::Revision,

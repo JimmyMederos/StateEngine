@@ -1,0 +1,411 @@
+@@ src/Garden/Bed.hs
+{-# LANGUAGE LambdaCase #-}
+module Garden.Bed (plant, Bed(..)) where
+import qualified Garden.Seed as Seed
+-- ghost x = x
+data Bed = Empty | Full { rows :: Int }
+newtype Depth = Depth Int
+type Row = [Int]
+class Grows a where
+  grow :: a -> a
+
+instance Grows Bed where
+  grow b = b
+
+plant :: Int -> Bed
+plant 0 = Empty
+plant n = Full (waterRow' n)
+
+waterRow' :: Int -> Int
+waterRow' n = go n
+  where
+    go k = length "fake x = x" + k
+@@ has
+2 module Bed
+2 namespace Garden
+5 enum Bed
+5 variant Empty
+5 variant Full
+6 type Depth
+7 type Row
+8 interface Grows
+9 method grow
+11 impl Grows
+12 method grow
+14 function plant
+18 function waterRow'
+@@ calls waterRow' 16
+@@ elm/Main/View.elm
+module Main.View exposing (view)
+import Html exposing (text)
+-- ghost x = x
+type Msg = Open | Close Int
+type alias Model = { name : String }
+port save : String -> Cmd msg
+view : Model -> String
+view model =
+    trimName model.name
+trimName : String -> String
+trimName s =
+    "fake x = x"
+@@ has
+1 module View
+1 namespace Main
+4 enum Msg
+4 variant Open
+4 variant Close
+5 struct Model
+6 function save
+7 function view
+10 function trimName
+@@ calls trimName 9
+@@ src/Data/Shape.purs
+module Data.Shape where
+import Prelude
+-- ghost x = x
+data Shape = Round Number | Flat
+foreign import pi2 :: Number
+area :: Shape -> Number
+area s = squareOf 2.0
+squareOf :: Number -> Number
+squareOf n = n * n
+@@ has
+1 module Shape
+4 class Shape
+@@ calls squareOf
+@@ lib/stove.ml
+open Kitchen
+(* let ghost x = x *)
+type heat = Low | High of int
+type pan = { size : int }
+module Rack = struct
+  let depth = 3
+end
+let rec warm_up n = if n = 0 then 0 else warm_up (n - 1)
+let cook pan =
+  print_endline "let fake x = x";
+  warm_up pan.size
+exception Burnt
+@@ has
+3 enum heat
+3 variant Low
+3 variant High
+4 type pan
+5 module Rack
+6 variable depth
+8 function warm_up
+9 function cook
+12 type Burnt
+@@ calls warm_up 11
+@@ src/Bridge.fs
+module Town.Bridge
+open Town.River
+// let ghost x = x
+type Span = { Length: int }
+type Load =
+    | Light
+    | Heavy of int
+let measure x = x + 1
+let build n =
+    printfn "let fake x = x"
+    measure n
+type Keeper() =
+    member this.Close() = measure 3
+@@ has
+1 module Bridge
+1 namespace Town
+4 struct Span
+5 enum Load
+6 variant Light
+7 variant Heavy
+8 function measure
+9 function build
+12 class Keeper
+13 method Close
+@@ calls measure 11 13
+@@ src/list.sml
+structure Lists = struct
+  (* fun ghost x = x *)
+  datatype bag = Nil | Item of int
+  fun size_of Nil = 0
+    | size_of (Item n) = n
+  val one = size_of (Item 1)
+end
+signature BAGS = sig
+end
+@@ has
+1 struct Lists
+6 variable one
+8 class BAGS
+@@ calls size_of
+@@ src/Badge.res
+open Belt
+// let ghost = () => 1
+type color = Red | Blue
+module Style = {
+  let width = 2
+}
+let paintBadge = (n) => n + 1
+@react.component
+let make = (~size) => {
+  let text = "let fake = () => 1"
+  paintBadge(size)
+}
+@@ has
+3 class color
+4 module Style
+5 variable width
+7 function paintBadge
+9 function make
+@@ calls paintBadge 11
+@@ src/post.gleam
+import gleam/io
+// fn ghost() {}
+pub type Letter {
+  Short
+  Long(Int)
+}
+pub const limit = 4
+pub fn send(l: Letter) -> Int {
+  io.println("fn fake() {}")
+  seal_up(l)
+}
+fn seal_up(l) { 1 }
+@@ has
+3 class Letter
+7 const limit
+8 function send
+12 function seal_up
+@@ calls seal_up 10
+@@ lib/mill/wheel.ex
+defmodule Mill.Wheel do
+  alias Mill.Stream
+  @moduledoc """
+  def ghost, do: 1
+  """
+  @speed 3
+  defstruct [:size]
+  # def hidden, do: 1
+  def turn(%{size: n}) when n > 0 do
+    text = "def fake, do: #{slow_down(n)}"
+    text
+  end
+  def turn(_), do: :stuck
+  def ok?(n), do: n |> slow_down()
+  defp slow_down(n), do: n - @speed
+end
+@@ has
+1 module Wheel
+1 namespace Mill
+6 const speed
+9 function turn
+14 function ok?
+15 function slow_down
+@@ calls slow_down 10 14
+@@ src/harbor.erl
+-module(harbor).
+-export([dock/1]).
+-include("ships.hrl").
+-define(LIMIT, 4).
+-record(ship, {name}).
+%% ghost() -> ok.
+dock(0) -> none;
+dock(N) ->
+    io:format("fake() -> ok."),
+    tie_rope(N).
+tie_rope(N) when N > 1 -> N;
+tie_rope(_) -> $".
+@@ has
+1 module harbor
+4 macro LIMIT
+5 struct ship
+7 function dock
+11 function tie_rope
+@@ calls tie_rope 10
+@@ src/family.pro
+:- module(family, [elder/2]).
+:- use_module(people).
+% ghost(X) :- X.
+parent(ann, bob).
+parent(bob, cid).
+elder(X, Y) :- born_before(X, Y).
+born_before(X, Y) :-
+    format("fake(X) :- X."),
+    X < Y.
+@@ has
+1 module family
+4 function parent
+6 function elder
+7 function born_before
+@@ calls born_before 6
+@@ src/Vec.idr
+module Vec
+import Data.Nat
+-- ghost x = x
+data Vec = Nil | Cons Nat
+total
+size : Vec -> Nat
+size Nil = 0
+size (Cons n) = plusOne n
+plusOne : Nat -> Nat
+plusOne n = S n
+@@ has
+@@ calls plusOne
+@@ src/Sums.lean
+import Mathlib.Tactic
+/- theorem ghost : 1 = 1 -/
+namespace Sums
+structure Pair where
+  left : Nat
+def twiceOf (n : Nat) : Nat := n + n
+theorem even_sum (n : Nat) : twiceOf n = n + n := by
+  rfl
+inductive Tree
+  | leaf
+  | node (l : Tree)
+end Sums
+@@ has
+3 module Sums
+4 struct Pair
+6 function twiceOf
+7 function even_sum
+@@ calls twiceOf 7
+@@ theories/Even.v
+Require Import Arith.
+(* Lemma ghost : True. *)
+Inductive tree : Type := leaf | node.
+Definition half_of (n : nat) := n / 2.
+Lemma half_zero : half_of 0 = 0.
+Proof. reflexivity. Qed.
+@@ has
+5 function half_zero
+@@ calls half_of
+@@ specs/Lock.tla
+---- MODULE Lock ----
+EXTENDS Naturals
+CONSTANT Procs
+VARIABLE owner
+\* Ghost == TRUE
+Init == owner = 0
+Take(p) == FreeNow(p) /\ owner' = p
+FreeNow(p) == owner = 0
+====
+@@ has
+@@ calls FreeNow
+@@ config/types.dhall
+let Size = Natural
+-- let ghost = 1
+let double = \(n : Natural) -> n * 2
+in  { a = double 3 }
+@@ has
+1 variable Size
+3 variable double
+@@ calls double 4
+@@ src/bakery/oven.clj
+(ns bakery.oven
+  (:require [bakery.dough :as dough]))
+; (defn ghost [])
+(def ^:private limit 4)
+(defn- pre-heat [n] (* n 2))
+(defn bake
+  "(defn fake [])"
+  [loaf]
+  (map pre-heat [1])
+  (pre-heat loaf))
+(defrecord Tray [size])
+(defprotocol Cools (cool-down [this]))
+(defmacro with-oven [& body] body)
+(deftest bakes-ok (is (= 1 1)))
+@@ has
+1 module oven
+1 namespace bakery
+4 variable limit
+5 function pre-heat
+6 function bake
+11 class Tray
+12 interface Cools
+13 macro with-oven
+14 test bakes-ok
+@@ calls pre-heat 10
+@@ src/tide.lisp
+(in-package :sea)
+;; (defun ghost ())
+#| (defun hidden ()) |#
+(defparameter *depth* 3)
+(defclass wave () ((size)))
+(defun rise-by (n) (+ n *depth*))
+(defmethod crash ((w wave))
+  (format t "(defun fake ())")
+  (rise-by 2))
+(defmacro with-tide (&body b) b)
+(defstruct boat name)
+@@ has
+4 variable *depth*
+5 class wave
+6 function rise-by
+7 function crash
+10 macro with-tide
+11 struct boat
+@@ calls rise-by 9
+@@ src/maze.scm
+(define-module (maze walls))
+; (define (ghost) 1)
+(define width 5)
+(define (list->path xs) xs)
+(define (walk n)
+  (display "(define (fake) 1)")
+  (list->path (list n)))
+(define-syntax when-open
+  (syntax-rules () ((_ x) x)))
+(define-record-type cell (make-cell x) cell? (x cell-x))
+@@ has
+1 module walls
+3 variable width
+4 function list->path
+5 function walk
+8 macro when-open
+10 class cell
+@@ calls list->path 7
+@@ src/bell.rkt
+#lang racket
+(require "tower.rkt")
+; (define (ghost) 1)
+(struct bell (size))
+(define/contract (ring-bell n) (-> any/c any/c) n)
+(define toll (lambda (n) (ring-bell n)))
+@@ has
+4 struct bell
+5 function ring-bell
+6 function toll
+@@ calls ring-bell 6
+@@ lisp/quill.el
+;;; quill.el --- notes
+;; (defun ghost ())
+(require 'quill-ink)
+(defvar quill-size 3 "Doc (defun fake ()).")
+(defcustom quill-color "red" "Doc." :type 'string)
+(defun quill-dip (n)
+  "Doc."
+  (interactive)
+  (quill--load-ink n))
+(defun quill--load-ink (n) (if (eq n ?\() 1 n))
+(defmacro quill-with (&rest b) b)
+@@ has
+4 variable quill-size
+5 variable quill-color
+6 function quill-dip
+10 function quill--load-ink
+11 macro quill-with
+@@ calls quill--load-ink 9
+@@ src/spark.fnl
+(local fuse (require :lib.fuse))
+; (fn ghost [] 1)
+(fn light-up [n] n)
+(fn show [n]
+  "(fn fake [])"
+  (light-up n))
+(local limit 4)
+@@ has
+3 function light-up
+4 function show
+@@ calls light-up 6

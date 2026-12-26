@@ -372,6 +372,11 @@ fn busy_diff(files: usize, base: &str, stem: &str) -> Made<DiffScope> {
             path: path.clone(),
             lines: (100, 220),
             sig: None,
+            container: None,
+            uses: None,
+            blocks: Vec::new(),
+            more_blocks: 0,
+            apart: false,
         });
         scope.removed.push(RemovedSymbol {
             path: path.clone(),
@@ -571,7 +576,10 @@ fn a_worktree_page_names_its_folder_and_the_commit_it_started_at() -> Check {
         "{own}"
     );
     let tool = page(&found, "HEAD", render::Surface::Tool)?;
-    assert!(tool.contains("diff \"0123456789ab\" covers"), "{tool}");
+    assert!(
+        tool.contains("query \"impact --diff 0123456789ab\" covers"),
+        "{tool}"
+    );
     // The suggested spelling, and any other of that commit, is not repeated.
     for same in [base, &base[..12], &base[..7], "0123456789ABCDEF"] {
         let covered = page(&found, same, render::Surface::Cli)?;
@@ -582,5 +590,53 @@ fn a_worktree_page_names_its_folder_and_the_commit_it_started_at() -> Check {
         let hinted = page(&found, other, render::Surface::Cli)?;
         assert!(hinted.contains("started at"), "{other}: {hinted}");
     }
+    Ok(())
+}
+
+/// A test that shares no more than a name with the change does not reach it.
+#[test]
+fn a_test_with_the_same_name_only_is_not_said_to_reach_the_change() -> Check {
+    let test = |file: u8, path: &str, accuracy| -> Result<Dependent, Box<dyn std::error::Error>> {
+        let pointer = at(file, path, None)?;
+        let hop = FileImpactHop {
+            from: FileId([1; 16]),
+            to: FileId([file; 16]),
+            site: pointer.clone(),
+            start_byte: 0,
+            end_byte: 0,
+            accuracy,
+        };
+        Ok(dependent(pointer, vec![hop]))
+    };
+    let mut through = test(3, "tests/far.rs", Accuracy::ImportedFile)?;
+    through.file_hops.extend(through.file_hops.clone());
+    let tests = vec![
+        test(2, "tests/near.rs", Accuracy::ImportedFile)?,
+        through,
+        test(4, "tests/alike.rs", Accuracy::NameOnly)?,
+        test(5, "tests/alike_too.rs", Accuracy::NameOnly)?,
+    ];
+    let found = answer(Impact {
+        dependents: Vec::new(),
+        tests,
+        records: Vec::new(),
+        omitted_frontier: 0,
+        frontier_count_complete: true,
+        next: None,
+        complete: true,
+    })?;
+    let scope = DiffScope {
+        base: "HEAD".into(),
+        paths: vec![RelativePath::new("src/lib.rs")?],
+        ..DiffScope::default()
+    };
+    let beside = render::Beside {
+        diff: Some(&scope),
+        co_changed: None,
+    };
+    let text = render::impact_report(&found, beside, 4096, render::Surface::Cli)?;
+    let told = "possible tests:\ntests/near.rs\n  +1 more test file reaches it through other code\n  \
+                +2 more test files only hold the same name\n";
+    assert!(text.contains(told), "{text}");
     Ok(())
 }

@@ -145,6 +145,33 @@ impl Client {
         }
         Ok(invocation)
     }
+    /// Ask once more, on a new connection, when the host hangs up on a kind
+    /// of question it may be too old to read. Such a host hangs up again; one
+    /// that was only restarting answers, and one that ended this machine's
+    /// access says so.
+    async fn ask_atlas(
+        &self,
+        call: Arc<RemoteCallContext>,
+        invocation: RemoteInvocation,
+        kind: RemoteAtlasKind,
+    ) -> Result<Reply> {
+        for _ in 0..2 {
+            let connection = self.connection().await?;
+            let result = connection.once(call.clone(), invocation.clone()).await;
+            if result.is_ok() || !kind.may_be_unknown() || !connection.hung_up() {
+                return result;
+            }
+        }
+        Err(SeError::new(Detail::RuntimeIncompatible(
+            details::RuntimeIncompatible {
+                subject: "on the remote machine".into(),
+                reason: format!(
+                    "it closed the connection both times it was asked for {kind}, as versions without it do"
+                ),
+                next_step: "Update StateEngine on that machine. Its other remote Atlas queries need no update.".into(),
+            },
+        )))
+    }
 }
 impl RemoteClient for Client {
     fn reply(
@@ -311,10 +338,9 @@ impl RemoteClient for Client {
         request: RemoteAtlas,
     ) -> RemoteFuture<'_, RemoteAtlasResult> {
         Box::pin(async move {
+            let kind = request.query.kind();
             let invocation = self.invocation(&call, RemoteRequest::Atlas(Box::new(request)))?;
-            let connection = self.connection().await?;
-            let result = connection.once(Arc::new(call), invocation).await?;
-            match result {
+            match self.ask_atlas(Arc::new(call), invocation, kind).await? {
                 Reply::Atlas(value) if value.schema == RemoteAtlasResult::SCHEMA => Ok(*value),
                 _ => Err(unavailable("remote Atlas response type/schema mismatch")),
             }

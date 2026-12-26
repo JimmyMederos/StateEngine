@@ -158,6 +158,8 @@ pub const CAPABILITY_ERRORS_COMMITTED: &str = "errors.committed";
 pub const CAPABILITY_INIT_NO_CONFIG_WRITE: &str = "init.no_config_write";
 /// `se mcp --stdio --as <agent>` accepts `--no-role` to omit the saved agent role from MCP `initialize` instructions.
 pub const CAPABILITY_MCP_NO_ROLE: &str = "mcp.no_role";
+/// Host accepts `CliSelections.folder` and expanded `Language::Named` variants on Atlas IPC replies.
+pub const CAPABILITY_ATLAS_ASK: &str = "atlas.ask";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
@@ -186,6 +188,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_ERRORS_COMMITTED,
     CAPABILITY_INIT_NO_CONFIG_WRITE,
     CAPABILITY_MCP_NO_ROLE,
+    CAPABILITY_ATLAS_ASK,
 ];
 
 pub struct ClientHello {
@@ -303,3 +306,472 @@ impl From<crate::remote::OwnerOutput> for IpcResult {
 mod listener;
 #[cfg(feature = "listener")]
 pub use listener::*;
+
+/// Downgrade newly added Atlas wire fields and enum variants when replying
+/// to an older client that did not advertise `CAPABILITY_ATLAS_ASK`.
+#[cfg(feature = "listener")]
+pub(crate) fn downgrade_legacy_atlas_output(output: &mut se_core::ops::AnyOutput) {
+    use se_core::ops::{AnyOutput, AskReply};
+    use se_types::remote::RemoteAtlasBody;
+    match output {
+        AnyOutput::AtlasFind(v) => downgrade_find(&mut v.value.answer),
+        AnyOutput::AtlasOutline(v) => downgrade_outline(&mut v.value.answer),
+        AnyOutput::AtlasRefs(v) => downgrade_refs(&mut v.value.answer),
+        AnyOutput::AtlasImpact(v) => downgrade_impact(&mut v.value.answer, v.value.diff.as_mut()),
+        AnyOutput::AtlasChanges(v) => downgrade_index(&mut v.value.answer.index),
+        AnyOutput::AtlasMap(v) => downgrade_index(&mut v.value.answer.index),
+        AnyOutput::AtlasInspect(v) => downgrade_inspect(
+            &mut v.value.focus,
+            v.value.outline.as_mut(),
+            v.value.refs.as_mut(),
+            v.value.impact.as_mut(),
+            v.value.changes.as_mut(),
+        ),
+        AnyOutput::AtlasAsk(v) => {
+            for answer in &mut v.value.answers {
+                match &mut answer.reply {
+                    AskReply::Find(found) => downgrade_find(&mut found.answer),
+                    AskReply::Inspect(inspect) => downgrade_inspect(
+                        &mut inspect.focus,
+                        inspect.outline.as_mut(),
+                        inspect.refs.as_mut(),
+                        inspect.impact.as_mut(),
+                        inspect.changes.as_mut(),
+                    ),
+                    AskReply::Trace(trace) => downgrade_index(&mut trace.answer.index),
+                    AskReply::Files(_) | AskReply::Refused(_) => {}
+                }
+            }
+        }
+        AnyOutput::ProjectStatus(v) => {
+            if let Some(summary) = &mut v.value.atlas.summary {
+                downgrade_index(summary);
+            }
+        }
+        AnyOutput::RemoteAtlas(v) => match &mut v.value {
+            RemoteAtlasBody::Find(f) => downgrade_find(&mut f.answer),
+            RemoteAtlasBody::Outline(o) => downgrade_outline(&mut o.answer),
+            RemoteAtlasBody::Refs(r) => downgrade_refs(&mut r.answer),
+            RemoteAtlasBody::Impact(i) => downgrade_impact(&mut i.answer, i.diff.as_mut()),
+            RemoteAtlasBody::Changes(c) => downgrade_index(&mut c.answer.index),
+            RemoteAtlasBody::Map(m) => downgrade_index(&mut m.answer.index),
+            RemoteAtlasBody::Inspect(i) => downgrade_inspect(
+                &mut i.focus,
+                i.outline.as_mut(),
+                i.refs.as_mut(),
+                i.impact.as_mut(),
+                i.changes.as_mut(),
+            ),
+            RemoteAtlasBody::Trace(t) => downgrade_index(&mut t.answer.index),
+            RemoteAtlasBody::Coverage(c) => downgrade_index(&mut c.answer.index),
+        },
+        _ => {}
+    }
+}
+
+#[cfg(feature = "listener")]
+pub(crate) fn downgrade_legacy_atlas_error(
+    mut error: se_types::SeError,
+    supports_atlas_ask: bool,
+) -> se_types::SeError {
+    if supports_atlas_ask {
+        return error;
+    }
+    if let se_types::Detail::AtlasNoSuchFolder(detail) = error.body.detail() {
+        let path = detail.path.clone();
+        error.body = error.body.with_detail(se_types::Detail::AtlasPathUnknown(
+            se_types::details::AtlasPathUnknown { path },
+        ));
+    }
+    error
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_index(index: &mut se_types::code::IndexSummary) {
+    index
+        .coverage
+        .reasons
+        .retain(|reason| *reason != se_types::code::CoverageReason::OtherFolder);
+    index.coverage.untied_lines = None;
+    index.coverage.said_lines = None;
+    index.coverage.type_read = None;
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_candidate(candidate: &mut se_types::code::InspectCandidate) {
+    candidate.container = None;
+    candidate.uses = None;
+    candidate.blocks.clear();
+    candidate.more_blocks = 0;
+    candidate.apart = false;
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_outline(answer: &mut se_types::code::Answer<se_types::Read<se_types::code::Outline>>) {
+    downgrade_index(&mut answer.index);
+    if let se_types::Read::Present { value } = &mut answer.data {
+        value.link = false;
+        if matches!(value.language, Some(se_types::code::Language::Named(_))) {
+            value.language = None;
+        }
+        for symbol in &mut value.symbols {
+            symbol.members = None;
+        }
+    }
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_find(
+    answer: &mut se_types::code::Answer<se_types::Read<se_types::code::SearchResults>>,
+) {
+    downgrade_index(&mut answer.index);
+    if let se_types::Read::Present { value } = &mut answer.data {
+        for hit in value.page.items_mut() {
+            if let se_types::code::HitTarget::Code(code) = &mut hit.target {
+                code.enclosing_name = None;
+            }
+            hit.reason.matched.clear();
+        }
+        if let Some(stats) = &mut value.text {
+            stats.matches = 0;
+            stats.matches_at_least = false;
+            stats.guesses = 0;
+            stats.lower_ranked_files = 0;
+        }
+    }
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_refs(
+    answer: &mut se_types::code::Answer<
+        se_types::Read<se_types::Page<se_types::code::ReferenceHit>>,
+    >,
+) {
+    downgrade_index(&mut answer.index);
+    if let se_types::Read::Present { value } = &mut answer.data {
+        for hit in value.items_mut() {
+            if let se_types::code::ReferenceHit::Code(site) = hit {
+                site.in_test = None;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_impact(
+    answer: &mut se_types::code::Answer<se_types::Read<se_types::code::Impact>>,
+    diff: Option<&mut se_types::code::DiffScope>,
+) {
+    downgrade_index(&mut answer.index);
+    if let Some(scope) = diff {
+        for symbol in &mut scope.symbols {
+            downgrade_candidate(symbol);
+        }
+        scope.names.clear();
+        scope.more_names = false;
+    }
+}
+
+#[cfg(feature = "listener")]
+fn downgrade_inspect(
+    focus: &mut Option<se_types::code::InspectFocus>,
+    outline: Option<&mut se_types::code::Answer<se_types::Read<se_types::code::Outline>>>,
+    refs: Option<
+        &mut se_types::code::Answer<se_types::Read<se_types::Page<se_types::code::ReferenceHit>>>,
+    >,
+    impact: Option<&mut se_types::code::Answer<se_types::Read<se_types::code::Impact>>>,
+    changes: Option<
+        &mut se_types::code::Answer<se_types::Read<se_types::Page<se_types::code::CodeChange>>>,
+    >,
+) {
+    if let Some(focus) = focus {
+        match focus {
+            se_types::code::InspectFocus::Definition(def) => {
+                downgrade_candidate(&mut def.candidate);
+                def.also.clear();
+                def.also_total = 0;
+            }
+            se_types::code::InspectFocus::Candidates { items, members, .. } => {
+                for item in items {
+                    downgrade_candidate(item);
+                }
+                *members = 0;
+            }
+        }
+    }
+    if let Some(outline) = outline {
+        downgrade_outline(outline);
+    }
+    if let Some(refs) = refs {
+        downgrade_refs(refs);
+    }
+    if let Some(impact) = impact {
+        downgrade_impact(impact, None);
+    }
+    if let Some(changes) = changes {
+        downgrade_index(&mut changes.index);
+    }
+}
+
+#[cfg(all(test, feature = "listener"))]
+mod legacy_compat_tests {
+    use super::*;
+    use se_core::ops::{AnyOutput, AtlasFindOutput, AtlasOutlineOutput};
+    use se_types::{Page, Read, Result, code::*};
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyTextSearchStats {
+        scanned_files: u32,
+        matching_files: u32,
+        binary_files: u32,
+        non_utf8_files: u32,
+        oversized_files: u32,
+        changed_files: u32,
+        unavailable_files: u32,
+        time_limited_files: u32,
+        line_limited_files: u32,
+        omitted_matches: u64,
+    }
+
+    #[test]
+    fn downgrade_legacy_languages_strips_named_only() -> Result<()> {
+        assert!(crate::HOST_CAPABILITIES.contains(&crate::CAPABILITY_ATLAS_ASK));
+        assert!(crate::HOST_CAPABILITIES.len() <= 32);
+
+        let project = se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+        let root = RootId::from_parts(1_700_000_000_000, [2; 10])?;
+        let make = |lang: Language| -> Result<AnyOutput> {
+            Ok(AtlasOutlineOutput {
+                answer: Answer {
+                    index: IndexSummary {
+                        project: project.clone(),
+                        root: root.clone(),
+                        epoch: None,
+                        generation: None,
+                        state: IndexState::Current,
+                        coverage: Coverage::default(),
+                        memory: None,
+                        worktree: None,
+                    },
+                    epoch_retired: false,
+                    snapshot_advanced: false,
+                    data: Read::Present {
+                        value: Outline {
+                            file: CodePointer {
+                                file: FileId([3; 16]),
+                                path: RelativePath::new("a.rb")?,
+                                span: None,
+                                content_hash: None,
+                                freshness: SnapshotFreshness::Current,
+                            },
+                            link: false,
+                            language: Some(lang),
+                            symbols: Vec::new(),
+                            records: Vec::new(),
+                            coverage: FileCoverage::Indexed,
+                            complete: true,
+                            next: None,
+                        },
+                    },
+                },
+            }
+            .into())
+        };
+
+        let mut ruby = make(Language::parse("ruby")?)?;
+        downgrade_legacy_atlas_output(&mut ruby);
+        match ruby {
+            AnyOutput::AtlasOutline(v) => match v.value.answer.data {
+                Read::Present { value } => assert_eq!(value.language, None),
+                _ => panic!("expected present outline"),
+            },
+            _ => panic!("expected AtlasOutline"),
+        }
+
+        let mut rust = make(Language::Rust)?;
+        downgrade_legacy_atlas_output(&mut rust);
+        match rust {
+            AnyOutput::AtlasOutline(v) => match v.value.answer.data {
+                Read::Present { value } => assert_eq!(value.language, Some(Language::Rust)),
+                _ => panic!("expected present outline"),
+            },
+            _ => panic!("expected AtlasOutline"),
+        }
+        Ok(())
+    }
+
+    fn sample_find_output() -> Result<AnyOutput> {
+        let project = se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+        let root = RootId::from_parts(1_700_000_000_000, [2; 10])?;
+        let hit = SearchHit {
+            target: HitTarget::Code(CodeHit {
+                pointer: CodePointer {
+                    file: FileId([4; 16]),
+                    path: RelativePath::new("src/lib.rs")?,
+                    span: None,
+                    content_hash: None,
+                    freshness: SnapshotFreshness::Current,
+                },
+                symbol: None,
+                name: "demo".into(),
+                kind: Some(SymbolKind::Function),
+                method: FindMethod::Text,
+                accuracy: Some(Accuracy::LexicalBinding),
+                enclosing_name: Some("outer".into()),
+            }),
+            reason: HitReason {
+                mode: SearchMode::Literal,
+                match_tier: 1,
+                last_touch_unix_ms: None,
+                edited_by: None,
+                cited_messages: 0,
+                text_only: true,
+                related: true,
+                matched: vec!["demo".into()],
+            },
+            rank_version: 1,
+            body: None,
+        };
+        let page = Page::new(
+            vec![hit],
+            serde_json::from_value(serde_json::json!({
+                "limit": 20,
+                "complete": true,
+                "omitted": {"count": 0, "reason": null}
+            }))
+            .map_err(|e| se_types::SeError::invalid("window", &e.to_string()))?,
+            None,
+        )?;
+        let mut coverage = Coverage::default();
+        coverage.reasons.push(CoverageReason::OtherFolder);
+        coverage.untied_lines = Some(3);
+        coverage.said_lines = Some((4, true));
+        coverage.type_read = Some(("Foo".into(), 1));
+        Ok(AtlasFindOutput {
+            answer: Answer {
+                index: IndexSummary {
+                    project,
+                    root,
+                    epoch: None,
+                    generation: None,
+                    state: IndexState::Current,
+                    coverage,
+                    memory: None,
+                    worktree: None,
+                },
+                epoch_retired: false,
+                snapshot_advanced: false,
+                data: Read::Present {
+                    value: SearchResults {
+                        mode: SearchMode::Literal,
+                        fallback_from: None,
+                        page,
+                        truncated_candidates: Some(0),
+                        full: false,
+                        bodies_omitted: 0,
+                        text: Some(TextSearchStats {
+                            scanned_files: 5,
+                            matching_files: 1,
+                            binary_files: 0,
+                            non_utf8_files: 0,
+                            oversized_files: 0,
+                            changed_files: 0,
+                            unavailable_files: 0,
+                            time_limited_files: 0,
+                            line_limited_files: 0,
+                            omitted_matches: 0,
+                            matches: 7,
+                            matches_at_least: true,
+                            guesses: 2,
+                            lower_ranked_files: 3,
+                        }),
+                    },
+                },
+            },
+        }
+        .into())
+    }
+
+    #[test]
+    fn downgrade_legacy_atlas_find_matches_base_text_search_stats_schema() -> Result<()> {
+        let mut output = sample_find_output()?;
+        downgrade_legacy_atlas_output(&mut output);
+        let AnyOutput::AtlasFind(found) = output else {
+            panic!("expected AtlasFind");
+        };
+        let wire = serde_json::to_value(&found.value)
+            .map_err(|e| se_types::SeError::invalid("find wire", &e.to_string()))?;
+        let text_stats = wire["data"]["value"]["text"].clone();
+        let legacy: LegacyTextSearchStats = serde_json::from_value(text_stats)
+            .map_err(|e| se_types::SeError::invalid("legacy stats", &e.to_string()))?;
+        assert_eq!(legacy.scanned_files, 5);
+        assert_eq!(legacy.matching_files, 1);
+        assert_eq!(
+            (
+                legacy.binary_files,
+                legacy.non_utf8_files,
+                legacy.oversized_files,
+                legacy.changed_files,
+                legacy.unavailable_files,
+                legacy.time_limited_files,
+                legacy.line_limited_files,
+                legacy.omitted_matches,
+            ),
+            (0, 0, 0, 0, 0, 0, 0, 0)
+        );
+        assert!(
+            wire["data"]["value"]["page"]["items"][0]["target"]["Code"]
+                .get("enclosing_name")
+                .is_none()
+        );
+        assert!(
+            wire["data"]["value"]["page"]["items"][0]["reason"]
+                .get("matched")
+                .is_none()
+        );
+        let cov = &wire["index"]["coverage"];
+        assert!(cov.get("untied_lines").is_none());
+        assert!(cov.get("said_lines").is_none());
+        assert!(cov.get("type_read").is_none());
+        assert!(
+            cov["reasons"]
+                .as_array()
+                .is_some_and(|reasons| !reasons.iter().any(|r| r == "OtherFolder"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn downgrade_legacy_atlas_error_maps_no_such_folder_for_legacy_clients_only() -> Result<()> {
+        let make_err = || {
+            se_types::SeError::new(se_types::Detail::AtlasNoSuchFolder(
+                se_types::details::AtlasNoSuchFolder {
+                    path: "missing/dir".into(),
+                },
+            ))
+            .with_committed(se_types::ErrorCommitted::Unknown)
+            .with_cause(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing dir",
+            ))
+        };
+
+        let modern = downgrade_legacy_atlas_error(make_err(), true);
+        assert!(matches!(
+            modern.body.detail(),
+            se_types::Detail::AtlasNoSuchFolder(d) if d.path == "missing/dir"
+        ));
+        assert_eq!(modern.body.committed(), se_types::ErrorCommitted::Unknown);
+        assert!(modern.cause.is_some());
+
+        let legacy = downgrade_legacy_atlas_error(make_err(), false);
+        assert!(matches!(
+            legacy.body.detail(),
+            se_types::Detail::AtlasPathUnknown(d) if d.path == "missing/dir"
+        ));
+        assert_eq!(legacy.body.committed(), se_types::ErrorCommitted::Unknown);
+        assert!(legacy.cause.is_some());
+        Ok(())
+    }
+}

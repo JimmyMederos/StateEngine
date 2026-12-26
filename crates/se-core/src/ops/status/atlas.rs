@@ -57,7 +57,7 @@ pub fn atlas_view(observed: se_types::Result<Read<IndexSummary>>) -> AtlasView {
             "preparing"
         }
         IndexState::ColdIndexing { discovered_files, .. } => {
-            view.reason = Some(format!("Indexing: {discovered_files} files discovered so far. Retained file counts describe the previous published snapshot; retry the query in 1 second."));
+            view.reason = Some(indexing(coverage.indexed_files, *discovered_files));
             "preparing"
         }
         IndexState::Updating { .. } => "updating",
@@ -107,4 +107,14 @@ pub fn atlas_view(observed: se_types::Result<Read<IndexSummary>>) -> AtlasView {
     }
     view.summary = Some(summary);
     view
+}
+
+/// What a first build has done so far, and what answers cover meanwhile.
+fn indexing(indexed: u64, discovered: u64) -> String {
+    if discovered == 0 {
+        return "Listing the files to index. Searches read them from disk meanwhile.".into();
+    }
+    format!(
+        "Indexing: {indexed} of {discovered} files so far. Searches read the other files from disk meanwhile; every other answer covers only the files indexed so far."
+    )
 }

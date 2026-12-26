@@ -164,10 +164,13 @@ pub(super) fn gather<R: Snapshot>(
             value.record.position.offset, value.event_id
         ));
     }
-    let turns = cx
-        .read
-        .recent_turns(agent.clone(), since, budget(u32::from(limit))?)
-        .map_err(|e| store_error(&e))?;
+    let turns = if orient {
+        super::conversation::turns(agent, since, limit, cx)?
+    } else {
+        cx.read
+            .recent_turns(agent.clone(), since, budget(u32::from(limit))?)
+            .map_err(|e| store_error(&e))?
+    };
     window_omission(
         "recent_turns",
         identity.principal.preview

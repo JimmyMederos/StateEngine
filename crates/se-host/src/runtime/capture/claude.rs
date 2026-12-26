@@ -148,8 +148,9 @@ fn extract_content_text(content: &Value, kind: &str) -> Result<String> {
                     }
                     // These known blocks carry no visible chat prose. They remain
                     // in the source evidence digest; no text prefix is truncated.
-                    Some("thinking" | "tool_use" | "fallback") if kind == "assistant" => (),
-                    Some("image") if kind == "user" => (),
+                    Some("thinking" | "redacted_thinking" | "tool_use" | "fallback")
+                        if kind == "assistant" => {}
+                    Some("image" | "document") if kind == "user" => (),
                     _ => return Err(unknown_block("content", block)),
                 }
             }
@@ -160,7 +161,8 @@ fn extract_content_text(content: &Value, kind: &str) -> Result<String> {
 }
 fn tool_result(content: Option<&Value>) -> Result<()> {
     match content {
-        Some(Value::String(_)) => Ok(()),
+        // A result with nothing to say carries no content at all.
+        None | Some(Value::String(_)) => Ok(()),
         Some(Value::Array(parts)) => {
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
@@ -177,6 +179,10 @@ fn tool_result(content: Option<&Value>) -> Result<()> {
                                     && name.len() <= 512
                                     && !name.chars().any(char::is_control)
                             }) => {}
+                    // What a tool showed, such as a screenshot: evidence, not prose.
+                    Some("image" | "document")
+                        if part.get("source").is_some_and(Value::is_object) => {}
+                    Some("search_result") if part.get("source").is_some_and(Value::is_string) => {}
                     Some("text" | "tool_reference") => {
                         return Err(invalid(
                             "a tool-result text string or bounded tool reference name",

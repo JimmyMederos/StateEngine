@@ -1,21 +1,29 @@
 //! Compact text is budgeted as UTF-8 and escapes source/record terminal
 //! controls, BiDi and invisible characters through the shared sanitizer.
+mod coverage;
 mod diff;
+mod find;
 mod inspect;
+mod members;
+mod names;
 mod pages;
 mod pointer;
+mod reach;
+mod rows;
+mod trace;
+mod uses;
 use crate::errors::{AtlasResult, capacity};
 use crate::search::Signal;
+pub use coverage::coverage;
 pub use diff::{Beside, fit_report, impact_report};
-pub use inspect::{
-    INSPECT_HEADING, INSPECT_SINGLE_RESERVE, InspectSections, Surface, focus, inspect, keep_nearby,
-    map,
-};
+pub use find::{hit_line, search};
+pub use inspect::{INSPECT_SINGLE_RESERVE, InspectSections, Surface, focus, inspect, map};
 pub use pages::{
     changes, drop_impact_rows, fewest_dropped, fit_impact, impact, impact_rows, outline, refs,
 };
 use pointer::{extent, location, pointer};
-use se_types::{Read, code::*, terminal};
+use se_types::{OmissionReason, Read, code::*, terminal};
+pub use trace::{trace, trace_checked};
 /// Hits shown under one file; the rest of that file's hits on the page are
 /// counted, so one noisy file cannot fill the screen.
 pub const HITS_PER_FILE: usize = 3;
@@ -30,144 +38,6 @@ pub fn escape(text: &str) -> String {
 pub fn escape_body(text: &str) -> String {
     terminal::text(&text.replace("\r\n", "\n")).into_owned()
 }
-pub fn search(
-    answer: &Answer<Read<SearchResults>>,
-    max_bytes: usize,
-    explain: bool,
-    surface: Surface,
-) -> AtlasResult<String> {
-    let mut output = String::new();
-    match &answer.data {
-        Read::Present { value } => {
-            match value.fallback_from {
-                _ if value.page.items().is_empty() => {
-                    output.push_str(none(value.page.window().complete()));
-                }
-                // Loose words are suggestions; they never count as matches.
-                Some(_) if matches!(value.mode, SearchMode::Broad | SearchMode::Related) => {
-                    output.push_str("no matches; loose guesses (did you mean):\n");
-                }
-                Some(previous) => output.push_str(&format!(
-                    "[no {previous:?} matches; showing {:?}]\n",
-                    value.mode
-                )),
-                None => (),
-            }
-            grouped(value.page.items(), explain, surface, &mut output)?;
-            if let Some(next) = value.page.next() {
-                output.push_str(&more(next.as_str(), surface));
-            }
-            if !value.page.window().complete() && !value.page.items().is_empty() {
-                output.push_str("[partial; inspect coverage or narrow the query]\n");
-            }
-            if value.bodies_omitted > 0 {
-                output.push_str(&format!(
-                    "[{} bodies unavailable or omitted for the response budget]\n",
-                    value.bodies_omitted
-                ));
-            }
-            if let Some(stats) = &value.text {
-                output.push_str(&text_stats(stats));
-            }
-            if explain {
-                output.push_str(&explain_summary(value));
-            }
-        }
-        Read::Absent { checked } => output.push_str(&format!("absent: {}\n", escape(checked))),
-        Read::Unknown { what } => output.push_str(&format!("unknown: {}\n", escape(what))),
-        Read::Unreadable { source, reason, .. } => output.push_str(&format!(
-            "unreadable {}: {}\n",
-            escape(source),
-            escape(reason)
-        )),
-    }
-    output.push_str(&footer(&answer.index));
-    let full = matches!(
-        &answer.data,
-        Read::Present { value }
-            if value.full || value.page.items().iter().any(|h| h.body.is_some())
-    );
-    let limit = if full {
-        max_bytes.min(12 * 1024)
-    } else {
-        max_bytes
-    };
-    if output.len() > limit {
-        return Err(capacity(
-            if full {
-                "Atlas full-body response"
-            } else {
-                "Atlas compact response bytes"
-            },
-            output.len() as u64,
-            limit as u64,
-        ));
-    }
-    Ok(output)
-}
-
-fn explain_summary(value: &SearchResults) -> String {
-    let items = value.page.items();
-    let Some(first) = items.first() else {
-        return format!(
-            "rank_version: none (0 hits); truncated candidates: {:?}\n",
-            value.truncated_candidates
-        );
-    };
-    let has_code = items
-        .iter()
-        .any(|hit| matches!(hit.target, HitTarget::Code(_)));
-    let has_records = items
-        .iter()
-        .any(|hit| !matches!(hit.target, HitTarget::Code(_)));
-    let order = if value.fallback_from.is_some()
-        && matches!(value.mode, SearchMode::Broad | SearchMode::Related)
-    {
-        "near-match spelling suggestions (did you mean)"
-    } else {
-        match (has_code, has_records) {
-            (true, false) => {
-                "live edits (by signal), then indexed (terms matched, typo-free, signal: definition > source > test > docs, score, path, line)"
-            }
-            (false, true) => "newest first (occurred_unix_ms desc)",
-            _ => {
-                "live edits, indexed code (terms matched, typo-free, signal: definition > source > test > docs, score, path, line), records (newest first)"
-            }
-        }
-    };
-    format!(
-        "rank_version: {}; order: {order}; truncated candidates: {:?}\n",
-        first.rank_version, value.truncated_candidates
-    )
-}
-
-/// The text scan's tally: files scanned, then only the skips and omissions
-/// that happened, so a clean scan is one short fact.
-fn text_stats(stats: &TextSearchStats) -> String {
-    let skipped: Vec<String> = [
-        (stats.binary_files, "binary"),
-        (stats.non_utf8_files, "non-UTF-8"),
-        (stats.oversized_files, "oversized"),
-        (stats.changed_files, "changed"),
-        (stats.unavailable_files, "unavailable"),
-        (stats.time_limited_files, "cut by the time limit"),
-        (stats.line_limited_files, "cut by the line limit"),
-    ]
-    .into_iter()
-    .filter(|(count, _)| *count > 0)
-    .map(|(count, what)| format!("{count} {what}"))
-    .collect();
-    let mut line = format!("[text: {} files scanned", stats.scanned_files);
-    if !skipped.is_empty() {
-        line.push_str(&format!("; skipped {}", skipped.join(", ")));
-    }
-    if stats.omitted_matches > 0 {
-        line.push_str(&format!("; {} matches omitted", stats.omitted_matches));
-    }
-    line.push_str("]\n");
-    line
-}
-
 /// The continuation line: the token to repeat the same request with, named
 /// as the reader's surface spells it.
 fn more(cursor: &str, surface: Surface) -> String {
@@ -175,165 +45,6 @@ fn more(cursor: &str, surface: Surface) -> String {
         Surface::Cli => format!("more: --cursor {}\n", escape(cursor)),
         Surface::Tool => format!("more: cursor {}\n", escape(cursor)),
     }
-}
-/// Code hits under one header per file, in the order each file first ranks,
-/// at most [`HITS_PER_FILE`] each; records and commits keep their own lines.
-fn grouped(
-    hits: &[SearchHit],
-    explain: bool,
-    surface: Surface,
-    output: &mut String,
-) -> AtlasResult<()> {
-    let mut groups: Vec<(Option<&str>, Vec<&SearchHit>)> = Vec::new();
-    for hit in hits {
-        let path = match &hit.target {
-            HitTarget::Code(code) => Some(code.pointer.path.as_str()),
-            HitTarget::Record(_) | HitTarget::Commit(_) => None,
-        };
-        match groups
-            .iter_mut()
-            .find(|(known, _)| path.is_some() && *known == path)
-        {
-            Some((_, members)) => members.push(hit),
-            None => groups.push((path, vec![hit])),
-        }
-    }
-    let single_file = groups.iter().filter(|(path, _)| path.is_some()).count() == 1;
-    let per_file = if single_file {
-        usize::MAX
-    } else {
-        HITS_PER_FILE
-    };
-    let mut bodies = 0;
-    for (path, members) in &groups {
-        if let Some(path) = path {
-            output.push_str(&format!("{}\n", escape(path)));
-        }
-        for hit in members.iter().take(per_file) {
-            let indent = if path.is_some() { "  " } else { "" };
-            let line = format!("{} · {}", target(hit, path.is_none()), reason(hit));
-            output.push_str(&format!("{indent}{line}{}\n", explained(hit, explain)));
-            if let Some(body) = &hit.body {
-                let escaped = escape_body(&body.text);
-                bodies += escaped.len();
-                if bodies > 12 * 1024 {
-                    return Err(capacity(
-                        "Atlas full-body response",
-                        bodies as u64,
-                        12 * 1024,
-                    ));
-                }
-                output.push_str(&escaped);
-                output.push('\n');
-                if !body.complete {
-                    output.push_str("[body incomplete]\n");
-                }
-            }
-        }
-        let hidden = members.len().saturating_sub(per_file);
-        if let Some(path) = path
-            && hidden > 0
-        {
-            let narrow = match surface {
-                Surface::Cli => format!("--in {}", escape(path)),
-                Surface::Tool => format!("paths [\"{}\"]", escape(path)),
-            };
-            output.push_str(&format!(
-                "  (+{hidden} more in this file; narrow with {narrow})\n"
-            ));
-        }
-    }
-    Ok(())
-}
-/// Why a hit ranked where it did, for `--explain`.
-fn explained(hit: &SearchHit, explain: bool) -> String {
-    if !explain {
-        return String::new();
-    }
-    let signal = match &hit.target {
-        HitTarget::Code(code) => Signal::of(code.pointer.path.as_str(), code.kind.is_some()),
-        HitTarget::Record(_) | HitTarget::Commit(_) => {
-            return format!(" · evidence {}", hit.reason.match_tier);
-        }
-    };
-    format!(
-        " · signal {} · evidence {}",
-        signal.label(),
-        hit.reason.match_tier
-    )
-}
-pub fn hit_line(hit: &SearchHit) -> String {
-    format!("{} · {}", target(hit, true), reason(hit))
-}
-/// The hit's place and name; a grouped code hit leaves its path to the header.
-fn target(hit: &SearchHit, with_path: bool) -> String {
-    let place = |code: &CodeHit| match code.pointer.span {
-        _ if with_path => location(&code.pointer.path, code.pointer.span),
-        Some(span) => format!("L{}", extent(span)),
-        None => "file".to_owned(),
-    };
-    match &hit.target {
-        HitTarget::Code(code) if code.kind.is_some() => format!(
-            "{} {:?} {}",
-            place(code),
-            code.kind.unwrap_or(SymbolKind::Function),
-            escape(&code.name)
-        ),
-        HitTarget::Code(code)
-            if code.method == FindMethod::MetadataFts && code.pointer.span.is_none() =>
-        {
-            place(code)
-        }
-        HitTarget::Code(code) => format!("{} {}", place(code), escape(&code.name)),
-        HitTarget::Record(record) => format!(
-            "{:?} {} \"{}\"",
-            record.pointer.kind,
-            escape(record.pointer.key.as_str()),
-            escape(&record.line)
-        ),
-        HitTarget::Commit(commit) => format!(
-            "commit {} \"{}\" (Git author time {})",
-            oid(&commit.oid),
-            escape(&commit.subject),
-            commit.author_unix_ms
-        ),
-    }
-}
-fn reason(hit: &SearchHit) -> String {
-    let mut reason = format!("{:?}", hit.reason.mode);
-    if let HitTarget::Code(code) = &hit.target {
-        if code.kind.is_some() {
-            reason.push_str(" · symbol");
-        } else if code.method == FindMethod::MetadataFts {
-            reason.push_str(" · path");
-        }
-    }
-    if let Some(agent) = &hit.reason.edited_by {
-        reason.push_str(&format!(" · edited by {agent}"));
-    }
-    if let Some(time) = hit.reason.last_touch_unix_ms {
-        reason.push_str(&format!(" · touched {time}"));
-    }
-    if hit.reason.cited_messages > 0 {
-        reason.push_str(&format!(
-            " · cited in {} recent msgs",
-            hit.reason.cited_messages
-        ));
-    }
-    if hit.reason.text_only {
-        reason.push_str(" · text-only");
-    }
-    if hit.reason.related {
-        reason.push_str(" · related");
-    }
-    if let HitTarget::Code(code) = &hit.target {
-        match code.pointer.freshness {
-            SnapshotFreshness::Current => (),
-            SnapshotFreshness::Stale => reason.push_str(" · stale"),
-            SnapshotFreshness::Unknown => reason.push_str(" · unverified revision"),
-        }
-    }
-    reason
 }
 pub fn resume(code: &ResumeCode) -> AtlasResult<String> {
     let mut output = format!("code {:?}", code.state);
@@ -398,8 +109,89 @@ fn none(complete: bool) -> &'static str {
     if complete {
         "no matches\n"
     } else {
-        "no matches (incomplete; retry shortly or narrow the query)\n"
+        "no matches in what was read; there may be more\n"
     }
+}
+/// What a search for a name cannot see: `getTitle` made from a field `title`,
+/// or a call of `"on" + event`.
+const UNSEEN: &str = " (generated or computed names do not show)";
+/// How far an answer about uses read, and how many lines say the name of what
+/// was asked about.
+struct Caveat<'a> {
+    read: bool,
+    coverage: &'a Coverage,
+}
+
+impl<'a> Caveat<'a> {
+    /// `complete` is false too when some of the lines may be uses.
+    fn new(complete: bool, coverage: &'a Coverage) -> Self {
+        let counted = coverage.untied_lines.is_some() || coverage.said_lines.is_some();
+        Self {
+            read: complete || counted && coverage.reasons.is_empty(),
+            coverage,
+        }
+    }
+
+    /// Whether every file that can hold a use was read.
+    fn sees_all(&self) -> bool {
+        self.read || matches!(self.coverage.type_read, Some((_, 0)))
+    }
+
+    /// How far it read, when that was not everywhere.
+    fn reach(&self) -> Option<String> {
+        match &self.coverage.type_read {
+            _ if self.read => None,
+            Some((_, 0)) | None => Some("not every file was read".to_owned()),
+            Some((ty, 1)) => Some(format!("1 file that names {} was not read", escape(ty))),
+            Some((ty, n)) => Some(format!("{n} files that name {} were not read", escape(ty))),
+        }
+    }
+
+    /// How many lines say the name: in all beside certain uses, and without
+    /// any how many others than its declaration.
+    fn said(&self) -> Option<String> {
+        let coverage = self.coverage;
+        let (lines, more, other, all) = match (coverage.said_lines, coverage.untied_lines) {
+            (Some((lines, more)), _) => (lines, more, "", " in all"),
+            (None, lines) => (lines?, !self.read, "other ", ""),
+        };
+        let lines = many(lines, more, other);
+        Some(format!("the name stands on {lines}{all}"))
+    }
+
+    /// What was not read, and what is `further` left out; empty when there is
+    /// nothing to say.
+    fn line(&self, further: &[String]) -> String {
+        let reach = self.reach().filter(|_| !self.sees_all());
+        let parts: Vec<String> = reach.into_iter().chain(further.iter().cloned()).collect();
+        match parts.is_empty() {
+            true => String::new(),
+            false => format!("[{}]\n", parts.join("; ")),
+        }
+    }
+}
+
+/// `1 other line`, `12+ lines`.
+fn many(lines: u64, more: bool, word: &str) -> String {
+    match (lines, more) {
+        (1, false) => format!("1 {word}line"),
+        (_, false) => format!("{lines} {word}lines"),
+        (_, true) => format!("{lines}+ {word}lines"),
+    }
+}
+const UNFOLLOWED: &str = "Atlas does not follow what uses this kind of file";
+/// Whether an answer about uses is empty because of the kind of file it is
+/// about, which reading more or asking again cannot change.
+fn unfollowed(index: &IndexSummary) -> bool {
+    let reasons = &index.coverage.reasons;
+    reasons.contains(&CoverageReason::UnresolvedImport)
+}
+/// `index` for the footer of an answer whose [`Caveat`] says how far it read.
+fn said_above(index: &IndexSummary) -> IndexSummary {
+    let mut index = index.clone();
+    let reasons = &mut index.coverage.reasons;
+    reasons.retain(|reason| *reason != CoverageReason::TimeLimit);
+    index
 }
 /// One plain line: index state, file count, and any gap a reader should weigh.
 fn footer(index: &IndexSummary) -> String {
@@ -420,7 +212,19 @@ fn footer(index: &IndexSummary) -> String {
         IndexState::Closed => "closed",
     };
     let c = &index.coverage;
-    let mut line = format!("index: {state} · {} files", c.indexed_files);
+    let mut line = match &index.state {
+        IndexState::ColdIndexing {
+            discovered_files: 0,
+            ..
+        } => format!("index: {state} · still listing files"),
+        IndexState::ColdIndexing {
+            discovered_files, ..
+        } => format!(
+            "index: {state} · {} of {discovered_files} files so far",
+            c.indexed_files
+        ),
+        _ => format!("index: {state} · {} files", c.indexed_files),
+    };
     if let IndexState::Suspended { reason } = &index.state {
         line.push_str(&format!(" · {}", escape(&reason.message())));
     }

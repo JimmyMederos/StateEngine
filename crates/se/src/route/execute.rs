@@ -508,11 +508,12 @@ enum Resumed {
     Local(Box<se_store::SqliteSnapshot>),
 }
 
-/// An agent session's resume is answered by its running host, which adds code
-/// context and orientation. The admission snapshot closes before the host is
-/// asked, so no read stays open across that wait. With no host the store-only
-/// answer stands; a host that fails to answer, or whose endpoint cannot be
-/// read, becomes a source failure the store-only packet fits in its budget.
+/// A resume is answered by the running host, which adds code context and
+/// orientation. The admission snapshot closes before the host is asked, so no
+/// read stays open across that wait. With no host the store-only answer
+/// stands; a host that fails to answer, or whose endpoint cannot be read,
+/// becomes a source failure the store-only packet fits in its budget. The
+/// Owner's preview is whole without the host, so there it is no failure.
 fn hosted_resume(
     ctx: RouteContext<'_>,
     op: &mut AnyOp,
@@ -530,9 +531,8 @@ fn hosted_resume(
     let AnyOp::Resume(input) = op else {
         return Ok(Resumed::Local(Box::new(snapshot)));
     };
-    if !matches!(caller.admission.actor, se_store::Actor::Agent(_))
-        || caller.admission.session.is_none()
-    {
+    let preview = matches!(caller.admission.actor, se_store::Actor::Human(_));
+    if !preview && caller.admission.session.is_none() {
         return Ok(Resumed::Local(Box::new(snapshot)));
     }
     let (failure, snapshot) = match endpoint(files) {
@@ -557,7 +557,9 @@ fn hosted_resume(
         Ok(Read::Unknown { what }) => (scope::unreadable("runtime endpoint", &what), snapshot),
         Err(error) => (error, snapshot),
     };
-    if let AnyOp::Resume(input) = op {
+    if let AnyOp::Resume(input) = op
+        && !preview
+    {
         input.source_failure = Some(
             scope::unreadable(
                 "code context and orientation from the running host",
@@ -578,8 +580,10 @@ fn fallback_snapshot(ctx: RouteContext<'_>, op: &AnyOp) -> Result<se_store::Sqli
     let observed = super::admit::observe(ctx.cx, &mut phase, ctx.files)?;
     let original = &ctx.caller.admission;
     let mut admission = observed.admission;
-    if (&admission.actor, &admission.scope, &admission.session)
-        != (&original.actor, &original.scope, &original.session)
+    // The Owner's project came from the command, not from the credential.
+    let owner = matches!(original.actor, se_store::Actor::Human(_));
+    if (&admission.actor, &admission.session) != (&original.actor, &original.session)
+        || !owner && admission.scope != original.scope
     {
         return Err(scope::unreadable(
             "session credential",
@@ -589,7 +593,11 @@ fn fallback_snapshot(ctx: RouteContext<'_>, op: &AnyOp) -> Result<se_store::Sqli
     let mut snapshot = phase
         .into_snapshot(se_core::admission::read_scope(&admission))
         .map_err(|e| store_error(&e))?;
-    super::select::apply(ctx.cx, &mut snapshot, &mut admission, op)?;
+    if owner {
+        admission.scope = original.scope.clone();
+    } else {
+        super::select::apply(ctx.cx, &mut snapshot, &mut admission, op)?;
+    }
     if let se_store::Scope::Project(project) = &admission.scope {
         snapshot
             .select_project(project.clone())

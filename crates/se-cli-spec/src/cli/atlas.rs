@@ -1,6 +1,98 @@
 //! Human CLI selectors become the same bounded inputs used by MCP.
 use super::*;
 use se_types::code::*;
+use std::ffi::OsString;
+
+/// What `se atlas` alone explains: the one form most questions need.
+const ASKING: &str = "\
+Ask about this project's code: a name, a path, path:line, \"exact text\", a regex, or a few words describing it.
+
+  se atlas parse_config                its source, the lines that use it, its tests
+  se atlas src/config.rs:120           the code at a line
+  se atlas \"retry after a timeout\"     code that does this, best match first
+  se atlas \"how does main reach save\"  the calls from one function to another
+  se atlas parse_config Store::open    several questions in one answer
+  se atlas impact --diff               after an edit: leftovers, callers, tests
+
+Each part of an answer is complete unless that part says more, partial, cut or not read, so it needs no grep check.";
+
+/// Flags of `se` and `se atlas` whose value is the next argument.
+const VALUED: [&str; 10] = [
+    "--as",
+    "--home",
+    "--project",
+    "-p",
+    "--key",
+    "--root",
+    "--budget",
+    "--cursor",
+    "--limit",
+    "--section",
+];
+
+/// The `se atlas` group: a question needs no subcommand.
+pub(super) fn group(c: Command) -> Command {
+    c.long_about(ASKING)
+        .override_usage("se atlas <QUESTION>...\n       se atlas <COMMAND> [OPTIONS]")
+}
+
+/// `se atlas QUESTION...` as `se atlas ask QUESTION...`. A subcommand's own
+/// name keeps its meaning, and `se atlas` alone still shows help.
+pub fn spell_out_question(mut args: Vec<OsString>) -> Vec<OsString> {
+    let Some(atlas) = word(&args, 1).filter(|at| args[*at] == "atlas") else {
+        return args;
+    };
+    let Some(first) = word(&args, atlas + 1) else {
+        return args;
+    };
+    let named = |name: &OsString| {
+        CATALOGUE.iter().any(|meta| {
+            matches!(meta.cli, CliExposure::Leaf { path: ["atlas", leaf], .. } if name == *leaf)
+        })
+    };
+    let quoted = args.get(first - 1).is_some_and(|before| before == "--");
+    // A habit from other tools; alone, the word is itself the question.
+    let habit = args[first] == "search" || args[first] == "grep";
+    // `callers of NAME` and `trace from A to B` are questions as they stand.
+    let phrase = ["callers", "calls", "trace"]
+        .iter()
+        .any(|word| args[first] == *word)
+        && word(&args, first + 1).is_some_and(|next| args[next] == "of" || args[next] == "from");
+    if quoted {
+        args.insert(atlas + 1, "ask".into());
+    } else if args[first] == "help" {
+        args.remove(first);
+    } else if habit && word(&args, first + 1).is_some() {
+        args[first] = "ask".into();
+    } else if !named(&args[first]) || phrase {
+        args.insert(atlas + 1, "ask".into());
+    }
+    args
+}
+
+fn section_arg() -> Arg {
+    value("section")
+        .value_parser(["outline", "refs", "impact", "changes"])
+        .help("Answer one section alone; with --cursor, continue refs or changes")
+}
+
+fn section(m: &ArgMatches) -> Result<Option<InspectSection>> {
+    text(m, "section").map(|s| parse("section", &s)).transpose()
+}
+
+/// The first argument from `start` that is neither a flag nor a flag's value.
+fn word(args: &[OsString], start: usize) -> Option<usize> {
+    let mut at = start;
+    while let Some(arg) = args.get(at) {
+        match arg.to_str() {
+            Some("--") => return args.get(at + 1).map(|_| at + 1),
+            Some(flag) if VALUED.contains(&flag) => at += 2,
+            Some(flag) if flag.len() > 1 && flag.starts_with('-') => at += 1,
+            _ => return Some(at),
+        }
+    }
+    None
+}
 fn root(c: Command, remote: bool) -> Command {
     let budget_help = if remote {
         "Most bytes in the answer, 1024..49152 (inspect requires 8192..49152)"
@@ -12,14 +104,14 @@ fn root(c: Command, remote: bool) -> Command {
         .arg(
             toggle("require_complete")
                 .long("require-complete")
-                .help("Exit 2 when the answer is incomplete or stale, even with hits"),
+                .help("Exit 2 when the answer is incomplete or stale, even with hits; a find page of guesses from a description counts as incomplete"),
         )
 }
 fn common(c: Command, remote: bool) -> Command {
     root(c, remote)
         .arg(value("cursor").help("Continue with the token a previous find, refs or changes page printed after more: --cursor (inspect takes it only with --section refs or changes)"))
         .arg(value("limit").help(
-            "Page size; find 20, refs/impact/changes 50, outline 300; inspect caps each section",
+            "Page size; find 20 (8 for guesses from a description), refs/impact/changes 50, outline 300; inspect caps each section",
         ))
         .arg(toggle("explain").help(
             "For find, show each hit's signal (definition, source, test, docs) and match evidence, and the rank order",
@@ -32,22 +124,12 @@ fn scoped(c: Command) -> Command {
             .help("Registered relative path; repeat up to 32 times"),
     )
     .arg(
-        value("language")
-            .action(ArgAction::Append)
-            .help("Keep only files in this language; repeat for several")
-            .value_parser([
-                "javascript",
-                "jsx",
-                "typescript",
-                "tsx",
-                "rust",
-                "python",
-                "go",
-            ]),
+        value("language").action(ArgAction::Append).help(
+            "Keep only files in this language, such as rust, ruby or c++; repeat for several",
+        ),
     )
 }
-const TARGET: &str =
-    "A symbol name, path::name, path or path:line; --file or --symbol-id reads it as that";
+const TARGET: &str = "A symbol name, path::name, path or path:line, where the end of a path is enough; --file or --symbol-id reads it as that";
 fn targeted(c: Command) -> Command {
     c.arg(positional("target", 1, false).help(TARGET))
         .arg(value("path").help("File that defines the symbol, or holds the --line position"))
@@ -104,6 +186,57 @@ fn targeted(c: Command) -> Command {
                 .conflicts_with_all(["file", "line"]),
         )
 }
+const TRACED: &str = "A function, Type::method, type, path or path:line";
+fn traced(c: Command, about: &'static str) -> Command {
+    targeted(c)
+        .about(about)
+        .arg(value("depth").help("Calls to follow, 1..8 (default 2)"))
+}
+/// How many calls to follow, when given.
+fn hops(m: &ArgMatches) -> Result<Option<u8>> {
+    let hops = text(m, "depth").map(|s| s.parse());
+    hops.transpose()
+        .map_err(|_| SeError::invalid("depth", "1..8"))
+}
+/// One end of a trace: a path, `path:line` or a name.
+fn end(m: &ArgMatches, id: &str) -> Result<Option<Box<AtlasTarget>>> {
+    let Some(end) = text(m, id) else {
+        return Err(SeError::new(Detail::UsageMissingArgument(
+            details::UsageMissingArgument {
+                command: "se atlas trace".into(),
+                argument: "two ends, FROM and TO".into(),
+            },
+        ))
+        .advise("For one end, `se atlas callers NAME` lists who calls it and `se atlas calls NAME` what it calls."));
+    };
+    Ok(Some(Box::new(AtlasTarget::Auto(QueryText::new(end)?))))
+}
+fn decode_trace(name: &str, m: &ArgMatches, options: AtlasOptions) -> Result<AnyOp> {
+    Ok(match name {
+        "atlas.trace" => AnyOp::AtlasTrace(AtlasTrace {
+            from: end(m, "from")?,
+            to: end(m, "to")?,
+            depth: None,
+            options,
+        }),
+        "atlas.callers" => AnyOp::AtlasCallers(AtlasCallers {
+            target: target(m)?,
+            depth: hops(m)?,
+            options,
+        }),
+        "atlas.calls" => AnyOp::AtlasCalls(AtlasCalls {
+            target: target(m)?,
+            depth: hops(m)?,
+            options,
+        }),
+        other => {
+            return Err(SeError::invalid(
+                "Atlas command",
+                &format!("a known Atlas command, not `{other}`"),
+            ));
+        }
+    })
+}
 pub(super) fn command(name: &str, c: Command) -> Command {
     command_for(name, c, false)
 }
@@ -131,7 +264,7 @@ fn find_command(c: Command, remote: bool) -> Command {
         })
         .arg(positional("query", 1, true).help("Words, identifiers or a \"quoted phrase\"; a pattern with --regex"))
         .arg(kind_arg)
-        .arg(value("mode").help("phrase quotes the whole query; literal is the only mode --regex takes; others match automatically").value_parser(["exact", "literal", "phrase", "broad", "related"]))
+        .arg(value("mode").help("related ranks definitions that fit a description, as several plain words already do after their exact matches; exact, literal and broad match words only; phrase quotes the whole query; literal is the only mode --regex takes").value_parser(["exact", "literal", "phrase", "broad", "related"]))
         .arg(
             value("order")
                 .default_value("relevance")
@@ -147,8 +280,23 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
         return root(c, remote)
             .about("Summarize the repository: its largest areas and most-imported files");
     }
+    if name == "atlas.coverage" {
+        return root(c, remote).about(
+            "Check that every file is indexed, and name each one that is not, with the reason",
+        );
+    }
     let c = common(c, remote);
     match name {
+        "atlas.ask" => c
+            .about("Answer names, paths, text, patterns or descriptions; the word ask may be left out")
+            .long_about(ASKING)
+            .arg(
+                Arg::new("question")
+                    .num_args(1..)
+                    .required(true)
+                    .help("A name, path, path:line, \"exact text\", regex or description; up to 8, each quoted if it has spaces"),
+            )
+            .arg(section_arg()),
         "atlas.find" => find_command(c, remote),
         "atlas.inspect" => c
             .about(if remote {
@@ -160,11 +308,7 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
                 positional("target", 1, true)
                     .help("A path, path:line, path::name or symbol name, tried in that order"),
             )
-            .arg(
-                value("section")
-                    .value_parser(["outline", "refs", "impact", "changes"])
-                    .help("Answer one section alone; with --cursor, continue refs or changes"),
-            )
+            .arg(section_arg())
             .arg(
                 toggle("no_body")
                     .long("no-body")
@@ -218,7 +362,13 @@ pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
             } else {
                 "Show declarations and project records linked to this file"
             })
-            .arg(positional("path", 1, true).help("Registered relative path of the file")),
+            .arg(positional("path", 1, true).help("The file: its path, the end of it, or a name it declares")),
+        "atlas.trace" => c
+            .about("Show the shortest call paths from one function to another")
+            .arg(positional("from", 1, true).help(TRACED))
+            .arg(positional("to", 2, false).help("Where the calls should end, spelled the same ways")),
+        "atlas.callers" => traced(c, "Show who calls a function and who calls them, with entry points and tests"),
+        "atlas.calls" => traced(c, "Show what a function calls and where each is defined"),
         _ => c,
     }
 }
@@ -226,7 +376,8 @@ fn parse<T: serde::de::DeserializeOwned>(name: &str, value: &str) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(value.into()))
         .map_err(|_| SeError::invalid(name, "a value listed in this command's help"))
 }
-/// The options every Atlas command shares; `map` has no paging or ranking.
+/// The options every Atlas command shares; `map` and `coverage` have no paging
+/// or ranking.
 fn base_options(m: &ArgMatches, json: bool, remote: bool) -> Result<AtlasOptions> {
     let range = if remote {
         "1024..49152"
@@ -273,16 +424,7 @@ fn scope(m: &ArgMatches) -> Result<(Vec<RelativePath>, Vec<Language>)> {
         .get_many::<String>("language")
         .into_iter()
         .flatten()
-        .map(|s| match s.as_str() {
-            "javascript" => Ok(Language::JavaScript),
-            "jsx" => Ok(Language::Jsx),
-            "typescript" => Ok(Language::TypeScript),
-            "tsx" => Ok(Language::Tsx),
-            "rust" => Ok(Language::Rust),
-            "python" => Ok(Language::Python),
-            "go" => Ok(Language::Go),
-            _ => Err(SeError::invalid("language", "a supported source language")),
-        })
+        .map(|name| Language::parse(name))
         .collect::<Result<Vec<_>>>()?;
     Ok((paths, languages))
 }
@@ -333,6 +475,7 @@ fn target(m: &ArgMatches) -> Result<AtlasTarget> {
             "Atlas target",
             "a symbol name, --file path, or --path FILE --line N",
         )
+        .advise("Name what to look up, e.g. `se atlas refs Store::open`.")
     })?;
     if flag(m, "file") {
         return Ok(AtlasTarget::File(RelativePath::new(value)?));
@@ -361,20 +504,42 @@ fn target(m: &ArgMatches) -> Result<AtlasTarget> {
         line: None,
     }))
 }
+fn reference_kinds(m: &ArgMatches) -> Result<Vec<ReferenceKind>> {
+    m.get_many::<String>("ref_kind")
+        .into_iter()
+        .flatten()
+        .map(|kind| match kind.as_str() {
+            "call" => Ok(ReferenceKind::Call),
+            "type-use" => Ok(ReferenceKind::TypeUse),
+            "import" => Ok(ReferenceKind::Import),
+            "export" => Ok(ReferenceKind::Export),
+            "value-use" => Ok(ReferenceKind::ValueUse),
+            _ => Err(SeError::invalid("reference kind", "a listed kind")),
+        })
+        .collect()
+}
 pub(super) fn decode(name: &str, m: &ArgMatches, json: bool) -> Result<AnyOp> {
     decode_for(name, m, json, false)
 }
 
 pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -> Result<AnyOp> {
-    if name == "atlas.map" {
-        let op = AnyOp::AtlasMap(AtlasMap {
-            options: base_options(m, json, remote)?,
-        });
+    if matches!(name, "atlas.map" | "atlas.coverage") {
+        let options = base_options(m, json, remote)?;
+        let op = if name == "atlas.map" {
+            AnyOp::AtlasMap(AtlasMap { options })
+        } else {
+            AnyOp::AtlasCoverage(AtlasCoverage { options })
+        };
         op.validate()?;
         return Ok(op);
     }
     let options = options(m, json, remote)?;
     let op = match name {
+        "atlas.ask" => AnyOp::AtlasAsk(AtlasAsk {
+            query: Questions::new(questions(many(m, "question")))?,
+            section: section(m)?,
+            options,
+        }),
         "atlas.find" => {
             let (paths, languages) = scope(m)?;
             AnyOp::AtlasFind(AtlasFind {
@@ -391,27 +556,13 @@ pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -
         }
         "atlas.inspect" => AnyOp::AtlasInspect(AtlasInspect {
             target: AtlasTarget::Auto(QueryText::new(required(m, "target")?)?),
-            section: text(m, "section")
-                .map(|s| parse("section", &s))
-                .transpose()?,
+            section: section(m)?,
             include_body: !flag(m, "no_body"),
             options,
         }),
         "atlas.refs" => AnyOp::AtlasRefs(AtlasRefs {
             target: target(m)?,
-            kinds: m
-                .get_many::<String>("ref_kind")
-                .into_iter()
-                .flatten()
-                .map(|s| match s.as_str() {
-                    "call" => Ok(ReferenceKind::Call),
-                    "type-use" => Ok(ReferenceKind::TypeUse),
-                    "import" => Ok(ReferenceKind::Import),
-                    "export" => Ok(ReferenceKind::Export),
-                    "value-use" => Ok(ReferenceKind::ValueUse),
-                    _ => Err(SeError::invalid("reference kind", "a listed kind")),
-                })
-                .collect::<Result<Vec<_>>>()?,
+            kinds: reference_kinds(m)?,
             include_name_only: !flag(m, "resolved_only"),
             options,
         }),
@@ -458,9 +609,10 @@ pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -
             })
         }
         "atlas.outline" => AnyOp::AtlasOutline(AtlasOutline {
-            path: RelativePath::new(required(m, "path")?)?,
+            path: QueryText::new(required(m, "path")?)?,
             options,
         }),
+        "atlas.trace" | "atlas.callers" | "atlas.calls" => decode_trace(name, m, options)?,
         _ => return Err(unknown(name)),
     };
     op.validate()?;

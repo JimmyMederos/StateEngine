@@ -1,12 +1,18 @@
 //! Dual tokenization. Whole tokens keep internal name punctuation
 //! (`app-server`, `crate::cache::connection`, `0xc0000142`, `1.2.3`) so
-//! punctuated searches hit the index; their identifier parts (split on `_`,
-//! `-`, `.`, `::`, camelCase and digit transitions) are indexed beside them
-//! for partial and typo matches.
+//! punctuated searches hit the index; the names a joiner stands between and
+//! their identifier parts (split on `_`, camelCase and digit transitions) are
+//! indexed beside them. `-` stands between names only where the language says
+//! so: `n-headerLen()` calls `headerLen` in Go, `app-server` is one name in
+//! CSS.
 use std::collections::HashMap;
 
-/// Longer whole tokens (hashes, base64) are not indexed.
+/// Longer words (joined hashes, base64) are stored as overlapping pieces, so
+/// any run of up to this many bytes inside one still lies whole in a stored
+/// token.
 pub const MAX_TOKEN_BYTES: usize = 128;
+/// Pieces of long words one file may add: half a megabyte of them.
+const MAX_LONG_PIECES: usize = 4_096;
 /// Identifier tokens up to this length enter the trigram index.
 pub const MAX_GRAM_TOKEN: usize = 48;
 /// Tokens up to this length are listed in `short` instead of `gram`.
@@ -14,16 +20,28 @@ pub const MAX_SHORT_TOKEN: usize = 2;
 
 /// Add every token of `text` with its count to `counts`.
 pub fn tokenize(text: &str, counts: &mut HashMap<String, u32>) {
-    let _ = tokenize_bounded(text, counts, usize::MAX);
+    let _ = tokenize_bounded(text, counts, usize::MAX, true);
 }
 
-/// Add tokens of `text` to `counts`, stopping and returning `true` if adding
-/// a new distinct token would exceed `max_unique`.
+/// What a word list had no room for. Neither set means every word is in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Missed {
+    /// Distinct words past the cap; the text after the first is not listed.
+    pub distinct: bool,
+    /// Long words past [`MAX_LONG_PIECES`].
+    pub long: bool,
+}
+
+/// Add tokens of `text` to `counts`, stopping once a new distinct token
+/// would exceed `max_unique`. `dashed` says that `a-b` is one name.
 pub(crate) fn tokenize_bounded(
     text: &str,
     counts: &mut HashMap<String, u32>,
     max_unique: usize,
-) -> bool {
+    dashed: bool,
+) -> Missed {
+    let mut missed = Missed::default();
+    let mut long_pieces = 0;
     let mut i = 0;
     while i < text.len() {
         let Some(width) = word_width(text, i) else {
@@ -31,10 +49,43 @@ pub(crate) fn tokenize_bounded(
             continue;
         };
         let end = token_end(text, i + width);
-        if add_token(&text[i..end], counts, max_unique) {
-            return true;
+        let raw = &text[i..end];
+        missed.distinct = add_token(raw, counts, max_unique, dashed)
+            || (raw.len() > MAX_TOKEN_BYTES
+                && add_long(raw, counts, max_unique, &mut long_pieces, &mut missed.long));
+        if missed.distinct {
+            return missed;
         }
         i = end;
+    }
+    missed
+}
+
+/// Store a long word as pieces of twice [`MAX_TOKEN_BYTES`], each starting
+/// half a piece after the last. True when a distinct-token cap stopped it.
+fn add_long(
+    raw: &str,
+    counts: &mut HashMap<String, u32>,
+    max_unique: usize,
+    pieces: &mut usize,
+    left_out: &mut bool,
+) -> bool {
+    let word = raw.to_lowercase();
+    for start in (0..word.len()).step_by(MAX_TOKEN_BYTES) {
+        if start > 0 && start + MAX_TOKEN_BYTES >= word.len() {
+            // The piece before already reaches the end.
+            break;
+        }
+        if *pieces >= MAX_LONG_PIECES {
+            *left_out = true;
+            break;
+        }
+        *pieces += 1;
+        let from = word.floor_char_boundary(start);
+        let to = word.ceil_char_boundary(start + 2 * MAX_TOKEN_BYTES);
+        if bump(counts, word[from..to].to_owned(), max_unique) {
+            return true;
+        }
     }
     false
 }
@@ -76,7 +127,7 @@ pub fn trigrams(token: &str) -> impl Iterator<Item = u32> + '_ {
 /// letter/digit transitions. Slices of the original spelling.
 pub fn split_parts(token: &str) -> Vec<&str> {
     let mut parts = Vec::new();
-    for piece in token.split(|c: char| !c.is_alphanumeric()) {
+    for piece in token.split(|c: char| !in_part(c)) {
         let mut start = 0;
         let chars: Vec<(usize, char)> = piece.char_indices().collect();
         for k in 1..chars.len() {
@@ -101,10 +152,14 @@ pub fn boundary(previous: char, current: char, next: Option<char>) -> bool {
     camel || acronym_end || digit
 }
 
-/// Count a token and its identifier parts. A whole token over the byte cap
-/// is not stored, but its parts that fit still are, so a long joined name
-/// stays findable by its pieces.
-fn add_token(raw: &str, counts: &mut HashMap<String, u32>, max_unique: usize) -> bool {
+/// Count a token and its identifier parts. A whole token over the byte cap is
+/// left to [`add_long`]; its parts that fit are counted here all the same.
+fn add_token(
+    raw: &str,
+    counts: &mut HashMap<String, u32>,
+    max_unique: usize,
+    dashed: bool,
+) -> bool {
     let whole = (raw.len() <= MAX_TOKEN_BYTES).then(|| raw.to_lowercase());
     // A long hex run is a hash or id: its digit/letter splits are noise.
     let hex = raw.len() >= 16 && raw.bytes().all(|b| b.is_ascii_hexdigit());
@@ -117,14 +172,8 @@ fn add_token(raw: &str, counts: &mut HashMap<String, u32>, max_unique: usize) ->
             return true;
         }
     }
-    // A path segment (`bar_baz` in `foo::bar_baz`, `QueryReader` in
-    // `crate::QueryReader::new`) is a name in its own right; a segment that
-    // is a single part was already counted above.
-    for segment in raw.split("::").filter(|_| raw.contains("::")) {
-        if segment.len() <= MAX_TOKEN_BYTES
-            && split_parts(segment).len() > 1
-            && bump(counts, segment.to_lowercase(), max_unique)
-        {
+    for name in joined_names(raw, dashed) {
+        if name.len() <= MAX_TOKEN_BYTES && bump(counts, name.to_lowercase(), max_unique) {
             return true;
         }
     }
@@ -132,6 +181,38 @@ fn add_token(raw: &str, counts: &mut HashMap<String, u32>, max_unique: usize) ->
         return bump(counts, whole, max_unique);
     }
     false
+}
+
+/// The names inside a joined word that [`split_parts`] does not already give
+/// whole: `bar_baz` in `foo::bar_baz`, `headerLen` in `n-headerLen`, `pair1`
+/// in the Rust field `pair1.0` and `build_dir` in `$build_dir`.
+fn joined_names(raw: &str, dashed: bool) -> Vec<&str> {
+    let mut names = Vec::new();
+    if !raw.contains(['-', '$', ':', '.']) {
+        return names;
+    }
+    let apart = |name: &str, within: &str| {
+        let whole = |part: &&str| part.len() == name.len();
+        // `6423c9` in the outline of an icon is no name.
+        name.starts_with(|c: char| !c.is_ascii_digit())
+            && name.len() < within.len()
+            && !split_parts(name).iter().any(whole)
+    };
+    for path in raw.split("::") {
+        names.extend(Some(path).filter(|path| apart(path, raw)));
+        // A name does not go on into the next one's `$`.
+        let each: Vec<&str> = if dashed {
+            path.split("-$").collect()
+        } else {
+            path.split(['-', '.']).collect()
+        };
+        for name in each {
+            names.extend(Some(name).filter(|name| apart(name, path)));
+            let bare = name.split('$');
+            names.extend(bare.filter(|bare| apart(bare, name)));
+        }
+    }
+    names
 }
 
 fn bump(counts: &mut HashMap<String, u32>, token: String, max_unique: usize) -> bool {
@@ -152,7 +233,19 @@ fn word_width(text: &str, i: usize) -> Option<usize> {
         return (b.is_ascii_alphanumeric() || b == b'_' || b == b'$').then_some(1);
     }
     let c = text[i..].chars().next()?;
-    c.is_alphanumeric().then(|| c.len_utf8())
+    is_name_char(c).then(|| c.len_utf8())
+}
+
+/// Whether `c` belongs to a word.
+pub(crate) fn is_name_char(c: char) -> bool {
+    matches!(c, '_' | '$') || in_part(c)
+}
+
+/// Whether `c` belongs to a part of a word: a letter, a digit or a mark that
+/// rides on the letter before it, as in Hindi or a decomposed `e\u{301}`.
+/// A query is cut by the same rule, or it would look for words no file has.
+pub(crate) fn in_part(c: char) -> bool {
+    c.is_alphanumeric() || !c.is_ascii() && regex_syntax::try_is_word_character(c).unwrap_or(false)
 }
 
 /// Extend a token over word characters and over the joiners that keep a

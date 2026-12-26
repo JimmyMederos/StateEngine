@@ -1,52 +1,77 @@
 //! Pure-Rust extraction: one shared lexical and delimiter-depth scanner feeds
 //! per-language outline rules, dual tokenization and import discovery.
 //!
-//! Extraction never fails a file: binary, minified and oversized inputs keep
-//! their path and leading tokens with an explicit flag, and a panic in any rule
-//! is contained to that file and reported as `EXTRACT_FAILED`.
+//! Extraction never fails a file: every word of a text file is listed whatever
+//! its shape, data keeps its path, whatever is left out sets a flag, and a
+//! panic in any rule costs that file its outline, reported as `EXTRACT_FAILED`.
 mod c_family;
 pub mod covers;
 pub(crate) mod declared;
+pub(crate) mod generic;
 pub(crate) mod go;
 pub mod imports;
 pub(crate) mod js_ts;
+mod kind;
 pub(crate) mod lex;
-mod manifests;
+pub(crate) mod manifests;
 mod markup;
+mod members;
 mod outline;
+mod paths;
 mod python;
 pub(crate) mod reexport;
-mod rust;
+pub(crate) mod rust;
+pub(crate) mod rust_mods;
+mod stretches;
+mod symbols;
 pub mod tokens;
 
+use crate::index::decode;
 pub use declared::display_name;
-pub use outline::{Accuracy, Symbol, SymbolKind, find_word};
-pub(crate) use outline::{find_words, parents_first};
-use std::{borrow::Cow, collections::HashMap, fmt};
+pub use generic::ImportSupport;
+pub use kind::{Accuracy, SymbolKind};
+use std::{borrow::Cow, collections::HashMap, fmt, panic::AssertUnwindSafe};
+pub use symbols::{Symbol, find_word};
+pub(crate) use symbols::{find_words, parents_first};
 
-/// File flag bits stored in `files.flags`.
+/// File flag bits stored in `files.flags`. Every word of a file with none of
+/// `BINARY`, `TRUNCATED`, `LONG_TOKENS` and `LINK` is in the vocabulary.
 pub mod flags {
     pub const BINARY: u32 = 1;
+    /// Too dense to outline, by its long lines or by more keys than anyone
+    /// would read a list of: words are listed, declarations are not.
     pub const MINIFIED: u32 = 1 << 1;
+    /// Text, words, symbols or imports past a cap were left out.
     pub const TRUNCATED: u32 = 1 << 2;
     pub const TEST: u32 = 1 << 3;
     pub const GENERATED: u32 = 1 << 4;
     pub const EXTRACT_FAILED: u32 = 1 << 5;
     /// The file carries inline unit tests (a Rust `#[cfg(..)]` naming `test`).
     pub const INLINE_TESTS: u32 = 1 << 6;
+    /// The file holds more long words (over 128 bytes) than are listed.
+    pub const LONG_TOKENS: u32 = 1 << 7;
+    /// A link: known by its own path, never followed.
+    pub const LINK: u32 = 1 << 8;
 }
 
 /// Raised whenever extraction changes its output, so stored indexes rebuild.
-pub const EXTRACTOR_VERSION: i64 = 10;
-const BINARY_SNIFF: usize = 8 * 1024;
+pub const EXTRACTOR_VERSION: i64 = 11;
 const MAX_LINE: usize = 4 * 1024;
-const MAX_TOKENIZE_BYTES: usize = 1 << 20;
-const MAX_UNIQUE_TOKENS: usize = 65_536;
+/// Distinct words one file may list, about 100 MB of memory while it is read.
+const MAX_UNIQUE_TOKENS: usize = 1 << 20;
 const MINIFIED_AVERAGE_LINE: usize = 300;
 const MINIFIED_MIN_BYTES: usize = 8 * 1024;
-const MINIFIED_PREFIX: usize = 64 * 1024;
 /// Symbols beyond this many per file are dropped and the file is truncated.
-pub const MAX_SYMBOLS: usize = 20_000;
+/// Generated bindings reach tens of thousands.
+pub const MAX_SYMBOLS: usize = 100_000;
+/// Enum values and fields kept per file, counted apart from the declarations
+/// that hold them so neither ever takes the other's room.
+pub const MAX_MEMBERS: usize = 100_000;
+/// A data file with more keys than this gets no outline at all.
+const MAX_KEYS: usize = 20_000;
+/// Brackets inside brackets past anything written or generated. Following
+/// them takes the square of their depth, so such a file gets no outline.
+const MAX_NESTING: usize = 2_000;
 
 /// An open, lowercase language name. Known names select outline rules; any
 /// other well-formed name is kept and indexed as text.
@@ -66,6 +91,17 @@ impl LanguageTag {
         valid.then(|| Self(Cow::Owned(tag.to_ascii_lowercase())))
     }
 
+    /// The tag a person's name for a language means: `js`, `C++` and `elisp`
+    /// are `javascript`, `cpp` and `emacs-lisp`. `code` is every language read
+    /// by its shape alone. `None` for a name no file would ever carry.
+    pub fn named(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "text" => Some(Self::TEXT),
+            "code" => Some(Self(Cow::Borrowed("code"))),
+            name => generic::named(name).map(|grammar| Self(Cow::Borrowed(grammar.tag()))),
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -73,6 +109,16 @@ impl LanguageTag {
     /// The language a root-relative path most likely holds.
     pub fn detect(path: &str) -> Self {
         Self(Cow::Borrowed(Grammar::detect(path).tag()))
+    }
+
+    /// The language of a file whose text is at hand, as the index says it.
+    pub(crate) fn detect_in(path: &str, text: &str) -> Self {
+        Self(Cow::Borrowed(Grammar::detect_in(path, text).tag()))
+    }
+
+    /// Whether the text may name another language than the path suggests.
+    pub(crate) fn open(path: &str) -> bool {
+        generic::open(path, Grammar::detect(path))
     }
 }
 
@@ -86,40 +132,87 @@ impl fmt::Display for LanguageTag {
 /// other through module imports, so a same-directory file can use a name
 /// without importing it. Prose, data and build files never qualify.
 pub fn is_module_source(path: &str) -> bool {
-    matches!(
-        Grammar::detect(path),
+    match Grammar::detect(path) {
         Grammar::Rust
-            | Grammar::TypeScript
-            | Grammar::JavaScript
-            | Grammar::Python
-            | Grammar::Go
-            | Grammar::C
-            | Grammar::Cpp
-            | Grammar::Java
-            | Grammar::Kotlin
-            | Grammar::CSharp
-            | Grammar::Zig
-    )
+        | Grammar::TypeScript
+        | Grammar::JavaScript
+        | Grammar::Python
+        | Grammar::Go
+        | Grammar::C
+        | Grammar::Cpp
+        | Grammar::Java
+        | Grammar::Kotlin
+        | Grammar::CSharp
+        | Grammar::Zig => true,
+        Grammar::Listed(spec) => spec.role == generic::Role::Code,
+        Grammar::Text => !generic::is_prose_name(path),
+        _ => false,
+    }
 }
 
 /// True when the path holds prose or structured data rather than executable
-/// source code.
+/// source code. An ending nobody listed says neither: its text decides.
 pub(crate) fn is_prose_or_data(path: &str) -> bool {
-    matches!(
-        Grammar::detect(path),
-        Grammar::Markdown | Grammar::Text | Grammar::Json | Grammar::Toml | Grammar::Yaml
-    )
+    holds_prose_or_data(Grammar::detect(path), path)
+}
+
+/// The same for a file whose grammar is known.
+pub(crate) fn holds_prose_or_data(grammar: Grammar, path: &str) -> bool {
+    match grammar {
+        Grammar::Markdown | Grammar::Json | Grammar::Toml | Grammar::Yaml => true,
+        Grammar::Listed(spec) => spec.role == generic::Role::Data,
+        Grammar::Text => generic::is_prose_name(path),
+        _ => false,
+    }
 }
 
 /// Whether two files are written in languages that call each other by name.
 pub(crate) fn same_family(a: &str, b: &str) -> bool {
-    let family = |path: &str| match Grammar::detect(path) {
-        Grammar::JavaScript => Grammar::TypeScript,
-        Grammar::C => Grammar::Cpp,
-        Grammar::Kotlin => Grammar::Java,
-        other => other,
+    Grammar::detect(a).family() == Grammar::detect(b).family()
+}
+
+/// How far the imports of `path` can be followed, so an answer can tell
+/// "nothing imports it" from "cannot tell".
+pub fn import_support(path: &str) -> ImportSupport {
+    match Grammar::detect(path) {
+        Grammar::Rust
+        | Grammar::TypeScript
+        | Grammar::JavaScript
+        | Grammar::Python
+        | Grammar::Go
+        | Grammar::C
+        | Grammar::Cpp
+        | Grammar::Java
+        | Grammar::Kotlin
+        | Grammar::Zig => ImportSupport::Understood,
+        Grammar::CSharp | Grammar::Shell | Grammar::Makefile => ImportSupport::Generic,
+        Grammar::Listed(spec) => match spec.like {
+            Some(_) => ImportSupport::Understood,
+            None if spec.imports.is_empty() && spec.inner.is_empty() => {
+                ImportSupport::NotUnderstood
+            }
+            None => ImportSupport::Generic,
+        },
+        Grammar::Markdown
+        | Grammar::Toml
+        | Grammar::Yaml
+        | Grammar::Json
+        | Grammar::Sql
+        | Grammar::Dockerfile => ImportSupport::NotUnderstood,
+        Grammar::Text if generic::is_prose_name(path) => ImportSupport::NotUnderstood,
+        Grammar::Text => ImportSupport::Generic,
+    }
+}
+
+/// Whether other files may use `path` in a way nothing here can see. No code
+/// imports prose or a package's manifest, so nothing is missed there.
+pub(crate) fn imports_unknown(path: &str) -> bool {
+    let alone = match Grammar::detect(path) {
+        Grammar::Markdown => true,
+        Grammar::Text => generic::is_prose_name(path),
+        _ => manifests::is_manifest(path),
     };
-    family(a) == family(b)
+    !alone && import_support(path) == ImportSupport::NotUnderstood
 }
 
 /// Outline rules selected for one file.
@@ -144,19 +237,106 @@ pub(crate) enum Grammar {
     Sql,
     Makefile,
     Dockerfile,
+    /// A language described by a row of `generic::table`, or guessed.
+    Listed(&'static generic::Spec),
     Text,
 }
 
+/// Endings that say a file is a sample of what the name before them is.
+const SAMPLES: &str = "in example sample dist template orig bak default flow";
+
 impl Grammar {
+    /// Whether `a-b` is one name here rather than a subtraction. Prose,
+    /// templates and files that carry other languages may hold either, so
+    /// their words are listed as if it were not.
+    fn dashed_names(self) -> bool {
+        match self {
+            Self::Shell | Self::Makefile | Self::Dockerfile => true,
+            Self::Toml | Self::Yaml | Self::Json => true,
+            Self::Listed(spec) => {
+                let mixed = generic::listed("jinja handlebars pug", spec.tag);
+                spec.role == generic::Role::Data || spec.name_chars.contains('-') && !mixed
+            }
+            _ => false,
+        }
+    }
+
+    /// The language a path alone suggests.
     pub(crate) fn detect(path: &str) -> Self {
         let name = path.rsplit('/').next().unwrap_or(path);
         if let Some(grammar) = Self::by_name(name) {
             return grammar;
         }
-        let Some((_, ext)) = name.rsplit_once('.') else {
+        let Some((stem, ext)) = name.rsplit_once('.') else {
             return Self::Text;
         };
-        Self::by_extension(&ext.to_ascii_lowercase())
+        let ext = ext.to_ascii_lowercase();
+        if generic::listed(SAMPLES, &ext) && stem.contains('.') {
+            return Self::detect(stem);
+        }
+        Self::by_extension(&ext)
+    }
+
+    /// The language of a file whose text is at hand: the path decides unless
+    /// its ending is shared or unknown.
+    pub(crate) fn detect_in(path: &str, text: &str) -> Self {
+        generic::by_text(path, Self::detect(path), text)
+    }
+
+    /// The built-in language whose rules read this file's code: itself,
+    /// unless a row says it is written like another or carries one.
+    pub(crate) fn base(self) -> Self {
+        let Self::Listed(spec) = self else {
+            return self;
+        };
+        spec.like
+            .or_else(|| generic::by_tag(spec.inner).map(Self::Listed))
+            .unwrap_or(self)
+    }
+
+    /// The row describing this language, when it has one.
+    pub(crate) fn listed(self) -> Option<&'static generic::Spec> {
+        match self {
+            Self::Listed(spec) => Some(spec),
+            _ => None,
+        }
+    }
+
+    /// The name shared by languages that call each other by name.
+    fn family(self) -> &'static str {
+        match self {
+            Self::JavaScript => Self::TypeScript.tag(),
+            Self::C => Self::Cpp.tag(),
+            Self::Kotlin => Self::Java.tag(),
+            Self::Listed(spec) => spec.family(),
+            other => other.tag(),
+        }
+    }
+
+    /// The built-in language with this tag.
+    fn built_in(tag: &str) -> Option<Self> {
+        const ALL: [Grammar; 19] = [
+            Grammar::Rust,
+            Grammar::TypeScript,
+            Grammar::JavaScript,
+            Grammar::Python,
+            Grammar::Go,
+            Grammar::C,
+            Grammar::Cpp,
+            Grammar::Java,
+            Grammar::CSharp,
+            Grammar::Kotlin,
+            Grammar::Zig,
+            Grammar::Shell,
+            Grammar::Markdown,
+            Grammar::Toml,
+            Grammar::Yaml,
+            Grammar::Json,
+            Grammar::Sql,
+            Grammar::Makefile,
+            Grammar::Dockerfile,
+        ];
+        ALL.into_iter().find(|grammar| grammar.tag() == tag)
     }
 
     fn by_name(name: &str) -> Option<Self> {
@@ -167,31 +347,46 @@ impl Grammar {
         if lower == "dockerfile" || lower.starts_with("dockerfile.") {
             return Some(Self::Dockerfile);
         }
-        (lower == "cargo.lock").then_some(Self::Toml)
+        let built_in = match lower.as_str() {
+            "cargo.lock" | "pipfile" => Self::Toml,
+            "kbuild" => Self::Makefile,
+            "containerfile" => Self::Dockerfile,
+            ".bashrc" | ".bash_profile" | ".bash_aliases" | ".zshrc" | ".zshenv" | ".zprofile"
+            | ".profile" | ".envrc" | "pkgbuild" => Self::Shell,
+            ".clang-format" | ".clang-tidy" => Self::Yaml,
+            ".babelrc" | ".eslintrc" | ".prettierrc" | ".swcrc" => Self::Json,
+            "sconstruct" | "sconscript" | "wscript" => Self::Python,
+            _ => return generic::by_name(&lower).map(Self::Listed),
+        };
+        Some(built_in)
     }
 
     fn by_extension(ext: &str) -> Self {
         match ext {
             "rs" => Self::Rust,
             "ts" | "tsx" | "mts" | "cts" => Self::TypeScript,
-            "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
-            "py" | "pyi" => Self::Python,
+            "js" | "jsx" | "mjs" | "cjs" | "es6" | "jsm" => Self::JavaScript,
+            "py" | "pyi" | "pyw" | "pyx" | "pxd" | "pxi" | "gyp" | "gypi" => Self::Python,
             "go" => Self::Go,
             "c" | "h" => Self::C,
-            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" => Self::Cpp,
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "c++" | "h++" | "inl" | "tpp"
+            | "tcc" | "txx" | "ixx" | "cppm" | "ino" | "pde" => Self::Cpp,
             "java" => Self::Java,
-            "cs" => Self::CSharp,
+            "cs" | "csx" => Self::CSharp,
             "kt" | "kts" => Self::Kotlin,
             "zig" => Self::Zig,
-            "sh" | "bash" | "zsh" | "ksh" => Self::Shell,
+            "sh" | "bash" | "zsh" | "ksh" | "ash" | "dash" | "bats" | "ebuild" | "eclass" => {
+                Self::Shell
+            }
             "md" | "markdown" => Self::Markdown,
             "toml" => Self::Toml,
             "yaml" | "yml" => Self::Yaml,
             "json" | "jsonc" => Self::Json,
-            "sql" => Self::Sql,
-            "mk" => Self::Makefile,
+            "sql" | "psql" | "pgsql" | "ddl" | "dml" | "plsql" | "pls" | "pks" | "pkb" | "tsql"
+            | "mysql" | "hql" | "cql" | "bteq" => Self::Sql,
+            "mk" | "mak" => Self::Makefile,
             "dockerfile" => Self::Dockerfile,
-            _ => Self::Text,
+            _ => generic::by_extension(ext).map_or(Self::Text, Self::Listed),
         }
     }
 
@@ -216,6 +411,7 @@ impl Grammar {
             Self::Sql => "sql",
             Self::Makefile => "makefile",
             Self::Dockerfile => "dockerfile",
+            Self::Listed(spec) => spec.tag,
             Self::Text => "text",
         }
     }
@@ -278,8 +474,22 @@ pub fn file_key(path: &str) -> [u8; 16] {
 /// leading bytes of a larger file. A panic anywhere in extraction is
 /// contained: the file keeps its path tokens and is flagged `EXTRACT_FAILED`.
 pub fn extract(path: &str, bytes: &[u8], prefix_only: bool) -> Extracted {
-    std::panic::catch_unwind(|| extract_guarded(path, bytes, prefix_only))
-        .unwrap_or_else(|_| failed(path, bytes))
+    std::panic::catch_unwind(|| extract_guarded(path, bytes, prefix_only)).unwrap_or_else(|_| {
+        // Which words were listed is unknown, so none may be ruled out.
+        let flags = flags::EXTRACT_FAILED | flags::TRUNCATED;
+        shell(Grammar::detect(path), bytes, flags, path_words(path))
+    })
+}
+
+/// A link's entry: its own path, and nothing of what it points at.
+pub(crate) fn link(path: &str) -> Extracted {
+    shell(Grammar::Text, &[], flags::LINK, path_words(path))
+}
+
+fn path_words(path: &str) -> HashMap<String, u32> {
+    let mut counts = HashMap::new();
+    tokens::tokenize(path, &mut counts);
+    counts
 }
 
 fn shell(grammar: Grammar, bytes: &[u8], flags: u32, counts: HashMap<String, u32>) -> Extracted {
@@ -294,50 +504,45 @@ fn shell(grammar: Grammar, bytes: &[u8], flags: u32, counts: HashMap<String, u32
     }
 }
 
-fn failed(path: &str, bytes: &[u8]) -> Extracted {
-    let mut counts = HashMap::new();
-    tokens::tokenize(path, &mut counts);
-    shell(Grammar::detect(path), bytes, flags::EXTRACT_FAILED, counts)
-}
-
 fn extract_guarded(path: &str, bytes: &[u8], prefix_only: bool) -> Extracted {
     let grammar = Grammar::detect(path);
-    let mut counts = HashMap::new();
-    tokens::tokenize(path, &mut counts);
-    if bytes[..bytes.len().min(BINARY_SNIFF)].contains(&0) {
+    let mut counts = path_words(path);
+    let Some(text) = decode::text(bytes) else {
         return shell(grammar, bytes, flags::BINARY, counts);
+    };
+    let grammar = generic::by_text(path, grammar, &text);
+    let dashed = grammar.dashed_names();
+    let missed = tokens::tokenize_bounded(&text, &mut counts, MAX_UNIQUE_TOKENS, dashed);
+    let mut flags = 0;
+    if missed.long {
+        flags |= flags::LONG_TOKENS;
     }
-    let body = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes);
-    let text = String::from_utf8_lossy(body);
+    if prefix_only || missed.distinct {
+        flags |= flags::TRUNCATED;
+    }
     if minified(&text) {
-        tokens::tokenize(char_prefix(&text, MINIFIED_PREFIX), &mut counts);
-        return shell(grammar, bytes, flags::TRUNCATED | flags::MINIFIED, counts);
+        return shell(grammar, bytes, flags | flags::MINIFIED, counts);
     }
     if lock_file(path) {
         // Generated dependency pins: searchable, but an outline is noise.
-        tokens::tokenize(&text, &mut counts);
-        return shell(grammar, bytes, flags::GENERATED, counts);
+        return shell(grammar, bytes, flags | flags::GENERATED, counts);
     }
-    if prefix_only {
-        tokens::tokenize(char_prefix(&text, MINIFIED_PREFIX), &mut counts);
-        return shell(grammar, bytes, flags::TRUNCATED, counts);
-    }
-    match std::panic::catch_unwind(|| extract_text(path, &text, grammar)) {
-        Ok(full) => {
-            for (token, tf) in full.tokens {
-                *counts.entry(token).or_insert(0) += tf;
-            }
-            let mut out = shell(grammar, bytes, full.flags, counts);
-            out.symbols = full.symbols;
-            out.imports = full.imports;
+    // The words stand whatever becomes of the outline.
+    let outlined = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        outline_text(path, &text, grammar, &mut counts)
+    }));
+    match outlined {
+        Ok(found) => {
+            let mut out = shell(grammar, bytes, flags | found.flags, counts);
+            out.symbols = found.symbols;
+            out.imports = found.imports;
             out
         }
-        Err(_) => shell(grammar, bytes, flags::EXTRACT_FAILED, counts),
+        Err(_) => shell(grammar, bytes, flags | flags::EXTRACT_FAILED, counts),
     }
 }
 
-struct FullText {
-    tokens: HashMap<String, u32>,
+struct Outlined {
     flags: u32,
     symbols: Vec<Symbol>,
     imports: Vec<ImportSpec>,
@@ -462,6 +667,11 @@ fn record_qualified_member_tokens(
     {
         insert_synthetic_token(tokens, format!(".@{pkg}"));
     }
+    if grammar == Grammar::Rust {
+        for name in rust::raw_names(masked) {
+            insert_synthetic_token(tokens, name.to_owned());
+        }
+    }
     let allow_dollar = matches!(grammar, Grammar::JavaScript | Grammar::TypeScript);
     let mut pos = 0usize;
     while pos < masked.len() {
@@ -498,45 +708,89 @@ fn record_qualified_member_tokens(
     }
 }
 
-fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
-    let mut tokens = HashMap::new();
-    let mut tokens_truncated = text.len() > MAX_TOKENIZE_BYTES;
-    let body = if tokens_truncated {
-        char_prefix(text, MAX_TOKENIZE_BYTES)
-    } else {
-        text
-    };
-    if tokens::tokenize_bounded(body, &mut tokens, MAX_UNIQUE_TOKENS) {
-        tokens_truncated = true;
-    }
+fn nested_past(masked: &str, limit: usize) -> bool {
+    let mut depth = 0usize;
+    masked.bytes().any(|byte| {
+        match byte {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth > limit
+    })
+}
+
+/// The declarations and imports of one file, adding to `tokens` the joined
+/// names only its grammar can tell.
+fn outline_text(
+    path: &str,
+    text: &str,
+    grammar: Grammar,
+    tokens: &mut HashMap<String, u32>,
+) -> Outlined {
     let masked = lex::mask_for(grammar, text);
-    record_qualified_member_tokens(grammar, &masked, &mut tokens);
-    let (mut symbols, truncated) = outline::outline(grammar, text, &masked);
-    outline::assign_keys(path, &mut symbols);
+    record_qualified_member_tokens(grammar.base(), &masked, tokens);
+    if let Some(spec) = grammar.base().listed() {
+        generic::punctuated_names(spec, &masked, |name| {
+            if !tokens.contains_key(&name.to_lowercase()) {
+                insert_synthetic_token(tokens, name.to_owned());
+            }
+        });
+    }
+    let words_only = || Outlined {
+        flags: self::flags::MINIFIED,
+        symbols: Vec::new(),
+        imports: Vec::new(),
+    };
+    let prose = matches!(grammar, Grammar::Markdown | Grammar::Text);
+    if !prose && nested_past(&masked, MAX_NESTING) {
+        return words_only();
+    }
+    let (mut symbols, truncated) = generic::embed::outline(grammar, path_stem(path), text)
+        .unwrap_or_else(|| outline::outline(grammar.base(), text, &masked));
+    let keys = matches!(
+        grammar,
+        Grammar::Json | Grammar::Yaml | Grammar::Toml | Grammar::Sql | Grammar::Markdown
+    ) || grammar
+        .listed()
+        .is_some_and(|spec| spec.role == generic::Role::Data);
+    if keys && symbols.len() > MAX_KEYS {
+        return words_only();
+    }
+    symbols::assign_keys(path, &mut symbols);
     let (imports, imports_truncated) = imports::extract_imports(grammar, text, &masked);
     for imp in &imports {
         if imp.reexport_spec.dynamic_default {
-            insert_synthetic_token(&mut tokens, format!(".={}", imp.spelling));
+            insert_synthetic_token(tokens, format!(".={}", imp.spelling));
         }
     }
     for symbol in &symbols {
-        if !symbol.name.is_empty() {
-            *tokens.entry(symbol.name.to_lowercase()).or_insert(0) += 1;
+        if symbol.name.is_empty() {
+            continue;
         }
+        // A declaration weighs more than a mention; a member needs only to be
+        // findable where the file's own words were cut short.
+        let known = tokens.entry(symbol.name.to_lowercase()).or_insert(0);
+        *known += u32::from(!symbol.kind.is_member() || *known == 0);
     }
     let mut flags = covers::test_flags(path, &masked);
-    if truncated || imports_truncated || tokens_truncated {
+    if truncated || imports_truncated || tokens.len() >= MAX_UNIQUE_TOKENS {
         flags |= self::flags::TRUNCATED;
     }
     if generated(path, text) {
         flags |= self::flags::GENERATED;
     }
-    FullText {
-        tokens,
+    Outlined {
         flags,
         symbols,
         imports,
     }
+}
+
+/// The file's name without its folder and ending.
+fn path_stem(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.split('.').next().unwrap_or(name)
 }
 
 fn minified(text: &str) -> bool {

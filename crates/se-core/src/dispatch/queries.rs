@@ -1,5 +1,5 @@
 //! Read-only continuity, mailbox, history, identity, working-state and Atlas planning.
-use super::{Kernel, PlanStep};
+use super::{Kernel, PlanStep, complete_step};
 use crate::{
     commit::{Cx, OpStep},
     scope,
@@ -11,6 +11,22 @@ pub(super) fn plan_atlas_read(read: crate::ops::AtlasRead) -> Result<PlanStep> {
     Ok(OpStep::Custody(crate::ports::CustodyPlan::AtlasRead(
         Box::new(read),
     )))
+}
+
+pub(super) fn plan_atlas_trace(input: crate::ops::AtlasTrace) -> Result<PlanStep> {
+    plan_atlas_read(crate::ops::AtlasRead::Trace(input))
+}
+
+pub(super) fn plan_handoff_export<R: Snapshot>(
+    kernel: &Kernel,
+    input: crate::ops::HandoffExport,
+    cx: &mut Cx<'_, R>,
+) -> Result<PlanStep> {
+    complete_step(crate::ops::continuity::handoff::export_at_home(
+        input,
+        kernel.command_home(),
+        cx,
+    ))
 }
 
 pub(super) fn plan_resume<R: Snapshot>(

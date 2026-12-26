@@ -1,0 +1,447 @@
+@@ lib/shop/basket.rb
+require_relative "price"
+
+# def ghost; end
+module Shop
+  LIMIT = 10
+
+  class Basket < Base
+    attr_reader :items
+
+    def initialize(items)
+      @items = items
+    end
+
+    def empty?
+      items.none?
+    end
+
+    def self.open(path)
+      text = "def fake() #{weigh_items path}"
+      new(text)
+    end
+
+    private
+
+    def weigh_items(list)
+      list.sum
+    end
+  end
+end
+
+def run_basket
+  weigh_items [1, 2] unless done
+end
+@@ has
+4 module Shop
+5 const LIMIT
+7 class Basket
+10 method initialize
+14 method empty?
+18 method open
+25 method weigh_items
+31 function run_basket
+@@ calls weigh_items 19 32 web/list.html.erb:4
+@@ src/Shop/Cart.php
+<?php
+namespace Shop;
+
+use Shop\Money\Price;
+
+// function ghost() {}
+interface Counts { public function count(): int; }
+
+final class Cart extends Base implements Counts
+{
+    const LIMIT = 5;
+    private array $rows = [];
+
+    public function count(): int
+    {
+        return cart_size($this->rows);
+    }
+}
+
+function cart_size(array $rows): int
+{
+    $text = "function fake() {}";
+    return count($rows);
+}
+
+$size = cart_size([]);
+@@ has
+2 namespace Shop
+7 interface Counts
+7 method count
+9 class Cart
+11 const LIMIT
+12 field rows
+14 method count
+20 function cart_size
+@@ calls cart_size 16 26
+@@ perl/Shop/Ledger.pm
+package Shop::Ledger;
+use strict;
+use Shop::Entry;
+
+our $LIMIT = 3;
+
+=pod
+
+sub ghost { }
+
+=cut
+
+sub new {
+    my ($class, %args) = @_;
+    my $text = q{sub fake { } };
+    $text =~ s/sub more \{//;
+    return bless { rows => sum_rows(1, 2) }, $class;
+}
+
+sub sum_rows {
+    my $total = 0;
+    $total += $_ for @_;
+    return $total;
+}
+
+print sum_rows 4, 5;
+1;
+__END__
+sub after { }
+@@ has
+1 module Ledger
+1 namespace Shop
+5 variable LIMIT
+13 function new
+20 function sum_rows
+@@ calls sum_rows 17 26
+@@ scripts/queue.lua
+local Queue = require("lib.store")
+-- function ghost() end
+--[[
+function hidden() end
+]]
+local limit = 4
+
+function Queue.push(self, value)
+  self.items[#self.items + 1] = value
+end
+
+function Queue:pop()
+  return take_front(self.items)
+end
+
+local function take_front(list)
+  local text = "function fake() end"
+  return table.remove(list, 1)
+end
+
+Queue.size = function(self) return #self.items end
+@@ has
+1 variable Queue
+6 variable limit
+8 function push
+12 function pop
+16 function take_front
+21 function size
+@@ calls take_front 13
+@@ R/growth.R
+library(stats)
+source("R/helpers.R")
+# ghost <- function(x) x
+rate <- 0.2
+
+grow_by <- function(start, years) {
+  label <- "fake <- function() 1"
+  start * (1 + rate)^years
+}
+
+plot.growth = function(x, ...) {
+  lines(grow_by(x, 5))
+}
+@@ has
+4 variable rate
+6 function grow_by
+11 function plot.growth
+@@ calls grow_by 12
+@@ src/Orbit.jl
+module Orbit
+using LinearAlgebra
+include("bodies.jl")
+# function ghost() end
+const G = 6.7
+
+abstract type Body end
+struct Planet <: Body
+    mass::Float64
+end
+
+function pull_of(a::Planet, b)
+    text = "function fake() end"
+    G * a.mass
+end
+
+double(x) = 2x
+macro twice(ex)
+    :( $(esc(ex)) )
+end
+
+step!(b) = pull_of(b, b)
+end
+@@ has
+1 module Orbit
+5 const G
+7 interface Body
+8 struct Planet
+9 field mass
+12 function pull_of
+17 function double
+18 macro twice
+22 function step!
+@@ calls pull_of 22
+@@ app/Report.groovy
+package app
+import app.Source
+// def ghost() {}
+class Report {
+    String title
+    def lines() { build_rows(3) }
+    static int width(int n) { return n }
+    static void load(String from) { build_rows(1) }
+}
+
+def build_rows(int n) {
+    println "def fake() {}"
+    return [n]
+}
+
+build_rows(2)
+@@ has
+1 namespace app
+4 class Report
+5 field title
+6 method lines
+7 method width
+8 method load
+11 function build_rows
+@@ calls build_rows 6 8 16
+@@ web/menu.coffee
+fs = require './files'
+# ghost = -> 1
+class Menu extends Base
+  constructor: (@items) ->
+  show: (n) =>
+    pick_item n
+
+pick_item = (n) ->
+  text = "fake = -> 1"
+  n
+@@ has
+3 class Menu
+4 method constructor
+5 method show
+8 function pick_item
+@@ calls pick_item 6
+@@ tools/Backup.psm1
+. "$PSScriptRoot/Paths.ps1"
+# function Ghost {}
+<# function Hidden {} #>
+class Archive {
+    [string] $Name
+    [void] Save() { Copy-Backup -Name $this.Name }
+}
+function Copy-Backup {
+    param([string] $Name)
+    Write-Host "function Fake {}"
+}
+filter Select-Old { $_ }
+Copy-Backup -Name 'a'
+@@ has
+4 class Archive
+5 field Name
+6 method Save
+8 function Copy-Backup
+12 function Select-Old
+@@ calls Copy-Backup 6 13
+@@ tools/clean.bat
+@echo off
+rem :ghost
+set ROOT=C:\out
+call :wipe_dir %ROOT%
+goto :eof
+
+:wipe_dir
+echo :fake
+del /q %1
+exit /b
+@@ has
+3 variable ROOT
+7 function wipe_dir
+@@ calls wipe_dir 4
+@@ functions/greet_all.fish
+source functions/names.fish
+# function ghost
+function greet_all --description 'function fake'
+    for name in $argv
+        say_hello $name
+    end
+end
+function say_hello
+    echo "hi $argv"
+end
+@@ has
+3 function greet_all
+8 function say_hello
+@@ calls say_hello 5
+@@ tools/disk.nu
+use paths.nu *
+# def ghost [] {}
+export def "disk free" [] {
+  let text = 'def fake [] {}'
+  measure-disk | get free
+}
+def measure-disk [] { sys disks }
+@@ has
+3 function disk free
+7 function measure-disk
+@@ calls measure-disk 5
+@@ ui/panel.tcl
+package require Tk
+source [file join lib theme.tcl]
+# proc ghost {} {}
+namespace eval panel {
+    variable width 10
+    proc draw {w} {
+        paint_edge $w 2
+    }
+}
+proc paint_edge {w size} {
+    puts "proc fake {} {}"
+}
+@@ has
+4 namespace panel
+5 variable width
+6 function draw
+10 function paint_edge
+@@ calls paint_edge 7
+@@ autoload/notes.vim
+" function! Ghost()
+let g:notes_dir = '~/notes'
+function! notes#open_note(name) abort
+  call s:edit_note(a:name)
+endfunction
+function! s:edit_note(name)
+  echo 'function! Fake()'
+endfunction
+command! -nargs=1 Note call notes#open_note(<q-args>)
+@@ has
+2 variable notes_dir
+3 function open_note
+6 function edit_note
+9 macro Note
+@@ calls edit_note 4
+@@ calls open_note 9
+@@ tools/sum.awk
+# function ghost() {}
+function add_up(a, b) {
+    text = "function fake() {}"
+    return a + b
+}
+/x{/ { next }
+{ total = add_up(total, $1) }
+END { print total }
+@@ has
+2 function add_up
+@@ calls add_up 7
+@@ scripts/player.gd
+extends Node
+class_name Player
+# func ghost():
+signal hurt(amount)
+const SPEED = 4
+var health = 10
+enum Mode { WALK, RUN }
+
+func _ready():
+    take_hit(1)
+
+func take_hit(amount):
+    print("func fake():")
+    health -= amount
+@@ has
+5 const SPEED
+6 variable health
+7 enum Mode
+7 variant WALK
+7 variant RUN
+9 function _ready
+12 function take_hit
+@@ calls take_hit 10
+@@ lib/Tide.rakumod
+use Moon;
+# sub ghost() {}
+unit module Tide;
+class Wave {
+    has $.height;
+    method crash() { high-water($!height) }
+}
+sub high-water($n) is export {
+    say 'sub fake() {}';
+    $n
+}
+@@ has
+3 module Tide
+4 class Wave
+6 method crash
+8 function high-water
+@@ calls high-water 6
+@@ src/solve_band.m
+function x = solve_band(a, b)
+% function ghost()
+  text = 'function fake()';
+  x = scale_rows(a)' * b;
+end
+
+function y = scale_rows(a)
+  y = a / 2;
+end
+@@ has
+1 function solve_band
+7 function scale_rows
+@@ calls scale_rows 4
+@@ mac/tidy.applescript
+-- on ghost()
+property folderName : "in"
+on run
+    my moveFiles("a")
+end run
+on moveFiles(n)
+    display dialog "on fake()"
+end moveFiles
+@@ has
+2 variable folderName
+3 class run
+6 function moveFiles
+@@ calls moveFiles 4
+@@ lib/plate.cr
+require "./fork"
+# def ghost; end
+module Table
+  struct Plate
+    getter size : Int32
+    def wash! : Nil
+      rinse_off(size)
+    end
+  end
+  def self.rinse_off(n)
+    "def fake"
+  end
+end
+@@ has
+3 module Table
+4 struct Plate
+5 field size
+6 method wash!
+10 function rinse_off
+@@ calls rinse_off 7

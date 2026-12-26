@@ -147,13 +147,37 @@ fn reresolve(tx: &Transaction<'_>, resolver: &Resolver) -> Result<BTreeSet<i64>>
         let (file, path, spelling, kind, re, names, target) = row?;
         let entry = grouped
             .entry((file, spelling))
-            .or_insert_with(|| (path, kind, false, None, BTreeSet::new()));
+            .or_insert_with(|| (path, kind, re, names.clone(), BTreeSet::new()));
         if let Some(id) = target {
             entry.4.insert(id);
         }
         reexport::merge_encoded(&mut entry.2, &mut entry.3, re, names);
     }
     drop(select);
+    // A module that a package has only now was no import of its own before.
+    let mut fresh = Vec::new();
+    for ((file, spelling), (path, _, re, names, _)) in &grouped {
+        let import = ImportSpec {
+            spelling: spelling.clone(),
+            kind: ImportKind::Import,
+            reexport: *re,
+            reexport_spec: reexport::ReexportSpec::decode(*re, names.as_deref()),
+        };
+        fresh.extend(resolver.modules(path, &import).into_iter().map(|module| {
+            let names = module.reexport_spec.encode();
+            let group = (
+                path.clone(),
+                module.kind as i64,
+                false,
+                names,
+                BTreeSet::new(),
+            );
+            ((*file, module.spelling), group)
+        }));
+    }
+    for (key, group) in fresh {
+        grouped.entry(key).or_insert(group);
+    }
     let mut delete = tx.prepare_cached("DELETE FROM imp WHERE file=?1 AND spelling=?2")?;
     let mut insert = tx.prepare_cached(
         "INSERT OR IGNORE INTO imp(file, spelling, target_file, kind, reexport, reexport_names)

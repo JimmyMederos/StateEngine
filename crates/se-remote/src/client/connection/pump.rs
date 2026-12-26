@@ -17,6 +17,7 @@ pub(super) fn open(socket: crate::channel::Socket) -> Arc<Connection> {
         stop: Arc::new(tokio::sync::Notify::new()),
         serial: AtomicU64::new(1),
         closed: AtomicBool::new(false),
+        hung_up: AtomicBool::new(false),
         terminal: StdMutex::new(None),
     });
     let (mut write, mut read) = socket.split();
@@ -70,6 +71,11 @@ pub(super) fn open(socket: crate::channel::Socket) -> Arc<Connection> {
                             pong_due = Some(Instant::now()+Duration::from_secs(10));
                         }
                         input = read.next() => {
+                            if matches!(input, None | Some(Ok(Message::Close(_)) | Err(_)))
+                                && let Some(shared) = reader_weak.upgrade()
+                            {
+                                shared.hung_up.store(true, Ordering::Release);
+                            }
                             match input {
                                 Some(Ok(Message::Pong(_))) => { pong_due=None; ping_at=Instant::now()+Duration::from_secs(15); }
                                 Some(Ok(Message::Ping(data))) => { urgent.try_send(Message::Pong(data)).map_err(|_| unavailable("control queue unavailable"))?; }

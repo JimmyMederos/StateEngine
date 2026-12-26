@@ -58,12 +58,7 @@ fn refs_query(
         kinds: Vec::new(),
         include_name_only: false,
         next,
-        budget: QueryBudget {
-            max_results,
-            max_bytes,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(max_results, max_bytes)?,
     })
 }
 
@@ -93,12 +88,7 @@ fn changes_query_with_bytes(
             languages: Vec::new(),
         },
         next,
-        budget: QueryBudget {
-            max_results,
-            max_bytes,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(max_results, max_bytes)?,
     })
 }
 
@@ -116,12 +106,7 @@ fn scoped_changes_query(
             languages: Vec::new(),
         },
         next,
-        budget: QueryBudget {
-            max_results,
-            max_bytes,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(max_results, max_bytes)?,
     })
 }
 
@@ -512,12 +497,7 @@ fn outline_byte_budget_trims_symbols() -> TestResult {
     let tight_q = OutlineQuery {
         path: RelativePath::new("src/big.js")?,
         next: None,
-        budget: QueryBudget {
-            max_results: 200,
-            max_bytes: tight,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(200, tight)?,
     };
     let tight_ans = live.root()?.outline(&tight_q, &DenyAllRecords)?;
     let tight_json = serde_json::to_vec(&tight_ans)?;
@@ -545,12 +525,7 @@ fn outline_byte_budget_trims_symbols() -> TestResult {
     let tiny_q = OutlineQuery {
         path: RelativePath::new("src/big.js")?,
         next: None,
-        budget: QueryBudget {
-            max_results: 200,
-            max_bytes: 64,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(200, 64)?,
     };
     match live.root()?.outline(&tiny_q, &DenyAllRecords) {
         Err(SeError { body, .. }) if matches!(body.detail(), Detail::AtlasResourceBudget(_)) => {}
@@ -704,12 +679,7 @@ fn start_signal_root() -> Result<LiveRoot, Box<dyn std::error::Error>> {
 }
 
 fn signal_query(max_results: u16, next: Option<AtlasCursor>) -> se_types::Result<FindQuery> {
-    let budget = QueryBudget {
-        max_results,
-        max_bytes: 65_536,
-        work: Duration::from_millis(250),
-    }
-    .checked()?;
+    let budget = budget(max_results, 65_536)?;
     find_query(SearchKind::All, "frobnicate", budget, next)
 }
 
@@ -743,7 +713,11 @@ fn assert_grouped(rendered: &str) -> TestResult {
     let lines: Vec<&str> = rendered.lines().collect();
     assert_eq!(lines.first(), Some(&"src/widget.rs"), "{rendered}");
     let entry = lines.get(1).copied().unwrap_or_default();
-    assert!(entry.starts_with("  L1"), "{rendered}");
+    assert!(entry.starts_with("  L1 definition: "), "{rendered}");
+    assert!(
+        rendered.contains("\n  L2 in caller: frobnicate()\n"),
+        "{rendered}"
+    );
     let noisy = |line: &str| line == "src/noisy.rs";
     assert_eq!(
         lines.iter().filter(|line| noisy(line)).count(),
@@ -762,7 +736,7 @@ fn assert_grouped(rendered: &str) -> TestResult {
     assert_eq!(group.len(), HITS_PER_FILE + 1, "{rendered}");
     assert_eq!(
         group.last(),
-        Some(&"  (+3 more in this file; narrow with --in src/noisy.rs)"),
+        Some(&"  +3 more here: --in src/noisy.rs"),
         "{rendered}"
     );
     for raw in ['\u{1b}', '\u{202e}', '\u{200b}'] {
@@ -808,7 +782,7 @@ fn find_ranks_by_signal_pages_in_that_order_and_renders_grouped() -> TestResult 
     let signal = explained.contains(" · signal definition · evidence 100");
     assert!(signal, "{explained}");
     let order = explained
-        .contains("order: live edits (by signal), then indexed (terms matched, typo-free, signal:");
+        .contains("order: terms matched, typo-free, own files before data, generated and vendored ones, capitals as asked, signal: definition > source > test > docs");
     assert!(order, "{explained}");
     live.stop(STOP_TIMEOUT)
 }
@@ -840,10 +814,7 @@ fn narrowing_to_one_file_reveals_all_hits_and_rejects_unversioned_cursors() -> T
             .filter(|line| line.starts_with("  L"))
             .count();
         assert_eq!(entries, 6, "full={full}: {rendered}");
-        assert!(
-            !rendered.contains("more in this file"),
-            "full={full}: {rendered}"
-        );
+        assert!(!rendered.contains("more here"), "full={full}: {rendered}");
     }
 
     // Empty explain must not print rank_version: 0.

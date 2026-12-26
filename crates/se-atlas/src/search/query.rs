@@ -1,12 +1,18 @@
-//! Query parsing: plain words, punctuated literals, quoted phrases, and the
-//! literal anchors of a regex.
+//! Query parsing: plain words, punctuated literals, quoted phrases, and what
+//! a file must hold for each of them, or for a regex, to match in it.
 //!
 //! A plain word (letters, digits and `_`) is looked up as a term, with typo
 //! tolerance. Anything punctuated (`self.conn.run`, `0x1f-ab`, `a::b`) or
-//! quoted is a literal: the index narrows the files by the literal's
-//! identifier parts, then each candidate line must contain it. A literal is
-//! never split into OR'd fragments.
-use crate::index::{IndexError, Result, extract::tokens};
+//! quoted is a literal: the index narrows the files by the literal's word
+//! runs, then each candidate line must contain it. A literal is never split
+//! into OR'd fragments.
+use crate::index::{
+    IndexError, Result,
+    extract::{
+        char_prefix,
+        tokens::{self, MAX_TOKEN_BYTES},
+    },
+};
 use crate::search::QueryMode;
 use regex_syntax::hir::{Class, Hir, HirKind};
 
@@ -15,9 +21,6 @@ use regex_syntax::hir::{Class, Hir, HirKind};
 pub(crate) struct Word {
     /// Lowercase spelling.
     pub text: String,
-    /// Lowercase identifier parts when the word has more than one
-    /// (`QueryReader` gives `query`, `reader`).
-    pub parts: Vec<String>,
 }
 
 /// A punctuated word or quoted phrase, matched as a case-insensitive
@@ -26,17 +29,101 @@ pub(crate) struct Word {
 pub(crate) struct Literal {
     /// Lowercase, whitespace runs collapsed to one space.
     pub text: String,
-    /// Alternative token sets; a file holding the literal indexes every
-    /// token of at least one set. The sets differ because the tokenizer's
-    /// splits depend on case and joiners the query may not share: the
-    /// literal's identifier parts as written (`QueryReader.run` gives
-    /// `query`, `reader`, `run`), its whole words (`queryreader`, `run`),
-    /// and the literal itself when it is one joined token
-    /// (`queryreader::new`). Empty for pure operators such as `->`.
-    ///
-    /// Not covered: a literal edge that continues a 16-digit hex run in the
-    /// text, whose parts the tokenizer never indexes.
-    pub anchor_sets: Vec<Vec<String>>,
+    /// What a file must hold for the literal to be in it.
+    pub need: Need,
+}
+
+/// What a file must hold for a query to match one of its lines, in terms the
+/// index can look up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// Nothing the index records: any file may match.
+    Any,
+    /// Lowercase text that lies inside one indexed token.
+    Piece(String),
+    /// Lowercase text that is an indexed token of its own.
+    Token(String),
+    All(Vec<Need>),
+    OneOf(Vec<Need>),
+}
+
+impl Need {
+    /// Every part at once; a part any file meets adds nothing.
+    fn all(parts: Vec<Self>) -> Self {
+        let mut kept: Vec<Self> = Vec::new();
+        for part in parts {
+            match part {
+                Self::Any => {}
+                Self::All(inner) => inner.into_iter().for_each(|part| {
+                    if !kept.contains(&part) {
+                        kept.push(part);
+                    }
+                }),
+                part if kept.contains(&part) => {}
+                part => kept.push(part),
+            }
+        }
+        match kept.len() {
+            0 => Self::Any,
+            1 => kept.remove(0),
+            _ => Self::All(kept),
+        }
+    }
+
+    /// At least one part; one that any file meets makes the choice useless.
+    pub fn one_of(parts: Vec<Self>) -> Self {
+        if parts.is_empty() || parts.contains(&Self::Any) {
+            return Self::Any;
+        }
+        let mut kept: Vec<Self> = Vec::new();
+        for part in parts {
+            if !kept.contains(&part) {
+                kept.push(part);
+            }
+        }
+        if kept.len() == 1 {
+            return kept.remove(0);
+        }
+        Self::OneOf(kept)
+    }
+
+    /// A lowercase run of one token. The vocabulary lists a longer word in overlapping
+    /// pieces, so only so much of it is sure to lie inside one.
+    pub fn piece(run: &str) -> Self {
+        Self::Piece(char_prefix(run, MAX_TOKEN_BYTES).to_owned())
+    }
+
+    /// The word runs of `text`, each of which lies inside one indexed token.
+    pub fn runs(text: &str) -> Self {
+        Self::all(
+            text.split(|c: char| !tokens::is_name_char(c))
+                .filter(|run| !run.is_empty())
+                .map(|run| Self::piece(&run.to_lowercase()))
+                .collect(),
+        )
+    }
+
+    /// The name `text` itself, found much faster than inside longer words.
+    pub fn name(text: &str) -> Self {
+        match Self::runs(text) {
+            Self::Piece(run) if run.len() < MAX_TOKEN_BYTES => Self::Token(run),
+            other => other,
+        }
+    }
+
+    pub fn pieces<'n>(&'n self, out: &mut Vec<&'n str>) {
+        match self {
+            Self::Any | Self::Token(_) => {}
+            Self::Piece(piece) => {
+                if !out.contains(&piece.as_str()) {
+                    out.push(piece);
+                }
+            }
+            Self::All(parts) | Self::OneOf(parts) => {
+                parts.iter().for_each(|part| part.pieces(out));
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -45,24 +132,7 @@ pub(crate) enum Parsed {
         words: Vec<Word>,
         literals: Vec<Literal>,
     },
-    Regex {
-        pattern: String,
-        /// Lowercase identifier pieces some indexed token must contain in
-        /// every file the expression matches.
-        pieces: Vec<String>,
-    },
-}
-
-impl Parsed {
-    /// Whether the index can narrow this query at all.
-    pub fn indexable(&self) -> bool {
-        match self {
-            Self::Text { words, literals } => {
-                !words.is_empty() || literals.iter().any(|lit| !lit.anchor_sets.is_empty())
-            }
-            Self::Regex { pieces, .. } => !pieces.is_empty(),
-        }
-    }
+    Regex(Need),
 }
 
 pub(crate) fn parse(query: &str, mode: QueryMode) -> Result<Parsed> {
@@ -80,10 +150,7 @@ pub(crate) fn parse(query: &str, mode: QueryMode) -> Result<Parsed> {
             }
             parsed => Ok(parsed),
         },
-        QueryMode::Regex => Ok(Parsed::Regex {
-            pattern: query.to_owned(),
-            pieces: regex_pieces(query)?,
-        }),
+        QueryMode::Regex => Ok(Parsed::Regex(regex_need(query)?)),
     }
 }
 
@@ -99,17 +166,10 @@ fn parse_text(query: &str) -> Parsed {
             continue;
         }
         for raw in segment.split_whitespace() {
-            if raw.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                let parts: Vec<String> = tokens::split_parts(raw)
-                    .into_iter()
-                    .map(str::to_lowercase)
-                    .collect();
+            if raw.chars().all(|c| c == '_' || tokens::in_part(c)) {
                 let text = raw.to_lowercase();
                 if !words.iter().any(|word| word.text == text) {
-                    words.push(Word {
-                        text,
-                        parts: if parts.len() > 1 { parts } else { Vec::new() },
-                    });
+                    words.push(Word { text });
                 }
             } else {
                 literals.push(Literal::new(raw));
@@ -126,115 +186,117 @@ impl Literal {
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
-        let mut parts: Vec<String> = Vec::new();
-        for segment in raw.split(|c: char| !c.is_alphanumeric()) {
-            // A long hex run is indexed whole, never by parts.
-            if segment.len() >= 16 && segment.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            for part in tokens::split_parts(segment) {
-                push_unique(&mut parts, part.to_lowercase());
-            }
-        }
-        let mut words: Vec<String> = Vec::new();
-        for word in raw.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-            if !word.is_empty() {
-                push_unique(&mut words, word.to_lowercase());
-            }
-        }
-        let mut joined = std::collections::HashMap::new();
-        tokens::tokenize(raw, &mut joined);
-        let mut anchor_sets: Vec<Vec<String>> = Vec::new();
-        let whole = joined.contains_key(&text).then(|| vec![text.clone()]);
-        for set in [Some(parts), Some(words), whole].into_iter().flatten() {
-            let set: Vec<String> = set
-                .into_iter()
-                .filter(|token| token.len() <= tokens::MAX_TOKEN_BYTES)
-                .collect();
-            if !set.is_empty() && !anchor_sets.contains(&set) {
-                anchor_sets.push(set);
-            }
-        }
-        Self { text, anchor_sets }
+        let need = Need::runs(&text);
+        Self { text, need }
     }
 }
 
-fn push_unique(list: &mut Vec<String>, item: String) {
-    if !list.contains(&item) {
-        list.push(item);
-    }
-}
-
-/// Identifier pieces of the literals every match of `pattern` contains.
+/// What a file must hold for `pattern` to match in it: the literals every
+/// match contains, with a choice wherever the pattern branches.
 ///
-/// A piece is cut at the same places the tokenizer splits identifiers, so it
-/// lies inside one indexed part. The last piece is dropped when it ends in two
-/// capitals, because a following lowercase letter would move that split. A
-/// case-insensitive letter (`(?i)r`) counts as its lowercase spelling, which
-/// is how the index stores it; text written in any case may split such a
-/// piece, which the regex search covers by also looking at whole tokens.
-/// Each unbroken run of ASCII letters, digits and `_` is a piece too: it lies
-/// inside one whole token, which the index keeps up to its byte cap.
-pub(crate) fn regex_pieces(pattern: &str) -> Result<Vec<String>> {
+/// A literal is cut into runs of ASCII letters, digits, `_` and `$`; each run
+/// lies inside one token, which the index stores in lowercase. A
+/// case-insensitive letter (`(?i)r`) counts as its lowercase spelling. Runs
+/// under [`MIN_PIECE`] bytes narrow too little to look up.
+pub(crate) fn regex_need(pattern: &str) -> Result<Need> {
     let hir = regex_syntax::ParserBuilder::new()
         .build()
         .parse(pattern)
         .map_err(|_| IndexError::Invalid("regex query does not parse"))?;
-    let mut literals = Vec::new();
-    let mut run = Vec::new();
-    required_literals(&hir, &mut run, &mut literals);
-    flush(&mut run, &mut literals);
-    let mut pieces: Vec<String> = Vec::new();
-    for literal in literals {
-        for piece in literal_pieces(&literal) {
-            if !pieces.contains(&piece) {
-                pieces.push(piece);
+    Ok(need_of(&hir))
+}
+
+/// The shortest literal run looked up for a regex.
+const MIN_PIECE: usize = 3;
+/// The one letter whose case folding leaves ASCII without lowercasing back:
+/// `(?i)s` also matches it.
+const LONG_S: &str = "\u{17f}";
+
+fn need_of(hir: &Hir) -> Need {
+    let mut run = Run::default();
+    run.walk(hir);
+    run.flush();
+    Need::all(run.needs)
+}
+
+/// The literal text being read, and what the text before it needs.
+#[derive(Default)]
+struct Run {
+    text: Vec<u8>,
+    /// The text holds an `s` that may be written as [`LONG_S`].
+    long_s: bool,
+    needs: Vec<Need>,
+}
+
+impl Run {
+    fn walk(&mut self, hir: &Hir) {
+        match hir.kind() {
+            HirKind::Literal(literal) => self.text.extend_from_slice(&literal.0),
+            HirKind::Class(class) => match folded_letter(class) {
+                Some((letter, long_s)) => {
+                    self.text.push(letter);
+                    self.long_s |= long_s;
+                }
+                None => self.flush(),
+            },
+            HirKind::Concat(children) => children.iter().for_each(|child| self.walk(child)),
+            HirKind::Capture(capture) => self.walk(&capture.sub),
+            // Zero-width assertions keep their neighbours adjacent.
+            HirKind::Look(_) | HirKind::Empty => {}
+            HirKind::Repetition(repetition) => {
+                self.flush();
+                if repetition.min >= 1 {
+                    self.needs.push(need_of(&repetition.sub));
+                }
+            }
+            HirKind::Alternation(branches) => {
+                self.flush();
+                self.needs
+                    .push(Need::one_of(branches.iter().map(need_of).collect()));
             }
         }
     }
-    Ok(pieces)
-}
 
-fn required_literals(hir: &Hir, run: &mut Vec<u8>, out: &mut Vec<String>) {
-    match hir.kind() {
-        HirKind::Literal(literal) => run.extend_from_slice(&literal.0),
-        HirKind::Class(class) => match folded_letter(class) {
-            Some(letter) => run.push(letter),
-            None => flush(run, out),
-        },
-        HirKind::Concat(children) => {
-            for child in children {
-                required_literals(child, run, out);
+    fn flush(&mut self) {
+        let text = String::from_utf8_lossy(&self.text).to_ascii_lowercase();
+        self.text.clear();
+        let long_s = std::mem::take(&mut self.long_s);
+        for run in text.split(|c: char| !(c.is_ascii() && tokens::is_name_char(c))) {
+            if run.len() < MIN_PIECE {
+                continue;
             }
+            let piece = Need::piece(run);
+            self.needs.push(if long_s && run.contains('s') {
+                Need::one_of(vec![piece, Need::Piece(LONG_S.to_owned())])
+            } else {
+                piece
+            });
         }
-        HirKind::Capture(capture) => required_literals(&capture.sub, run, out),
-        // Zero-width assertions keep their neighbours adjacent.
-        HirKind::Look(_) | HirKind::Empty => {}
-        HirKind::Repetition(repetition) if repetition.min >= 1 => {
-            flush(run, out);
-            let mut inner = Vec::new();
-            required_literals(&repetition.sub, &mut inner, out);
-            flush(&mut inner, out);
-        }
-        _ => flush(run, out),
     }
 }
 
-/// The one lowercase ASCII letter every member of `class` lowercases to, as
-/// `(?i)` makes of a letter (`[Kk]` plus the Kelvin sign gives `k`).
-fn folded_letter(class: &Class) -> Option<u8> {
+/// The one lowercase ASCII letter every member of `class` stands for, as
+/// `(?i)` makes of a letter (`[Kk]` plus the Kelvin sign gives `k`), and
+/// whether [`LONG_S`] is among them.
+fn folded_letter(class: &Class) -> Option<(u8, bool)> {
     const MAX_MEMBERS: usize = 4;
     let Class::Unicode(class) = class else {
         return None;
     };
-    let mut letter = None;
+    let (mut letter, mut long_s) = (None, false);
     let mut members = 0usize;
     for range in class.ranges() {
         for member in range.start()..=range.end() {
             members += 1;
-            let mut lower = member.to_lowercase();
-            let (Some(folded), None) = (lower.next(), lower.next()) else {
-                return None;
+            let folded = if LONG_S.contains(member) {
+                long_s = true;
+                's'
+            } else {
+                let mut lower = member.to_lowercase();
+                let (Some(folded), None) = (lower.next(), lower.next()) else {
+                    return None;
+                };
+                folded
             };
             let same = letter.is_none_or(|known| known == folded);
             if members > MAX_MEMBERS || !folded.is_ascii_lowercase() || !same {
@@ -243,79 +305,47 @@ fn folded_letter(class: &Class) -> Option<u8> {
             letter = Some(folded);
         }
     }
-    letter.and_then(|folded| u8::try_from(folded).ok())
-}
-
-fn flush(run: &mut Vec<u8>, out: &mut Vec<String>) {
-    if !run.is_empty() {
-        out.push(String::from_utf8_lossy(run).into_owned());
-        run.clear();
-    }
-}
-
-fn literal_pieces(literal: &str) -> Vec<String> {
-    let segments: Vec<&str> = literal.split(|c: char| !c.is_alphanumeric()).collect();
-    let ends_in_word = literal.chars().last().is_some_and(char::is_alphanumeric);
-    let mut out = Vec::new();
-    for (index, segment) in segments.iter().enumerate() {
-        // Parts holding other letters never enter the trigram index.
-        if segment.is_empty() || !segment.is_ascii() {
-            continue;
-        }
-        let mut parts = tokens::split_parts(segment);
-        let open_end = ends_in_word && index + 1 == segments.len();
-        let bytes = segment.as_bytes();
-        if open_end
-            && bytes.len() >= 2
-            && bytes[bytes.len() - 2..].iter().all(u8::is_ascii_uppercase)
-        {
-            parts.pop();
-        }
-        out.extend(
-            parts
-                .into_iter()
-                .map(str::to_ascii_lowercase)
-                .filter(|part| tokens::is_gram_token(part)),
-        );
-    }
-    // Whole names are indexed beside their parts, so a joined run such as
-    // `parse_with_options` narrows to the few files holding it.
-    for run in literal.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        let run = run.to_ascii_lowercase();
-        if tokens::is_gram_token(&run) && !out.contains(&run) {
-            out.push(run);
-        }
-    }
-    out
+    let letter = letter.and_then(|folded| u8::try_from(folded).ok())?;
+    Some((letter, long_s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn pieces(pattern: &str) -> Vec<String> {
-        regex_pieces(pattern).unwrap_or_default()
+    fn piece(text: &str) -> Need {
+        Need::Piece(text.into())
     }
 
     #[test]
-    fn regex_anchors_are_required_identifier_pieces() {
-        assert_eq!(
-            pieces(r"fn\s+scan_worktree\("),
-            ["scan", "worktree", "scan_worktree"]
-        );
-        assert_eq!(
-            pieces(r"QueryRead(er)?::new"),
-            ["query", "read", "queryread", "new"]
-        );
-        assert_eq!(pieces(r"foo|bar"), Vec::<String>::new());
-        assert_eq!(pieces(r"(?i)reader"), ["reader"]);
-        assert_eq!(pieces(r"(?i)QueryReader::new"), ["queryreader", "new"]);
-        assert_eq!(pieces(r"(?i)[a-z]ead"), ["ead"]);
-        assert_eq!(pieces(r"\w+->\w+"), Vec::<String>::new());
-        // A trailing acronym may split differently in the text.
-        assert_eq!(pieces(r"loadHTTPS"), ["load", "loadhttps"]);
-        assert_eq!(pieces(r"x+abc"), ["abc"]);
-        assert!(regex_pieces("(unclosed").is_err());
+    fn a_regex_needs_the_literals_of_every_match_and_one_per_branch() -> Result<()> {
+        let all = |parts: &[&str]| Need::All(parts.iter().map(|text| piece(text)).collect());
+        let one = |parts: &[&str]| Need::OneOf(parts.iter().map(|text| piece(text)).collect());
+        for (pattern, need) in [
+            (r"fn\s+scan_worktree\(", piece("scan_worktree")),
+            (r"QueryRead(er)?::new", all(&["queryread", "new"])),
+            (r"TODO|FIXME", one(&["todo", "fixme"])),
+            (r"fs\.(delete|move)", one(&["delete", "move"])),
+            (r"\b[A-Z]{3,}_BYTES\b", piece("_bytes")),
+            // One branch without a literal lets any file match.
+            (r"TODO|\d+", Need::Any),
+            (
+                r"(foo_x|bar_x)+baz",
+                Need::All(vec![one(&["foo_x", "bar_x"]), piece("baz")]),
+            ),
+            (r"(foo_x)?baz", piece("baz")),
+            (r"\$state\.id", piece("$state")),
+            // Case-insensitive letters fold; `s` may also be the long s.
+            (r"(?i)reader", piece("reader")),
+            (r"(?i)session", one(&["session", "\u{17f}"])),
+            // A hash too long for one token is listed in pieces.
+            (r"cafe1234[0-9a-f]{4}", piece("cafe1234")),
+            (r"\w+->\w+", Need::Any),
+        ] {
+            assert_eq!(regex_need(pattern)?, need, "{pattern}");
+        }
+        assert!(regex_need("(unclosed").is_err());
+        Ok(())
     }
 
     #[test]
@@ -329,27 +359,13 @@ mod tests {
         };
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].text, "queryreader");
-        assert_eq!(words[0].parts, ["query", "reader"]);
         let texts: Vec<&str> = literals.iter().map(|lit| lit.text.as_str()).collect();
         assert_eq!(texts, ["self.conn.run", "open the door", "->"]);
-        assert_eq!(literals[0].anchor_sets, [["self", "conn", "run"]]);
-        assert!(literals[2].anchor_sets.is_empty());
-        let Parsed::Text { literals, .. } = parse("QueryReader::new", QueryMode::Text)? else {
-            return Err(IndexError::Invalid("text query parsed as regex"));
-        };
-        let sets: Vec<Vec<&str>> = literals[0]
-            .anchor_sets
-            .iter()
-            .map(|set| set.iter().map(String::as_str).collect())
-            .collect();
         assert_eq!(
-            sets,
-            [
-                vec!["query", "reader", "new"],
-                vec!["queryreader", "new"],
-                vec!["queryreader::new"]
-            ]
+            literals[0].need,
+            Need::All(vec![piece("self"), piece("conn"), piece("run")])
         );
+        assert_eq!(literals[2].need, Need::Any);
         assert!(parse("  ", QueryMode::Text).is_err());
         Ok(())
     }

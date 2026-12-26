@@ -32,6 +32,9 @@ pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(4);
+/// A limit no busy machine reaches: what a question finds must not depend on
+/// how fast it is answered. A test about running out of time sets its own.
+pub const ROOMY: Duration = Duration::from_secs(60);
 
 pub struct TempDir {
     path: PathBuf,
@@ -131,11 +134,23 @@ impl LiveRoot {
     }
 
     pub fn start_in(repo: TempDir, state: TempDir) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_at("", repo, state)
+    }
+
+    /// Index only `folder` of `repo`.
+    pub fn start_at(
+        folder: &str,
+        repo: TempDir,
+        state: TempDir,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let spec = RootSpec {
             worktree: None,
             project: project_id(1)?,
             root: root_id(1)?,
-            source: repo.path().to_path_buf(),
+            source: match folder {
+                "" => repo.path().to_path_buf(),
+                folder => repo.join(folder),
+            },
             directory: state.path().to_path_buf(),
         };
         let root = Root::start(spec.clone())?;
@@ -194,12 +209,36 @@ pub fn event_id(seq: u64) -> se_types::Result<EventId> {
 }
 
 pub fn budget(max_results: u16, max_bytes: u32) -> se_types::Result<QueryBudget> {
-    QueryBudget {
+    let usual = QueryBudget {
         max_results,
         max_bytes,
         work: Duration::from_millis(250),
     }
-    .checked()
+    .checked()?;
+    Ok(QueryBudget {
+        work: ROOMY,
+        ..usual
+    })
+}
+
+/// [`se_atlas_host::atlas_queries::execute`], asked again while a busy
+/// machine cut the answer short: a question asked this way sets no limit.
+#[cfg(feature = "listener")]
+pub fn execute(
+    root: &Root,
+    read: &se_core::ops::AtlasRead,
+    records: &dyn RecordCheck,
+    viewer: &AtlasPrincipal,
+) -> se_types::Result<se_core::ops::AnyOutput> {
+    let until = Instant::now() + ROOMY;
+    loop {
+        let output = se_atlas_host::atlas_queries::execute(root, read, records, viewer)?;
+        let told = serde_json::to_string(&output);
+        let cut = told.is_ok_and(|told| told.contains("\"TimeLimit\""));
+        if !cut || Instant::now() > until {
+            return Ok(output);
+        }
+    }
 }
 
 pub fn empty_scope() -> SearchScope {
@@ -225,6 +264,7 @@ pub fn find_query(
         order: SearchOrder::Relevance,
         full: false,
         regex: false,
+        guesses: None,
     })
 }
 

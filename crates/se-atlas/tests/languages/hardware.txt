@@ -1,0 +1,236 @@
+@@ shaders/blur.glsl
+#version 330 core
+#include "common.glsl"
+// void ghost() {}
+#define TAPS 4
+uniform float radius;
+struct Light { vec3 color; };
+float weigh_tap(float d) {
+    return d * 0.5;
+}
+void main() {
+    gl_FragColor = vec4(weigh_tap(radius));
+}
+@@ has
+4 macro TAPS
+5 variable radius
+6 struct Light
+6 field color
+7 function weigh_tap
+10 function main
+@@ calls weigh_tap 11
+@@ shaders/sky.wgsl
+// fn ghost() {}
+struct Sky {
+    @location(0) hue: vec4<f32>,
+}
+const STEPS: i32 = 4;
+@group(0) @binding(0) var<uniform> sky: Sky;
+fn fade_hue(x: f32) -> f32 {
+    return x;
+}
+@fragment
+fn paint(in: Sky) -> @location(0) vec4<f32> {
+    return in.hue * fade_hue(1.0);
+}
+@@ has
+2 struct Sky
+3 field hue
+5 const STEPS
+6 variable sky
+7 function fade_hue
+11 function paint
+@@ calls fade_hue 12
+@@ shaders/grass.hlsl
+#include "wind.hlsli"
+// float ghost() {}
+cbuffer Frame : register(b0) { float time; };
+struct Blade { float3 pos : POSITION; };
+float SwayBy(float t) { return sin(t); }
+float4 PSMain(Blade b) : SV_Target
+{
+    return SwayBy(time);
+}
+technique Draw { pass P0 { } }
+@@ has
+3 struct Frame
+3 field time
+4 struct Blade
+4 field pos
+5 function SwayBy
+6 function PSMain
+10 section Draw
+@@ calls SwayBy 8
+@@ kernels/scan.cu
+#include "grid.h"
+// void ghost() {}
+__global__ void scan_rows(int *out, int n) {
+    out[0] = fold_pair(n, 1);
+}
+__device__ __forceinline__ int fold_pair(int a, int b) { return a + b; }
+@@ has
+3 function scan_rows
+6 function fold_pair
+@@ calls fold_pair 4
+@@ kernels/warp.metal
+#include <metal_stdlib>
+using namespace metal;
+// float ghost() {}
+struct Ray { float3 dir; };
+float bend_ray(float x) { return x; }
+kernel void warp(device float *out [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    out[id] = bend_ray(1.0);
+}
+@@ has
+4 struct Ray
+4 field dir
+5 function bend_ray
+6 function warp
+@@ calls bend_ray 7
+@@ kernels/mix.cl
+// void ghost() {}
+float mix_pair(float a, float b) { return a + b; }
+__kernel void mix_all(__global float *out) {
+    out[0] = mix_pair(1.0f, 2.0f);
+}
+@@ has
+2 function mix_pair
+3 function mix_all
+@@ calls mix_pair 4
+@@ rtl/counter.sv
+`include "defs.svh"
+// module ghost;
+`define WIDTH 8
+module counter #(parameter MAX = 4) (input logic clk, output logic [7:0] q);
+  typedef enum logic [1:0] { IDLE, BUSY } state_t;
+  function automatic int next_of(int n);
+    return n + 1;
+  endfunction
+  always_ff @(posedge clk) q <= next_of(q);
+  adder u_add (.a(q));
+endmodule
+module adder(input logic [7:0] a);
+endmodule
+@@ has
+3 macro WIDTH
+4 module counter
+5 enum state_t
+6 function next_of
+12 module adder
+@@ calls next_of 9
+@@ hdl/gate.vhd
+library ieee;
+use ieee.std_logic_1164.all;
+-- entity ghost is
+entity gate is
+  port (a : in std_logic);
+end entity gate;
+architecture rtl of gate is
+  signal held : std_logic;
+  function flip_bit(x : std_logic) return std_logic is
+  begin
+    return not x;
+  end function;
+begin
+  held <= flip_bit(a);
+end architecture rtl;
+@@ has
+4 module gate
+7 impl rtl
+8 field held
+9 method flip_bit
+@@ calls flip_bit 14
+@@ boot/start.S
+/* ghost: */
+#include "regs.h"
+.equ STACK, 0x100
+.macro save_all
+    push {r0}
+.endm
+.globl start
+start:
+    mov r0, #1
+    bl wipe_ram
+.Lloop:
+    b .Lloop
+.globl wipe_ram
+wipe_ram:
+    bx lr
+@@ has
+3 const STACK
+4 macro save_all
+8 function start
+14 function wipe_ram
+@@ calls wipe_ram 10
+@@ boot/entry.asm
+; ghost:
+%include "gdt.inc"
+%define SIZE 4
+global entry
+section .text
+entry:
+    call load_disk
+    ret
+load_disk:
+    ret
+@@ has
+3 const SIZE
+6 function entry
+9 function load_disk
+@@ calls load_disk 7
+@@ boards/lamp.dts
+/dts-v1/;
+#include "soc.dtsi"
+/* ghost: node { }; */
+/ {
+    leds {
+        red_led: led-0 {
+            gpios = <&gpio0 1>;
+        };
+    };
+};
+&red_led {
+    status = "okay";
+};
+@@ has
+5 section leds
+6 key red_led
+11 section red_led
+@@ link/flash.ld
+/* GHOST */
+ENTRY(start)
+MEMORY
+{
+    ROM (rx) : ORIGIN = 0x0, LENGTH = 64K
+}
+SECTIONS
+{
+    .text : { *(.text) } > ROM
+    _stack_top = 0x100;
+}
+@@ has
+@@ ir/loop.ll
+; define void @ghost() {
+@limit = global i32 4
+define i32 @run_loop(i32 %n) {
+  %r = call i32 @step_once(i32 %n)
+  ret i32 %r
+}
+define internal i32 @step_once(i32 %n) {
+  ret i32 %n
+}
+declare void @puts(ptr)
+@@ has
+@@ calls step_once
+@@ td/Ops.td
+include "Base.td"
+// def Ghost;
+class Op<string name> { string Name = name; }
+multiclass Pair<string n> { def A : Op<n>; }
+def AddOp : Op<"add"> {
+  let Traits = [];
+}
+defm Mul : Pair<"mul">;
+@@ has
+3 class Op
+5 function AddOp

@@ -6,8 +6,13 @@ use se_atlas::index::{
     Result,
     custody::{GuardedOpen, IndexSourceRoot},
     store::Store,
+    walk::Discovery,
 };
 use std::collections::HashMap;
+
+/// The size and time read back for a link, which the store keeps without
+/// either: only its name counts.
+pub(crate) const LINK_FACTS: (i64, i64) = (-1, -1);
 
 /// What a stat walk found against the store.
 #[derive(Debug, Default)]
@@ -27,7 +32,7 @@ pub(crate) struct Delta {
 pub(crate) fn changed(
     store: &Store,
     source: &IndexSourceRoot,
-    discovered: &[String],
+    discovered: &Discovery,
 ) -> Result<Delta> {
     let mut indexed: HashMap<String, (i64, i64)> = HashMap::new();
     {
@@ -41,7 +46,12 @@ pub(crate) fn changed(
         }
     }
     let mut out = Delta::default();
-    for path in discovered {
+    for path in &discovered.links {
+        if indexed.remove(path) != Some(LINK_FACTS) {
+            out.changed.push(path.clone());
+        }
+    }
+    for path in &discovered.files {
         let known = indexed.remove(path);
         match stat(source, path) {
             Ok(facts) if known.is_some() && facts == known => {}
@@ -70,7 +80,7 @@ pub(crate) fn under(store: &Store, directory: &str) -> Result<Vec<String>> {
 }
 
 /// Size and modification time as the store records them, `None` when the
-/// name no longer denotes a readable regular file.
+/// name no longer denotes a readable regular file or a link.
 pub(crate) fn stat(source: &IndexSourceRoot, path: &str) -> Result<Option<(i64, i64)>> {
     Ok(match source.open_guarded_file(path)? {
         GuardedOpen::File(file) => {
@@ -80,6 +90,7 @@ pub(crate) fn stat(source: &IndexSourceRoot, path: &str) -> Result<Option<(i64, 
                 i64::try_from(revision.mtime_unix_nanos).unwrap_or(i64::MAX),
             ))
         }
+        GuardedOpen::Refused if source.is_link(path)? => Some(LINK_FACTS),
         GuardedOpen::Absent | GuardedOpen::Denied | GuardedOpen::Refused => None,
     })
 }

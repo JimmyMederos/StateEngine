@@ -279,11 +279,11 @@ pub(crate) fn symbol_importers_with_chains(
             break;
         }
         let mut next = Vec::new();
-        for (current, state, chain) in frontier {
-            if budget.is_some_and(Budget::expired) {
-                bfs.stop.deadline_reached = true;
-                break 'hops;
-            }
+        // One file's names wait side by side; its importers are read once.
+        for waiting in frontier.chunk_by(|one, other| one.0 == other.0) {
+            let Some(&(current, ..)) = waiting.first() else {
+                continue;
+            };
             let current_path: String = path_of.query_row([current], |row| row.get(0))?;
             let current_go_pkg = if current_path.ends_with(".go") {
                 go_pkg::snapshot_package_name(snapshot, current)?
@@ -299,17 +299,31 @@ pub(crate) fn symbol_importers_with_chains(
                     raw_names: row.get(4)?,
                 })
             })?;
+            let mut edges = Vec::new();
             for row in rows {
                 if budget.is_some_and(Budget::expired) {
                     bfs.stop.deadline_reached = true;
                     break 'hops;
                 }
-                let node = CurrentNode {
-                    path: &current_path,
-                    go_pkg: current_go_pkg.as_deref(),
-                };
-                if !bfs.visit_edge(node, &state, &chain, hop, row?, &mut next) {
-                    break 'hops;
+                let edge = row?;
+                let decoded = EdgeBindings::decode(
+                    &current_path,
+                    current_go_pkg.as_deref(),
+                    &edge.spelling,
+                    edge.is_reexport,
+                    edge.raw_names.as_deref(),
+                );
+                edges.push((edge, decoded));
+            }
+            for (_, state, chain) in waiting {
+                for (edge, decoded) in &edges {
+                    if budget.is_some_and(Budget::expired) {
+                        bfs.stop.deadline_reached = true;
+                        break 'hops;
+                    }
+                    if !bfs.visit_edge(state, chain, hop, (edge, decoded), &mut next) {
+                        break 'hops;
+                    }
                 }
             }
         }
@@ -319,12 +333,6 @@ pub(crate) fn symbol_importers_with_chains(
         frontier = next;
     }
     Ok((bfs.all, bfs.stop))
-}
-
-#[derive(Clone, Copy)]
-struct CurrentNode<'a> {
-    path: &'a str,
-    go_pkg: Option<&'a str>,
 }
 
 struct ImportEdge {
@@ -350,11 +358,10 @@ struct ReexportBfs<'a> {
 impl ReexportBfs<'_> {
     fn visit_edge(
         &mut self,
-        node: CurrentNode<'_>,
         state: &ExportedBinding,
         chain: &[i64],
         hop: usize,
-        edge: ImportEdge,
+        (edge, decoded): (&ImportEdge, &EdgeBindings<'_>),
         next: &mut Vec<(i64, ExportedBinding, Vec<i64>)>,
     ) -> bool {
         if edge.file == self.target || chain.contains(&edge.file) {
@@ -363,13 +370,6 @@ impl ReexportBfs<'_> {
         let mut edge_chain = Vec::with_capacity(chain.len() + 1);
         edge_chain.extend_from_slice(chain);
         edge_chain.push(edge.file);
-        let decoded = EdgeBindings::decode(
-            node.path,
-            node.go_pkg,
-            &edge.spelling,
-            edge.is_reexport,
-            edge.raw_names.as_deref(),
-        );
         if !self
             .bounds
             .exclude

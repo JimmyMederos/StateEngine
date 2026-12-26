@@ -1,16 +1,15 @@
-//! Grapt uses the same registered Atlas tools, planner, snapshot and renderer.
-use super::{EmbeddedHost, binding, store};
+//! Grapt uses the same registered Atlas tool, planner, snapshot and renderer.
+use super::{super::long_read, EmbeddedHost, binding, store};
 use se_core::{
     commit::{Cx, OpStep},
     dispatch::Kernel,
     ops,
     ports::CustodyPlan,
-    registry::{Feature, McpExposure},
+    registry::McpExposure,
 };
 use se_types::{Result, SeError, code::AtlasFormat};
 use secode_stateengine_api as api;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 fn invalid(what: &str) -> SeError {
     SeError::invalid("embedded Atlas tools", what)
@@ -44,20 +43,9 @@ impl EmbeddedHost {
         let scope = binding::session_scope(session)?;
         let checked = scope.clone();
         let revision = session.binding_revision;
-        let fingerprint = se_types::hex_lower(&Sha256::digest(
-            serde_json::to_vec(&json!([
-                "atlas-tools-v1",
-                session.identity.project.0,
-                session.identity.agent.0,
-                session.identity.session.0,
-                session.generation.0,
-                revision.0.get()
-            ]))
-            .map_err(|_| invalid("a serializable catalogue scope"))?,
-        ));
         store::read(&router, scope, &deadline, move |read| {
             binding::check(read, &checked, revision)?;
-            catalogue(page, epoch, &fingerprint, available)
+            catalogue(page, epoch, available)
         })
         .await
     }
@@ -86,7 +74,12 @@ impl EmbeddedHost {
         let scope = binding::session_scope(session)?;
         let checked = scope.clone();
         let revision = session.binding_revision;
-        let now = super::super::start::now_unix_micros()? / 1000;
+        let asked_in = &scope.admission.scope;
+        crate::atlas_queries::settle(&owner, &operation, asked_in, None, deadline.at()).await;
+        let blocking = &router.execution.blocking;
+        let turn = long_read::turn(blocking, operation.is_long_read(), &deadline).await?;
+        let (_waiting, turn) = turn.unzip();
+        let turn = (turn, deadline.at());
         let output = store::read(&router, scope, &deadline, move |read| {
             binding::check(read, &checked, revision)?;
             let mut cx = Cx {
@@ -97,16 +90,16 @@ impl EmbeddedHost {
                 reason: "a native bound-session tool has no human terminal authority".into(),
             };
             match Kernel::read_only().plan(operation, &mut cx, &terminal)? {
-                OpStep::Custody(CustodyPlan::AtlasRead(request)) => {
+                OpStep::Custody(CustodyPlan::AtlasRead(request)) => long_read::run(turn, || {
                     crate::atlas_queries::owner_read(
                         &owner,
                         ticket,
                         &request,
                         cx.read,
                         &checked.admission,
-                        now,
+                        None,
                     )
-                }
+                }),
                 _ => Err(invalid("the registered read-only Atlas execution plan")),
             }
         })
@@ -141,47 +134,19 @@ impl EmbeddedHost {
         })
     }
 }
+/// The one Atlas tool, or none without a controller: always a whole page.
 fn catalogue(
     page: api::PageRequest,
     epoch: api::HostEpoch,
-    fingerprint: &str,
     available: bool,
 ) -> Result<api::Page<api::ToolDefinition>> {
-    let metas: Vec<_> = ops::CATALOGUE
-        .iter()
-        .filter(|m| {
-            available && m.feature == Feature::Atlas && matches!(m.mcp, McpExposure::Tool { .. })
-        })
-        .collect();
-    let offset = if let Some(cursor) = &page.after {
-        let parts: Vec<_> = cursor.0.split('.').collect();
-        if cursor.0.len() > 100 || parts.len() != 3 || parts[0] != "at1" || parts[2] != fingerprint
-        {
-            return Err(invalid(
-                "a catalogue cursor for this bound session and generation",
-            ));
-        }
-        let value: usize = parts[1]
-            .parse()
-            .map_err(|_| invalid("a canonical catalogue position"))?;
-        if value.to_string() != parts[1] {
-            return Err(invalid("a canonical catalogue position"));
-        }
-        value
-    } else {
-        0
-    };
-    if offset > metas.len() {
-        return Err(invalid("a catalogue position within the registered tools"));
+    if page.after.is_some() {
+        return Err(invalid("no cursor: the catalogue is one page"));
     }
     let mut items = Vec::new();
     let mut bytes = 0;
-    let mut stop = api::StopReason::Exhausted;
-    for meta in metas.iter().skip(offset) {
-        if items.len() == page.limit as usize {
-            stop = api::StopReason::ItemLimit;
-            break;
-        }
+    if available {
+        let meta = &ops::AtlasAsk::META;
         let McpExposure::Tool {
             name, description, ..
         } = meta.mcp
@@ -199,17 +164,12 @@ fn catalogue(
         if let Some(definitions) = definitions {
             output_schema["$defs"] = definitions;
         }
-        let cost = serde_json::to_vec(&json!({"name":name,"description":description,"input_schema":input_schema,"output_schema":output_schema})).map_err(|_|invalid("a serializable tool definition"))?.len();
-        if bytes + cost > page.max_bytes as usize {
-            if items.is_empty() {
-                return Err(invalid(&format!(
-                    "at least {cost} bytes to return the first complete tool definition"
-                )));
-            }
-            stop = api::StopReason::ByteLimit;
-            break;
+        bytes = serde_json::to_vec(&json!({"name":name,"description":description,"input_schema":input_schema,"output_schema":output_schema})).map_err(|_|invalid("a serializable tool definition"))?.len();
+        if bytes > page.max_bytes as usize {
+            return Err(invalid(&format!(
+                "at least {bytes} bytes to return the tool definition"
+            )));
         }
-        bytes += cost;
         items.push(api::ToolDefinition {
             name: name.into(),
             description: description.into(),
@@ -217,36 +177,22 @@ fn catalogue(
             output_schema,
         });
     }
-    let end = offset + items.len();
-    let more = end < metas.len();
-    let next = more.then(|| api::Cursor(format!("at1.{end}.{fingerprint}")));
     Ok(api::Page {
         window: api::Window {
             source: api::Source::Host { epoch },
-            start_cursor: page.after,
-            end_cursor: next.clone(),
+            start_cursor: None,
+            end_cursor: None,
             returned: items.len() as u64,
             limit: page.limit,
             bytes: bytes as u64,
             max_bytes: page.max_bytes,
             omitted_before: api::Omission::None,
-            omitted_after: if more {
-                api::Omission::Known {
-                    count: (metas.len() - end) as u64,
-                    reason: if stop == api::StopReason::ByteLimit {
-                        api::OmissionReason::Budget
-                    } else {
-                        api::OmissionReason::Limit
-                    },
-                }
-            } else {
-                api::Omission::None
-            },
+            omitted_after: api::Omission::None,
             unreadable: 0,
-            stop_reason: stop,
-            complete: !more,
+            stop_reason: api::StopReason::Exhausted,
+            complete: true,
         },
         items,
-        next,
+        next: None,
     })
 }

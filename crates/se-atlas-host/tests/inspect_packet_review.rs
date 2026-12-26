@@ -5,9 +5,10 @@
 
 mod support;
 
-use se_atlas_host::atlas_queries::{Surface, compact, execute};
+use se_atlas_host::atlas_queries::{Surface, compact};
 use se_core::ops::{
     AnyOutput, AtlasImpact, AtlasInspect, AtlasInspectOutput, AtlasMap, AtlasOptions, AtlasRead,
+    AtlasRefs,
 };
 use se_types::{
     Read,
@@ -125,7 +126,10 @@ fn one_definition_arrives_with_its_signature_and_bounded_body() -> TestResult {
         )?,
         Surface::Tool,
     )?;
-    assert!(rendered.starts_with("# definition\n"), "{rendered}");
+    assert!(
+        rendered.starts_with("Function src/lib.rs:5-8\n```\npub fn alpha(x: u32) -> u32 {\n"),
+        "{rendered}"
+    );
     assert!(rendered.contains("let y = x + 1;"), "{rendered}");
     assert!(!rendered.contains("se atlas"), "{rendered}");
     // A coverage footer the sections share closes the packet once.
@@ -172,7 +176,7 @@ fn one_definition_arrives_with_its_signature_and_bounded_body() -> TestResult {
 fn several_definitions_list_once_and_text_stays_sanitized() -> TestResult {
     let mut live = start("inspect-candidates")?;
     let output = inspect(&live, inspect_input("twin", AtlasFormat::Json)?)?;
-    let Some(InspectFocus::Candidates { items, capped }) = &output.focus else {
+    let Some(InspectFocus::Candidates { items, capped, .. }) = &output.focus else {
         return Err(format!("no candidate list: {:?}", output.focus).into());
     };
     let paths: Vec<_> = items.iter().map(|item| item.path.as_str()).collect();
@@ -208,7 +212,13 @@ fn several_definitions_list_once_and_text_stays_sanitized() -> TestResult {
         )?,
         Surface::Tool,
     )?;
-    assert!(rendered.starts_with("# 2 definitions"), "{rendered}");
+    assert!(
+        rendered.starts_with(
+            "2 definitions of twin; inspect one by its path:line\n\
+             src/twin_a.rs:1: pub fn twin() -> u8"
+        ),
+        "{rendered}"
+    );
     assert_eq!(rendered.matches("src/twin_a.rs:1").count(), 1, "{rendered}");
 
     // A BiDi override in a signature and body reaches JSON intact but never
@@ -258,17 +268,17 @@ fn one_section_pages_on_with_its_cursor_and_hints_name_the_surface() -> TestResu
     input.options.format = AtlasFormat::Compact;
     let output = run(&live, AtlasRead::Inspect(input.clone()))?;
     let tool = text(output.clone(), Surface::Tool)?;
-    assert!(tool.starts_with("# refs: "), "{tool}");
+    // The path once, then a line for each caller in it.
+    assert!(tool.starts_with("src/caller.rs\n  "), "{tool}");
+    assert_eq!(tool.matches("src/caller.rs").count(), 1, "{tool}");
     assert!(
-        tool.contains("more: ") && tool.contains("section NAME"),
+        tool.contains("\n  L2 pub fn call_0() -> u32 { alpha(0) }\n"),
         "{tool}"
     );
-    assert!(!tool.contains("se atlas"), "{tool}");
+    assert!(tool.contains("more: section \"refs\" cursor "), "{tool}");
+    assert!(!tool.contains("--"), "{tool}");
     let cli = text(output, Surface::Cli)?;
-    assert!(
-        cli.contains("se atlas inspect TARGET --section NAME"),
-        "{cli}"
-    );
+    assert!(cli.contains("more: --section refs --cursor "), "{cli}");
 
     // A cursor names one section's page, so it needs that section.
     input.section = None;
@@ -507,7 +517,11 @@ fn impact_of_a_diff_combines_changed_files_and_refuses_a_second_target() -> Test
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
     let output = run(&live, AtlasRead::Impact(impact_of(None, Some("HEAD"))?))?;
     let rendered = compact(&output, 16384 - 256, false, Surface::Cli)?.ok_or("no text")?;
-    assert!(rendered.contains("tests/covers.rs · "), "{rendered}");
+    assert!(
+        rendered.contains("\nchanged tests to run: tests/covers.rs\n"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("\ntests/covers.rs\n"), "{rendered}");
     assert!(!rendered.contains("tests: none"), "{rendered}");
 
     let both = impact_of(Some("shared"), Some("HEAD"))?;
@@ -693,6 +707,48 @@ fn one_impl_at_its_path_line_is_the_definition() -> TestResult {
         return Err(format!("one impl became a list: {:?}", output.focus).into());
     };
     assert_eq!(definition.candidate.lines.0, 3, "{definition:?}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn choices_put_the_used_definition_first_and_say_what_holds_each() -> TestResult {
+    let mut live = LiveRoot::start(
+        "inspect-choices",
+        &[
+            ("src/a_plan.rs", "pub fn decide() -> u8 { 1 }\n"),
+            (
+                "src/gate.rs",
+                "pub struct Gate;\nimpl Gate {\n    pub fn decide(&self) -> u8 { 2 }\n}\n",
+            ),
+            ("src/z_rule.rs", "pub fn decide() -> u8 { 3 }\n"),
+            (
+                "src/user.rs",
+                "use crate::z_rule::decide;\npub fn go() -> u8 { decide() }\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod a_plan;\nmod gate;\nmod user;\nmod z_rule;\n",
+            ),
+            ("tests/fake.rs", "fn decide() -> u8 { 4 }\n"),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let input = inspect_input("decide", AtlasFormat::Compact)?;
+    let output = run(&live, AtlasRead::Inspect(input))?;
+    // The list is a whole answer: nothing about any one of them was asked.
+    assert_eq!(output.atlas_exit(true), Some(0), "{output:?}");
+    let rendered = text(output, Surface::Cli)?;
+    let rows: Vec<&str> = rendered.lines().skip(1).take(4).collect();
+    let starts = [
+        "src/z_rule.rs:1: pub fn decide() -> u8 · 1 use",
+        "src/a_plan.rs:1: pub fn decide() -> u8",
+        "src/gate.rs:3 in Gate: pub fn decide(&self) -> u8",
+        "tests/fake.rs:1: fn decide() -> u8",
+    ];
+    for (row, start) in rows.iter().zip(starts) {
+        assert!(row.starts_with(start), "{row:?}: {rendered}");
+    }
+    assert!(!rendered.contains("# "), "{rendered}");
     live.stop(STOP_TIMEOUT)
 }
 
@@ -897,7 +953,7 @@ fn inspect_outline_limit_fails_require_complete() -> TestResult {
 }
 
 #[test]
-fn a_definition_deep_in_a_long_file_still_lists_its_neighbours() -> TestResult {
+fn a_definition_deep_in_a_long_file_counts_its_neighbours() -> TestResult {
     let mut deep = String::new();
     for n in 0..150 {
         let _ = writeln!(deep, "pub fn declared_{n:03}() -> u32 {{ {n} }}");
@@ -906,23 +962,81 @@ fn a_definition_deep_in_a_long_file_still_lists_its_neighbours() -> TestResult {
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
     let input = inspect_input("declared_120", AtlasFormat::Compact)?;
     let output = run(&live, AtlasRead::Inspect(input))?;
-    let AnyOutput::AtlasInspect(packet) = &output else {
-        return Err("not an inspect answer".into());
-    };
-    // The answer still carries no more than one outline page.
-    let outline = packet.value.outline.as_ref().ok_or("no outline")?;
-    assert!(
-        matches!(&outline.data, Read::Present { value } if value.symbols.len() <= 60 && !value.complete),
-        "{outline:?}"
-    );
     let rendered = text(output, Surface::Tool)?;
-    let nearby = rendered
-        .split("# nearby declarations\n")
-        .nth(1)
-        .ok_or("no nearby declarations")?;
-    for near in [117, 118, 119, 121, 122, 123] {
-        assert!(nearby.contains(&format!("declared_{near}\n")), "{rendered}");
+    // Past one outline page the count is still the whole file's.
+    assert!(
+        rendered.contains("149 more declarations in this file (section \"outline\")"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("declared_119"), "{rendered}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn a_much_used_definition_shows_some_uses_and_counts_them_all() -> TestResult {
+    let mut live = start("inspect-used-by")?;
+    let output = run(
+        &live,
+        AtlasRead::Inspect(inspect_input("alpha", AtlasFormat::Compact)?),
+    )?;
+    let rendered = text(output, Surface::Tool)?;
+    assert!(
+        rendered.contains(
+            "# used by 30 lines in 1 file\nsrc/caller.rs (import L1)\n  L2 pub fn call_0() "
+        ),
+        "{rendered}"
+    );
+    // Those without their code still say where they are.
+    let named = |line: usize| rendered.contains(&format!("L{line}"));
+    assert!((2..=31).all(named), "{rendered}");
+    live.stop(STOP_TIMEOUT)
+}
+
+/// A settings file may be read by any code there is, so an empty answer about
+/// one is a question left open; for a source file it stays a checked "none".
+#[test]
+fn a_file_whose_users_cannot_be_followed_never_reads_as_unused() -> TestResult {
+    let mut live = LiveRoot::start(
+        "cannot-tell",
+        &[
+            ("deploy/limits.yaml", "limits:\n  depth: 4\n"),
+            ("src/lonely.py", "def lonely():\n    return 1\n"),
+            ("docs/guide.md", "# Guide\n"),
+        ],
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let ask = |path: &str| -> Outcome<[String; 3]> {
+        let target = AtlasTarget::Auto(QueryText::new(path)?);
+        let options = options(AtlasFormat::Compact);
+        let refs = AtlasRefs {
+            target: target.clone(),
+            kinds: Vec::new(),
+            include_name_only: false,
+            options: options.clone(),
+        };
+        let impact = AtlasImpact {
+            target: Some(target),
+            diff: None,
+            depth: 2,
+            include_name_only: false,
+            options,
+        };
+        let inspect = inspect_input(path, AtlasFormat::Compact)?;
+        Ok([
+            text(run(&live, AtlasRead::Refs(refs))?, Surface::Cli)?,
+            text(run(&live, AtlasRead::Impact(impact))?, Surface::Cli)?,
+            text(run(&live, AtlasRead::Inspect(inspect))?, Surface::Tool)?,
+        ])
+    };
+    for answer in ask("deploy/limits.yaml")? {
+        assert!(answer.contains("cannot tell"), "{answer}");
+        assert!(!answer.contains("no matches"), "{answer}");
+        assert!(!answer.contains("none reach"), "{answer}");
     }
-    assert!(!nearby.contains("declared_000\n"), "{rendered}");
+    for path in ["src/lonely.py", "docs/guide.md"] {
+        for answer in ask(path)? {
+            assert!(!answer.contains("cannot tell"), "{answer}");
+        }
+    }
     live.stop(STOP_TIMEOUT)
 }

@@ -3,6 +3,7 @@
 
 mod support;
 
+use se_atlas::index::custody::FULL_READ_LIMIT;
 use se_types::code::{
     Accuracy, AtlasTarget, AtlasText as _, CoverageReason, ImpactQuery, QueryBudget, QueryText,
     RefsQuery,
@@ -61,11 +62,9 @@ fn symbol_impact_query(
         include_name_only,
         next: None,
         budget: QueryBudget {
-            max_results: 50,
-            max_bytes: 65_536,
             work,
-        }
-        .checked()?,
+            ..budget(50, 65_536)?
+        },
     })
 }
 
@@ -172,10 +171,9 @@ fn impact_wire_marks_incomplete_on_unreadable_source_cap_and_deadline() -> TestR
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
 
     // 1. Intra-file depth cap hit -> complete == false, frontier_count_complete == false, ResultLimit
-    let capped_ans = live.root()?.impact(
-        &symbol_impact_query("f0", false, Duration::from_millis(250))?,
-        &DenyAllRecords,
-    )?;
+    let capped_ans = live
+        .root()?
+        .impact(&symbol_impact_query("f0", false, ROOMY)?, &DenyAllRecords)?;
     let capped = present(capped_ans.data)?;
     assert!(
         !capped.complete,
@@ -213,10 +211,9 @@ fn impact_wire_marks_incomplete_on_unreadable_source_cap_and_deadline() -> TestR
     )?;
     wait_current(live_unreadable.root()?, SETTLE_TIMEOUT)?;
     std::fs::remove_file(live_unreadable.repo.join("src/lib.rs"))?;
-    let ans = live_unreadable.root()?.impact(
-        &symbol_impact_query("leaf", false, Duration::from_millis(250))?,
-        &DenyAllRecords,
-    )?;
+    let ans = live_unreadable
+        .root()?
+        .impact(&symbol_impact_query("leaf", false, ROOMY)?, &DenyAllRecords)?;
     if let se_types::Read::Present { value } = ans.data {
         assert!(
             !value.complete,
@@ -260,7 +257,7 @@ fn same_directory_js_comment_test_is_excluded_unless_include_name_only() -> Test
     let strict = present(
         live.root()?
             .impact(
-                &symbol_impact_query("targetWidget", false, Duration::from_millis(250))?,
+                &symbol_impact_query("targetWidget", false, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -283,7 +280,7 @@ fn same_directory_js_comment_test_is_excluded_unless_include_name_only() -> Test
     let with_name_only = present(
         live.root()?
             .impact(
-                &symbol_impact_query("targetWidget", true, Duration::from_millis(250))?,
+                &symbol_impact_query("targetWidget", true, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -298,7 +295,7 @@ fn same_directory_js_comment_test_is_excluded_unless_include_name_only() -> Test
     let go_strict = present(
         live.root()?
             .impact(
-                &symbol_impact_query("GoTarget", false, Duration::from_millis(250))?,
+                &symbol_impact_query("GoTarget", false, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -350,7 +347,7 @@ fn strict_impact_excludes_go_external_test_package_comment_only_and_filename_mat
     let js_strict = present(
         live.root()?
             .impact(
-                &symbol_impact_query("targetAlpha", false, Duration::from_millis(250))?,
+                &symbol_impact_query("targetAlpha", false, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -365,7 +362,7 @@ fn strict_impact_excludes_go_external_test_package_comment_only_and_filename_mat
     let js_loose = present(
         live.root()?
             .impact(
-                &symbol_impact_query("targetAlpha", true, Duration::from_millis(250))?,
+                &symbol_impact_query("targetAlpha", true, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -381,7 +378,7 @@ fn strict_impact_excludes_go_external_test_package_comment_only_and_filename_mat
     let go_strict = present(
         live.root()?
             .impact(
-                &symbol_impact_query("GoStrictTarget", false, Duration::from_millis(250))?,
+                &symbol_impact_query("GoStrictTarget", false, ROOMY)?,
                 &DenyAllRecords,
             )?
             .data,
@@ -437,12 +434,7 @@ fn wire_refs_surfaces_nine_hop_reexport_truncation() -> TestResult {
         kinds: Vec::new(),
         include_name_only: false,
         next: None,
-        budget: QueryBudget {
-            max_results: 50,
-            max_bytes: 65_536,
-            work: Duration::from_millis(250),
-        }
-        .checked()?,
+        budget: budget(50, 65_536)?,
     };
     let ans = live.root()?.refs(&query)?;
     assert!(
@@ -465,20 +457,32 @@ fn wire_refs_surfaces_nine_hop_reexport_truncation() -> TestResult {
 
 #[test]
 fn oversized_multiline_source_file_reports_partial_with_source_bytes_limit() -> TestResult {
+    // A megabyte of source is read whole and leaves nothing partial.
     let mut large = String::with_capacity(1_150_000);
     for i in 0..38_000 {
         large.push_str(&format!("export const item_{i:05} = {i};\n"));
     }
     assert!(large.len() > 1 << 20);
+    let mut whole = LiveRoot::start("large-multiline-whole", &[("src/large.ts", &large)])?;
+    let summary = wait_current(whole.root()?, SETTLE_TIMEOUT)?;
+    assert_eq!(summary.coverage.partial_files, 0);
+    whole.stop(STOP_TIMEOUT)?;
+
+    // Words would double the time it takes to read and prove nothing more.
+    let line = format!("// {}\n", "-".repeat(76));
+    let lines = usize::try_from(FULL_READ_LIMIT)? / line.len() + 1;
+    let huge = format!("export const first = 1;\n{}", line.repeat(lines));
+    // Reading 32 MiB takes a while in a build without optimization.
+    let patience = Duration::from_secs(60);
     let mut live = LiveRoot::start(
         "oversized-multiline-partial",
         &[
             ("src/small.ts", "export const ok = 1;\n"),
-            ("src/large.ts", large.as_str()),
+            ("src/large.ts", huge.as_str()),
         ],
     )?;
     let root = live.root()?;
-    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+    let deadline = std::time::Instant::now() + patience;
     let summary = loop {
         let s = root.summary()?;
         if matches!(s.state, se_types::code::IndexState::Partial { .. })
@@ -493,10 +497,11 @@ fn oversized_multiline_source_file_reports_partial_with_source_bytes_limit() -> 
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    assert!(matches!(
-        summary.state,
-        se_types::code::IndexState::Partial { .. }
-    ));
+    let se_types::code::IndexState::Partial { error } = &summary.state else {
+        return Err(format!("expected Partial, got {summary:?}").into());
+    };
+    let named = "src/large.ts (only its first 32 MiB are read)";
+    assert!(error.message().contains(named), "{}", error.message());
     assert!(summary.coverage.partial_files >= 1);
     live.stop(STOP_TIMEOUT)
 }

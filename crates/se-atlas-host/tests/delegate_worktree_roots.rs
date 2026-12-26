@@ -1,6 +1,8 @@
 //! A temporary agent's own worktree is the root its Atlas questions mean: it
 //! is indexed beside the project's checkout, survives catalogue scans, never
-//! falls back to that checkout, and leaves nothing behind once settled.
+//! falls back to that checkout, and leaves nothing behind once settled. A
+//! worktree someone made with Git is what questions from inside it mean, and
+//! a folder of neither kind is told apart from the project.
 #![cfg(all(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
@@ -13,18 +15,18 @@ mod support;
 
 use se_atlas_host::{
     atlas_owner::Service,
-    atlas_queries::{Surface, compact, owner_read, remote_owner_read},
+    atlas_queries::{self, Surface, compact, owner_read, remote_owner_read},
     atlas_runtime::{
         read_port::{AtlasOwnerPort, AtlasReadPort as _},
         record_fence::RecordFeedFence,
     },
     host::{AtlasHost, BoxedWork, HostFuture},
 };
-use se_core::ops::{AnyOutput, AtlasRead};
+use se_core::ops::{AnyOutput, AtlasRead, decode_tool};
 use se_repository::managed_worktree::{self, ManagedWorktree};
 use se_store::*;
 use se_types::{
-    AgentId, Generation, NativePath,
+    AgentId, Generation, NativePath, ProjectId,
     code::{IndexState, RootId},
 };
 use std::{
@@ -152,17 +154,62 @@ impl Desk {
     }
 
     fn ask(&self, agent: &AgentId, read: &AtlasRead) -> Case<AnyOutput> {
+        Ok(self.answer(None, agent, read)?)
+    }
+
+    /// `read` as `agent` asks it, standing in `folder` when that is known.
+    fn answer(
+        &self,
+        folder: Option<&Path>,
+        agent: &AgentId,
+        read: &AtlasRead,
+    ) -> se_types::Result<AnyOutput> {
         let scope = self.f.self_scope(agent);
-        let mut snapshot = self.direct.snapshot(scope.clone())?;
-        let found = owner_read(&self.owner, None, read, &mut snapshot, &scope.admission, 0);
-        snapshot.close()?;
-        Ok(found?)
+        let store = |error: Box<StoreError>| se_core::store_error::store_error(&error);
+        let mut snapshot = self.direct.snapshot(scope.clone()).map_err(store)?;
+        let folder = folder.map(|at| NativePath::from_local(at.to_owned()));
+        let folder = folder.transpose()?;
+        let admitted = &scope.admission;
+        let found = owner_read(
+            &self.owner,
+            None,
+            read,
+            &mut snapshot,
+            admitted,
+            folder.as_ref(),
+        );
+        snapshot.close().map_err(store)?;
+        found
+    }
+
+    /// What the host does before `query`, asked in `folder` with `left` to
+    /// answer it, reads anything: its index gets a moment to open.
+    fn moment(&self, project: &ProjectId, folder: &Path, query: &str, left: Duration) -> Check {
+        let asked = decode_tool("stateengine_atlas", serde_json::json!({"query": query}))?;
+        let scope = Scope::Project(project.clone());
+        let folder = NativePath::from_local(folder.to_owned())?;
+        let (owner, end) = (&self.owner, Instant::now() + left);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(atlas_queries::settle(
+                owner,
+                &asked,
+                &scope,
+                Some(&folder),
+                end,
+            ));
+        Ok(())
     }
 
     /// The compact page `agent` reads once its root's index has settled.
     fn page(&self, agent: &AgentId, read: &AtlasRead) -> Case<String> {
+        self.page_in(None, agent, read)
+    }
+
+    fn page_in(&self, folder: Option<&Path>, agent: &AgentId, read: &AtlasRead) -> Case<String> {
         support::wait_until(support::SETTLE_TIMEOUT, "a settled Atlas answer", || {
-            let output = self.ask(agent, read)?;
+            let output = self.answer(folder, agent, read)?;
             let text = compact(&output, 8192, false, Surface::Cli)?.ok_or("compact text")?;
             Ok(text.contains("index: current").then_some(text))
         })
@@ -173,6 +220,32 @@ impl Desk {
         Ok(serde_json::from_value(
             json.pointer("/index/root").ok_or("a root")?.clone(),
         )?)
+    }
+
+    fn home(&self) -> Case<PathBuf> {
+        Ok(se_proc::canonicalize_path(&self.f.home)?)
+    }
+
+    /// A worktree of the project made with Git alone, beside its checkout.
+    fn linked(&self, name: &str) -> Case<PathBuf> {
+        let folder = self.home()?.join(name);
+        let path = folder.to_str().ok_or("a UTF-8 path")?;
+        git(
+            &self.worktree.root,
+            &["worktree", "add", "-q", "--detach", path],
+        )?;
+        Ok(folder)
+    }
+
+    /// The names of the index folders the project has on disk.
+    fn index_folders(&self) -> Case<Vec<std::ffi::OsString>> {
+        let home = self.f.options.state_directory.join("atlas-v5");
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(home.join(self.f.project.as_str()))? {
+            names.push(entry?.file_name());
+        }
+        names.sort();
+        Ok(names)
     }
 
     fn index_folder(&self, root: &RootId) -> PathBuf {
@@ -210,6 +283,15 @@ impl Desk {
 fn find(query: &str) -> Case<AtlasRead> {
     let input = serde_json::json!({"query": query});
     Ok(AtlasRead::Find(serde_json::from_value(input)?))
+}
+
+fn question(text: &str) -> Case<AtlasRead> {
+    let input = serde_json::json!({"query": text});
+    Ok(AtlasRead::Ask(serde_json::from_value(input)?))
+}
+
+fn shown(output: &AnyOutput) -> Case<String> {
+    Ok(compact(output, 8192, false, Surface::Cli)?.ok_or("compact text")?)
 }
 
 fn diff(base: &str) -> Case<AtlasRead> {
@@ -298,6 +380,212 @@ fn a_worktree_agent_reads_its_own_checkout_and_never_the_projects() -> Check {
         page.contains("1 changed file · src/worker_edit.rs"),
         "{page}"
     );
+    desk.release()
+}
+
+#[test]
+fn a_question_from_a_git_worktree_is_about_that_worktree() -> Check {
+    let desk = Desk::new()?;
+    let repo = &desk.worktree.root;
+    let plain = desk.linked("plain")?;
+    std::fs::write(plain.join("src/base.rs"), "pub fn base() -> u8 { 7 }\n")?;
+    std::fs::write(plain.join("src/new.rs"), "pub fn only_in_plain() {}\n")?;
+    std::fs::write(plain.join(".env"), "only_in_plain=PRIVATE\n")?;
+
+    // The host knows the project; the worktree is new to it. The first question
+    // finds it, read live if the index is not there yet.
+    let saved = std::slice::from_ref(&desk.main);
+    desk.service.observe_project(&desk.f.project, saved)?;
+    let left = support::SETTLE_TIMEOUT;
+    desk.moment(&desk.f.project, &plain, "only_in_plain", left)?;
+    let first = desk.answer(Some(&plain), &desk.f.a, &question("only_in_plain")?)?;
+    assert!(shown(&first)?.contains("src/new.rs"), "{}", shown(&first)?);
+
+    let named = format!("worktree {}", plain.display());
+    for folder in [plain.clone(), plain.join("src")] {
+        let page = desk.page_in(Some(&folder), &desk.f.a, &find("only_in_plain")?)?;
+        assert!(
+            page.contains("src/new.rs") && page.contains(&named),
+            "{page}"
+        );
+        assert!(
+            !page.contains(".env") && !page.contains("PRIVATE"),
+            "{page}"
+        );
+        let page = desk.page_in(Some(&folder), &desk.f.a, &question("base")?)?;
+        assert!(page.contains("-> u8 { 7 }"), "{page}");
+    }
+    // The same name is the project's own code from the project's folder.
+    for folder in [repo.clone(), repo.join("src")] {
+        let page = desk.page_in(Some(&folder), &desk.f.a, &question("base")?)?;
+        assert!(page.contains("pub fn base() {}"), "{page}");
+        let page = desk.page_in(Some(&folder), &desk.f.a, &find("only_in_plain")?)?;
+        assert!(page.starts_with("no matches"), "{page}");
+        assert!(!page.contains("worktree"), "{page}");
+    }
+
+    std::fs::write(plain.join("src/new.rs"), "pub fn edited_in_plain() {}\n")?;
+    support::wait_until(support::SETTLE_TIMEOUT, "the edit", || {
+        let page = desk.page_in(Some(&plain), &desk.f.a, &find("edited_in_plain")?)?;
+        Ok(page.contains("src/new.rs").then_some(()))
+    })?;
+
+    // A named root is meant itself, and a temporary agent keeps its own.
+    let mut named = find("edited_in_plain")?;
+    if let AtlasRead::Find(input) = &mut named {
+        input.options.root = Some(desk.root_of(&desk.f.a)?);
+    }
+    assert!(
+        desk.page_in(Some(&plain), &desk.f.a, &named)?
+            .starts_with("no matches")
+    );
+    let own = desk.page_in(Some(&plain), &desk.worker, &find("edited_in_plain")?)?;
+    let folder = desk.worktree.path.display().to_string();
+    assert!(own.contains(&format!("worktree {folder}")), "{own}");
+    desk.release()
+}
+
+/// An index that does not open in time is answered for as it is, with half of
+/// the question's own time left to say so.
+#[test]
+fn the_wait_for_an_index_leaves_time_to_answer() -> Check {
+    let desk = Desk::new()?;
+    let unseen = ProjectId::from_parts(9, [9; 10])?;
+    let left = Duration::from_millis(400);
+    let start = Instant::now();
+    desk.moment(&unseen, &desk.home()?, "base", left)?;
+    let waited = start.elapsed();
+    assert!(waited >= left / 2 && waited < left, "{waited:?}");
+    desk.release()
+}
+
+#[test]
+fn a_folder_that_is_not_indexed_is_told_apart_from_the_project() -> Check {
+    let desk = Desk::new()?;
+    let home = desk.home()?;
+    let (stranger, forged) = (home.join("stranger"), home.join("forged"));
+    std::fs::create_dir_all(stranger.join("deep"))?;
+    git(&stranger, &["init", "-q", "-b", "main"])?;
+    std::fs::write(stranger.join("deep/a.rs"), "pub fn lonely() {}\n")?;
+    // It says it is the worktree that the repository has somewhere else.
+    std::fs::create_dir_all(&forged)?;
+    std::fs::copy(desk.linked("plain")?.join(".git"), forged.join(".git"))?;
+
+    for folder in [stranger.clone(), stranger.join("deep"), forged] {
+        let first = format!(
+            "[this answer is about {}; {} is not in this index",
+            desk.worktree.root.display(),
+            folder.display()
+        );
+        for (read, hit) in [
+            (question("base")?, true),
+            (find("base")?, true),
+            (find("lonely")?, false),
+        ] {
+            let page = desk.page_in(Some(&folder), &desk.f.a, &read)?;
+            assert!(page.starts_with(&first), "{page}");
+            assert!(page.contains("use grep there]\n"), "{page}");
+            let output = desk.answer(Some(&folder), &desk.f.a, &read)?;
+            assert_eq!(output.atlas_exit(true), Some(2), "{page}");
+            assert_eq!(output.atlas_exit(false), Some(if hit { 0 } else { 2 }));
+        }
+        // A refusal has no page: its next step says it.
+        let read = AtlasRead::Inspect(serde_json::from_value(
+            serde_json::json!({"target": "lonely"}),
+        )?);
+        let answered = desk.answer(Some(&folder), &desk.f.a, &read);
+        let refused = answered.err().ok_or("an unknown name")?;
+        let next = refused.body.remedy(&se_types::RenderCx::default())?.text;
+        assert!(next.contains("is not in this index"), "{next}");
+        assert!(next.ends_with(", so use grep there"), "{next}");
+    }
+    let indexes = home.join("state").join("atlas-v5");
+    assert!(!indexes.exists() || std::fs::read_dir(indexes)?.count() <= 1);
+    desk.release()
+}
+
+#[test]
+fn a_search_that_found_nothing_says_what_it_did_not_read() -> Check {
+    let desk = Desk::new()?;
+    let line = "[ignored files and other folders were not searched]\n";
+    for read in [find("zz_nowhere")?, question("zz_nowhere")?] {
+        let page = desk.page(&desk.f.a, &read)?;
+        assert!(page.ends_with(line), "{page}");
+    }
+    for read in [find("base")?, question("base")?] {
+        let page = desk.page(&desk.f.a, &read)?;
+        assert!(!page.contains("were not searched"), "{page}");
+    }
+    desk.release()
+}
+
+#[test]
+fn a_removed_worktree_takes_its_index_along() -> Check {
+    let desk = Desk::new()?;
+    let plain = desk.linked("plain")?;
+    std::fs::write(plain.join("src/new.rs"), "pub fn first_tree() {}\n")?;
+    let ask = |name: &str| -> Case<String> {
+        shown(&desk.answer(Some(&plain), &desk.f.a, &find(name)?)?)
+    };
+    let remove = || {
+        git(
+            &desk.worktree.root,
+            &["worktree", "remove", "--force", "../plain"],
+        )
+    };
+    beside_owner_loop(desk.service.clone(), desk.host()?, async {
+        let roots = || desk.index_folders().unwrap_or_default();
+        let both = [desk.root_of(&desk.worker)?, desk.root_of(&desk.f.a)?];
+        settle(|| both.iter().all(|root| desk.settled(root))).await?;
+        let before = roots();
+        settle(|| ask("first_tree").is_ok_and(|page| page.contains("src/new.rs"))).await?;
+        assert_eq!(roots().len(), before.len() + 1, "one index for it");
+
+        // Another worktree takes its path before anyone looked.
+        remove()?;
+        desk.linked("plain")?;
+        let page = ask("first_tree")?;
+        assert!(
+            page.contains("its earlier index is still closing"),
+            "{page}"
+        );
+        settle(|| {
+            ask("first_tree").is_ok_and(|page| page.contains("index: current · 1 files · worktree"))
+        })
+        .await?;
+        assert!(ask("first_tree")?.starts_with("no matches"));
+
+        // Gone for good. The owner looks once a minute, or when it is woken.
+        remove()?;
+        let project = Scope::Project(desk.f.project.clone());
+        drop(desk.owner.records.before_scoped_write(&project)?);
+        settle(|| roots() == before).await
+    })?;
+    desk.release()
+}
+
+#[test]
+fn few_worktrees_are_open_at_once_and_those_in_use_stay() -> Check {
+    let desk = Desk::new()?;
+    let ask = |folder: &Path| -> Case<String> {
+        shown(&desk.answer(Some(folder), &desk.f.a, &find("base")?)?)
+    };
+    let mut open = Vec::new();
+    for number in 0..6 {
+        open.push(desk.linked(&format!("plain{number}"))?);
+    }
+    for folder in &open {
+        assert!(!ask(folder)?.contains("not in this index"));
+    }
+    let late = desk.linked("late")?;
+    let page = ask(&late)?;
+    assert!(
+        page.contains("(6 other worktrees are in use), so use grep"),
+        "{page}"
+    );
+    for folder in &open {
+        assert!(!ask(folder)?.contains("not in this index"));
+    }
     desk.release()
 }
 

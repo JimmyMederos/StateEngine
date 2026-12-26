@@ -6,23 +6,62 @@
 //! opens on Windows), so a link anywhere below the registered root is refused
 //! rather than followed. Nothing here opens a source file by an OS path, and
 //! nothing outside this crate gets the raw root to try.
-use crate::index::policy;
-use se_proc::{NativeFileRevision, NativeRootFile, NativeSourceRoot, NativeSourceScan};
+use crate::index::{decode, git::Repository, policy};
+use se_proc::{
+    NativeFileRevision, NativeRootFile, NativeSourceKind, NativeSourceRoot, NativeSourceScan,
+};
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-/// Files up to this size are read whole.
-pub const FULL_READ_LIMIT: u64 = 1 << 20;
-/// Larger files contribute only this many leading bytes.
-pub const PREFIX_READ_LIMIT: usize = 64 * 1024;
+/// Text up to this size is read whole. A longer file contributes this many
+/// leading bytes, and the coverage report names it.
+pub const FULL_READ_LIMIT: u64 = 32 << 20;
+/// Data larger than this contributes only this many leading bytes: enough to
+/// say what it is, since nothing in it can be searched as text.
+pub const BINARY_READ_LIMIT: usize = 64 * 1024;
+
+thread_local! {
+    static OPENED: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Note which file this thread reads, so a failure can say it.
+fn note_opened(path: &str) {
+    OPENED.with_borrow_mut(|opened| {
+        opened.clear();
+        opened.push_str(path);
+    });
+}
+
+pub(crate) fn forget_opened() {
+    note_opened("");
+}
+
+/// The file this thread opened last since [`forget_opened`].
+pub(crate) fn last_opened() -> Option<String> {
+    OPENED.with_borrow(|opened| (!opened.is_empty()).then(|| opened.clone()))
+}
+
+/// Repositories by the folder their worktree starts in, empty for the root.
+pub type Repositories = BTreeMap<String, Arc<Repository>>;
 
 /// A registered physical source root. Construct it once per index and share it
 /// across worker threads; each thread opens its own [`GuardedReads`].
 pub struct IndexSourceRoot {
     root: NativeSourceRoot,
     physical: PathBuf,
+    /// What Git said when the index was last held to it.
+    repositories: Mutex<Repositories>,
+    /// Grows whenever that changes.
+    said: AtomicU64,
+    ignore_list: fn() -> Option<PathBuf>,
 }
 
 /// The outcome of one guarded read. Denied, refused and absent are distinct
@@ -60,7 +99,8 @@ pub struct SourceFile {
     pub mtime_ns: i64,
     /// Volume and file id of the opened object.
     pub ident: [u8; 32],
-    /// Only the first [`PREFIX_READ_LIMIT`] bytes were read.
+    /// The file is longer than `bytes`: text past [`FULL_READ_LIMIT`], or
+    /// data past [`BINARY_READ_LIMIT`].
     pub prefix_only: bool,
 }
 
@@ -77,7 +117,123 @@ impl IndexSourceRoot {
         Ok(Self {
             root: NativeSourceRoot::open(physical_root)?,
             physical: physical_root.to_path_buf(),
+            repositories: Mutex::default(),
+            said: AtomicU64::new(0),
+            ignore_list: || None,
         })
+    }
+
+    /// Apply the user's own ignore list too; `list` says where it is now.
+    pub fn with_ignore_list(mut self, list: fn() -> Option<PathBuf>) -> Self {
+        self.ignore_list = list;
+        self
+    }
+
+    /// A number that is another one once [`Self::judged_by`] changed.
+    pub fn said(&self) -> u64 {
+        self.said.load(Ordering::Acquire)
+    }
+
+    fn held(&self) -> MutexGuard<'_, Repositories> {
+        let held = self.repositories.lock();
+        held.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read_repository(&self, folder: &str) -> Option<Arc<Repository>> {
+        let known = self.held().get(folder).cloned();
+        let list = (self.ignore_list)();
+        Repository::read(&self.root, &self.physical, folder, list, known)
+    }
+
+    /// The Git repository whose worktree is `folder`, or that holds the root
+    /// (empty), as its files are now. They are parsed again only when Git has
+    /// replaced them.
+    pub fn repository(&self, folder: &str) -> Option<Arc<Repository>> {
+        self.read_repository(folder).filter(|found| found.governs())
+    }
+
+    /// What the index is held to: Git's say as of the last walk or
+    /// [`Self::look`], also when its files are newer. A look finds what they
+    /// change by comparing the two, so nothing may be judged by a newer say
+    /// before. Until a first walk there is only the newest.
+    pub fn judged_by(&self, folder: &str) -> Option<Arc<Repository>> {
+        if self.said() == 0 {
+            return self.repository(folder);
+        }
+        let held = self.held().get(folder).cloned();
+        held.filter(|found| found.governs())
+    }
+
+    /// Read `folder`'s repository again and judge by it from now on. Returns
+    /// what was judged by before, and what is now.
+    pub fn look(&self, folder: &str) -> [Option<Arc<Repository>>; 2] {
+        let now = self.read_repository(folder);
+        let mut held = self.held();
+        let before = held.remove(folder);
+        held.extend(now.clone().map(|now| (folder.to_owned(), now)));
+        if before.as_ref().map(Arc::as_ptr) != now.as_ref().map(Arc::as_ptr) {
+            self.said.fetch_add(1, Ordering::AcqRel);
+        }
+        [before, now].map(|found| found.filter(|found| found.governs()))
+    }
+
+    /// Judge by what a walk of the whole root found, by worktree folder.
+    pub fn judge_by(&self, found: &Repositories) {
+        self.held().clone_from(found);
+        self.said.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The folders whose repositories are judged by, in order.
+    pub fn judged_folders(&self) -> Vec<String> {
+        self.held().keys().cloned().collect()
+    }
+
+    /// Whether `path` names a link, as its folder lists it. Nothing is
+    /// followed or opened.
+    pub fn is_link(&self, path: &str) -> io::Result<bool> {
+        let (folder, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        if policy::file_denied(path) || !path.split('/').all(portable_name) {
+            return Ok(false);
+        }
+        // Most names are not links, which this tells at once; only a listing
+        // through custody confirms one.
+        let named = std::fs::symlink_metadata(self.physical.join(path));
+        if !named.is_ok_and(|facts| facts.file_type().is_symlink()) {
+            return Ok(false);
+        }
+        let Some(mut listing) = self.root.open_directory(folder)? else {
+            return Ok(false);
+        };
+        loop {
+            let batch = listing.next_batch()?;
+            if batch.is_empty() {
+                return Ok(false);
+            }
+            if let Some(entry) = batch.iter().find(|entry| entry.name == leaf) {
+                return Ok(entry.kind == NativeSourceKind::Link);
+            }
+        }
+    }
+
+    /// Whether `path` exists under the root and is permitted by the private-file policy.
+    /// Private paths are rejected before any OS open.
+    pub fn holds_allowed(&self, path: &str) -> bool {
+        !policy::file_denied(path) && self.holds("", path)
+    }
+
+    /// Whether `folder` holds a file or folder called `name`, for the marker
+    /// and rule names the walk looks for.
+    pub fn holds(&self, folder: &str, name: &str) -> bool {
+        let path = if folder.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{folder}/{name}")
+        };
+        match self.root.open_relative(&path) {
+            Ok(found) => found.is_some(),
+            // Something is there; what it is, its own read will tell.
+            Err(_) => true,
+        }
     }
 
     /// The raw root, for this crate's own policy-checked walker only.
@@ -103,6 +259,7 @@ impl IndexSourceRoot {
 
     /// Open one file for streaming after the policy and alias checks.
     pub fn open_guarded_file(&self, path: &str) -> io::Result<GuardedOpen<'_>> {
+        note_opened(path);
         if policy::file_denied(path) {
             return Ok(GuardedOpen::Denied);
         }
@@ -137,16 +294,31 @@ impl IndexSourceRoot {
 
 impl GuardedReads<'_> {
     pub fn read(&mut self, path: &str) -> io::Result<GuardedRead> {
+        self.read_holding(path, |_| None::<()>)
+            .map(|(read, _)| read)
+    }
+
+    /// Read one file, first handing its size to `hold`, which may wait for
+    /// room; what it returns comes back beside the bytes.
+    pub(crate) fn read_holding<T>(
+        &mut self,
+        path: &str,
+        hold: impl FnOnce(u64) -> Option<T>,
+    ) -> io::Result<(GuardedRead, Option<T>)> {
+        note_opened(path);
         if policy::file_denied(path) {
-            return Ok(GuardedRead::Denied);
+            return Ok((GuardedRead::Denied, None));
         }
         if short_name_alias(path) || !path.split('/').all(portable_name) {
-            return Ok(GuardedRead::Refused);
+            return Ok((GuardedRead::Refused, None));
         }
         match refusing(self.root, path, self.scan.open_relative(path))? {
-            Opened::Absent => Ok(GuardedRead::Absent),
-            Opened::Refused => Ok(GuardedRead::Refused),
-            Opened::File(mut file) => read_retained(&mut file).map(GuardedRead::Source),
+            Opened::Absent => Ok((GuardedRead::Absent, None)),
+            Opened::Refused => Ok((GuardedRead::Refused, None)),
+            Opened::File(mut file) => {
+                let held = hold(file.opened_revision().size);
+                Ok((GuardedRead::Source(read_retained(&mut file)?), held))
+            }
         }
     }
 
@@ -246,21 +418,25 @@ fn short_name_component(part: &str) -> bool {
     })
 }
 
+/// Read a file up to its limit, deciding from its leading bytes whether it is
+/// text worth reading whole.
 fn read_retained(file: &mut NativeRootFile<'_>) -> io::Result<SourceFile> {
     let opened = file.opened_revision();
     let mut bytes = Vec::new();
-    let prefix_only = if opened.size > FULL_READ_LIMIT {
-        file.take(PREFIX_READ_LIMIT as u64)
-            .read_to_end(&mut bytes)?;
-        true
+    file.take(decode::SNIFF_BYTES as u64)
+        .read_to_end(&mut bytes)?;
+    let limit = if decode::is_binary(&bytes) {
+        BINARY_READ_LIMIT as u64
     } else {
-        bytes.reserve_exact(opened.size as usize);
-        file.take(FULL_READ_LIMIT + 1).read_to_end(&mut bytes)?;
-        bytes.len() as u64 > FULL_READ_LIMIT
+        FULL_READ_LIMIT
     };
-    if prefix_only {
-        bytes.truncate(PREFIX_READ_LIMIT);
-    }
+    let left = limit.saturating_sub(bytes.len() as u64);
+    let expected = opened.size.saturating_sub(bytes.len() as u64);
+    bytes.reserve_exact(expected.min(left) as usize);
+    // One byte more shows a file that grew past the limit since it was opened.
+    file.take(left + 1).read_to_end(&mut bytes)?;
+    let prefix_only = bytes.len() as u64 > limit;
+    bytes.truncate(limit as usize);
     let after = file.revision()?;
     if !same_content_facts(&opened, &after) {
         return Err(changed());

@@ -345,6 +345,13 @@ impl ErrorBody {
     pub fn detail(&self) -> &Detail {
         &self.detail
     }
+    pub fn with_detail(mut self, detail: Detail) -> Self {
+        let committed = self.committed();
+        self.detail = Box::new(detail);
+        self.committed_override =
+            (committed != self.detail.code().committed()).then_some(committed);
+        self
+    }
     pub fn retry(&self) -> &Retry {
         &self.retry
     }
@@ -393,6 +400,14 @@ impl SeError {
             got: "[redacted]".into(),
             expected: expected.into(),
         }))
+    }
+    /// The same refusal with a next step of its own.
+    pub fn advise(mut self, next_step: &str) -> Self {
+        self.body = self.body.with_remedy(Remedy {
+            text: next_step.into(),
+            command: None,
+        });
+        self
     }
     pub fn too_large(field: &str, limit: usize, got: usize) -> Self {
         Self::new(Detail::InputTooLarge(details::InputTooLarge {

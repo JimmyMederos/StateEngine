@@ -2,8 +2,10 @@
 //! production operations here; no placeholder handlers or phantom tools are exposed.
 pub mod administration;
 pub mod atlas;
+pub mod atlas_coverage;
 pub mod atlas_hook;
 pub use atlas::*;
+pub use atlas_coverage::{AtlasCoverage, AtlasCoverageOutput};
 pub use atlas_hook::{AtlasAugment, AtlasHookOutput, AtlasHookTarget};
 pub mod assignment;
 pub use assignment::{
@@ -146,6 +148,9 @@ pub struct Envelope<T> {
     /// Failed maintenance after a known commit; healthy scheduled work is omitted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maintenance_pending: bool,
+    /// The question came from a folder this answer is not about; says which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elsewhere: Option<String>,
     #[serde(flatten)]
     pub value: T,
 }
@@ -155,6 +160,7 @@ impl<T> Envelope<T> {
             schema: family.schema(),
             diagnostics: None,
             maintenance_pending: false,
+            elsewhere: None,
             value,
         }
     }
@@ -249,17 +255,22 @@ fn advertised_input_schema(mut schema: serde_json::Value) -> serde_json::Value {
 }
 ops! {
     AtlasAugment => AtlasAugment, AtlasHookOutput, key[], ("atlas.augment",CliExposure::None {reason:"Private native provider augmentation only."},no_mcp("The provider hook uses authenticated native IPC, never a model tool."),Session,false,Never,Read,Project,Host,"se.atlas-hook",Hook,&["J3"]);
-    AtlasFind => AtlasFind, AtlasFindOutput, key[], ("atlas.find",leaf(&["atlas","find"]),tool("stateengine_atlas_find","Atlas find","Search symbols, file paths and live source text in one call. Set regex:true for live-source regex; use (?i) for case-insensitive. Project records are searched only by kind: message, working, edit (captured agent edits), commit or turn."),Either,false,Never,Read,Project,HostAutoStart,"se.code-hits",CodeHits,&["J3"]);
-    AtlasInspect => AtlasInspect, AtlasInspectOutput, key[], ("atlas.inspect",leaf(&["atlas","inspect"]),tool("stateengine_atlas_inspect","Atlas inspect","Inspect a file or symbol before editing: one call returns its signature and first lines, callers, 2-hop dependents, possible covering tests, the defining file's recent indexed changes (with the agent, when its edit was witnessed), and linked project messages. A file target lists its declarations; a symbol lists nearby ones (section \"outline\" for all). target is a path, path:line, or symbol name. Continue a section with section plus its more: cursor."),Either,false,Never,Read,Project,HostAutoStart,"se.inspect",Inspect,&["J3"]);
-    AtlasRefs => AtlasRefs, AtlasRefsOutput, key[], ("atlas.refs",leaf(&["atlas","refs"]),no_mcp("Agents call stateengine_atlas_inspect, which returns this section for one target; this command pages it."),Either,false,Never,Read,Project,HostAutoStart,"se.code-refs",CodeRefs,&["J3"]);
-    AtlasImpact => AtlasImpact, AtlasImpactOutput, key[], ("atlas.impact",leaf(&["atlas","impact"]),tool("stateengine_atlas_impact","Atlas impact","What a change reaches before you make it: callers, possible callers and dependents within depth hops (1..3, default 2), possible covering tests and linked records. Give target (path, path:line, path::name or symbol), or diff: true (or a base revision such as main) for the symbols your working tree changed. Also lists files often changed together in Git. One page, no cursor; raise byte_budget for more."),Either,false,Never,Read,Project,HostAutoStart,"se.impact",Impact,&["J3"]);
-    AtlasChanges => AtlasChanges, AtlasChangesOutput, key[], ("atlas.changes",leaf(&["atlas","changes"]),no_mcp("Agents call stateengine_atlas_inspect for one target's recent edits; this command reads changes across the project, or one file with --in."),Either,false,Never,Read,Project,HostAutoStart,"se.code-changes",CodeChanges,&["J3"]);
-    AtlasMap => AtlasMap, AtlasMapOutput, key[], ("atlas.map",leaf(&["atlas","map"]),tool("stateengine_atlas_map","Atlas map","Orient in the repository: its largest areas and most-imported files with their first declarations."),Either,false,Never,Read,Project,HostAutoStart,"se.repo-map",RepoMap,&["J3"]);
-    AtlasOutline => AtlasOutline, AtlasOutlineOutput, key[], ("atlas.outline",leaf(&["atlas","outline"]),no_mcp("Agents call stateengine_atlas_inspect, which returns this section for one target; this command pages it."),Either,false,Never,Read,Project,HostAutoStart,"se.outline",Outline,&["J3"]);
+    AtlasAsk => AtlasAsk, AtlasAskOutput, key[], ("atlas.ask",leaf(&["atlas","ask"]),tool("stateengine_atlas","Atlas","Find and explain code. Use it before grep, glob or reading files. query is anything: a name, a path, path:line, \"exact text\", a regex, a description, or \"how does A reach B\"; an array asks up to 8 at once. \"impact --diff\" reports what your edits leave to do: old names still used, callers to check, tests to run. A name returns its source, every line that uses it, and covering tests; anything else returns the matching lines or functions. Each part is complete unless that part says more, partial, cut or not read: do not repeat it with grep."),Either,false,Never,Read,Project,HostAutoStart,"se.atlas-ask",AtlasAsk,&["J3"]);
+    AtlasFind => AtlasFind, AtlasFindOutput, key[], ("atlas.find",leaf(&["atlas","find"]),no_mcp("Agents ask stateengine_atlas; this command adds filters by kind, path and language, and pages."),Either,false,Never,Read,Project,HostAutoStart,"se.code-hits",CodeHits,&["J3"]);
+    AtlasInspect => AtlasInspect, AtlasInspectOutput, key[], ("atlas.inspect",leaf(&["atlas","inspect"]),no_mcp("Agents ask stateengine_atlas, which returns the same for a name, path or path:line."),Either,false,Never,Read,Project,HostAutoStart,"se.inspect",Inspect,&["J3"]);
+    AtlasRefs => AtlasRefs, AtlasRefsOutput, key[], ("atlas.refs",leaf(&["atlas","refs"]),no_mcp("Agents ask stateengine_atlas with section refs; this command pages them by kind."),Either,false,Never,Read,Project,HostAutoStart,"se.code-refs",CodeRefs,&["J3"]);
+    AtlasImpact => AtlasImpact, AtlasImpactOutput, key[], ("atlas.impact",leaf(&["atlas","impact"]),no_mcp("Agents ask stateengine_atlas: impact --diff for this report, section impact for one target."),Either,false,Never,Read,Project,HostAutoStart,"se.impact",Impact,&["J3"]);
+    AtlasChanges => AtlasChanges, AtlasChangesOutput, key[], ("atlas.changes",leaf(&["atlas","changes"]),no_mcp("Agents ask stateengine_atlas with section changes for one target; this command reads the project's."),Either,false,Never,Read,Project,HostAutoStart,"se.code-changes",CodeChanges,&["J3"]);
+    AtlasMap => AtlasMap, AtlasMapOutput, key[], ("atlas.map",leaf(&["atlas","map"]),no_mcp("An agent's resume context carries a map; this command prints it alone."),Either,false,Never,Read,Project,HostAutoStart,"se.repo-map",RepoMap,&["J3"]);
+    AtlasCoverage => AtlasCoverage, AtlasCoverageOutput, key[], ("atlas.coverage",leaf(&["atlas","coverage"]),no_mcp("An owner's check that nothing was missed; every agent answer already says when the index is incomplete."),Either,false,Never,Read,Project,HostAutoStart,"se.repo-coverage",RepoCoverage,&["J3"]);
+    AtlasOutline => AtlasOutline, AtlasOutlineOutput, key[], ("atlas.outline",leaf(&["atlas","outline"]),no_mcp("Agents ask stateengine_atlas with section outline; this command prints it alone."),Either,false,Never,Read,Project,HostAutoStart,"se.outline",Outline,&["J3"]);
+    AtlasTrace => AtlasTrace, AtlasTraceOutput, key[], ("atlas.trace",leaf(&["atlas","trace"]),no_mcp("Agents ask stateengine_atlas how one function reaches another; this command sets the depth."),Either,false,Never,Read,Project,HostAutoStart,"se.call-trace",CallTrace,&["J3"]);
+    AtlasCallers => AtlasCallers, AtlasTraceOutput, key[], ("atlas.callers",leaf(&["atlas","callers"]),no_mcp("Agents ask stateengine_atlas who calls a function; this command sets the depth."),Either,false,Never,Read,Project,HostAutoStart,"se.call-trace",CallTrace,&["J3"]);
+    AtlasCalls => AtlasCalls, AtlasTraceOutput, key[], ("atlas.calls",leaf(&["atlas","calls"]),no_mcp("Agents ask stateengine_atlas what a function calls; this command sets the depth."),Either,false,Never,Read,Project,HostAutoStart,"se.call-trace",CallTrace,&["J3"]);
     ClientWatch => ClientWatchCall, RemoteWatchOutput, key[], ("client.watch",leaf(&["watch"]),no_mcp("Native human inspection; agents keep their admitted local or remote read tools."),Owner,false,Never,Read,Home,Host,"stateengine.remote-watch",RemoteWatch,&[]);
     RemotePrepareSend => RemotePrepareSendCall, RemoteSendPreparation, key[], ("remote.prepare_send",CliExposure::None{reason:"Internal protected source IPC prepares CLI pending output; no remote capability or public tool."},no_mcp("MCP has only a final send result, never early pending output."),Either,false,Never,Read,Home,Host,"stateengine.remote-send-preparation",RemoteSend,&[]);
     RemoteList => RemoteListCall, RemoteListOutput, key[], ("remote.list",leaf(&["remote","list"]),tool("stateengine_remote_list","List remote agents","List allowed remote agents; empty request.targets discovers all."),Either,false,Never,Read,Home,Host,"stateengine.remote-list",RemoteList,&[]);
-    RemoteAtlas => RemoteAtlasCall, RemoteAtlasOutput, key[], ("remote.atlas",leaf(&["remote","atlas"]),tool("stateengine_remote_atlas","Query remote Atlas","Read-only Atlas query (find, inspect, refs, impact, outline, map, changes) against one exact destination project ID on a paired remote machine; never writes or triggers hooks."),Either,false,Never,Read,Home,Host,"stateengine.remote-atlas",RemoteAtlas,&[]);
+    RemoteAtlas => RemoteAtlasCall, RemoteAtlasOutput, key[], ("remote.atlas",leaf(&["remote","atlas"]),tool("stateengine_remote_atlas","Query remote Atlas","Read-only Atlas query (find, inspect, refs, impact, outline, map, changes, trace, coverage) against one exact destination project ID on a paired remote machine; never writes or triggers hooks."),Either,false,Never,Read,Home,Host,"stateengine.remote-atlas",RemoteAtlas,&[]);
     RemoteWatch => RemoteWatchCall, RemoteWatchOutput, key[], ("remote.watch",leaf(&["remote","watch"]),tool("stateengine_remote_watch","Watch remote agents","Read a retained subscription; continue with returned cursors. Live items are provisional; wait_ms <= 30000."),Either,false,Never,Read,Home,Host,"stateengine.remote-watch",RemoteWatch,&[]);
     RemoteLaunch => RemoteLaunchCall, RemoteLaunchOutput, key[request.idempotency_key], ("remote.launch",leaf(&["remote","launch"]),tool("stateengine_remote_launch","Launch a remote agent","Start an existing destination agent with its saved profile and explicit Owner consent. Agents need a create grant and may start only a remote_allow pair below full access and no broader than their own. Send work through remote send after it runs. Retry pending or uncertain launches with the original key."),Either,false,Never,Write,Home,Host,"stateengine.remote-launch",RemoteLaunch,&[]);
     RemoteStop => RemoteStopCall, RemoteStopOutput, key[request.idempotency_key], ("remote.stop",leaf(&["remote","stop"]),tool("stateengine_remote_stop","Stop a remote agent","Stop one remote session your own remote launch started. Other work is refused; its Owner stops it on that machine. Retry an uncertain stop with the original key."),Either,false,Never,Write,Home,Host,"stateengine.remote-stop",RemoteStop,&[]);
@@ -369,6 +380,14 @@ impl AnyOp {
                     | Self::MessageWait(_)
             )
             || matches!(self, Self::ConfigGet(input) if input.key.starts_with("delegation."))
+    }
+    /// Reads that can keep a host job for most of a second: questions about
+    /// calls, which are worked out from source when asked.
+    pub fn is_long_read(&self) -> bool {
+        matches!(
+            self,
+            Self::AtlasTrace(_) | Self::AtlasCallers(_) | Self::AtlasCalls(_)
+        ) || matches!(self, Self::AtlasAsk(input) if input.follows_calls())
     }
     /// The Chief of Staff's operations the host runs on attached projects.
     pub fn is_chief_routed(&self) -> bool {

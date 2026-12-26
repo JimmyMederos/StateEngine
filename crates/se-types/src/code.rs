@@ -104,7 +104,9 @@ pub struct AtlasCursor(pub(crate) String);
 #[serde(try_from = "String", into = "String")]
 pub struct QueryText(pub(crate) String);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// A language to keep, by name. The first seven keep the spelling older
+/// peers send; every other language goes by the name Atlas gives it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum Language {
     JavaScript,
     Jsx,
@@ -113,6 +115,52 @@ pub enum Language {
     Rust,
     Python,
     Go,
+    #[serde(untagged)]
+    Named(LanguageName),
+}
+impl Language {
+    /// `ruby`, `c++` or `objective-c`, in any case.
+    pub fn parse(name: &str) -> crate::Result<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        Ok(match name.as_str() {
+            "javascript" => Self::JavaScript,
+            "jsx" => Self::Jsx,
+            "typescript" => Self::TypeScript,
+            "tsx" => Self::Tsx,
+            "rust" => Self::Rust,
+            "python" => Self::Python,
+            "go" => Self::Go,
+            _ => Self::Named(LanguageName::try_from(name)?),
+        })
+    }
+}
+/// A language's name: 1 to 32 letters, digits, `+`, `#`, `-` or `_`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct LanguageName(String);
+impl LanguageName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl TryFrom<String> for LanguageName {
+    type Error = crate::SeError;
+    fn try_from(name: String) -> crate::Result<Self> {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"+#-_".contains(&b);
+        if (1..=32).contains(&name.len()) && name.bytes().all(plain) {
+            Ok(Self(name))
+        } else {
+            Err(crate::SeError::invalid(
+                "language",
+                "a language name such as ruby, c++ or objective-c",
+            ))
+        }
+    }
+}
+impl From<LanguageName> for String {
+    fn from(name: LanguageName) -> Self {
+        name.0
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum SymbolKind {
@@ -178,6 +226,8 @@ pub enum CoverageReason {
     BaselineReset,
     BulkChange,
     RetentionGap,
+    /// The question came from a folder this index does not hold.
+    OtherFolder,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -247,6 +297,19 @@ pub struct Coverage {
     pub watched_directories: u64,
     pub unwatched_directories: u64,
     pub watch_discovery_complete: bool,
+    /// How many lines say the name asked about and are not certain to use it,
+    /// on every page of the answer. Where none is certain, all are listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untied_lines: Option<u64>,
+    /// How many lines say the name asked about in all, by the word search, and
+    /// whether there may be more; set when some are neither its declaration
+    /// nor a certain use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_lines: Option<(u64, bool)>,
+    /// The type of the method asked about, once every file naming it was read,
+    /// whatever else was not, or with how many of them were not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_read: Option<(String, u64)>,
     /// Process-lifetime counters; status reports scope/reset, never implies history.
     pub watch_stats_started: Option<crate::UnixMicros>,
     pub watch_activation_attempts: u64,
@@ -338,6 +401,7 @@ impl IndexSummary {
             && c.stale_files == 0
             && c.failed_files == 0
             && c.deferred_files == 0
+            && !c.reasons.contains(&CoverageReason::OtherFolder)
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -363,6 +427,9 @@ pub struct CodeHit {
     pub kind: Option<SymbolKind>,
     pub method: FindMethod,
     pub accuracy: Option<Accuracy>,
+    /// The function or type a matching line sits in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_name: Option<String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Reference {
@@ -374,6 +441,9 @@ pub struct Reference {
     pub enclosing_name: Option<String>,
     pub resolved_target: Option<SymbolId>,
     pub accuracy: Accuracy,
+    /// Whether the line is test code, where its calls were traced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_test: Option<bool>,
     /// The one defining file this reaches, when the target names several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<RelativePath>,
@@ -536,10 +606,23 @@ pub struct OutlineSymbol {
     pub name: String,
     pub kind: SymbolKind,
     pub span: Span,
+    /// Its fields or enum values, which have no entry of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<MemberNames>,
+}
+/// The first fields or enum values of a type, and how many it has.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemberNames {
+    pub names: Vec<String>,
+    pub total: u32,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Outline {
     pub file: CodePointer,
+    /// The path is a link: found by its name and never followed, so nothing
+    /// is listed below it and nothing is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link: bool,
     pub language: Option<Language>,
     pub coverage: FileCoverage,
     pub symbols: Vec<OutlineSymbol>,
@@ -548,6 +631,8 @@ pub struct Outline {
     pub next: Option<AtlasCursor>,
 }
 
+mod coverage;
+pub use coverage::*;
 mod query;
 pub use query::*;
 mod inspect;
@@ -558,6 +643,8 @@ mod records;
 pub use records::*;
 mod search;
 pub use search::*;
+mod trace;
+pub use trace::*;
 mod validation;
 pub use validation::Validate;
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

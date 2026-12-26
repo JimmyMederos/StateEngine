@@ -120,6 +120,11 @@ impl KeptRequest {
                 host: input.host.clone(),
             },
             AnyOp::AtlasAugment(_)
+            | AnyOp::AtlasAsk(_)
+            | AnyOp::AtlasCoverage(_)
+            | AnyOp::AtlasTrace(_)
+            | AnyOp::AtlasCallers(_)
+            | AnyOp::AtlasCalls(_)
             | AnyOp::AtlasFind(_)
             | AnyOp::AtlasInspect(_)
             | AnyOp::AtlasRefs(_)

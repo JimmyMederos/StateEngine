@@ -1,161 +1,25 @@
-//! Outline building: symbol records, the delimiter-depth scanner shared by
-//! every brace language, and the per-grammar dispatch.
+//! Outline building: the delimiter-depth scanner shared by every brace
+//! language, and the per-grammar dispatch.
 //!
 //! The scanner walks masked text tracking brace and paren depth. The text
 //! since the last statement boundary is the header; at `{` the grammar names
 //! the block (or leaves it anonymous), at `;` (and, for newline-terminated
 //! languages, at a completed line) it may name a bodyless declaration.
 //! Headers are capped at 32 lines (128 in TypeScript, whose type lists run
-//! long) and 4 KiB.
-use super::{Grammar, MAX_SYMBOLS, c_family, go, js_ts, lex, markup, python, rust};
-use std::collections::HashMap;
-
-/// What a symbol declares; stored as `sym.kind`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SymbolKind {
-    Module = 1,
-    Function = 2,
-    Method = 3,
-    Struct = 4,
-    Enum = 5,
-    Interface = 6,
-    Impl = 7,
-    Class = 8,
-    Type = 9,
-    Const = 10,
-    Variable = 11,
-    Macro = 12,
-    Namespace = 13,
-    Section = 14,
-    Table = 15,
-    Key = 16,
-    Item = 17,
-    Target = 18,
-    Stage = 19,
-    Test = 20,
-}
-
-impl SymbolKind {
-    pub fn code(self) -> i64 {
-        self as i64
-    }
-
-    /// The kind stored as `code`, if this version knows it.
-    pub fn from_code(code: i64) -> Option<Self> {
-        const ALL: [SymbolKind; 20] = [
-            SymbolKind::Module,
-            SymbolKind::Function,
-            SymbolKind::Method,
-            SymbolKind::Struct,
-            SymbolKind::Enum,
-            SymbolKind::Interface,
-            SymbolKind::Impl,
-            SymbolKind::Class,
-            SymbolKind::Type,
-            SymbolKind::Const,
-            SymbolKind::Variable,
-            SymbolKind::Macro,
-            SymbolKind::Namespace,
-            SymbolKind::Section,
-            SymbolKind::Table,
-            SymbolKind::Key,
-            SymbolKind::Item,
-            SymbolKind::Target,
-            SymbolKind::Stage,
-            SymbolKind::Test,
-        ];
-        ALL.into_iter().find(|kind| kind.code() == code)
-    }
-
-    /// The lowercase name shown to users.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Module => "module",
-            Self::Function => "function",
-            Self::Method => "method",
-            Self::Struct => "struct",
-            Self::Enum => "enum",
-            Self::Interface => "interface",
-            Self::Impl => "impl",
-            Self::Class => "class",
-            Self::Type => "type",
-            Self::Const => "const",
-            Self::Variable => "variable",
-            Self::Macro => "macro",
-            Self::Namespace => "namespace",
-            Self::Section => "section",
-            Self::Table => "table",
-            Self::Key => "key",
-            Self::Item => "item",
-            Self::Target => "target",
-            Self::Stage => "stage",
-            Self::Test => "test",
-        }
-    }
-
-    fn holds_methods(self) -> bool {
-        matches!(
-            self,
-            Self::Class | Self::Struct | Self::Interface | Self::Impl | Self::Enum
-        )
-    }
-}
-
-/// How far an outline can be trusted; stored as `sym.accuracy`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Accuracy {
-    /// Keyword-led recognition of code; macros and metaprogramming are missed.
-    Heuristic = 1,
-    /// Exact for the format's own structure (headings, tables, keys).
-    Syntactic = 2,
-}
-
-/// One outline entry.
-#[derive(Clone, Debug)]
-pub struct Symbol {
-    pub name: String,
-    pub kind: SymbolKind,
-    /// 1-based first and last line.
-    pub line: u32,
-    pub end_line: u32,
-    /// Index of the enclosing symbol in the same file's list.
-    pub parent: Option<usize>,
-    pub exported: bool,
-    /// True when this declaration is exported as a JS/TS default export.
-    pub default_export: bool,
-    /// True when exported as a named export (distinct from default-only).
-    pub(crate) named_export: bool,
-    /// The declaration header, whitespace-collapsed, at most 120 bytes.
-    pub sig: String,
-    pub sig_hash: i64,
-    pub body_hash: i64,
-    /// Stable identity: path, enclosing chain, kind, name and ordinal.
-    pub key: [u8; 32],
-}
-
-/// A grammar's verdict on one header.
-pub(crate) struct Decl {
-    pub name: String,
-    pub kind: SymbolKind,
-    pub exported: bool,
-    pub default_export: bool,
-    pub named_export: bool,
-    /// Owning type named outside the block, such as a Go method receiver.
-    pub owner: Option<String>,
-}
-
-impl Decl {
-    pub fn new(name: &str, kind: SymbolKind, exported: bool) -> Option<Self> {
-        (!name.is_empty()).then(|| Self {
-            name: name.to_owned(),
-            kind,
-            exported,
-            default_export: false,
-            named_export: exported,
-            owner: None,
-        })
-    }
-}
+//! long) and 4 KiB; a declaration whose header outgrows them is named by its
+//! start. Inside an enum or a field list a comma ends an entry too.
+use super::{
+    Grammar, c_family, generic, go, js_ts,
+    kind::Accuracy,
+    lex, markup,
+    members::{angle_after, entries_of},
+    python, rust,
+    tokens::is_name_char,
+};
+pub(crate) use super::{
+    kind::SymbolKind,
+    symbols::{Builder, Decl, Symbol, find_word},
+};
 
 /// Where a header sits.
 #[derive(Clone, Copy, Debug)]
@@ -166,9 +30,17 @@ pub(crate) struct Scope {
     pub top_level: bool,
     /// The header ended at a statement boundary rather than at `{`.
     pub statement: bool,
+    /// What a bare entry of the enclosing block declares: a value of an enum,
+    /// a field of a type.
+    pub entries: Option<SymbolKind>,
 }
 
 impl Scope {
+    /// Whether a declaration here belongs to the file or a namespace of it.
+    pub fn outer(self) -> bool {
+        self.top_level || self.parent == Some(SymbolKind::Namespace)
+    }
+
     pub fn in_type(&self) -> bool {
         self.parent.is_some_and(SymbolKind::holds_methods)
     }
@@ -209,6 +81,7 @@ pub(crate) fn outline(grammar: Grammar, text: &str, masked: &str) -> (Vec<Symbol
             BraceScan::new(grammar, text, masked, classify, &mut builder).run();
         }
         (None, Grammar::Python) => python::outline(text, masked, &mut builder),
+        (None, Grammar::Listed(spec)) => generic::outline(spec, text, masked, &mut builder),
         (None, _) => markup::outline(grammar, text, masked, &mut builder),
     }
     if matches!(grammar, Grammar::TypeScript | Grammar::JavaScript) {
@@ -218,282 +91,35 @@ pub(crate) fn outline(grammar: Grammar, text: &str, masked: &str) -> (Vec<Symbol
     (builder.symbols, builder.truncated)
 }
 
-/// Line lookup over byte offsets.
-pub(crate) struct Lines {
-    starts: Vec<usize>,
-}
-
-impl Lines {
-    pub fn new(text: &str) -> Self {
-        let mut starts = vec![0];
-        starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
-        Self { starts }
-    }
-
-    /// 1-based line of a byte offset.
-    pub fn line_of(&self, offset: usize) -> u32 {
-        let index = self.starts.partition_point(|start| *start <= offset);
-        u32::try_from(index.max(1)).unwrap_or(u32::MAX)
-    }
-}
-
-/// Accumulates symbols with hashes, parents and the per-file cap.
-pub(crate) struct Builder<'t> {
-    raw: &'t str,
-    masked: &'t str,
-    pub lines: Lines,
-    pub symbols: Vec<Symbol>,
-    owners: Vec<(usize, String)>,
-    pub truncated: bool,
-}
-
-impl<'t> Builder<'t> {
-    pub fn new(raw: &'t str, masked: &'t str) -> Self {
-        Self {
-            raw,
-            masked,
-            lines: Lines::new(masked),
-            symbols: Vec::new(),
-            owners: Vec::new(),
-            truncated: false,
-        }
-    }
-
-    /// Record a declaration whose header spans `header` and whose name sits at
-    /// or after `start`. Returns its index, or `None` once the cap is reached.
-    pub fn open(
-        &mut self,
-        decl: Decl,
-        header: (usize, usize),
-        parent: Option<usize>,
-    ) -> Option<usize> {
-        if self.symbols.len() >= MAX_SYMBOLS {
-            self.truncated = true;
-            return None;
-        }
-        let name_at = find_word(
-            self.masked.get(header.0..header.1).unwrap_or(""),
-            &decl.name,
-        )
-        .map_or(header.0, |at| header.0 + at);
-        let line = self.lines.line_of(name_at);
-        let collapsed = collapse(self.raw.get(header.0..header.1).unwrap_or(""));
-        let index = self.symbols.len();
-        if let Some(owner) = decl.owner {
-            self.owners.push((index, owner));
-        }
-        self.symbols.push(Symbol {
-            name: decl.name,
-            kind: decl.kind,
-            line,
-            end_line: line,
-            parent,
-            exported: decl.exported,
-            default_export: decl.default_export,
-            named_export: decl.named_export,
-            sig: super::char_prefix(display_signature(&collapsed), 120).to_owned(),
-            sig_hash: hash64(collapsed.as_bytes()),
-            body_hash: 0,
-            key: [0; 32],
-        });
-        Some(index)
-    }
-
-    /// Close a symbol whose full text spans `body`.
-    pub fn close(&mut self, index: usize, body: (usize, usize)) {
-        let end = body.1.min(self.raw.len());
-        let start = body.0.min(end);
-        let end_line = self.lines.line_of(end.saturating_sub(1).max(start));
-        let body_hash = hash64(collapse(self.raw.get(start..end).unwrap_or("")).as_bytes());
-        if let Some(symbol) = self.symbols.get_mut(index) {
-            symbol.end_line = end_line.max(symbol.line);
-            symbol.body_hash = body_hash;
-        }
-    }
-
-    /// Attach receiver-declared methods to their type when it is in this file.
-    fn link_owners(&mut self) {
-        for (index, owner) in std::mem::take(&mut self.owners) {
-            let found = self.symbols.iter().position(|symbol| {
-                symbol.parent.is_none()
-                    && symbol.name == owner
-                    && matches!(
-                        symbol.kind,
-                        SymbolKind::Struct | SymbolKind::Type | SymbolKind::Interface
-                    )
-            });
-            if let (Some(found), Some(symbol)) = (found, self.symbols.get_mut(index))
-                && symbol.parent.is_none()
-                && found != index
-            {
-                symbol.parent = Some(found);
-            }
-        }
-    }
-}
-
-/// Fill every symbol's stable key. A key hashes its parent's key, so parents
-/// are keyed first even when declared later (a Go method may precede its
-/// receiver type); ordinals count same-named siblings in declaration order.
-pub(crate) fn assign_keys(path: &str, symbols: &mut [Symbol]) {
-    let mut counts: HashMap<(Option<usize>, SymbolKind, &str), u32> = HashMap::new();
-    let ordinals: Vec<u32> = symbols
-        .iter()
-        .map(|symbol| {
-            let count = counts
-                .entry((symbol.parent, symbol.kind, symbol.name.as_str()))
-                .or_insert(0);
-            *count += 1;
-            *count - 1
-        })
-        .collect();
-    let mut keyed = vec![false; symbols.len()];
-    for index in parents_first(symbols) {
-        let symbol = &symbols[index];
-        let mut hasher = blake3::Hasher::new();
-        match symbol
-            .parent
-            .filter(|parent| keyed.get(*parent) == Some(&true))
-        {
-            Some(parent) => hasher.update(&symbols[parent].key),
-            None => hasher.update(path.as_bytes()),
-        };
-        hasher.update(&[0, symbol.kind as u8]);
-        hasher.update(symbol.name.as_bytes());
-        hasher.update(&ordinals[index].to_le_bytes());
-        symbols[index].key = *hasher.finalize().as_bytes();
-        keyed[index] = true;
-    }
-}
-
-/// Symbol indexes ordered so every parent precedes its children. A parent
-/// chain that loops or leaves the list is cut where it does.
-pub(crate) fn parents_first(symbols: &[Symbol]) -> Vec<usize> {
-    const NEW: u8 = 0;
-    const OPEN: u8 = 1;
-    const PLACED: u8 = 2;
-    let mut state = vec![NEW; symbols.len()];
-    let mut order = Vec::with_capacity(symbols.len());
-    let mut chain = Vec::new();
-    for start in 0..symbols.len() {
-        let mut at = Some(start);
-        while let Some(index) = at.filter(|index| state.get(*index) == Some(&NEW)) {
-            state[index] = OPEN;
-            chain.push(index);
-            at = symbols[index].parent;
-        }
-        while let Some(index) = chain.pop() {
-            state[index] = PLACED;
-            order.push(index);
-        }
-    }
-    order
-}
-
-/// First 8 bytes of BLAKE3, as SQLite's signed integer.
-pub(crate) fn hash64(bytes: &[u8]) -> i64 {
-    let digest = blake3::hash(bytes);
-    let mut head = [0u8; 8];
-    head.copy_from_slice(&digest.as_bytes()[..8]);
-    i64::from_le_bytes(head)
-}
-
-/// The header without leading attributes, annotations or decorators, which
-/// still count toward `sig_hash`.
-fn display_signature(collapsed: &str) -> &str {
-    let mut text = collapsed;
-    loop {
-        let rest = if let Some(rest) = text.strip_prefix("#!").or_else(|| text.strip_prefix('#')) {
-            if !rest.starts_with('[') {
-                return text;
-            }
-            skip_group(rest, b'[', b']')
-        } else if text.starts_with('[') {
-            skip_group(text, b'[', b']')
-        } else if let Some(rest) = ["public:", "private:", "protected:"]
-            .iter()
-            .find_map(|label| text.strip_prefix(label))
-        {
-            rest
-        } else if let Some(rest) = text.strip_prefix('@') {
-            let after =
-                rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
-            if after.starts_with('(') {
-                skip_group(after, b'(', b')')
-            } else {
-                after
-            }
-        } else {
-            return text;
-        };
-        let rest = rest.trim_start();
-        if rest.is_empty() {
-            return text;
-        }
-        text = rest;
-    }
-}
-
-/// Trim and collapse every whitespace run to one space.
-pub(crate) fn collapse(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(4096));
-    for word in text.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    out
-}
-
-/// Byte offset of `word` as a whole identifier inside `text`.
-pub fn find_word(text: &str, word: &str) -> Option<usize> {
-    if word.is_empty() {
-        return None;
-    }
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-    let bytes = text.as_bytes();
-    text.match_indices(word).map(|(at, _)| at).find(|at| {
-        let before = at.checked_sub(1).map(|p| bytes[p]);
-        let after = bytes.get(at + word.len()).copied();
-        !before.is_some_and(ident) && !after.is_some_and(ident)
-    })
-}
-
-/// Every whole-identifier byte range of `word` in `text`.
-pub(crate) fn find_words(text: &str, word: &str, case_exact: bool) -> Vec<(usize, usize)> {
-    if word.is_empty() || text.len() < word.len() {
-        return Vec::new();
-    }
-    let (lower_t, lower_w);
-    let (hay, needle) = if case_exact {
-        (text, word)
-    } else {
-        lower_t = text.to_ascii_lowercase();
-        lower_w = word.to_ascii_lowercase();
-        (lower_t.as_str(), lower_w.as_str())
-    };
-    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    hay.match_indices(needle)
-        .filter_map(|(start, _)| {
-            let end = start + needle.len();
-            let left = start == 0 || !text[..start].chars().next_back().is_some_and(is_id);
-            let right = end == text.len() || !text[end..].chars().next().is_some_and(is_id);
-            (left && right).then_some((start, end))
-        })
-        .collect()
-}
-
 struct Frame {
     symbol: Option<usize>,
     kind: Option<SymbolKind>,
+    /// What each comma-separated entry declares; see [`Scope::entries`].
+    entries: Option<SymbolKind>,
     saved_paren: u32,
     start: usize,
+    /// Offset of the `{`.
+    open: usize,
     /// The header in progress when a block opens inside parentheses or a type
     /// list, such as a `= {}` default or a callback body. It resumes when the
     /// block closes, so the enclosing declaration keeps its name.
     outer: Option<usize>,
+    /// The cut-off declaration in progress around the block.
+    unfinished: Option<Unfinished>,
+    /// The block is the argument of a Rust macro call at item position.
+    call: bool,
 }
+
+/// A declaration recorded from the start of a header that outgrew its cap,
+/// open until its statement or block ends.
+#[derive(Clone, Copy)]
+struct Unfinished {
+    symbol: usize,
+    start: usize,
+}
+
+/// Kinds a `;` ends, whatever blocks their value holds.
+const BOUND: [Option<SymbolKind>; 2] = [Some(SymbolKind::Const), Some(SymbolKind::Variable)];
 
 const MAX_HEADER_BYTES: usize = 4096;
 const MAX_HEADER_LINES: u32 = 32;
@@ -504,12 +130,25 @@ struct BraceScan<'a, 'b> {
     grammar: Grammar,
     text: &'a str,
     masked: &'a str,
+    lists: js_ts::type_args::Lists<'a>,
     classify: Classify,
     builder: &'b mut Builder<'a>,
     stack: Vec<Frame>,
     header_start: usize,
     header_lines: u32,
     paren: u32,
+    /// Depth of the `<...>` list open in a comma-separated entry.
+    angle: u32,
+    unfinished: Option<Unfinished>,
+    /// The keyword of the Go `const (...)`, `var (...)` or `type (...)` group
+    /// each statement here belongs to.
+    group: Option<&'static str>,
+    /// Where the header and the `(` of a Rust macro call at item position are.
+    call: Option<(usize, usize)>,
+    /// The TypeScript object type just closed, which a `|` or `&` extends.
+    union: Option<Unfinished>,
+    /// What the names after the C type just closed declare, and its symbol.
+    trailing: Option<(c_family::Trailing, Option<usize>)>,
 }
 
 impl<'a, 'b> BraceScan<'a, 'b> {
@@ -524,12 +163,19 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             grammar,
             text,
             masked,
+            lists: js_ts::type_args::Lists::new(masked),
             classify,
             builder,
             stack: Vec::new(),
             header_start: 0,
             header_lines: 0,
             paren: 0,
+            angle: 0,
+            unfinished: None,
+            group: None,
+            call: None,
+            union: None,
+            trailing: None,
         }
     }
 
@@ -554,28 +200,101 @@ impl<'a, 'b> BraceScan<'a, 'b> {
         matches!(self.grammar, Grammar::TypeScript)
     }
 
-    /// `/` may close a regular-expression literal rather than divide.
-    fn regex_literals(&self) -> bool {
+    fn javascript(&self) -> bool {
         matches!(self.grammar, Grammar::TypeScript | Grammar::JavaScript)
+    }
+
+    /// What a comma ends here, when it ends anything.
+    fn entries(&self) -> Option<SymbolKind> {
+        self.stack.last().and_then(|frame| frame.entries)
     }
 
     fn run(mut self) {
         let bytes = self.masked.as_bytes();
         for (i, byte) in bytes.iter().enumerate() {
             match byte {
-                b'(' | b'[' => self.paren += 1,
-                b')' | b']' => self.paren = self.paren.saturating_sub(1),
+                b'(' | b'[' => self.open_paren(i),
+                b')' | b']' => self.close_paren(i),
                 b'{' => self.open_block(i),
                 b'}' => self.close_block(i),
-                b';' if self.paren == 0 => self.statement(i),
+                b';' if self.paren == 0 => {
+                    self.statement(i);
+                    self.end_constants();
+                }
+                b',' if self.paren == 0 && self.angle == 0 && self.entries().is_some() => {
+                    self.statement(i);
+                }
+                b'<' | b'>' if self.paren == 0 && self.entries().is_some() => {
+                    self.angle = angle_after(bytes, i, self.angle);
+                }
                 b'\n' => self.newline(i),
                 _ => {}
             }
         }
+        self.finish(bytes.len());
         while let Some(frame) = self.stack.pop() {
             if let Some(index) = frame.symbol {
                 self.builder.close(index, (frame.start, bytes.len()));
             }
+            self.unfinished = frame.unfinished;
+            self.finish(bytes.len());
+        }
+    }
+
+    fn open_paren(&mut self, i: usize) {
+        if self.paren == 0 {
+            if self.grammar == Grammar::Go
+                && self.stack.is_empty()
+                && let Some(word) = go::group_word(self.masked, self.header(i))
+            {
+                self.group = Some(word);
+                self.reset(i + 1);
+                return;
+            }
+            if self.macro_call_ends(i) {
+                self.call = Some((self.header(i).0, i));
+            }
+        }
+        self.paren += 1;
+    }
+
+    fn close_paren(&mut self, i: usize) {
+        if self.paren == 0 && self.stack.is_empty() && self.group.is_some() {
+            self.statement(i);
+            self.group = None;
+            return;
+        }
+        self.paren = self.paren.saturating_sub(1);
+        if self.paren == 0
+            && let Some((start, open)) = self.call.take()
+        {
+            self.macro_call(start, open, i);
+        }
+    }
+
+    /// Whether the header ending at `i` calls a Rust macro where an item
+    /// could stand, so the call may be what declares its arguments.
+    fn macro_call_ends(&self, i: usize) -> bool {
+        self.grammar == Grammar::Rust
+            && self.masked[self.header_start..i].trim_end().ends_with('!')
+            && self
+                .stack
+                .iter()
+                .all(|frame| frame.call || frame.kind == Some(SymbolKind::Module))
+    }
+
+    /// Record what a macro call at item position may declare.
+    fn macro_call(&mut self, start: usize, open: usize, close: usize) {
+        let header = self.masked.get(start..open).unwrap_or("");
+        let args = self.masked.get(open + 1..close).unwrap_or("");
+        let Some(name) = rust::macros::called(header) else {
+            return;
+        };
+        let parent = self.enclosing_symbol();
+        let braced = self.masked.as_bytes().get(open) == Some(&b'{');
+        for item in rust::macros::declared(name, args, braced) {
+            let raw = self.text.get(open + 1..close).unwrap_or("");
+            self.builder.open_made(&item, raw, open + 1, parent);
         }
     }
 
@@ -591,6 +310,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             parent: self.stack.last().and_then(|frame| frame.kind),
             top_level: self.stack.is_empty(),
             statement,
+            entries: self.entries(),
         }
     }
 
@@ -604,15 +324,23 @@ impl<'a, 'b> BraceScan<'a, 'b> {
         }
         let masked = self.masked.get(range.0..range.1).unwrap_or("");
         let raw = self.text.get(range.0..range.1).unwrap_or("");
-        let decl = (self.classify)(masked, raw, self.scope(statement))?;
+        let scope = self.scope(statement);
+        let decl = match self.group.filter(|_| scope.top_level) {
+            Some(word) => go::grouped(word, masked, scope)?,
+            None => (self.classify)(masked, raw, scope)?,
+        };
         let parent = self.enclosing_symbol();
         self.builder.open(decl, range, parent)
+    }
+
+    fn kind_of(&self, symbol: usize) -> Option<SymbolKind> {
+        self.builder.symbols.get(symbol).map(|s| s.kind)
     }
 
     /// Where `i` stands to the `<...>` type lists of the header in progress.
     fn type_list(&self, i: usize) -> js_ts::type_args::Position {
         if self.type_lists() {
-            js_ts::type_args::position(self.masked, self.header_start, i)
+            self.lists.position(self.header_start, i)
         } else {
             js_ts::type_args::Position::Outside
         }
@@ -626,74 +354,300 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     /// holds a type list may run longer than any other.
     fn too_long(&self, lines: u32, start: usize, at: usize) -> bool {
         lines > MAX_TYPED_HEADER_LINES
-            || lines > MAX_HEADER_LINES
-                && !(self.type_lists() && js_ts::type_args::holds_list(self.masked, start, at))
+            || lines > MAX_HEADER_LINES && !(self.type_lists() && self.lists.any(start, at))
     }
 
     fn open_block(&mut self, i: usize) {
         let range = self.header(i);
+        let header = self.masked.get(range.0..range.1).unwrap_or("");
         let saved_paren = self.paren;
-        if self.paren == 0 && self.in_type_list(i) {
-            // Its members are types: read them as if inside parentheses.
+        if let Some(trailing) = self.trailing.take().filter(|_| header.ends_with('=')) {
+            // `struct Node {...} root = {`.
+            self.name_trailing(trailing, range);
+        }
+        let header = self.masked.get(range.0..range.1).unwrap_or("");
+        let pattern = self.javascript() && js_ts::members::opens_pattern(header);
+        if self.paren == 0 && (pattern || self.in_type_list(i)) {
+            // Its members are types or bound names: read them as if inside
+            // parentheses.
             self.paren = 1;
         }
-        let symbol = if self.paren == 0 {
-            self.classify_header(range, false)
-        } else {
-            None
-        };
-        let kind = symbol.and_then(|index| self.builder.symbols.get(index).map(|s| s.kind));
         let outer = (self.paren > 0).then_some(self.header_start);
+        let call = outer.is_none() && self.macro_call_ends(i);
+        let (symbol, start) = match self.adopted(header).filter(|_| outer.is_none()) {
+            Some(known) => (Some(known.symbol), known.start),
+            None if outer.is_none() => (self.block_symbol(range, i), range.0),
+            None => (None, range.0),
+        };
+        let kind = self
+            .unnamed_kind(header)
+            .or_else(|| symbol.and_then(|index| self.kind_of(index)));
+        if self.javascript()
+            && kind == Some(SymbolKind::Class)
+            && let Some(symbol) = symbol
+        {
+            self.literal_fields(symbol, (start, i));
+        }
         self.stack.push(Frame {
             symbol,
             kind,
+            entries: self.block_entries(header, kind),
             saved_paren,
-            start: range.0,
+            start,
+            open: i,
             outer,
+            unfinished: self.unfinished.take(),
+            call,
         });
         self.reset(i + 1);
     }
 
+    /// The symbol a block belongs to though its header no longer names it:
+    /// one whose header was cut off, or the next arm of an object-type union.
+    fn adopted(&mut self, header: &str) -> Option<Unfinished> {
+        if let Some(known) = self
+            .unfinished
+            .filter(|known| !BOUND.contains(&self.kind_of(known.symbol)))
+        {
+            self.unfinished = None;
+            return Some(known);
+        }
+        self.union
+            .take()
+            .filter(|_| header.starts_with(['|', '&']) && header.ends_with(['|', '&']))
+    }
+
+    fn c_family(&self) -> bool {
+        matches!(self.grammar, Grammar::C | Grammar::Cpp)
+    }
+
+    /// What a C or C++ block with no name of its own holds: more declarations
+    /// of the scope around it, or the fields of a type around or after it.
+    fn unnamed_kind(&self, header: &str) -> Option<SymbolKind> {
+        if !self.c_family() {
+            return None;
+        }
+        let scope = self.scope(false);
+        let fields = (scope.outer() || scope.in_type()) && c_family::anonymous_block(header);
+        let groups = scope.outer() && c_family::groups_declarations(header);
+        fields
+            .then_some(SymbolKind::Struct)
+            .or_else(|| groups.then_some(SymbolKind::Namespace))
+    }
+
+    fn block_symbol(&mut self, range: (usize, usize), i: usize) -> Option<usize> {
+        if let Some(symbol) = self.classify_header(range, false) {
+            return Some(symbol);
+        }
+        let header = self.masked.get(range.0..range.1)?;
+        if !self.c_family() || !self.scope(false).outer() {
+            return None;
+        }
+        let decl = c_family::anonymous_typedef(header, self.masked, i)?;
+        let parent = self.enclosing_symbol();
+        let index = self.builder.open(decl, range, parent)?;
+        self.builder.show_name(index);
+        Some(index)
+    }
+
+    fn block_entries(&self, header: &str, kind: Option<SymbolKind>) -> Option<SymbolKind> {
+        match kind {
+            Some(kind) if self.javascript() && !js_ts::members::holds_entries(header, kind) => None,
+            Some(kind) => entries_of(self.grammar, kind),
+            None if self.c_family() && c_family::anonymous_enum(header) => Some(SymbolKind::Const),
+            None => None,
+        }
+    }
+
     fn close_block(&mut self, i: usize) {
+        let last_entry = self.stack.last().is_some_and(|frame| {
+            let in_type = frame.kind.is_some_and(SymbolKind::holds_methods);
+            frame.entries.is_some() || frame.call || (in_type && self.newline_ends())
+        });
+        if last_entry && self.paren == 0 {
+            self.statement(i);
+        }
+        self.finish(i);
         let Some(frame) = self.stack.pop() else {
             self.reset(i + 1);
             return;
         };
+        self.unfinished = frame.unfinished;
+        self.paren = frame.saved_paren;
         if let Some(index) = frame.symbol {
             self.builder.close(index, (frame.start, i + 1));
+            self.after_type(index, &frame, i);
         }
-        self.paren = frame.saved_paren;
+        if self.c_family() {
+            self.trailing = self.names_after(&frame);
+        }
+        if frame.call {
+            self.macro_call(frame.start, frame.open, i);
+        }
+        let Some(start) = frame.outer else {
+            self.reset(i + 1);
+            return;
+        };
         // A resumed header still honours both header caps.
-        let resumed = frame
-            .outer
-            .filter(|start| i + 1 - start <= MAX_HEADER_BYTES)
-            .and_then(|start| {
-                let lines = self.masked[start..=i].bytes().filter(|b| *b == b'\n');
-                Some((start, u32::try_from(lines.count()).ok()?))
-            })
-            .filter(|(start, lines)| !self.too_long(*lines, *start, i));
-        match resumed {
-            Some((start, lines)) => {
-                self.header_start = start;
-                self.header_lines = lines;
-            }
-            None => self.reset(i + 1),
+        let lines = self.masked[start..=i].bytes().filter(|b| *b == b'\n');
+        let lines = u32::try_from(lines.count()).unwrap_or(u32::MAX);
+        self.header_start = start;
+        self.header_lines = lines;
+        if i + 1 - start > MAX_HEADER_BYTES || self.too_long(lines, start, i) {
+            self.cut_off(i + 1);
         }
+    }
+
+    /// What the closed block of symbol `index` still decides: what a macro
+    /// makes, and where the rest of a type or its names may follow.
+    fn after_type(&mut self, index: usize, frame: &Frame, i: usize) {
+        match (self.grammar, frame.kind) {
+            (Grammar::Rust, Some(SymbolKind::Macro)) => {
+                let rules = self.masked.get(frame.open + 1..i).unwrap_or("");
+                self.builder.note_makes(index, rules);
+            }
+            (Grammar::TypeScript, Some(SymbolKind::Type)) => {
+                self.union = Some(Unfinished {
+                    symbol: index,
+                    start: frame.start,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// What the names between the block just closed and its `;` declare.
+    fn names_after(&self, frame: &Frame) -> Option<(c_family::Trailing, Option<usize>)> {
+        use c_family::Trailing::{Typedef, Value};
+        let header = self.masked.get(frame.start..frame.open).unwrap_or("");
+        if frame.outer.is_some() || header.trim_end().ends_with(['=', ')']) {
+            return None;
+        }
+        let scope = self.scope(true);
+        let kind = frame.kind.or(frame.entries)?;
+        let what = match kind {
+            _ if keyword(header, "typedef").is_some() => Typedef,
+            SymbolKind::Struct | SymbolKind::Class | SymbolKind::Enum | SymbolKind::Const => {
+                match (scope.in_type(), scope.outer()) {
+                    (true, _) => Value(SymbolKind::Field),
+                    (false, true) => Value(SymbolKind::Variable),
+                    (false, false) => return None,
+                }
+            }
+            _ => return None,
+        };
+        Some((what, frame.symbol))
     }
 
     fn statement(&mut self, i: usize) {
         let range = self.header(i);
-        if let Some(index) = self.classify_header(range, true) {
+        let trailing = self.trailing.take();
+        if self.finish(i) || range.0 >= range.1 {
+            self.reset(i + 1);
+            return;
+        }
+        self.union = None;
+        if let Some(trailing) = trailing {
+            self.name_trailing(trailing, range);
+        } else if let Some(index) = self.classify_header(range, true) {
             self.builder.close(index, (range.0, i + 1));
+            self.literal_fields(index, range);
         }
         self.reset(i + 1);
     }
 
+    /// Record the names after a C type's block, which `range` holds.
+    fn name_trailing(
+        &mut self,
+        (what, symbol): (c_family::Trailing, Option<usize>),
+        range: (usize, usize),
+    ) {
+        let header = self.masked.get(range.0..range.1).unwrap_or("");
+        let known = symbol.and_then(|index| self.builder.symbols.get(index));
+        let known = known.map(|symbol| symbol.name.clone());
+        let parent = self.enclosing_symbol();
+        for decl in c_family::trailing_names(header, what, known.as_deref()) {
+            if let Some(index) = self.builder.open(decl, range, parent) {
+                self.builder.close(index, (range.0, range.1 + 1));
+            }
+        }
+    }
+
+    /// Close the declaration whose header was cut off, if one is open.
+    fn finish(&mut self, i: usize) -> bool {
+        let Some(open) = self.unfinished.take() else {
+            return false;
+        };
+        self.builder.close(open.symbol, (open.start, i + 1));
+        self.literal_fields(open.symbol, (open.start, i));
+        true
+    }
+
+    /// Fields a JS/TS binding or class declares in the object literal its
+    /// value or base is built from.
+    fn literal_fields(&mut self, index: usize, range: (usize, usize)) {
+        if !self.javascript() {
+            return;
+        }
+        let Some(symbol) = self.builder.symbols.get(index) else {
+            return;
+        };
+        if !matches!(symbol.kind, SymbolKind::Const | SymbolKind::Class) {
+            return;
+        }
+        let text = self.masked.get(range.0..range.1).unwrap_or("");
+        for part in js_ts::members::literal_fields(&symbol.name, text) {
+            self.builder.open_part(part, range.0, (index, None));
+        }
+    }
+
+    /// The header outgrew its cap at `at`: record the declaration it starts,
+    /// open until its statement or block ends, and read on. In a block inside
+    /// parentheses no `;` is seen, so a value there ends at its own.
+    fn cut_off(&mut self, at: usize) {
+        if self.unfinished.is_none() {
+            let (start, end) = self.header(at);
+            let end = self
+                .masked
+                .floor_char_boundary(end.min(start + MAX_HEADER_BYTES));
+            let symbol = self.classify_header((start, end), true);
+            let in_parens = self.stack.last().is_some_and(|frame| frame.outer.is_some());
+            let header = self.masked.get(start..end).filter(|_| in_parens);
+            let own_end = header.and_then(|header| header.find(';'));
+            match (symbol, own_end) {
+                (Some(symbol), Some(own)) if BOUND.contains(&self.kind_of(symbol)) => {
+                    self.builder.close(symbol, (start, start + own + 1));
+                }
+                _ => self.unfinished = symbol.map(|symbol| Unfinished { symbol, start }),
+            }
+        }
+        self.reset(at);
+    }
+
+    /// In Java, C# and Kotlin a `;` ends an enum's values; what follows them
+    /// are ordinary members.
+    fn end_constants(&mut self) {
+        let managed = matches!(
+            self.grammar,
+            Grammar::Java | Grammar::CSharp | Grammar::Kotlin
+        );
+        if managed && let Some(frame) = self.stack.last_mut() {
+            frame.entries = None;
+        }
+    }
+
     fn newline(&mut self, i: usize) {
         self.header_lines += 1;
-        let header = self.masked[self.header_start..i].trim();
+        let range = self.header(i);
+        let header = &self.masked[range.0..range.1];
         let directive = header.starts_with('#') && !header.ends_with('\\');
         if self.preprocessor() && self.paren == 0 && directive {
+            if let Some(decl) = c_family::define(header) {
+                let parent = self.enclosing_symbol();
+                if let Some(index) = self.builder.open(decl, range, parent) {
+                    self.builder.close(index, range);
+                }
+            }
             self.reset(i + 1);
             return;
         }
@@ -704,7 +658,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
         if self.too_long(self.header_lines, self.header_start, i)
             || i - self.header_start > MAX_HEADER_BYTES
         {
-            self.reset(i + 1);
+            self.cut_off(i + 1);
         }
     }
 
@@ -721,8 +675,9 @@ impl<'a, 'b> BraceScan<'a, 'b> {
         let end = self.header_start + header.len() - 1;
         let closed = (last == b'>' && self.type_list(end) == js_ts::type_args::Position::Closes)
             || (last == b'/'
-                && self.regex_literals()
+                && self.javascript()
                 && lex::closes_regex(self.text, self.masked, end))
+            || (last == b'>' && self.javascript() && lex::ends_element(header))
             || is_postfix_end(header.as_bytes(), self.type_lists());
         (!closed && b",([{=+-*/%|&.<>:?!^~\\".contains(&last)) || b"{.)]?:=,|&".contains(&next)
     }
@@ -730,6 +685,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     fn reset(&mut self, at: usize) {
         self.header_start = at;
         self.header_lines = 0;
+        self.angle = 0;
     }
 }
 
@@ -741,7 +697,7 @@ fn is_postfix_end(bytes: &[u8], type_lists: bool) -> bool {
             !prev.is_ascii_whitespace() && !b",([{=+-*/%|&.<>:?!^~;".contains(prev)
         }
         [.., prev, b'!'] if type_lists => {
-            prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'$' | b')' | b']')
+            super::declared::ident_byte(*prev) || matches!(prev, b')' | b']')
         }
         _ => false,
     }
@@ -751,9 +707,19 @@ fn is_postfix_end(bytes: &[u8], type_lists: bool) -> bool {
 pub(crate) fn ident(text: &str) -> &str {
     let end = text
         .char_indices()
-        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_' || *c == '$'))
+        .find(|(_, c)| !is_name_char(*c))
         .map_or(text.len(), |(at, _)| at);
     &text[..end]
+}
+
+/// The word `text` ends with (letters, digits, `_`).
+pub(crate) fn trailing_ident(text: &str) -> &str {
+    let start = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    &text[start..]
 }
 
 /// `text` after a leading keyword, only when the keyword ends at an
@@ -761,10 +727,7 @@ pub(crate) fn ident(text: &str) -> &str {
 /// `enumerable`).
 pub(crate) fn keyword<'t>(text: &'t str, word: &str) -> Option<&'t str> {
     let rest = text.strip_prefix(word)?;
-    let continues = rest
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    let continues = rest.chars().next().is_some_and(is_name_char);
     (!continues).then_some(rest)
 }
 

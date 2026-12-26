@@ -169,15 +169,27 @@ pub(crate) async fn run(
         )
         .await?;
     }
+    // Before the store is read: an index that is only just starting gets a
+    // moment to become readable, and nothing is held meanwhile.
+    if let Some(asked) = admitted.input.as_op() {
+        let (scope, folder) = (&admitted.admission.scope, admitted.folder());
+        let end = deadline.at();
+        crate::atlas_queries::settle(&context.atlas, asked, scope, folder, end).await;
+    }
     let reader = context.reads.clone();
     let generation = context.generation;
     let planning_context = context.clone();
     let plan_deadline = deadline.clone();
+    let long_read = super::long_read::is_long(&admitted.input);
+    // Dropped with this future when the caller leaves, which ends the read.
+    let turn = super::long_read::turn(&context.blocking, long_read, &deadline).await?;
+    let (_waiting, turn) = turn.unzip();
+    let turn = (turn, deadline.at());
     let (prepared, planning) =
         timings::blocking(&context.blocking, Mode::Finite, &deadline, move || {
             let planner = super::planning::Planner::new(&planning_context);
             let phase = checked_pooled_phase(&reader, generation)?;
-            planner.prepare(phase, admitted, plan_deadline)
+            super::long_read::run(turn, || planner.prepare(phase, admitted, plan_deadline))
         })
         .await?;
     prepared
@@ -608,7 +620,7 @@ fn plan_operation(
     admission: &Admission,
 ) -> Result<Step> {
     let PlanResources { atlas, status_home } = resources;
-    if let Some(selections) = selections {
+    if let Some(selections) = &selections {
         selections.apply(&mut operation, cx)?;
     }
     let context_bytes = match &operation {
@@ -660,7 +672,7 @@ fn plan_operation(
                 &request,
                 cx.read,
                 admission,
-                super::start::now_unix_micros()? / 1000,
+                selections.as_ref().and_then(|s| s.folder.as_ref()),
             )?))
         }
         step => Ok(step),

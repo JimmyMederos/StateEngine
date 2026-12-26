@@ -1,7 +1,8 @@
 //! The native watcher thread. Windows and macOS watch the whole tree with one
 //! recursive request; Linux watches each directory. Every reported path goes
-//! through [`crate::service::filter`] before any filesystem call, so ignored and
-//! private paths never cost a syscall or reach the dirty set. Lost events (a
+//! through [`crate::service::filter`] before any filesystem call and through
+//! the rules discovery uses, read once per directory, so private and ignored
+//! paths never reach the dirty set. Lost events (a
 //! queue overflow, a moved directory, a failed read) mark the dirty set
 //! overflowed, which makes the writer reconcile the tree by file stats. A
 //! watch that cannot be kept marks the root unwatched instead of current.
@@ -363,6 +364,10 @@ impl Thread<'_> {
         if as_file == Reported::Drop && as_directory == Reported::Drop {
             return false;
         }
+        if as_file == Reported::Tracked {
+            self.shared.send(Msg::Tracked);
+            return false;
+        }
         if ignores::is_rule_file(path) {
             self.ignores.clear();
         }
@@ -388,7 +393,7 @@ impl Thread<'_> {
             return false;
         }
         match as_file {
-            Reported::Drop => false,
+            Reported::Drop | Reported::Tracked => false,
             Reported::Head => {
                 self.shared.send(Msg::Head);
                 false
@@ -397,7 +402,17 @@ impl Thread<'_> {
         }
     }
 
-    fn mark(&self, path: &str, change: Change) -> bool {
+    /// Mark a path the writer should look at again. A tree watch also reports
+    /// what happens in build output, which would only crowd the dirty set.
+    fn mark(&mut self, path: &str, change: Change) -> bool {
+        let ruled_out = !ignores::is_rule_file(path)
+            && self
+                .shared
+                .source()
+                .is_some_and(|source| self.ignores.ignored(&source, path));
+        if ruled_out {
+            return false;
+        }
         if let Ok(mut dirty) = self.shared.dirty() {
             dirty.mark(path, change);
         }

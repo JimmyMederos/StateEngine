@@ -7,6 +7,7 @@
 //! and the same bytes must always extract the same way.
 use se_atlas::index::extract::{
     LanguageTag, MAX_SYMBOLS, char_prefix, display_name, extract, find_word, flags,
+    imports::MAX_IMPORTS,
     tokens::{boundary, compact, is_gram_token, split_parts, trigrams},
 };
 use std::collections::HashSet;
@@ -72,6 +73,18 @@ const PATHS: &[&str] = &[
     "Cargo.lock",
 ];
 
+/// The samples of `language_samples.rs`: one real file per listed language.
+const SAMPLES: &[&str] = &[
+    include_str!("languages/scripting.txt"),
+    include_str!("languages/general.txt"),
+    include_str!("languages/functional.txt"),
+    include_str!("languages/hardware.txt"),
+    include_str!("languages/data.txt"),
+    include_str!("languages/embedded.txt"),
+    include_str!("languages/unlisted.txt"),
+    include_str!("languages/scoped.txt"),
+];
+
 /// Language-flavored fragments, delimiters, line endings, multibyte text,
 /// BiDi and homoglyph characters, and invalid UTF-8 sequences.
 const FRAGMENTS: &[&[u8]] = &[
@@ -129,6 +142,27 @@ const FRAGMENTS: &[&[u8]] = &[
     b"namespace N {",
     b"template<typename T> class V {",
     b"public static void main(String[] a) {",
+    b"enum E { A, B(u8) = 2, C { x: u8 }",
+    b"struct S<'a> { pub(crate) r#type: Vec<(u8, T)>, ",
+    b"macro_rules! make { ($($n:ident),*) => { $(pub struct $n;)* } }",
+    b"make!(A, B);",
+    b"make! {",
+    b"typedef struct {",
+    b"struct __attribute__((packed)) API P final : B {",
+    b"void (WINAPI *cb)(int), *(*d)(",
+    b"union {",
+    b"} name, *other = ",
+    b"const (\n\tA = iota\n\tB, C\n",
+    b"X, Y int",
+    b"interface I { readonly default?: { a: 1 } | ",
+    b"const { a, b: c = 1, ...d } = ",
+    b"export const T = Schema.Struct({ id: ",
+    b"module.exports = {",
+    b"x: int = field(default=1)",
+    b"self.y, z = 1, 2",
+    b"A = B = 1",
+    b"record R(int a, List<X> b) {",
+    b"enum K(val v: Int) { A(1), B(2); val w = 1",
     b"fun f() = 1",
     b"pub fn z() void {",
     b"function sh() {",
@@ -356,7 +390,7 @@ fn check(path: &str, bytes: &[u8], prefix_only: bool) -> Result<(usize, usize), 
     let context = |what: String| format!("{path} ({} bytes): {what}", bytes.len());
     check_parent_chains(&out.symbols).map_err(context)?;
     check_tokens(&out.tokens, bytes.len() + path.len() + out.symbols.len()).map_err(context)?;
-    if out.imports.len() > 512 || out.imports.iter().any(|spec| spec.spelling.is_empty()) {
+    if out.imports.len() > MAX_IMPORTS || out.imports.iter().any(|spec| spec.spelling.is_empty()) {
         return fail(format!("{} imports out of contract", out.imports.len()));
     }
     let again = extract(path, bytes, prefix_only);
@@ -397,6 +431,34 @@ fn check_tokens(tokens: &[(String, u32)], input_bytes: usize) -> Result<(), Stri
         Some(bad) => Err(format!("token out of contract: {bad:?}")),
         None => Ok(()),
     }
+}
+
+/// Every listed language against damaged copies of its own sample and
+/// against the shared soup, so each row's rules meet broken input.
+#[test]
+fn damaged_samples_of_every_language_extract_within_contract() -> Check {
+    let mut rng = Rng(0x5EED_A71A_5000_0002);
+    for group in SAMPLES {
+        for sample in group
+            .split("@@ ")
+            .filter(|part| part.contains('.') || part.contains('/'))
+        {
+            let Some((path, text)) = sample.split_once('\n') else {
+                continue;
+            };
+            if path.starts_with("calls ") {
+                continue;
+            }
+            for _ in 0..4 {
+                let mut bytes = text.repeat(rng.below(3) + 1).into_bytes();
+                mutate(&mut rng, &mut bytes);
+                mutate(&mut rng, &mut bytes);
+                check(path, &bytes, false)?;
+            }
+            check(path, &generate(&mut rng), false)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -221,13 +221,18 @@ impl Kernel {
             return Ok(step);
         }
         match op {
+            AnyOp::AtlasAsk(input) => plan_atlas_read(crate::ops::AtlasRead::Ask(input)),
             AnyOp::AtlasFind(input) => plan_atlas_read(crate::ops::AtlasRead::Find(input)),
             AnyOp::AtlasInspect(input) => plan_atlas_read(crate::ops::AtlasRead::Inspect(input)),
             AnyOp::AtlasRefs(input) => plan_atlas_read(crate::ops::AtlasRead::Refs(input)),
             AnyOp::AtlasImpact(input) => plan_atlas_read(crate::ops::AtlasRead::Impact(input)),
             AnyOp::AtlasChanges(input) => plan_atlas_read(crate::ops::AtlasRead::Changes(input)),
             AnyOp::AtlasOutline(input) => plan_atlas_read(crate::ops::AtlasRead::Outline(input)),
+            AnyOp::AtlasTrace(input) => plan_atlas_trace(input),
+            AnyOp::AtlasCallers(input) => plan_atlas_trace(input.into()),
+            AnyOp::AtlasCalls(input) => plan_atlas_trace(input.into()),
             AnyOp::AtlasMap(input) => plan_atlas_read(crate::ops::AtlasRead::Map(input)),
+            AnyOp::AtlasCoverage(input) => plan_atlas_read(crate::ops::AtlasRead::Coverage(input)),
             AnyOp::ClientWatch(_)
             | AnyOp::RemotePrepareSend(_)
             | AnyOp::RemoteList(_)
@@ -404,18 +409,6 @@ where
     T: Into<crate::ops::AnyOutput>,
 {
     result.map(|value| OpStep::Complete(value.into()))
-}
-
-fn plan_handoff_export<R: Snapshot>(
-    kernel: &Kernel,
-    input: crate::ops::HandoffExport,
-    cx: &mut Cx<'_, R>,
-) -> Result<PlanStep> {
-    complete_step(crate::ops::continuity::handoff::export_at_home(
-        input,
-        kernel.command_home(),
-        cx,
-    ))
 }
 
 fn plan_delegate_start<R: Snapshot>(

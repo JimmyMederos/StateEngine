@@ -260,7 +260,7 @@ pub(super) fn restore(
     let mut state = Tracker::default();
     let mut position = 0;
     let mut start = 0;
-    let mut line = Vec::new();
+    let mut line = LineBuffer::default();
     while position < offset {
         deadline.remaining()?;
         let chunk = source
@@ -274,14 +274,10 @@ pub(super) fn restore(
             ));
         }
         for byte in chunk.bytes {
-            line.push(byte);
-            if line.len() > LINE {
-                return Err(SeError::too_large("queue recovery line", LINE, line.len()));
-            }
             position += 1;
-            if byte == b'\n' {
+            if line.push(byte, "queue recovery line")? {
                 state.observe(
-                    &line,
+                    line.bytes(),
                     Position {
                         offset: start,
                         length: position - start,

@@ -61,6 +61,8 @@ struct Shared {
     stop: Arc<tokio::sync::Notify>,
     serial: AtomicU64,
     closed: AtomicBool,
+    /// The far side ended the connection, rather than this one.
+    hung_up: AtomicBool,
     terminal: StdMutex<Option<se_types::ErrorBody>>,
 }
 pub(super) struct Connection {
@@ -336,6 +338,9 @@ impl Connection {
     }
     pub fn closed(&self) -> bool {
         self.shared.closed.load(Ordering::Acquire)
+    }
+    pub fn hung_up(&self) -> bool {
+        self.shared.hung_up.load(Ordering::Acquire)
     }
     pub fn check_retry(&self) -> Result<()> {
         let terminal = self.shared.terminal.lock().map_err(|_| {

@@ -1,6 +1,11 @@
 //! Go outline rules: functions, receiver methods attached to their type,
-//! type declarations and single top-level `var`/`const` bindings.
-use super::outline::{Decl, Scope, SymbolKind, ident, skip_group};
+//! type declarations with their fields and methods, and top-level `var` and
+//! `const` bindings, alone or in a group.
+use super::{
+    generic::first_word,
+    members::{Part, Place, offset_in},
+    outline::{Decl, Scope, SymbolKind, ident, skip_group},
+};
 
 pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
     let (word, after) = split_word(header);
@@ -8,10 +13,71 @@ pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
     match word {
         "func" => func(after),
         "type" if scope.top_level => type_decl(after),
-        "var" if scope.top_level => binding(after, SymbolKind::Variable),
-        "const" if scope.top_level => binding(after, SymbolKind::Const),
-        _ => None,
+        "var" if scope.top_level => binding(header, after, SymbolKind::Variable),
+        "const" if scope.top_level => binding(header, after, SymbolKind::Const),
+        _ => match scope.parent {
+            Some(SymbolKind::Struct) => field(header),
+            Some(SymbolKind::Interface) if after.starts_with('(') => {
+                Decl::new(word, SymbolKind::Method, exported(word))
+            }
+            _ => None,
+        },
     }
+}
+
+/// The keyword of a `const (`, `var (` or `type (` group whose header spans
+/// `header`.
+pub(crate) fn group_word(masked: &str, header: (usize, usize)) -> Option<&'static str> {
+    let text = masked.get(header.0..header.1)?;
+    ["const", "var", "type"]
+        .into_iter()
+        .find(|word| *word == text)
+}
+
+/// One line of a group, read as if its keyword led it.
+pub(crate) fn grouped(word: &str, line: &str, scope: Scope) -> Option<Decl> {
+    match word {
+        "type" => type_decl(line).filter(|_| scope.top_level),
+        "var" => binding(line, line, SymbolKind::Variable),
+        _ => binding(line, line, SymbolKind::Const),
+    }
+}
+
+/// `Name Type`, `A, B Type`, or an embedded `*pkg.Type`, whose name is the
+/// type's own.
+fn field(header: &str) -> Option<Decl> {
+    let name = ident(header);
+    let tail = header[name.len()..].trim_start();
+    let generic = header[name.len()..].starts_with('[');
+    if name.is_empty() || tail.is_empty() || generic || tail.starts_with(['.', '`', '"']) {
+        let path = header
+            .trim_start_matches('*')
+            .split(|c: char| c.is_whitespace() || matches!(c, '[' | '`' | '"'))
+            .next()?;
+        let name = path.rsplit('.').next().filter(|name| is_go_ident(name))?;
+        return Decl::new(name, SymbolKind::Field, exported(name));
+    }
+    let parts = listed(header, tail, SymbolKind::Field);
+    Decl::new(name, SymbolKind::Field, exported(name)).map(|decl| decl.with_parts(parts))
+}
+
+/// The names after the first in `a, b, c Type` or `a, b = 1, 2`.
+fn listed(header: &str, mut tail: &str, kind: SymbolKind) -> Vec<Part> {
+    let mut out = Vec::new();
+    while let Some(rest) = tail.strip_prefix(',') {
+        let rest = rest.trim_start();
+        let name = ident(rest);
+        if name.is_empty() {
+            break;
+        }
+        let start = offset_in(header, rest);
+        if name != "_" {
+            let span = (start, start + name.len());
+            out.push(Part::new(name, kind, Place::Beside, span).within(header));
+        }
+        tail = rest[name.len()..].trim_start();
+    }
+    out
 }
 
 fn exported(name: &str) -> bool {
@@ -50,17 +116,18 @@ fn type_decl(after: &str) -> Option<Decl> {
     Decl::new(name, kind, exported(name))
 }
 
-fn binding(after: &str, kind: SymbolKind) -> Option<Decl> {
+fn binding(header: &str, after: &str, kind: SymbolKind) -> Option<Decl> {
     let name = ident(after);
-    Decl::new(name, kind, exported(name))
+    if name == "_" {
+        return None;
+    }
+    let parts = listed(header, after[name.len()..].trim_start(), kind);
+    Decl::new(name, kind, exported(name)).map(|decl| decl.with_parts(parts))
 }
 
 fn split_word(text: &str) -> (&str, &str) {
     let text = text.trim_start();
-    let end = text
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(text.len());
-    (&text[..end], &text[end..])
+    text.split_at(first_word(text).len())
 }
 
 /// Extract the Go `package <name>` identifier from comment/string-masked Go source.
@@ -71,11 +138,7 @@ pub(crate) fn package_name(masked: &str) -> Option<&str> {
     if !first.is_ascii_whitespace() {
         return None;
     }
-    let after = rest.trim_start();
-    let end = after
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(after.len());
-    let name = &after[..end];
+    let name = first_word(rest.trim_start());
     (!name.is_empty()).then_some(name)
 }
 

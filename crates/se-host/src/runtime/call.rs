@@ -45,6 +45,12 @@ pub struct HostedCall {
     /// remaining selectors are applied in the planning snapshot itself.
     pub selections: Option<CliSelections>,
 }
+impl HostedCall {
+    /// The folder an Atlas question is asked from, when that says what it means.
+    pub(super) fn folder(&self) -> Option<&se_types::NativePath> {
+        self.selections.as_ref()?.folder.as_ref()
+    }
+}
 #[derive(Clone)]
 pub struct ExecutionContext {
     pub atlas: Arc<crate::atlas_runtime::read_port::AtlasOwnerPort>,

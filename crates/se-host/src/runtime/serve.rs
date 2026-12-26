@@ -348,13 +348,11 @@ async fn connection_loop(
         }
         let mut reply_deadline = deadline.clone();
         let output = match call {
-            Ok(call)
-                if matches!(&call, RoutedCall::Deferred { admitted, .. }
-                    if matches!(admitted.input.as_op(), Some(se_core::ops::AnyOp::RemoteWatch(_)))) =>
-            {
+            Ok(call) if ends_with_its_caller(&call) => {
                 // Unlike writes, a watch owns no commit. Retire its in-flight
                 // page as soon as this CLI disconnects, preserving consumed
-                // cursors and leaving the target agent untouched.
+                // cursors and leaving the target agent untouched. A call trace
+                // likewise is worked out for its caller alone.
                 tokio::select! {biased;
                     closed = exchange.wait_for_peer_close() => {
                         closed?;
@@ -386,6 +384,15 @@ async fn connection_loop(
         };
     }
 }
+fn ends_with_its_caller(call: &RoutedCall) -> bool {
+    matches!(
+        call,
+        RoutedCall::Deferred { admitted, .. }
+            if super::long_read::is_long(&admitted.input)
+                || matches!(admitted.input.as_op(), Some(se_core::ops::AnyOp::RemoteWatch(_)))
+    )
+}
+
 fn is_message_wait(call: &RoutedCall) -> bool {
     matches!(
         call,

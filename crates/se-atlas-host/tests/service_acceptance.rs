@@ -4,6 +4,7 @@
 mod support;
 
 use rusqlite::Connection;
+use se_atlas::index::rules::MAX_RULE_BYTES;
 use se_atlas_host::service::{Root, RootSpec};
 use se_types::{
     Read,
@@ -21,7 +22,7 @@ use support::*;
 #[test]
 fn repairing_nested_ignore_rules_wakes_parked_startup() -> TestResult {
     for rules in ["sub/.atlasignore", "sub/.gitignore"] {
-        let oversized = format!("private/local.ts\n{}\n", "#".repeat(65_537));
+        let oversized = format!("private/local.ts\n{}\n", "#".repeat(MAX_RULE_BYTES));
         let mut live = LiveRoot::start(
             "nested-rules",
             &[
@@ -327,7 +328,7 @@ fn custody_and_policy_refuse_links_and_private_files_while_indexing_code() -> Te
             .outline(&outline_query(private)?, &DenyAllRecords)?;
         match out.data {
             Read::Unknown { what } => assert!(
-                what.contains("private file"),
+                what.contains("is private; Atlas never opens it"),
                 "expected private-file refusal for {private}, got: {what}"
             ),
             other => return Err(format!("expected refusal for {private}, got {other:?}").into()),
@@ -368,14 +369,14 @@ fn custody_and_policy_refuse_links_and_private_files_while_indexing_code() -> Te
 }
 
 #[test]
-fn symbol_find_degrades_on_stale_edit_instead_of_false_absent() -> TestResult {
+fn symbol_find_reads_a_stale_edit_and_says_the_index_is_behind() -> TestResult {
     let mut live = LiveRoot::start(
         "stale-sym",
         &[("src/sym.rs", "pub fn stale_sym_v0() -> u32 { 0 }\n")],
     )?;
     let mut summary = wait_current(live.root()?, SETTLE_TIMEOUT)?;
 
-    let mut observed_degraded = false;
+    let mut observed_stale = false;
     for round in 0..3u32 {
         let old_name = format!("stale_sym_v{round}");
         let new_name = format!("stale_sym_v{}", round + 1);
@@ -391,24 +392,20 @@ fn symbol_find_degrades_on_stale_edit_instead_of_false_absent() -> TestResult {
             let res = present(ans.data)?;
             assert!(
                 res.page.items().is_empty(),
-                "stale symbol ghost must be dropped"
+                "stale symbol ghost must be dropped: {res:?}"
             );
             assert!(
                 matches!(ans.index.state, IndexState::Updating { .. }),
                 "stale symbol find must degrade to Updating, got {:?}",
                 ans.index.state
             );
-            assert!(
-                !res.page.window().complete() && res.page.window().exit_code(false) == 2,
-                "stale symbol find must not return false exit-0 absent"
-            );
-            assert!(
-                ans.index
-                    .coverage
-                    .reasons
-                    .contains(&CoverageReason::StaleSnapshot)
-            );
-            observed_degraded = true;
+            // The changed file itself was read, so the name is really gone
+            // and its new one is found already.
+            assert!(res.page.window().complete(), "{res:?}");
+            let q = find_query(SearchKind::Symbol, &new_name, budget(20, 65_536)?, None)?;
+            let res = present(live.root()?.find(&q, &DenyAllRecords)?.data)?;
+            assert_eq!(res.page.items().len(), 1, "{res:?}");
+            observed_stale = true;
             let _ = wait_generation_gt(live.root()?, gen_before, SETTLE_TIMEOUT)?;
             wait_find_path(live.root()?, &new_name, "src/sym.rs")?;
             break;
@@ -416,7 +413,7 @@ fn symbol_find_degrades_on_stale_edit_instead_of_false_absent() -> TestResult {
         summary = wait_current(live.root()?, SETTLE_TIMEOUT)?;
     }
     assert!(
-        observed_degraded,
+        observed_stale,
         "expected query to observe the pre-commit stale symbol window"
     );
 
@@ -565,5 +562,103 @@ fn failed_startup_preserves_unreadable_and_stop_shuts_down_cleanly() -> TestResu
     root_handle.stop(STOP_TIMEOUT)?;
     assert_eq!(root_handle.summary()?.state, IndexState::Closed);
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_symlinked_gitignore_fails_closed_and_marks_partial() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempDir::new("outside-ignore-closed")?;
+    outside.write("rules", "*.rs\n")?;
+    let repo = TempDir::new("symlink-gitignore-closed")?;
+    repo.write("src/keep.rs", "pub fn outside_sub_token() {}\n")?;
+    repo.write("sub/hidden.rs", "pub fn hidden_under_symlink_ignore() {}\n")?;
+    symlink(outside.join("rules"), repo.join("sub/.gitignore"))?;
+
+    let state = TempDir::new("symlink-gitignore-state")?;
+    let live = LiveRoot::start_in(repo, state)?;
+    let root = live.root()?;
+    let summary = wait_until(
+        SETTLE_TIMEOUT,
+        "partial state after symlink .gitignore",
+        || {
+            let s = root.summary()?;
+            Ok((!matches!(
+                s.state,
+                IndexState::Opening | IndexState::ColdIndexing { .. } | IndexState::Updating { .. }
+            ))
+            .then_some(s))
+        },
+    )?;
+    assert!(
+        matches!(summary.state, IndexState::Partial { .. }),
+        "expected Partial state, got {:?}",
+        summary.state
+    );
+    assert!(
+        summary
+            .coverage
+            .reasons
+            .contains(&CoverageReason::ReadFailure)
+    );
+
+    let q_hidden = find_query(
+        SearchKind::All,
+        "hidden_under_symlink_ignore",
+        budget(10, 65_536)?,
+        None,
+    )?;
+    assert_eq!(
+        code_hit_paths(&present(root.find(&q_hidden, &DenyAllRecords)?.data)?),
+        Vec::<String>::new()
+    );
+    let q_keep = find_query(
+        SearchKind::All,
+        "outside_sub_token",
+        budget(10, 65_536)?,
+        None,
+    )?;
+    assert_eq!(
+        code_hit_paths(&present(root.find(&q_keep, &DenyAllRecords)?.data)?),
+        vec!["src/keep.rs"]
+    );
+    Ok(())
+}
+
+#[test]
+fn scoped_find_on_private_env_refuses_without_opening_file() -> TestResult {
+    let repo = TempDir::new("scoped-env-no-open")?;
+    repo.write("src/lib.rs", "pub fn visible_fn() {}\n")?;
+    repo.write(".env", "SECRET_TOKEN=SHOULD_NEVER_OPEN\n")?;
+
+    let state = TempDir::new("scoped-env-state")?;
+    let live = LiveRoot::start_in(repo, state)?;
+    let root = live.root()?;
+    wait_current(root, SETTLE_TIMEOUT)?;
+
+    // Also test Unix FIFO at `.env` (opening a FIFO without O_NONBLOCK blocks,
+    // proving policy refusal happens strictly before any OS open).
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(live.repo.join(".env"))?;
+        let status = std::process::Command::new("mkfifo")
+            .arg(live.repo.join(".env"))
+            .status()?;
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    let mut query = find_query(SearchKind::All, "SECRET_TOKEN", budget(10, 65_536)?, None)?;
+    query
+        .scope
+        .paths
+        .push(se_types::code::RelativePath::new(".env")?);
+    let answer = root.find(&query, &DenyAllRecords)?;
+    assert!(
+        matches!(answer.data, Read::Unknown { ref what } if what.contains("private")),
+        "expected private refusal, got {:?}",
+        answer.data
+    );
     Ok(())
 }

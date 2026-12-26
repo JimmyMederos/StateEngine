@@ -2,19 +2,15 @@
 //! same extractor outlines both, so a symbol is the same one on either side
 //! exactly when its stable key is. When a changed line belongs to no symbol
 //! the answer is the whole file: narrowing must never hide what an edit reaches.
-use super::target::file_by_path;
+use super::outlines::Outlines;
 use crate::index::{
-    Result,
+    decode,
     extract::{
-        Grammar, Symbol, SymbolKind, covers::is_test_path, extract, flags, is_module_source, lex,
-        tokens::MAX_TOKEN_BYTES,
+        Extracted, Grammar, Symbol, SymbolKind, covers::is_test_path, flags, generic,
+        is_module_source, lex,
     },
-    store::Reader,
 };
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashSet},
-};
+use std::collections::{BTreeMap, HashSet};
 
 /// Symbols of one file an edit may touch and still be read one by one.
 pub const MAX_TOUCHED: usize = 12;
@@ -54,13 +50,13 @@ pub struct Touched {
 /// The symbols an edit touched, or `None` when it reaches past them: a line
 /// outside every symbol changed, or a text has no reliable outline. A test
 /// file is always whole: its helpers share names with those of other tests.
-pub fn touched(edit: &Edit<'_>) -> Option<Touched> {
+pub fn touched(edit: &Edit<'_>, outlines: &Outlines<'_>) -> Option<Touched> {
     if !is_module_source(edit.path) || is_test_path(edit.path) {
         return None;
     }
     let (base, current) = (
-        Side::read(edit.path, edit.base)?,
-        Side::read(edit.path, edit.current)?,
+        Side::read(edit.path, edit.base, outlines.base.get(edit.path)?)?,
+        Side::read(edit.path, edit.current, outlines.current.get(edit.path)?)?,
     );
     let by_key: BTreeMap<&[u8; 32], usize> = current.keys().collect();
     let base_keys: HashSet<&[u8; 32]> = base.keys().map(|(key, _)| key).collect();
@@ -115,22 +111,6 @@ pub fn touched(edit: &Edit<'_>) -> Option<Touched> {
     Some(found)
 }
 
-/// Whether an indexed file other than `path` holds `name` anywhere in its
-/// text. A name the index does not keep as one token counts as held.
-pub fn named_elsewhere(reader: &Reader, name: &str, path: &str) -> Result<bool> {
-    let whole = !name.is_empty() && name.len() <= MAX_TOKEN_BYTES;
-    if !whole || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Ok(true);
-    }
-    let snapshot = reader.snapshot()?;
-    let Some(token) = snapshot.token_id(&name.to_lowercase())? else {
-        return Ok(false);
-    };
-    let own = file_by_path(&snapshot, path)?.map(|file| file.id);
-    let holders = snapshot.read_postings(token)?;
-    Ok(holders.iter().any(|(file, _)| Some(*file) != own))
-}
-
 /// Every line of `runs` that a text of `count` lines has.
 fn lines(runs: &[(u32, u32)], count: usize) -> impl Iterator<Item = u32> + '_ {
     let last = u32::try_from(count).unwrap_or(u32::MAX);
@@ -159,25 +139,25 @@ enum Line {
 }
 
 /// One text, its outline, and what each of its lines is.
-struct Side {
-    symbols: Vec<Symbol>,
+struct Side<'a> {
+    symbols: &'a [Symbol],
     lines: Vec<Line>,
     /// The innermost symbol spanning each line.
     owners: Vec<Option<usize>>,
 }
 
-impl Side {
-    fn read(path: &str, bytes: &[u8]) -> Option<Self> {
+impl<'a> Side<'a> {
+    fn read(path: &str, bytes: &[u8], extracted: &'a Extracted) -> Option<Self> {
         let unreliable = flags::BINARY | flags::MINIFIED | flags::TRUNCATED | flags::EXTRACT_FAILED;
-        let extracted = extract(path, bytes, false);
         if extracted.flags & unreliable != 0 {
             return None;
         }
-        let text: Cow<'_, str> = String::from_utf8_lossy(bytes);
-        let lines = classify(Grammar::detect(path), &text);
+        let text = decode::text(bytes)?;
+        let lines = classify(Grammar::detect_in(path, &text), &text);
+        // A field or enum value changes the type it belongs to.
         let owners = owners(&extracted.symbols, lines.len());
         Some(Self {
-            symbols: extracted.symbols,
+            symbols: &extracted.symbols,
             lines,
             owners,
         })
@@ -187,6 +167,7 @@ impl Side {
         self.symbols
             .iter()
             .enumerate()
+            .filter(|(_, symbol)| !symbol.kind.is_member())
             .map(|(at, symbol)| (&symbol.key, at))
     }
 
@@ -278,6 +259,8 @@ fn names_code(kind: SymbolKind) -> bool {
         | SymbolKind::Const
         | SymbolKind::Variable
         | SymbolKind::Macro
+        | SymbolKind::Variant
+        | SymbolKind::Field
         | SymbolKind::Test => true,
         SymbolKind::Module
         | SymbolKind::Namespace
@@ -293,7 +276,9 @@ fn names_code(kind: SymbolKind) -> bool {
 /// The innermost symbol of each line: the shortest span, then the child, then
 /// the later one, as a `path:line` lookup picks it.
 fn owners(symbols: &[Symbol], count: usize) -> Vec<Option<usize>> {
-    let mut order: Vec<usize> = (0..symbols.len()).collect();
+    let mut order: Vec<usize> = (0..symbols.len())
+        .filter(|&at| !symbols[at].kind.is_member())
+        .collect();
     order.sort_by_key(|&at| {
         let symbol = &symbols[at];
         let child = symbol.parent.is_some();
@@ -321,8 +306,8 @@ fn classify(grammar: Grammar, text: &str) -> Vec<Line> {
     text.split('\n')
         .zip(code.split('\n').zip(bare.split('\n')))
         .map(|(raw, (code, bare))| {
+            let import = open > 0 || imports(grammar, raw, bare);
             let code = code.trim();
-            let import = open > 0 || imports(grammar, code);
             if import {
                 open = bare.bytes().fold(open, |open, byte| match byte {
                     b'(' | b'[' | b'{' => open + 1,
@@ -345,10 +330,12 @@ fn classify(grammar: Grammar, text: &str) -> Vec<Line> {
         .collect()
 }
 
-/// Whether a line starts an import that stays private to its file. A C
-/// `#include` and a Rust `pub use` reach the files that use this one.
-fn imports(grammar: Grammar, code: &str) -> bool {
-    let words: &[&str] = match grammar {
+/// Whether a line, as written and masked, starts an import that stays private
+/// to its file. A C `#include` and a Rust `pub use` reach the files that use
+/// this one.
+fn imports(grammar: Grammar, raw: &str, bare: &str) -> bool {
+    let words: &[&str] = match grammar.base() {
+        Grammar::Listed(spec) => return generic::imports::is_import(spec, raw, bare),
         Grammar::Rust => &["use "],
         Grammar::TypeScript | Grammar::JavaScript => &["import ", "import{"],
         Grammar::Python => &["import ", "from "],
@@ -356,14 +343,25 @@ fn imports(grammar: Grammar, code: &str) -> bool {
         Grammar::CSharp => &["using "],
         _ => &[],
     };
+    let code = bare.trim();
     words.iter().any(|word| code.starts_with(word))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::names::Texts;
 
     const BASE: &str = "use std::fmt;\n\npub const LIMIT: u32 = 1;\n\n/// Doubles.\npub fn a(x: u32) -> u32 {\n    x * 2\n}\n\npub fn b() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() {\n        assert_eq!(super::b(), 1);\n    }\n}\n";
+
+    fn read(edit: &Edit<'_>) -> Option<Touched> {
+        let texts = Texts {
+            path: edit.path,
+            base: Some(edit.base),
+            current: Some(edit.current),
+        };
+        touched(edit, &Outlines::read(&[texts]))
+    }
 
     fn names(current: &str, removed: &[(u32, u32)], added: &[(u32, u32)]) -> Option<Vec<String>> {
         let edit = Edit {
@@ -373,7 +371,7 @@ mod tests {
             removed,
             added,
         };
-        touched(&edit).map(|found| found.symbols.into_iter().map(|s| s.name).collect())
+        read(&edit).map(|found| found.symbols.into_iter().map(|s| s.name).collect())
     }
 
     #[test]
@@ -400,10 +398,27 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_in_a_table_language_is_read_past_blank_lines() {
+        let base = "require 'json'\n\ndef load(path)\n  path\nend\n\ndef keep\n  1\nend\n";
+        let current = base.replace("  path\n", "  path.strip\n");
+        let found = read(&Edit {
+            path: "lib/a.rb",
+            base: base.as_bytes(),
+            current: current.as_bytes(),
+            removed: &[(4, 4)],
+            added: &[(4, 4)],
+        });
+        let names: Vec<String> = found
+            .map(|found| found.symbols.into_iter().map(|s| s.name).collect())
+            .unwrap_or_default();
+        assert_eq!(names, ["load"]);
+    }
+
+    #[test]
     fn a_renamed_symbol_is_gone_and_a_changed_inline_test_is_a_test()
     -> std::result::Result<(), String> {
-        let read = |current: &str, line: u32| {
-            touched(&Edit {
+        let changed = |current: &str, line: u32| {
+            read(&Edit {
                 path: "src/x.rs",
                 base: BASE.as_bytes(),
                 current: current.as_bytes(),
@@ -412,12 +427,12 @@ mod tests {
             })
             .ok_or("the whole file".to_owned())
         };
-        let renamed = read(&BASE.replace("pub fn b()", "pub fn c()"), 10)?;
+        let renamed = changed(&BASE.replace("pub fn b()", "pub fn c()"), 10)?;
         assert_eq!(renamed.gone, ["b"]);
         assert_eq!(renamed.symbols.len(), 1);
         assert_eq!(renamed.symbols[0].name, "c");
         assert!(!renamed.symbols[0].test);
-        let test = read(&BASE.replace("b(), 1", "b(), 2"), 18)?;
+        let test = changed(&BASE.replace("b(), 1", "b(), 2"), 18)?;
         assert_eq!(test.symbols[0].name, "checks");
         assert!(test.symbols[0].test);
         Ok(())

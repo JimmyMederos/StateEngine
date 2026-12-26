@@ -1,7 +1,9 @@
 use se_core::ops::AnyOp;
 use se_mcp::{
     McpBackend, McpReply, dispatch,
-    prompt::{ManagedStartupHeader, StartupAssignmentScope, StartupAssignments, StartupCount},
+    prompt::{
+        ManagedStartupHeader, StartupAssignmentScope, StartupAssignments, StartupCount, StartupNote,
+    },
 };
 use se_types::{AgentId, ProjectId, Result, SeError, Secret};
 use serde_json::{Value, json};
@@ -56,6 +58,7 @@ fn managed_startup_header_sanitizes_seat_and_project_labels() -> Check {
             project_total: 0,
             complete: true,
         },
+        saved_note: StartupNote::None,
         chief: false,
     };
     let rendered = header.render();
@@ -104,9 +107,9 @@ async fn oversized_escaped_id_refusal_drops_id_to_null_within_limit() -> Check {
 
 #[tokio::test]
 async fn atlas_error_wire_budget_measures_terminal_escaped_bytes() -> Check {
-    let limit = 1024;
-    // Fits raw JSON <= 1024 bytes, but U+E0041 expands 3x under terminal escaping.
-    let tag_pad = "\u{e0041}".repeat(90);
+    let limit = 8192;
+    // Fits raw JSON <= 8192 bytes, but U+E0041 expands 3x under terminal escaping.
+    let tag_pad = "\u{e0041}".repeat(720);
     let mut backend = StaticBackend {
         limit: 65536,
         reply: Some(Err(SeError::invalid("atlas query", &tag_pad))),
@@ -118,7 +121,7 @@ async fn atlas_error_wire_budget_measures_terminal_escaped_bytes() -> Check {
             "id": 7,
             "method": "tools/call",
             "params": {
-                "name": "stateengine_atlas_find",
+                "name": "stateengine_atlas",
                 "arguments": {"query": "demo", "byte_budget": limit}
             }
         }),

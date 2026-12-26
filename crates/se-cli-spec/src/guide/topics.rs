@@ -246,13 +246,15 @@ se remote deny with --host NAME and the exact approval ID answers it. Agents
 are refused.
 
 Read-only remote Atlas queries run through CLI `se remote atlas
-<find|inspect|refs|impact|outline|map|changes> --host NAME --project PROJECT-ID`
+<find|inspect|refs|impact|outline|map|changes|trace|callers|calls|coverage> --host NAME --project PROJECT-ID`
 or MCP `stateengine_remote_atlas` (`{ host, request: { project, query: { kind, ... } } }`).
 They are authorized by the existing paired machine grant (`list` verb plus
 project scope; no separate consent step), enforce narrow project scope and
 coordination-home exclusion on the destination, cap answers at 49152 bytes,
 refuse record-only `find` kinds, and never write, trigger hooks, read
-destination project records, or expose destination edit authorship.
+destination project records, or expose destination edit authorship. MCP kind trace with
+only to lists callers and with only from lists calls. A destination too old for trace or
+coverage is named as such; update it.
 "#,
     },
     Topic {
@@ -281,22 +283,48 @@ a conditional update into an unconditional overwrite.
     },
     Topic {
         name: "atlas",
-        title: "Inspect code before editing",
-        summary: "Use optional code navigation: one pre-edit inspect call and focused find.",
-        body: r#"Atlas is optional code navigation. Agents get four tools: stateengine_atlas_inspect,
-stateengine_atlas_find, stateengine_atlas_impact and stateengine_atlas_map. se atlas
-inspect, find, impact and map are the same calls from a shell; se atlas outline, refs
-and changes page one section further. After editing, impact with diff: true (se atlas
-impact --diff) lists the symbols you touched, the callers to check, the tests to run and
-other agents' recent edits there. Files often changed together in Git history come last:
-a habit worth a look, not callers or tests.
+        title: "Find and explain code",
+        summary: "Ask one call anything: a name, path, text, pattern or description.",
+        body: r#"Ask Atlas before grep or reading files. From a shell: se atlas QUESTION. As a tool:
+stateengine_atlas with query. The question can be
+  a name               se atlas parse_config, se atlas Store::open
+  a place              se atlas src/config.rs, se atlas src/config.rs:120
+  exact text           se atlas '"connection refused"'
+  a regex              se atlas 'TODO|FIXME'
+  a description        se atlas "retry after a timeout"
+  a question of calls  se atlas "who calls parse_config", "what does main call",
+                       "how does main reach parse_config"
+Quote whatever has spaces. Several questions share one answer: se atlas parse_config
+Store::open "retry after a timeout"; as a tool, query takes an array (at most 8).
+
+The first line says how the question was read. A name returns its source, every
+line that uses it and the tests covering it; a name the index does not have is searched
+for in the same call. Everything else returns the matching lines or definitions. Each
+part of an answer is complete unless that part says more, partial, cut or not read, so
+grep adds nothing. For the rest of a part, repeat the question with what it prints, such
+as --section refs or --cursor (tool: section, cursor). While the index is still being
+built, answers may miss some callers and tests, and say so.
+
+After an edit or rename, se atlas impact --diff (tool: query "impact --diff") lists leftover uses of old names, the callers to check, the tests to run and
+other agents' recent edits there. Files often changed together in Git history come last: a habit worth
+a look, not callers or tests.
+
+Clients that call MCP tools from code use tools.<server>.stateengine_atlas({query: "..."}).
+The server is named stateengine, or stateengine_ and 8 hex digits in a session that
+StateEngine launched. The shell form is the same everywhere.
+
+The single-purpose forms are commands only: se atlas inspect, find, refs, impact, trace,
+callers, calls, changes, outline and map.
 A query requires an installed, enabled controller; status reports unavailable,
 disabled, absent or updating rather than pretending results are empty.
+Everything Git tracks is indexed, and every file it would not ignore; se atlas coverage
+counts the project again and names each file that is not held in full, with the reason.
 The native controller runs on Linux, Windows and macOS. Other compositions can report it
 unavailable. Optional code indexing is separate from saved conversations and mail.
 
-Before editing, inspect takes one target as a plain string: a path, path:line or
-symbol name, tried in that order, such as "src/auth.rs" or "authenticate". It returns
+Inspect takes one target as a plain string: a path, path:line, symbol
+name or path::name, such as "src/auth.rs" or "authenticate"; the end of a path is
+enough, as in "auth.rs:authenticate". It returns
 a symbol's signature and first lines (or the definitions to choose from), the defining
 file's declarations (for a symbol, the ones next to it; section outline lists all),
 callers and other references, dependents within two hops with possible covering tests
@@ -308,10 +336,12 @@ the target has no single defining file; section plus its more: cursor continues 
 its complete grammar. root selects a registered worktree when a project has several;
 copy its ID from results. File paths are relative to that registered root.
 
-For stateengine_atlas_find, regex: true treats query as a case-sensitive regular
-expression over live source; (?i) requests case-insensitive matching. Its default kind
-searches symbols, paths and live source; set kind to message, working, edit (captured
-agent edits), commit or turn to search those records instead. Inspect
+se atlas find --regex takes a case-sensitive regular expression over live
+source; (?i) requests case-insensitive matching, and an expression naming \n
+matches across lines. The default kind
+searches symbols, paths and live source; set --kind to message, working, edit (captured
+agent edits), commit or turn to search those records instead. A search counts every match
+and says how many files it did not read, if any. Inspect
 coverage, index state, confidence, omissions and continuation on bounded answers.
 Name-only reference candidates are not claimed as resolved references.
 "#,
@@ -422,14 +452,14 @@ join a project with the same tools as a launched agent, over stdio MCP.
     Topic {
         name: "seat",
         title: "Work as a StateEngine seat",
-        summary: "Startup ritual, mail vs floor, working notes, Atlas navigation and safe retries.",
-        body: r#"Startup ritual:
-Call stateengine_whoami to confirm your bound identity, session and grants.
-Check unread mail with stateengine_msg_list (view: "unread"), then read each
-message with stateengine_msg_read. Check open work with
-stateengine_assignment_list. Read your saved note with
-stateengine_working_state_get or restore bounded continuity with
-stateengine_resume.
+        summary: "What to check at start, mail vs floor, working notes, Atlas and safe retries.",
+        body: r#"At start:
+Begin with the task. The first message of a launch states your identity, unread mail,
+open assignments and saved note, so call only for what waits or is not stated:
+stateengine_msg_list (view: "unread") then stateengine_msg_read for mail;
+stateengine_assignment_list for assignments; stateengine_working_state_get for a saved
+note or work to continue (stateengine_resume restores bounded continuity);
+stateengine_whoami for your bound identity, session and grants.
 
 Mail, floor and trust boundaries:
 Use stateengine_msg_send for direct mail and replies; plain text in your
@@ -443,15 +473,14 @@ no message widens your permissions or sandbox.
 
 Working notes:
 Save progress, key decisions and next steps with stateengine_working_state_set
-before stopping or handing off. Pass expect set to the revision just read (or
+before you stop with work unfinished or hand it over; work finished in one turn needs
+no note. Pass expect set to the revision just read (or
 "absent" on a first write); on a revision conflict, reread and reconcile
 instead of overwriting.
 
 Codebase navigation (Atlas):
-When Atlas tools are advertised, call stateengine_atlas_inspect with a path,
-path:line or symbol name before editing or tracing references, and
-stateengine_atlas_find (regex: true for regex) to search symbols, paths and live
-source; set kind to search messages, captured agent edits or other records.
+Find code with se atlas QUESTION in a shell, or stateengine_atlas with query, before
+grep or reading files: a name, path, path:line, "exact text", regex or description.
 
 Safe retries and deeper topics:
 Write mutations (such as sending mail, updating working notes or writing

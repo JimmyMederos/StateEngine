@@ -318,7 +318,9 @@ fn resolve(
         MentionTarget::Symbol(symbol) => push(out, "symbol", symbol.0.to_vec(), "ExplicitImport"),
         MentionTarget::Identifier(name) => {
             let mut select = tx.prepare_cached(
-                "SELECT s.key FROM sym s JOIN vocab v ON v.id = s.name WHERE v.tok = ?1 LIMIT 2",
+                "SELECT s.key FROM sym s JOIN vocab v ON v.id = s.name WHERE v.tok = ?1
+                   AND COALESCE(s.kind, 0) NOT IN (21, 22) AND COALESCE(s.accuracy, 0) < 16
+                 LIMIT 2",
             )?;
             let keys: Vec<Vec<u8>> = select
                 .query_map([name.as_str().to_lowercase()], |row| row.get(0))?

@@ -1,0 +1,528 @@
+# Words that mean the same in code; see words.rs for how lines are read.
+
+= absent absence
+= access accessor accessible
+= accept acceptance
+= address addr
+= administrator admin
+= allocate alloc allocator
+= application app
+= argument arg
+= array arr
+= asynchronous async
+= attribute attr
+= authenticate authentication auth authn
+= authorize authorization auth authz
+= average avg mean
+= begin began begun
+= boolean bool
+= break broke broken
+= buffer buf
+= build built
+= bytes byte
+= calculate calculation calc
+= callback cb
+= certificate cert
+= character char
+= choose chose chosen choice
+= column col
+= command cmd
+= compare comparison cmp
+= component comp
+= configuration configure config conf cfg
+= connect connection conn
+= context ctx
+= continue continuation cont
+= control ctrl controller
+= copy copies
+= credential cred
+= current cur curr
+= database db
+= decide decision
+= decrypt decryption
+= define definition def
+= delete deletion del
+= describe description desc
+= destination dest dst
+= detect detection detector
+= development dev
+= device dev
+= dictionary dict
+= different difference diff
+= directory dir directories
+= document doc documentation
+= duration dur elapsed
+= element elem el
+= encrypt encryption
+= environment env
+= equal equality eq equals
+= error err errors
+= exceed excess exceeded
+= exclude exclusion exclusive
+= execute execution exec executor executable
+= exist existence
+= expand expansion
+= expire expiry expiration
+= expression expr
+= extension ext
+= file files
+= find found
+= format formatter formatting fmt
+= frequency freq
+= function func fn
+= generate generation gen
+= generation gen
+= hide hidden
+= hold held
+= identifier id ident identify
+= identity id ident identify
+= image img
+= include inclusion inclusive
+= index idx indices indexes
+= information info
+= initialize init initial initialization
+= insert insertion
+= inspect inspection
+= integer int
+= iterate iterator iter iteration
+= keep kept
+= language lang
+= leave left
+= length len
+= library lib
+= load loader
+= locale i18n l10n localization
+= lose lost loss
+= maximum max
+= message msg
+= middle mid
+= milliseconds ms millis milli
+= minimum min
+= minute min
+= modify modification mod
+= navigation nav navigate
+= normal normalize normalization
+= notify notification notifier
+= number num numeric
+= object obj
+= operation op operate
+= option opt optional
+= original orig origin
+= package pkg
+= parameter param
+= parent parental
+= password passwd pwd
+= permission permit perm permitted
+= persist persistence persistent
+= pointer ptr
+= position pos
+= previous prev
+= private priv
+= process proc
+= production prod
+= property prop
+= public pub
+= query qry
+= random rand
+= receive recv receiver received
+= recover recovery
+= reference ref
+= register registration registry reg
+= regular regex regexp
+= repository repo
+= request req
+= resolve resolution resolver
+= response resp respond
+= restore restoration
+= result res
+= retry retries
+= run ran runner
+= second sec secs
+= send sent sender
+= sequence seq
+= serialize serialization serde
+= settle settlement
+= sign signature signed signer
+= source src
+= specification spec specify
+= state stat
+= statistics stats statistic
+= string str
+= submit submission submitter
+= subscribe subscription subscriber sub
+= suggest suggestion
+= synchronize sync synchronous synchronization
+= table tbl
+= temporary temp tmp
+= terminal term tty
+= timestamp ts
+= token tok
+= transaction tx txn
+= translate translation
+= undo undone revert
+= unix posix
+= usage use used using
+= utility util
+= value val
+= variable var
+= verify verification verifier
+= version ver
+= warning warn
+= wide width
+= window win
+= write written writer wrote
+
+abort cancel interrupt
+accept admission admit receive
+account profile
+acquire grab obtain
+action operation
+activate arm
+add append attach insert push
+adjust scale tune
+agent assistant bot worker
+alert notice notification notify toast warn warning
+allow accept approval approve authorize consent enable grant permission permit
+amount price quantity total
+analyze examine inspect scan
+ancestor parent
+answer reply respond response
+argument parameter
+array slice vec vector
+ask prompt question
+assert ensure expect validate
+attempt retry try
+available present ready
+begin initial
+bind assign associate attach
+block chunk deny forbid prevent section segment wait
+border edge outline
+branch git ref
+brief short
+build compile construct make prepare
+bundle archive package
+cache cached memo memoize remember reuse
+calculate compute derive measure
+cap bound ceiling maximum
+cause reason why
+change alter edit modify mutate switch update
+changed dirty modified
+check assert confirm ensure poll validate verify
+child descendant nest nested sub
+choose pick prefer
+clean cleanup clear normalize prune sanitize tidy
+clear erase purge reset
+click press tap
+close disconnect dismiss end quit shut shutdown similar
+collapse fold
+collect accumulate
+color colour theme
+combine concat concatenate join merge
+command action cli
+compact compress condense shrink summarize
+compare diff
+complete done finalize
+component widget
+confirm ack acknowledge
+connect attach dial
+connection socket transport
+contain has include within
+container sandbox
+convert cast into map transform translate
+copy backup clone transfer
+correct fix
+cost dollar money price usd
+count amount length number quantity tally total
+crash panic
+create build construct generate make mint new
+credential key password
+currency cost dollar money price usd
+current active now present
+cut clip shorten slice trim truncate
+damaged broken corrupt
+date calendar day
+decode deserialize parse
+decrease decrement lower reduce
+delay debounce later sleep slow throttle wait
+delete clear discard drop erase evict forget prune purge remove unlink wipe
+deliver dispatch
+deny decline disallow forbid reject
+detach unlink
+detect discover identify recognize
+dialog popup prompt
+dictionary object
+disable deactivate off
+disconnect detach drop
+disk file filesystem storage
+display draw present print render screen show view
+divide chunk partition separate split
+drain consume flush
+duplicate clone copy dedup dedupe repeat repeated unique
+edit patch
+element item node
+emit dispatch fire
+empty blank clear none zero
+enable activate turn
+encode serialize
+endpoint address
+entry element item row
+error exception fail failure fault problem
+escape encode quote
+estimate approximate guess
+event notification signal
+evict drop
+exceed above over overflow
+execute invoke launch run spawn
+exist has present
+exit leave quit shutdown status
+expand extend open unfold
+expire deadline evict retire timeout
+expired old
+extract parse pick pull
+fail failure
+fallback default otherwise
+fetch download load pull retrieve
+field attribute column property
+file document
+fill populate
+filter exclude
+find detect discover locate lookup query resolve search
+finish complete done end settle
+first front head leading top
+flag boolean mark option switch
+folder directory project
+follow trace track
+format encode print stringify
+forward pass proxy redirect relay
+fraction percent
+free dispose
+function callback handler method procedure tool
+gather aggregate collect
+get fetch load lookup obtain read receive retrieve
+group batch bucket cluster
+guard avoid lock prevent protect
+handler callback listener
+hash checksum digest fingerprint
+header heading
+hide conceal mask redact sanitize scrub withhold
+history journal log past
+human operator owner person
+identical equal
+ignore exclude omit
+image avatar icon photo picture
+import ingest
+incomplete partial unfinished
+increase advance bump grow increment raise
+increment advance bump
+infer derive guess
+inform tell
+initialize boot
+input enter stdin
+install deploy
+interval duration period
+invalid bad damaged illegal malformed wrong
+invoke call run
+iterate enumerate loop
+join concat merge
+keep filter hold preserve
+kill signal
+kind category class type
+label description name tag
+last end final latest newest recent tail
+later defer
+launch run
+leak expose
+lifetime duration expiry ttl
+limit bound budget cap ceiling maximum quota restrict threshold truncate
+link bind connect connection href relationship symlink url
+list all array enumerate items
+load import retrieve
+local loopback
+lock mutex
+log trace
+login signin
+logout signout
+lowercase case uppercase
+mac darwin macos
+manual explicit
+map dictionary transform translate
+mark highlight
+match compare equal recognize same
+member participant
+menu dropdown
+message event mail notification packet text
+missing absent lost none unavailable
+modal dialog overlay popup
+modify edit update
+monitor observe
+move relocate rename shift transfer
+narrow filter restrict
+nearest closest near
+nest inner nested
+network http remote socket
+newest latest
+nonblocking async
+normalize canonical canonicalize
+notify inform signal wake
+older prior
+only single sole
+operating os platform system
+order priority rank sequence sort
+original initial source
+output stdout
+owner holder
+packet frame
+paginate cursor offset page
+panel drawer pane sidebar
+path directory file location route
+pending draft outstanding queued unfinished waiting
+percentage fraction percent
+permission access right writable
+place location
+position cursor index layout location offset place
+preceding before prior
+prefix leading
+prepare initialize plan
+prevent avoid
+previous earlier former last old older preceding prior
+problem issue
+process handle
+publish broadcast emit post
+pull download
+push enqueue
+put insert upload
+queue backlog enqueue inbox
+quota budget
+raise throw
+range interval span window
+rank priority sort
+ratio fraction percent percentage
+read decode fetch load parse retrieve
+recent latest newest
+reclaim free recover
+record dictionary entry log row track
+refresh reload renew update
+refuse decline deny forbid refusal reject
+relationship edge relation
+release drop free unlock
+remaining left remainder rest
+remote ssh
+remove discard drop pop prune retire revoke strip
+render draw format paint show
+repair correct fix heal recover
+repeat again loop retry
+replace exchange overwrite substitute swap switch
+request ask call query
+resize fit scale
+resolve determine lookup
+restore recover reload repair reset resume revert
+result outcome output response
+resume continue recover
+retain filter hold keep preserve
+return give
+reverse flip invert
+revert rollback
+review approve
+revoke invalidate
+root base
+route endpoint page
+row line
+rule policy
+running active alive live
+safe guarded
+same equal identical
+sanitize escape redact strip
+save persist remember
+schedule cron plan timer
+screen page
+scroll viewport
+search lookup query scan
+secret credential key password private token
+section part segment
+select choose menu pick switch
+send deliver dispatch emit post push submit transfer upload
+separate distinct
+server backend daemon host remote service
+session chat conversation login thread
+set assign mark put update
+setting config option preference
+setup configure init initialize install prepare
+share common export reuse shared
+shell bash command terminal
+shorten abbreviate
+shrink reduce
+similar fuzzy near nearest
+size bytes layout length measure width
+skip avoid ignore omit pass
+snapshot backup capture copy state
+spawn fork launch
+speed rate
+split partition separate
+stale expired old older outdated
+standard default
+start begin boot first initialize launch leading open prefix run spawn trigger
+status phase state
+stop abort cancel end halt kill prevent shutdown terminate
+store database persist put remember save
+stream channel pipe sse
+style css theme
+submit post
+subscribe listen observe
+succeed ok success
+suffix end
+suggest hint propose recommend typo
+summary brief description digest overview report
+support capability feature
+suspend pause sleep
+swap exchange switch
+sync flush reconcile
+take acquire consume extract grab pop
+task job thread work
+teardown cleanup destroy dispose
+temporary scratch
+terminate end kill shutdown
+text body content string
+threshold cutoff
+time clock date instant timestamp
+timeout deadline
+title header heading label name
+toggle flip switch
+token credential key word
+top head root
+total sum
+trailing end suffix tail
+trap catch handle
+tree hierarchy nested
+trigger fire
+trim prune shorten strip
+truncate clip shorten
+type enter
+typo fuzzy misspelled
+undo revert rollback
+unique dedupe distinct
+unknown unrecognized unverified
+unsafe dangerous
+unsaved dirty draft
+unused dead orphan
+url address endpoint href route uri
+user account human manual member owner person
+valid ok
+vendor provider
+verify confirm prove validate
+version generation revision
+view component page screen show
+visible show shown
+wait await poll sleep
+wake nudge
+walk enumerate scan traverse visit
+watch listen monitor observe subscribe
+web browser html http
+whitespace blank indent space
+width columns measure
+wipe erase
+withhold redact
+workspace folder project repository worktree
+wrap enclose surround
+write persist print put save store writable
+wrong incorrect
+zero none

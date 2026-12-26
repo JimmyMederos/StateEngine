@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc};
 
 /// The Owner's other machine, without the SSH hop between them.
+#[derive(Clone)]
 pub struct LoopbackPeer {
     pub security: Arc<Security>,
     /// False leaves out what the host named in its Upgrade reply, as a host that

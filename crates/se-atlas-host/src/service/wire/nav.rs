@@ -3,8 +3,8 @@
 //! marked stale or left out, and an answer read while changes are pending
 //! is never complete: the index may not list what the edit added.
 use super::{
-    Examined, PageFacts, answer, checked, cursor, envelope, file_id, page, pointer, records, size,
-    unknown,
+    Examined, PageFacts, answer, building, checked, cursor, envelope, file_id, page, pointer,
+    records, size, unknown,
 };
 use crate::service::{
     dirty::Change,
@@ -87,6 +87,7 @@ pub(crate) fn unresolved<T, U>(
                 format!("; did you mean: {}", suggestions.join(", "))
             };
             if matches!(asked, AtlasTarget::Auto(_)) && index.negative_complete() {
+                let hint = se_types::terminal::line(&hint);
                 return Err(SeError::invalid(
                     "Atlas target",
                     &format!("an indexed path, path:line, path::name or exact symbol name{hint}"),
@@ -94,7 +95,9 @@ pub(crate) fn unresolved<T, U>(
             }
             Ok(Err(unknown(
                 index,
-                &format!("target not indexed; search by name or path and inspect coverage{hint}"),
+                &format!(
+                    "not in the index, which may still be missing files; `se atlas NAME` searches them as well{hint}"
+                ),
             )))
         }
     }
@@ -102,9 +105,7 @@ pub(crate) fn unresolved<T, U>(
 
 /// The refusal for a path Atlas never reads.
 pub(crate) fn refused(path: &str) -> String {
-    format!(
-        "{path} is a private file Atlas never reads or indexes; open it directly if you need it"
-    )
+    format!("{path} is private; Atlas never opens it")
 }
 
 /// How a listed file stands against the dirty paths: `None` when it was
@@ -139,6 +140,7 @@ pub(crate) fn refs(
         cursor: start,
         cursor_lines: start_lines,
         kinds: query.kinds.clone(),
+        proven_only: !query.include_name_only,
         deadline: query.budget.work,
     };
     let found = shared.with_reader(|reader| {
@@ -157,6 +159,8 @@ pub(crate) fn refs(
         || refs.traversal_truncated
         || refs.files_read_failed > 0
         || refs.files_partly_read > 0
+        || refs.unfollowed.is_some()
+        || refs.open > 0
         || pending;
     let mut index = index.clone();
     note_refs_coverage(&mut index, &refs, pending);
@@ -193,6 +197,7 @@ pub(crate) fn refs(
                 enclosing_name: line.enclosing.as_ref().map(|e| e.name.clone()),
                 resolved_target: resolved,
                 accuracy,
+                in_test: line.in_test,
                 definition: definition(group.definition.as_deref())?,
             });
             let cost = size(&hit) + 1;
@@ -256,13 +261,16 @@ fn position(next: &AtlasCursor) -> Result<(usize, usize)> {
     }
 }
 
-pub(crate) fn impact(
-    shared: &Shared,
-    index: &IndexSummary,
-    dirty: &Dirty,
-    query: &ImpactQuery,
-    checker: &dyn RecordCheck,
-) -> Result<Answer<Read<Impact>>> {
+/// What the walk behind one impact answer found, with the index and the
+/// pending changes as they stood when it began.
+pub(crate) struct ImpactWalk {
+    index: IndexSummary,
+    dirty: Dirty,
+    found: Found<se_atlas::query::impact::Impact>,
+}
+
+pub(crate) fn walk_impact(shared: &Shared, query: &ImpactQuery) -> Result<ImpactWalk> {
+    let (index, dirty) = shared.snapshot()?;
     let request = ImpactRequest {
         target: target(&query.target)?,
         depth: u32::from(query.depth),
@@ -274,12 +282,30 @@ pub(crate) fn impact(
         se_atlas::query::impact::impact_with_source(reader, source.as_deref(), &request)
             .map_err(|e| index_error(&e))
     })?;
-    let found = match unresolved(index, found, &query.target)? {
+    Ok(ImpactWalk {
+        index,
+        dirty,
+        found,
+    })
+}
+
+pub(crate) fn impact(
+    shared: &Shared,
+    walk: ImpactWalk,
+    query: &ImpactQuery,
+    checker: &dyn RecordCheck,
+) -> Result<Answer<Read<Impact>>> {
+    let ImpactWalk {
+        mut index,
+        dirty,
+        found,
+    } = walk;
+    let found = match unresolved(&index, found, &query.target)? {
         Ok(found) => found,
         Err(answer) => return Ok(answer),
     };
     let (dependents, tests, dropped) =
-        collect_impact_nodes(&found, dirty, query.include_name_only)?;
+        collect_impact_nodes(&found, &dirty, query.include_name_only)?;
     // Every visibility is a candidate; only core's check makes a hit.
     let mut targets: Vec<(&str, Vec<u8>)> = found
         .files
@@ -293,7 +319,9 @@ pub(crate) fn impact(
         || found.tests.more_is_floor
         || found.deadline_reached
         || found.incomplete.any()
+        || found.unfollowed.is_some()
         || linked.limited
+        || building(&index)
         || pending;
     let mut value = Impact {
         dependents,
@@ -304,11 +332,12 @@ pub(crate) fn impact(
         next: None,
         complete: false,
     };
-    let mut index = index.clone();
     note_impact_coverage(&mut index, &found, pending, dropped);
     fit_impact(&index, &mut value, query.budget.max_bytes as usize);
-    value.complete =
-        value.omitted_frontier == 0 && value.frontier_count_complete && !found.definitions_capped;
+    value.complete = value.omitted_frontier == 0
+        && value.frontier_count_complete
+        && !found.definitions_capped
+        && index.negative_complete();
     checked(answer(&index, Read::Present { value }), query.budget)
 }
 
@@ -460,12 +489,18 @@ fn note_impact_coverage(
     if found.incomplete.limit_reached {
         index.note(CoverageReason::ResultLimit);
     }
+    if found.unfollowed.is_some() {
+        index.note(CoverageReason::UnresolvedImport);
+    }
     if pending || dropped > 0 {
         index.note(CoverageReason::StaleSnapshot);
     }
 }
 
 fn note_refs_coverage(index: &mut IndexSummary, refs: &se_atlas::query::refs::Refs, pending: bool) {
+    index.coverage.type_read.clone_from(&refs.type_read);
+    index.coverage.untied_lines = Some(refs.loose as u64).filter(|lines| *lines > 0);
+    index.coverage.said_lines = refs.said;
     if refs.deadline_reached {
         index.note(CoverageReason::TimeLimit);
     }
@@ -477,6 +512,9 @@ fn note_refs_coverage(index: &mut IndexSummary, refs: &se_atlas::query::refs::Re
     }
     if refs.files_partly_read > 0 {
         index.note(CoverageReason::SourceBytesLimit);
+    }
+    if refs.unfollowed.is_some() {
+        index.note(CoverageReason::UnresolvedImport);
     }
     if pending {
         index.note(CoverageReason::StaleSnapshot);

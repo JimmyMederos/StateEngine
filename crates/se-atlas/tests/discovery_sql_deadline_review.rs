@@ -3,6 +3,7 @@
 use se_atlas::index::{
     custody::{GuardedRead, IndexSourceRoot},
     extract::{SymbolKind, extract, imports::Resolver},
+    rules::Why,
     store::{BuildOptions, PathOutcome, Reader, Store, StoreIdentity},
     walk::{self, WalkOptions},
 };
@@ -106,7 +107,7 @@ fn windows_device_names_are_never_indexed_on_any_platform() -> TestResult {
             "src/ok.rs"
         ]
     );
-    assert_eq!(discovery.unnameable as usize, reserved.len());
+    assert_eq!(discovery.count(Why::Unnameable) as usize, reserved.len());
     for path in reserved {
         assert!(
             matches!(root.read_guarded_file(path)?, GuardedRead::Refused),
@@ -143,7 +144,7 @@ fn a_subtree_past_the_depth_bound_is_skipped_not_fatal() -> TestResult {
         discovery.files,
         ["a/shallow.rs", "b/kept.rs", "m/kept.rs", "z/kept.rs"]
     );
-    assert_eq!(discovery.refused_dirs, 1);
+    assert_eq!(discovery.count(Why::TooDeep), 1);
     assert!(!discovery.complete);
     Ok(())
 }

@@ -8,27 +8,43 @@
 //! 1. [`RefAccuracy::ImportedFile`]: the defining files, files whose
 //!    resolved imports name a defining file (`imp_target`) and that hold the
 //!    name token, and module-source files in a defining file's directory
-//!    that hold it. A same-directory prose or data file is name-only.
+//!    that hold it, where a language shares names that way. A same-directory
+//!    prose or data file is name-only.
 //! 2. [`RefAccuracy::NameOnly`]: every other file holding the name token.
 //!
 //! A file whose imports or own declaration bind the name to a definition
 //! outside the target is no candidate, and when the target names several
 //! defining files each group says which one it reaches.
 //!
+//! Uses of functions and methods are not looked for this way: the call trace
+//! says what each line means ([`super::trace`]), so a method is not credited
+//! with calls of another type's. What it cannot settle is name-only.
+//!
 //! Each page reads at most [`MAX_SCAN_FILES`] files or [`MAX_SCAN_BYTES`]
 //! through [`IndexSourceRoot`] custody and keeps only lines where the name
 //! stands as a whole identifier. Declaration lines are not references.
+#[cfg(test)]
+mod tests;
+mod traced;
+
 use super::{
     Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of,
-    homonyms::bound_elsewhere,
-    importers, match_qualifiers, matched_symbol_entries, name_postings, page_limit,
+    homonyms::{bound_elsewhere, named_elsewhere},
+    importers_with_chains, imports_by_name, match_qualifiers, matched_symbol_entries,
+    name_postings, page_limit,
+    profile::{declaring_lines, owner_holders, scan_profile},
     symbol_importers_with_chains,
-    target::{file_symbols, resolve_in, symbol_scope, tightest_enclosing},
+    target::{file_symbols, resolve_in, tightest_enclosing},
+    trace,
 };
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{SymbolKind, is_module_source, is_prose_or_data},
+    extract::{
+        Grammar, SymbolKind,
+        declared::{file_module_segments, norm_segment},
+        is_module_source, is_prose_or_data, same_family,
+    },
     store::{ReadSnapshot, Reader},
 };
 use crate::search::{
@@ -50,10 +66,11 @@ pub const MAX_SCAN_BYTES: u64 = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefAccuracy {
-    /// The file defines the target, imports a defining file, or is module
-    /// source in a defining file's directory; it holds the name.
+    /// The file defines the target, imports the name from a defining file, or
+    /// is of its package; it holds the name. For a function, scope, import or
+    /// the receiver's type settles each line.
     ImportedFile,
-    /// The file only holds the name.
+    /// The file only holds the name, or nothing settles whose it is.
     NameOnly,
 }
 
@@ -69,6 +86,8 @@ pub struct RefsRequest {
     pub cursor_lines: usize,
     /// Optional reference kinds to keep; empty keeps all kinds.
     pub kinds: Vec<ReferenceKind>,
+    /// Leave out what is [`RefAccuracy::NameOnly`].
+    pub proven_only: bool,
     pub deadline: Duration,
 }
 
@@ -80,6 +99,7 @@ impl RefsRequest {
             cursor: None,
             cursor_lines: 0,
             kinds: Vec::new(),
+            proven_only: false,
             deadline: DEFAULT_DEADLINE,
         }
     }
@@ -96,6 +116,8 @@ pub struct RefLine {
     pub line: u32,
     pub text: String,
     pub kind: ReferenceKind,
+    /// Whether it is test code, where that is known.
+    pub in_test: Option<bool>,
     pub enclosing: Option<EnclosingSymbol>,
 }
 
@@ -138,8 +160,21 @@ pub struct Refs {
     /// Reference lines of the `next_cursor` file this page already listed.
     pub next_lines: usize,
     pub deadline_reached: bool,
+    /// How many lines on all pages may use it, with nothing that settles it.
+    pub loose: usize,
+    /// How many lines say the name in all, and whether there may be more; set
+    /// when some do that neither declare it nor are certain to use it.
+    pub said: Option<(u64, bool)>,
+    /// How many of those may use it: they are no comment, import it from
+    /// nowhere known and are not certain to mean something else.
+    pub open: usize,
+    /// The type of the method asked about, once every file naming it was read.
+    pub type_read: Option<(String, u64)>,
     /// A re-export traversal hit the hop or barrel cap before exhausting every importer.
     pub traversal_truncated: bool,
+    /// The defining file whose users cannot be followed, when nothing proven
+    /// was found: unknown, not none.
+    pub unfollowed: Option<String>,
 }
 
 impl Refs {
@@ -207,6 +242,11 @@ fn refs_with_hook(
         Ok(target) => target,
         Err(answer) => return Ok(answer),
     };
+    if trace::followed(target.symbols()) {
+        return Ok(Answer::Found(traced::traced(
+            &snapshot, root, &target, request,
+        )?));
+    }
     let cand = candidates(&snapshot, &target, &budget)?;
     let (name, candidates, walk_stop) = (cand.name, cand.candidates, cand.walk_stop);
     let (profile, expected_qualifiers) = scan_profile(&snapshot, &target)?;
@@ -223,11 +263,7 @@ fn refs_with_hook(
         traversal_truncated: walk_stop.truncated,
         ..Refs::default()
     };
-    let declarations: HashSet<(i64, u32)> = out
-        .definitions
-        .iter()
-        .map(|symbol| (symbol.file.id, symbol.line))
-        .collect();
+    let declarations = declaring_lines(&snapshot, &target)?;
     let ctx = ScanContext {
         root,
         default_name: &name,
@@ -240,15 +276,20 @@ fn refs_with_hook(
     let limit = page_limit(request.limit, DEFAULT_LIMIT, MAX_LIMIT);
     let (mut kept, mut files, mut bytes) = (0usize, 0usize, 0u64);
     let mut group_files: Vec<i64> = Vec::new();
-    let start = request.cursor.unwrap_or(0).min(candidates.len());
-    for (at, candidate) in candidates.iter().enumerate().skip(start) {
-        if kept >= limit || files >= MAX_SCAN_FILES || bytes >= MAX_SCAN_BYTES {
-            out.next_cursor = Some(at);
-            out.next_lines = if at == start { request.cursor_lines } else { 0 };
+    let most = match request.proven_only {
+        true => out.imported_candidates,
+        false => candidates.len(),
+    };
+    let (start, past) = (request.cursor.unwrap_or(0), candidates.len());
+    let nearest = ctx.is_symbol && request.cursor.is_none();
+    for (at, candidate) in candidates.iter().enumerate().take(most).skip(start) {
+        // With nothing certain, every line that says the name is listed.
+        if nearest && candidate.accuracy == RefAccuracy::NameOnly && out.groups.is_empty() {
             break;
         }
-        if budget.expired() {
-            out.deadline_reached = true;
+        let late = budget.expired();
+        if late || files >= MAX_SCAN_FILES || bytes >= MAX_SCAN_BYTES {
+            out.deadline_reached |= late;
             out.next_cursor = Some(at);
             out.next_lines = if at == start { request.cursor_lines } else { 0 };
             break;
@@ -269,6 +310,10 @@ fn refs_with_hook(
             out.next_cursor = Some(at);
             out.next_lines = first + room;
         }
+        // Only a file that has such a line starts a page.
+        if room == 0 {
+            break;
+        }
         kept += lines.len();
         group_files.push(candidate.file);
         out.groups.push(RefGroup {
@@ -285,7 +330,16 @@ fn refs_with_hook(
     }
     attach_enclosing(&snapshot, &group_files, &mut out.groups)?;
     out.name = name;
+    // Who imports a file is known; what else says its name matters without any.
+    let settled = target.symbols().is_empty() && out.groups.iter().any(proven);
+    if !settled && request.cursor.is_none_or(|at| at >= past) {
+        out = traced::said(&snapshot, root, &target, out, request, past, &budget)?;
+    }
     Ok(Answer::Found(out))
+}
+
+fn proven(group: &RefGroup) -> bool {
+    group.accuracy == RefAccuracy::ImportedFile
 }
 
 struct ScanContext<'a> {
@@ -369,6 +423,7 @@ fn scan_candidate(
                     line,
                     text,
                     kind,
+                    in_test: None,
                     enclosing: None,
                 });
             }
@@ -400,43 +455,6 @@ fn attach_enclosing(
         }
     }
     Ok(())
-}
-
-pub(crate) fn scan_profile(
-    snapshot: &ReadSnapshot<'_>,
-    target: &TargetOf,
-) -> Result<(TargetProfile, HashSet<String>)> {
-    use SymbolKind as S;
-    let TargetOf::Symbols { symbols, .. } = target else {
-        return Ok((TargetProfile::File, HashSet::new()));
-    };
-    let (mut quals, mut has_parent) = (HashSet::new(), false);
-    for sym in symbols {
-        let (parent, scopes) = symbol_scope(snapshot, sym)?;
-        has_parent |= parent;
-        quals.extend(scopes);
-    }
-    if !has_parent && symbols.iter().any(|s| s.file.path == "src/lib.rs") {
-        // With no manifest indexed, any qualifier may be the crate's name.
-        let named: bool = snapshot.connection().query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE path='Cargo.toml')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !named {
-            quals.clear();
-        }
-    }
-    let ks: Vec<S> = symbols.iter().filter_map(|s| s.kind).collect();
-    let all = |f: fn(&S) -> bool| !ks.is_empty() && ks.iter().all(f);
-    let profile = if all(|k| matches!(k, S::Function | S::Method | S::Macro)) {
-        TargetProfile::Callable(!has_parent && all(|k| *k == S::Function))
-    } else if all(|k| matches!(k, S::Struct | S::Enum | S::Interface | S::Class | S::Type)) {
-        TargetProfile::Type
-    } else {
-        TargetProfile::Value
-    };
-    Ok((profile, quals))
 }
 
 fn tally(read: &FileRead, out: &mut Refs, bytes: &mut u64) {
@@ -471,11 +489,11 @@ fn candidates(
     if let Some(symbol) = target.symbols().first() {
         return symbol_candidates(snapshot, target, symbol, &defining, budget);
     }
-    let (imps, walk_stop) = importers(
-        snapshot,
-        defining[0].id,
-        super::WalkBounds::new(Some(budget)),
-    )?;
+    let bounds = super::WalkBounds::new(Some(budget));
+    let (mut imps, walk_stop) = importers_with_chains(snapshot, defining[0].id, bounds)?;
+    // A page may not hold them all: who imports it, before who takes it on.
+    imps.sort_by_key(|(_, chain)| chain.len());
+    let imps = imps.into_iter().map(|(file, _)| file);
     let out = paths(snapshot, imps)?
         .into_iter()
         .map(|(path, file)| {
@@ -536,24 +554,36 @@ fn symbol_import_sites<'a>(
             super::WalkBounds::new(Some(budget)),
         )?;
         out.walk_stop.merge(stop);
-        for (importer, match_chains) in sym_imps {
+        for (&importer, match_chains) in &sym_imps {
             if budget.expired() {
                 out.walk_stop.deadline_reached = true;
                 break;
             }
             let entries =
-                matched_symbol_entries(snapshot, &mut postings_cache, importer, &match_chains)?;
+                matched_symbol_entries(snapshot, &mut postings_cache, importer, match_chains)?;
             if entries.is_empty() {
                 out.rejected.insert(importer);
                 continue;
             }
+            let gives = |from| from == file.id || sym_imps.contains_key(&from);
+            let other = named_elsewhere(snapshot, importer, &symbol.name, gives)?;
             out.files.push(importer);
             out.origins.entry(importer).or_default().insert(&file.path);
             let names = out.names.entry(importer).or_default();
             let quals = out.quals.entry(importer).or_default();
             for (sym_match, chain) in entries {
-                names.insert(sym_match.encoded_scan());
-                quals.extend(match_qualifiers(snapshot, [sym_match], chain)?);
+                let reached = match_qualifiers(snapshot, [sym_match], chain)?;
+                let scan = sym_match.encoded_scan();
+                if other && scan == symbol.name {
+                    // The bare name is another; behind a path to this it is not.
+                    let own = file_module_segments(&file.path);
+                    let own = own.into_iter().map(norm_segment);
+                    let modules = own.chain(reached.iter().cloned());
+                    names.extend(modules.map(|module| format!(":{module}:{scan}")));
+                } else {
+                    names.insert(scan);
+                }
+                quals.extend(reached);
             }
         }
         if out.walk_stop.deadline_reached {
@@ -603,22 +633,26 @@ fn symbol_candidates(
             candidate
         })
         .collect();
-    let (siblings, others): (Vec<_>, Vec<_>) = rest
-        .into_iter()
-        .partition(|(path, _)| dirs.contains(dir_of(path)) && is_module_source(path));
+    let (siblings, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(path, _)| {
+        dirs.contains(dir_of(path))
+            && is_module_source(path)
+            && defining.iter().any(|file| same_family(&file.path, path))
+    });
     out.extend(siblings.into_iter().map(|(path, file)| {
-        Candidate::new(
-            file,
-            path,
-            RefAccuracy::ImportedFile,
-            vec![symbol.name.clone()],
-            HashSet::new(),
-        )
+        let accuracy = if imports_by_name(&path) {
+            RefAccuracy::NameOnly
+        } else {
+            RefAccuracy::ImportedFile
+        };
+        let names = vec![symbol.name.clone()];
+        Candidate::new(file, path, accuracy, names, HashSet::new())
     }));
     let code_target = defining.iter().all(|file| is_module_source(&file.path));
+    let (holders, others) = split_by_owner(snapshot, target, others)?;
     out.extend(
-        others
+        holders
             .into_iter()
+            .chain(others)
             .filter(|(path, _)| !code_target || !is_prose_or_data(path))
             .map(|(path, file)| {
                 Candidate::new(
@@ -635,6 +669,43 @@ fn symbol_candidates(
         candidates: out,
         walk_stop,
     })
+}
+
+type Paths = Vec<(String, i64)>;
+
+/// Files that also name the type a member belongs to, then the rest. In a
+/// language where no enum value is used without its enum there is no rest for
+/// one; any other target is left as it is.
+fn split_by_owner(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+    files: Paths,
+) -> Result<(Paths, Paths)> {
+    let Some(holding) = owner_holders(snapshot, target)? else {
+        return Ok((files, Vec::new()));
+    };
+    let (holders, mut rest): (Paths, Paths) = files
+        .into_iter()
+        .partition(|(_, file)| holding.contains(file));
+    let alone = |symbol: &SymbolRef| {
+        symbol.kind == Some(SymbolKind::Field) || !names_enum(&symbol.file.path)
+    };
+    if !target.symbols().iter().any(alone) {
+        rest.clear();
+    }
+    Ok((holders, rest))
+}
+
+/// Whether code of the language of `path` spells an enum with its values.
+fn names_enum(path: &str) -> bool {
+    matches!(
+        Grammar::detect(path).base(),
+        Grammar::Rust
+            | Grammar::TypeScript
+            | Grammar::JavaScript
+            | Grammar::Python
+            | Grammar::CSharp
+    )
 }
 
 /// `(path, id)` of each file, in the order given.
@@ -654,9 +725,11 @@ fn paths(
 /// The name a file is imported by: its stem, or its directory's name for a
 /// module index file. A Rust crate root (`<crate>/src/lib.rs`) is named by
 /// its crate, written with `_` for `-`.
-fn import_name(path: &str) -> String {
+pub(crate) fn import_name(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let stem = name.split('.').next().unwrap_or(name);
+    // `.eslintrc.js` has a name too.
+    let stem = name.trim_start_matches('.').split('.').next();
+    let stem = stem.unwrap_or(name);
     if matches!(stem, "mod" | "lib" | "index" | "__init__" | "main") {
         let mut dir = dir_of(path);
         let rust = name.ends_with(".rs");
@@ -673,101 +746,4 @@ fn import_name(path: &str) -> String {
         }
     }
     stem.to_owned()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::query::fixture::{Repo, TestResult};
-
-    #[test]
-    fn importers_are_read_before_name_only_files_under_the_scan_cap() -> TestResult {
-        let noise: Vec<(String, String)> = (0..MAX_SCAN_FILES + 5)
-            .map(|n| {
-                let text = format!("run();\nexport const n{n} = 1;\n");
-                (format!("a/noise{n:02}.js"), text)
-            })
-            .collect();
-        let mut files: Vec<(&str, &str)> = noise
-            .iter()
-            .map(|(path, text)| (path.as_str(), text.as_str()))
-            .collect();
-        files.push(("lib/def.js", "export function run() {}\n"));
-        files.push((
-            "z/user.js",
-            "import { run } from '../lib/def.js';\nrun();\n",
-        ));
-        let repo = Repo::build(&files)?;
-        let request = RefsRequest::new(Target::Symbol("run".into()));
-        let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
-            return Err("run must resolve".into());
-        };
-        assert_eq!(found.candidates, MAX_SCAN_FILES + 7);
-        assert_eq!(
-            found.imported_candidates, 2,
-            "the defining file and its importer"
-        );
-        let user = found.groups.iter().find(|group| group.path == "z/user.js");
-        let user = user.ok_or("the importer must be read on the first page")?;
-        assert_eq!(user.accuracy, RefAccuracy::ImportedFile);
-        let lines: Vec<u32> = user.lines.iter().map(|line| line.line).collect();
-        assert_eq!(lines, [1, 2]);
-        assert_eq!(
-            found.groups[0].path, "z/user.js",
-            "the declaration is not a reference"
-        );
-        assert!(
-            found.groups[1..]
-                .iter()
-                .all(|group| group.accuracy == RefAccuracy::NameOnly)
-        );
-        assert_eq!(found.files_read, MAX_SCAN_FILES);
-        assert_eq!(found.next_cursor, Some(MAX_SCAN_FILES));
-        Ok(())
-    }
-
-    #[test]
-    fn enclosing_symbols_read_from_the_same_snapshot_as_candidates() -> TestResult {
-        let mut repo = Repo::build(&[
-            ("src/def.rs", "pub fn target() {}\n"),
-            (
-                "src/caller.rs",
-                "use crate::def::target;\nfn original_enclosing() {\n    target();\n}\n",
-            ),
-        ])?;
-        let reader = repo.reader()?;
-        let scan_root = IndexSourceRoot::open(repo.root.physical_root())?;
-        let request = RefsRequest::new(Target::Symbol("target".into()));
-        let mut edit_error: Option<String> = None;
-        let Answer::Found(found) = refs_with_hook(&reader, &scan_root, &request, || {
-            if let Err(err) = repo.edit(
-                "src/caller.rs",
-                "use crate::def::target;\nfn mutated_generation_enclosing() {\n    target();\n}\n",
-            ) {
-                edit_error = Some(err.to_string());
-            }
-        })?
-        else {
-            return Err("target must resolve".into());
-        };
-        if let Some(err) = edit_error {
-            return Err(err.into());
-        }
-        let caller = found
-            .groups
-            .iter()
-            .find(|g| g.path == "src/caller.rs")
-            .ok_or("src/caller.rs missing")?;
-        let call = caller
-            .lines
-            .iter()
-            .find(|l| l.line == 3)
-            .ok_or("call line 3 missing")?;
-        assert_eq!(
-            call.enclosing.as_ref().map(|e| e.name.as_str()),
-            Some("original_enclosing"),
-            "enclosing symbol must come from the same snapshot as candidate lookup"
-        );
-        Ok(())
-    }
 }

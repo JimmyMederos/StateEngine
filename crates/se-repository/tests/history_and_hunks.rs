@@ -220,6 +220,13 @@ fn both_readers_report_the_same_changed_lines() -> Check {
             assert!(found.paths.iter().any(|path| path == whole), "{found:?}");
             assert!(!found.hunks.contains_key(whole), "{whole} has no lines");
         }
+        // What a deleted file held is still known, and what is new is named.
+        let deleted: Vec<_> = found.deleted.iter().collect();
+        assert_eq!(
+            deleted,
+            [(&"gone.rs".to_owned(), &base.as_bytes().to_vec())]
+        );
+        assert!(found.added.iter().eq(["new.rs"]), "{found:?}");
     }
     assert_eq!(library.hunks, command_line.hunks);
     Ok(())
@@ -238,5 +245,41 @@ fn changed_lines_are_relative_to_a_root_below_the_top() -> Check {
     repo.git(&["config", "core.sparseCheckout", "true"])?;
     let found = read(&repo.0.join("sub"))?.ok_or("the diff read timed out")?;
     assert_eq!(hunks(&found, "a.rs")?.base, b"one\n");
+    Ok(())
+}
+
+#[test]
+fn an_index_equal_to_the_base_is_not_mistaken_for_a_staged_one() -> Check {
+    let repo = Repo::new("staged")?;
+    repo.commit(
+        &["kept.txt", "edited.txt", "gone.txt", "staged.txt"],
+        "one\n",
+    )?;
+    repo.commit(&["edited.txt"], "one\ntwo\n")?;
+    let changed = |base: &str| -> Result<ChangedPaths, Box<dyn Error>> {
+        Ok(changed_paths(&repo.0, base, 64, soon())?.ok_or("the diff ran out of time")?)
+    };
+    assert_eq!(changed("HEAD")?.paths, Vec::<String>::new());
+    // Against another revision the same index does differ.
+    assert_eq!(changed("HEAD~1")?.paths, ["edited.txt"]);
+    // The index is still the base's tree; only the working tree differs.
+    repo.write("edited.txt", "one\n2\n")?;
+    fs::remove_file(repo.0.join("gone.txt"))?;
+    repo.write("new.txt", "new\n")?;
+    let unstaged = changed("HEAD")?;
+    assert_eq!(unstaged.paths, ["edited.txt", "gone.txt", "new.txt"]);
+    assert_eq!(
+        unstaged.deleted.get("gone.txt").map(Vec::as_slice),
+        Some(&b"one\n"[..])
+    );
+    assert_eq!(unstaged.added.iter().collect::<Vec<_>>(), ["new.txt"]);
+    assert_eq!(hunks(&unstaged, "edited.txt")?.base, b"one\ntwo\n");
+    // Staging it all changes the index, and nothing in the answer.
+    repo.git(&["add", "-A"])?;
+    assert_eq!(changed("HEAD")?, unstaged);
+    // One more staged change is seen as well.
+    repo.write("staged.txt", "staged\n")?;
+    repo.git(&["add", "staged.txt"])?;
+    assert!(changed("HEAD")?.paths.contains(&"staged.txt".to_owned()));
     Ok(())
 }

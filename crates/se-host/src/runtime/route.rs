@@ -447,14 +447,23 @@ impl AdmittedExchange {
             .flat_map(|completed| &completed.capture_commits)
             .map(|commit| commit.event_id.clone())
             .collect();
+        let supports_atlas_ask = connection
+            .connection
+            .client_supports(crate::CAPABILITY_ATLAS_ASK);
         let result = match output {
             Ok(mut completed) => {
+                if !supports_atlas_ask {
+                    crate::ipc::downgrade_legacy_atlas_output(&mut completed.output);
+                }
                 completed.host_phases.admission = self.admission;
                 completed.host_phases.admitted_to_encode_us =
                     Some(timings::micros(self.admitted_at.elapsed()));
                 encode_executed(completed).map(|o| IpcResult::Output(Box::new(o)))
             }
-            Err(error) => envelope(&error).map(IpcResult::Error),
+            Err(error) => {
+                let error = crate::ipc::downgrade_legacy_atlas_error(error, supports_atlas_ask);
+                envelope(&error).map(IpcResult::Error)
+            }
         };
         let response_error = |error: SeError| {
             let error = committed
@@ -648,7 +657,13 @@ fn route(
             selections: wire.cli_selections,
             presence: wire.presence,
         },
-        |phase, admitted| {
+        |phase, mut admitted| {
+            // A guest's folder chose its project; it says the checkout too.
+            if let PresentedAuthority::GuestBootstrap(folder) =
+                connection.connection.connection_authority()
+            {
+                admitted.selections.get_or_insert_default().folder = Some(folder.clone());
+            }
             prepare_route(planner, phase, admitted, hook, Some(admitted_at), deadline)
         },
     )?;
@@ -668,15 +683,9 @@ fn prepare_route(
     {
         input.deadline = Some(admitted_at + se_core::ops::atlas_hook::HOOK_HOST_BUDGET);
     }
-    let needs_external_reconcile = matches!(
-        admitted.input.as_op(),
-        Some(se_core::ops::AnyOp::ProjectStatus(_) | se_core::ops::AnyOp::AgentShow(_))
-    ) && super::start::now_unix_micros()
-        .ok()
-        .is_some_and(|now_us| planner.has_reconcilable_external(now_us));
     // Long polls, host-composed operations and pinned-source capture retain
     // their specialized fresh checks. None may carry this finite pin across awaits.
-    let deferred = needs_external_reconcile
+    let deferred = planner.defers(&admitted)
         || hook.is_some()
         || crate::harness_setup::live::needs_reload(&admitted.input, &admitted.admission)
         || admitted.selections.as_ref().is_some_and(|s| s.mail_follow)

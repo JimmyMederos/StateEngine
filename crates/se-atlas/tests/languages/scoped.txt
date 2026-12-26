@@ -1,0 +1,230 @@
+@@ plugin/align.vim
+let s:col_width = 8
+function! s:AlignText(col)
+  return a:col + s:col_width
+endfunction
+function! <SID>JumpBack() abort
+  call s:AlignText(1)
+endfunction
+nnoremap <leader>j :call <SID>JumpBack()<CR>
+function! g:PadLine()
+  return 2
+endfunction
+call PadLine()
+@@ has
+1 variable col_width
+2 function AlignText
+5 function JumpBack
+9 function PadLine
+@@ calls AlignText 6
+@@ calls JumpBack 8
+@@ calls PadLine 12
+@@ full s:AlignText = 2
+@@ full s:JumpBack = 5
+@@ full <SID>JumpBack = 5
+@@ full g:PadLine = 9
+@@ full s:col_width = 1
+@@ full g:AlignText =
+@@ plugin/other.vim
+function! AlignText(col)
+endfunction
+call AlignText(3)
+@@ has
+1 function AlignText
+@@ calls AlignText 3
+@@ tk/dock.tcl
+proc ::dock::panel::ShowPanel {w} {
+    raise $w
+}
+::dock::panel::ShowPanel .main
+@@ has
+1 function ShowPanel
+@@ calls ShowPanel 4
+@@ full ::dock::panel::ShowPanel = 1
+@@ full dock::panel::ShowPanel = 1
+@@ ops/Lamp.ps1
+function script:Set-LampState($on) { $script:LampCount = 1 }
+Set-LampState $true
+script:Set-LampState $false
+@@ has
+1 function Set-LampState
+@@ calls Set-LampState 2 3
+@@ full script:Set-LampState = 1
+@@ bin/count.awk
+function tally::add_row(n) { return n + 1 }
+{ total = tally::add_row(total) }
+@@ has
+1 function add_row
+@@ calls add_row
+@@ full tally::add_row = 1
+@@ lib/log.sh
+log::warn_user() {
+  echo "$1" >&2
+}
+log::warn_user "careful"
+@@ has
+1 function warn_user
+@@ calls warn_user 4
+@@ full log::warn_user = 1
+@@ R/shape.R
+"kit::edge_len" <- function(x) x
+plot.edges <- function(x) edge_len(x)
+@@ has
+1 function edge_len
+2 function plot.edges
+@@ calls edge_len 2
+@@ full kit::edge_len = 1
+@@ full plot.edges = 2
+@@ src/till.lisp
+(defpackage :till (:use :cl))
+(defun till::ring-up (sum) (* sum 2))
+(defvar *till-open* nil)
+(till::ring-up 3)
+@@ has
+1 module till
+2 function ring-up
+3 variable *till-open*
+@@ calls ring-up 4
+@@ full till::ring-up = 2
+@@ full till-open = 3
+@@ src/engine/boot.clj
+(ns engine.boot)
+(defmethod ig/init-pump :engine/pump [_ opts] (start-pump opts))
+(ig/init-pump :engine/pump {})
+@@ has
+1 module boot
+1 namespace engine
+2 function init-pump
+@@ calls init-pump 3
+@@ full ig/init-pump = 2
+@@ src/bird.fnl
+(local Bird {})
+(fn Bird.fly-off [height] (print height))
+(fn Bird:land-on [branch] (Bird.fly-off 0))
+@@ has
+2 function fly-off
+3 function land-on
+@@ calls fly-off 3
+@@ full Bird.fly-off = 2
+@@ full Bird:land-on = 3
+@@ src/rank.scm
+(define (rank:best-of xs) (car xs))
+(rank:best-of '(1 2))
+@@ has
+1 function rank:best-of
+@@ calls rank:best-of 2
+@@ full rank:best-of = 1
+@@ src/rules.pro
+:- module(rules, [allowed/1]).
+hooks:on_enter(X) :- allowed(X).
+allowed(cat).
+@@ has
+1 module rules
+2 function on_enter
+3 function allowed
+@@ calls allowed 2
+@@ full hooks:on_enter = 2
+@@ src/zcl_cart.abap
+CLASS /shop/cl_cart IMPLEMENTATION.
+  METHOD zif_basket~drop_item.
+  ENDMETHOD.
+  METHOD empty.
+    me->zif_basket~drop_item( ).
+  ENDMETHOD.
+ENDCLASS.
+@@ has
+@@ calls drop_item
+@@ full zif_basket~drop_item =
+@@ full /shop/cl_cart =
+@@ units/Box.pas
+unit Box;
+implementation
+function TBox<T>.CountItems: Integer;
+begin
+  Result := 1;
+end;
+end.
+@@ has
+1 module Box
+3 function CountItems
+@@ full TBox.CountItems =
+@@ cmake/Toolkit.cmake
+add_library(kit_core STATIC kit.c)
+add_library(Kit::Core ALIAS kit_core)
+function(kit::add_plugin name)
+endfunction()
+kit::add_plugin(demo)
+@@ has
+1 target kit_core
+2 target Core
+3 function add_plugin
+@@ calls add_plugin 5
+@@ full Kit::Core = 2
+@@ full kit::add_plugin = 3
+@@ rtl/driver.sv
+class Driver;
+  extern task drive_bus(int n);
+endclass
+task automatic Driver::drive_bus(int n);
+endtask
+@@ has
+1 class Driver
+2 method drive_bus
+4 function drive_bus
+@@ full Driver::drive_bus = 2 4
+@@ ir/box.ll
+%struct.BoxNode = type { i32 }
+@@ has
+@@ full struct.BoxNode =
+@@ boot/rom.ld
+SECTIONS {
+  .boot_code : { *(.boot_code) }
+}
+@@ has
+@@ full .boot_code =
+@@ full boot_code =
+@@ infra/web.tf
+variable "zone_name" {
+}
+resource "aws_instance" "web_box" {
+  zone = var.zone_name
+}
+@@ has
+1 variable zone_name
+3 struct web_box
+@@ full var.zone_name = 1
+@@ full aws_instance.web_box = 3
+@@ manifests/cache.pp
+define acme::cache_dir($path) {
+}
+@@ has
+1 function cache_dir
+@@ full acme::cache_dir = 1
+@@ web/theme.css
+:root { --brand-tint: red; }
+.card { color: var(--brand-tint); }
+@@ has
+1 variable --brand-tint
+2 class card
+@@ full --brand-tint = 1
+@@ full brand-tint = 1
+@@ lib/Acme/Post.pm
+package Acme::Post;
+sub Acme::Post::send_letter { 1 }
+Acme::Post::send_letter();
+@@ has
+1 module Post
+1 namespace Acme
+2 function send_letter
+@@ calls send_letter 3
+@@ full Acme::Post::send_letter = 2
+@@ lua/dial.lua
+local M = {}
+function M:turn_dial(n) end
+M:turn_dial(3)
+@@ has
+1 variable M
+2 function turn_dial
+@@ calls turn_dial 3
+@@ full M:turn_dial = 2
+@@ full M.turn_dial = 2

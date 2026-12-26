@@ -7,6 +7,7 @@ use se_types::{Result, SeError, Secret};
 use serde_json::{Value, json};
 use std::{future::Future, sync::Arc};
 mod arguments;
+mod ask;
 mod atlas;
 pub mod client;
 mod mark_budget;
@@ -354,10 +355,9 @@ fn initialize(
             se_types::terminal::line(&error.to_string())
         ))
     });
-    let prompt = crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity);
     let prompt = match unbound_note {
-        Some(note) => format!("{note}\n\n{prompt}"),
-        None => prompt,
+        Some(note) => crate::prompt::unbound_prompt(note, atlas_enabled),
+        None => crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity),
     };
     json!({
         "protocolVersion": version,
@@ -670,6 +670,9 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+/// Said under a search that found nothing, where it may still be.
+const UNSEARCHED: &str = "[ignored files and other folders were not searched]\n";
+
 /// Compact Atlas text for one surface; `None` for a non-Atlas output.
 pub fn compact(
     output: &se_core::ops::AnyOutput,
@@ -677,31 +680,85 @@ pub fn compact(
     explain: bool,
     surface: se_atlas::render::Surface,
 ) -> se_atlas::errors::AtlasResult<Option<String>> {
+    compact_checked(output, max_bytes, explain, surface).map(|opt| opt.map(|(text, _)| text))
+}
+
+/// Render compact Atlas text and report whether byte-budget truncation occurred.
+pub fn compact_checked(
+    output: &se_core::ops::AnyOutput,
+    max_bytes: usize,
+    explain: bool,
+    surface: se_atlas::render::Surface,
+) -> se_atlas::errors::AtlasResult<Option<(String, bool)>> {
+    let write = || {
+        let about = output.elsewhere().map(se_atlas::render::escape);
+        let first = about.map_or_else(String::new, |about| format!("[{about}]\n"));
+        let room = max_bytes.saturating_sub(first.len());
+        let Some((mut text, truncated)) = compact_text(output, room, explain, surface)? else {
+            return Ok(None);
+        };
+        let nothing =
+            |line: &str| line.starts_with("no matches") || line.starts_with("closest matches");
+        if first.is_empty() && text.lines().any(nothing) && text.len() + UNSEARCHED.len() <= room {
+            text.push_str(UNSEARCHED);
+        }
+        Ok(Some((first + &text, truncated)))
+    };
+    se_atlas::contained::contained("this question", write, |_| ())
+}
+
+fn compact_text(
+    output: &se_core::ops::AnyOutput,
+    max_bytes: usize,
+    explain: bool,
+    surface: se_atlas::render::Surface,
+) -> se_atlas::errors::AtlasResult<Option<(String, bool)>> {
     use se_atlas::render;
     use se_core::ops::AnyOutput;
-    let text = match output {
-        AnyOutput::AtlasFind(value) => {
-            render::search(&value.value.answer, max_bytes, explain, surface)?
-        }
-        AnyOutput::AtlasInspect(value) => inspect(&value.value, max_bytes, surface)?,
-        AnyOutput::AtlasRefs(value) => render::refs(&value.value.answer, max_bytes, surface)?,
+    let (text, truncated) = match output {
+        AnyOutput::AtlasAsk(value) => ask::text_checked(&value.value, max_bytes, explain, surface)?,
+        AnyOutput::AtlasFind(value) => (
+            render::search(&value.value.answer, max_bytes, explain, surface)?,
+            false,
+        ),
+        AnyOutput::AtlasInspect(value) => (inspect(&value.value, max_bytes, surface)?, false),
+        AnyOutput::AtlasRefs(value) => (
+            render::refs(&value.value.answer, max_bytes, surface)?,
+            false,
+        ),
         AnyOutput::AtlasImpact(value) => {
             let found = &value.value;
             let beside = render::Beside {
                 diff: found.diff.as_ref(),
                 co_changed: found.co_changed.as_ref(),
             };
-            render::impact_report(&found.answer, beside, max_bytes, surface)?
+            (
+                render::impact_report(&found.answer, beside, max_bytes, surface)?,
+                false,
+            )
         }
-        AnyOutput::AtlasChanges(value) => render::changes(&value.value.answer, max_bytes, surface)?,
-        AnyOutput::AtlasOutline(value) => render::outline(&value.value.answer, max_bytes, surface)?,
-        AnyOutput::AtlasMap(value) => render::map(&value.value.answer, max_bytes)?,
+        AnyOutput::AtlasChanges(value) => (
+            render::changes(&value.value.answer, max_bytes, surface)?,
+            false,
+        ),
+        AnyOutput::AtlasOutline(value) => (
+            render::outline(&value.value.answer, max_bytes, surface)?,
+            false,
+        ),
+        AnyOutput::AtlasTrace(value) => {
+            render::trace_checked(&value.value.answer, max_bytes, surface)?
+        }
+        AnyOutput::AtlasMap(value) => (render::map(&value.value.answer, max_bytes)?, false),
+        AnyOutput::AtlasCoverage(value) => {
+            (render::coverage(&value.value.answer, max_bytes)?, false)
+        }
         AnyOutput::RemoteAtlas(value) => {
             let local = se_core::ops::remote::remote_atlas_local_output(&value.value);
-            let Some(rendered) = compact(&local, max_bytes, explain, surface)? else {
+            let Some((rendered, truncated)) = compact_text(&local, max_bytes, explain, surface)?
+            else {
                 return Ok(None);
             };
-            se_types::terminal::text(&rendered).into_owned()
+            (se_types::terminal::text(&rendered).into_owned(), truncated)
         }
         _ => return Ok(None),
     };
@@ -715,7 +772,7 @@ pub fn compact(
             }),
         ));
     }
-    Ok(Some(text))
+    Ok(Some((text, truncated)))
 }
 
 /// The definition block takes its room first; the sections share the rest.
@@ -740,6 +797,5 @@ fn inspect(
         impact: value.impact.as_ref(),
         changes: value.changes.as_ref(),
     };
-    let shares = AtlasInspect::shares(max_bytes.saturating_sub(head.len()));
-    se_atlas::render::inspect(&head, &sections, max_bytes, shares, surface)
+    se_atlas::render::inspect(&head, &sections, max_bytes, surface)
 }

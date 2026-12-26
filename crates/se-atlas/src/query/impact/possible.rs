@@ -8,14 +8,16 @@
 use super::{Impact, Postings};
 use crate::index::{
     Result,
-    custody::IndexSourceRoot,
+    custody::{FULL_READ_LIMIT, IndexSourceRoot},
     extract::{flags, is_module_source, is_prose_or_data},
     store::ReadSnapshot,
 };
 use crate::query::{
     TargetOf,
     homonyms::bound_elsewhere,
-    refs::{decode_scan_names, scan_profile},
+    profile::{owner_holders, scan_profile},
+    refs::decode_scan_names,
+    threads::{FILE_READERS, in_order},
 };
 use crate::search::{
     Budget, FileRead,
@@ -27,6 +29,8 @@ use std::collections::HashSet;
 const MAX_FILES: usize = 600;
 /// Bytes read from them.
 const MAX_BYTES: u64 = 16 << 20;
+/// Files read on one thread before another is worth starting.
+const FILES_PER_THREAD: usize = 8;
 
 pub(super) struct PossibleQuery<'a> {
     pub(super) snapshot: &'a ReadSnapshot<'a>,
@@ -69,33 +73,31 @@ pub(super) fn possible_users(query: &PossibleQuery<'_>, out: &mut Impact) -> Res
         expected_qualifiers: &qualifiers,
         kinds: &[],
     };
-    let mut bytes = 0u64;
-    for (read, candidate) in candidates.into_iter().enumerate() {
-        let late = query.budget.expired();
-        if late || read >= MAX_FILES || bytes >= MAX_BYTES {
-            out.deadline_reached |= late;
-            out.incomplete.limit_reached |= !late;
-            out.callers.more_is_floor = true;
-            out.tests.more_is_floor = true;
-            break;
+    let within = within_limits(&candidates);
+    if within.len() < candidates.len() {
+        out.incomplete.limit_reached = true;
+        out.callers.more_is_floor = true;
+        out.tests.more_is_floor = true;
+    }
+    // Whether each file names it, or `None` past the deadline.
+    let read = in_order(within, FILE_READERS, FILES_PER_THREAD, |candidate| {
+        if query.budget.expired() {
+            return None;
         }
         let mut names_it = false;
-        let state = scan_ref_file(
-            root,
-            &candidate.path,
-            candidate.id,
-            true,
-            &spec,
-            |_, _, _| {
-                names_it = true;
-            },
-        );
+        let (path, id) = (&candidate.path, candidate.id);
+        let state = scan_ref_file(root, path, id, true, &spec, |_, _, _| names_it = true);
+        Some((state, names_it))
+    });
+    for (candidate, read) in within.iter().zip(read) {
+        let Some((state, names_it)) = read.unwrap_or(Some((FileRead::Failed, false))) else {
+            out.deadline_reached = true;
+            out.callers.more_is_floor = true;
+            out.tests.more_is_floor = true;
+            continue;
+        };
         match state {
-            FileRead::Done {
-                bytes: size,
-                partial,
-            } => {
-                bytes += size;
+            FileRead::Done { partial, .. } => {
                 if partial && !names_it {
                     out.incomplete.partial_source = true;
                     out.callers.more_is_floor = true;
@@ -125,7 +127,20 @@ pub(super) fn possible_users(query: &PossibleQuery<'_>, out: &mut Impact) -> Res
 struct Candidate {
     path: String,
     id: i64,
+    /// Bytes a read of it takes, as indexed.
+    bytes: u64,
     is_test: bool,
+}
+
+/// The candidates one answer reads: the first ones, up to both limits.
+fn within_limits(candidates: &[Candidate]) -> &[Candidate] {
+    let mut bytes = 0u64;
+    let most = candidates.iter().take(MAX_FILES).take_while(|candidate| {
+        let room = bytes < MAX_BYTES;
+        bytes = bytes.saturating_add(candidate.bytes);
+        room
+    });
+    candidates.get(..most.count()).unwrap_or(candidates)
 }
 
 /// Files holding the name that nothing has placed yet, by path. Prose and data
@@ -133,22 +148,33 @@ struct Candidate {
 fn candidates(
     query: &PossibleQuery<'_>,
     elsewhere: &HashSet<i64>,
-    out: &Impact,
+    out: &mut Impact,
 ) -> Result<Vec<Candidate>> {
     let code_target = out.files.iter().any(|file| is_module_source(&file.path));
+    // `x.id` alone says too little of whose `id` it is: only a file that also
+    // names the type may use its member.
+    let holders = owner_holders(query.snapshot, query.target)?;
     let mut select = query
         .snapshot
         .connection()
-        .prepare_cached("SELECT path, flags FROM files WHERE id=?1")?;
+        .prepare_cached("SELECT path, flags, size FROM files WHERE id=?1")?;
     let mut list = Vec::new();
     for &id in &query.postings.direct {
         if query.placed.contains(&id) || elsewhere.contains(&id) {
             continue;
         }
-        let (path, bits) = select.query_row([id], |row| {
+        if holders
+            .as_ref()
+            .is_some_and(|holders| !holders.contains(&id))
+        {
+            out.callers.more_is_floor = true;
+            continue;
+        }
+        let (path, bits, size) = select.query_row([id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<u32>>(1)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(2)?.unwrap_or(0),
             ))
         })?;
         if code_target && is_prose_or_data(&path) {
@@ -157,6 +183,7 @@ fn candidates(
         list.push(Candidate {
             path,
             id,
+            bytes: u64::try_from(size).unwrap_or(0).min(FULL_READ_LIMIT),
             is_test: bits & flags::TEST != 0,
         });
     }

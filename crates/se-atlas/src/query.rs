@@ -11,22 +11,34 @@
 //! [`IndexSourceRoot`]: crate::index::custody::IndexSourceRoot
 #![forbid(unsafe_code)]
 
+pub mod blocks;
 pub mod changes;
 pub mod cochange;
+pub mod coverage;
 mod covering;
+mod ending;
 mod go_pkg;
 mod homonyms;
 pub mod hooks;
 pub mod impact;
 mod impact_history;
 mod intra;
+pub mod leftovers;
+pub(crate) mod made;
 pub mod map;
+pub mod names;
 pub mod outline;
+pub mod outlines;
+mod pick;
+mod profile;
 mod reexports;
 pub mod refs;
 pub mod target;
+pub mod threads;
 pub mod touched;
+pub mod trace;
 
+pub use ending::{paths_ending, paths_inside};
 pub use intra::{SAME_FILE_CALLERS, SameFileCallers, same_file_callers};
 pub(crate) use reexports::{
     WalkBounds, WalkStop, importers, importers_with_chains, match_qualifiers, matched_scan_names,
@@ -36,12 +48,36 @@ pub use target::{FileRef, Resolved, SymbolRef, Target, resolve};
 
 use crate::index::{
     Result,
+    extract::{Grammar, SymbolKind, imports_unknown},
     store::{ReadSnapshot, Reader},
 };
+use se_types::code;
 use std::{
     collections::{HashMap, HashSet},
     time::Instant,
 };
+
+/// The kind of a declaration as answers name it.
+pub fn wire_kind(kind: SymbolKind) -> code::SymbolKind {
+    match kind {
+        SymbolKind::Module | SymbolKind::Section | SymbolKind::Table | SymbolKind::Stage => {
+            code::SymbolKind::Module
+        }
+        SymbolKind::Function | SymbolKind::Target | SymbolKind::Test => code::SymbolKind::Function,
+        SymbolKind::Method => code::SymbolKind::Method,
+        SymbolKind::Struct => code::SymbolKind::Struct,
+        SymbolKind::Enum => code::SymbolKind::Enum,
+        SymbolKind::Interface => code::SymbolKind::Interface,
+        SymbolKind::Impl | SymbolKind::Namespace => code::SymbolKind::Namespace,
+        SymbolKind::Class => code::SymbolKind::Class,
+        SymbolKind::Type => code::SymbolKind::TypeAlias,
+        SymbolKind::Const => code::SymbolKind::Constant,
+        SymbolKind::Variable => code::SymbolKind::Variable,
+        SymbolKind::Macro => code::SymbolKind::Macro,
+        SymbolKind::Variant => code::SymbolKind::EnumVariant,
+        SymbolKind::Key | SymbolKind::Item | SymbolKind::Field => code::SymbolKind::Field,
+    }
+}
 
 /// A query's answer about its target. `Refused` (the private-file policy)
 /// and `NotFound` (nothing indexed answers to the name) are distinct facts,
@@ -200,9 +236,25 @@ pub(crate) fn name_postings(
         .collect())
 }
 
+/// The first of `files` that others may use in a way the index cannot see.
+pub(crate) fn unfollowed<'a>(files: impl IntoIterator<Item = &'a FileRef>) -> Option<String> {
+    let mut files = files.into_iter();
+    let file = files.find(|file| imports_unknown(&file.path))?;
+    Some(file.path.clone())
+}
+
 /// The directory part of a root-relative path, empty at the root.
 pub(crate) fn dir_of(path: &str) -> &str {
     path.rfind('/').map_or("", |at| &path[..at])
+}
+
+/// Whether a file of this language has only the names it declares or imports,
+/// so standing beside another file gives it none.
+fn imports_by_name(path: &str) -> bool {
+    matches!(
+        Grammar::detect(path).base(),
+        Grammar::Rust | Grammar::TypeScript | Grammar::JavaScript | Grammar::Python
+    )
 }
 
 /// A throwaway repository and store for this module's unit tests.

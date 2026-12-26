@@ -6,11 +6,14 @@ use crate::index::{
     extract::{
         SymbolKind,
         declared::{norm_segment, parse_qualified, qualifiers_match},
-        display_name,
+        generic::spelling,
     },
     store::ReadSnapshot,
 };
-use crate::query::target::ancestor_names;
+use crate::query::{
+    made::{Judge, settled},
+    target::ancestor_names,
+};
 use crate::search::{
     Hit, HitField, HitSource, MatchKind, Scope,
     confirm::Covers,
@@ -28,18 +31,19 @@ use std::{
 /// Symbol rows read per matched token.
 const SYMBOLS_PER_TOKEN: i64 = 512;
 const SCOPED_SYMBOLS_PER_TOKEN: i64 = 8_192;
-const BY_NAME: &str =
-    "SELECT file, line, kind, sig FROM sym WHERE name=?1 ORDER BY file, line LIMIT ?2";
+/// Fields and enum values come last, so they never use up the row cap.
+const BY_NAME: &str = "SELECT file, line, kind, sig, accuracy FROM sym WHERE name=?1
+ ORDER BY kind IN (21, 22), file, line LIMIT ?2";
 /// Definitions named `?1` whose parent matches `?2` (exact or trailing `::` / `.`
 /// segment), or top-level definitions whose path matches module name `?3` (empty
 /// when non-ASCII so Rust's Unicode check decides).
-const BY_NAME_IN_CONTEXT: &str = "SELECT s.file, s.line, s.kind, s.sig, s.parent, f.path
+const BY_NAME_IN_CONTEXT: &str = "SELECT s.file, s.line, s.kind, s.sig, s.accuracy, s.parent, f.path
  FROM sym s JOIN files f ON f.id = s.file LEFT JOIN sym p ON p.id = s.parent LEFT JOIN vocab v ON v.id = p.name
  WHERE s.name=?1 AND (v.tok = ?2
    OR (length(v.tok) >= length(?2) + 2 AND substr(v.tok, -length(?2) - 2) = '::' || ?2)
    OR (length(v.tok) >= length(?2) + 1 AND substr(v.tok, -length(?2) - 1) = '.' || ?2)
    OR (s.parent IS NULL AND (?3 = '' OR instr(lower(replace(f.path, '-', '_')), ?3) > 0)))
- ORDER BY s.file, s.line LIMIT ?4";
+ ORDER BY s.kind IN (21, 22), s.file, s.line LIMIT ?4";
 
 /// The limit applies before the scope filter, so a filtered search reads
 /// further to find definitions inside its scope.
@@ -51,18 +55,45 @@ fn limit(scope: &Scope) -> i64 {
     }
 }
 
-/// One `sym` row: file, line, kind code and declaration header.
-type SymbolRow = (i64, i64, i64, Option<String>);
+/// One `sym` row: file, line, kind code, declaration header and accuracy.
+type SymbolRow = (i64, i64, i64, Option<String>, Option<i64>);
 
 fn symbol_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRow> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+/// Whether leaving a row out past the cap loses a definition. A field's or
+/// enum value's line is still found by its text.
+fn declares(symbol: &SymbolRow) -> bool {
+    !SymbolKind::from_code(symbol.2).is_some_and(SymbolKind::is_member)
+}
+
+/// Give a name passed to a macro the kind the macro gives it; false for one
+/// the macro only uses.
+fn settle(
+    judge: &mut Judge,
+    conn: &Connection,
+    path: &str,
+    symbol: &mut SymbolRow,
+) -> Result<bool> {
+    let row = (symbol.2, symbol.3.as_deref(), symbol.4);
+    let kind = settled(judge, conn, path, row)?;
+    symbol.2 = kind.unwrap_or(symbol.2);
+    Ok(kind.is_some())
 }
 
 fn candidate(plan: &Plan, row: &FileRow, symbol: SymbolRow, file: i64) -> Candidate {
-    let (_, line, kind, sig) = symbol;
+    let (_, line, kind, sig, _) = symbol;
     let line = u32::try_from(line).unwrap_or(0);
     let mut candidate = Candidate::new(file, &row.path, line, HitField::Symbol, plan.terms);
     candidate.symbol_kind = SymbolKind::from_code(kind);
+    candidate.origin = row.origin;
     candidate.text = sig.unwrap_or_default();
     candidate
 }
@@ -80,26 +111,30 @@ pub(crate) fn token_hits(
     let mut truncated = false;
     let cap = limit(scope);
     let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
+    let mut judge = Judge::default();
     let mut select = conn.prepare_cached(BY_NAME)?;
     for token in &plan.symbol_tokens {
         for (seen, symbol) in select
             .query_map(rusqlite::params![token.id, cap + 1], symbol_row)?
             .enumerate()
         {
-            let symbol = symbol?;
-            if seen >= cap_usize {
-                truncated = true;
+            let mut symbol = symbol?;
+            // A member named by one word of a description is only noise beside
+            // the declarations; its line is still found by its text.
+            let whole = token.full || plan.terms < 2;
+            if seen >= cap_usize || !(whole || declares(&symbol)) {
+                truncated |= declares(&symbol);
                 break;
             }
             let file = symbol.0;
             let Some(row) = rows.admitted(file, scope)? else {
                 continue;
             };
+            if !settle(&mut judge, conn, &row.path, &mut symbol)? || !(whole || declares(&symbol)) {
+                continue;
+            }
             let mut candidate = candidate(plan, &row, symbol, file);
-            candidate.exact_case = plan
-                .query_exact_word
-                .as_deref()
-                .is_some_and(|w| display_name(Some(&candidate.text), &w.to_ascii_lowercase()) == w);
+            candidate.spelling = plan.declared(&candidate.text);
             plan.apply(&mut candidate, token.covers, token.hit);
             candidate.full_compact = token.full;
             candidates.add(candidate);
@@ -107,6 +142,30 @@ pub(crate) fn token_hits(
         }
     }
     Ok((files, truncated))
+}
+
+/// Definitions another spelling of `text` names: `brand` for `--brand`, or
+/// `s:save` and `shop::pay` for what is declared with that scope.
+fn respelled(snapshot: &ReadSnapshot<'_>, text: &str, cap: i64) -> Result<Vec<SymbolRow>> {
+    let mut by_name = snapshot.connection().prepare_cached(BY_NAME)?;
+    let mut named = |name: &str| -> Result<Vec<SymbolRow>> {
+        let Some(id) = snapshot.token_id(name)? else {
+            return Ok(Vec::new());
+        };
+        let rows = by_name.query_map(rusqlite::params![id, cap], symbol_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let mut found = Vec::new();
+    for name in spelling::decorated(text) {
+        found.extend(named(&name)?);
+    }
+    if found.is_empty()
+        && let Some(name) = spelling::plain(text)
+    {
+        found = named(name)?;
+        found.retain(|symbol| spelling::declares(symbol.3.as_deref().unwrap_or_default(), text));
+    }
+    Ok(found)
 }
 
 /// Symbol definitions a literal names: the literal as one name, or a
@@ -127,6 +186,7 @@ pub(crate) fn literal_hits(
     let mut by_name = conn.prepare_cached(BY_NAME)?;
     let mut in_context = conn.prepare_cached(BY_NAME_IN_CONTEXT)?;
     let mut by_place: HashMap<(i64, i64), Candidate> = HashMap::new();
+    let mut judge = Judge::default();
     let mut truncated = false;
     let cap = limit(scope);
     let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
@@ -147,7 +207,7 @@ pub(crate) fn literal_hits(
             {
                 let symbol = symbol?;
                 if seen >= cap_usize {
-                    truncated = true;
+                    truncated |= declares(&symbol);
                     break;
                 }
                 found.push(symbol);
@@ -171,14 +231,14 @@ pub(crate) fn literal_hits(
                 in_context.query_map(rusqlite::params![id, last, path_needle, cap + 1], |row| {
                     Ok((
                         symbol_row(row)?,
-                        row.get::<_, Option<i64>>(4)?,
-                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, String>(6)?,
                     ))
                 })?;
             for (seen, symbol) in named.enumerate() {
                 let (symbol, parent_id, path) = symbol?;
                 if seen >= cap_usize {
-                    truncated = true;
+                    truncated |= declares(&symbol);
                     break;
                 }
                 let ancestors = ancestor_names(snapshot, parent_id)?;
@@ -187,7 +247,10 @@ pub(crate) fn literal_hits(
                 }
             }
         }
-        for symbol in found {
+        if found.is_empty() {
+            found = respelled(snapshot, &literal.text, cap)?;
+        }
+        for mut symbol in found {
             let place = (symbol.0, symbol.1);
             if let Some(known) = by_place.get_mut(&place) {
                 known.record(term, pattern.hit);
@@ -196,6 +259,9 @@ pub(crate) fn literal_hits(
             let Some(row) = rows.admitted(symbol.0, scope)? else {
                 continue;
             };
+            if !settle(&mut judge, conn, &row.path, &mut symbol)? {
+                continue;
+            }
             let mut candidate = candidate(plan, &row, symbol, place.0);
             plan.match_text(&candidate.text.clone(), &mut candidate);
             candidate.record(term, pattern.hit);
@@ -224,7 +290,8 @@ pub(crate) fn guesses(
     let mut out: Vec<Hit> = Vec::new();
     let mut seen = HashSet::new();
     let mut symbols = snapshot.connection().prepare_cached(
-        "SELECT file, line, kind FROM sym WHERE name=?1 ORDER BY file, line LIMIT 16",
+        "SELECT file, line, kind FROM sym WHERE name=?1
+         ORDER BY kind IN (21, 22), file, line LIMIT 16",
     )?;
     for token in &plan.near {
         if out.len() == 3 || !seen.insert(token.id) {
@@ -254,12 +321,14 @@ pub(crate) fn guesses(
             out.push(Hit {
                 path: row.path.clone(),
                 line,
+                column: 0,
                 field,
                 symbol_kind,
                 text: token.text.clone(),
                 match_kind: MatchKind::Guess,
                 terms_matched: 0,
                 terms: plan.terms,
+                words: Vec::new(),
                 score: 0,
                 source: HitSource::Index,
             });
@@ -299,6 +368,10 @@ mod tests {
         assert!(qualifiers_match(&["reader"], "a.rs", &["crate::queryreader".into()]).is_none());
         assert!(qualifiers_match(&["store"], "src/store/mod.rs", &[]).is_some());
         assert!(qualifiers_match(&["store"], "src/store.rs", &["reader".into()]).is_none());
+        let invoice = "src/com/shop/Invoice.java";
+        assert!(qualifiers_match(&["com", "shop"], invoice, &[]).is_some());
+        assert!(qualifiers_match(&["com", "bank"], invoice, &[]).is_none());
+        assert!(qualifiers_match(&["shop"], "src/shop/invoice.rs", &[]).is_none());
     }
 
     #[test]
@@ -324,6 +397,8 @@ mod tests {
             SymbolKind::Target,
             SymbolKind::Stage,
             SymbolKind::Test,
+            SymbolKind::Variant,
+            SymbolKind::Field,
         ];
         for kind in all {
             let expected = match kind {
@@ -347,11 +422,13 @@ mod tests {
                 SymbolKind::Target => 18,
                 SymbolKind::Stage => 19,
                 SymbolKind::Test => 20,
+                SymbolKind::Variant => 21,
+                SymbolKind::Field => 22,
             };
             assert_eq!(kind.code(), expected);
             assert_eq!(SymbolKind::from_code(expected), Some(kind));
         }
         assert_eq!(SymbolKind::from_code(0), None);
-        assert_eq!(SymbolKind::from_code(21), None);
+        assert_eq!(SymbolKind::from_code(23), None);
     }
 }

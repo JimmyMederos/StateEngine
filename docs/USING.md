@@ -145,41 +145,106 @@ printed by `se status` (or the file selected by `SE_CONFIG`), set `enabled = tru
 `[atlas]`, then run `se down` and `se up` with the same `--home` you normally use.
 `se config set` changes saved agent settings only.
 
-Agents get four Atlas tools. `stateengine_atlas_inspect` takes one target before an
-edit and returns, in one call, the definition with its signature and first lines,
+One call answers most questions: `se atlas QUESTION` in a shell, or the
+`stateengine_atlas` tool with `query`. The question can be a name (`parse_config`,
+`Store::open`), a path, `path:line`, `"exact text"`, a regex, a few words describing
+the code, or a question of calls (`who calls parse_config`, `what does main call`,
+`how does main reach parse_config`), and the first line of the answer says how it was
+read. A name returns its
+source, callers and covering tests; a name the index does not have is searched for in
+the same call; anything else returns the matching lines or definitions. Up to eight
+questions share one answer: `se atlas parse_config Store::open "retry after a timeout"`.
+A question that cannot be answered says why in its place and never hides the others.
+While the index is still being built, answers may miss some callers and tests, and
+say so. A shell removes the outer quotes, so exact text is written `'"exact text"'`.
+
+This is the only local Atlas tool. An agent without a shell sends `impact --diff` or
+`impact --diff main` as its `query` for the report of that command. Everything below is a
+shell command with one purpose. `se atlas inspect TARGET` returns, in one call, the definition with its signature and first lines,
 callers and other references, dependents within two hops with possible covering
 tests and linked records, and the changes Atlas indexed in that file in the last
 seven days, with the agent and age of each edit StateEngine witnessed. A file target lists its declarations; a
-symbol lists the declarations next to it, and `section: "outline"` returns them all.
+symbol shows its source, the lines that use it with the function each stands in, and the
+tests that name it. Everything further off is one count that names the `--section` to ask
+for it. A name with several definitions lists them to choose from, likeliest first. A type
+is one definition however many Rust `impl` blocks or Swift extensions add to it: they are
+listed under it by path and line.
 Each section keeps its own coverage; refs and recent changes continue with a cursor.
-`stateengine_atlas_find` locates symbols, paths and live source text by query; project
+`se atlas find QUERY` locates symbols, paths and live source text by query. Several
+plain words that name nothing (`auto approve file removal`) are read as a description:
+after the first lines that hold it as written it ranks the functions and types that fit,
+each marked `guess` with the words it matched. It shows eight of them and counts the rest;
+`--limit` asks for more. Such an answer is never called complete. `--mode related` returns
+only those guesses and `--mode broad` every line with some of the words. Project
 messages, working notes, captured agent edits, commits and turns are searched by
-setting `kind`. `stateengine_atlas_impact` shows what a change reaches: callers, files that
+setting `--kind`. `se atlas impact` shows what a change reaches: callers, files that
 use the name with no import to prove it (marked `possible caller`), dependents,
 possible covering tests (or that none reach it) and linked records, for one target or,
-with `diff: true` or a base revision, for what the working tree changed. A diff follows
+with `--diff [BASE]` (default `HEAD`), for what the working tree changed. A diff follows
 only the functions and types your changed lines touch, so an edit inside one function
-does not list the callers of its neighbours; a change outside every symbol, or a name
-that is gone but still used elsewhere, lists what the whole file reaches. It also names
-changed tests to run and other agents' witnessed edits of the same files in the last day.
+does not list the callers of its neighbours; a change outside every symbol lists what the
+whole file reaches. A renamed function, type or constant is paired with its new name
+(`renamed: old → new`) and every line that still says the old one is listed, code first,
+then comments, strings, docs and configuration; the same goes for one that was removed or
+moved and for a deleted file. A data file such as generated JSON shows two such lines and
+counts the rest. A changed signature or value lists the lines that use it and counts those
+that only import it, name it in comments or data, or mean something else by the same name.
+When nothing is left over, the answer says so. It also names changed tests to run and
+other agents' witnessed edits of the same files in the last day.
 Both forms end with files often changed together with these in Git history, such as
 `docs/guide.md · changed together in 6 commits`. That is a habit read from the last 1,000
 first-parent commits, without merges or commits of more than 40 files: a hint of what
 to look at next, never a caller or a test. A repository that lands work through merge
 commits, or renames a file, has less of it.
-`stateengine_atlas_map` returns a short digest of the repository: its largest areas and
-the files most others import. From a shell, `se atlas inspect TARGET`,
-`se atlas find QUERY`, `se atlas impact` and `se atlas map` are the same calls. `se atlas find`, `refs` and `changes` page further with `--cursor`;
-`se atlas outline` and `se atlas impact` answer in one page, and
-`se atlas impact --diff [BASE]` combines what the working tree changed against BASE
-(default `HEAD`). They start the host if it is not
-running, and `se status` reports preparation and partial coverage. `se atlas changes` takes
+`se atlas map` returns a short digest of the repository: its largest areas and
+the files most others import. `se atlas trace FROM TO` gives
+the shortest call paths from one function to the other, each step with its `path:line` and
+code; `se atlas callers NAME --depth N`, who calls it and who calls them, with entry points
+marked and tests in one line; `se atlas calls NAME`, what it calls and where each is defined. A step marked `?` is
+possible, not proven: several declarations share the name, or a trait or base class stands
+between. When there is no path it says how far it looked.
+In a language or kind of file whose imports Atlas does not follow, the answer says it
+cannot tell instead of "none" and is never marked complete.
+`se atlas find`, `refs` and `changes` page further with `--cursor`; `outline` and `impact`
+answer in one page. They all start the host if it is not running, and `se status` reports preparation and partial coverage. `se atlas changes` takes
 `--since` with a duration (`10m`), an ISO UTC time, a commit SHA, a cursor or Unix
 milliseconds, and `--in PATH` for one file's history. Over a paired remote connection,
-`se remote atlas <find|inspect|refs|impact|outline|map|changes> --host NAME --project PROJECT_ID`
-and MCP `stateengine_remote_atlas` run the same seven read-only queries against a remote
-repository project (capped at 49152 bytes, excluding project records, edit authorship, and
-the coordination home).
+`se remote atlas <find|inspect|refs|impact|outline|map|changes|trace|callers|calls|coverage>
+--host NAME --project PROJECT_ID` and MCP `stateengine_remote_atlas` run the same read-only
+queries against a remote repository project (capped at 49152 bytes, excluding project
+records, edit authorship, the names of private and ignored files, and the coordination home).
+
+Atlas indexes everything Git tracks, whatever its folder is called and whatever an
+ignore file says, and every untracked file Git would not ignore, in any language. All of
+a text file is searched, also when it is generated, minified or in UTF-16 or an older
+8-bit encoding; only what lies past 32 MiB in one file is left out. Images and other data,
+and links, are found by their path; a link is never followed. An untracked folder is left
+out when a tool wrote it (`node_modules`, a Python environment, a folder with a
+`CACHEDIR.TAG`), and `.atlasignore` leaves out whatever you list in it, tracked or not.
+Another worktree of the same repository inside the project (`.claude/worktrees/one`) is
+left out too; asked from inside it, Atlas answers from an index of its own.
+Private files such as `.env`, `.pgpass`, `*.tfvars` and keys, and copies of them such as
+`server.key.bak`, are never opened. `se atlas
+coverage` counts the project again, sets the index against that count and against Git's own
+list, and names each file that is not indexed in full with the reason, and each file that
+is still in the index but no longer belongs there:
+
+```
+Indexed 2,394 of 2,396 files in full (99.9%), counted against a fresh walk and Git's own list
+# indexed in part · 1 file
+data/dump.sql (first 32.0 MiB of 40.1 MiB indexed)
+# private, never opened · 1 file
+.env
+```
+
+It says 100% only when nothing is missing, nothing is left over and nothing kept that from
+being checked.
+
+Declarations, callers and imports are read in every common language, and in one Atlas has
+no rules for by the shape of its code. A name with a scope answers to both spellings, such
+as `AlignText` and `s:AlignText` in Vim or `pay` and `shop::pay` in Lisp. When nothing is
+found for a kind of file whose users Atlas cannot follow, such as a YAML settings file or
+an SQL script, the answer says that it cannot tell and never that nothing uses it.
 
 A change reads `edited by NAME 6m ago` only when StateEngine witnessed that agent's edit:
 
@@ -198,11 +263,20 @@ Answers are compact pointers: a line range and byte count show how much source a
 contains before you read it. JSON retains the full span and byte offsets. An extent
 that was not measured shows no byte count; stale revisions stay labelled.
 
-An agent's resume and its first-turn context carry a small orientation: the largest
+An agent's resume and its first-turn context say where its work stands: the files its
+checkout has changed since the last commit, latest first, with who edited each when
+StateEngine saw it; the lines that still use a name those edits renamed, moved or
+removed; and what else was edited in the last day. A small map follows: the largest
 areas of the indexed tree, the files most others import with their first declarations,
-and the open assignments the agent holds. It fits in the space the packet has left, says
-when the index is not ready or not current, and is left out rather than delaying the
-resume. `se resume` in an agent session shows it when a host is running.
+and the open assignments the agent holds. Both fit in the space the packet has left, say
+when the index is not ready or not current, and are left out rather than delaying the
+resume. `se resume` in an agent session and `se resume --preview AGENT` show them when a
+host is running.
+
+Of the saved conversation, resume shows the newest turns somebody said and the last thing
+a person asked for, however far back in the last 200 turns. Notices a provider or
+StateEngine wrote itself, such as a finished background task, are counted among what is
+left out.
 
 Launched agents are told to inspect a file or symbol with Atlas before editing it. With `hooks = true`
 in `[atlas]` (the default), managed Claude Code and Codex sessions, and sessions first
@@ -316,15 +390,36 @@ schema atlas.inspect --json`; without `--json` it prints only the operation name
   explicit `work.addressees`. `quiet` leaves mail unread but suppresses its
   notification.
 - `working_state_set.expect` is the revision just read, or `absent` on first write.
-  Launch starts fresh with StateEngine context. `resume: true` reopens the latest saved
+  Launch starts fresh with StateEngine context. Its first message states the agent's
+  identity, unread mail, open assignments and whether it left a saved note, and tells an
+  agent with a task and nothing waiting to begin without startup calls. `resume: true` reopens the latest saved
   provider conversation; `resume: "session-id"` selects a saved session. `force`
   explicitly consents to stopping the existing lifecycle and jobs.
-- An Atlas `target` is a plain path, `path:line` or symbol name, such as
-  `"src/auth.rs"` or `"authenticate"`. The tagged forms
+- An Atlas `target` is a plain path, `path:line`, symbol name or `path::name`, such as
+  `"src/auth.rs"`, `"authenticate"`, or a field or enum value as `"Session.expires"`
+  and `"Role::Admin"`. The end of a path is enough: `"auth.rs:authenticate"` is the
+  `authenticate` in the one `auth.rs` that declares it. The tagged forms
   `{"Symbol":{"Name":{"name":"authenticate"}}}` and `{"File":"src/auth.rs"}` narrow a
   symbol or force a file. Its `root` selects a registered worktree, and `regex` searches live source with a
-  case-sensitive expression (`(?i)` ignores case). Remote watch's `measure` reports
+  case-sensitive expression (`(?i)` ignores case; an expression naming `\n` matches across
+  lines). A search says how many matches it found in how many files, and how many files it
+  did not read. Remote watch's `measure` reports
   producer age at release, not a guaranteed delivery-latency bound.
+
+### Asking from a Git worktree or another folder
+
+`se atlas`, and an MCP server a harness starts without a StateEngine session, answer for
+the folder they run in. In a worktree made with `git worktree add` from a registered
+project, that is the worktree: its first question starts an index of it, and until that is
+ready lines are read live. Each answer names the worktree. The index is deleted within
+about a minute of the folder going away, after 20 minutes without a question, and when the
+host restarts. Six such worktrees are indexed at once; a seventh is not indexed until one
+of them ends. `--project` or `--root` selects a checkout yourself. An MCP server keeps the
+folder it was started in, whatever folder the agent moves to, and a launched agent's tools
+keep the checkout it was launched for.
+
+In any other folder the first line says which folder the answer is about and that this one
+is not indexed; such an answer never counts as complete.
 
 ## Getting help
 

@@ -16,7 +16,7 @@ pub(super) fn group(name: &str) -> Option<&'static str> {
         "msg" => "Send and read direct or shared project messages",
         "working-state" => "Read or save an agent's working notes",
         "agent" => "Create and inspect saved agents",
-        "atlas" => "Find code and inspect references, impact, changes and file outlines",
+        "atlas" => "Ask about code: names, paths, text or a description; callers, impact, changes",
         "config" => "Read or change user configuration and saved agent settings",
         "harness" => "Register protocol agents that saved agents can run",
         "hook" => "Receive provider lifecycle events",

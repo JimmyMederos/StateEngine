@@ -1,7 +1,11 @@
 //! Closed source-client commands. Remote targets never select a local project.
 use super::inputs::{Validate, bounded};
 use schemars::JsonSchema;
-use se_types::{Result, SeError, remote::*};
+use se_types::{
+    Result, SeError,
+    code::{AtlasText as _, QueryText},
+    remote::*,
+};
 use serde::{Deserialize, Serialize};
 
 pub fn validate_alias(host: &str) -> Result<()> {
@@ -214,7 +218,7 @@ pub fn remote_atlas_read(query: &RemoteAtlasQuery) -> Result<super::AtlasRead> {
         }),
         RemoteAtlasQuery::Outline { path, options } => {
             super::AtlasRead::Outline(super::AtlasOutline {
-                path: path.clone(),
+                path: QueryText::new(path.as_str())?,
                 options: super::AtlasOptions::from(options),
             })
         }
@@ -232,6 +236,22 @@ pub fn remote_atlas_read(query: &RemoteAtlasQuery) -> Result<super::AtlasRead> {
             languages: languages.clone(),
             options: super::AtlasOptions::from(options),
         }),
+        RemoteAtlasQuery::Trace {
+            from,
+            to,
+            depth,
+            options,
+        } => super::AtlasRead::Trace(super::AtlasTrace {
+            from: from.clone().map(Box::new),
+            to: to.clone().map(Box::new),
+            depth: *depth,
+            options: super::AtlasOptions::from(options),
+        }),
+        RemoteAtlasQuery::Coverage { options } => {
+            super::AtlasRead::Coverage(super::AtlasCoverage {
+                options: super::AtlasOptions::from(options),
+            })
+        }
     };
     validate_atlas_read(&read)?;
     Ok(read)
@@ -243,13 +263,16 @@ fn validate_remote_atlas_query(query: &RemoteAtlasQuery) -> Result<()> {
 
 fn validate_atlas_read(read: &super::AtlasRead) -> Result<()> {
     match read {
+        super::AtlasRead::Ask(v) => v.validate(),
         super::AtlasRead::Find(v) => v.validate(),
         super::AtlasRead::Inspect(v) => v.validate(),
         super::AtlasRead::Refs(v) => v.validate(),
         super::AtlasRead::Impact(v) => v.validate(),
         super::AtlasRead::Outline(v) => v.validate(),
         super::AtlasRead::Map(v) => v.validate(),
+        super::AtlasRead::Coverage(v) => v.validate(),
         super::AtlasRead::Changes(v) => v.validate(),
+        super::AtlasRead::Trace(v) => v.validate(),
     }
 }
 
@@ -291,9 +314,17 @@ pub fn remote_atlas_body(output: super::AnyOutput) -> Result<RemoteAtlasBody> {
                 answer: v.value.answer,
             }))
         }
+        super::AnyOutput::AtlasTrace(v) => Ok(RemoteAtlasBody::Trace(RemoteAtlasTraceOutput {
+            answer: v.value.answer,
+        })),
+        super::AnyOutput::AtlasCoverage(v) => {
+            Ok(RemoteAtlasBody::Coverage(RemoteAtlasCoverageOutput {
+                answer: v.value.answer,
+            }))
+        }
         _ => Err(SeError::invalid(
             "remote Atlas output",
-            "one of the seven read-only Atlas answer families",
+            "one of the read-only Atlas answer families",
         )),
     }
 }
@@ -333,6 +364,14 @@ pub fn remote_atlas_local_output(body: &RemoteAtlasBody) -> super::AnyOutput {
         }
         .into(),
         RemoteAtlasBody::Changes(v) => super::AtlasChangesOutput {
+            answer: v.answer.clone(),
+        }
+        .into(),
+        RemoteAtlasBody::Trace(v) => super::AtlasTraceOutput {
+            answer: v.answer.clone(),
+        }
+        .into(),
+        RemoteAtlasBody::Coverage(v) => super::AtlasCoverageOutput {
             answer: v.answer.clone(),
         }
         .into(),

@@ -6,16 +6,19 @@ use crate::service::{
     error::{index_error, poisoned},
     settle::Progress,
 };
-use se_atlas::index::{custody::IndexSourceRoot, store::Reader};
+use se_atlas::index::{
+    custody::IndexSourceRoot,
+    store::{Reader, Words},
+};
 use se_types::{
     ProjectId, Result,
-    code::{CacheEpoch, DescribedWorktree, IndexSummary, RecordFeed, RootId},
+    code::{CacheEpoch, DescribedWorktree, IndexState, IndexSummary, RecordFeed, RootId},
 };
 use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender, SyncSender},
     },
     thread::JoinHandle,
@@ -64,6 +67,8 @@ pub(crate) enum Msg {
     Wake,
     /// Git moved `HEAD`.
     Head,
+    /// Git replaced its index.
+    Tracked,
     Feed(Box<RecordFeed>, FeedReply),
     Stop,
 }
@@ -73,6 +78,8 @@ pub(crate) enum Msg {
 pub(crate) struct ReaderPool {
     epoch: Option<CacheEpoch>,
     idle: Vec<Reader>,
+    /// What every reader of this epoch searches words in.
+    words: Arc<Words>,
 }
 
 pub(crate) struct Shared {
@@ -85,11 +92,15 @@ pub(crate) struct Shared {
     pub progress: Mutex<Progress>,
     pub stopping: AtomicBool,
     prepared: AtomicBool,
+    pub(crate) cold_indexed: Arc<AtomicU64>,
+    last_tracked_check: Mutex<Option<Instant>>,
     readers: Mutex<ReaderPool>,
     sender: Sender<Msg>,
 }
 
 const IDLE_READERS: usize = 2;
+/// Minimum interval between demand-triggered tracked/external-ignore checks.
+const TRACKED_REFRESH_MIN: Duration = Duration::from_millis(250);
 
 impl Shared {
     /// Build the shared state and return its writer channel; [`Root::start`]
@@ -104,10 +115,30 @@ impl Shared {
             progress: Mutex::new(Progress::default()),
             stopping: AtomicBool::new(false),
             prepared: AtomicBool::new(false),
+            cold_indexed: Arc::new(AtomicU64::new(0)),
+            last_tracked_check: Mutex::new(None),
             readers: Mutex::new(ReaderPool::default()),
             sender,
         });
         (shared, receiver)
+    }
+
+    /// Wake the writer on query demand to check external ignore files and Git
+    /// tracked-file changes without polling on an idle timer.
+    pub(crate) fn maybe_refresh_tracked(&self) {
+        if self.stopping() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .last_tracked_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none_or(|last| now.saturating_duration_since(last) >= TRACKED_REFRESH_MIN) {
+            *guard = Some(now);
+            drop(guard);
+            self.send(Msg::Tracked);
+        }
     }
 
     pub fn db(&self) -> PathBuf {
@@ -144,17 +175,27 @@ impl Shared {
 
     /// The summary and the dirty paths it was computed from, taken under one
     /// lock, so an answer never says `Current` while its overlay drops rows.
+    /// Purely in-memory: never runs SQLite or collapses reader errors to zero.
     pub fn snapshot(&self) -> Result<(IndexSummary, Dirty)> {
+        self.published()
+    }
+
+    fn published(&self) -> Result<(IndexSummary, Dirty)> {
         // Lock order everywhere: progress, then dirty.
         let progress = self.progress()?;
         let dirty = self.dirty()?;
+        let state = progress.state(&dirty);
+        let mut coverage = progress.coverage(&dirty);
+        if matches!(state, IndexState::ColdIndexing { .. }) {
+            coverage.indexed_files = self.cold_indexed.load(Ordering::Acquire);
+        }
         let summary = IndexSummary {
             project: self.spec.project.clone(),
             root: self.spec.root.clone(),
             epoch: progress.epoch.clone(),
             generation: progress.generation.map(se_types::code::Generation),
-            state: progress.state(&dirty),
-            coverage: progress.coverage(&dirty),
+            state,
+            coverage,
             memory: None,
             worktree: self.spec.worktree.clone(),
         };
@@ -169,17 +210,20 @@ impl Shared {
     /// is idle.
     pub fn reader(&self) -> Result<Reader> {
         let epoch = self.progress()?.epoch.clone();
-        {
+        let words = {
             let mut pool = self.readers.lock().map_err(|_| poisoned("reader pool"))?;
             if pool.epoch != epoch {
-                pool.idle.clear();
-                pool.epoch = epoch;
+                *pool = ReaderPool {
+                    epoch,
+                    ..ReaderPool::default()
+                };
             }
             if let Some(reader) = pool.idle.pop() {
                 return Ok(reader);
             }
-        }
-        Reader::open(&self.db()).map_err(|error| index_error(&error))
+            pool.words.clone()
+        };
+        Reader::sharing(&self.db(), words).map_err(|error| index_error(&error))
     }
 
     /// Run `read` on a pooled reader. A reader whose query failed is dropped,
@@ -202,6 +246,42 @@ impl Shared {
             && pool.idle.len() < IDLE_READERS
         {
             pool.idle.push(reader);
+        }
+    }
+
+    /// Answer `question` with `read`. After a panic in it every lock, reader
+    /// and cache of this root works on.
+    pub fn contained<T>(&self, question: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        let sound = !self.poisoned();
+        se_atlas::contained::contained(question, read, |_| {
+            if sound {
+                self.recover();
+            }
+        })
+    }
+
+    /// Whether a lock a read takes is poisoned: by a panic of whoever writes
+    /// under it, as reads are contained and put right.
+    fn poisoned(&self) -> bool {
+        self.progress.is_poisoned()
+            || self.dirty.is_poisoned()
+            || self.witnesses.is_poisoned()
+            || self.readers.is_poisoned()
+    }
+
+    /// Put right what a read that panicked left behind. It changes nothing
+    /// under the first two locks; evidence of edits it may have half noted is
+    /// dropped, and so are the readers.
+    fn recover(&self) {
+        self.progress.clear_poison();
+        self.dirty.clear_poison();
+        if let Err(held) = self.witnesses.lock() {
+            *held.into_inner() = Witnesses::default();
+            self.witnesses.clear_poison();
+        }
+        if let Err(held) = self.readers.lock() {
+            *held.into_inner() = ReaderPool::default();
+            self.readers.clear_poison();
         }
     }
 
@@ -260,7 +340,17 @@ impl Root {
     }
 
     pub fn summary(&self) -> Result<IndexSummary> {
-        self.shared.summary()
+        self.contained("the state of the index", || self.shared.summary())
+    }
+
+    /// Answer `question` with `read`; a panic in it is this answer's error
+    /// alone.
+    pub(crate) fn contained<T>(
+        &self,
+        question: &str,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.shared.contained(question, read)
     }
 
     /// Whether the initial build or reconcile still owns the writer.
@@ -307,7 +397,7 @@ impl Root {
         self.shared.source_slot().take();
         let mut pool = self.shared.readers.lock();
         pool.as_mut()
-            .map(|pool| pool.idle.clear())
+            .map(|pool| (pool.idle, pool.words) = Default::default())
             .map_err(|_| poisoned("reader pool"))
     }
 
@@ -338,4 +428,39 @@ impl Root {
 
 pub(crate) fn stopped() -> se_types::SeError {
     crate::service::error::unavailable("the Atlas writer for this worktree has stopped")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RootSpec, Shared};
+    use se_types::{ProjectId, code::RootId};
+
+    #[test]
+    fn a_read_that_panics_holding_the_locks_leaves_them_working()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let name = format!("se-atlas-failures-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&directory)?;
+        let (shared, _mailbox) = Shared::new(RootSpec {
+            worktree: None,
+            project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+            root: RootId::from_parts(1_700_000_000_000, [2; 10])?,
+            source: directory.clone(),
+            directory: directory.clone(),
+        });
+        for asked in ["first", "second"] {
+            let failed: se_types::Result<()> = shared.contained(asked, || {
+                let _progress = shared.progress()?;
+                let _dirty = shared.dirty()?;
+                let _witnesses = shared.witnesses()?;
+                panic!("holding the locks")
+            });
+            let error = failed.err().ok_or("the panic was lost")?.to_string();
+            assert!(error.contains(&format!("answer to {asked}")), "{error}");
+            shared.contained("state", || shared.summary())?;
+            drop(shared.witnesses()?);
+        }
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
 }

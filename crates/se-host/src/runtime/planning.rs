@@ -33,8 +33,24 @@ impl Planner {
                 .map(|_| context.state_directory.clone()),
         }
     }
-    pub(super) fn has_reconcilable_external(&self, now_us: i64) -> bool {
-        self.external.has_reconcilable_leases(now_us)
+    /// Calls that wait or write before they plan, so must hold no store read:
+    /// one that settles expired external leases first, a call trace waiting its
+    /// turn, and a question about an index that is only just starting.
+    pub(super) fn defers(&self, call: &HostedCall) -> bool {
+        use se_core::ops::AnyOp;
+        if super::long_read::is_long(&call.input) {
+            return true;
+        }
+        match (call.input.as_op(), &call.admission.scope) {
+            (Some(AnyOp::ProjectStatus(_) | AnyOp::AgentShow(_)), _) => {
+                super::start::now_unix_micros()
+                    .is_ok_and(|now_us| self.external.has_reconcilable_leases(now_us))
+            }
+            (Some(asked), scope) => {
+                crate::atlas_queries::patience(&self.atlas, asked, scope, call.folder()).is_some()
+            }
+            _ => false,
+        }
     }
     pub(super) fn prepare(
         self,

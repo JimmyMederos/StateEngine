@@ -8,16 +8,12 @@ use std::sync::Arc;
 type Check = std::result::Result<(), Box<dyn std::error::Error>>;
 #[test]
 fn atlas_tools_and_cli_routes_share_closed_bounded_inputs() -> Check {
-    let tools = mcp_tools()?;
+    // Agents get one local tool; the single-purpose reads are commands.
+    let tools: Vec<_> = mcp_tools()?.iter().map(|tool| tool.name).collect();
+    let atlas = tools.iter().filter(|name| name.contains("atlas"));
+    let atlas: Vec<_> = atlas.copied().collect();
+    assert_eq!(atlas, ["stateengine_atlas", "stateengine_remote_atlas"]);
     for name in ["find", "inspect", "refs", "impact", "changes", "outline"] {
-        // Agents get find, inspect and impact; the other reads stay CLI pages.
-        assert_eq!(
-            tools
-                .iter()
-                .any(|tool| tool.name == format!("stateengine_atlas_{name}")),
-            matches!(name, "find" | "inspect" | "impact"),
-            "{name}"
-        );
         let meta = CATALOGUE
             .iter()
             .find(|meta| meta.name == format!("atlas.{name}"))
@@ -25,7 +21,7 @@ fn atlas_tools_and_cli_routes_share_closed_bounded_inputs() -> Check {
         assert_eq!(meta.feature, Feature::Atlas);
         assert!(!meta.mutates());
     }
-    let minimal = decode_tool("stateengine_atlas_find", json!({"query":"alpha"}))?;
+    let minimal = decode_tool("stateengine_atlas", json!({"query":"alpha"}))?;
     let options = minimal.atlas_options().ok_or("options absent")?;
     assert_eq!(options.limit, None);
     assert_eq!(options.byte_budget, 16384);
@@ -36,7 +32,15 @@ fn atlas_tools_and_cli_routes_share_closed_bounded_inputs() -> Check {
         json!({"query":"alpha","limit":201}),
         json!({"query":"alpha","kind":"All"}),
     ] {
-        assert!(decode_tool("stateengine_atlas_find", bad).is_err());
+        assert!(decode_operation("atlas.find", bad, None).is_err());
+    }
+    for bad in [
+        json!({"query":"alpha","actor":"other"}),
+        json!({"query":"alpha","byte_budget":1}),
+        json!({"query":"alpha","limit":0}),
+        json!({"query":"alpha","kind":"code"}),
+    ] {
+        assert!(decode_tool("stateengine_atlas", bad).is_err());
     }
     for argv in [
         vec![
@@ -80,7 +84,7 @@ fn answer() -> std::result::Result<AnyOutput, Box<dyn std::error::Error>> {
             json!({"discovered_files":0,"indexed_files":0,"partial_files":0,"deferred_files":0,"failed_files":0,"discovery_complete":true,"stale_files":0,"resolved_references":0,"name_only_references":0,"watched_directories":0,"unwatched_directories":0,"watch_discovery_complete":true,"watch_stats_started":null,"watch_activation_attempts":0,"watch_limited_activations":0,"reasons":[]}),
         )?,
     };
-    Ok(AtlasFindOutput {
+    let found = AtlasFindOutput {
         answer: Answer {
             index,
             snapshot_advanced: false,
@@ -89,6 +93,15 @@ fn answer() -> std::result::Result<AnyOutput, Box<dyn std::error::Error>> {
                 what: "fixture has no verified index".into(),
             },
         },
+    };
+    let answer = AskAnswer {
+        question: QueryText::new("alpha")?,
+        read_as: ReadAs::Description,
+        missing: None,
+        reply: found.into_reply(),
+    };
+    Ok(AtlasAskOutput {
+        answers: vec![answer],
     }
     .into())
 }
@@ -124,7 +137,7 @@ fn mcp_compact_and_json_each_have_one_honest_budgeted_representation() -> Check 
             arguments["format"] = "json".into();
         }
         let request = serde_json::to_vec(
-            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stateengine_atlas_find","arguments":arguments}}),
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stateengine_atlas","arguments":arguments}}),
         )?;
         let McpReply::Json(reply) = runtime.block_on(se_host::mcp::dispatch(
             &request,
@@ -144,10 +157,13 @@ fn mcp_compact_and_json_each_have_one_honest_budgeted_representation() -> Check 
         let text = result["content"][0]["text"].as_str().ok_or("text absent")?;
         if json_format {
             let value: Value = serde_json::from_str(text)?;
-            assert_eq!(value["schema"], "se.code-hits/v1");
+            assert_eq!(value["schema"], "se.atlas-ask/v1");
             assert!(text.contains("fixture has no verified index"));
         } else {
-            assert!(text.starts_with("unknown: fixture has no verified index"));
+            assert!(
+                text.contains("\nunknown: fixture has no verified index"),
+                "{text}"
+            );
             assert!(text.ends_with(
                 "index: current · 0 files
 "

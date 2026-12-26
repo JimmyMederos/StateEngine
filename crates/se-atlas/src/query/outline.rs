@@ -1,12 +1,19 @@
 //! A file's symbol hierarchy, read from `sym` in one snapshot. A symbol
-//! target outlines that symbol and everything nested inside it.
-use super::{Answer, FileRef, Target, TargetOf, page_limit, target::resolve_in};
+//! target outlines that symbol and everything nested inside it. Fields and
+//! enum values never take a line of their own: each type lists its first few
+//! names beside it.
+use super::{
+    Answer, FileRef, Target, TargetOf,
+    made::{Judge, Verdict},
+    page_limit,
+    target::resolve_in,
+};
 use crate::index::{
     Result,
-    extract::{Accuracy, SymbolKind, display_name, flags},
-    store::Reader,
+    extract::{Accuracy, SymbolKind, display_name, flags, rust::macros::CallArg},
+    store::{ReadSnapshot, Reader},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_LIMIT: usize = 300;
 pub const MAX_LIMIT: usize = 2_000;
@@ -41,14 +48,36 @@ pub struct OutlineEntry {
     pub parent: Option<i64>,
     /// Nesting below the outline's top level, for indentation.
     pub depth: u32,
+    /// Its fields or enum values.
+    pub members: Members,
+}
+
+/// The fields or enum values of one outlined type.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Members {
+    /// The first [`MAX_MEMBER_NAMES`], in declaration order.
+    pub names: Vec<String>,
+    pub total: usize,
+}
+
+/// Member names an outline shows beside their type.
+pub const MAX_MEMBER_NAMES: usize = 8;
+
+impl Members {
+    pub fn add(&mut self, name: impl FnOnce() -> String) {
+        self.total += 1;
+        if self.names.len() < MAX_MEMBER_NAMES {
+            self.names.push(name());
+        }
+    }
 }
 
 /// Why an outline may be missing symbols the file declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Incomplete {
-    /// The file looks binary; nothing was outlined.
+    /// Not text: known by its path, with nothing to outline.
     Binary,
-    /// Minified or too large: only leading tokens were indexed, no outline.
+    /// Too dense to outline; every word is still searched.
     Minified,
     /// The per-file symbol cap was reached.
     Truncated,
@@ -59,6 +88,8 @@ pub enum Incomplete {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outline {
     pub file: FileRef,
+    /// The path is a link, which is never followed: it lists nothing.
+    pub link: bool,
     /// Depth-first, siblings in line order.
     pub entries: Vec<OutlineEntry>,
     /// Entries past the limit.
@@ -81,13 +112,16 @@ pub fn outline(reader: &Reader, request: &OutlineRequest) -> Result<Answer<Outli
             (symbol.file, Some(symbol.id))
         }
     };
-    let rows = rows(snapshot.connection(), file.id)?;
+    let rows = rows(&snapshot, &file)?;
+    // A member asked for by name keeps its own row.
+    let rows = fold_members(rows, root);
     let ordered = depth_first(rows, root);
     let limit = page_limit(request.limit, DEFAULT_LIMIT, MAX_LIMIT);
     let omitted = ordered.len().saturating_sub(limit);
     let mut entries = ordered;
     entries.truncate(limit);
     Ok(Answer::Found(Outline {
+        link: file.flags & flags::LINK != 0,
         incomplete: incomplete(file.flags),
         file,
         entries,
@@ -96,7 +130,9 @@ pub fn outline(reader: &Reader, request: &OutlineRequest) -> Result<Answer<Outli
 }
 
 fn incomplete(file_flags: u32) -> Option<Incomplete> {
-    if file_flags & flags::BINARY != 0 {
+    if file_flags & flags::LINK != 0 {
+        None
+    } else if file_flags & flags::BINARY != 0 {
         Some(Incomplete::Binary)
     } else if file_flags & flags::EXTRACT_FAILED != 0 {
         Some(Incomplete::ExtractFailed)
@@ -109,15 +145,16 @@ fn incomplete(file_flags: u32) -> Option<Incomplete> {
     }
 }
 
-fn rows(conn: &rusqlite::Connection, file: i64) -> Result<Vec<OutlineEntry>> {
-    let mut select = conn.prepare_cached(
+fn rows(snapshot: &ReadSnapshot<'_>, file: &FileRef) -> Result<Vec<OutlineEntry>> {
+    let mut select = snapshot.connection().prepare_cached(
         "SELECT s.id, s.parent, v.tok, s.kind, s.line, s.end_line, s.accuracy, s.exported, s.sig
          FROM sym s JOIN vocab v ON v.id = s.name WHERE s.file=?1 ORDER BY s.line, s.id",
     )?;
-    let rows = select.query_map([file], |row| {
+    let rows = select.query_map([file.id], |row| {
         let lower: String = row.get(2)?;
         let sig: Option<String> = row.get(8)?;
-        Ok(OutlineEntry {
+        let made = row.get::<_, Option<i64>>(6)?.and_then(CallArg::from_code);
+        let entry = OutlineEntry {
             id: row.get(0)?,
             parent: row.get(1)?,
             name: display_name(sig.as_deref(), &lower),
@@ -133,9 +170,53 @@ fn rows(conn: &rusqlite::Connection, file: i64) -> Result<Vec<OutlineEntry>> {
             exported: row.get::<_, Option<i64>>(7)?.is_some_and(|v| v != 0),
             sig,
             depth: 0,
-        })
+            members: Members::default(),
+        };
+        Ok((entry, made))
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut judge = Judge::default();
+    let mut out = Vec::new();
+    for row in rows {
+        let (mut entry, made) = row?;
+        if let Some(arg) = made {
+            let sig = entry.sig.as_deref().unwrap_or("");
+            match judge.verdict(snapshot.connection(), &file.path, sig, arg)? {
+                Verdict::Declares { kind, .. } => entry.kind = Some(kind),
+                Verdict::Uses | Verdict::Unknown => continue,
+            }
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+/// Move each member into the entry that holds it. One that holds something
+/// itself, such as an object nested in a constant, stays an entry, and so does
+/// the outline's own `root`.
+fn fold_members(rows: Vec<OutlineEntry>, root: Option<i64>) -> Vec<OutlineEntry> {
+    let member = |entry: &OutlineEntry| entry.kind.is_some_and(SymbolKind::is_member);
+    let holds: HashSet<i64> = rows
+        .iter()
+        .filter(|entry| !member(entry))
+        .filter_map(|entry| entry.parent)
+        .chain(root)
+        .collect();
+    let mut found: HashMap<i64, Members> = HashMap::new();
+    let mut kept = Vec::with_capacity(rows.len());
+    for entry in rows {
+        match entry.parent {
+            Some(parent) if member(&entry) && !holds.contains(&entry.id) => {
+                found.entry(parent).or_default().add(|| entry.name);
+            }
+            _ => kept.push(entry),
+        }
+    }
+    for entry in &mut kept {
+        if let Some(members) = found.remove(&entry.id) {
+            entry.members = members;
+        }
+    }
+    kept
 }
 
 /// Order line-sorted rows depth-first. With `root`, keep only that symbol

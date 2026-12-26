@@ -8,14 +8,17 @@
 //! - Import cap (>512), >4 KiB Rust statement, and >1 MiB non-minified source truncation flags
 mod support;
 
-use se_atlas::index::extract::{extract, flags};
+use se_atlas::index::extract::{
+    extract, flags,
+    imports::{MAX_IMPORTS, MAX_STATEMENT},
+};
 use se_atlas::query::{
     Answer, Target,
     hooks::hooks,
-    impact::{CallerVia, ImpactRequest, impact_with_source},
-    refs::{RefAccuracy, RefsRequest, refs},
+    impact::{CallerVia, impact_with_source},
+    refs::{RefAccuracy, refs},
 };
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, impact_request, refs_request};
 
 #[test]
 fn js_wildcard_plus_named_alias_retains_both_and_scans_file_once() -> TestResult {
@@ -50,7 +53,7 @@ fn js_wildcard_plus_named_alias_retains_both_and_scans_file_once() -> TestResult
     let Answer::Found(alpha_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("alphaThing".into())),
+        &refs_request(Target::Auto("alphaThing".into())),
     )?
     else {
         return Err("alphaThing refs must resolve".into());
@@ -87,7 +90,7 @@ fn js_wildcard_plus_named_alias_retains_both_and_scans_file_once() -> TestResult
     let Answer::Found(beta_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("betaThing".into())),
+        &refs_request(Target::Auto("betaThing".into())),
     )?
     else {
         return Err("betaThing refs must resolve".into());
@@ -104,7 +107,7 @@ fn js_wildcard_plus_named_alias_retains_both_and_scans_file_once() -> TestResult
     let Answer::Found(alpha_imp) = impact_with_source(
         &reader,
         Some(&repo.root),
-        &ImpactRequest::new(Target::Auto("alphaThing".into())),
+        &impact_request(Target::Auto("alphaThing".into())),
     )?
     else {
         return Err("alphaThing impact must resolve".into());
@@ -154,7 +157,7 @@ fn rust_wildcard_plus_named_alias_retains_both() -> TestResult {
     let Answer::Found(alpha_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("AlphaType".into())),
+        &refs_request(Target::Auto("AlphaType".into())),
     )?
     else {
         return Err("AlphaType refs must resolve".into());
@@ -171,7 +174,7 @@ fn rust_wildcard_plus_named_alias_retains_both() -> TestResult {
     let Answer::Found(beta_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("BetaType".into())),
+        &refs_request(Target::Auto("BetaType".into())),
     )?
     else {
         return Err("BetaType refs must resolve".into());
@@ -231,7 +234,7 @@ fn js_namespace_reexport_binds_only_namespace_not_unrestricted_wildcard() -> Tes
     let Answer::Found(found_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("secretOp".into())),
+        &refs_request(Target::Auto("secretOp".into())),
     )?
     else {
         return Err("secretOp refs must resolve".into());
@@ -264,7 +267,7 @@ fn js_namespace_reexport_binds_only_namespace_not_unrestricted_wildcard() -> Tes
     assert_eq!(accuracy_of("app/unrelated_ns.ts"), None);
 
     // m.ts -> barrel.ts -> rebarrel_right.ts -> app/right_chain.ts is a 3-edge chain.
-    let mut imp_req = ImpactRequest::new(Target::Auto("secretOp".into()));
+    let mut imp_req = impact_request(Target::Auto("secretOp".into()));
     imp_req.depth = 3;
     let Answer::Found(imp) = impact_with_source(&reader, Some(&repo.root), &imp_req)? else {
         return Err("secretOp impact must resolve".into());
@@ -328,7 +331,7 @@ fn js_named_default_declarations_traverse_default_as_alias_reexports() -> TestRe
     let Answer::Found(fn_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("defaultFn".into())),
+        &refs_request(Target::Auto("defaultFn".into())),
     )?
     else {
         return Err("defaultFn refs must resolve".into());
@@ -353,7 +356,7 @@ fn js_named_default_declarations_traverse_default_as_alias_reexports() -> TestRe
     let Answer::Found(cls_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("DefaultWidget".into())),
+        &refs_request(Target::Auto("DefaultWidget".into())),
     )?
     else {
         return Err("DefaultWidget refs must resolve".into());
@@ -395,7 +398,7 @@ fn nine_hop_reexport_chain_surfaces_truncation_in_refs_and_hooks() -> TestResult
     let Answer::Found(found_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("deepTarget".into())),
+        &refs_request(Target::Auto("deepTarget".into())),
     )?
     else {
         return Err("deepTarget refs must resolve".into());
@@ -418,12 +421,12 @@ fn nine_hop_reexport_chain_surfaces_truncation_in_refs_and_hooks() -> TestResult
 
 #[test]
 fn import_caps_long_rust_use_and_prefix_only_source_mark_truncated_not_minified() {
-    // 1. >512 distinct imports marks TRUNCATED without MINIFIED.
-    let many_distinct: String = (0..520)
+    // 1. More distinct imports than are kept marks TRUNCATED without MINIFIED.
+    let many_distinct: String = (0..MAX_IMPORTS + 8)
         .map(|i| format!("import {{ x{i} }} from './m{i}';\n"))
         .collect();
     let ex_many = extract("src/many.ts", many_distinct.as_bytes(), false);
-    assert_eq!(ex_many.imports.len(), 512);
+    assert_eq!(ex_many.imports.len(), MAX_IMPORTS);
     assert_ne!(ex_many.flags & flags::TRUNCATED, 0);
     assert_eq!(ex_many.flags & flags::MINIFIED, 0);
 
@@ -436,18 +439,35 @@ fn import_caps_long_rust_use_and_prefix_only_source_mark_truncated_not_minified(
     assert_eq!(ex_dupes.flags & flags::TRUNCATED, 0);
     assert_eq!(ex_dupes.imports[0].reexport_spec.bindings.len(), 600);
 
-    // 2. >4 KiB Rust use statement marks TRUNCATED without MINIFIED.
-    let mut long_rust = String::from("use crate::big::{\n");
-    for i in 0..300 {
-        long_rust.push_str(&format!("    item_number_{i:04},\n"));
-    }
-    long_rust.push_str("};\n");
-    assert!(long_rust.len() > 4096);
-    let ex_rust = extract("src/long_use.rs", long_rust.as_bytes(), false);
+    // 2. A Rust use statement of several KiB is read whole; one past the limit
+    //    marks TRUNCATED without MINIFIED.
+    let long_use = |items: usize| {
+        let items: String = (0..items)
+            .map(|i| format!("    item_number_{i:04},\n"))
+            .collect();
+        format!("use crate::big::{{\n{items}}};\n")
+    };
+    let whole = long_use(300);
+    assert!(whole.len() > 4096);
+    let ex_whole = extract("src/long_use.rs", whole.as_bytes(), false);
+    assert_eq!(ex_whole.flags & flags::TRUNCATED, 0);
+    assert_eq!(ex_whole.imports.len(), 300);
+    let past = long_use(MAX_STATEMENT / 20);
+    assert!(past.len() > MAX_STATEMENT);
+    let ex_rust = extract("src/long_use.rs", past.as_bytes(), false);
     assert_ne!(ex_rust.flags & flags::TRUNCATED, 0);
     assert_eq!(ex_rust.flags & flags::MINIFIED, 0);
 
-    // 3. Ordinary multi-line prefix_only (>1 MiB) source marks TRUNCATED, NOT MINIFIED.
+    // A JavaScript import of a generated client runs over many lines too.
+    let names: String = (0..600)
+        .map(|i| format!("  GeneratedName{i:04},\n"))
+        .collect();
+    let client = format!("import type {{\n{names}}} from './types';\n");
+    let ex_client = extract("src/client.ts", client.as_bytes(), false);
+    assert_eq!(ex_client.flags & flags::TRUNCATED, 0);
+    assert_eq!(ex_client.imports[0].spelling, "./types");
+
+    // 3. Ordinary multi-line prefix_only source marks TRUNCATED, NOT MINIFIED.
     let ordinary_prefix: String = (0..1000)
         .map(|i| format!("export const line_{i:04} = {i};\n"))
         .collect();
@@ -456,7 +476,7 @@ fn import_caps_long_rust_use_and_prefix_only_source_mark_truncated_not_minified(
     assert_eq!(
         ex_prefix.flags & flags::MINIFIED,
         0,
-        "ordinary multi-line >1 MiB file must not be misclassified as MINIFIED"
+        "ordinary multi-line file read in part must not be misclassified as MINIFIED"
     );
 }
 
@@ -638,7 +658,7 @@ const EXCLUDED_DEFAULT_CONSUMERS: &[&str] = &[
 #[test]
 fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs() -> TestResult {
     let repo = TestRepo::build("js-default-reexport-dirs", DEFAULT_REEXPORT_FILES)?;
-    let mut req = ImpactRequest::new(Target::Symbol("paint".into()));
+    let mut req = impact_request(Target::Symbol("paint".into()));
     req.include_name_only = false;
     let Answer::Found(impact) = impact_with_source(&repo.reader()?, Some(&repo.root), &req)? else {
         return Err("expected found impact".into());
@@ -658,7 +678,7 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
     let Answer::Found(found_refs) = refs(
         &repo.reader()?,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("paint".into())),
+        &refs_request(Target::Symbol("paint".into())),
     )?
     else {
         return Err("expected found refs".into());

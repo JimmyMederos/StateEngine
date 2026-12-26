@@ -1,13 +1,16 @@
 //! Applying dirty paths, reconciling lost changes, and scheduling recovery.
-use super::{DEBOUNCE, Engine, FailedOp, IDLE_TICK, UNWATCHED_RECONCILE, set_phase, settle_phase};
+use super::{
+    DEBOUNCE, Engine, FailedOp, RETRY_FAILED, UNWATCHED_RECONCILE, set_phase, settle_phase,
+};
 use crate::service::{
     authorship,
     dirty::{Change, DirtyPath},
     ignores, reconcile,
-    settle::Phase,
+    settle::{Listing, NAMED, Phase},
 };
 use se_atlas::index::{
     IndexError,
+    custody::FULL_READ_LIMIT,
     extract::{flags, imports::Resolver},
 };
 use std::time::{Duration, Instant};
@@ -32,15 +35,18 @@ impl Engine<'_> {
             return Ok(());
         }
         let discovery = self.discover_watched(rules_changed)?;
-        let delta = reconcile::changed(&self.store, &self.source, &discovery.files)?;
-        if delta.changed.len() + delta.gone.len() > 2_000.max(discovery.files.len() / 2) {
+        let delta = reconcile::changed(&self.store, &self.source, &discovery)?;
+        let listed = discovery.files.len() + discovery.links.len();
+        if delta.changed.len() + delta.gone.len() > 2_000.max(listed / 2) {
             return self.cold(Some(discovery));
         }
         self.resolver =
             Resolver::from_root(&self.source, discovery.files.iter().map(String::as_str));
         self.unnamed_failed = 0;
         self.failed.retain(|path, op| {
-            *op == FailedOp::Index && discovery.files.binary_search(path).is_ok()
+            *op == FailedOp::Index
+                && (discovery.files.binary_search(path).is_ok()
+                    || discovery.links.binary_search(path).is_ok())
         });
         self.failed
             .extend(delta.failed.into_iter().map(|path| (path, FailedOp::Index)));
@@ -53,33 +59,54 @@ impl Engine<'_> {
         self.source.check()?;
         // The listing is authoritative once its delta is written; recording it
         // earlier would count the delta's new files twice.
-        self.record_discovery(
-            discovery.complete,
-            discovery.files.len(),
-            u64::from(discovery.unreadable_dirs) + u64::from(discovery.refused_dirs),
-            u64::from(discovery.oversized_ignore_files),
-        );
+        self.record_discovery(Listing::of(&discovery));
         Ok(())
     }
 
     pub(super) fn wait_duration(&self, pending: bool) -> Option<Duration> {
-        let wait = match self.reconcile_failure.as_ref().map(|failure| failure.next) {
-            Some(Some((at, _))) => Some(at.saturating_duration_since(Instant::now())),
-            // Without a watch no dirty work can arrive: retry on the unwatched cadence.
-            Some(None) if self.needs_watch() => {
-                Some(UNWATCHED_RECONCILE.saturating_sub(self.last_reconcile.elapsed()))
-            }
-            Some(None) => None,
-            None if pending => Some(DEBOUNCE),
-            None => Some(IDLE_TICK),
+        let now = Instant::now();
+        let mut wait: Option<Duration> = None;
+        let mut arm = |next: Duration| {
+            wait = Some(wait.map_or(next, |current| current.min(next)));
         };
-        // History waits out a failed reconcile, which idles until its own retry.
-        let history = self.history.is_due() && self.reconcile_failure.is_none();
-        if self.head_waiting.is_some() || history {
-            Some(wait.map_or(DEBOUNCE, |wait| wait.min(DEBOUNCE)))
+        if let Some(failure) = &self.reconcile_failure {
+            match failure.next {
+                Some((at, _)) => arm(at.saturating_duration_since(now)),
+                // Without a watch no dirty work can arrive: retry on the unwatched cadence.
+                None if self.needs_watch() => {
+                    arm(UNWATCHED_RECONCILE.saturating_sub(self.last_reconcile.elapsed()));
+                }
+                None => {}
+            }
         } else {
-            wait
+            if pending {
+                arm(DEBOUNCE);
+            } else if let Ok(dirty) = self.shared.dirty()
+                && let Some(rest) = self.pace.next_wake(&dirty)
+            {
+                arm(rest);
+            }
+            if self.needs_watch() {
+                arm(UNWATCHED_RECONCILE.saturating_sub(self.last_reconcile.elapsed()));
+            }
+            if !self.failed.is_empty() || self.unnamed_failed > 0 {
+                arm(RETRY_FAILED.saturating_sub(self.last_retry.elapsed()));
+            }
+            if let Some((at, _)) = self.relink_retry {
+                arm(at.saturating_duration_since(now));
+            }
+            if self.compact_pending {
+                let policy = se_atlas::index::store::CompactPolicy::default();
+                arm(policy.idle_after.saturating_sub(self.last_write.elapsed()));
+            }
+            if self.history.is_due() {
+                arm(DEBOUNCE);
+            }
         }
+        if self.head_waiting.is_some() {
+            arm(DEBOUNCE);
+        }
+        wait
     }
 
     /// Try unreadable files again, so a transient lock (an antivirus scan,
@@ -138,12 +165,16 @@ impl Engine<'_> {
                 return;
             }
         }
-        let (paths, overflowed, token) = (
+        if self.reconcile_failure.is_none() && !self.pace.due(&dirty) {
+            return;
+        }
+        let (mut paths, overflowed, token) = (
             dirty.snapshot(),
             dirty.overflowed(),
             dirty.begin_reconcile(),
         );
         drop(dirty);
+        paths.retain(|path| self.pace.may_write(path));
         if let Ok(mut progress) = self.shared.progress() {
             progress.batch_running = true;
         }
@@ -263,6 +294,8 @@ pub(super) struct StoreCounts {
     truncated_files: u64,
     resolved_refs: u64,
     name_only_refs: u64,
+    extract_failed_names: Vec<String>,
+    truncated_names: Vec<String>,
 }
 
 impl StoreCounts {
@@ -272,6 +305,8 @@ impl StoreCounts {
         progress.counts.truncated_files = self.truncated_files;
         progress.counts.resolved_references = self.resolved_refs;
         progress.counts.name_only_references = self.name_only_refs;
+        progress.named.extract_failed = self.extract_failed_names;
+        progress.named.truncated = self.truncated_names;
         progress.generation = Some(self.generation);
     }
 }
@@ -284,7 +319,30 @@ pub(super) fn read_store_counts(
         let value = conn.query_row(sql, params, |row| row.get::<_, i64>(0))?;
         u64::try_from(value).map_err(|_| IndexError::Corrupt("negative store count"))
     };
+    let named = |flag: u32| -> se_atlas::index::Result<Vec<(String, i64)>> {
+        let mut select = conn.prepare_cached(
+            "SELECT path, coalesce(size, 0) FROM files WHERE flags & ?1 != 0 ORDER BY path LIMIT ?2",
+        )?;
+        let rows = select.query_map([i64::from(flag), NAMED as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let over = |(path, size): (String, i64)| {
+        let past_the_read = u64::try_from(size).is_ok_and(|size| size > FULL_READ_LIMIT);
+        let what = if past_the_read {
+            format!("only its first {} MiB are read", FULL_READ_LIMIT >> 20)
+        } else {
+            "more words, declarations or imports than are kept".to_owned()
+        };
+        format!("{path} ({what})")
+    };
     Ok(StoreCounts {
+        extract_failed_names: named(flags::EXTRACT_FAILED)?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
+        truncated_names: named(flags::TRUNCATED)?.into_iter().map(over).collect(),
         indexed: count("SELECT count(*) FROM files", &[])?,
         generation: count("SELECT generation FROM meta WHERE singleton=1", &[])?,
         extract_failed: count(
@@ -292,8 +350,8 @@ pub(super) fn read_store_counts(
             &[i64::from(flags::EXTRACT_FAILED)],
         )?,
         truncated_files: count(
-            "SELECT count(*) FROM files WHERE flags & ?1 != 0 AND flags & ?2 = 0",
-            &[i64::from(flags::TRUNCATED), i64::from(flags::MINIFIED)],
+            "SELECT count(*) FROM files WHERE flags & ?1 != 0",
+            &[i64::from(flags::TRUNCATED)],
         )?,
         resolved_refs: count(
             "SELECT count(*) FROM imp WHERE target_file IS NOT NULL",
@@ -351,6 +409,42 @@ mod tests {
         Ok((shared, scratch))
     }
 
+    /// A second worktree lists its files, then waits for the first.
+    #[test]
+    fn worktrees_are_built_one_at_a_time() -> TestResult {
+        let (mut shared, scratch) = fresh_root("turn")?;
+        std::fs::write(scratch.0.join("source/a.rs"), "fn a() {}\n")?;
+        let spec = &mut Arc::get_mut(&mut shared).ok_or("one owner")?.spec;
+        spec.worktree = Some(se_types::code::DescribedWorktree {
+            path: "tree".into(),
+            base: "0".repeat(40),
+        });
+        let first = crate::service::engine::pace::WORKTREE_BUILD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = &shared;
+        std::thread::scope(|scope| {
+            let second = scope.spawn(move || {
+                let mut engine = Engine::open(shared)?;
+                engine.prepare()?;
+                engine.watcher.take().ok_or("a watch")?.stop();
+                file_count(&engine.store, "a.rs").map_err(|error| error.to_string())
+            });
+            let listed = |phase: &Phase| matches!(phase, Phase::Cold { discovered: 1, .. });
+            let until = Instant::now() + Duration::from_secs(20);
+            while !listed(&shared.progress()?.phase) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(3 * DEBOUNCE);
+            assert!(listed(&shared.progress()?.phase) && !second.is_finished());
+            drop(first);
+            let files = second.join().map_err(|_| "the second build died")??;
+            assert_eq!(files, 1);
+            assert_eq!(shared.progress()?.phase, Phase::Ready);
+            Ok(())
+        })
+    }
+
     fn file_count(store: &Store, path: &str) -> rusqlite::Result<i64> {
         store.connection().query_row(
             "SELECT count(*) FROM files WHERE path = ?1",
@@ -385,7 +479,7 @@ mod tests {
                 "secret.ts
 {}
 ",
-                "#".repeat(70_000)
+                "#".repeat(se_atlas::index::rules::MAX_RULE_BYTES)
             ),
         )?;
         engine
@@ -462,7 +556,11 @@ mod tests {
         engine
             .store
             .index_path(&engine.source, &mut engine.resolver, "a.rs")?;
-        engine.record_discovery(true, 1, 0, 0);
+        engine.record_discovery(Listing {
+            complete: true,
+            files: 1,
+            ..Listing::default()
+        });
         engine.refresh();
         {
             let mut progress = shared.progress()?;
@@ -487,6 +585,79 @@ mod tests {
             "count failure must mark index unhealthy, not Current: {state:?}"
         );
         assert!(engine.reconcile_failure.is_some());
+        Ok(())
+    }
+
+    /// Protects: an agent that asks right after its edit, before the disk
+    /// reported it (macOS), is not told that what it moved to a new file is
+    /// gone, and never waits for a file that is kept out.
+    #[test]
+    fn an_edit_nobody_reported_is_indexed_before_the_answer() -> TestResult {
+        let (shared, scratch) = fresh_root("unreported-edit")?;
+        let at = |path: &str| scratch.0.join("source").join(path);
+        std::fs::write(at("old.rs"), "fn moved() {}\n")?;
+        std::fs::write(at("same.rs"), "fn same() {}\n")?;
+        let mut engine = Engine::open(&shared)?;
+        engine.rebuild = false;
+        shared.dirty()?.lose();
+        engine.flush();
+        if let Some(watcher) = engine.watcher.take() {
+            watcher.stop();
+        }
+        std::fs::remove_file(at("old.rs"))?;
+        std::fs::write(at("new.rs"), "fn moved() {}\n")?;
+        std::fs::write(at("same.rs"), "fn same() { moved() }\n")?;
+        std::fs::write(at(".env"), "PRIVATE=1\n")?;
+        std::fs::write(at(".atlasignore"), "out.rs\n")?;
+        std::fs::write(at("out.rs"), "fn out() {}\n")?;
+        let paths = [
+            ".atlasignore",
+            ".env",
+            "new.rs",
+            "old.rs",
+            "out.rs",
+            "same.rs",
+        ];
+        let far = Instant::now() + Duration::from_secs(60);
+        let texts = std::thread::scope(|scope| {
+            let asked = scope.spawn(|| shared.settled_texts(&paths, far));
+            while !asked.is_finished() {
+                engine.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            asked.join()
+        });
+        let texts = texts.map_err(|_| "the question panicked")??;
+        assert!(Instant::now() < far);
+        let known: Vec<&str> = (paths.iter().zip(&texts.texts))
+            .filter_map(|(path, text)| text.as_ref().map(|_| *path))
+            .collect();
+        assert_eq!(known, [".atlasignore", "new.rs", "same.rs"]);
+        assert_eq!(file_count(&engine.store, "old.rs")?, 0);
+
+        // Aggregate byte cap drops over-budget files and sets `incomplete = true`.
+        let capped = shared.settled_texts_capped(&["new.rs", "same.rs"], far, 1)?;
+        assert!(capped.incomplete);
+        assert!(capped.texts.iter().all(Option::is_none));
+
+        // Once compaction is not pending and watch is armed (or simulated armed),
+        // wait_duration(false) returns None (zero 2-second idle polling).
+        engine.compact_pending = false;
+        engine.reconcile_failure = None;
+        engine.head_waiting = None;
+        engine.relink_retry = None;
+        engine.failed.clear();
+        engine.unnamed_failed = 0;
+        if let Ok(mut progress) = shared.progress() {
+            progress.watch = crate::service::settle::Watch::Armed { directories: 1 };
+        }
+        if !engine.history.is_due() {
+            assert_eq!(
+                engine.wait_duration(false),
+                None,
+                "idle engine with armed watch must sleep indefinitely instead of 2s polling"
+            );
+        }
         Ok(())
     }
 }

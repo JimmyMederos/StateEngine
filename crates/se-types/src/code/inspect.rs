@@ -36,6 +36,10 @@ pub enum InspectFocus {
         items: Vec<InspectCandidate>,
         /// The name has more definitions than the index lists.
         capped: bool,
+        /// Fields and enum values of the name, which are no definitions to
+        /// choose from and stay out of `items`.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        members: u32,
     },
 }
 
@@ -45,8 +49,19 @@ pub enum InspectFocus {
 pub struct InspectDefinition {
     pub candidate: InspectCandidate,
     /// The first lines of the definition; `complete` is false when cut short.
+    /// A field or enum value shows the lines of its type around it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<HitBody>,
+    /// What else bears the name: fields and enum values, and for one of those
+    /// the declarations too. The first few of `also_total`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<InspectCandidate>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub also_total: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -58,6 +73,42 @@ pub struct InspectCandidate {
     pub lines: (u32, u32),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig: Option<String>,
+    /// The type, impl or module that holds it, to tell same-named ones apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// Lines found to use this definition, when a list of same-named ones
+    /// could be told apart by them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses: Option<UseCount>,
+    /// Where a type is reopened to add to it, its `impl` blocks or
+    /// extensions: as many as fit, in its own file first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<TypeBlock>,
+    /// Blocks of this type past those listed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_blocks: u32,
+    /// This entry is such a block itself, listed alone because it could belong
+    /// to more than one type, or to one not listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub apart: bool,
+}
+
+/// One `impl` block or extension of a type.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TypeBlock {
+    pub path: RelativePath,
+    /// First and last line, one-based.
+    pub lines: (u32, u32),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig: Option<String>,
+}
+
+/// How many lines use something.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UseCount {
+    pub lines: u32,
+    /// Not every file was read, so there may be more.
+    pub at_least: bool,
 }
 
 /// The paths a diff changed, as impact read them.
@@ -79,6 +130,13 @@ pub struct DiffScope {
     /// Symbols the base revision had in a changed file that are now gone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<RemovedSymbol>,
+    /// What the diff renamed, moved or removed, and
+    /// every line that still uses it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<ChangedName>,
+    /// More names changed than `names` could check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_names: bool,
     /// Changed files that are tests or hold a changed test: run them too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_tests: Vec<RelativePath>,
@@ -93,9 +151,92 @@ pub struct DiffScope {
 pub struct RemovedSymbol {
     pub path: RelativePath,
     pub name: String,
-    /// Another indexed file still holds the name, so the whole file's reach
-    /// is listed for `path`.
+    /// Another indexed file still holds the name; `names` says where.
     pub named_elsewhere: bool,
+}
+
+/// One declaration a diff changed for its users, and what still uses it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ChangedName {
+    /// The file that declared it at the diff's base revision.
+    pub path: RelativePath,
+    pub name: String,
+    pub kind: Option<SymbolKind>,
+    /// The type that holds it, for an enum value, field or method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    pub change: NameChange,
+    /// The lines that still use it, code first; as many as fit.
+    pub uses: Vec<NameUse>,
+    /// Every line found in code, listed or not, and in how many files.
+    pub code: UseTotal,
+    /// The same for comments, strings, docs and configuration.
+    pub text: UseTotal,
+    /// Every further line that holds the same word, whatever it means there.
+    #[serde(default)]
+    pub others: UseTotal,
+    /// The nearest few of those.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near: Vec<NameUse>,
+    /// Files that still import `path`, now gone, without a line of code in
+    /// `uses`; the first few.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub importers: Vec<RelativePath>,
+    /// Every indexed file that may hold the name was read whole.
+    pub complete: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UseTotal {
+    pub lines: u32,
+    pub files: u32,
+}
+
+/// What a diff did to one declaration.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NameChange {
+    Removed,
+    /// The likely new name: the declaration that replaced it reads the same.
+    Renamed {
+        to: String,
+        path: RelativePath,
+        line: u32,
+    },
+    /// The same name is now declared in another changed file.
+    Moved {
+        path: RelativePath,
+        line: u32,
+    },
+}
+
+/// One line that uses a changed name.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NameUse {
+    pub path: RelativePath,
+    pub line: u32,
+    pub text: String,
+    /// The function or type the line sits in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing: Option<String>,
+    pub place: UsePlace,
+    /// Further lines of this file that say the name, counted but not listed:
+    /// a data file lists a couple.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_in_file: u32,
+}
+
+/// Where on its line a name stands.
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UsePlace {
+    Code,
+    Comment,
+    String,
+    Docs,
+    Config,
 }
 
 /// One agent's latest edit of a file, as StateEngine witnessed it.

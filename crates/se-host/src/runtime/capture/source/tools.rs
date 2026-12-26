@@ -12,7 +12,7 @@ pub(super) fn restore(
     }
     let mut state = Tracker::default();
     let mut position = 0;
-    let mut line = Vec::new();
+    let mut line = LineBuffer::default();
     while position < offset {
         deadline.remaining()?;
         let chunk = source
@@ -27,16 +27,8 @@ pub(super) fn restore(
         }
         for byte in chunk.bytes {
             position += 1;
-            line.push(byte);
-            if line.len() > LINE {
-                return Err(SeError::too_large(
-                    "native tool recovery line",
-                    LINE,
-                    line.len(),
-                ));
-            }
-            if byte == b'\n' {
-                observe(&mut state, &line)?;
+            if line.push(byte, "native tool recovery line")? {
+                observe(&mut state, line.bytes())?;
                 line.clear();
             }
         }

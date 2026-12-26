@@ -1,5 +1,5 @@
 //! Compact discovery preserves argument shapes; full schemas and decoding stay authoritative.
-use se_core::ops::{decode_tool, mcp_tools, schema_catalogue};
+use se_core::ops::{decode_operation, decode_tool, mcp_tools, schema_catalogue};
 use se_types::{AgentId, MessageId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -176,39 +176,42 @@ fn compact_required(schema: &Value, field: &str) -> bool {
 
 #[test]
 fn discovery_trims_repeated_detail_without_mutating_full_cli_schemas() -> Check {
-    let before = schema_catalogue(Some("atlas.find"))?.ops.remove(0);
+    let before = schema_catalogue(Some("atlas.ask"))?.ops.remove(0);
     let tools = mcp_tools()?;
-    let find = tools
+    let ask = tools
         .iter()
-        .find(|tool| tool.name == "stateengine_atlas_find")
-        .ok_or("find absent")?;
+        .find(|tool| tool.name == "stateengine_atlas")
+        .ok_or("stateengine_atlas absent")?;
     assert!(before.input.get("$schema").is_some());
     assert!(before.input.get("title").is_some());
     assert!(
-        before.input["properties"]["regex"]
+        before.input["properties"]["section"]
             .get("description")
             .is_some()
     );
-    assert!(find.input_schema.get("$schema").is_none());
-    assert!(find.input_schema.get("title").is_none());
+    assert!(ask.input_schema.get("$schema").is_none());
+    assert!(ask.input_schema.get("title").is_none());
     // Descriptions stay, cut to their first line.
     assert!(
-        find.input_schema["properties"]["regex"]["description"]
+        ask.input_schema["properties"]["limit"]["description"]
             .as_str()
             .is_some_and(|text| !text.is_empty() && !text.contains('\n'))
     );
-    let expanded = shape(&find.input_schema, &find.input_schema, &mut BTreeSet::new())?;
-    assert_eq!(expanded["properties"]["query"]["type"], "string");
+    let expanded = shape(&ask.input_schema, &ask.input_schema, &mut BTreeSet::new())?;
+    assert_eq!(
+        expanded["properties"]["query"]["anyOf"][0]["type"],
+        "string"
+    );
     // "format" is a real argument and must not be mistaken for an annotation.
     assert_eq!(
         expanded["properties"]["format"]["enum"],
         json!(["compact", "json"])
     );
     assert_eq!(expanded["properties"]["format"]["default"], "compact");
-    let after = schema_catalogue(Some("atlas.find"))?.ops.remove(0);
+    let after = schema_catalogue(Some("atlas.ask"))?.ops.remove(0);
     assert_eq!(before.input, after.input);
     assert_eq!(before.output, after.output);
-    let decoded = decode_tool(find.name, json!({"query":"example"}))?;
+    let decoded = decode_tool(ask.name, json!({"query":"example"}))?;
     assert_eq!(decoded.input_schema(), before.input);
     Ok(())
 }
@@ -218,9 +221,9 @@ fn nullable_enums_keep_null_outside_the_enum_constraint() -> Check {
     let tools = mcp_tools()?;
     for (tool_name, field, expected) in [
         (
-            "stateengine_atlas_find",
-            "mode",
-            json!(["exact", "literal", "phrase", "broad", "related"]),
+            "stateengine_atlas",
+            "section",
+            json!(["outline", "refs", "impact", "changes"]),
         ),
         (
             "stateengine_agent_create",
@@ -249,10 +252,10 @@ fn nullable_enums_keep_null_outside_the_enum_constraint() -> Check {
     }
     for arguments in [
         json!({"query":"example"}),
-        json!({"query":"example","mode":null}),
-        json!({"query":"example","mode":"exact"}),
+        json!({"query":"example","section":null}),
+        json!({"query":"example","section":"refs"}),
     ] {
-        decode_tool("stateengine_atlas_find", arguments)?;
+        decode_tool("stateengine_atlas", arguments)?;
     }
     for provider in [Value::Null, json!("claude"), json!("codex")] {
         decode_tool(
@@ -263,8 +266,8 @@ fn nullable_enums_keep_null_outside_the_enum_constraint() -> Check {
     }
     assert!(
         decode_tool(
-            "stateengine_atlas_find",
-            json!({"query":"example","mode":"invalid"})
+            "stateengine_atlas",
+            json!({"query":"example","section":"invalid"})
         )
         .is_err()
     );
@@ -277,9 +280,10 @@ fn tagged_targets_and_mutation_payloads_keep_their_actual_json_shapes() -> Check
         json!({"Symbol":{"Name":{"name":"example"}}}),
         json!({"File":"src/example.rs"}),
     ] {
-        let decoded = decode_tool(
-            "stateengine_atlas_inspect",
+        let decoded = decode_operation(
+            "atlas.inspect",
             json!({"target":target,"format":"json"}),
+            None,
         )?;
         assert_eq!(serde_json::to_value(decoded)?["input"]["format"], "json");
     }
@@ -322,20 +326,17 @@ fn tagged_targets_and_mutation_payloads_keep_their_actual_json_shapes() -> Check
 fn compact_discovery_does_not_relax_runtime_validation() -> Check {
     let message = MessageId::from_parts(1, [4; 10])?;
     for (tool, arguments) in [
+        ("stateengine_atlas", json!({"query":"example","limit":0})),
         (
-            "stateengine_atlas_find",
-            json!({"query":"example","limit":0}),
-        ),
-        (
-            "stateengine_atlas_find",
+            "stateengine_atlas",
             json!({"query":"example","byte_budget":1}),
         ),
         (
-            "stateengine_atlas_find",
+            "stateengine_atlas",
             json!({"query":"example","format":"invalid"}),
         ),
         (
-            "stateengine_atlas_find",
+            "stateengine_atlas",
             json!({"query":"example","unknown":true}),
         ),
         (

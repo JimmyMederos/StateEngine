@@ -5,14 +5,9 @@
 mod support;
 
 use rusqlite::params;
-use se_atlas::query::{
-    Answer, Target,
-    hooks::hooks,
-    impact::{ImpactRequest, impact},
-    refs::{RefsRequest, refs},
-};
+use se_atlas::query::{Answer, Target, hooks::hooks, impact::impact, refs::refs};
 use se_types::{AgentId, HumanId, code::AtlasPrincipal};
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, impact_request, refs_request};
 
 const LIB: &str = "pub mod app;\npub mod reader;\n";
 const READER: &str = "pub struct QueryReader;\npub fn open_store() {}\n";
@@ -25,7 +20,7 @@ fn ref_paths(repo: &TestRepo, name: &str) -> Result<RefLines, Box<dyn std::error
     let Answer::Found(found) = refs(
         &repo.reader()?,
         &repo.root,
-        &RefsRequest::new(Target::Symbol(name.into())),
+        &refs_request(Target::Symbol(name.into())),
     )?
     else {
         return Err(format!("{name} must resolve").into());
@@ -63,8 +58,7 @@ fn qualified_callers_reach_refs_impact_and_hooks() -> TestResult {
     );
     let reader = repo.reader()?;
     for name in ["QueryReader", "open_store"] {
-        let Answer::Found(found) =
-            impact(&reader, &ImpactRequest::new(Target::Symbol(name.into())))?
+        let Answer::Found(found) = impact(&reader, &impact_request(Target::Symbol(name.into())))?
         else {
             return Err(format!("impact of {name} must resolve").into());
         };

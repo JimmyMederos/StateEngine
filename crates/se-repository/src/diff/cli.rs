@@ -3,7 +3,7 @@
 use crate::ChangedPaths;
 use se_proc::{ContainedChild, ContainedChildSpec};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::OsString,
     io::Read,
     path::Path,
@@ -51,6 +51,8 @@ pub(crate) fn changed_paths(
         paths: Vec::new(),
         more: false,
         hunks: crate::Hunks::new(),
+        deleted: BTreeMap::new(),
+        added: BTreeSet::new(),
     };
     let mut seen = HashSet::new();
     collect_nul_paths(&diff_bytes, max, &mut found, &mut seen);
@@ -58,6 +60,10 @@ pub(crate) fn changed_paths(
     for path in found.paths.iter().take(super::hunks::MAX_FILES) {
         if let Some(hunks) = file_hunks(root, base, path, deadline) {
             found.hunks.insert(path.clone(), hunks);
+        } else if is_absent(&root.join(path))
+            && let Some(text) = base_text(root, base, path, deadline)
+        {
+            found.deleted.insert(path.clone(), text);
         }
     }
     if found.more {
@@ -71,7 +77,9 @@ pub(crate) fn changed_paths(
     else {
         return Ok(None);
     };
+    let tracked = found.paths.len();
     collect_nul_paths(&untracked_bytes, max, &mut found, &mut seen);
+    found.added = found.paths.iter().skip(tracked).cloned().collect();
     Ok(Some(found))
 }
 
@@ -96,10 +104,22 @@ fn file_hunks(root: &Path, base: &str, path: &str, deadline: Instant) -> Option<
         path,
     ])?;
     let runs = super::hunks::parse_unified(&diff)?;
-    let text = read(&["cat-file", "blob", &format!("{base}:./{path}")])?;
-    (text.len() <= super::hunks::MAX_BYTES)
-        .then(|| runs.over(text))
+    runs.over(base_text(root, base, path, deadline)?)
+}
+
+/// One file's text at `base`, when it is of bounded size.
+fn base_text(root: &Path, base: &str, path: &str, deadline: Instant) -> Option<Vec<u8>> {
+    let blob = format!("{base}:./{path}");
+    let text = run_git(root, &["cat-file", "blob", &blob], deadline);
+    text.ok()
         .flatten()
+        .filter(|text| text.len() <= super::hunks::MAX_BYTES)
+}
+
+/// Whether nothing stands at `path`; a name that cannot be checked may exist.
+fn is_absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn collect_nul_paths(

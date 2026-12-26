@@ -7,14 +7,14 @@ mod support;
 
 use se_atlas::query::{
     Answer, Resolved, Target,
-    refs::{RefAccuracy, RefsRequest, refs},
+    refs::{RefAccuracy, refs},
     resolve,
 };
 use se_atlas::render;
 use se_atlas::search::{HitField, SearchRequest, search};
 use se_types::code::*;
 use std::time::Duration;
-use support::{TestRepo, TestResult};
+use support::{TestRepo, TestResult, refs_request};
 
 #[test]
 fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() -> TestResult {
@@ -73,8 +73,7 @@ fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() 
         Target::Symbol("text".into()),
         Target::Auto("crates/se-render/src/terminal.rs:3".into()),
     ] {
-        let Answer::Found(found) = refs(&reader, &repo.root, &RefsRequest::new(target.clone()))?
-        else {
+        let Answer::Found(found) = refs(&reader, &repo.root, &refs_request(target.clone()))? else {
             return Err(format!("{target:?} must resolve").into());
         };
         for group in &found.groups {
@@ -121,7 +120,7 @@ fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() 
     let Answer::Found(file_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("crates/se-render/src/terminal.rs:1".into())),
+        &refs_request(Target::Auto("crates/se-render/src/terminal.rs:1".into())),
     )?
     else {
         return Err("FILE:LINE on header comment must resolve to file".into());
@@ -142,7 +141,7 @@ fn refs_excludes_comments_and_strings_and_never_labels_comments_imported_file() 
     let Answer::Found(py_refs) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Symbol("emit".into())),
+        &refs_request(Target::Symbol("emit".into())),
     )?
     else {
         return Err("emit must resolve".into());
@@ -235,7 +234,7 @@ fn qualified_symbol_lookups_resolve_modules_types_and_multi_segment_paths() -> T
         let Answer::Found(found) = refs(
             &reader,
             &repo.root,
-            &RefsRequest::new(Target::Auto(query.into())),
+            &refs_request(Target::Auto(query.into())),
         )?
         else {
             return Err(format!("refs for {query} must resolve").into());
@@ -344,7 +343,7 @@ fn common_name_refs_ignore_local_vars_fields_and_prose() -> TestResult {
     let Answer::Found(found) = refs(
         &reader,
         &repo.root,
-        &RefsRequest::new(Target::Auto("terminal::text".into())),
+        &refs_request(Target::Auto("terminal::text".into())),
     )?
     else {
         return Err("terminal::text must resolve".into());
@@ -359,7 +358,7 @@ fn common_name_refs_ignore_local_vars_fields_and_prose() -> TestResult {
     assert_eq!(lines, [(8, ReferenceKind::Call)]);
 
     // ReferenceKind filter on RefsRequest.
-    let mut only_imports = RefsRequest::new(Target::Auto("terminal::text".into()));
+    let mut only_imports = refs_request(Target::Auto("terminal::text".into()));
     only_imports.kinds = vec![ReferenceKind::Import];
     let Answer::Found(imp_only) = refs(&reader, &repo.root, &only_imports)? else {
         return Err("filtered refs must resolve".into());
@@ -462,6 +461,7 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
             kind: Some(SymbolKind::Function),
             method: FindMethod::ExactName,
             accuracy: None,
+            enclosing_name: None,
         }),
         reason: HitReason {
             mode: SearchMode::Exact,
@@ -471,6 +471,7 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
             cited_messages: 0,
             text_only: false,
             related: false,
+            matched: Vec::new(),
         },
         rank_version: 5,
         body: None,
@@ -483,6 +484,7 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
             kind: None,
             method: FindMethod::MetadataFts,
             accuracy: None,
+            enclosing_name: None,
         }),
         reason: sym_hit.reason.clone(),
         rank_version: 5,
@@ -496,6 +498,7 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
             kind: None,
             method: FindMethod::Text,
             accuracy: None,
+            enclosing_name: None,
         }),
         reason: HitReason {
             text_only: true,
@@ -507,18 +510,176 @@ fn render_hit_line_distinguishes_symbol_path_and_text_hits() -> TestResult {
     let sym_line = render::hit_line(&sym_hit);
     let path_line = render::hit_line(&path_hit);
     let text_line = render::hit_line(&text_hit);
-    assert!(
-        sym_line.contains("Function") && sym_line.contains("· symbol"),
-        "{sym_line}"
+    assert_eq!(
+        sym_line,
+        "crates/se-render/src/terminal.rs:1 definition: pub fn text(s: &str)"
     );
-    assert!(
-        path_line == "crates/se-render/src/text.rs · Exact · path",
-        "path hit must not repeat path twice: {path_line}"
-    );
-    assert!(
-        text_line.contains("· text-only") && !text_line.contains("· symbol"),
-        "{text_line}"
+    // The path is said once, and why it matched.
+    assert_eq!(path_line, "crates/se-render/src/text.rs (path match)");
+    assert_eq!(
+        text_line,
+        "crates/a/src/noise.rs:1 // comment mentioning text"
     );
 
+    Ok(())
+}
+
+/// Types, classes and constants that share a name with one in a module the
+/// file imports something else of, or merely stands beside.
+#[test]
+fn a_use_is_certain_only_where_the_name_itself_is_imported() -> TestResult {
+    let repo = TestRepo::build(
+        "refs-namesakes",
+        &[
+            (
+                "py/mail_cli.py",
+                "class Fixture:\n    pass\nLIMIT = 1\ndef helper():\n    pass\n",
+            ),
+            (
+                "py/review.py",
+                "from mail_cli import helper\nclass Fixture:\n    pass\nLIMIT = 2\nx = Fixture()\n",
+            ),
+            (
+                "py/named.py",
+                "from mail_cli import (\n    Fixture,\n    LIMIT as MOST,\n)\nf = Fixture()\nprint(MOST)\n",
+            ),
+            (
+                "py/both.py",
+                "import review\nfrom mail_cli import Fixture\ng = Fixture()\n",
+            ),
+            ("py/spaced.py", "import review\nh = review.Fixture()\n"),
+            ("py/open.py", "from mail_cli import *\nk = Fixture()\n"),
+            (
+                "py/beside.py",
+                "def made(Fixture):\n    pass\nmade(Fixture)\n",
+            ),
+            ("ts/a.ts", "export class Conf {}\n"),
+            ("ts/b.ts", "export class Conf {}\nexport function fb() {}\n"),
+            (
+                "ts/c.ts",
+                "import { Conf } from \"./a\"\nimport { fb } from \"./b\"\nfb()\nexport const c = new Conf()\n",
+            ),
+        ],
+    )?;
+    let reader = repo.reader()?;
+    let uses = |target: &str,
+                sure: bool|
+     -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
+        let request = refs_request(Target::Auto(target.into()));
+        let Answer::Found(found) = refs(&reader, &repo.root, &request)? else {
+            return Err(format!("{target} must resolve").into());
+        };
+        let groups = found.groups.iter();
+        let groups = groups.filter(|group| (group.accuracy == RefAccuracy::ImportedFile) == sure);
+        let mut lines: Vec<(String, u32)> = groups
+            .flat_map(|group| {
+                group
+                    .lines
+                    .iter()
+                    .map(|line| (group.path.clone(), line.line))
+            })
+            .collect();
+        lines.sort();
+        Ok(lines)
+    };
+    let at = |lines: &[(&str, u32)]| -> Vec<(String, u32)> {
+        let lines = lines.iter();
+        lines
+            .map(|(path, line)| ((*path).to_owned(), *line))
+            .collect()
+    };
+    assert_eq!(
+        uses("py/review.py:2", true)?,
+        at(&[("py/review.py", 5), ("py/spaced.py", 2)])
+    );
+    assert_eq!(
+        uses("py/mail_cli.py:1", true)?,
+        at(&[
+            ("py/both.py", 2),
+            ("py/both.py", 3),
+            ("py/named.py", 2),
+            ("py/named.py", 5),
+            ("py/open.py", 2),
+        ])
+    );
+    assert_eq!(uses("py/mail_cli.py:1", false)?, at(&[("py/beside.py", 3)]));
+    assert_eq!(uses("ts/b.ts:1", true)?, at(&[]));
+    assert_eq!(
+        uses("ts/a.ts:1", true)?,
+        at(&[("ts/c.ts", 1), ("ts/c.ts", 4)])
+    );
+    Ok(())
+}
+
+/// Many types of the name in another language leave no one in doubt.
+#[test]
+fn a_file_that_imports_a_namesake_is_no_possible_use_however_common_the_name() -> TestResult {
+    let rust: Vec<String> = (0..70).map(|n| format!("a/s{n:02}.rs")).collect();
+    let mut files: Vec<(&str, &str)> = rust
+        .iter()
+        .map(|path| (path.as_str(), "pub struct Fixture;\n"))
+        .collect();
+    files.extend([
+        ("py/mail_cli.py", "class Fixture:\n    pass\n"),
+        ("py/review.py", "class Fixture:\n    pass\nx = Fixture()\n"),
+        (
+            "py/user.py",
+            "from mail_cli import Fixture\nf = Fixture()\n",
+        ),
+    ]);
+    let repo = TestRepo::build("refs-common-namesake", &files)?;
+    let request = refs_request(Target::Auto("py/review.py:1".into()));
+    let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
+        return Err("the class must resolve".into());
+    };
+    let paths: Vec<&str> = found
+        .groups
+        .iter()
+        .map(|group| group.path.as_str())
+        .collect();
+    assert_eq!(paths, ["py/review.py"], "{found:?}");
+    Ok(())
+}
+
+/// A path in the code to one item of a module brings no other name of it, so
+/// an import by name from elsewhere is what the bare name means.
+#[test]
+fn an_import_by_name_beats_a_path_to_something_beside_a_namesake() -> TestResult {
+    let user = |from: &str| {
+        format!(
+            "use crate::{from}::Outline;\npub fn r(o: Outline) {{\n    crate::outline::draw();\n}}\n"
+        )
+    };
+    let (wire, prelude) = (user("wire"), user("prelude"));
+    let both = format!("{wire}pub fn q(o: crate::outline::Outline) {{}}\n");
+    let repo = TestRepo::build(
+        "refs-named-elsewhere",
+        &[
+            (
+                "src/lib.rs",
+                "mod outline;\nmod prelude;\nmod wire;\nmod a;\nmod b;\nmod c;\n",
+            ),
+            ("src/outline.rs", "pub struct Outline;\npub fn draw() {}\n"),
+            ("src/wire.rs", "pub struct Outline;\n"),
+            ("src/prelude.rs", "pub use crate::outline::Outline;\n"),
+            ("src/a.rs", wire.as_str()),
+            ("src/b.rs", prelude.as_str()),
+            ("src/c.rs", both.as_str()),
+        ],
+    )?;
+    let request = refs_request(Target::Auto("src/outline.rs:1".into()));
+    let Answer::Found(found) = refs(&repo.reader()?, &repo.root, &request)? else {
+        return Err("the struct must resolve".into());
+    };
+    let sure = |path: &str| -> Vec<u32> {
+        let groups = found.groups.iter().filter(|group| group.path == path);
+        let groups = groups.filter(|group| group.accuracy == RefAccuracy::ImportedFile);
+        groups
+            .flat_map(|group| group.lines.iter().map(|line| line.line))
+            .collect()
+    };
+    assert_eq!(sure("src/a.rs"), [0u32; 0], "{found:?}");
+    assert_eq!(sure("src/b.rs"), [2], "{found:?}");
+    assert_eq!(sure("src/c.rs"), [5], "{found:?}");
     Ok(())
 }

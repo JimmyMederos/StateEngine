@@ -2,28 +2,47 @@
 use crate::index::{
     Result,
     custody::SourceFile,
-    extract::{Extracted, Symbol, covers::Cover, file_key, parents_first},
+    extract::{
+        self, Extracted, Symbol, covers::Cover, file_key, parents_first, rust::macros::CallArg,
+    },
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
 /// One extracted file with its resolved import targets, ready to write.
 pub(crate) struct FileRecord {
     pub path: String,
-    pub size: u64,
-    pub mtime_ns: i64,
-    pub ident: [u8; 32],
+    /// Facts of the bytes that were read; a link has none.
+    pub facts: Option<FileFacts>,
     pub extracted: Extracted,
     /// Target file ids per entry of `extracted.imports` (empty when unresolved).
     pub targets: Vec<Vec<i64>>,
 }
 
+pub(crate) struct FileFacts {
+    size: i64,
+    mtime_ns: i64,
+    ident: [u8; 32],
+}
+
 impl FileRecord {
+    /// A link's record: found by its own path, never followed.
+    pub fn link(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            facts: None,
+            extracted: extract::link(path),
+            targets: Vec::new(),
+        }
+    }
+
     pub fn new(path: &str, source: &SourceFile, extracted: Extracted) -> Self {
         Self {
             path: path.to_owned(),
-            size: source.size,
-            mtime_ns: source.mtime_ns,
-            ident: source.ident,
+            facts: Some(FileFacts {
+                size: i64::try_from(source.size).unwrap_or(i64::MAX),
+                mtime_ns: source.mtime_ns,
+                ident: source.ident,
+            }),
             targets: vec![Vec::new(); extracted.imports.len()],
             extracted,
         }
@@ -37,7 +56,7 @@ pub(crate) fn upsert_file(
     id: Option<i64>,
     record: &FileRecord,
 ) -> Result<i64> {
-    let size = i64::try_from(record.size).unwrap_or(i64::MAX);
+    let facts = record.facts.as_ref();
     let id = tx
         .prepare_cached(
             "INSERT INTO files(id, key, path, lang, size, mtime_ns, ident, hash, flags)
@@ -53,9 +72,9 @@ pub(crate) fn upsert_file(
                 file_key(&record.path).as_slice(),
                 record.path,
                 record.extracted.lang.as_str(),
-                size,
-                record.mtime_ns,
-                record.ident.as_slice(),
+                facts.map(|facts| facts.size),
+                facts.map(|facts| facts.mtime_ns),
+                facts.map(|facts| facts.ident.as_slice()),
                 record.extracted.hash.as_slice(),
                 record.extracted.flags,
             ],
@@ -103,6 +122,12 @@ pub(crate) fn export_code(symbol: &Symbol) -> i64 {
     i64::from(symbol.named_export) | (i64::from(symbol.default_export) << 1)
 }
 
+/// The value stored in `sym.accuracy`: the file's own `accuracy`, or which
+/// macro argument names a symbol only a macro call declares.
+pub(crate) fn accuracy_code(symbol: &Symbol, accuracy: i64) -> i64 {
+    symbol.made.map_or(accuracy, CallArg::code)
+}
+
 pub(crate) fn insert_symbol(
     insert: &mut rusqlite::Statement<'_>,
     symbol: &Symbol,
@@ -119,7 +144,7 @@ pub(crate) fn insert_symbol(
         symbol.kind.code(),
         symbol.line,
         symbol.end_line,
-        accuracy,
+        accuracy_code(symbol, accuracy),
         export_code(symbol),
         symbol.sig,
         symbol.sig_hash,
@@ -229,13 +254,22 @@ pub(crate) fn clear_index(tx: &Transaction<'_>) -> Result<()> {
          DELETE FROM vocab_post; DELETE FROM vocab; DELETE FROM files;
          UPDATE meta SET discovery_complete=0, manifest_digest=NULL WHERE singleton=1;",
     )?;
-    set_state(tx, &serde_json::json!({ "cold_posted_through": 0 }))
+    // Word ids start over, so whoever still holds words has to be able to tell.
+    tx.execute(
+        "UPDATE meta SET state_json=json_object('cold_posted_through', 0,
+                                               'wiped', hex(randomblob(16)))
+         WHERE singleton=1",
+        [],
+    )?;
+    Ok(())
 }
 
-pub(crate) fn set_state(tx: &Transaction<'_>, state: &serde_json::Value) -> Result<()> {
+/// The build is done: every file's words are posted.
+pub(crate) fn all_posted(tx: &Transaction<'_>) -> Result<()> {
     tx.execute(
-        "UPDATE meta SET state_json=?1 WHERE singleton=1",
-        [state.to_string()],
+        "UPDATE meta SET state_json=json_remove(state_json, '$.cold_posted_through')
+         WHERE singleton=1",
+        [],
     )?;
     Ok(())
 }

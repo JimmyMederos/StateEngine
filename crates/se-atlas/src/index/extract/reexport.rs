@@ -5,6 +5,9 @@
 //! `export { A, X as Y, default as Z } from './m'`), and namespace bindings
 //! (`export * as ns from './m'`) without lossy collapse when combined on one
 //! import spelling.
+use super::declared::ident_byte;
+use super::members::split_top;
+use super::symbols::word_sites;
 
 /// Whether an edge carries an unaliased Go package import (`import "pkg/path"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,15 +82,16 @@ impl ReexportSpec {
     pub fn merge(&mut self, other: Self) {
         self.wildcard |= other.wildcard;
         self.import_wildcard |= other.import_wildcard;
-        merge_sorted(&mut self.bindings, other.bindings);
-        merge_sorted(&mut self.namespaces, other.namespaces);
-        merge_sorted(&mut self.import_defaults, other.import_defaults);
-        merge_sorted(&mut self.import_namespaces, other.import_namespaces);
-        merge_sorted(&mut self.import_aliases, other.import_aliases);
+        self.bindings.extend(other.bindings);
+        self.namespaces.extend(other.namespaces);
+        self.import_defaults.extend(other.import_defaults);
+        self.import_namespaces.extend(other.import_namespaces);
+        self.import_aliases.extend(other.import_aliases);
         self.dynamic_default |= other.dynamic_default;
         if other.import_pkg_default.is_present() {
             self.import_pkg_default = PkgDefaultImport::Present;
         }
+        *self = std::mem::take(self).settled();
     }
 
     /// Canonical encoding for `imp.reexport_names`.
@@ -106,16 +110,9 @@ impl ReexportSpec {
         for ns in sorted_unique(&self.namespaces) {
             lines.push(format!("*={ns}"));
         }
-        let mut bindings: Vec<(&str, &str)> = self
-            .bindings
-            .iter()
-            .map(|(src, alias)| (src.as_str(), alias.as_str()))
-            .collect();
-        bindings.sort_unstable();
-        bindings.dedup();
-        for (src, alias) in bindings {
+        for (src, alias) in sorted_unique(&self.bindings) {
             if src == alias {
-                lines.push(src.to_owned());
+                lines.push(src.clone());
             } else {
                 lines.push(format!("{src}={alias}"));
             }
@@ -129,15 +126,9 @@ impl ReexportSpec {
         for ns in sorted_unique(&self.import_namespaces) {
             lines.push(format!("<*={ns}"));
         }
-        let mut aliases: Vec<(&str, &str)> = self
-            .import_aliases
-            .iter()
-            .filter(|(src, local)| !src.is_empty() && !local.is_empty())
-            .map(|(src, local)| (src.as_str(), local.as_str()))
-            .collect();
-        aliases.sort_unstable();
-        aliases.dedup();
-        for (src, local) in aliases {
+        let aliases = self.import_aliases.iter();
+        let named = aliases.filter(|(src, local)| !src.is_empty() && !local.is_empty());
+        for (src, local) in sorted_unique(named) {
             lines.push(format!("<{src}={local}"));
         }
         if self.dynamic_default {
@@ -199,30 +190,24 @@ impl ReexportSpec {
                 spec.bindings.push((line.to_owned(), line.to_owned()));
             }
         }
-        spec.bindings.sort_unstable();
-        spec.bindings.dedup();
-        spec.namespaces.sort_unstable();
-        spec.namespaces.dedup();
-        spec.import_defaults.sort_unstable();
-        spec.import_defaults.dedup();
-        spec.import_namespaces.sort_unstable();
-        spec.import_namespaces.dedup();
-        spec.import_aliases.sort_unstable();
-        spec.import_aliases.dedup();
-        spec
+        spec.settled()
+    }
+
+    /// Every list in order, each entry once.
+    fn settled(self) -> Self {
+        Self {
+            bindings: sorted_unique(self.bindings),
+            namespaces: sorted_unique(self.namespaces),
+            import_defaults: sorted_unique(self.import_defaults),
+            import_namespaces: sorted_unique(self.import_namespaces),
+            import_aliases: sorted_unique(self.import_aliases),
+            ..self
+        }
     }
 }
 
-fn merge_sorted<T: Ord>(dst: &mut Vec<T>, src: Vec<T>) {
-    if !src.is_empty() {
-        dst.extend(src);
-        dst.sort_unstable();
-        dst.dedup();
-    }
-}
-
-fn sorted_unique(items: &[String]) -> Vec<&str> {
-    let mut out: Vec<&str> = items.iter().map(String::as_str).collect();
+fn sorted_unique<T: Ord>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    let mut out = Vec::from_iter(items);
     out.sort_unstable();
     out.dedup();
     out
@@ -242,15 +227,17 @@ pub(crate) fn merge_encoded(
     *dst_raw = dst.encode();
 }
 
+/// What a clause names: its text before `from`, past a leading `type`.
+fn clause_body(clause: &str) -> Option<&str> {
+    let body = clause[..word_sites(clause, "from").last()?].trim();
+    Some(strip_leading_type(body).unwrap_or(body))
+}
+
 /// Parse the clause between JS/TS `export` and the opening quote of `from '...'`.
 pub(crate) fn parse_js_clause(clause: &str) -> ReexportSpec {
-    let Some(from_at) = last_from_keyword(clause) else {
+    let Some(body) = clause_body(clause) else {
         return ReexportSpec::default();
     };
-    let mut body = clause[..from_at].trim();
-    if let Some(rest) = strip_leading_type(body) {
-        body = rest;
-    }
     if let Some(after_star) = body.strip_prefix('*') {
         let rest = after_star.trim();
         if rest.is_empty() {
@@ -267,15 +254,8 @@ pub(crate) fn parse_js_clause(clause: &str) -> ReexportSpec {
     if let (Some(open), Some(close)) = (body.find('{'), body.rfind('}'))
         && open < close
     {
-        let mut bindings = Vec::new();
-        for item in body[open + 1..close].split(',') {
-            let Some(pair) = parse_js_specifier(item) else {
-                continue;
-            };
-            bindings.push(pair);
-        }
-        bindings.sort_unstable();
-        bindings.dedup();
+        let items = body[open + 1..close].split(',');
+        let bindings = sorted_unique(items.filter_map(parse_js_specifier));
         return ReexportSpec {
             bindings,
             ..ReexportSpec::default()
@@ -293,13 +273,9 @@ pub(crate) fn parse_js_clause(clause: &str) -> ReexportSpec {
 /// Parse the clause between JS/TS `import` and the opening quote of `from '...'`
 /// to retain default-import and namespace-import local bindings on this import edge.
 pub(crate) fn parse_js_import_clause(clause: &str) -> ReexportSpec {
-    let Some(from_at) = last_from_keyword(clause) else {
+    let Some(body) = clause_body(clause) else {
         return ReexportSpec::default();
     };
-    let mut body = clause[..from_at].trim();
-    if let Some(rest) = strip_leading_type(body) {
-        body = rest;
-    }
     let mut spec = ReexportSpec::default();
     let mut rest = body;
     if !rest.starts_with('{') && !rest.starts_with('*') {
@@ -329,13 +305,7 @@ pub(crate) fn parse_js_import_clause(clause: &str) -> ReexportSpec {
             }
         }
     }
-    spec.import_defaults.sort_unstable();
-    spec.import_defaults.dedup();
-    spec.import_namespaces.sort_unstable();
-    spec.import_namespaces.dedup();
-    spec.import_aliases.sort_unstable();
-    spec.import_aliases.dedup();
-    spec
+    spec.settled()
 }
 
 fn parse_js_specifier(raw: &str) -> Option<(String, String)> {
@@ -373,16 +343,7 @@ fn strip_leading_as(text: &str) -> Option<&str> {
 
 fn starts_with_word(text: &str, word: &str) -> bool {
     text.strip_prefix(word)
-        .is_some_and(|rest| !rest.as_bytes().first().copied().is_some_and(is_ident_byte))
-}
-
-fn last_from_keyword(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    text.rmatch_indices("from").map(|(at, _)| at).find(|&at| {
-        let before = at.checked_sub(1).map(|p| bytes[p]);
-        let after = bytes.get(at + 4).copied();
-        !before.is_some_and(is_ident_byte) && !after.is_some_and(is_ident_byte)
-    })
+        .is_some_and(|rest| !rest.as_bytes().first().copied().is_some_and(ident_byte))
 }
 
 fn split_as_keyword(text: &str) -> Option<(&str, &str)> {
@@ -398,12 +359,8 @@ fn split_as_keyword(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
 fn is_js_ident(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(is_ident_byte)
+    !text.is_empty() && text.bytes().all(ident_byte)
 }
 
 /// Parse one Rust `pub use` expanded leaf into a [`ReexportSpec`].
@@ -547,7 +504,7 @@ pub(crate) fn expand_rust_tree(
     match tree.find('{') {
         Some(open) if tree.ends_with('}') => {
             let base = join(tree[..open].trim_end_matches("::"));
-            for part in split_top_level(&tree[open + 1..tree.len() - 1]) {
+            for part in split_top(&tree[open + 1..tree.len() - 1], b',') {
                 let (item, alias) = split_rust_alias(part);
                 match item {
                     "" => {}
@@ -582,25 +539,6 @@ fn split_rust_alias(item: &str) -> (&str, Option<&str>) {
         Some((path, alias)) => (path.trim(), Some(alias.trim()).filter(|a| !a.is_empty())),
         None => (item.trim(), None),
     }
-}
-
-fn split_top_level(text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, b) in text.bytes().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            b',' if depth == 0 => {
-                parts.push(text[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(text[start..].trim());
-    parts
 }
 
 #[cfg(test)]

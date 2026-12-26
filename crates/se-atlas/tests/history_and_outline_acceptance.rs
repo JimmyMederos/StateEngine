@@ -67,16 +67,22 @@ fn js_ts_outline_default_params_callbacks_typed_arrows_and_header_cap() -> TestR
             ("build", SymbolKind::Function, true),
             ("f", SymbolKind::Function, true),
             ("Runner", SymbolKind::Class, true),
+            ("list", SymbolKind::Field, false),
             ("add", SymbolKind::Method, false),
             ("onDone", SymbolKind::Method, false),
             ("run", SymbolKind::Method, false),
+            ("hugeDefault", SymbolKind::Function, true),
             ("afterResumedCap", SymbolKind::Function, true),
+            ("hugeParams", SymbolKind::Function, true),
             ("afterLineCap", SymbolKind::Function, true),
         ]
     );
-    assert!(!summary.iter().any(|(name, _, _)| *name == "list"));
-    assert!(!summary.iter().any(|(name, _, _)| *name == "hugeDefault"));
-    assert!(!summary.iter().any(|(name, _, _)| *name == "hugeParams"));
+    // A header past its cap still names its function, down to its last line.
+    for name in ["hugeDefault", "hugeParams"] {
+        let lines = extracted.symbols.iter().find(|s| s.name == name);
+        let lines = lines.map(|s| s.end_line - s.line);
+        assert_eq!(lines, Some(39), "{name}");
+    }
 
     // Confirm the same outline persists through the store and outline query.
     let repo = TestRepo::build("jsts-outline", &[("web/runner.ts", &source)])?;
@@ -102,10 +108,29 @@ fn js_ts_outline_default_params_callbacks_typed_arrows_and_header_cap() -> TestR
             ("add", Some(SymbolKind::Method), 1),
             ("onDone", Some(SymbolKind::Method), 1),
             ("run", Some(SymbolKind::Method), 1),
+            ("hugeDefault", Some(SymbolKind::Function), 0),
             ("afterResumedCap", Some(SymbolKind::Function), 0),
+            ("hugeParams", Some(SymbolKind::Function), 0),
             ("afterLineCap", Some(SymbolKind::Function), 0),
         ]
     );
+    Ok(())
+}
+
+/// No `;` is seen inside `$( ... )+`, so the text after the constant there
+/// outgrows its cap; the constant is still one line, not the whole `impl`.
+#[test]
+fn a_constant_in_a_macro_repetition_ends_at_its_own_semicolon() -> TestResult {
+    let methods: String = (0..40)
+        .map(|n| format!("            pub fn f{n}(&self) -> u8 {{ {n} }}\n"))
+        .collect();
+    let source = format!(
+        "macro_rules! ids {{\n    ($($name:ident),+) => {{ $(\n        impl $name {{\n            pub const PREFIX: u8 = 1;\n{methods}        }}\n    )+ }};\n}}\n"
+    );
+    let extracted = extract("src/id.rs", source.as_bytes(), false);
+    let prefix = extracted.symbols.iter().find(|s| s.name == "PREFIX");
+    let prefix = prefix.ok_or("PREFIX must be found")?;
+    assert_eq!((prefix.line, prefix.end_line), (4, 4));
     Ok(())
 }
 

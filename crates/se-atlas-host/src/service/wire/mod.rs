@@ -6,18 +6,20 @@ pub(crate) mod history;
 pub(crate) mod nav;
 pub(crate) mod outline;
 pub(crate) mod records;
+pub(crate) mod trace;
 
-use se_atlas::index::extract::{LanguageTag, SymbolKind as V5Kind, file_key};
+use se_atlas::index::extract::{LanguageTag, file_key};
+pub(crate) use se_atlas::query::wire_kind as kind;
 use se_types::code::AtlasText as _;
 use se_types::{
     Cursor, Omission, OmissionReason, Page, Read, Result, SeError, Sequence, Source, StopReason,
     Window, WindowFields,
     code::{
-        Answer, AtlasCursor, CodePointer, ContentHash, FileId, IndexSummary, Language, Position,
-        QueryBudget, RelativePath, SnapshotFreshness, Span, SymbolKind,
+        Answer, AtlasCursor, CodePointer, ContentHash, FileId, IndexState, IndexSummary, Language,
+        Position, QueryBudget, RelativePath, SearchScope, SnapshotFreshness, Span,
     },
 };
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 pub(crate) fn answer<T>(index: &IndexSummary, data: Read<T>) -> Answer<Read<T>> {
     Answer {
@@ -72,24 +74,6 @@ pub(crate) fn hash(blob: Option<Vec<u8>>) -> Option<[u8; 32]> {
     blob.and_then(|bytes| bytes.try_into().ok())
 }
 
-pub(crate) fn kind(kind: V5Kind) -> SymbolKind {
-    match kind {
-        V5Kind::Module | V5Kind::Section | V5Kind::Table | V5Kind::Stage => SymbolKind::Module,
-        V5Kind::Function | V5Kind::Target | V5Kind::Test => SymbolKind::Function,
-        V5Kind::Method => SymbolKind::Method,
-        V5Kind::Struct => SymbolKind::Struct,
-        V5Kind::Enum => SymbolKind::Enum,
-        V5Kind::Interface => SymbolKind::Interface,
-        V5Kind::Impl | V5Kind::Namespace => SymbolKind::Namespace,
-        V5Kind::Class => SymbolKind::Class,
-        V5Kind::Type => SymbolKind::TypeAlias,
-        V5Kind::Const => SymbolKind::Constant,
-        V5Kind::Variable => SymbolKind::Variable,
-        V5Kind::Macro => SymbolKind::Macro,
-        V5Kind::Key | V5Kind::Item => SymbolKind::Field,
-    }
-}
-
 /// The closed wire language for an open v5 tag, when it has one.
 pub(crate) fn language(tag: &str, path: &str) -> Option<Language> {
     let jsx = path.ends_with(".jsx");
@@ -102,8 +86,24 @@ pub(crate) fn language(tag: &str, path: &str) -> Option<Language> {
         "javascript" => Some(Language::JavaScript),
         "typescript" if tsx => Some(Language::Tsx),
         "typescript" => Some(Language::TypeScript),
-        _ => None,
+        "text" => None,
+        other => Language::parse(other).ok(),
     }
+}
+
+/// Refuse a language no file could be in: a misspelt name would otherwise
+/// answer "no matches".
+pub(crate) fn check_scope(scope: &SearchScope) -> Result<()> {
+    scope.validate()?;
+    let unread = |one: &Language| language_tags(std::slice::from_ref(one)).is_empty();
+    if scope.languages.iter().any(unread) {
+        return Err(SeError::invalid(
+            "language",
+            "a language Atlas reads, such as rust, ruby or cpp",
+        )
+        .advise("Name one of those, or leave it out to search every language."));
+    }
+    Ok(())
 }
 
 pub(crate) fn language_tags(languages: &[Language]) -> Vec<LanguageTag> {
@@ -115,8 +115,9 @@ pub(crate) fn language_tags(languages: &[Language]) -> Vec<LanguageTag> {
             Language::Rust => "rust",
             Language::Python => "python",
             Language::Go => "go",
+            Language::Named(name) => name.as_str(),
         };
-        if let Some(tag) = LanguageTag::new(name)
+        if let Some(tag) = LanguageTag::named(name)
             && !tags.contains(&tag)
         {
             tags.push(tag);
@@ -176,6 +177,7 @@ pub(crate) mod cursor {
             "Atlas cursor",
             "a cursor this query returned; repeat the query without it",
         )
+        .advise("Ask again without it; a cursor fits only the question that printed it.")
     }
 }
 
@@ -211,7 +213,30 @@ impl Examined {
     }
 }
 
-pub(crate) fn page<T>(items: Vec<T>, facts: PageFacts<'_>) -> Result<Page<T>> {
+/// Whether a build is still filling the index, so that no answer read from
+/// the index alone is the whole answer.
+pub(crate) fn building(index: &IndexSummary) -> bool {
+    matches!(
+        index.state,
+        IndexState::Opening | IndexState::ColdIndexing { .. }
+    )
+}
+
+/// A page read from the index alone.
+pub(crate) fn page<T>(items: Vec<T>, mut facts: PageFacts<'_>) -> Result<Page<T>> {
+    if building(facts.index) && facts.examined == Examined::All {
+        facts.examined = Examined::Partly;
+    }
+    page_of(items, facts, None)
+}
+
+/// A page of a source that looks past the index itself, or knows how many
+/// items are `left` after the page.
+pub(crate) fn page_of<T>(
+    items: Vec<T>,
+    facts: PageFacts<'_>,
+    left: Option<u64>,
+) -> Result<Page<T>> {
     let PageFacts {
         index,
         budget,
@@ -225,8 +250,10 @@ pub(crate) fn page<T>(items: Vec<T>, facts: PageFacts<'_>) -> Result<Page<T>> {
             reason: OmissionReason::SourceIncomplete,
         }
     } else if next.is_some() {
-        Omission::Unknown {
-            reason: OmissionReason::Limit,
+        let reason = OmissionReason::Limit;
+        match left.and_then(NonZeroU64::new) {
+            Some(count) => Omission::Known { count, reason },
+            None => Omission::Unknown { reason },
         }
     } else {
         Omission::None

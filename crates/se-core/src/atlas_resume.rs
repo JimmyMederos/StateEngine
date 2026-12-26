@@ -8,6 +8,9 @@ use se_types::{AgentId, EventId, ProjectId, Result, SeError, code::*};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+/// Bytes the section may take, at most, in any packet.
+pub const ALLOCATION: usize = 600;
+
 #[derive(Serialize)]
 struct Section {
     code_changes: Vec<ResumeChange>,
@@ -176,7 +179,7 @@ impl Prepared {
                     self.exceeded();
                 }
             }
-            if encode(&self.section)?.len() <= limit.min(600) {
+            if encode(&self.section)?.len() <= limit.min(ALLOCATION) {
                 return Ok(true);
             }
             if self.section.code_changes.pop().is_some() {

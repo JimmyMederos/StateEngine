@@ -1,7 +1,7 @@
 //! The declared spelling of a symbol name. Names are indexed lowercase; the
 //! signature still shows the name as written, so its spelling is read back
 //! from the identifier at the declaration site.
-use super::outline::find_word;
+use super::outline::{find_word, skip_group};
 
 /// Lowercase words that may follow a declared name: `class A extends B`,
 /// `type A struct`, `impl A for B`.
@@ -26,7 +26,7 @@ pub fn display_name(sig: Option<&str>, lower: &str) -> String {
     let Some(sig) = sig else {
         return lower.to_owned();
     };
-    let folded = sig.to_ascii_lowercase();
+    let folded = fold(sig);
     let simple = !lower.is_empty() && lower.bytes().all(ident_byte);
     let at = simple
         .then(|| declared_at(sig, &folded, lower))
@@ -36,7 +36,24 @@ pub fn display_name(sig: Option<&str>, lower: &str) -> String {
         .map_or_else(|| lower.to_owned(), str::to_owned)
 }
 
-fn ident_byte(b: u8) -> bool {
+/// `text` in lower case with every byte where it was: the rare letter whose
+/// small form is longer or shorter stays as it is.
+pub(crate) fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let small = |c: char| {
+        let mut lower = c.to_lowercase();
+        let first = lower
+            .next()
+            .filter(|first| first.len_utf8() == c.len_utf8());
+        first.filter(|_| lower.next().is_none()).unwrap_or(c)
+    };
+    text.chars().map(small).collect()
+}
+
+/// Whether `b` belongs to a name; a letter outside ASCII is all such bytes.
+pub(super) fn ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 
@@ -86,8 +103,8 @@ fn leads(sig: &str, end: usize) -> bool {
     loop {
         match bytes.get(at) {
             Some(b' ' | b'\t' | b'*' | b'&' | b'?' | b'!') => at += 1,
-            Some(b'<') => at = close_of(bytes, at, b'<', b'>'),
-            Some(b'[') => at = close_of(bytes, at, b'[', b']'),
+            Some(b'<') => at = sig.len() - skip_group(&sig[at..], b'<', b'>').len(),
+            Some(b'[') => at = sig.len() - skip_group(&sig[at..], b'[', b']').len(),
             Some(b) if ident_byte(*b) => {
                 let word = &sig[at..word_end(bytes, at)];
                 return !FOLLOWERS.contains(&word);
@@ -95,22 +112,6 @@ fn leads(sig: &str, end: usize) -> bool {
             _ => return false,
         }
     }
-}
-
-/// The index past the bracket that closes the one opening at `open`.
-fn close_of(bytes: &[u8], open: usize, left: u8, right: u8) -> usize {
-    let mut depth = 0u32;
-    for (at, b) in bytes.iter().enumerate().skip(open) {
-        if *b == left {
-            depth += 1;
-        } else if *b == right {
-            depth -= 1;
-            if depth == 0 {
-                return at + 1;
-            }
-        }
-    }
-    bytes.len()
 }
 
 /// Parse `A::b`, `a::b::C::d`, `module.symbol`, or `Type#method` into
@@ -158,6 +159,16 @@ pub(crate) fn file_module_segments(path: &str) -> Vec<&str> {
     segs
 }
 
+/// Whether the language of `path` names a declaration by its folder and not
+/// by its file: `com.shop.Invoice` in Java, `App\Services\User` in PHP.
+fn folder_is_scope(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    matches!(
+        extension,
+        "go" | "java" | "kt" | "scala" | "groovy" | "php" | "cs"
+    )
+}
+
 /// Match `qualifiers` (outermost to innermost) against a symbol's path and
 /// ancestor symbols. Returns `Some(exact_case)` on match, `None` otherwise.
 pub(crate) fn qualifiers_match(
@@ -195,7 +206,7 @@ pub(crate) fn qualifiers_match(
         if norm_segment(file_segs[i]) == last_norm {
             exact &= same_case(file_segs[i], last_q);
             i
-        } else if path.ends_with(".go") && i > 0 && norm_segment(file_segs[i - 1]) == last_norm {
+        } else if folder_is_scope(path) && i > 0 && norm_segment(file_segs[i - 1]) == last_norm {
             exact &= file_segs[i - 1] == last_q;
             i - 1
         } else {

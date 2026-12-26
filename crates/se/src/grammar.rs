@@ -28,6 +28,7 @@ pub struct RemoteFailure {
 
 /// Includes argv[0]. Compatibility refuses before clap or any state consumer.
 pub fn parse(args: Vec<OsString>) -> std::result::Result<Invocation, Failure> {
+    let args = cli_spec::spell_out_question(args);
     let arguments = args.get(1..).unwrap_or_default();
     let json = json_requested(&args);
     let parse = || -> se_types::Result<Invocation> {

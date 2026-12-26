@@ -37,7 +37,13 @@ enum LineDecision {
 }
 
 impl ScanState {
-    fn process_line(&mut self, source: &BoundTranscript, line: &[u8]) -> Result<LineDecision> {
+    fn process_line(
+        &mut self,
+        source: &BoundTranscript,
+        line: &[u8],
+        raw_len: usize,
+        next_digest: Sha256,
+    ) -> Result<LineDecision> {
         let decoded = claude::decode(line, &source.binding.conversation)?;
         let native = if decoded
             .as_ref()
@@ -61,11 +67,11 @@ impl ScanState {
                 queued: Vec::new(),
             });
         }
-        self.digest.update(line);
+        self.digest = next_digest;
         self.complete = self.consumed;
         let line_position = Position {
-            offset: self.consumed - line.len() as u64,
-            length: line.len() as u64,
+            offset: self.consumed - raw_len as u64,
+            length: raw_len as u64,
         };
         let mut queued = self.tracker.observe(line, line_position.clone())?;
         if let Some(value) = native {
@@ -181,7 +187,8 @@ pub(super) fn next(
         tool_tracker: super::tools::restore(source, offset, deadline)?,
     };
     let mut position = offset;
-    let mut line = Vec::new();
+    let mut line = LineBuffer::default();
+    let mut line_digest = state.digest.clone();
     loop {
         deadline.remaining()?;
         let chunk = source.pin.read_at(position, CHUNK).map_err(native_error)?;
@@ -189,18 +196,13 @@ pub(super) fn next(
             state.consumed = state.consumed.checked_add(1).ok_or_else(|| {
                 SeError::invalid("capture offset", "a representable source range")
             })?;
-            line.push(byte);
-            if line.len() > LINE {
-                return Err(SeError::too_large(
-                    "provider transcript line",
-                    LINE,
-                    line.len(),
-                ));
-            }
-            if byte != b'\n' {
+            line_digest.update([byte]);
+            if !line.push(byte, "provider transcript line")? {
                 continue;
             }
-            match state.process_line(source, &line)? {
+            let raw_len = line.raw_len();
+            let next_digest = line_digest.clone();
+            match state.process_line(source, line.bytes(), raw_len, next_digest)? {
                 LineDecision::Continue => line.clear(),
                 LineDecision::Emit { end, main, queued } => {
                     return state.finish(source, end, main, queued).map(Some);
@@ -445,5 +447,299 @@ mod tests {
         std::fs::remove_file(path)?;
 
         _root_owner.finish(Ok(()))
+    }
+
+    fn screenshot_lines() -> (String, String) {
+        let big_b64 = "A".repeat(LINE + 128 * 1024);
+        let screenshot_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "shot-unit",
+                "uuid": "u-shot",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [{
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": big_b64
+                            }
+                        }]
+                    }]
+                }
+            })
+        );
+        let followup_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "shot-unit",
+                "uuid": "u-next",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Screenshot inspected."}]
+                }
+            })
+        );
+        (screenshot_line, followup_line)
+    }
+
+    #[test]
+    fn oversized_base64_screenshot_advances_capture_and_rejects_non_media()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory =
+            std::env::temp_dir().join(format!("se-capture-screenshot-{}", std::process::id()));
+        std::fs::create_dir(&directory)?;
+        let _root_owner = cleanup_directory::PrivateDirectory::for_case(directory.clone());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path = directory.join("claude-screenshot.jsonl");
+        let (screenshot_line, followup_line) = screenshot_lines();
+        assert!(screenshot_line.len() > LINE);
+        let mut raw = Vec::with_capacity(screenshot_line.len() + followup_line.len());
+        raw.extend_from_slice(screenshot_line.as_bytes());
+        raw.extend_from_slice(followup_line.as_bytes());
+        std::fs::write(&path, &raw)?;
+
+        let pin = se_proc::NativeSourcePin::open(&path)?.ok_or("missing screenshot source")?;
+        let mut source = BoundTranscript {
+            binding: crate::TranscriptPin {
+                forked_from: None,
+                identity: crate::SessionIdentity {
+                    project: se_types::ProjectId::from_parts(1_700_000_000_000, [7; 10])?,
+                    agent: se_types::AgentId::from_parts(1_700_000_000_000, [8; 10])?,
+                    session: se_types::SessionId::from_parts(1_700_000_000_000, [9; 10])?,
+                },
+                conversation: "shot-unit".parse()?,
+                path: se_types::NativePath::from_local(path.clone())?,
+                file_identity: se_types::Sha256::from_bytes(pin.identity()),
+            },
+            queue: Default::default(),
+            tools: Default::default(),
+            source: se_store::RecordId::from_parts(1_700_000_000_000, [6; 10])?,
+            pin,
+        };
+        let revision = se_store::Revision {
+            value: std::num::NonZeroU64::new(1).ok_or("zero revision")?,
+        };
+        let deadline = Deadline::idle()?.stage(std::time::Duration::from_secs(10))?;
+        let first = next(
+            &mut source,
+            revision,
+            0,
+            se_store::Provider::Claude,
+            &deadline,
+            false,
+        )?
+        .ok_or("expected screenshot tool_result record to advance cursor")?;
+        assert_eq!(first.request.new_offset, screenshot_line.len() as u64);
+        let shot_sha: [u8; 32] = Sha256::digest(screenshot_line.as_bytes()).into();
+        assert_eq!(first.request.evidence.sha256, Some(shot_sha));
+        assert!(first.request.text.len() < 4096);
+
+        let followup = next(
+            &mut source,
+            revision,
+            first.request.new_offset,
+            se_store::Provider::Claude,
+            &deadline,
+            false,
+        )?
+        .ok_or("expected follow-up turn after screenshot")?;
+        assert_eq!(followup.request.new_offset, raw.len() as u64);
+        assert_eq!(followup.request.text.as_str(), "Screenshot inspected.");
+        assert_eq!(followup.request.vendor_turn, "u-next");
+        let follow_sha: [u8; 32] = Sha256::digest(followup_line.as_bytes()).into();
+        assert_eq!(followup.request.evidence.sha256, Some(follow_sha));
+
+        source.tools.clear();
+        source.queue.clear();
+        let _ = super::tools::restore(&mut source, raw.len() as u64, &deadline)?;
+        let _ = super::queue::restore(&mut source, raw.len() as u64, &deadline)?;
+
+        drop(source);
+        std::fs::remove_file(path)?;
+        _root_owner.finish(Ok(()))
+    }
+
+    #[test]
+    fn oversized_non_media_line_is_still_rejected() {
+        let big_b64 = "A".repeat(LINE + 128 * 1024);
+        let mut non_media = LineBuffer::default();
+        let bad = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "shot-unit",
+                "uuid": "u-bad",
+                "data": big_b64
+            })
+        );
+        let mut rejected = false;
+        for byte in bad.bytes() {
+            if non_media.push(byte, "test").is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "non-media >4 MiB line must still fail too_large");
+    }
+
+    #[test]
+    fn assistant_tool_use_base64_data_under_4mib_is_preserved_verbatim()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let payload_a = format!("{}AAA", "B".repeat(96 * 1024));
+        let payload_b = format!("{}BBB", "B".repeat(96 * 1024));
+        let make_line = |payload: &str, id: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant",
+                    "sessionId": "shot-unit",
+                    "uuid": id,
+                    "message": {
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": id,
+                            "name": "upload_blob",
+                            "input": { "data": payload }
+                        }]
+                    }
+                })
+            )
+        };
+        let line_a = make_line(&payload_a, "tu-1");
+        let line_b = make_line(&payload_b, "tu-2");
+        assert!(line_a.len() < LINE);
+        let feed = |raw: &str| -> Result<Vec<u8>> {
+            let mut buf = LineBuffer::default();
+            let mut done = false;
+            for byte in raw.bytes() {
+                done = buf.push(byte, "test")?;
+            }
+            assert!(done);
+            Ok(buf.bytes().to_vec())
+        };
+        let kept_a = feed(&line_a)?;
+        let kept_b = feed(&line_b)?;
+        assert_eq!(kept_a, line_a.as_bytes());
+        assert_eq!(kept_b, line_b.as_bytes());
+        assert_ne!(kept_a, kept_b);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_screenshot_with_escaped_slashes_elides_cleanly()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut payload = String::with_capacity(LINE + 256 * 1024);
+        while payload.len() < LINE + 128 * 1024 {
+            payload.push_str(r"ABCD\/EFGH\/1234\/");
+        }
+        let raw = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"shot-unit\",\"uuid\":\"u-slash\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu-1\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{payload}\"}}}}]}}]}}}}\n"
+        );
+        assert!(raw.len() > LINE);
+        let mut buf = LineBuffer::default();
+        let mut done = false;
+        for byte in raw.bytes() {
+            done = buf.push(byte, "test")?;
+        }
+        assert!(done);
+        assert_eq!(buf.raw_len(), raw.len());
+        assert!(buf.bytes().len() < 128 * 1024);
+        let parsed: serde_json::Value = serde_json::from_slice(buf.bytes())?;
+        assert_eq!(parsed["uuid"], "u-slash");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_non_media_data_alongside_valid_media_block_is_rejected() {
+        let big_b64 = "A".repeat(LINE + 128 * 1024);
+        let raw = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "shot-unit",
+                "uuid": "u-smuggle",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": "iVBORw0KGgo="
+                            }
+                        },
+                        {
+                            "type": "text",
+                            "data": big_b64
+                        }
+                    ]
+                }
+            })
+        );
+        let mut buf = LineBuffer::default();
+        let mut rejected = false;
+        for byte in raw.bytes() {
+            if buf.push(byte, "test").is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "oversized non-media data field alongside tiny valid media block must be rejected"
+        );
+    }
+
+    #[test]
+    fn oversized_media_with_trailing_null_type_is_rejected() {
+        let big_b64 = "A".repeat(LINE + 128 * 1024);
+        let raw = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"shot-unit\",\"uuid\":\"u-null\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{big_b64}\",\"type\":null}}}}]}}}}\n"
+        );
+        let mut buf = LineBuffer::default();
+        let mut rejected = false;
+        for byte in raw.bytes() {
+            if buf.push(byte, "test").is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "trailing non-string type:null must invalidate earlier type:base64"
+        );
+    }
+
+    #[test]
+    fn oversized_media_with_escaped_type_key_is_rejected() {
+        let big_b64 = "A".repeat(LINE + 128 * 1024);
+        let raw = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"shot-unit\",\"uuid\":\"u-esc\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"\\u0074ype\":\"url\",\"media_type\":\"image/png\",\"data\":\"{big_b64}\"}}}}]}}}}\n"
+        );
+        let mut buf = LineBuffer::default();
+        let mut rejected = false;
+        for byte in raw.bytes() {
+            if buf.push(byte, "test").is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "escaped duplicate key in source object must disable media elision"
+        );
     }
 }

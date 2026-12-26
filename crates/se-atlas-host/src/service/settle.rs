@@ -4,6 +4,7 @@
 //! Skipped files (binary, minified, private, unsupported) and Git history
 //! never hold a root back from `Current`.
 use crate::service::dirty::DirtySet;
+use se_atlas::index::{rules::Why, walk::Discovery};
 use se_types::{
     ErrorBody, SeError,
     code::{AtlasJobId, CacheEpoch, Coverage, CoverageReason, IndexState},
@@ -47,20 +48,79 @@ pub struct Counts {
     pub unlisted_directories: u64,
     /// Indexed files whose symbols could not be extracted.
     pub extract_failed: u64,
-    /// Non-minified source files whose tokens, symbols, or imports hit a cap.
+    /// Files whose words, symbols or imports hit a cap.
     pub truncated_files: u64,
-    /// Ignore files exceeding 64 KiB whose governed subtrees were skipped.
+    /// Ignore files exceeding 1 MiB whose governed subtrees were skipped.
     pub oversized_ignore_files: u64,
+    /// Ignore files that could not be read (e.g. symlinks or permission errors).
+    pub unreadable_ignore_files: u64,
     /// Resolved cross-file import reference rows in the index.
     pub resolved_references: u64,
     /// Unresolved (name-only) import spelling rows in the index.
     pub name_only_references: u64,
 }
 
+/// The first few names behind each count, so a status can say which files it
+/// means; `se atlas coverage` lists them all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Named {
+    pub failed: Vec<String>,
+    pub extract_failed: Vec<String>,
+    /// With what each one is over.
+    pub truncated: Vec<String>,
+    /// Folders the walk could not list.
+    pub unlisted: Vec<String>,
+}
+
+/// Names kept behind one count.
+pub(crate) const NAMED: usize = 3;
+
+/// What a walk of the whole tree found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Listing {
+    pub complete: bool,
+    /// Files and links that belong in the index.
+    pub files: u64,
+    pub unlisted_directories: u64,
+    pub oversized_ignore_files: u64,
+    pub unreadable_ignore_files: u64,
+    pub unlisted: Vec<String>,
+}
+
+impl Listing {
+    pub fn of(found: &Discovery) -> Self {
+        let lost = [Why::Unreadable, Why::Vanished, Why::TooDeep];
+        let names = lost.iter().filter_map(|why| found.skipped.get(why));
+        Self {
+            complete: found.complete,
+            files: (found.files.len() + found.links.len()) as u64,
+            unlisted_directories: lost.iter().map(|why| u64::from(found.count(*why))).sum(),
+            oversized_ignore_files: u64::from(found.oversized_ignore_files),
+            unreadable_ignore_files: u64::from(found.unreadable_ignore_files),
+            unlisted: names
+                .flat_map(|skipped| skipped.names.iter().cloned())
+                .take(NAMED)
+                .collect(),
+        }
+    }
+}
+
+/// `: a, b, c and 2 more`, or nothing when no name is known.
+fn naming(names: &[String], total: u64) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    match total.saturating_sub(names.len() as u64) {
+        0 => format!(": {}", names.join(", ")),
+        more => format!(": {} and {more} more", names.join(", ")),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Progress {
     pub phase: Phase,
     pub counts: Counts,
+    pub named: Named,
     pub discovery_complete: bool,
     /// A writer batch is committing.
     pub batch_running: bool,
@@ -77,6 +137,7 @@ impl Default for Progress {
         Self {
             phase: Phase::Opening,
             counts: Counts::default(),
+            named: Named::default(),
             discovery_complete: false,
             batch_running: false,
             watch: Watch::Pending,
@@ -88,6 +149,22 @@ impl Default for Progress {
 }
 
 impl Progress {
+    pub(crate) fn listed(&mut self, found: Listing) {
+        self.discovery_complete = found.complete;
+        self.counts.discovered = found.files;
+        self.counts.unlisted_directories = found.unlisted_directories;
+        self.counts.oversized_ignore_files = found.oversized_ignore_files;
+        self.counts.unreadable_ignore_files = found.unreadable_ignore_files;
+        self.named.unlisted = found.unlisted;
+    }
+
+    /// Why discovery is not complete.
+    fn unlisted(&self) -> String {
+        let total = self.counts.unlisted_directories;
+        let names = naming(&self.named.unlisted, total);
+        format!("discovery stopped early; {total} directories could not be listed{names}")
+    }
+
     /// The settling invariant.
     pub fn current(&self, dirty: &DirtySet) -> bool {
         self.phase == Phase::Ready
@@ -98,6 +175,7 @@ impl Progress {
             && self.counts.extract_failed == 0
             && self.counts.truncated_files == 0
             && self.counts.oversized_ignore_files == 0
+            && self.counts.unreadable_ignore_files == 0
             && self.unlinked.is_none()
             && matches!(self.watch, Watch::Armed { .. })
     }
@@ -124,15 +202,13 @@ impl Progress {
                 },
                 Watch::Armed { .. } if self.counts.failed > 0 => IndexState::Partial {
                     error: partial_unreadable(&format!(
-                        "{} files could not be read; each is retried when it next changes",
-                        self.counts.failed
+                        "{} files could not be read; each is retried when it next changes{}",
+                        self.counts.failed,
+                        naming(&self.named.failed, self.counts.failed)
                     )),
                 },
                 Watch::Armed { .. } if !self.discovery_complete => IndexState::Partial {
-                    error: partial_unreadable(&format!(
-                        "discovery stopped early; {} directories could not be listed",
-                        self.counts.unlisted_directories
-                    )),
+                    error: partial_unreadable(&self.unlisted()),
                 },
                 Watch::Armed { .. } if self.unlinked.is_some() => IndexState::Partial {
                     error: partial_coverage(
@@ -146,8 +222,9 @@ impl Progress {
                 Watch::Armed { .. } if self.counts.extract_failed > 0 => IndexState::Partial {
                     error: partial_coverage(
                         &format!(
-                            "{} files could not be parsed; their symbols are missing until they next change",
-                            self.counts.extract_failed
+                            "{} files could not be parsed; their symbols are missing until they next change{}",
+                            self.counts.extract_failed,
+                            naming(&self.named.extract_failed, self.counts.extract_failed)
                         ),
                         "Affected files remain searchable as text; inspect or edit them to retry extraction.",
                     ),
@@ -156,27 +233,36 @@ impl Progress {
                     IndexState::Partial {
                         error: partial_coverage(
                             &format!(
-                                "{} ignore files exceeded 64 KiB; their subtrees were skipped while unaffected files remain searchable",
+                                "{} ignore files exceeded 1 MiB; their subtrees were skipped while unaffected files remain searchable",
                                 self.counts.oversized_ignore_files
                             ),
-                            "Shrink or split oversized .gitignore or .atlasignore files under 64 KiB to index those subtrees.",
+                            "Shrink or split oversized .gitignore or .atlasignore files under 1 MiB to index those subtrees.",
+                        ),
+                    }
+                }
+                Watch::Armed { .. } if self.counts.unreadable_ignore_files > 0 => {
+                    IndexState::Partial {
+                        error: partial_coverage(
+                            &format!(
+                                "{} ignore files could not be read; untracked files in their subtrees were skipped while unaffected files remain searchable",
+                                self.counts.unreadable_ignore_files
+                            ),
+                            "Replace symlinked or unreadable .gitignore or .atlasignore files with regular readable files to index those subtrees.",
                         ),
                     }
                 }
                 Watch::Armed { .. } if self.counts.truncated_files > 0 => IndexState::Partial {
                     error: partial_coverage(
                         &format!(
-                            "{} files hit an extraction cap and were partially indexed",
-                            self.counts.truncated_files
+                            "{} files hit an extraction cap and were partially indexed{}",
+                            self.counts.truncated_files,
+                            naming(&self.named.truncated, self.counts.truncated_files)
                         ),
-                        "Hits from indexed prefixes and the rest of the project are still returned; split oversized files or statements for full symbol coverage.",
+                        "Hits from their indexed part and the rest of the project are still returned. `se atlas coverage` lists every such file; split one to index all of it.",
                     ),
                 },
                 Watch::Armed { .. } => IndexState::Partial {
-                    error: partial_unreadable(&format!(
-                        "discovery stopped early; {} directories could not be listed",
-                        self.counts.unlisted_directories
-                    )),
+                    error: partial_unreadable(&self.unlisted()),
                 },
             },
         }
@@ -202,7 +288,7 @@ impl Progress {
         if !armed && self.phase == Phase::Ready {
             reasons.push(CoverageReason::WatchLoss);
         }
-        if self.counts.failed > 0 {
+        if self.counts.failed > 0 || self.counts.unreadable_ignore_files > 0 {
             reasons.push(CoverageReason::ReadFailure);
         }
         if self.counts.extract_failed > 0 {
@@ -224,6 +310,9 @@ impl Progress {
             watched_directories: watched,
             unwatched_directories: u64::from(!armed),
             watch_discovery_complete: armed,
+            untied_lines: None,
+            said_lines: None,
+            type_read: None,
             watch_stats_started: None,
             watch_activation_attempts: 0,
             watch_limited_activations: 0,
@@ -370,6 +459,24 @@ mod tests {
             panic!("expected Partial state");
         };
         assert_eq!(cap_err.code(), se_types::Code::SourceUnreadable);
+    }
+
+    /// Bug: a status that only counted files left nobody able to find them.
+    #[test]
+    fn a_partial_index_names_the_files_it_means() {
+        let mut capped = ready();
+        capped.counts.truncated_files = 5;
+        capped.named.truncated = ["a.sql (past 32 MiB)", "b.ts (too many words)", "c.ts"]
+            .map(str::to_owned)
+            .into();
+        let IndexState::Partial { error } = capped.state(&DirtySet::default()) else {
+            panic!("expected Partial state");
+        };
+        let named =
+            "partially indexed: a.sql (past 32 MiB), b.ts (too many words), c.ts and 2 more";
+        assert!(error.message().contains(named), "{}", error.message());
+        assert_eq!(naming(&["a".into()], 1), ": a");
+        assert_eq!(naming(&[], 4), "");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::{
+    conversation,
     identity::Identity,
     read::{self, Gathered},
     types::*,
@@ -9,6 +10,9 @@ use se_types::{
     Omission as WindowOmission, OmissionReason, Read, Result, SeError, UnixMicros, Window,
 };
 use sha2::{Digest, Sha256};
+
+/// What the Atlas host may add to an assembled packet.
+const CODE_ROOM: usize = crate::atlas_resume::ALLOCATION + crate::orientation::ALLOCATION;
 
 pub(super) fn fit_handoff<T>(
     state: &mut T,
@@ -69,6 +73,11 @@ pub(super) fn resume<R: Snapshot>(
         content.command.clear();
         content.argv.clear();
     }
+    // The provider's own bookkeeping gives way first, so what the code index
+    // attaches after this finds room.
+    while wire_bytes("se.resume/v1", &result)? + CODE_ROOM > input.byte_budget as usize
+        && drop_last_transcript_event(&mut result)
+    {}
     let compact_recovery = input.byte_budget <= 4096;
     fit(
         &input,
@@ -264,7 +273,7 @@ fn refresh(result: &mut ResumeOutput, data: &Gathered) {
         && result.unread.window().complete()
         && data.window.complete();
 }
-fn add_omission(
+pub(crate) fn add_omission(
     result: &mut ResumeOutput,
     section: &str,
     count: Option<u64>,
@@ -489,18 +498,19 @@ fn trim_turn(
     needed: usize,
 ) -> Result<bool> {
     if !result.recent_turns.is_empty() {
-        let protected = input.since.as_ref().and_then(|_| {
-            result
-                .recent_turns
-                .iter()
-                .rposition(|turn| turn.role == "assistant")
-        });
-        let index = if protected == Some(0) {
-            result.recent_turns.len() - 1
-        } else {
-            0
-        };
-        if protected == Some(0) && result.recent_turns.len() == 1 {
+        // What the person last asked for outlasts the other turns, and after
+        // a cursor the newest reply outlasts even that.
+        let turns = &result.recent_turns;
+        let last = turns.len() - 1;
+        let said = |turn: &RecentTurn| conversation::person(&turn.role, &turn.preview);
+        let asked = turns.iter().rposition(said);
+        let reply = || turns.iter().rposition(|turn| turn.role == "assistant");
+        let reply = input.since.as_ref().and_then(|_| reply());
+        let index = (0..=last)
+            .find(|at| Some(*at) != asked && Some(*at) != reply)
+            .or(asked)
+            .unwrap_or(0);
+        if reply == Some(0) && last == 0 {
             let turn = &mut result.recent_turns[0];
             let shown = turn.preview.len() + turn.tail.len();
             let limit = shown.saturating_sub(needed - input.byte_budget as usize + 8);
@@ -543,7 +553,7 @@ fn trim_turn(
         // Preserve actual store-read byte accounting; model input has its
         // own exact UTF-8 byte_size after this packet selection.
         fields.returned = result.recent_turns.len() as u64;
-        let omission = if index == 0 {
+        let omission = if index == 0 || index < last {
             &mut fields.omitted_before
         } else {
             &mut fields.omitted_after

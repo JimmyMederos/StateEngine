@@ -6,26 +6,48 @@ use crate::{
     atlas_records::AtlasRecordReader,
     delegate_worktree::{agent, own_root},
 };
+#[cfg(feature = "listener")]
+use se_atlas::contained::contained;
 use se_atlas::errors::AtlasResult;
 #[cfg(feature = "listener")]
 use se_store::Scope;
 use se_store::{Actor, Admission, Snapshot};
 #[cfg(feature = "listener")]
-use se_types::{ProjectId, Read};
+use se_types::{NativePath, ProjectId, Read};
 use se_types::{SeError, code::*};
 
 #[cfg(feature = "listener")]
+mod ask;
+#[cfg(feature = "listener")]
+mod asked;
+#[cfg(feature = "listener")]
 mod beside;
+#[cfg(feature = "listener")]
+mod blocks;
+#[cfg(feature = "listener")]
+mod coverage;
 #[cfg(feature = "listener")]
 mod diff;
 #[cfg(feature = "listener")]
 mod inspect;
 #[cfg(feature = "listener")]
+mod members;
+#[cfg(feature = "listener")]
+mod names;
+#[cfg(feature = "listener")]
+mod open_work;
+#[cfg(feature = "listener")]
+mod target;
+#[cfg(feature = "listener")]
 mod touched;
 
+#[cfg(feature = "listener")]
+pub use ask::{patience, settle};
+#[cfg(feature = "listener")]
+pub use open_work::open_work;
 /// One presentation path for CLI and MCP. JSON remains the typed wire family.
 pub use se_atlas::render::Surface;
-pub use se_mcp::compact;
+pub use se_mcp::{compact, compact_checked};
 
 /// The admitted local viewer; remote queries enter via `remote_owner_read`
 /// with project records and edit authorship excluded.
@@ -94,7 +116,7 @@ pub(crate) fn readable(summary: &IndexSummary) -> bool {
 }
 
 /// Execute inside the existing admitted core read phase. No read lease or
-/// borrowed handle survives the call.
+/// borrowed handle survives the call, and a panic in it is only its error.
 #[cfg(feature = "listener")]
 pub fn owner_read<R: Snapshot>(
     owner: &crate::atlas_runtime::read_port::AtlasOwnerPort,
@@ -102,7 +124,28 @@ pub fn owner_read<R: Snapshot>(
     request: &se_core::ops::AtlasRead,
     read: &mut R,
     admission: &Admission,
-    _now_unix_ms: i64,
+    folder: Option<&NativePath>,
+) -> AtlasResult<se_core::ops::AnyOutput> {
+    let mut about = None;
+    let answer = || answer_admitted(owner, ticket, request, read, admission, folder, &mut about);
+    let answered = contained(&asked::asked(request), answer, |_| ());
+    let Some(about) = about else {
+        return answered;
+    };
+    let mut output = answered.map_err(|error| error.advise(&about))?;
+    note(&mut output, CoverageReason::OtherFolder);
+    within_budget(request.options(), output.with_elsewhere(about))
+}
+
+#[cfg(feature = "listener")]
+fn answer_admitted<R: Snapshot>(
+    owner: &crate::atlas_runtime::read_port::AtlasOwnerPort,
+    ticket: Option<crate::atlas_runtime::record_fence::RecordFeedTicket>,
+    request: &se_core::ops::AtlasRead,
+    read: &mut R,
+    admission: &Admission,
+    folder: Option<&NativePath>,
+    about: &mut Option<String>,
 ) -> AtlasResult<se_core::ops::AnyOutput> {
     let Scope::Project(project) = &admission.scope else {
         return Err(SeError::invalid(
@@ -110,14 +153,16 @@ pub fn owner_read<R: Snapshot>(
             "one admitted registered project",
         ));
     };
+    request_project(owner, read, project, None)?;
     // An agent working in its own worktree means that one, not the project's
-    // checkout, unless it names a root.
+    // checkout, unless it names a root; any other question means its folder.
     let root = match &request.options().root {
         Some(root) => Some(root.clone()),
         None => own_root(owner, read, project, agent(admission))?,
     };
+    let (root, elsewhere) = owner.place(project, root.as_ref(), folder)?;
+    *about = elsewhere;
     let root = root.as_ref();
-    request_project(owner, read, project, root)?;
     let summary = owner.summary(project, root)?;
     if &summary.project != project || root.is_some_and(|root| root != &summary.root) {
         return Err(SeError::invalid(
@@ -162,6 +207,17 @@ impl crate::service::RecordCheck for RemoteRecords {
 /// Never triggers hooks, writes, or local project record reads.
 #[cfg(feature = "listener")]
 pub fn remote_owner_read(
+    owner: &crate::atlas_runtime::read_port::AtlasOwnerPort,
+    request: &se_core::ops::AtlasRead,
+    roots: &[se_store::Root],
+    admission: &Admission,
+) -> AtlasResult<se_core::ops::AnyOutput> {
+    let answer = || answer_remote(owner, request, roots, admission);
+    contained(&asked::asked(request), answer, |_| ())
+}
+
+#[cfg(feature = "listener")]
+fn answer_remote(
     owner: &crate::atlas_runtime::read_port::AtlasOwnerPort,
     request: &se_core::ops::AtlasRead,
     roots: &[se_store::Root],
@@ -244,15 +300,37 @@ pub fn execute(
     records: &dyn crate::service::RecordCheck,
     viewer: &AtlasPrincipal,
 ) -> AtlasResult<se_core::ops::AnyOutput> {
+    engine.contained(&asked::asked(request), || {
+        answer(engine, request, records, viewer)
+    })
+}
+
+#[cfg(feature = "listener")]
+fn answer(
+    engine: &crate::service::Root,
+    request: &se_core::ops::AtlasRead,
+    records: &dyn crate::service::RecordCheck,
+    viewer: &AtlasPrincipal,
+) -> AtlasResult<se_core::ops::AnyOutput> {
     use se_core::ops::{
-        AtlasChangesOutput, AtlasFindOutput, AtlasImpactOutput, AtlasMapOutput, AtlasOutlineOutput,
-        AtlasRead, AtlasRefsOutput, ImpactPlan,
+        AtlasChangesOutput, AtlasCoverageOutput, AtlasFindOutput, AtlasImpactOutput,
+        AtlasMapOutput, AtlasOutlineOutput, AtlasRead, AtlasRefsOutput, AtlasTraceOutput,
+        ImpactPlan,
     };
-    Ok(match request {
-        AtlasRead::Find(input) => AtlasFindOutput {
-            answer: engine.find(&input.query()?, records)?,
+    let request = target::settled(engine, request)?;
+    Ok(match &request {
+        AtlasRead::Ask(input) => ask::ask(engine, input, records, viewer).into(),
+        AtlasRead::Find(input) => {
+            let query = input.query()?;
+            let answer = engine.find(&query, records).map_err(|error| {
+                if input.regex && input.options.cursor.is_none() {
+                    advised(error, "Put a backslash before ( ) [ ] { } . * + ? | to mean the character itself, or leave the pattern out and quote the text.")
+                } else {
+                    error
+                }
+            })?;
+            AtlasFindOutput { answer }.into()
         }
-        .into(),
         AtlasRead::Inspect(input) => inspect::inspect(engine, input, records, viewer)?.into(),
         AtlasRead::Refs(input) => AtlasRefsOutput {
             answer: engine.refs(&input.query()?)?,
@@ -294,7 +372,28 @@ pub fn execute(
             answer: repo_map(engine, input.options.byte_budget)?,
         }
         .into(),
+        AtlasRead::Trace(input) => {
+            let next = "`se atlas refs NAME` lists the uses of any name; `se atlas NAME` shows what it is.";
+            let answer = engine.trace(&input.query()?);
+            AtlasTraceOutput {
+                answer: answer.map_err(|error| advised(error, next))?,
+            }
+            .into()
+        }
+        AtlasRead::Coverage(input) => AtlasCoverageOutput {
+            answer: coverage::coverage(engine, input.options.byte_budget, viewer)?,
+        }
+        .into(),
     })
+}
+
+/// A refused question with what to do next, instead of how to spell a command.
+#[cfg(feature = "listener")]
+fn advised(error: SeError, next: &str) -> SeError {
+    match error.class() {
+        se_types::Class::Usage => error.advise(next),
+        _ => error,
+    }
 }
 
 /// How long a map read may take before it answers that it ran out of time.
@@ -330,6 +429,12 @@ fn repo_map(engine: &crate::service::Root, budget: u32) -> AtlasResult<Answer<Re
 fn note(output: &mut se_core::ops::AnyOutput, reason: CoverageReason) {
     use se_core::ops::AnyOutput;
     match output {
+        AnyOutput::AtlasAsk(v) => v
+            .value
+            .answers
+            .iter_mut()
+            .flat_map(|answer| answer.reply.indexes_mut())
+            .for_each(|index| index.note(reason)),
         AnyOutput::AtlasFind(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasInspect(v) => v.value.indexes_mut().for_each(|index| index.note(reason)),
         AnyOutput::AtlasRefs(v) => v.value.answer.index.note(reason),
@@ -337,6 +442,8 @@ fn note(output: &mut se_core::ops::AnyOutput, reason: CoverageReason) {
         AnyOutput::AtlasChanges(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasOutline(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasMap(v) => v.value.answer.index.note(reason),
+        AnyOutput::AtlasTrace(v) => v.value.answer.index.note(reason),
+        AnyOutput::AtlasCoverage(v) => v.value.answer.index.note(reason),
         _ => (),
     }
 }
@@ -391,10 +498,10 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
                     }
                     IndexState::NotBuilt => "Atlas is not compiled into this build",
                     IndexState::Dormant | IndexState::Absent => {
-                        "The registered Atlas index has no published snapshot"
+                        "The code index of this project is not ready yet; it is built while StateEngine runs, so ask again shortly"
                     }
                     IndexState::Draining | IndexState::Closed => {
-                        "The registered Atlas index has closed reader admission"
+                        "The code index is closing down; ask again once StateEngine is running"
                     }
                     _ => crate::service::STARTING,
                 }
@@ -404,6 +511,12 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
         crate::service::wire::answer(&index, data)
     }
     match request {
+        AtlasRead::Ask(input) => ask::unread(input, || {
+            AskReply::Find(Box::new(AtlasFindOutput {
+                answer: answer(index.clone()),
+            }))
+        })
+        .into(),
         AtlasRead::Find(_) => AtlasFindOutput {
             answer: answer(index),
         }
@@ -438,6 +551,14 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
         }
         .into(),
         AtlasRead::Map(_) => AtlasMapOutput {
+            answer: answer(index),
+        }
+        .into(),
+        AtlasRead::Trace(_) => AtlasTraceOutput {
+            answer: answer(index),
+        }
+        .into(),
+        AtlasRead::Coverage(_) => AtlasCoverageOutput {
             answer: answer(index),
         }
         .into(),

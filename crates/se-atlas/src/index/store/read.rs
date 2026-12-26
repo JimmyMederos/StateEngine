@@ -8,10 +8,10 @@
 //! Every multi-statement read runs inside one deferred read transaction, so
 //! postings, deltas, the cold watermark and `file_tok` come from a single
 //! SQLite snapshot even while the writer compacts or finishes a cold build.
-use super::{current_database, open_connection, schema, still_current, varint};
+use super::{current_database, open_connection, schema, still_current, varint, words::Words};
 use crate::index::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
-use std::{path::Path, time::Instant};
+use std::{path::Path, sync::Arc, time::Instant};
 
 /// Opens retried when a rebuild reaps the epoch between pointer and open.
 const OPEN_ATTEMPTS: usize = 3;
@@ -21,17 +21,25 @@ const OPEN_ATTEMPTS: usize = 3;
 /// consistent but stale view, until it is reopened.
 pub struct Reader {
     conn: Connection,
+    words: Arc<Words>,
 }
 
 /// One consistent view of the store: every read through it sees the same
 /// committed state.
 pub struct ReadSnapshot<'r> {
     tx: Transaction<'r>,
+    words: &'r Words,
 }
 
 impl Reader {
     /// Open the current epoch of the store named by `path`.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::sharing(path, Arc::default())
+    }
+
+    /// As [`Self::open`], holding words in memory together with every other
+    /// reader given the same `words`.
+    pub fn sharing(path: &Path, words: Arc<Words>) -> Result<Self> {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -42,7 +50,7 @@ impl Reader {
                 Ok(conn)
             });
             match opened {
-                Ok(conn) => return Ok(Self { conn }),
+                Ok(conn) => return Ok(Self { conn, words }),
                 Err(_) if attempt < OPEN_ATTEMPTS && !still_current(&files, epoch)? => {}
                 Err(error) => return Err(error),
             }
@@ -75,6 +83,7 @@ impl Reader {
     pub fn snapshot(&self) -> Result<ReadSnapshot<'_>> {
         Ok(ReadSnapshot {
             tx: Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?,
+            words: &self.words,
         })
     }
 
@@ -104,8 +113,24 @@ impl ReadSnapshot<'_> {
         token_id(&self.tx, token)
     }
 
+    /// The words containing each of `pieces`, at most `most` for each; `None`
+    /// when `late` says so first.
+    pub(crate) fn words_holding(
+        &self,
+        pieces: &[&str],
+        most: usize,
+        late: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<Vec<i64>>>> {
+        self.words.holding(&self.tx, pieces, most, late)
+    }
+
     pub fn read_postings(&self, tok: i64) -> Result<Vec<(i64, u32)>> {
         read_postings(&self.tx, tok)
+    }
+
+    /// Every file holding any of `toks`, sorted, each with their summed tf.
+    pub(crate) fn files_of_any(&self, toks: &[i64]) -> Result<Vec<(i64, u32)>> {
+        files_of_any(&self.tx, toks)
     }
 
     pub fn effective_df(&self, tok: i64) -> Result<u64> {
@@ -167,6 +192,35 @@ pub fn read_postings(conn: &Connection, tok: i64) -> Result<Vec<(i64, u32)>> {
         merged.sort_unstable_by_key(|(file, _)| *file);
     }
     Ok(merged)
+}
+
+/// As [`read_postings`] for many tokens at once: what is the same for all of
+/// them is read once.
+fn files_of_any(conn: &Connection, toks: &[i64]) -> Result<Vec<(i64, u32)>> {
+    let changed: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM post_delta)")?
+        .query_row([], |row| row.get(0))?;
+    let whole = changed || cold_watermark(conn)?.is_some();
+    // File ids are small and dense, so tf is summed in a slot per file.
+    let mut tf_of: Vec<u32> = Vec::new();
+    for &tok in toks {
+        let postings = if whole {
+            read_postings(conn, tok)?
+        } else {
+            base_postings(conn, tok)?
+        };
+        for (file, tf) in postings {
+            let Ok(file) = usize::try_from(file) else {
+                continue;
+            };
+            if tf_of.len() <= file {
+                tf_of.resize(file + 1, 0);
+            }
+            tf_of[file] = tf_of[file].saturating_add(tf);
+        }
+    }
+    let held = tf_of.into_iter().zip(0i64..).filter(|(tf, _)| *tf > 0);
+    Ok(held.map(|(tf, file)| (file, tf)).collect())
 }
 
 /// Live document frequency: `vocab.df` adjusted by pending deltas.
