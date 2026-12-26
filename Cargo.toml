@@ -101,6 +101,18 @@ opt-level = 3
 [profile.distribution.package.hmac]
 opt-level = 3
 
+[profile.distribution.package.se-atlas]
+opt-level = 3
+
+[profile.distribution.package.regex-automata]
+opt-level = 3
+
+[profile.distribution.package.memchr]
+opt-level = 3
+
+[profile.distribution.package.blake3]
+opt-level = 3
+
 # The embedding workspace overrides this unpublished permissive package with
 # its own API crate, keeping one package identity across the linked boundary.
 [patch.crates-io]

@@ -1,4 +1,4 @@
-//! One verified HTTP connection per control operation after a native restart.
+//! Fresh loopback HTTP connections and same-connection proof after a native restart.
 use super::{control_proof, unreadable};
 use crate::Deadline;
 use base64::Engine;
@@ -9,6 +9,7 @@ use se_types::{Result, Secret};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{net::SocketAddr, sync::Arc};
+use url::{Position, Url};
 use zeroize::Zeroizing;
 
 pub(super) struct RestartProof {
@@ -48,31 +49,91 @@ fn challenge_request(
         .map_err(|_| failed())
 }
 
-async fn exchange(
-    endpoint: &reqwest::Url,
+pub(super) fn response_limit(status: StatusCode) -> usize {
+    if status.is_success() {
+        8 * 1024 * 1024
+    } else {
+        65536
+    }
+}
+
+type Sender = http1::SendRequest<Full<Bytes>>;
+type TransportResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+// The service has a finite per-connection request budget. Never pool or
+// replay a write, and keep any restart challenge on this exact socket.
+async fn connect(address: SocketAddr) -> TransportResult<(Sender, Driver)> {
+    let stream = tokio::net::TcpStream::connect(address).await?;
+    stream.set_nodelay(true)?;
+    let (sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+    Ok((sender, Driver(tokio::spawn(connection))))
+}
+
+pub(super) struct Operation<'a> {
+    pub method: Method,
+    pub url: &'a Url,
+    pub body: Option<&'a Value>,
+    pub credential: &'a Secret,
+}
+
+impl Operation<'_> {
+    async fn send(
+        self,
+        sender: &mut Sender,
+        verified_authority: Option<&str>,
+    ) -> TransportResult<hyper::Response<hyper::body::Incoming>> {
+        let encoded = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD.encode(self.credential.expose()),
+        );
+        let text = Zeroizing::new(format!("Basic {}", encoded.as_str()));
+        let mut authorization = header::HeaderValue::from_str(&text)?;
+        authorization.set_sensitive(true);
+        let mut request = Request::builder()
+            .method(self.method)
+            .uri(&self.url[Position::BeforePath..])
+            .header(header::AUTHORIZATION, authorization);
+        if let Some(authority) = verified_authority {
+            request = request.header(header::HOST, authority);
+        } else {
+            request = request
+                .header(header::HOST, self.url.authority())
+                .header(header::ACCEPT, "*/*");
+        }
+        if self.body.is_some() || verified_authority.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let payload = self
+            .body
+            .map(serde_json::to_vec)
+            .transpose()?
+            .unwrap_or_default();
+        let request = request.body(Full::new(Bytes::from(payload)))?;
+        // After a challenge the driver must finish processing its response first.
+        sender.ready().await?;
+        Ok(sender.send_request(request).await?)
+    }
+
+    pub(super) async fn start(
+        self,
+        address: SocketAddr,
+    ) -> TransportResult<(hyper::Response<hyper::body::Incoming>, Driver)> {
+        let (mut sender, driver) = connect(address).await?;
+        Ok((self.send(&mut sender, None).await?, driver))
+    }
+}
+
+pub(super) async fn verified(
+    address: SocketAddr,
     proof: &RestartProof,
-    credential: Option<&Secret>,
-    operation: Option<(Method, &reqwest::Url, Option<&Value>)>,
+    operation: Option<Operation<'_>>,
     deadline: &Deadline,
 ) -> Result<Value> {
-    let host = endpoint
-        .host_str()
-        .ok_or_else(failed)?
-        .trim_matches(['[', ']']);
-    let ip = host.parse().map_err(|_| failed())?;
-    let address = SocketAddr::new(ip, endpoint.port_or_known_default().ok_or_else(failed)?);
     let authority = address.to_string();
     let until = tokio::time::Instant::from_std(deadline.at());
-    let stream = tokio::time::timeout_at(until, tokio::net::TcpStream::connect(address))
+    let (mut sender, mut driver) = tokio::time::timeout_at(until, connect(address))
         .await
         .map_err(|_| failed())?
         .map_err(|_| failed())?;
-    let (mut sender, connection) =
-        tokio::time::timeout_at(until, http1::handshake(TokioIo::new(stream)))
-            .await
-            .map_err(|_| failed())?
-            .map_err(|_| failed())?;
-    let mut driver = Driver(tokio::spawn(connection));
     let result = tokio::time::timeout_at(until, async {
         let mut challenge = [0u8; 32];
         se_proc::fill_entropy(&mut challenge).map_err(|_| failed())?;
@@ -89,43 +150,15 @@ async fn exchange(
             .to_bytes();
         let response: ProofReply = serde_json::from_slice(&body).map_err(|_| failed())?;
         control_proof::verify(&proof.capability, &proof.restart, &challenge, &response.mac)?;
-        let Some((method, url, body)) = operation else {
+        let Some(operation) = operation else {
             return Ok(Value::Null);
         };
-        let credential = credential.ok_or_else(failed)?;
-        let encoded =
-            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(credential.expose()));
-        let authorization_text = Zeroizing::new(format!("Basic {}", encoded.as_str()));
-        let mut authorization =
-            header::HeaderValue::from_str(&authorization_text).map_err(|_| failed())?;
-        authorization.set_sensitive(true);
-        let path = match url.query() {
-            Some(query) => format!("{}?{query}", url.path()),
-            None => url.path().to_owned(),
-        };
-        let payload = match body {
-            Some(value) => serde_json::to_vec(value).map_err(|_| failed())?,
-            None => Vec::new(),
-        };
-        let request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::HOST, &authority)
-            .header(header::AUTHORIZATION, authorization)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(payload)))
+        let response = operation
+            .send(&mut sender, Some(&authority))
+            .await
             .map_err(|_| failed())?;
-        // The connection returns to idle only after the driver task has
-        // processed the first response; sending before then fails.
-        sender.ready().await.map_err(|_| failed())?;
-        let response = sender.send_request(request).await.map_err(|_| failed())?;
         let status = response.status();
-        let limit = if status.is_success() {
-            8 * 1024 * 1024
-        } else {
-            65536
-        };
-        let body = Limited::new(response.into_body(), limit)
+        let body = Limited::new(response.into_body(), response_limit(status))
             .collect()
             .await
             .map_err(|_| failed())?
@@ -151,39 +184,11 @@ async fn exchange(
     result
 }
 
-struct Driver(tokio::task::JoinHandle<std::result::Result<(), hyper::Error>>);
+pub(super) struct Driver(tokio::task::JoinHandle<std::result::Result<(), hyper::Error>>);
 impl Drop for Driver {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-pub(super) async fn check(
-    endpoint: &reqwest::Url,
-    proof: &RestartProof,
-    deadline: &Deadline,
-) -> Result<()> {
-    exchange(endpoint, proof, None, None, deadline).await?;
-    Ok(())
-}
-
-pub(super) async fn request(
-    endpoint: &reqwest::Url,
-    proof: &RestartProof,
-    credential: &Secret,
-    method: Method,
-    url: &reqwest::Url,
-    body: Option<&Value>,
-    deadline: &Deadline,
-) -> Result<Value> {
-    exchange(
-        endpoint,
-        proof,
-        Some(credential),
-        Some((method, url, body)),
-        deadline,
-    )
-    .await
 }
 
 #[cfg(test)]

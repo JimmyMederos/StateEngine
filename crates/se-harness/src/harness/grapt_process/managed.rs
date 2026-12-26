@@ -511,7 +511,7 @@ impl Harness for GraptHarness {
             current
                 .control
                 .request(
-                    reqwest::Method::POST,
+                    hyper::Method::POST,
                     &["api", "session", &binding.managed.session, "interrupt"],
                     Some(&serde_json::json!({})),
                     &deadline,
