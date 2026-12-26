@@ -270,7 +270,7 @@ macro_rules! define_decoder {
     };
 }
 
-super::aux::aux_codec!(define_decoder);
+super::event_kinds::aux_codec!(define_decoder);
 
 fn decode_project(c: &Connection, text: String) -> StoreResult<se_types::ProjectId> {
     se_types::ProjectId::from_legacy(text.clone())

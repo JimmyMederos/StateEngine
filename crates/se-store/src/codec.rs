@@ -1,5 +1,5 @@
-mod aux;
 mod body;
+mod event_kinds;
 pub(crate) mod facts;
 mod retired_decision;
 pub(crate) use crate::codec::facts::{encode, field, metadata};

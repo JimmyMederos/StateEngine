@@ -270,43 +270,30 @@ impl Default for FrameBuf {
 pub struct Frames(FrameBuf);
 
 impl Frames {
-    pub(super) fn feed(&mut self, mut bytes: &[u8], max_frame: usize) -> Vec<Result<FrameOutcome>> {
+    pub(super) fn feed(&mut self, bytes: &[u8], max_frame: usize) -> Vec<Result<FrameOutcome>> {
         let mut result = Vec::new();
-        while !bytes.is_empty() {
-            let nl = bytes.iter().position(|&b| b == b'\n');
-            let (seg, rest) = match nl {
-                Some(idx) => (&bytes[..idx], &bytes[idx + 1..]),
-                None => (bytes, &[][..]),
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            let (seg, has_nl) = match part.strip_suffix(b"\n") {
+                Some(line) => (line, true),
+                None => (part, false),
             };
-            let has_nl = nl.is_some();
-            bytes = rest;
+
+            // Seed the scanner with earlier reads. The skipping path below
+            // scans this segment once and finishes the frame on a newline.
+            if let FrameBuf::Collecting(buf) = &self.0
+                && buf.len().saturating_add(seg.len()) > max_frame
+            {
+                let mut scanner = TopLevelScanner::default();
+                scanner.feed(buf);
+                self.0 = FrameBuf::Skipping {
+                    scanner,
+                    total_bytes: buf.len(),
+                    limit: max_frame,
+                };
+            }
 
             match &mut self.0 {
                 FrameBuf::Collecting(buf) => {
-                    if buf.len().saturating_add(seg.len()) > max_frame {
-                        let mut scanner = TopLevelScanner::default();
-                        scanner.feed(buf);
-                        scanner.feed(seg);
-                        let total_bytes = buf.len().saturating_add(seg.len());
-                        self.0 = FrameBuf::Skipping {
-                            scanner,
-                            total_bytes,
-                            limit: max_frame,
-                        };
-                        if total_bytes > MAX_SKIPPED_FRAME {
-                            result.push(Err(oversized_error(max_frame)));
-                            break;
-                        }
-                        if has_nl {
-                            let outcome = self.finish_skipped();
-                            let failed = outcome.is_err();
-                            result.push(outcome);
-                            if failed {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
                     buf.extend_from_slice(seg);
                     if has_nl {
                         let line = buf.strip_suffix(b"\r").unwrap_or(buf);
@@ -463,6 +450,17 @@ fn decode(bytes: &[u8]) -> Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_large_frame_retains_at_most_64_kib() {
+        let mut frames = Frames::default();
+        let mut line = br#"{"type":"message_update"}"#.to_vec();
+        line.resize(64 * 1024 + 1, b' ');
+        assert!(frames.feed(&line, MAX_INBOUND_FRAME).is_empty());
+        let out = frames.feed(b"\n", MAX_INBOUND_FRAME);
+        assert!(matches!(out.as_slice(), [Ok(FrameOutcome::Envelope(_, n))] if *n == line.len()));
+        assert!(matches!(&frames.0, FrameBuf::Collecting(buf) if buf.capacity() <= 64 * 1024));
+    }
 
     #[test]
     fn oversized_trailing_garbage_or_mismatched_brace_is_not_skipped() {

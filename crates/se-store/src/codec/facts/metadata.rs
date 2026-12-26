@@ -125,4 +125,4 @@ macro_rules! define_metadata {
     };
 }
 
-crate::codec::aux::aux_codec!(define_metadata);
+crate::codec::event_kinds::aux_codec!(define_metadata);
