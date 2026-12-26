@@ -13,8 +13,6 @@ use se_core::scope::{require_present, unreadable};
 use se_proc::{CheckpointKind, ProcessRuntime, RecoveryOutcome};
 use se_store::{Actor, Admission, EventBody, OwnerGuardProcess, ProcessState, Scope, Snapshot};
 use se_types::{Read, Result};
-use std::sync::{Mutex, atomic::AtomicBool};
-use tokio::sync::{Mutex as AsyncMutex, watch};
 
 #[derive(Default)]
 pub struct Reconciliation {
@@ -81,13 +79,17 @@ impl LaunchCoordinator {
         Ok(initial_task)
     }
     fn spawn_monitor(self: &Arc<Self>, job: &Arc<Job>, subject: &'static str) -> Result<()> {
-        let (coordinator, owned) = (self.clone(), job.clone());
-        let task = self.store.pool.handle().spawn(async move {
-            coordinator.monitor_protected(owned).await;
-        });
-        *job.task
+        let mut slot = job
+            .task
             .lock()
-            .map_err(|_| error(subject, "poisoned task slot"))? = Some(task);
+            .map_err(|_| error(subject, "poisoned task slot"))?;
+        if job.settled.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let (coordinator, owned) = (self.clone(), job.clone());
+        *slot = Some(self.store.pool.handle().spawn(async move {
+            coordinator.monitor_protected(owned).await;
+        }));
         Ok(())
     }
     fn record_exited_debt(
@@ -444,7 +446,6 @@ impl LaunchCoordinator {
     }
     pub(super) fn retain_recovered(&self, work: Work) -> Result<Arc<Job>> {
         let key = format!("recovered/{}", work.meta.lifecycle);
-        let wake = work.wake.clone();
         let codex_login = if work.meta.provider == se_store::Provider::Codex {
             match self.codex.agent_login(&work.meta.session) {
                 Ok(se_types::Read::Present { value }) => Some(super::supervisor::CodexBinding {
@@ -457,32 +458,7 @@ impl LaunchCoordinator {
         } else {
             None
         };
-        let job = Arc::new(Job {
-            recovered_exited: work.custody.reconciled(),
-            fault: std::sync::Mutex::new(work.launch.recover_provider.then(|| {
-                format!(
-                    "Restoring {:?} provider control for agent {} ({}) in its original session {}",
-                    work.meta.provider, work.meta.agent.name, work.meta.agent.id, work.meta.session
-                )
-            })),
-            intent: [0; 32],
-            target: (work.meta.project.id.clone(), work.meta.agent.id.clone()),
-            session: work.meta.session.clone(),
-            lifecycle: work.meta.lifecycle.clone(),
-            provider: work.meta.provider,
-            codex_login: Mutex::new(codex_login),
-            plan: None,
-            takeover: None,
-            state: AsyncMutex::new(work),
-            ready: watch::channel(None).0,
-            settled: AtomicBool::new(false),
-            mail_pending: AtomicBool::new(true),
-            mail_reoffer: AtomicBool::new(false),
-            chief_reoffer: Mutex::new(None),
-            capture_pending: AtomicBool::new(false),
-            wake,
-            task: Mutex::new(None),
-        });
+        let job = Arc::new(Job::new(work, [0; 32], codex_login));
         let mut jobs = self
             .jobs
             .0

@@ -28,6 +28,55 @@ pub(crate) fn endpoint(
     .map(|host| host.endpoint)
 }
 
+/// The host owns runtime.lock for its whole lifetime. This separate lock
+/// orders automatic bootstraps with the complete stop, including a cold
+/// recovery host started by down itself. Explicit up remains independent.
+pub(super) fn exclude_starts(files: &Files) -> Result<std::fs::File> {
+    transition(files, Transition::Stop)
+}
+
+enum Transition {
+    AutomaticStart,
+    Stop,
+}
+
+fn transition(files: &Files, action: Transition) -> Result<std::fs::File> {
+    use std::fs::TryLockError;
+    use std::time::Instant;
+
+    let file = super::files::lock_file(files, "runtime-start.lock")
+        .map_err(|e| se_core::store_error::store_error(&e))?;
+    let until = Instant::now() + se_host::DEFAULT_ROUTE_WAIT;
+    let mut pause = se_types::Backoff::new(Duration::from_millis(2), Duration::from_millis(50));
+    let reason = loop {
+        let locked = match action {
+            Transition::Stop => file.try_lock(),
+            Transition::AutomaticStart => file.try_lock_shared(),
+        };
+        match locked {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::Error(error)) => {
+                return Err(
+                    se_core::scope::unreadable("host lifecycle lock", &error.to_string())
+                        .with_cause(error),
+                );
+            }
+            Err(TryLockError::WouldBlock) => match action {
+                Transition::AutomaticStart => {
+                    break "The host is stopping. Automatic startup was withheld.";
+                }
+                Transition::Stop if Instant::now() < until => std::thread::sleep(pause.failed()),
+                Transition::Stop => break "Another host start or stop is still in progress.",
+            },
+        }
+    };
+    Err(SeError::new(se_types::Detail::StateConflict(se_types::details::StateConflict {
+        subject: "host lifecycle".into(),
+        reason: reason.into(),
+        next_step: "Wait for the current host operation to finish, then retry the command with its original key.".into(),
+    })).with_committed(se_types::ErrorCommitted::No))
+}
+
 /// A live host, and whether this request is the one that started it.
 pub(super) struct RunningHost {
     pub endpoint: se_host::EndpointRecord,
@@ -48,6 +97,7 @@ pub(super) fn endpoint_with_origin(
     let started = std::time::Instant::now();
     let mut failure: Option<Box<StartupFailure>> = None;
     let mut abort_requested = false;
+    let mut start_guard = None;
     let mut migrating: Option<Deadline> = None;
     loop {
         let bound = migrating.as_ref().unwrap_or(call_bound);
@@ -59,6 +109,9 @@ pub(super) fn endpoint_with_origin(
             Err(error) => match endpoint_route_error(files, error, &mut failure) {
                 Some(error) => return Err(error),
                 None => {
+                    if origin == StartupOrigin::Automatic && start_guard.is_none() {
+                        start_guard = Some(transition(files, Transition::AutomaticStart)?);
+                    }
                     pause(bound);
                     continue;
                 }
@@ -89,6 +142,12 @@ pub(super) fn endpoint_with_origin(
                     return Err(retain(error, Some(failed)));
                 }
                 if origin == StartupOrigin::Automatic {
+                    // A live host needs no start permission. Re-route after
+                    // acquiring it, as another starter may have won.
+                    if start_guard.is_none() {
+                        start_guard = Some(transition(files, Transition::AutomaticStart)?);
+                        continue;
+                    }
                     refuse_inside_agent_job(cx)?;
                 }
                 let machine = super::identity::require_machine(files)?;
@@ -177,7 +236,7 @@ fn migration_bound(bound: &Deadline, home: &std::path::Path) -> Result<Deadline>
     })
 }
 #[cfg(unix)]
-fn endpoint_expected(home: &std::path::Path) -> Result<Option<se_host::IpcEndpoint>> {
+pub(super) fn endpoint_expected(home: &std::path::Path) -> Result<Option<se_host::IpcEndpoint>> {
     let expected = se_host::IpcEndpoint::UnixSocket(se_types::NativePath::from_local(
         crate::config::unix_socket_paths()?
             .expected_path(home)
@@ -189,7 +248,7 @@ fn endpoint_expected(home: &std::path::Path) -> Result<Option<se_host::IpcEndpoi
     Ok(Some(expected))
 }
 #[cfg(windows)]
-fn endpoint_expected(_home: &std::path::Path) -> Result<Option<se_host::IpcEndpoint>> {
+pub(super) fn endpoint_expected(_home: &std::path::Path) -> Result<Option<se_host::IpcEndpoint>> {
     Ok(None)
 }
 fn endpoint_configuration(cx: &Bootstrap) -> std::path::PathBuf {

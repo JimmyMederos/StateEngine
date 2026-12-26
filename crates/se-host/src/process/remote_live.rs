@@ -80,9 +80,12 @@ impl LaunchCoordinator {
             .cloned()
             .collect::<Vec<_>>();
         for job in jobs {
-            let mut work = crate::runtime::pool::within(deadline, job.state.lock()).await?;
+            let mut locked = crate::runtime::pool::within(deadline, job.lock()).await?;
+            let Some(work) = locked.active() else {
+                continue;
+            };
             if work.binding.is_some() {
-                self.attach_remote_live(&mut work);
+                self.attach_remote_live(work);
             }
         }
         Ok(())

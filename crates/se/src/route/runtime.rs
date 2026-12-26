@@ -68,14 +68,6 @@ pub fn up(
     }
     .into())
 }
-/// One request owns the latest retention receipt, including a failed startup's
-/// receipt. Merge it before inspecting the result so every exit reports it.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-struct Rendezvous {
-    recovery: Option<se_core::ops::EndpointRecovery>,
-    /// Whether any attempt of this request started a host.
-    started: bool,
-}
 /// The authenticated host `se up` reports.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 struct Rendezvoused {
@@ -84,72 +76,8 @@ struct Rendezvoused {
     process: ProcessView,
     started: bool,
 }
-/// Preserve the failed phase before rendering retention as `state-conflict`.
-/// Startup and deadline failures cannot authorize another bootstrap.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-enum Phase {
-    /// `autostart` could not route or start: it already decided what to do.
-    Startup(SeError),
-    /// The request clock ran out after retention.
-    Deadline(SeError),
-    /// Credential and process-observation failures are not endpoint failures.
-    Authentication { error: SeError, unreachable: bool },
-}
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-impl Rendezvous {
-    fn new() -> Self {
-        Self {
-            recovery: None,
-            started: false,
-        }
-    }
-    /// Route and authenticate, absorbing a receipt before any error is read.
-    fn attempt(
-        &mut self,
-        cx: &Bootstrap,
-        files: &Files,
-        options: &mut se_host::client::ClientOptions,
-        bound: &Deadline,
-        diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
-    ) -> std::result::Result<(se_host::EndpointRecord, ProcessView), Phase> {
-        let mut routed = None;
-        let endpoint = super::autostart::endpoint_with_origin(
-            cx,
-            files,
-            bound,
-            diagnostic,
-            crate::runtime::host::StartupOrigin::Explicit,
-            &mut routed,
-        );
-        // Merged before the error is read: the failed attempt may be the one that
-        // retained the record.
-        if routed.is_some() {
-            self.recovery = routed;
-        }
-        let super::autostart::RunningHost { endpoint, started } =
-            endpoint.map_err(Phase::Startup)?;
-        self.started |= started;
-        options.timeout = bound.remaining().map_err(Phase::Deadline)?;
-        let process =
-            discovery::authenticate(cx, files, &endpoint, options, bound).map_err(|error| {
-                // Read before rendering: rendering replaces the code with
-                // `state-conflict`, and only the endpoint-unreachable cause may
-                // authorize a retry.
-                let unreachable = discovery::endpoint_unreachable(&error);
-                Phase::Authentication { error, unreachable }
-            })?;
-        Ok((endpoint, process))
-    }
-    /// Render any phase from the one receipt this request owns.
-    fn refuse(&self, cx: &Bootstrap, phase: Phase) -> SeError {
-        let error = match phase {
-            Phase::Startup(error) | Phase::Deadline(error) => error,
-            Phase::Authentication { error, .. } => error,
-        };
-        discovery::after_recovery(cx, self.recovery.as_ref(), error)
-    }
-}
 /// Retry one unreachable endpoint only after its host releases the lease.
+/// Retain the latest receipt even when a later phase of startup fails.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn rendezvous(
     cx: &Bootstrap,
@@ -158,62 +86,44 @@ fn rendezvous(
     bound: &Deadline,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<Rendezvoused> {
-    let mut rendezvous = Rendezvous::new();
-    let first = rendezvous.attempt(cx, files, options, bound, diagnostic);
-    let (endpoint, process) = match first {
-        Ok(value) => value,
-        // Every phase other than a refused authentication is final as it stands.
-        Err(phase @ (Phase::Startup(_) | Phase::Deadline(_))) => {
-            return Err(rendezvous.refuse(cx, phase));
-        }
-        Err(Phase::Authentication {
-            error: refusal,
-            unreachable: true,
-        }) => {
-            let wait = match bound.remaining() {
-                Ok(remaining) => remaining.min(se_host::DEFAULT_ROUTE_WAIT),
-                Err(error) => return Err(rendezvous.refuse(cx, Phase::Deadline(error))),
-            };
-            match discovery::route_within(cx, wait) {
-                // A held lease is a live host that answered nothing: the original
-                // refusal names what to do, and retrying would report a second
-                // failure as if it were the first.
-                Ok(se_host::EndpointRoute::Live(_)) => {
-                    return Err(rendezvous.refuse(
-                        cx,
-                        Phase::Authentication {
-                            error: refusal,
-                            unreachable: true,
-                        },
-                    ));
+    let mut recovery = None;
+    let mut started = false;
+    let mut retried = false;
+    let result = (|| loop {
+        let host = super::autostart::endpoint_with_origin(
+            cx,
+            files,
+            bound,
+            diagnostic,
+            crate::runtime::host::StartupOrigin::Explicit,
+            &mut recovery,
+        )?;
+        started |= host.started;
+        let endpoint = host.endpoint;
+        options.timeout = bound.remaining()?;
+        match discovery::authenticate(cx, files, &endpoint, options, bound) {
+            Ok(process) => return Ok((endpoint, process)),
+            Err(error) if !retried && discovery::endpoint_unreachable(&error) => {
+                let se_host::EndpointRoute::Start { recovery: retained } =
+                    discovery::after_disconnect(cx, bound)?
+                else {
+                    return Err(error);
+                };
+                if retained.is_some() {
+                    recovery = retained;
                 }
-                Ok(se_host::EndpointRoute::Start { recovery }) => {
-                    if recovery.is_some() {
-                        rendezvous.recovery = recovery;
-                    }
-                }
-                Err(error) => return Err(rendezvous.refuse(cx, Phase::Startup(error))),
+                retried = true;
             }
-            rendezvous
-                .attempt(cx, files, options, bound, diagnostic)
-                .map_err(|phase| rendezvous.refuse(cx, phase))?
+            Err(error) => return Err(error),
         }
-        // An authentication call that failed for any other reason (credential
-        // preparation, process observation) is not a refusal from the endpoint
-        // and must not retain or start anything.
-        Err(
-            phase @ Phase::Authentication {
-                unreachable: false, ..
-            },
-        ) => {
-            return Err(rendezvous.refuse(cx, phase));
-        }
-    };
+    })();
+    let (endpoint, process) =
+        result.map_err(|error| discovery::after_recovery(cx, recovery.as_ref(), error))?;
     Ok(Rendezvoused {
         endpoint,
-        endpoint_recovery: rendezvous.recovery,
         process,
-        started: rendezvous.started,
+        started,
+        endpoint_recovery: recovery,
     })
 }
 /// The public CLI keeps its original process as the sole standalone host.
@@ -309,6 +219,7 @@ pub fn down<R: se_store::ReadStore>(
     let options = execute::options();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
+        let _stop = super::autostart::exclude_starts(files)?;
         // Connection failure is not authority. Startup's protected native lease
         // distinguishes a live owner from an obsolete routing record first.
         match discovery::route(cx)? {
@@ -400,6 +311,21 @@ pub fn down<R: se_store::ReadStore>(
         down_live(files, reader, &endpoint, input, options)
     }
 }
+/// Only a definite pre-admission refusal can be retried. Keep the same
+/// request key and never retry an uncertain transport outcome.
+pub(super) fn retry_launch(error: &SeError, until: std::time::Instant) -> bool {
+    if se_host::is_live_pending_conflict(error)
+        && error.body.committed() == se_types::ErrorCommitted::No
+        && let se_types::Retry::After(delay) = error.body.retry()
+        && !delay.is_zero()
+        && *delay < until.saturating_duration_since(std::time::Instant::now())
+    {
+        std::thread::sleep(*delay);
+        return true;
+    }
+    false
+}
+
 fn down_live<R: se_store::ReadStore>(
     files: &Files,
     reader: &R,
@@ -416,8 +342,14 @@ fn down_live<R: se_store::ReadStore>(
     budget.deadline = budget.deadline.min(bound.remaining()?);
     let inventory = reader.owner_guard(files, budget);
     let mut options = options;
-    options.timeout = bound.remaining()?;
-    down_endpoint(files, endpoint, input, &options).map_err(|mut error| {
+    let result = loop {
+        options.timeout = bound.remaining()?;
+        match down_endpoint(files, endpoint, input.clone(), &options) {
+            Err(error) if retry_launch(&error, bound.at()) => continue,
+            answer => break answer,
+        }
+    };
+    result.map_err(|mut error| {
         // The host answered: it is still running, with its reason and next step.
         if conditional && error.code() == se_types::Code::StateConflict {
             return error;

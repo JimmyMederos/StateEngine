@@ -337,13 +337,14 @@ fn preserved(root: &Path, home: &str, managed: bool) -> Vec<String> {
         "credential",
         "machine.json",
         "runtime.lock",
+        "runtime-start.lock",
     ]
     .into_iter()
     .map(|name| {
         format!(
             "{}{}",
             root.join(name).display(),
-            if name == "runtime.lock" {
+            if matches!(name, "runtime.lock" | "runtime-start.lock") {
                 " (shared coordination lock for this home)"
             } else {
                 ""

@@ -45,7 +45,7 @@ mod owner_inventory;
 pub use owner_inventory::{
     DecodedOwnerInventory, OwnerInventoryMode, auxiliary_custody_held, codex_recovery_required,
     decode_auxiliary_custody, decode_owner_inventory, decode_owner_inventory_with_mode,
-    owner_mode_for, verify_session_process,
+    is_live_pending_conflict, owner_mode_for, verify_session_process,
 };
 #[cfg(feature = "runtime")]
 mod launch_proofs;

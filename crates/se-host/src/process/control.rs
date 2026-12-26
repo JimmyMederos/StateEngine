@@ -349,16 +349,17 @@ impl LaunchCoordinator {
             )
             .await?
         };
-        let mut work = if ctx.release {
+        let mut locked = if ctx.release {
             job.control_state(ctx.deadline).await?
         } else {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(ctx.deadline.at()),
-                job.state.lock(),
+                job.lock(),
             )
             .await
             .map_err(|_| StopOutcomeError::from(lifecycle_busy(admitted_here.is_some())))?
         };
+        let work = locked.control()?;
         if ctx
             .expected_session_id
             .as_ref()
@@ -380,27 +381,27 @@ impl LaunchCoordinator {
         );
         row.target.process = work.process_view.clone();
         if work.custody.ownership_release.is_some() {
-            self.fill_release(row, &work, ctx.deadline).await?;
+            self.fill_release(row, work, ctx.deadline).await?;
             return Ok(());
         }
         if ctx.release {
             work.custody.key = Some(ctx.key.clone());
             work.admission = ctx.admission.clone();
-            self.release_target(&mut work, row, ctx.deadline).await?;
+            self.release_target(work, row, ctx.deadline).await?;
             self.settle(&job);
             return Ok(());
         }
         if work.custody.released {
-            if let Err(error) = self.flush_capture(&mut work, ctx.deadline).await
+            if let Err(error) = self.flush_capture(work, ctx.deadline).await
                 && work.capture.failure().is_none()
             {
                 return Err(StopOutcomeError::from(error));
             }
-            self.retire_capture(&mut work, ctx.deadline).await?;
-            return Ok(self.fill_exited(row, &work, true, ctx.deadline).await?);
+            self.retire_capture(work, ctx.deadline).await?;
+            return Ok(self.fill_exited(row, work, true, ctx.deadline).await?);
         }
         self.stop_and_finish(
-            &mut work,
+            work,
             ctx.key,
             ctx.admission.clone(),
             ctx.fence,
@@ -409,7 +410,7 @@ impl LaunchCoordinator {
         )
         .await?;
         self.settle(&job);
-        Ok(self.fill_exited(row, &work, false, ctx.deadline).await?)
+        Ok(self.fill_exited(row, work, false, ctx.deadline).await?)
     }
     /// A witnessed exit, and the temporary agents that outlived it.
     async fn fill_exited(
@@ -432,27 +433,9 @@ impl LaunchCoordinator {
             return self.find_lifecycle_job(project, agent, &expected.lifecycle);
         }
         if let Some(expected_session) = &target.expected_session_id {
-            return self.find_session_job(project, agent, expected_session);
+            return self.find_matching_job(project, agent, |job| &job.session == expected_session);
         }
         self.find_job(project, agent)
-    }
-    fn find_session_job(
-        &self,
-        project: &se_types::ProjectId,
-        agent: &se_types::AgentId,
-        session: &se_types::SessionId,
-    ) -> Result<Option<Arc<Job>>> {
-        let jobs = self
-            .jobs
-            .0
-            .lock()
-            .map_err(|_| error("process supervisors", "poisoned retained registry"))?;
-        Ok(jobs
-            .values()
-            .find(|job| {
-                &job.target.0 == project && &job.target.1 == agent && &job.session == session
-            })
-            .cloned())
     }
     pub(super) fn find_lifecycle_job(
         &self,
@@ -460,6 +443,15 @@ impl LaunchCoordinator {
         agent: &se_types::AgentId,
         lifecycle: &se_types::LifecycleId,
     ) -> Result<Option<Arc<Job>>> {
+        self.find_matching_job(project, agent, |job| &job.lifecycle == lifecycle)
+    }
+
+    fn find_matching_job(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+        matches: impl Fn(&Job) -> bool,
+    ) -> Result<Option<Arc<Job>>> {
         let jobs = self
             .jobs
             .0
@@ -467,11 +459,10 @@ impl LaunchCoordinator {
             .map_err(|_| error("process supervisors", "poisoned retained registry"))?;
         Ok(jobs
             .values()
-            .find(|job| {
-                &job.target.0 == project && &job.target.1 == agent && &job.lifecycle == lifecycle
-            })
+            .find(|job| &job.target.0 == project && &job.target.1 == agent && matches(job))
             .cloned())
     }
+
     pub(super) fn find_job(
         &self,
         project: &se_types::ProjectId,
@@ -627,9 +618,10 @@ fn latest_process_is_other_or_absent(
 /// diagnostic is not that proof. A job busy in another attempt is unfinished.
 fn own_stop_unfinished(job: &Job) -> bool {
     !job.settled.load(Ordering::Acquire)
-        || job.state.try_lock().map_or(true, |work| {
-            !(work.capture.flushed() || !work.meta.capture || !work.session.activated())
-        })
+        || job
+            .state
+            .try_lock()
+            .map_or(true, |state| state.capture_owed())
 }
 
 /// Distinguishes pre-mutation `expected_session_id` refusals (promoted to a

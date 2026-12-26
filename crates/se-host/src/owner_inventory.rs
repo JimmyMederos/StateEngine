@@ -244,8 +244,7 @@ fn pending_owner_alive(checkpoint: &se_proc::Checkpoint) -> Result<Option<bool>>
 const LAUNCH_CUSTODY: &str = "native launch custody";
 
 /// Whether this is the refusal that ends once a running host records its launch.
-#[cfg(feature = "listener")]
-pub(crate) fn is_live_pending_conflict(error: &se_types::SeError) -> bool {
+pub fn is_live_pending_conflict(error: &se_types::SeError) -> bool {
     matches!(
         error.body.detail(),
         se_types::Detail::StateConflict(conflict) if conflict.subject == LAUNCH_CUSTODY

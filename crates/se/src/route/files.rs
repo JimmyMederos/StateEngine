@@ -25,9 +25,20 @@ fn endpoint_absent(files: &Files) -> bool {
 /// Persistent home-local exclusion for setup and uninstall. Never replace a
 /// published lock: every cooperating operation must retain the same inode.
 pub fn setup_lock(files: &Files) -> StoreResult<Option<File>> {
-    let path = files.0.root().join("runtime.lock");
+    let file = lock_file(files, "runtime.lock")?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(fail(StoreErrorCode::Unreadable, &error.to_string()))
+        }
+    }
+}
+
+pub(super) fn lock_file(files: &Files, name: &str) -> StoreResult<File> {
+    let path = files.0.root().join(name);
     match files.readback(&path)? {
-        Read::Present { .. } => (),
+        Read::Present { value } => return Ok(value),
         Read::Unreadable { reason, .. } => return Err(fail(StoreErrorCode::Unreadable, &reason)),
         Read::Unknown { what } => return Err(fail(StoreErrorCode::Unreadable, &what)),
         Read::Absent { .. } => {
@@ -42,23 +53,11 @@ pub fn setup_lock(files: &Files) -> StoreResult<Option<File>> {
             }
         }
     }
-    let file = match files.readback(&path)? {
-        Read::Present { value } => value,
-        Read::Absent { .. } => {
-            return Err(fail(
-                StoreErrorCode::Absent,
-                "setup runtime lock disappeared",
-            ));
-        }
-        Read::Unreadable { reason, .. } => return Err(fail(StoreErrorCode::Unreadable, &reason)),
-        Read::Unknown { what } => return Err(fail(StoreErrorCode::Unreadable, &what)),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(error)) => {
-            Err(fail(StoreErrorCode::Unreadable, &error.to_string()))
-        }
+    match files.readback(&path)? {
+        Read::Present { value } => Ok(value),
+        Read::Absent { .. } => Err(fail(StoreErrorCode::Absent, "protected lock disappeared")),
+        Read::Unreadable { reason, .. } => Err(fail(StoreErrorCode::Unreadable, &reason)),
+        Read::Unknown { what } => Err(fail(StoreErrorCode::Unreadable, &what)),
     }
 }
 
