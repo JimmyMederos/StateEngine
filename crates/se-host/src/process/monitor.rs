@@ -83,12 +83,15 @@ impl LaunchCoordinator {
                         failure.succeeded();
                         None
                     };
-                    // Mail cannot be delivered until native observation succeeds. Its
-                    // expired retry clock must not spin while that observation is failing.
-                    // Paced mail stays pending and wakes this loop when its gap ends.
+                    // An expired mail retry cannot progress while native observation
+                    // fails. A courtesy notice failure still permits mail delivery.
+                    let mail_at = mail_retry
+                        .at
+                        .filter(|at| !observation_failed || *at > tokio::time::Instant::now());
                     let paced = pace_at.filter(|_| job.mail_pending.load(Ordering::Acquire));
                     let next = [
-                        observation_retry_at.or(mail_retry.at),
+                        observation_retry_at,
+                        mail_at,
                         approval_retry_at,
                         capability_retry_at,
                         paced,

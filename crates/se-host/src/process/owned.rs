@@ -330,7 +330,8 @@ impl Work {
         work
     }
     /// Restore a notification obligation, never the original actor's authority.
-    /// A retained stop belongs to an earlier deliberate teardown.
+    /// Only StopRequested proves a deliberate stop. A failed provider
+    /// reconnect also records StopUnproved while the helper is still live.
     pub(super) fn restore_initial_task(
         &mut self,
         process: &se_store::ProjectionRecord,
@@ -340,10 +341,7 @@ impl Work {
         let original = process.original.as_deref().unwrap_or(&process.current);
         if !self.meta.ephemeral_one_shot
             && self.session.activated()
-            && !matches!(
-                state,
-                ProcessState::StopRequested | ProcessState::StopUnproved
-            )
+            && state != ProcessState::StopRequested
             && let EventBody::ProcessRegistered { identity, .. } = &original.body
             && identity.record == self.meta.lifecycle
             && identity.session.as_ref() == Some(&self.meta.session)

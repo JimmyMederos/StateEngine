@@ -154,6 +154,11 @@ def child(se, home, arguments, first, mode, tag):
           "message": {"role": "assistant", "content": [{"type": "text", "text": answer}]}})
     emit({"type": "result", "subtype": "success", "is_error": False, "session_id": conversation,
           "result": answer})
+    # This helper outlives the old host's stdin, even after replying.
+    if tag == "live-dedupe":
+        while not (repo / f"finish-{tag}").exists():
+            time.sleep(0.05)
+        return
     # A staying helper can end naturally after its first idle turn.
     while not closed.wait(0.1):
         if (repo / f"finish-{tag}").exists():

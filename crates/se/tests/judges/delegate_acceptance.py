@@ -263,7 +263,8 @@ def run_agent(f):
           "with matching notices", flush=True)
 
 
-STAYING = ("silent", "reply", "exit", "recover", "dedupe", "collision", "stop", "shutdown")
+RESTARTS = ("recover", "dedupe", "live", "live-again", "live-dedupe")
+STAYING = ("silent", "reply", "exit", "collision", "stop", "shutdown", *RESTARTS)
 
 
 def launch_manifest(f, session):
@@ -273,24 +274,39 @@ def launch_manifest(f, session):
     raise AssertionError(f"missing launch manifest for {session}")
 
 
-def restart_after_exit(f, helper, mode, pid, manifest):
+def restart_helper(f, helper, mode, pid, manifest):
     from chief_external import crash_host
     from external_agents import running
 
-    if mode == "dedupe":
+    def control_lost():
+        shown = f.ok("--project", f.project, "agent", "show", helper)["agent"]["value"]
+        return shown["session"]["process_state"].get("value") == "stop-unproved"
+
+    birth = f.birth(pid)
+    notified = mode in ("dedupe", "live-dedupe")
+    if notified:
         (f.repo / f"release-{mode}").touch()
         until(lambda: notices(f, helper), "initial idle notice")
+    live = mode.startswith("live")
     crash_host(f)
-    # The child finishes while no host can observe its exit.
+    if live:
+        f.ok("up")
+        until(control_lost, "provider control recovery failure")
+        if mode == "live-again":
+            crash_host(f)
+            f.ok("up")
+        assert running(pid) and f.birth(pid) == birth
+        assert len(notices(f, helper)) == int(notified)
     (f.repo / f"release-{mode}").touch()
     (f.repo / f"finish-{mode}").touch()
-    until(lambda: not running(pid), "helper exit during restart")
-    f.ok("up")
+    until(lambda: not running(pid), "helper exit")
+    if not live:
+        f.ok("up")
     until(lambda: not manifest.exists(), "recovered launch files retired")
     found = notices(f, helper)
     assert len(found) == 1 and found[0]["payload"]["to"]["id"] == f.agent, found
     text = found[0]["payload"]["body"]["text"]
-    assert ("exited before reporting back" if mode == "recover" else "idle and still running") in text, text
+    assert ("idle and still running" if notified else "exited before reporting back") in text, text
 
 
 def run_staying(f, mode):
@@ -301,15 +317,16 @@ def run_staying(f, mode):
     ok, created = create(f, "mcp", "Staying helper", str(uuid.uuid4()))
     assert ok, created
     helper = created["agent"]["id"]
-    receipt = launch(f, "mcp", helper, str(uuid.uuid4()), task(mode, mode))
+    behavior = {"live": "recover", "live-again": "recover", "live-dedupe": "dedupe"}.get(mode, mode)
+    receipt = launch(f, "mcp", helper, str(uuid.uuid4()), task(mode, behavior))
     assert receipt["state"] == "running", receipt
     ready = child_ready(f, mode)
     prompt = f.repo / f"child-{mode}-task"
     until(prompt.exists, "initial task")
     assert f"stateengine_msg_send to {f.agent}" in prompt.read_text(), prompt.read_text()
     manifest = launch_manifest(f, receipt["session_id"])
-    if mode in ("recover", "dedupe"):
-        restart_after_exit(f, helper, mode, ready["native_root_pid"], manifest)
+    if mode in RESTARTS:
+        restart_helper(f, helper, mode, ready["native_root_pid"], manifest)
         return
     if mode in ("stop", "shutdown"):
         if mode == "stop":
@@ -364,7 +381,7 @@ def run_capture_off(f):
 
 def fixture(se, root, name, change):
     from chief_external import Judge
-    fixture_type = Judge if name in ("recover", "dedupe") else Fixture
+    fixture_type = Judge if name in RESTARTS else Fixture
     f = fixture_type(se, root / name, provider_helper=PROVIDER)
     change(f)
     f.ok("down")

@@ -123,3 +123,18 @@ fn restart_reports_a_staying_helper_that_exited_during_the_outage() -> Check {
 fn restart_does_not_repeat_an_idle_notice_after_exit() -> Check {
     run_case("dedupe")
 }
+
+#[test]
+fn live_helper_exit_after_host_restart_notifies_its_launcher() -> Check {
+    run_case("live")
+}
+
+#[test]
+fn live_helper_keeps_its_requester_across_a_second_restart() -> Check {
+    run_case("live-again")
+}
+
+#[test]
+fn live_helper_exit_after_host_restart_does_not_repeat_an_idle_notice() -> Check {
+    run_case("live-dedupe")
+}

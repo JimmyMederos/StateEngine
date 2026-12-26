@@ -4,7 +4,7 @@
   "default_crate_lines": 40000,
   "default_directory_lines": 2000,
   "crates": {
-    "se-host": 79607,
+    "se-host": 79612,
     "se-core": 38080,
     "se-store": 37599,
     "se": 31117,
@@ -36,7 +36,7 @@
   "directories": {
     "crates/se-core/src/ops": 30685,
     "crates/se-host/src/runtime": 25324,
-    "crates/se-host/src/process": 22949,
+    "crates/se-host/src/process": 22954,
     "crates/se/src/route": 13669,
     "crates/se-harness/src/harness": 16206,
     "crates/se-state-files/src/state_files": 10183,
@@ -121,7 +121,7 @@
     "crates/se-remote-host/src/session": 684,
     "crates/se-native-ipc/src/native_ipc/unix": 682,
     "crates/se/src/route/diagnostic_bundle": 681,
-    "crates/se-host/src/process/recovery": 681,
+    "crates/se-host/src/process/recovery": 412,
     "crates/se/src/route/setup": 656,
     "crates/se-harness/src/acp/session": 3318,
     "crates/se-host/src/process/mail": 635,
