@@ -66,6 +66,48 @@ fn client(
 }
 
 #[test]
+fn stale_generation_reaches_the_client_as_a_typed_hello_refusal() -> Check {
+    let home = Home::new()?;
+    let (rt, mut listener, endpoint) = configured(&home, 1, 1)?;
+    let peer = std::thread::spawn(move || {
+        let mut opts = options(Duration::from_secs(5));
+        opts.expected_generation = Some(se_types::Generation::new(12)?);
+        BlockingIpcClient::connect_authenticated(
+            &endpoint,
+            ClientCredential::Session(se_types::Secret::new(vec![3; 32])?),
+            std::num::NonZeroU32::MIN,
+            &opts,
+        )
+        .map(drop)
+    });
+    let refused: std::result::Result<se_types::SeError, Box<dyn std::error::Error>> =
+        rt.block_on(async {
+            listener
+                .accept(Arc::new(AtomicBool::new(false)))
+                .await?
+                .handshake()
+                .await?
+                .finish(AuthorizedConnection { _private: () }, nonzero(4096)?)
+                .await
+                .err()
+                .ok_or("stale hello admitted".into())
+        });
+    let error = refused?;
+    listener.close()?;
+    let remote = peer
+        .join()
+        .map_err(|_| "client panicked")?
+        .err()
+        .ok_or("stale client admitted")?;
+    assert_eq!(remote.code(), error.code());
+    assert!(
+        matches!(remote.body.detail(), se_types::Detail::CapabilityInvalid(detail)
+        if detail.reason.contains("generation is stale"))
+    );
+    Ok(())
+}
+
+#[test]
 fn full_preauth_pool_sends_typed_busy_and_releases_its_slot_after_eof() -> Check {
     let home = Home::new()?;
     let (rt, mut listener, endpoint) = configured(&home, 4, 1)?;

@@ -66,7 +66,17 @@ impl super::LaunchCoordinator {
             saved_note,
             chief: plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome,
         };
-        se_mcp::prompt::initial_input_with_header(&header, plan.input.task.as_deref())
+        // A canonical agent ID is a safe, unambiguous mail selector even
+        // after a rename. Keep the caller's original launch intent unchanged.
+        let task = plan.input.task.as_deref();
+        let addressed = work
+            .initial_task_requester
+            .as_ref()
+            .zip(task)
+            .map(|(id, task)| {
+                format!("Requested by agent {id}. Reply with stateengine_msg_send to {id}.\n{task}")
+            });
+        se_mcp::prompt::initial_input_with_header(&header, addressed.as_deref().or(task))
     }
 }
 

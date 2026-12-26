@@ -131,7 +131,10 @@ impl HostedRouter {
         pending: PendingIpcHandshake,
         deadline: &Deadline,
     ) -> Result<AcceptedPeer> {
-        self.check_open()?;
+        if let Err(error) = self.check_open() {
+            pending.refuse(envelope(&error)?).await?;
+            return Err(error);
+        }
         if matches!(pending.input(), HandshakeInput::Rebind(_)) {
             let context = self.context.clone();
             let bound = deadline.clone();
@@ -193,30 +196,7 @@ impl HostedRouter {
                 }
             }
         }
-        let (pending, grant) = self.greet(pending, deadline).await?;
-        let grant = match grant {
-            Ok(grant) => grant,
-            Err(error) => {
-                pending.refuse(envelope(&error)?).await?;
-                return Err(error);
-            }
-        };
-        self.check_open()?;
-        if matches!(pending.input(), HandshakeInput::Stop(_)) {
-            return Ok(AcceptedPeer::Stop(Box::new(AuthorizedStop { pending })));
-        }
-        let connection = pending
-            .finish_with_guest(
-                AuthorizedConnection { _private: () },
-                self.response_bytes,
-                grant.connection_ticket(),
-                self.store_id.as_deref(),
-            )
-            .await?;
-        Ok(AcceptedPeer::Operation(Box::new(HostedConnection {
-            connection,
-            grant,
-        })))
+        self.accept_greeting(pending, deadline).await
     }
     pub async fn read_call(
         &self,
@@ -733,7 +713,19 @@ pub(crate) fn encode_executed(completed: ExecutedCall) -> Result<OperationOutput
     })
 }
 pub(super) fn envelope(error: &SeError) -> Result<ErrorEnvelope> {
-    ErrorEnvelope::new(error.body.clone(), &RenderCx::default())
+    // The store cause is local. Preserve its reread instruction across IPC
+    // without making clients interpret a rendered diagnostic.
+    let mut body = error.body.clone();
+    if matches!(body.detail(), se_types::Detail::SourceUnreadable(_))
+        && error
+            .cause
+            .as_deref()
+            .and_then(|e| e.downcast_ref::<se_store::StoreError>())
+            .is_some_and(|e| e.code == se_store::StoreErrorCode::SourceChanged)
+    {
+        body = body.with_retry(se_types::Retry::AfterReread);
+    }
+    ErrorEnvelope::new(body, &RenderCx::default())
 }
 impl HostedRouter {
     /// Loopback MCP: admit on the blocking pool exactly as IPC does, then run

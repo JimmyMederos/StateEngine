@@ -83,3 +83,58 @@ fn unsafe_delegate_worktrees_are_refused_before_anything_exists() -> Check {
 fn a_restarted_host_settles_the_recorded_worktree() -> Check {
     run_judge("delegate_worktree.py", "restart")
 }
+
+#[test]
+fn staying_helper_reports_its_first_reply_and_accepts_follow_up() -> Check {
+    run_case("silent")
+}
+
+#[test]
+fn staying_helper_direct_reply_suppresses_the_idle_notice() -> Check {
+    run_case("reply")
+}
+
+#[test]
+fn staying_helper_exit_wakes_the_waiting_launcher() -> Check {
+    run_case("exit")
+}
+
+#[test]
+fn failed_notice_allows_follow_up_mail_cleanup_and_relaunch() -> Check {
+    run_case("collision")
+}
+
+#[test]
+fn intentional_stop_sends_no_exit_notice() -> Check {
+    run_case("stop")
+}
+
+#[test]
+fn host_shutdown_sends_no_exit_notice() -> Check {
+    run_case("shutdown")
+}
+
+#[test]
+fn restart_reports_a_staying_helper_that_exited_during_the_outage() -> Check {
+    run_case("recover")
+}
+
+#[test]
+fn restart_does_not_repeat_an_idle_notice_after_exit() -> Check {
+    run_case("dedupe")
+}
+
+#[test]
+fn live_helper_exit_after_host_restart_notifies_its_launcher() -> Check {
+    run_case("live")
+}
+
+#[test]
+fn live_helper_keeps_its_requester_across_a_second_restart() -> Check {
+    run_case("live-again")
+}
+
+#[test]
+fn live_helper_exit_after_host_restart_does_not_repeat_an_idle_notice() -> Check {
+    run_case("live-dedupe")
+}
