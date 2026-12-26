@@ -488,6 +488,9 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         use se_core::ops::delegate::{InitialTaskOutcome, initial_task_notice};
+        if self.stopping.load(Ordering::Acquire) || work.custody.key.is_some() {
+            return Ok(());
+        }
         let Some(requester) = work.initial_task_requester.clone() else {
             return Ok(());
         };
@@ -498,35 +501,36 @@ impl LaunchCoordinator {
         } else {
             InitialTaskOutcome::Idle
         };
-        let bound = deadline.stage(Duration::from_secs(5))?;
+        // This courtesy cannot consume the cleanup or mail delivery window.
+        let bound = deadline.stage((deadline.remaining()? / 2).min(Duration::from_secs(5)))?;
         let project = work.meta.project.id.clone();
         let agent = work.meta.agent.clone();
         let session = work.meta.session.clone();
         let capture = work.notice_capture();
         let recipient = requester.clone();
-        let receipt = self
-            .store
-            .commit_if_needed(
-                self.owner_project_admission(&project),
-                &bound,
-                move |kernel, cx| {
-                    if cx
+        let commit = self.store.commit_if_needed(
+            self.owner_project_admission(&project),
+            &bound,
+            move |kernel, cx| {
+                if cx
+                    .read
+                    .principal_retired(recipient.clone())
+                    .map_err(|e| store_error(&e))?
+                    || cx
                         .read
-                        .principal_retired(recipient.clone())
+                        .session_sent_to(&session, &agent.id, &recipient)
                         .map_err(|e| store_error(&e))?
-                        || cx
-                            .read
-                            .session_sent_to(&session, &agent.id, &recipient)
-                            .map_err(|e| store_error(&e))?
-                    {
-                        return Ok(None);
-                    }
-                    initial_task_notice(kernel, agent, session, recipient, outcome, capture, cx)
-                        .map(Some)
-                },
-            )
-            .await?;
-        if receipt.is_some() {
+                {
+                    return Ok(None);
+                }
+                initial_task_notice(kernel, agent, session, recipient, outcome, capture, cx)
+                    .map(Some)
+            },
+        );
+        if crate::runtime::pool::within(&bound, commit)
+            .await??
+            .is_some()
+        {
             self.notify_mail_recipient(project, requester)?;
         }
         work.initial_task_requester = None;
@@ -540,7 +544,7 @@ impl LaunchCoordinator {
         work: &mut owned::Work,
         job: &Job,
         deadline: &Deadline,
-    ) -> super::monitor::StopOutcome {
+    ) -> Result<super::monitor::StopOutcome> {
         use super::monitor::StopOutcome;
         if !work.session.active()
             || work.retirement.session_retired
@@ -548,16 +552,13 @@ impl LaunchCoordinator {
             || !work.mail.turn.settled()
             || work.mail.flight.is_some()
         {
-            return StopOutcome::NotNeeded;
+            return Ok(StopOutcome::NotNeeded);
         }
         if work.meta.ephemeral_one_shot {
-            return self.stop_and_settle(work, job, deadline).await;
+            return Ok(self.stop_and_settle(work, job, deadline).await);
         }
-        if let Err(error) = self.notify_initial_task(work, deadline).await {
-            work.cleanup.failure = Some(error.body);
-            return StopOutcome::RetrySoon;
-        }
-        StopOutcome::NotNeeded
+        self.notify_initial_task(work, deadline).await?;
+        Ok(StopOutcome::NotNeeded)
     }
 
     /// Commit the single atomic `Door::Host` / owner batch containing both the

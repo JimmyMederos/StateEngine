@@ -179,12 +179,18 @@ pub fn initial_task_notice<R: Snapshot>(
         CaptureOutcome::Disabled => text.push_str("\nCapture disabled."),
         CaptureOutcome::Incomplete => text.push_str("\nCapture incomplete."),
         CaptureOutcome::Verified => {
-            let turns = crate::ops::last_reply::latest_chat_turns(&session, 64, 256 * 1024, cx)?;
-            if let Some(reply) = latest_assistant_excerpt(turns.items()) {
-                text.push_str("\n\nFinal response excerpt:\n");
-                text.push_str(&reply);
-            } else {
-                text.push_str("\nNo assistant reply found in recent captured turns.");
+            match crate::ops::last_reply::latest_chat_turns(&session, 64, 256 * 1024, cx) {
+                Ok(turns) => match latest_assistant_excerpt(turns.items()) {
+                    Some(reply) => {
+                        text.push_str("\n\nFinal response excerpt:\n");
+                        text.push_str(&reply);
+                    }
+                    None => text.push_str("\nNo assistant reply found in recent captured turns."),
+                },
+                Err(error) => text.push_str(&format!(
+                    "\nCaptured reply unavailable ({}).",
+                    error.code().as_str()
+                )),
             }
         }
     }

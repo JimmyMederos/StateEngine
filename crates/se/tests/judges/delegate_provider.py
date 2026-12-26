@@ -112,11 +112,11 @@ def child(se, home, arguments, first, mode, tag):
     write_json(repo / f"child-{tag}-ready.json", {"conversation": conversation, "cwd": str(folder),
                                                   "native_root_pid": os.getppid(),
                                                   "helper_pid": os.getpid()})
-    if mode in ("silent", "reply", "exit"):
+    if mode in ("silent", "reply", "exit", "recover", "dedupe", "collision", "stop", "shutdown"):
         (repo / f"child-{tag}-task").write_text(first)
         while not (repo / f"release-{tag}").exists():
             time.sleep(0.05)
-        if mode == "exit":
+        if mode in ("exit", "recover"):
             sys.exit(3)
         if mode == "reply":
             parent = re.search(r"Requested by agent ([\w-]+)\.", first)
@@ -154,16 +154,17 @@ def child(se, home, arguments, first, mode, tag):
           "message": {"role": "assistant", "content": [{"type": "text", "text": answer}]}})
     emit({"type": "result", "subtype": "success", "is_error": False, "session_id": conversation,
           "result": answer})
-    # Stay alive until the host stops this turn-1 child.
-    while not closed.wait(1):
-        pass
+    # A staying helper can end naturally after its first idle turn.
+    while not closed.wait(0.1):
+        if (repo / f"finish-{tag}").exists():
+            return
 
 
 def main():
     se, home, *arguments = sys.argv[1:]
     first = sys.stdin.readline()
     assert first, "host did not deliver its initial task"
-    marker = re.search(r"DELEGATE-CHILD:(silent|reply|exit|complete|holdedit|hold|nesthold|nest|deepest|fail|edit|commit):([A-Za-z0-9-]+)", first)
+    marker = re.search(r"DELEGATE-CHILD:(silent|reply|exit|recover|dedupe|collision|stop|shutdown|complete|holdedit|hold|nesthold|nest|deepest|fail|edit|commit):([A-Za-z0-9-]+)", first)
     if marker is None:
         sys.stdin = Replay(first)
         mail_provider.main()

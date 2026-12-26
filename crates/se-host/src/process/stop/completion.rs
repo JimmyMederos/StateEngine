@@ -167,8 +167,14 @@ impl LaunchCoordinator {
         {
             return Err(error);
         }
-        if work.session.activated() {
-            self.notify_initial_task(work, deadline).await?;
+        if work.session.activated()
+            && let Err(failure) = self.notify_initial_task(work, deadline).await
+        {
+            diagnostic!(
+                "Initial task exit notice failed for {}: {}",
+                work.meta.session,
+                failure.code().as_str()
+            );
         }
         self.retire_files(work, deadline).await?;
         if work.meta.provider == se_store::Provider::Grapt {

@@ -98,3 +98,28 @@ fn staying_helper_direct_reply_suppresses_the_idle_notice() -> Check {
 fn staying_helper_exit_wakes_the_waiting_launcher() -> Check {
     run_case("exit")
 }
+
+#[test]
+fn failed_notice_allows_follow_up_mail_cleanup_and_relaunch() -> Check {
+    run_case("collision")
+}
+
+#[test]
+fn intentional_stop_sends_no_exit_notice() -> Check {
+    run_case("stop")
+}
+
+#[test]
+fn host_shutdown_sends_no_exit_notice() -> Check {
+    run_case("shutdown")
+}
+
+#[test]
+fn restart_reports_a_staying_helper_that_exited_during_the_outage() -> Check {
+    run_case("recover")
+}
+
+#[test]
+fn restart_does_not_repeat_an_idle_notice_after_exit() -> Check {
+    run_case("dedupe")
+}

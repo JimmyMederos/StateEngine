@@ -455,7 +455,8 @@ fn open_claim(
     // A pending claim belongs to its channel. ClaimOpen only reads that
     // claim. Neither approval nor tool execution can run inside this retry.
     let mut observed_generation = None;
-    let (endpoint, conn, opened) = super::connect::initial(|deadline| {
+    let (endpoint, conn, opened) = super::connect::session(|limit| {
+        let deadline = super::connect::claim_deadline(limit)?;
         let files = se_host::state_files::Files::open(state_home)
             .map_err(|e| se_core::store_error::store_error(&e))?;
         let record = crate::route::execute::endpoint(&files)?;

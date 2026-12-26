@@ -106,7 +106,9 @@ The client MUST verify that `version`, `epoch`, and `image_sha256` match the ver
 ### Owner control (`se.runtime.stop/v1`)
 
 After verifying the challenge, the Owner can send one stop request in place of
-`ClientHello`. The host returns one `StopReply` on that channel. Both use the
+`ClientHello`. A well-formed stop request receives one `StopReply` on that channel.
+A malformed stop frame receives a hello refusal (`{"error": ErrorEnvelope}`)
+because the host cannot establish the stop request's identity. Both use the
 length prefix above. The request is limited to 16 KiB and the reply to 256 KiB.
 This control protocol is independent of the operation API. The following closed
 request and reply shapes are stable for v1. Incompatible changes require a new

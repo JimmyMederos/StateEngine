@@ -3,7 +3,16 @@ use super::*;
 
 /// After native proof, decoding and negotiation errors contain only fixed
 /// diagnostics. Never echo the received frame or presented credentials.
-pub(super) async fn hello_error(
+pub(super) async fn hello_error(stream: &NativeStream, error: &SeError, deadline: &Deadline) {
+    if let Err(failure) = write_hello_error(stream, error, deadline).await {
+        diagnostic!(
+            "IPC hello refusal could not be delivered: {}",
+            failure.code().as_str()
+        );
+    }
+}
+
+async fn write_hello_error(
     stream: &NativeStream,
     error: &SeError,
     deadline: &Deadline,

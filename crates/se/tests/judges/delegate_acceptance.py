@@ -263,6 +263,36 @@ def run_agent(f):
           "with matching notices", flush=True)
 
 
+STAYING = ("silent", "reply", "exit", "recover", "dedupe", "collision", "stop", "shutdown")
+
+
+def launch_manifest(f, session):
+    for manifest in (f.home / "launch").glob("*/custody.json"):
+        if json.loads(manifest.read_text())["session"] == session:
+            return manifest
+    raise AssertionError(f"missing launch manifest for {session}")
+
+
+def restart_after_exit(f, helper, mode, pid, manifest):
+    from chief_external import crash_host
+    from external_agents import running
+
+    if mode == "dedupe":
+        (f.repo / f"release-{mode}").touch()
+        until(lambda: notices(f, helper), "initial idle notice")
+    crash_host(f)
+    # The child finishes while no host can observe its exit.
+    (f.repo / f"release-{mode}").touch()
+    (f.repo / f"finish-{mode}").touch()
+    until(lambda: not running(pid), "helper exit during restart")
+    f.ok("up")
+    until(lambda: not manifest.exists(), "recovered launch files retired")
+    found = notices(f, helper)
+    assert len(found) == 1 and found[0]["payload"]["to"]["id"] == f.agent, found
+    text = found[0]["payload"]["body"]["text"]
+    assert ("exited before reporting back" if mode == "recover" else "idle and still running") in text, text
+
+
 def run_staying(f, mode):
     from agent_create_cli import create, launch
 
@@ -273,10 +303,35 @@ def run_staying(f, mode):
     helper = created["agent"]["id"]
     receipt = launch(f, "mcp", helper, str(uuid.uuid4()), task(mode, mode))
     assert receipt["state"] == "running", receipt
-    child_ready(f, mode)
+    ready = child_ready(f, mode)
     prompt = f.repo / f"child-{mode}-task"
     until(prompt.exists, "initial task")
     assert f"stateengine_msg_send to {f.agent}" in prompt.read_text(), prompt.read_text()
+    manifest = launch_manifest(f, receipt["session_id"])
+    if mode in ("recover", "dedupe"):
+        restart_after_exit(f, helper, mode, ready["native_root_pid"], manifest)
+        return
+    if mode in ("stop", "shutdown"):
+        if mode == "stop":
+            f.ok("--project", f.project, "--key", str(uuid.uuid4()), "stop", helper)
+        else:
+            assert f.ok("down")["complete"]
+        assert not manifest.exists() and not notices(f, helper)
+        return
+    if mode == "collision":
+        # Occupy the Owner's operation key so both courtesy writes fail.
+        key = "staying_initial_turn_idle-" + receipt["session_id"]
+        f.ok("--project", f.project, "--key", key, "msg", "send", f.agent, "Reserved key")
+        (f.repo / f"release-{mode}").touch()
+        f.mail("send", helper, "Follow up")
+        until(lambda: child_turns(f, mode), "mail despite failed idle notice")
+        (f.repo / f"finish-{mode}").touch()
+        until(lambda: not manifest.exists(), "cleanup despite failed exit notice")
+        assert not notices(f, helper)
+        # A new launch needs the prior lifecycle's custody to be settled.
+        again = launch(f, "mcp", helper, str(uuid.uuid4()), task("next", "hold"))
+        assert again["state"] == "running" and again["session_id"] != receipt["session_id"], again
+        return
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         waiting = pool.submit(f.rpc, "stateengine_msg_wait", {"timeout_seconds": 15})
         (f.repo / f"release-{mode}").touch()
@@ -308,7 +363,9 @@ def run_capture_off(f):
 
 
 def fixture(se, root, name, change):
-    f = Fixture(se, root / name, provider_helper=PROVIDER)
+    from chief_external import Judge
+    fixture_type = Judge if name in ("recover", "dedupe") else Fixture
+    f = fixture_type(se, root / name, provider_helper=PROVIDER)
     change(f)
     f.ok("down")
     return f
@@ -320,7 +377,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--case",
-        choices=("all", "owner", "agent", "capture-off", "silent", "reply", "exit"),
+        choices=("all", "owner", "agent", "capture-off", *STAYING),
         default="all",
     )
     args = parser.parse_args()
@@ -333,7 +390,7 @@ def main():
          run_capture_off),
     ]
     if args.case != "all":
-        if args.case in ("silent", "reply", "exit"):
+        if args.case in STAYING:
             cases = [(args.case, lambda f: append_config(f, '[delegation]\nallow = ["claude"]\n'),
                       lambda f: run_staying(f, args.case))]
         else:

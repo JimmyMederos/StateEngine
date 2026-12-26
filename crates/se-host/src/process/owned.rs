@@ -329,6 +329,31 @@ impl Work {
         work.cleanup.known = true;
         work
     }
+    /// Restore a notification obligation, never the original actor's authority.
+    /// A retained stop belongs to an earlier deliberate teardown.
+    pub(super) fn restore_initial_task(
+        &mut self,
+        process: &se_store::ProjectionRecord,
+        state: se_store::ProcessState,
+    ) {
+        use se_store::{Actor, EventBody, ProcessState};
+        let original = process.original.as_deref().unwrap_or(&process.current);
+        if !self.meta.ephemeral_one_shot
+            && self.session.activated()
+            && !matches!(
+                state,
+                ProcessState::StopRequested | ProcessState::StopUnproved
+            )
+            && let EventBody::ProcessRegistered { identity, .. } = &original.body
+            && identity.record == self.meta.lifecycle
+            && identity.session.as_ref() == Some(&self.meta.session)
+            && identity.principal == Actor::Agent(self.meta.agent.id.clone())
+            && let Actor::Agent(requester) = &original.header.actor
+        {
+            self.initial_task_requester = Some(requester.clone());
+        }
+    }
+
     pub fn recovered(meta: LifecycleMetadata, admission: Admission) -> Self {
         let mut cleanup_admission = admission.clone();
         cleanup_admission.actor = se_store::Actor::Human(meta.owner.clone());
