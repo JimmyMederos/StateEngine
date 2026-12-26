@@ -267,6 +267,8 @@ pub(super) struct Cleanup {
 }
 
 pub(super) struct Work {
+    /// Present until a direct reply or the host notice settles this task.
+    pub initial_task_requester: Option<se_types::AgentId>,
     pub one_shot_exit: OneShotExit,
     /// The temporary agent's worktree as its committed completion reported it.
     pub worktree: Option<se_core::ops::delegate::DelegateWorktreeReport>,
@@ -296,6 +298,17 @@ pub(super) struct Work {
     pub wake: Arc<events::Wake>,
 }
 impl Work {
+    pub(super) fn notice_capture(&self) -> se_core::ops::delegate::CaptureOutcome {
+        use se_core::ops::delegate::CaptureOutcome;
+        if !self.meta.capture {
+            CaptureOutcome::Disabled
+        } else if self.capture.failure().is_some() || self.capture.service_lost {
+            CaptureOutcome::Incomplete
+        } else {
+            CaptureOutcome::Verified
+        }
+    }
+
     pub(super) fn session_identity(&self) -> crate::SessionIdentity {
         crate::SessionIdentity {
             project: self.meta.project.id.clone(),
@@ -305,16 +318,46 @@ impl Work {
     }
     pub fn new(plan: Arc<LaunchPlan>, admission: Admission) -> Self {
         let mut work = Self::recovered(LifecycleMetadata::from_launch(&plan), admission);
+        if !plan.ephemeral_one_shot
+            && plan.input.task.is_some()
+            && let se_store::Actor::Agent(requester) = &work.admission.actor
+        {
+            work.initial_task_requester = Some(requester.clone());
+        }
         work.launch.plan = Some(plan);
         work.launch.commit = Commit::Pending;
         work.cleanup.known = true;
         work
     }
+    /// Restore a notification obligation, never the original actor's authority.
+    /// Only StopRequested proves a deliberate stop. A failed provider
+    /// reconnect also records StopUnproved while the helper is still live.
+    pub(super) fn restore_initial_task(
+        &mut self,
+        process: &se_store::ProjectionRecord,
+        state: se_store::ProcessState,
+    ) {
+        use se_store::{Actor, EventBody, ProcessState};
+        let original = process.original.as_deref().unwrap_or(&process.current);
+        if !self.meta.ephemeral_one_shot
+            && self.session.activated()
+            && state != ProcessState::StopRequested
+            && let EventBody::ProcessRegistered { identity, .. } = &original.body
+            && identity.record == self.meta.lifecycle
+            && identity.session.as_ref() == Some(&self.meta.session)
+            && identity.principal == Actor::Agent(self.meta.agent.id.clone())
+            && let Actor::Agent(requester) = &original.header.actor
+        {
+            self.initial_task_requester = Some(requester.clone());
+        }
+    }
+
     pub fn recovered(meta: LifecycleMetadata, admission: Admission) -> Self {
         let mut cleanup_admission = admission.clone();
         cleanup_admission.actor = se_store::Actor::Human(meta.owner.clone());
         cleanup_admission.session = None;
         Self {
+            initial_task_requester: None,
             one_shot_exit: OneShotExit::Natural,
             worktree: None,
             meta,

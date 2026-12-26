@@ -1,5 +1,42 @@
 use super::*;
 impl SqliteSnapshot {
+    /// Did this exact session already address the requester? Only the local
+    /// owner planning a host notice may inspect both sides of this exchange.
+    pub fn session_sent_to(
+        &self,
+        session: &se_types::SessionId,
+        sender: &AgentId,
+        recipient: &AgentId,
+    ) -> StoreResult<bool> {
+        self.require_local_port()?;
+        if !matches!(self.scope.visibility, Visibility::Owner)
+            || !matches!(self.scope.admission.actor, Actor::Human(_))
+            || self.scope.admission.session.is_some()
+        {
+            return Err(fail(
+                StoreErrorCode::ScopeMismatch,
+                "owner mail snapshot required",
+            ));
+        }
+        let project = self.project_bytes()?;
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let session = key(&self.db, "session", session.as_str(), &scope, false)?;
+        let from = self.agent_bytes(sender)?;
+        let to = self.agent_bytes(recipient)?;
+        let deliveries = connection::mail_table(&self.db)?;
+        self.db
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM events e JOIN {deliveries} d ON d.sent_seq=e.seq
+                      WHERE e.project_id=? AND e.session_id=? AND d.project_id=e.project_id
+                      AND d.sender_id=? AND d.recipient_id=?)"
+                ),
+                crate::sql_value::sql_params![project, session, from, to],
+                |row| crate::sql_value::value(row, 0),
+            )
+            .map_err(|error| self.read_sql(error))
+    }
+
     pub(super) fn count_messages(&mut self, query: MessageQuery) -> StoreResult<u64> {
         self.mail_source()?;
         let project = self.project_bytes()?;

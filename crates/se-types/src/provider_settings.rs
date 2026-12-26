@@ -99,20 +99,13 @@ impl ProviderSettings {
                 "set a provider name before its base_url or wire_api",
             ));
         }
-        if let Some(effort) = self.reasoning_effort.as_deref() {
-            if effort.is_empty() || effort.len() > 64 || effort.chars().any(char::is_control) {
-                return Err(SeError::invalid(
-                    "reasoning_effort",
-                    "1..64 UTF-8 bytes without control characters; the provider validates supported labels",
-                ));
-            }
-            if provider == Provider::Claude && !matches!(effort, "low" | "medium" | "high" | "max")
-            {
-                return Err(SeError::invalid(
-                    "reasoning_effort",
-                    "Claude supports low, medium, high or max",
-                ));
-            }
+        if let Some(effort) = self.reasoning_effort.as_deref()
+            && (effort.is_empty() || effort.len() > 64 || effort.chars().any(char::is_control))
+        {
+            return Err(SeError::invalid(
+                "reasoning_effort",
+                "1..64 UTF-8 bytes without control characters; the provider validates supported labels",
+            ));
         }
         if self
             .context_window

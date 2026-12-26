@@ -3,7 +3,7 @@
 //! LocalFree-owned GetSecurityInfo buffers, never caller-supplied bytes.
 use super::super::{Result, io_error, unsafe_path};
 use super::last;
-use se_native_path::windows::allocation::Allocation;
+use se_native_path::windows::{allocation::Allocation, sid::ProcessUser};
 use std::{
     ffi::OsStr,
     fs::File,
@@ -25,124 +25,80 @@ use windows_sys::Win32::{
 
 mod permission_repair;
 
-struct User {
-    storage: Vec<usize>,
-    token: OwnedHandle,
+/// This process's own user, with path context for a failed first read.
+fn current_user(path: &Path) -> Result<&'static ProcessUser> {
+    ProcessUser::current().map_err(|e| io_error(e.operation, path, e.source))
 }
-impl User {
-    fn current(path: &Path) -> Result<Self> {
-        let mut raw = ptr::null_mut();
-        // SAFETY: native current-process pseudo handle and writable token output.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
-            return Err(last("read current user token", path));
-        }
-        // SAFETY: OpenProcessToken returned unique ownership of a valid handle.
-        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let mut length = 0;
-        // SAFETY: documented sizing call uses a null buffer and writable size output.
-        unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                ptr::null_mut(),
-                0,
-                &mut length,
-            );
-        }
-        if length < size_of::<TOKEN_USER>() as u32 {
-            return Err(last("size token user", path));
-        }
-        let mut user = Self {
-            storage: vec![0; (length as usize).div_ceil(size_of::<usize>())],
-            token,
-        };
-        // SAFETY: aligned owned buffer has exactly the capacity reported by the token API.
-        if unsafe {
-            GetTokenInformation(
-                user.token.as_raw_handle(),
-                TokenUser,
-                user.storage.as_mut_ptr().cast(),
-                length,
-                &mut length,
-            )
-        } == 0
-        {
-            return Err(last("read token user", path));
-        }
-        Ok(user)
+/// Whether this process's token holds `group` as an enabled, not deny-only
+/// group. Read afresh: enabled groups can change while the process runs.
+fn enabled_group(group: PSID, path: &Path) -> Result<bool> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: native current-process pseudo handle and writable token output.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return Err(last("read current user token", path));
     }
-    fn sid(&self) -> PSID {
-        // SAFETY: aligned successful TOKEN_USER buffer; its embedded SID remains
-        // inside the heap allocation retained by this User through the native call.
-        unsafe { (&*self.storage.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    // SAFETY: OpenProcessToken returned unique ownership of a valid handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+    let mut length = 0;
+    // SAFETY: retained process token and documented null-buffer sizing call.
+    unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenGroups,
+            ptr::null_mut(),
+            0,
+            &mut length,
+        );
     }
-    fn text(&self, path: &Path) -> Result<String> {
-        // SAFETY: `self` retains the aligned TOKEN_USER buffer owning this SID.
-        unsafe { se_native_path::windows::sid::text(self.sid()) }
-            .map_err(|e| io_error("encode native SID", path, e))
+    if (length as usize) < offset {
+        return Err(last("size process token groups", path));
     }
-    fn enabled_group(&self, group: PSID, path: &Path) -> Result<bool> {
-        let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
-        let mut length = 0;
-        // SAFETY: retained process token and documented null-buffer sizing call.
-        unsafe {
-            GetTokenInformation(
-                self.token.as_raw_handle(),
-                TokenGroups,
-                ptr::null_mut(),
-                0,
-                &mut length,
-            );
-        }
-        if (length as usize) < offset {
-            return Err(last("size process token groups", path));
-        }
-        let mut storage = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
-        let capacity = length;
-        // SAFETY: aligned retained buffer has the capacity reported by the token API.
-        if unsafe {
-            GetTokenInformation(
-                self.token.as_raw_handle(),
-                TokenGroups,
-                storage.as_mut_ptr().cast(),
-                capacity,
-                &mut length,
-            )
-        } == 0
-        {
-            return Err(last("read process token groups", path));
-        }
-        if length > capacity || (length as usize) < offset {
-            return Err(unsafe_path("incomplete native process token groups", path));
-        }
-        // SAFETY: successful native output contains the TOKEN_GROUPS header.
-        let count = unsafe { (*storage.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount } as usize;
-        let end = count
-            .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
-            .and_then(|bytes| offset.checked_add(bytes));
-        if end.is_none_or(|end| end > length as usize) {
-            return Err(unsafe_path(
-                "process token group array exceeds native output",
-                path,
-            ));
-        }
-        // SAFETY: checked native array extent and alignment; storage retains every SID.
-        let groups = unsafe {
-            std::slice::from_raw_parts(
-                storage
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(offset)
-                    .cast::<SID_AND_ATTRIBUTES>(),
-                count,
-            )
-        };
-        Ok(groups.iter().any(|entry| {
-            entry.Attributes & SE_GROUP_ENABLED as u32 != 0
-                && entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32 == 0
-                && equal(entry.Sid, group)
-        }))
+    let mut storage = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+    let capacity = length;
+    // SAFETY: aligned retained buffer has the capacity reported by the token API.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenGroups,
+            storage.as_mut_ptr().cast(),
+            capacity,
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(last("read process token groups", path));
     }
+    if length > capacity || (length as usize) < offset {
+        return Err(unsafe_path("incomplete native process token groups", path));
+    }
+    // SAFETY: successful native output contains the TOKEN_GROUPS header.
+    let count = unsafe { (*storage.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount } as usize;
+    let end = count
+        .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|bytes| offset.checked_add(bytes));
+    if end.is_none_or(|end| end > length as usize) {
+        return Err(unsafe_path(
+            "process token group array exceeds native output",
+            path,
+        ));
+    }
+    // SAFETY: checked native array extent and alignment; storage retains every SID.
+    let groups = unsafe {
+        std::slice::from_raw_parts(
+            storage
+                .as_ptr()
+                .cast::<u8>()
+                .add(offset)
+                .cast::<SID_AND_ATTRIBUTES>(),
+            count,
+        )
+    };
+    Ok(groups.iter().any(|entry| {
+        entry.Attributes & SE_GROUP_ENABLED as u32 != 0
+            && entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32 == 0
+            && equal(entry.Sid, group)
+    }))
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::state_files) enum Layout {
@@ -157,7 +113,7 @@ pub(in crate::state_files) fn descriptor_for(
     directory: bool,
     layout: Layout,
 ) -> Result<Allocation> {
-    let sid = User::current(path)?.text(path)?;
+    let sid = current_user(path)?.text();
     let flags = if directory { "OICI" } else { "" };
     let system = if layout == Layout::State {
         format!("(A;{flags};FA;;;SY)")
@@ -187,7 +143,7 @@ pub(super) fn descriptor_from_sddl(sddl: &str, path: &Path) -> Result<Allocation
     Ok(unsafe { Allocation::from_raw(raw) })
 }
 pub(in crate::state_files) fn current_owner_sid(path: &Path) -> Result<String> {
-    User::current(path)?.text(path)
+    current_user(path).map(|user| user.text().to_owned())
 }
 
 pub(in crate::state_files) fn tighten_owner_only(
@@ -214,7 +170,7 @@ pub(in crate::state_files) fn is_exact_current_user_owner(
     file: &File,
     path: &Path,
 ) -> Result<bool> {
-    let user = User::current(path)?;
+    let user = current_user(path)?;
     let descriptor = security(file, path, false)?;
     Ok(equal(descriptor.owner, user.sid()))
 }
@@ -300,7 +256,7 @@ pub(super) fn verify_resolved_ancestor_owner(file: &File, path: &Path) -> Result
 }
 
 fn verify_ancestor(file: &File, path: &Path, reparse_point: bool) -> Result<()> {
-    let user = User::current(path)?;
+    let user = current_user(path)?;
     let descriptor = security(file, path, reparse_point)?;
     let owner = descriptor.owner;
     let system = sid("S-1-5-18", path)?;
@@ -321,7 +277,7 @@ fn verify_ancestor(file: &File, path: &Path, reparse_point: bool) -> Result<()> 
     Ok(())
 }
 pub(in crate::state_files) fn verify_owner(file: &File, path: &Path) -> Result<()> {
-    let user = User::current(path)?;
+    let user = current_user(path)?;
     let descriptor = security(file, path, false)?;
     let owner = descriptor.owner;
     if equal(owner, user.sid()) {
@@ -331,7 +287,7 @@ pub(in crate::state_files) fn verify_owner(file: &File, path: &Path) -> Result<(
     // must be enabled in this process token; filtered/deny-only membership grants
     // no ownership authority. Other groups and SYSTEM never qualify here.
     let administrators = sid("S-1-5-32-544", path)?;
-    if equal(owner, administrators.as_ptr()) && user.enabled_group(administrators.as_ptr(), path)? {
+    if equal(owner, administrators.as_ptr()) && enabled_group(administrators.as_ptr(), path)? {
         return Ok(());
     }
     Err(unsafe_path(
@@ -352,7 +308,7 @@ pub(in crate::state_files) fn verify_for(
     inherited_from_protected_parent: bool,
     layout: Layout,
 ) -> Result<()> {
-    let user = User::current(path)?;
+    let user = current_user(path)?;
     let descriptor = security(file, path, true)?;
     let control = descriptor
         .control()
@@ -437,7 +393,7 @@ pub(in crate::state_files) fn verify_for(
 /// Installation records and the permanent claim must not grant another native
 /// user write/delete/security authority. Read-only grants do not confer control.
 pub(in crate::state_files) fn verify_no_foreign_writer(file: &File, path: &Path) -> Result<()> {
-    let user = User::current(path)?;
+    let user = current_user(path)?;
     let descriptor = security(file, path, true)?;
     if !equal(descriptor.owner, user.sid()) {
         return Err(unsafe_path(

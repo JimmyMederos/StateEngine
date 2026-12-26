@@ -1421,6 +1421,7 @@ dependencies = [
 name = "se-local-socket"
 version = "0.1.6"
 dependencies = [
+ "se-native-path",
  "se-proc",
  "tokio",
  "uds_windows",
@@ -1496,7 +1497,6 @@ dependencies = [
  "se-source-watch",
  "se-state-files",
  "se-types",
- "se-uninstall",
  "serde",
  "serde_json",
  "sha2",
@@ -1581,9 +1581,11 @@ version = "0.1.6"
 dependencies = [
  "libc",
  "rusqlite",
+ "se-custody",
  "se-native-path",
  "se-types",
  "serde",
+ "serde_json",
  "sha2",
  "windows-sys",
  "zeroize",
@@ -1619,21 +1621,6 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
-]
-
-[[package]]
-name = "se-uninstall"
-version = "0.1.6"
-dependencies = [
- "se-custody",
- "se-native-ipc",
- "se-native-path",
- "se-state-files",
- "se-types",
- "serde",
- "serde_json",
- "sha2",
- "windows-sys",
 ]
 
 [[package]]

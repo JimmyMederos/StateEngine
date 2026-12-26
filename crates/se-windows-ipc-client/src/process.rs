@@ -36,7 +36,7 @@ pub(crate) struct ProcessFacts {
 pub(crate) unsafe fn observe(process: HANDLE, pid: u32) -> Result<ProcessFacts> {
     // SAFETY: the caller retains a query-capable process handle.
     let owner = unsafe { TokenSid::of(process) }?;
-    if !owner.same_user(&TokenSid::current()?) {
+    if !owner.same_user(TokenSid::current()?) {
         return Err(Error::new(
             ErrorKind::SecurityRefusal,
             "the process runs as another user",

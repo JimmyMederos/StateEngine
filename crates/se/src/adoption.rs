@@ -253,7 +253,7 @@ fn forward_to(
     let files =
         route::files::Files::open(&cx.home).map_err(|e| se_core::store_error::store_error(&e))?;
     let bound = Deadline::from_options(&route::execute::options())?;
-    se_proc::native_ipc::restore_image_cache(&cx.home, target.image_sha256, &bound.native_bound())
+    crate::ipc::restore_host_image(&cx.home, target, &bound)
         .map_err(|e| se_core::scope::unreadable("native hook image cache", &e.to_string()))?;
     let options = ClientOptions {
         expected_generation: Some(target.generation),

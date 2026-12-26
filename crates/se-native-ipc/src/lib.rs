@@ -9,6 +9,8 @@ pub mod creation_order;
 #[cfg(target_os = "linux")]
 pub mod linux_native;
 #[cfg(windows)]
+pub mod local_socket;
+#[cfg(windows)]
 mod native_file_revision;
 pub mod native_ipc;
 #[cfg(windows)]

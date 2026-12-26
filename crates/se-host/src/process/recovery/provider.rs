@@ -1,6 +1,7 @@
 //! Restore live services only after native recovery proved the original birth.
 use super::*;
 impl LaunchCoordinator {
+    /// Whether the lifecycle monitor should continue after this attempt.
     pub(in crate::process) async fn recover_control(
         &self,
         work: &mut Work,
@@ -38,7 +39,10 @@ impl LaunchCoordinator {
                 diagnostic!("Provider recovery failure could not be retained: {error}");
                 work.cleanup.failure = Some(error.body);
             }
-            return false;
+            // The native exit watch is independent of provider control.
+            // Check it immediately, then await its wake if the helper still
+            // owes a result. Keep the control fault and never replay input.
+            return work.initial_task_requester.is_some();
         }
         if let Ok(mut fault) = job.fault.lock() {
             *fault = None;

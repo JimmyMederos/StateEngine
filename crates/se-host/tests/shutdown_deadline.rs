@@ -13,6 +13,9 @@ mod support;
 use support::*;
 struct SlowCustody;
 impl CustodyExecutor for SlowCustody {
+    fn live_work(&self, _close: bool) -> se_types::Result<Vec<LiveWork>> {
+        Ok(vec![LiveWork::Requests { count: 1 }])
+    }
     fn execute<'a>(
         &'a self,
         _: se_core::ports::CustodyPlan,
@@ -62,6 +65,18 @@ fn exhausted_native_cleanup_delivers_named_pending_facts_within_the_original_wir
                 timeout: Duration::from_secs(1),
                 cancelled: Arc::new(AtomicBool::new(false)),
             };
+            let conditional = BlockingIpcClient::request_stop(
+                &endpoint,
+                &key,
+                client::lease::StopRequest {
+                    key: se_types::IdempotencyKey::new("idle-stop").map_err(|e| e.to_string())?,
+                    deadline_at: se_types::UnixMicros::new(4_000_000_000_000_000)
+                        .map_err(|e| e.to_string())?,
+                    if_idle: true,
+                },
+                &options,
+            );
+            // The same host must still answer an unconditional stop.
             let until = se_types::UnixMicros::new(
                 (std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -70,14 +85,24 @@ fn exhausted_native_cleanup_delivers_named_pending_facts_within_the_original_wir
                     + 1_000_000) as u64,
             )
             .map_err(|e| e.to_string())?;
-            BlockingIpcClient::stop(
+            let stopped = BlockingIpcClient::stop(
                 &endpoint,
                 &key,
                 se_types::IdempotencyKey::new("deadline-stop").map_err(|e| e.to_string())?,
                 until,
                 &options,
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            let RuntimeStopOutcome::Refused { error } =
+                conditional.map_err(|e| e.to_string())?.outcome
+            else {
+                return Err("conditional stop ended a busy host".to_owned());
+            };
+            assert!(matches!(
+                error.body().detail(),
+                se_types::Detail::StateConflict(_)
+            ));
+            Ok(stopped)
         });
         let exit = host.serve(listener).await;
         let mut report = exit.finish(&bound()?).await;
