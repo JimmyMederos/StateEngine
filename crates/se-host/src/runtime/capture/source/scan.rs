@@ -506,6 +506,10 @@ mod tests {
         assert!(screenshot_line.len() > LINE);
         let mut raw = Vec::with_capacity(screenshot_line.len() + followup_line.len());
         raw.extend_from_slice(screenshot_line.as_bytes());
+        // What a power cut leaves of a record it kept from being written.
+        raw.extend_from_slice(&[0; 2817]);
+        raw.push(b'\n');
+        assert!(!never_written(b"\0{}\n"), "a damaged record is refused");
         raw.extend_from_slice(followup_line.as_bytes());
         std::fs::write(&path, &raw)?;
 
@@ -557,7 +561,7 @@ mod tests {
         assert_eq!(followup.request.new_offset, raw.len() as u64);
         assert_eq!(followup.request.text.as_str(), "Screenshot inspected.");
         assert_eq!(followup.request.vendor_turn, "u-next");
-        let follow_sha: [u8; 32] = Sha256::digest(followup_line.as_bytes()).into();
+        let follow_sha: [u8; 32] = Sha256::digest(&raw[screenshot_line.len()..]).into();
         assert_eq!(followup.request.evidence.sha256, Some(follow_sha));
 
         source.tools.clear();
@@ -568,22 +572,6 @@ mod tests {
         drop(source);
         std::fs::remove_file(path)?;
         _root_owner.finish(Ok(()))
-    }
-
-    #[test]
-    fn a_line_a_power_cut_never_wrote_reads_as_blank() -> Result<()> {
-        let mut line = LineBuffer::default();
-        for byte in [0; 2817] {
-            assert!(!line.push(byte, "test")?);
-        }
-        assert!(line.push(b'\n', "test")?);
-        assert_eq!((line.bytes(), line.raw_len()), (&[][..], 2818));
-        line.clear();
-        for byte in *b"\0{}\n" {
-            line.push(byte, "test")?;
-        }
-        assert_eq!(line.bytes(), b"\0{}\n", "a damaged record is still refused");
-        Ok(())
     }
 
     #[test]
