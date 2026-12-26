@@ -167,7 +167,10 @@ pub fn discover_for_watch(
     out.settle();
     match ended {
         Ok(whole) => {
-            out.complete = whole && out.oversized_ignore_files == 0 && !out.lost_folders();
+            out.complete = whole
+                && out.oversized_ignore_files == 0
+                && out.unreadable_ignore_files == 0
+                && !out.lost_folders();
             Ok(out)
         }
         Err(error) => Err(DiscoveryFailure {

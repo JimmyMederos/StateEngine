@@ -211,6 +211,37 @@ impl crate::client::BlockingIpcClient {
             Some(client_capabilities),
         )
     }
+    /// Connect negotiating `client_capabilities` when the host accepts them,
+    /// falling back to a legacy hello without capabilities if an older host
+    /// refuses the unknown handshake field.
+    pub fn connect_authenticated_preferring_capabilities(
+        endpoint: &crate::EndpointRecord,
+        credential: ClientCredential,
+        maximum_reply_bytes: std::num::NonZeroU32,
+        options: &ClientOptions,
+        client_capabilities: Vec<String>,
+    ) -> Result<BlockingConnection> {
+        let budget = Deadline::from_options(options)?;
+        match Self::connect_before(
+            endpoint,
+            credential.for_renewal()?,
+            maximum_reply_bytes,
+            options,
+            &budget,
+            Some(client_capabilities),
+        ) {
+            Ok(conn) => Ok(conn),
+            Err(error) if error.class() == se_types::Class::Usage => Self::connect_before(
+                endpoint,
+                credential,
+                maximum_reply_bytes,
+                options,
+                &budget,
+                None,
+            ),
+            Err(error) => Err(error),
+        }
+    }
     /// Cold-start handshake with bounded retry on handshake timeouts only.
     /// Absent endpoints, auth refusals and cancellations still fail immediately.
     pub fn connect_cold_authenticated(

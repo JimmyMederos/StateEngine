@@ -58,15 +58,23 @@ pub(super) fn impact(
             return unread(engine, data);
         }
     };
-    let listed: Vec<RelativePath> = changed
-        .paths
-        .iter()
-        .filter_map(|path| RelativePath::new(path.clone()).ok())
-        .collect();
+    let excluded = engine.excludes_paths(changed.paths.iter().map(String::as_str));
+    let mut visible_total = 0usize;
+    let mut listed = Vec::new();
+    for (path, skip) in changed.paths.iter().zip(excluded) {
+        if skip {
+            continue;
+        }
+        visible_total += 1;
+        if let Ok(rel) = RelativePath::new(path.clone()) {
+            listed.push(rel);
+        }
+    }
     let initial_more =
-        changed.more || listed.len() < changed.paths.len() || listed.len() > IMPACT_DIFF_PATHS;
+        changed.more || listed.len() < visible_total || listed.len() > IMPACT_DIFF_PATHS;
     let all: Vec<String> = listed.iter().map(|path| path.as_str().to_owned()).collect();
     let scope = touched::scope(engine, &changed, listed)?;
+    let initial_more = initial_more || scope.incomplete;
     let index = engine.summary()?;
     let query = |target: &AtlasTarget| diff.query(target.clone());
     let (mut merged, paths, more) = collect_impact(

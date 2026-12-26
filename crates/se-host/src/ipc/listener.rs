@@ -499,6 +499,7 @@ impl PendingIpcHandshake {
             peer: self.proof,
             hello: ready,
             authority: hello.authority,
+            client_capabilities: hello.client_capabilities,
             awaiting: None,
             _connection_slot: connection_slot,
         })

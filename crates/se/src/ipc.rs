@@ -210,7 +210,7 @@ pub(crate) fn exchange_long_poll_output(
 fn exchange_output_bounded(
     endpoint: &EndpointRecord,
     credential: ClientCredential,
-    call: IpcEnvelope,
+    mut call: IpcEnvelope,
     options: &ClientOptions,
     budget: ExchangeBudget,
 ) -> Result<OperationOutput> {
@@ -218,8 +218,29 @@ fn exchange_output_bounded(
     let started = Instant::now();
     let limit =
         NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or_else(|| invalid("nonzero reply budget"))?;
-    let mut connection =
-        BlockingIpcClient::connect_authenticated(endpoint, credential, limit, options)?;
+    let mut connection = BlockingIpcClient::connect_authenticated_preferring_capabilities(
+        endpoint,
+        credential,
+        limit,
+        options,
+        vec![
+            se_host::CAPABILITY_IPC_CAPABILITIES.into(),
+            se_host::CAPABILITY_ATLAS_ASK.into(),
+        ],
+    )?;
+    let host_supports_atlas_ask = connection
+        .negotiated()
+        .capabilities
+        .as_deref()
+        .is_some_and(|caps| caps.iter().any(|c| c == se_host::CAPABILITY_ATLAS_ASK));
+    if !host_supports_atlas_ask
+        && let Some(selections) = call
+            .cli_selections
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        selections.remove("folder");
+    }
     exchange_connected(
         &mut connection,
         endpoint.generation,
@@ -371,7 +392,16 @@ impl SessionForwarder {
         let connection = if cold {
             BlockingIpcClient::connect_cold_authenticated(endpoint, credential, limit, options)?
         } else {
-            BlockingIpcClient::connect_authenticated(endpoint, credential, limit, options)?
+            BlockingIpcClient::connect_authenticated_preferring_capabilities(
+                endpoint,
+                credential,
+                limit,
+                options,
+                vec![
+                    se_host::CAPABILITY_IPC_CAPABILITIES.into(),
+                    se_host::CAPABILITY_ATLAS_ASK.into(),
+                ],
+            )?
         };
         Ok(Self {
             connection,

@@ -55,7 +55,7 @@ impl Ignores {
         let mut chain: Vec<Arc<Level>> = Vec::new();
         match self.level(source, &chain, "", Verdict::Keep) {
             Some(root) => chain.push(root),
-            None => return false,
+            None => return true,
         }
         let ends = path.match_indices('/').map(|(at, _)| (at, true));
         for (end, directory) in ends.chain([(path.len(), leaf_directory)]) {

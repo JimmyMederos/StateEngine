@@ -158,6 +158,8 @@ pub const CAPABILITY_ERRORS_COMMITTED: &str = "errors.committed";
 pub const CAPABILITY_INIT_NO_CONFIG_WRITE: &str = "init.no_config_write";
 /// `se mcp --stdio --as <agent>` accepts `--no-role` to omit the saved agent role from MCP `initialize` instructions.
 pub const CAPABILITY_MCP_NO_ROLE: &str = "mcp.no_role";
+/// Host accepts `CliSelections.folder` and expanded `Language::Named` variants on Atlas IPC replies.
+pub const CAPABILITY_ATLAS_ASK: &str = "atlas.ask";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
@@ -186,6 +188,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_ERRORS_COMMITTED,
     CAPABILITY_INIT_NO_CONFIG_WRITE,
     CAPABILITY_MCP_NO_ROLE,
+    CAPABILITY_ATLAS_ASK,
 ];
 
 pub struct ClientHello {
@@ -303,3 +306,121 @@ impl From<crate::remote::OwnerOutput> for IpcResult {
 mod listener;
 #[cfg(feature = "listener")]
 pub use listener::*;
+
+/// Downgrade newly added `Language::Named(_)` variants to `None` when replying
+/// to an older client that did not advertise `CAPABILITY_ATLAS_ASK`.
+#[cfg(feature = "listener")]
+pub(crate) fn downgrade_legacy_languages(output: &mut se_core::ops::AnyOutput) {
+    use se_core::ops::{AnyOutput, AskReply};
+    use se_types::remote::RemoteAtlasBody;
+    fn downgrade_outline(
+        answer: &mut se_types::code::Answer<se_types::Read<se_types::code::Outline>>,
+    ) {
+        if let se_types::Read::Present { value } = &mut answer.data
+            && matches!(value.language, Some(se_types::code::Language::Named(_)))
+        {
+            value.language = None;
+        }
+    }
+    match output {
+        AnyOutput::AtlasOutline(v) => downgrade_outline(&mut v.value.answer),
+        AnyOutput::AtlasInspect(v) => {
+            if let Some(outline) = &mut v.value.outline {
+                downgrade_outline(outline);
+            }
+        }
+        AnyOutput::AtlasAsk(v) => {
+            for answer in &mut v.value.answers {
+                if let AskReply::Inspect(inspect) = &mut answer.reply
+                    && let Some(outline) = &mut inspect.outline
+                {
+                    downgrade_outline(outline);
+                }
+            }
+        }
+        AnyOutput::RemoteAtlas(v) => match &mut v.value {
+            RemoteAtlasBody::Outline(o) => downgrade_outline(&mut o.answer),
+            RemoteAtlasBody::Inspect(i) => {
+                if let Some(outline) = &mut i.outline {
+                    downgrade_outline(outline);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+#[cfg(all(test, feature = "listener"))]
+mod legacy_compat_tests {
+    use super::*;
+    use se_core::ops::{AnyOutput, AtlasOutlineOutput};
+    use se_types::{Read, Result, code::*};
+
+    #[test]
+    fn downgrade_legacy_languages_strips_named_only() -> Result<()> {
+        assert!(crate::HOST_CAPABILITIES.contains(&crate::CAPABILITY_ATLAS_ASK));
+        assert!(crate::HOST_CAPABILITIES.len() <= 32);
+
+        let project = se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+        let root = RootId::from_parts(1_700_000_000_000, [2; 10])?;
+        let make = |lang: Language| -> Result<AnyOutput> {
+            Ok(AtlasOutlineOutput {
+                answer: Answer {
+                    index: IndexSummary {
+                        project: project.clone(),
+                        root: root.clone(),
+                        epoch: None,
+                        generation: None,
+                        state: IndexState::Current,
+                        coverage: Coverage::default(),
+                        memory: None,
+                        worktree: None,
+                    },
+                    epoch_retired: false,
+                    snapshot_advanced: false,
+                    data: Read::Present {
+                        value: Outline {
+                            file: CodePointer {
+                                file: FileId([3; 16]),
+                                path: RelativePath::new("a.rb")?,
+                                span: None,
+                                content_hash: None,
+                                freshness: SnapshotFreshness::Current,
+                            },
+                            link: false,
+                            language: Some(lang),
+                            coverage: FileCoverage::Indexed,
+                            symbols: Vec::new(),
+                            records: Vec::new(),
+                            complete: true,
+                            next: None,
+                        },
+                    },
+                },
+            }
+            .into())
+        };
+
+        let mut ruby = make(Language::parse("ruby")?)?;
+        downgrade_legacy_languages(&mut ruby);
+        let AnyOutput::AtlasOutline(ruby_out) = ruby else {
+            panic!("expected outline");
+        };
+        let Read::Present { value } = ruby_out.value.answer.data else {
+            panic!("expected present");
+        };
+        assert_eq!(value.language, None);
+
+        let mut rust = make(Language::Rust)?;
+        downgrade_legacy_languages(&mut rust);
+        let AnyOutput::AtlasOutline(rust_out) = rust else {
+            panic!("expected outline");
+        };
+        let Read::Present { value } = rust_out.value.answer.data else {
+            panic!("expected present");
+        };
+        assert_eq!(value.language, Some(Language::Rust));
+        Ok(())
+    }
+}

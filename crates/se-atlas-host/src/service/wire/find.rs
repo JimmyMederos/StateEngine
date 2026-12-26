@@ -9,6 +9,7 @@ use super::{
 use crate::service::{
     dirty::Change,
     error::{index_error, sqlite},
+    ignores::Ignores,
     overlay,
     read::{RecordCheck, STARTING},
     root::{Dirty, Msg, Shared},
@@ -18,6 +19,7 @@ use se_atlas::index::{
     custody::{GuardedRead, IndexSourceRoot},
     decode,
     extract::{LanguageTag, SymbolKind as V5Kind, display_name},
+    policy::file_denied,
 };
 use se_atlas::search::{
     Hit, HitField, Ideas, KindFilter, MAX_OFFSET, MatchKind, QueryMode, SEARCH_DEADLINE,
@@ -66,11 +68,19 @@ pub(crate) fn find(
     let Some(source) = shared.source() else {
         return Ok(unknown(index, STARTING));
     };
-    let mut named = query.scope.paths.iter().map(RelativePath::as_str);
-    if let Some(path) = named.find(|path| !source.holds("", path)) {
-        let path = path.to_owned();
-        let missing = Detail::AtlasNoSuchFolder(details::AtlasNoSuchFolder { path });
-        return Err(SeError::new(missing));
+    for path in query.scope.paths.iter().map(RelativePath::as_str) {
+        if file_denied(path) {
+            return Ok(unknown(
+                index,
+                &format!("{path} is private; Atlas never opens it"),
+            ));
+        }
+        if !source.holds_allowed(path) {
+            let missing = Detail::AtlasNoSuchFolder(details::AtlasNoSuchFolder {
+                path: path.to_owned(),
+            });
+            return Err(SeError::new(missing));
+        }
     }
     let offset = match &query.next {
         Some(next) => decode_cursor(next)?,
@@ -79,7 +89,13 @@ pub(crate) fn find(
     shared.with_reader(|reader| {
         let conn = reader.connection();
         let mut request = request(query, offset);
-        request.changed = dirty.paths.iter().map(|dirty| dirty.path.clone()).collect();
+        let mut ignores = Ignores::default();
+        request.changed = dirty
+            .paths
+            .iter()
+            .filter(|dirty| !file_denied(&dirty.path) && !ignores.ignored(&source, &dirty.path))
+            .map(|dirty| dirty.path.clone())
+            .collect();
         request.unsettled = unsettled(index, dirty);
         let run = |request: &SearchRequest| {
             se_atlas::search::search(reader, &source, request).map_err(|error| index_error(&error))

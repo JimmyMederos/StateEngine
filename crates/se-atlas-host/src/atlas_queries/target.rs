@@ -116,14 +116,14 @@ fn within(
     close: Vec<String>,
     most: usize,
 ) -> AtlasResult<Meant> {
-    let homes = homes(engine, path, name)?;
-    if let [home] = homes.as_slice() {
+    let (homes, homes_more) = homes(engine, path, name)?;
+    if !homes_more && let [home] = homes.as_slice() {
         let target = format!("{home}::{name}");
         let found = engine.resolve(&auto(&target)?)?;
         return Ok(Meant::Known { target, found });
     }
-    if !homes.is_empty() {
-        let more = homes.len() > most;
+    if !homes.is_empty() || homes_more {
+        let more = homes_more || homes.len() > most;
         let paths = homes.into_iter().take(most).collect();
         return Ok(Meant::Files { paths, more });
     }
@@ -150,12 +150,13 @@ fn within(
     }
 }
 
-/// Every file `path` is or ends that declares `name`.
-fn homes(engine: &Root, path: &str, name: &str) -> AtlasResult<Vec<String>> {
+/// Every file `path` is or ends that declares `name`, and whether more files
+/// matching `path` were left unchecked past `SEARCHED`.
+fn homes(engine: &Root, path: &str, name: &str) -> AtlasResult<(Vec<String>, bool)> {
     let path = path.replace('\\', "/");
     let ending = path.trim_start_matches("./").trim_start_matches('/');
     let Resolved::Symbols { symbols, capped } = engine.resolve(&auto(name)?)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let ends = |path: &str| {
         path.strip_suffix(ending)
@@ -167,11 +168,11 @@ fn homes(engine: &Root, path: &str, name: &str) -> AtlasResult<Vec<String>> {
             .map(|symbol| symbol.file.path)
             .filter(|path| ends(path))
             .collect();
-        return Ok(files.into_iter().collect());
+        return Ok((files.into_iter().collect(), false));
     }
-    let (mut files, _) = engine.paths_ending(ending, SEARCHED)?;
+    let (mut files, more) = engine.paths_ending(ending, SEARCHED)?;
     files.retain(|file| declared(engine, &format!("{file}::{name}")));
-    Ok(files)
+    Ok((files, more))
 }
 
 /// The spellings to look up, best first: as typed, with `::` for the `/` that

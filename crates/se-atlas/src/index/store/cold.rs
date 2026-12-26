@@ -33,8 +33,8 @@ use std::{
     collections::HashMap,
     io,
     sync::{
-        Condvar, Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
@@ -70,6 +70,8 @@ pub struct BuildOptions {
     /// ones wait for a quarter of what is already done.
     pub batch_files: usize,
     pub batch_time: Duration,
+    /// Optional in-memory committed file counter updated after each batch commit.
+    pub progress: Option<Arc<AtomicU64>>,
 }
 
 impl Default for BuildOptions {
@@ -79,6 +81,7 @@ impl Default for BuildOptions {
             workers: 0,
             batch_files: 500,
             batch_time: Duration::from_secs(1),
+            progress: None,
         }
     }
 }
@@ -362,6 +365,7 @@ struct ColdWriter<'c> {
     vocab: Vocab,
     covers: Vec<CoverFile>,
     report: BuildReport,
+    progress: Option<Arc<AtomicU64>>,
 }
 
 impl<'c> ColdWriter<'c> {
@@ -374,6 +378,7 @@ impl<'c> ColdWriter<'c> {
             vocab: Vocab::default(),
             covers: Vec::new(),
             report: BuildReport::default(),
+            progress: options.progress.clone(),
         }
     }
 
@@ -439,6 +444,9 @@ impl<'c> ColdWriter<'c> {
         }
         self.vocab.publish(&tx)?;
         tx.commit()?;
+        if let Some(progress) = &self.progress {
+            progress.store(self.report.indexed as u64, Ordering::Release);
+        }
         self.report.batches += 1;
         Ok(())
     }

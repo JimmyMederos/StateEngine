@@ -62,6 +62,20 @@ pub struct SaidLines {
     pub total: usize,
     /// Files were left out, for want of time or as unreadable.
     pub cut: bool,
+    /// Declared symbol names exceeded the lookup cap (`NAMES`).
+    pub names_cut: bool,
+}
+
+impl SaidLines {
+    fn measured(left: usize, total: usize, cut: bool) -> Self {
+        Self {
+            left,
+            open: left.max(usize::from(cut)),
+            total,
+            cut,
+            names_cut: false,
+        }
+    }
 }
 
 /// Whether a line opens with the call `Type.name(`, which declares no `name`
@@ -144,7 +158,11 @@ impl Code<'_> {
             names.insert(goes_by.trim_start_matches('_').to_owned());
             names.insert(goes_by.clone());
             let mut said = self.standing(root, &names, home, told, budget)?;
-            said.count.cut |= more;
+            if more {
+                said.count.cut = true;
+                said.count.names_cut = true;
+                said.count.open = said.count.open.max(1);
+            }
             if members || said.count.left > 0 || said.count.cut {
                 return Ok(said);
             }
@@ -195,12 +213,7 @@ impl Code<'_> {
                 false => files.entry(hit.path.clone()).or_default().push(hit),
             }
         }
-        let mut count = SaidLines {
-            left,
-            open: left.max(usize::from(found.omitted_at_least)),
-            total: found.matches,
-            cut: found.omitted_at_least,
-        };
+        let mut count = SaidLines::measured(left, found.matches, found.omitted_at_least);
         if *settled && left > JUDGED {
             let others = Vec::new();
             return Ok(Said { others, count });

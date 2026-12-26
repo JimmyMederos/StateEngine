@@ -52,6 +52,8 @@ pub struct Counts {
     pub truncated_files: u64,
     /// Ignore files exceeding 1 MiB whose governed subtrees were skipped.
     pub oversized_ignore_files: u64,
+    /// Ignore files that could not be read (e.g. symlinks or permission errors).
+    pub unreadable_ignore_files: u64,
     /// Resolved cross-file import reference rows in the index.
     pub resolved_references: u64,
     /// Unresolved (name-only) import spelling rows in the index.
@@ -81,6 +83,7 @@ pub(crate) struct Listing {
     pub files: u64,
     pub unlisted_directories: u64,
     pub oversized_ignore_files: u64,
+    pub unreadable_ignore_files: u64,
     pub unlisted: Vec<String>,
 }
 
@@ -93,6 +96,7 @@ impl Listing {
             files: (found.files.len() + found.links.len()) as u64,
             unlisted_directories: lost.iter().map(|why| u64::from(found.count(*why))).sum(),
             oversized_ignore_files: u64::from(found.oversized_ignore_files),
+            unreadable_ignore_files: u64::from(found.unreadable_ignore_files),
             unlisted: names
                 .flat_map(|skipped| skipped.names.iter().cloned())
                 .take(NAMED)
@@ -150,6 +154,7 @@ impl Progress {
         self.counts.discovered = found.files;
         self.counts.unlisted_directories = found.unlisted_directories;
         self.counts.oversized_ignore_files = found.oversized_ignore_files;
+        self.counts.unreadable_ignore_files = found.unreadable_ignore_files;
         self.named.unlisted = found.unlisted;
     }
 
@@ -170,6 +175,7 @@ impl Progress {
             && self.counts.extract_failed == 0
             && self.counts.truncated_files == 0
             && self.counts.oversized_ignore_files == 0
+            && self.counts.unreadable_ignore_files == 0
             && self.unlinked.is_none()
             && matches!(self.watch, Watch::Armed { .. })
     }
@@ -234,6 +240,17 @@ impl Progress {
                         ),
                     }
                 }
+                Watch::Armed { .. } if self.counts.unreadable_ignore_files > 0 => {
+                    IndexState::Partial {
+                        error: partial_coverage(
+                            &format!(
+                                "{} ignore files could not be read; untracked files in their subtrees were skipped while unaffected files remain searchable",
+                                self.counts.unreadable_ignore_files
+                            ),
+                            "Replace symlinked or unreadable .gitignore or .atlasignore files with regular readable files to index those subtrees.",
+                        ),
+                    }
+                }
                 Watch::Armed { .. } if self.counts.truncated_files > 0 => IndexState::Partial {
                     error: partial_coverage(
                         &format!(
@@ -271,7 +288,7 @@ impl Progress {
         if !armed && self.phase == Phase::Ready {
             reasons.push(CoverageReason::WatchLoss);
         }
-        if self.counts.failed > 0 {
+        if self.counts.failed > 0 || self.counts.unreadable_ignore_files > 0 {
             reasons.push(CoverageReason::ReadFailure);
         }
         if self.counts.extract_failed > 0 {

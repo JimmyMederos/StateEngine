@@ -215,6 +215,12 @@ impl IndexSourceRoot {
         }
     }
 
+    /// Whether `path` exists under the root and is permitted by the private-file policy.
+    /// Private paths are rejected before any OS open.
+    pub fn holds_allowed(&self, path: &str) -> bool {
+        !policy::file_denied(path) && self.holds("", path)
+    }
+
     /// Whether `folder` holds a file or folder called `name`, for the marker
     /// and rule names the walk looks for.
     pub fn holds(&self, folder: &str, name: &str) -> bool {

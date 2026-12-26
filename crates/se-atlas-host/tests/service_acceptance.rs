@@ -564,3 +564,101 @@ fn failed_startup_preserves_unreadable_and_stop_shuts_down_cleanly() -> TestResu
 
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_symlinked_gitignore_fails_closed_and_marks_partial() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempDir::new("outside-ignore-closed")?;
+    outside.write("rules", "*.rs\n")?;
+    let repo = TempDir::new("symlink-gitignore-closed")?;
+    repo.write("src/keep.rs", "pub fn outside_sub_token() {}\n")?;
+    repo.write("sub/hidden.rs", "pub fn hidden_under_symlink_ignore() {}\n")?;
+    symlink(outside.join("rules"), repo.join("sub/.gitignore"))?;
+
+    let state = TempDir::new("symlink-gitignore-state")?;
+    let live = LiveRoot::start_in(repo, state)?;
+    let root = live.root()?;
+    let summary = wait_until(
+        SETTLE_TIMEOUT,
+        "partial state after symlink .gitignore",
+        || {
+            let s = root.summary()?;
+            Ok((!matches!(
+                s.state,
+                IndexState::Opening | IndexState::ColdIndexing { .. } | IndexState::Updating { .. }
+            ))
+            .then_some(s))
+        },
+    )?;
+    assert!(
+        matches!(summary.state, IndexState::Partial { .. }),
+        "expected Partial state, got {:?}",
+        summary.state
+    );
+    assert!(
+        summary
+            .coverage
+            .reasons
+            .contains(&CoverageReason::ReadFailure)
+    );
+
+    let q_hidden = find_query(
+        SearchKind::All,
+        "hidden_under_symlink_ignore",
+        budget(10, 65_536)?,
+        None,
+    )?;
+    assert_eq!(
+        code_hit_paths(&present(root.find(&q_hidden, &DenyAllRecords)?.data)?),
+        Vec::<String>::new()
+    );
+    let q_keep = find_query(
+        SearchKind::All,
+        "outside_sub_token",
+        budget(10, 65_536)?,
+        None,
+    )?;
+    assert_eq!(
+        code_hit_paths(&present(root.find(&q_keep, &DenyAllRecords)?.data)?),
+        vec!["src/keep.rs"]
+    );
+    Ok(())
+}
+
+#[test]
+fn scoped_find_on_private_env_refuses_without_opening_file() -> TestResult {
+    let repo = TempDir::new("scoped-env-no-open")?;
+    repo.write("src/lib.rs", "pub fn visible_fn() {}\n")?;
+    repo.write(".env", "SECRET_TOKEN=SHOULD_NEVER_OPEN\n")?;
+
+    let state = TempDir::new("scoped-env-state")?;
+    let live = LiveRoot::start_in(repo, state)?;
+    let root = live.root()?;
+    wait_current(root, SETTLE_TIMEOUT)?;
+
+    // Also test Unix FIFO at `.env` (opening a FIFO without O_NONBLOCK blocks,
+    // proving policy refusal happens strictly before any OS open).
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(live.repo.join(".env"))?;
+        let status = std::process::Command::new("mkfifo")
+            .arg(live.repo.join(".env"))
+            .status()?;
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    let mut query = find_query(SearchKind::All, "SECRET_TOKEN", budget(10, 65_536)?, None)?;
+    query
+        .scope
+        .paths
+        .push(se_types::code::RelativePath::new(".env")?);
+    let answer = root.find(&query, &DenyAllRecords)?;
+    assert!(
+        matches!(answer.data, Read::Unknown { ref what } if what.contains("private")),
+        "expected private refusal, got {:?}",
+        answer.data
+    );
+    Ok(())
+}

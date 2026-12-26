@@ -17,6 +17,17 @@ use std::time::Instant;
 /// its answer says first, when the folder it was asked from is not indexed.
 pub type Place = (Option<RootId>, Option<String>);
 
+/// Non-blocking in-memory folder match against already-registered roots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KnownPlace {
+    /// Folder matches the project's saved root (or no separate resolution is needed).
+    Saved,
+    /// Folder matches an already-opened worktree root.
+    Known(RootId),
+    /// Folder needs blocking filesystem/git2 resolution.
+    NeedsResolve,
+}
+
 /// Object-safe owner-loop handoff: summaries and the v5 engine for admitted
 /// queries. No cache connection is lent across this boundary.
 pub trait AtlasReadPort: Send + Sync {
@@ -39,6 +50,11 @@ pub trait AtlasReadPort: Send + Sync {
             "Atlas worktree",
             "this controller cannot index a temporary agent's worktree; restart the host",
         ))
+    }
+    /// Non-blocking in-memory check for whether `folder` already matches a
+    /// registered root without touching the filesystem or libgit2.
+    fn known_place(&self, _project: &ProjectId, _folder: &std::path::Path) -> Result<KnownPlace> {
+        Ok(KnownPlace::Saved)
     }
     /// Which checkout a question asked from `folder` is about. A linked
     /// worktree starts being indexed here; repeating it is cheap.
@@ -118,6 +134,21 @@ impl AtlasOwnerPort {
             .ok_or_else(no_controller)?
             .observe_worktree(project, agent, worktree)
     }
+    /// Non-blocking in-memory check for `folder` against registered roots.
+    pub fn known_place(
+        &self,
+        project: &ProjectId,
+        root: Option<&RootId>,
+        folder: Option<&NativePath>,
+    ) -> Result<KnownPlace> {
+        if let Some(root) = root {
+            return Ok(KnownPlace::Known(root.clone()));
+        }
+        match (self.reader.get(), folder) {
+            (Some(reader), Some(folder)) => reader.known_place(project, &folder.to_local()?),
+            _ => Ok(KnownPlace::Saved),
+        }
+    }
     /// What a question from `folder` is about; a chosen `root` is meant itself.
     pub fn place(
         &self,
@@ -129,6 +160,33 @@ impl AtlasOwnerPort {
             (Some(reader), None, Some(folder)) => reader.place(project, &folder.to_local()?),
             _ => Ok((root.cloned(), None)),
         }
+    }
+    /// Offload blocking `place` resolution onto Tokio's blocking thread pool.
+    #[cfg(feature = "listener")]
+    pub(crate) async fn place_blocking(
+        &self,
+        project: ProjectId,
+        root: Option<RootId>,
+        folder: Option<NativePath>,
+    ) -> Result<Place> {
+        if root.is_some() || folder.is_none() {
+            return Ok((root, None));
+        }
+        if let Ok(KnownPlace::Saved) = self.known_place(&project, None, folder.as_ref()) {
+            return Ok((None, None));
+        }
+        let Some(reader) = self.reader.get().cloned() else {
+            return Ok((None, None));
+        };
+        let Some(folder) = folder else {
+            return Ok((None, None));
+        };
+        let local = folder.to_local()?;
+        tokio::task::spawn_blocking(move || reader.place(&project, &local))
+            .await
+            .map_err(|_| {
+                se_core::scope::unreadable("Atlas worktree", "folder resolution aborted")
+            })?
     }
     /// Nothing to release when this host has no controller.
     pub fn release_worktree(

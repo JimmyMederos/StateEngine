@@ -334,8 +334,10 @@ pub(crate) fn impact(
     };
     note_impact_coverage(&mut index, &found, pending, dropped);
     fit_impact(&index, &mut value, query.budget.max_bytes as usize);
-    value.complete =
-        value.omitted_frontier == 0 && value.frontier_count_complete && !found.definitions_capped;
+    value.complete = value.omitted_frontier == 0
+        && value.frontier_count_complete
+        && !found.definitions_capped
+        && index.negative_complete();
     checked(answer(&index, Read::Present { value }), query.budget)
 }
 

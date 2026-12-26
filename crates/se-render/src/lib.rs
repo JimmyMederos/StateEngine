@@ -99,7 +99,7 @@ pub fn output_with_hints(
     let atlas_code = atlas.and_then(|options| value.atlas_exit(options.require_complete));
     if !json
         && let Some(options) = atlas
-        && let Some(text) = se_host::atlas_queries::compact(
+        && let Some((text, truncated)) = se_host::atlas_queries::compact_checked(
             value,
             options.byte_budget as usize,
             options.explain,
@@ -107,7 +107,10 @@ pub fn output_with_hints(
         )
         .map_err(io::Error::other)?
     {
-        let code = atlas_code.unwrap_or_else(|| value.exit_code());
+        let mut code = atlas_code.unwrap_or_else(|| value.exit_code());
+        if options.require_complete && truncated && code == 0 {
+            code = 2;
+        }
         if !quiet || code != 0 {
             write!(TerminalWriter(out), "{text}")?;
         }

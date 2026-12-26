@@ -3,7 +3,7 @@
 //! indexed on its first question. Its index is deleted again once its folder
 //! is gone or its questions have stopped; a new host deletes what is left.
 use super::*;
-use crate::atlas_runtime::read_port::Place;
+use crate::atlas_runtime::read_port::{KnownPlace, Place};
 use se_repository::linked_at;
 use std::time::SystemTime;
 
@@ -23,6 +23,25 @@ fn made(top: &Path) -> Option<SystemTime> {
 }
 
 impl Service {
+    /// Purely in-memory match against registered roots without filesystem or libgit2 I/O.
+    pub(crate) fn known_place_of(&self, project: &ProjectId, folder: &Path) -> Result<KnownPlace> {
+        if !self.enabled {
+            return Ok(KnownPlace::Saved);
+        }
+        let roots = self.roots()?;
+        let saved = roots.iter().find(|known| known.is_saved_root_of(project));
+        if saved.is_none_or(|first| first.spec.source == folder) {
+            return Ok(KnownPlace::Saved);
+        }
+        if let Some(known) = roots
+            .iter()
+            .find(|known| &known.spec.project == project && known.spec.source == folder)
+        {
+            return Ok(KnownPlace::Known(known.spec.root.clone()));
+        }
+        Ok(KnownPlace::NeedsResolve)
+    }
+
     pub(crate) fn place_of(&self, project: &ProjectId, folder: &Path) -> Result<Place> {
         let saved: Vec<PathBuf> = self
             .roots()?

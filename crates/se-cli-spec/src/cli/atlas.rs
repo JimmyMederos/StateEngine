@@ -224,11 +224,17 @@ fn decode_trace(name: &str, m: &ArgMatches, options: AtlasOptions) -> Result<Any
             depth: hops(m)?,
             options,
         }),
-        _ => AnyOp::AtlasCalls(AtlasCalls {
+        "atlas.calls" => AnyOp::AtlasCalls(AtlasCalls {
             target: target(m)?,
             depth: hops(m)?,
             options,
         }),
+        other => {
+            return Err(SeError::invalid(
+                "Atlas command",
+                &format!("a known Atlas command, not `{other}`"),
+            ));
+        }
     })
 }
 pub(super) fn command(name: &str, c: Command) -> Command {

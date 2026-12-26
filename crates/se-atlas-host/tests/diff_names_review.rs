@@ -599,3 +599,76 @@ fn open_work_names_uncommitted_files_and_what_a_rename_left() -> TestResult {
     assert_eq!(after.also_edited[0].path, "src/guard.rs", "{after:?}");
     Ok(())
 }
+
+#[test]
+fn atlasignored_tracked_file_edited_on_disk_never_leaks_into_live_search_via_diff() -> TestResult {
+    let live = live_with(
+        "atlasignore-diff-live",
+        &[
+            (".atlasignore", "ignored.rs\n"),
+            ("src/lib.rs", "pub fn kept_fn() {}\n"),
+            ("ignored.rs", "pub fn hidden_original() {}\n"),
+        ],
+    )?;
+    live.repo
+        .write("ignored.rs", "pub fn ATLASIGNORE_LIVE_CANARY_9911() {}\n")?;
+    let _ = after_edit(&live)?;
+    let q = find_query(
+        se_types::code::SearchKind::All,
+        "ATLASIGNORE_LIVE_CANARY_9911",
+        budget(10, 65_536)?,
+        None,
+    )?;
+    let found = code_hit_paths(&present(live.root()?.find(&q, &DenyAllRecords)?.data)?);
+    assert!(
+        found.is_empty(),
+        "atlasignored file leaked into live search: {found:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn remote_diff_withholds_deleted_atlasignored_declarations_and_private_env_paths() -> TestResult {
+    let live = live_with(
+        "remote-diff-withhold",
+        &[
+            (".atlasignore", "secret_mod.rs\n"),
+            (".env", "API_SECRET=BASE_VALUE\n"),
+            ("src/lib.rs", "pub fn public_symbol() -> u32 { 1 }\n"),
+            (
+                "secret_mod.rs",
+                "pub fn SECRET_DELETED_DECL() -> u32 { 42 }\n",
+            ),
+        ],
+    )?;
+    // Delete the .atlasignore'd Rust file, modify tracked .env, and edit a public file.
+    std::fs::remove_file(live.repo.join("secret_mod.rs"))?;
+    live.repo.write(".env", "API_SECRET=UPDATED_VALUE\n")?;
+    live.repo
+        .write("src/lib.rs", "pub fn public_symbol() -> u32 { 2 }\n")?;
+
+    let request = json!({"diff": "HEAD", "format": "json"});
+    let input: AtlasImpact = serde_json::from_value(request)?;
+    let read = AtlasRead::Impact(input);
+    let viewer = AtlasPrincipal::Guest;
+    let output = execute(live.root()?, &read, &DenyAllRecords, &viewer)?;
+    let remote = se_core::ops::remote::remote_atlas_body(output)?;
+    let serialized = serde_json::to_string(&remote)?;
+    assert!(
+        !serialized.contains(".env"),
+        "remote diff leaked private .env path: {serialized}"
+    );
+    assert!(
+        !serialized.contains("secret_mod.rs"),
+        "remote diff leaked atlasignored path: {serialized}"
+    );
+    assert!(
+        !serialized.contains("SECRET_DELETED_DECL"),
+        "remote diff leaked deleted atlasignored declaration: {serialized}"
+    );
+    assert!(
+        serialized.contains("src/lib.rs"),
+        "public changed file should remain present: {serialized}"
+    );
+    Ok(())
+}

@@ -7,6 +7,7 @@ pub struct IpcConnection {
     pub(super) peer: PeerProof,
     pub(super) hello: ServerHello,
     pub(super) authority: PresentedAuthority,
+    pub(super) client_capabilities: Option<Vec<String>>,
     pub(super) awaiting: Option<u64>,
     pub(super) _connection_slot: tokio::sync::OwnedSemaphorePermit,
 }
@@ -73,6 +74,11 @@ impl IpcConnection {
     }
     pub fn negotiated(&self) -> &ServerHello {
         &self.hello
+    }
+    pub fn client_supports(&self, capability: &str) -> bool {
+        self.client_capabilities
+            .as_deref()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == capability))
     }
     /// EOF before any next-frame byte is an ordinary connection close. Partial
     /// headers and bodies still refuse; no incomplete call can reach dispatch.

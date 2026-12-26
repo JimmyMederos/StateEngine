@@ -76,6 +76,8 @@ pub enum Why {
     TooDeep,
     /// Below an ignore file too large to read.
     RulesTooLarge,
+    /// Below an ignore file that could not be read (e.g. symlink or permissions).
+    RulesUnreadable,
     /// An untracked dependency or build folder.
     BuildOutput,
     /// Another worktree of the same repository, which has its own index.
@@ -223,6 +225,8 @@ impl Level {
         let atlas = rule_file(root, (path, ATLAS_RULES), fold, near, &mut notes)?;
         if notes.oversized > 0 {
             only_tracked = Some(Why::RulesTooLarge);
+        } else if notes.unreadable > 0 {
+            only_tracked = Some(Why::RulesUnreadable);
         }
         let level = Self {
             path: path.to_owned(),

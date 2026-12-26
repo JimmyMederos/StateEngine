@@ -37,8 +37,6 @@ use std::{
 pub const DEBOUNCE: Duration = Duration::from_millis(75);
 /// The longest a burst is held before it is written anyway.
 pub const MAX_DEBOUNCE: Duration = Duration::from_millis(500);
-/// How often an idle writer checks compaction and a failed watch.
-const IDLE_TICK: Duration = Duration::from_secs(2);
 /// How often a writer without a working watch re-arms and reconciles.
 const UNWATCHED_RECONCILE: Duration = Duration::from_secs(30);
 /// How often files that could not be read are tried again.
@@ -116,6 +114,7 @@ struct Engine<'a> {
     head_waiting: Option<Instant>,
     history: git::History,
     last_write: Instant,
+    compact_pending: bool,
     last_reconcile: Instant,
     last_retry: Instant,
     watch_backoff: Option<(Instant, u32)>,
@@ -178,6 +177,7 @@ impl<'a> Engine<'a> {
             head_waiting: None,
             history: git::History::Settled,
             last_write: Instant::now(),
+            compact_pending: false,
             last_reconcile: Instant::now(),
             last_retry: Instant::now(),
             watch_backoff: None,
@@ -353,9 +353,16 @@ impl<'a> Engine<'a> {
         if self.shared.stopping() {
             return Ok(());
         }
-        let report =
-            self.store
-                .cold_build_with_discovery(&self.source, &BuildOptions::default(), d)?;
+        self.shared
+            .cold_indexed
+            .store(0, std::sync::atomic::Ordering::Release);
+        let options = BuildOptions {
+            progress: Some(self.shared.cold_indexed.clone()),
+            ..BuildOptions::default()
+        };
+        let report = self
+            .store
+            .cold_build_with_discovery(&self.source, &options, d)?;
         drop(turn);
         self.resolver = self.indexed_resolver()?;
         self.failed.clear();
@@ -368,6 +375,7 @@ impl<'a> Engine<'a> {
         }
         self.record_discovery(listing);
         self.last_write = Instant::now();
+        self.compact_pending = true;
         self.refresh();
         settle_phase(self.shared);
         Ok(())
@@ -391,6 +399,7 @@ impl<'a> Engine<'a> {
     /// Returns the generation that recorded a change to its content.
     fn index(&mut self, path: &str) -> Option<i64> {
         self.last_write = Instant::now();
+        self.compact_pending = true;
         let outcome = (0..2).find_map(|_| self.write(path).ok());
         let took = self.last_write.elapsed();
         if took >= pace::SLOW
@@ -436,6 +445,7 @@ impl<'a> Engine<'a> {
     /// Drop one path's rows; it is no longer discovered.
     fn forget(&mut self, path: &str) {
         self.last_write = Instant::now();
+        self.compact_pending = true;
         self.resolver.remove(path);
         match self.store.remove_file(path) {
             Err(_) => {
@@ -523,23 +533,21 @@ impl<'a> Engine<'a> {
         } else if self.history.is_due() {
             self.read_history();
         } else {
-            // Ignore files that lie outside the folder have no watch.
-            self.notice_tracked();
             self.compact();
         }
     }
 
     fn compact(&mut self) {
-        if self.shared.stopping() {
+        if self.shared.stopping() || !self.compact_pending {
             return;
         }
         let policy = CompactPolicy::default();
-        if self
-            .store
-            .compaction_due(&policy, self.last_write.elapsed())
-            .unwrap_or(false)
-        {
+        let idle = self.last_write.elapsed();
+        if self.store.compaction_due(&policy, idle).unwrap_or(false) {
             let _ = self.store.compact_deltas(&policy, false);
+            self.compact_pending = false;
+        } else if idle >= policy.idle_after {
+            self.compact_pending = false;
         }
     }
 

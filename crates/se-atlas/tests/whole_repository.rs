@@ -583,7 +583,6 @@ fn an_ignore_file_that_is_a_link_counts_where_it_does_for_git() -> TestResult {
     for name in ["kept", "excluded", "above"] {
         repo.write(&format!("svc/{name}.py"), "a_word = 1\n")?;
     }
-    symlink(lists.join("above"), repo.join(".gitignore"))?;
     let exclude = repo.join(".git/info/exclude");
     std::fs::remove_file(&exclude)?;
     symlink(lists.join("exclude"), &exclude)?;
@@ -602,6 +601,12 @@ fn an_ignore_file_that_is_a_link_counts_where_it_does_for_git() -> TestResult {
     let built = Built::of(IndexSourceRoot::open(&svc)?)?;
     assert_eq!(built.paths()?, listed(&svc)?);
     assert_eq!(built.paths()?.len(), 3);
+
+    // A symlinked ancestor `.gitignore` is refused by custody and fails closed
+    // (untracked files beneath it are skipped instead of indexed).
+    symlink(lists.join("above"), repo.join(".gitignore"))?;
+    let built = Built::of(IndexSourceRoot::open(&svc)?)?;
+    assert!(built.paths()?.is_empty());
     Ok(())
 }
 

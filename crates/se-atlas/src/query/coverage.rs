@@ -113,7 +113,7 @@ fn gap(why: Why) -> CoverageGap {
         Why::PrivateIgnored => CoverageGap::PrivateIgnored,
         Why::Unnameable => CoverageGap::Unnameable,
         Why::Special => CoverageGap::Special,
-        Why::Unreadable | Why::Vanished => CoverageGap::Unreadable,
+        Why::Unreadable | Why::Vanished | Why::RulesUnreadable => CoverageGap::Unreadable,
         Why::TooDeep => CoverageGap::TooDeep,
         Why::RulesTooLarge => CoverageGap::RulesTooLarge,
         Why::BuildOutput => CoverageGap::BuildOutput,

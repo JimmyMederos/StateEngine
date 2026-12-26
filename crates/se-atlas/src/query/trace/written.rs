@@ -53,49 +53,64 @@ pub(super) fn listed(list: &str, word: &str) -> bool {
     list.split_ascii_whitespace().any(|known| known == word)
 }
 
+/// Deepest nested see-through wrapper unwrapped by [`content`].
+const MAX_WRAPPED_DEPTH: usize = 16;
+/// Longest written type spelling parsed by [`content`] or [`head_path`].
+const MAX_WRITTEN_TEXT: usize = 4096;
+
 /// What an `Option`, `Result`, collection or promise holds.
 pub(super) fn content(value: Value) -> Value {
-    let Value::Written(written) = value else {
+    let Value::Written(mut written) = value else {
         return value;
     };
-    let text = plain(&written.text);
-    let name_end = text
-        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':' | '$')))
-        .unwrap_or(text.len());
-    let name = last_name(&text[..name_end]);
-    let inner = match text.as_bytes().get(name_end) {
-        Some(b'<') if !listed(SEE_THROUGH, name) || name == "Optional" => {
-            let list = &text[name_end + 1..text.rfind('>').unwrap_or(text.len()).max(name_end + 1)];
-            let list = pieces(list);
-            // A map's `get` gives its value.
-            let value = matches!(
-                name,
-                "HashMap" | "BTreeMap" | "Map" | "IndexMap" | "DashMap"
-            );
-            let picked = if value { list.get(1) } else { list.first() };
-            picked.map(|piece| piece.trim().to_owned())
+    for _ in 0..MAX_WRAPPED_DEPTH {
+        if written.text.len() > MAX_WRITTEN_TEXT {
+            return Value::Unknown;
         }
-        Some(b'<') => {
-            let list = &text[name_end + 1..text.rfind('>').unwrap_or(text.len()).max(name_end + 1)];
-            let held = pieces(list).last().map(|piece| (*piece).to_owned());
-            return match held {
-                Some(text) => content(Value::of(text, written.file)),
-                None => Value::Unknown,
-            };
-        }
-        Some(b'[') if name_end == 0 => {
-            let list = text.trim_start_matches('[');
-            Some(list.split([';', ']']).next().unwrap_or("").to_owned())
-        }
-        _ => None,
-    };
-    match inner {
-        Some(text) if !text.is_empty() => Value::of(text, written.file),
-        // An alias that names what it holds elsewhere.
-        _ if matches!(name, "Result" | "Option") => Value::Unknown,
-        // Something that already is its content.
-        _ => Value::Written(written),
+        let text = plain(&written.text);
+        let name_end = text
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':' | '$')))
+            .unwrap_or(text.len());
+        let name = last_name(&text[..name_end]);
+        let inner = match text.as_bytes().get(name_end) {
+            Some(b'<') if !listed(SEE_THROUGH, name) || name == "Optional" => {
+                let list =
+                    &text[name_end + 1..text.rfind('>').unwrap_or(text.len()).max(name_end + 1)];
+                let list = pieces(list);
+                // A map's `get` gives its value.
+                let value = matches!(
+                    name,
+                    "HashMap" | "BTreeMap" | "Map" | "IndexMap" | "DashMap"
+                );
+                let picked = if value { list.get(1) } else { list.first() };
+                picked.map(|piece| piece.trim().to_owned())
+            }
+            Some(b'<') => {
+                let list =
+                    &text[name_end + 1..text.rfind('>').unwrap_or(text.len()).max(name_end + 1)];
+                match pieces(list).last().map(|piece| (*piece).to_owned()) {
+                    Some(held) => {
+                        written.text = held;
+                        continue;
+                    }
+                    None => return Value::Unknown,
+                }
+            }
+            Some(b'[') if name_end == 0 => {
+                let list = text.trim_start_matches('[');
+                Some(list.split([';', ']']).next().unwrap_or("").to_owned())
+            }
+            _ => None,
+        };
+        return match inner {
+            Some(text) if !text.is_empty() => Value::of(text, written.file),
+            // An alias that names what it holds elsewhere.
+            _ if matches!(name, "Result" | "Option") => Value::Unknown,
+            // Something that already is its content.
+            _ => Value::Written(written),
+        };
     }
+    Value::Unknown
 }
 
 pub(super) fn mentions_self(text: &str) -> bool {
@@ -139,6 +154,9 @@ pub(super) fn head(text: &str) -> Option<String> {
 /// The type whose methods a written type's values have, as spelled: without
 /// references, smart pointers and absent alternatives.
 pub(super) fn head_path(text: &str) -> Option<String> {
+    if text.len() > MAX_WRITTEN_TEXT {
+        return None;
+    }
     let mut text = plain(text).to_owned();
     for _ in 0..6 {
         let union = present(&text);
@@ -229,5 +247,29 @@ mod tests {
             };
             assert_eq!(head(&held.text).as_deref(), want, "{text}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_see_through_wrappers_do_not_stack_overflow() {
+        let mut nested = String::from("Widget");
+        for _ in 0..5_000 {
+            nested = format!("Box<{nested}>");
+        }
+        assert!(matches!(content(Value::of(nested, 1)), Value::Unknown));
+
+        let mut deep_within_size = String::from("Widget");
+        for _ in 0..32 {
+            deep_within_size = format!("Box<{deep_within_size}>");
+        }
+        assert!(matches!(
+            content(Value::of(deep_within_size, 1)),
+            Value::Unknown
+        ));
+
+        let wrapped = Value::of("Box<Arc<Option<Widget>>>", 1);
+        assert!(matches!(
+            content(wrapped),
+            Value::Written(Written { ref text, file: 1 }) if text == "Widget"
+        ));
     }
 }

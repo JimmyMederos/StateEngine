@@ -47,7 +47,7 @@ pub use ask::{patience, settle};
 pub use open_work::open_work;
 /// One presentation path for CLI and MCP. JSON remains the typed wire family.
 pub use se_atlas::render::Surface;
-pub use se_mcp::compact;
+pub use se_mcp::{compact, compact_checked};
 
 /// The admitted local viewer; remote queries enter via `remote_owner_read`
 /// with project records and edit authorship excluded.

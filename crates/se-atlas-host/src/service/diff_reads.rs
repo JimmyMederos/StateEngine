@@ -3,6 +3,7 @@
 use crate::service::{
     RecentEdit, authorship,
     error::{index_error, sqlite},
+    ignores::Ignores,
     root::{Root, Shared},
     wire::find::report,
 };
@@ -10,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use se_atlas::{
     index::{
         custody::{GuardedRead, IndexSourceRoot},
+        policy::file_denied,
         store::Reader,
     },
     query::{
@@ -29,6 +31,15 @@ use std::{
 
 /// How often a wait for the writer looks again.
 const SETTLE_POLL: Duration = Duration::from_millis(15);
+/// Aggregate byte cap across all live texts held for one diff settlement.
+pub(crate) const MAX_SETTLED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Settled live texts for a diff, along with whether any path was skipped due
+/// to deadline or the aggregate byte budget.
+pub(crate) struct SettledTexts {
+    pub texts: Vec<Option<Vec<u8>>>,
+    pub incomplete: bool,
+}
 
 /// How the index stands to one file as it is on disk now.
 enum Seen {
@@ -50,25 +61,52 @@ impl Shared {
     ///
     /// A disk may report an edit only after the question about it (macOS), so
     /// what the index does not know as it is now is handed to the writer.
-    pub(crate) fn settled_texts(
+    pub(crate) fn settled_texts(&self, paths: &[&str], deadline: Instant) -> Result<SettledTexts> {
+        self.settled_texts_capped(paths, deadline, MAX_SETTLED_TOTAL_BYTES)
+    }
+
+    pub(crate) fn settled_texts_capped(
         &self,
         paths: &[&str],
         deadline: Instant,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
+        max_total_bytes: usize,
+    ) -> Result<SettledTexts> {
         let mut texts = vec![None; paths.len()];
         let Some(source) = self.source() else {
-            return Ok(texts);
+            return Ok(SettledTexts {
+                texts,
+                incomplete: !paths.is_empty(),
+            });
         };
-        let mut waiting: Vec<usize> = (0..paths.len()).collect();
+        let mut ignores = Ignores::default();
+        let mut waiting: Vec<usize> = paths
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| !file_denied(path) && !ignores.ignored(&source, path))
+            .map(|(at, _)| at)
+            .collect();
         let mut handed = false;
+        let mut total_bytes = 0usize;
+        let mut incomplete = false;
         loop {
             let mut behind = Vec::new();
             for at in waiting {
+                if Instant::now() >= deadline {
+                    incomplete = true;
+                    break;
+                }
                 let path = paths[at];
                 // Asked first: what the writer is done with, the index has.
                 let pending = !handed || self.dirty()?.holds(path);
                 match self.seen(&source, path)? {
-                    Seen::Known(text) => texts[at] = Some(text),
+                    Seen::Known(text) => {
+                        if total_bytes.saturating_add(text.len()) <= max_total_bytes {
+                            total_bytes += text.len();
+                            texts[at] = Some(text);
+                        } else {
+                            incomplete = true;
+                        }
+                    }
                     Seen::Never => {}
                     // The writer looked and left it out.
                     Seen::Unlisted if !pending => {}
@@ -76,7 +114,8 @@ impl Shared {
                 }
             }
             if behind.is_empty() || Instant::now() >= deadline {
-                return Ok(texts);
+                incomplete |= !behind.is_empty();
+                return Ok(SettledTexts { texts, incomplete });
             }
             if !handed {
                 report(self, behind.iter().map(|at| paths[*at]));
@@ -168,6 +207,21 @@ impl Root {
             let snapshot = reader.snapshot().map_err(|e| index_error(&e))?;
             super::wire::find::enclosing_name(snapshot.connection(), path, line)
         })
+    }
+
+    /// Whether each path is excluded by Atlas's private-file policy or ignore rules.
+    pub(crate) fn excludes_paths<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Vec<bool> {
+        let source = self.shared.source();
+        let mut ignores = Ignores::default();
+        paths
+            .into_iter()
+            .map(|path| {
+                file_denied(path)
+                    || source
+                        .as_deref()
+                        .is_none_or(|source| ignores.ignored(source, path))
+            })
+            .collect()
     }
 
     /// The files edited since `since` (Unix milliseconds), latest first, each

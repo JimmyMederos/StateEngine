@@ -1,6 +1,6 @@
 //! Call traces on the wire: the engine's functions and calls with their
 //! evidence, cut to the byte budget from the far end inwards and counted.
-use super::{answer, checked, nav, size, unknown};
+use super::{answer, building, checked, nav, size, unknown};
 use crate::service::{
     error::index_error,
     read::STARTING,
@@ -91,14 +91,16 @@ pub(crate) fn trace(
     };
     let mut index = index.clone();
     let pending = !dirty.paths.is_empty() || dirty.overflowed;
+    let index_ready = !pending && !building(&index) && index.negative_complete();
     if let Some(read) = &mut found.told.own_read {
-        *read &= !pending && index.coverage.reasons.is_empty();
+        *read &= index_ready;
     }
     let limited = note(&mut index, &found, pending);
     let most = usize::from(query.budget.max_results);
     let mut value = fit(&index, &found.told, most, query.budget.max_bytes as usize);
     let mut ends = value.from.iter().chain(&value.to);
     value.complete = !limited
+        && index_ready
         && value.omitted_calls == 0
         && value.unclear_uses == 0
         && ends.all(|end| end.omitted == 0)
@@ -118,13 +120,13 @@ fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) -> bool 
     let mut limited = said.open > 0;
     for (met, reason) in [
         (
-            found.deadline_reached || said.cut,
+            found.deadline_reached || (said.cut && !said.names_cut),
             CoverageReason::TimeLimit,
         ),
         (reads.unreadable > 0, CoverageReason::ReadFailure),
         (reads.partly > 0, CoverageReason::SourceBytesLimit),
         (
-            found.capped || reads.unread > 0,
+            found.capped || reads.unread > 0 || said.names_cut,
             CoverageReason::ResultLimit,
         ),
         (pending || reads.moved > 0, CoverageReason::StaleSnapshot),

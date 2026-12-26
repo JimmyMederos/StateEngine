@@ -18,12 +18,12 @@ const LIVE: &str = "[the index is still being built: these lines are from a live
 const BUILDING: &str =
     "[the index is still being built: callers and tests may be missing; ask again shortly]\n";
 
-pub(super) fn text(
+pub(super) fn text_checked(
     output: &AtlasAskOutput,
     max_bytes: usize,
     explain: bool,
     surface: Surface,
-) -> AtlasResult<String> {
+) -> AtlasResult<(String, bool)> {
     let several = output.answers.len() > 1;
     let mut headings = Vec::new();
     let mut bodies = Vec::new();
@@ -48,11 +48,14 @@ pub(super) fn text(
     let taken: usize = headings.iter().map(String::len).sum();
     let room = fair(&bodies, max_bytes.saturating_sub(taken));
     let mut text = String::new();
+    let mut truncated = false;
     for (heading, body) in headings.iter().zip(&bodies) {
         text.push_str(heading);
-        text.push_str(&cut(body, room, several));
+        let (piece, was_cut) = cut_checked(body, room, several);
+        truncated |= was_cut;
+        text.push_str(&piece);
     }
-    Ok(text)
+    Ok((text, truncated))
 }
 
 /// How the question was read, naming it when there are several.
@@ -214,9 +217,14 @@ fn fair(bodies: &[String], room: usize) -> usize {
 }
 
 /// The whole lines of `body` that fit `room`, saying so when some are left out.
+#[cfg(test)]
 fn cut(body: &str, room: usize, several: bool) -> String {
+    cut_checked(body, room, several).0
+}
+
+fn cut_checked(body: &str, room: usize, several: bool) -> (String, bool) {
     if body.len() <= room {
-        return body.to_owned();
+        return (body.to_owned(), false);
     }
     let note = if several {
         "[cut: the questions share one byte budget; ask this one alone for the rest]\n"
@@ -233,7 +241,7 @@ fn cut(body: &str, room: usize, several: bool) -> String {
     if kept.len() + note.len() <= room {
         kept.push_str(note);
     }
-    kept
+    (kept, true)
 }
 
 #[cfg(test)]
@@ -254,9 +262,11 @@ mod tests {
             "# definition\n```\n{}```\nrest\n",
             "let a = 1;\n".repeat(40)
         );
-        let kept = cut(&body, 200, true);
+        let (kept, truncated) = cut_checked(&body, 200, true);
+        assert!(truncated);
         assert!(kept.len() <= 200, "{kept}");
         assert!(kept.contains("let a = 1;\n```\n[cut: "), "{kept}");
+        assert_eq!(cut_checked("short\n", 200, true), ("short\n".into(), false));
         assert_eq!(cut("short\n", 200, true), "short\n");
     }
 

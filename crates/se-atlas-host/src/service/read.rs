@@ -118,11 +118,13 @@ impl Root {
         query: &FindQuery,
         records: &dyn RecordCheck,
     ) -> Result<Answer<Read<SearchResults>>> {
+        self.shared.maybe_refresh_tracked();
         let (index, dirty) = self.shared.snapshot()?;
         find::find(&self.shared, &index, &dirty, query, records)
     }
 
     pub fn refs(&self, query: &RefsQuery) -> Result<Answer<Read<Page<ReferenceHit>>>> {
+        self.shared.maybe_refresh_tracked();
         let (index, dirty) = self.shared.snapshot()?;
         nav::refs(&self.shared, &index, &dirty, query)
     }
@@ -138,6 +140,7 @@ impl Root {
     /// The walk behind [`Self::impact`], which is most of its work and checks
     /// no record, so several may run at once.
     pub(crate) fn walk_impact(&self, query: &ImpactQuery) -> Result<nav::ImpactWalk> {
+        self.shared.maybe_refresh_tracked();
         nav::walk_impact(&self.shared, query)
     }
 
@@ -153,6 +156,7 @@ impl Root {
 
     /// Who calls a function, what it calls, or how one reaches another.
     pub fn trace(&self, query: &TraceQuery) -> Result<Answer<Read<Trace>>> {
+        self.shared.maybe_refresh_tracked();
         let (index, dirty) = self.shared.snapshot()?;
         trace::trace(&self.shared, &index, &dirty, query)
     }
@@ -162,6 +166,7 @@ impl Root {
         query: &OutlineQuery,
         records: &dyn RecordCheck,
     ) -> Result<Answer<Read<Outline>>> {
+        self.shared.maybe_refresh_tracked();
         let (index, dirty) = self.shared.snapshot()?;
         outline::outline(&self.shared, &index, &dirty, query, records)
     }
@@ -265,6 +270,7 @@ impl Root {
         &self,
         deadline: std::time::Instant,
     ) -> Result<Option<se_types::code::RepoCoverage>> {
+        self.shared.maybe_refresh_tracked();
         let Some(source) = self.shared.source() else {
             return Ok(None);
         };

@@ -33,6 +33,13 @@ pub(super) struct Scope {
     pub symbols: Vec<InspectCandidate>,
     pub names: names::Names,
     pub tests: Vec<RelativePath>,
+    pub incomplete: bool,
+}
+
+/// Live texts read for diff settlement, plus whether any file was skipped.
+pub(super) struct LiveTexts {
+    pub texts: Vec<Option<Vec<u8>>>,
+    pub incomplete: bool,
 }
 
 /// Scope every listed path; those past the read cap stay unread.
@@ -46,13 +53,14 @@ pub(super) fn scope(
         return Ok(scope);
     }
     let read = live(engine, changed, &listed, Instant::now() + SETTLE)?;
-    let texts = compared(changed, &listed, &read);
+    scope.incomplete = read.incomplete;
+    let texts = compared(changed, &listed, &read.texts);
     let outlines = Outlines::read(&texts);
     let deadline = Instant::now() + names::NAME_WORK;
     scope.names = names::names(engine, &texts, &outlines, deadline)?;
     for (at, path) in listed.iter().enumerate() {
         let hunks = changed.hunks.get(path.as_str());
-        let current = read.get(at).and_then(Option::as_deref);
+        let current = read.texts.get(at).and_then(Option::as_deref);
         let targets = match (hunks, current) {
             (Some(hunks), Some(current)) => narrowed(path, hunks, current, &outlines, &mut scope)?,
             _ => None,
@@ -79,15 +87,18 @@ pub(super) fn live(
     changed: &ChangedPaths,
     listed: &[RelativePath],
     deadline: Instant,
-) -> AtlasResult<Vec<Option<Vec<u8>>>> {
+) -> AtlasResult<LiveTexts> {
     engine.settle(deadline)?;
     let paths = listed.iter().take(IMPACT_DIFF_PATHS);
     let paths: Vec<&str> = paths.map(RelativePath::as_str).collect();
-    let mut read = engine.shared.settled_texts(&paths, deadline)?;
-    for (text, path) in read.iter_mut().zip(&paths) {
+    let mut settled = engine.shared.settled_texts(&paths, deadline)?;
+    for (text, path) in settled.texts.iter_mut().zip(&paths) {
         text.take_if(|_| changed.deleted.contains_key(*path));
     }
-    Ok(read)
+    Ok(LiveTexts {
+        texts: settled.texts,
+        incomplete: settled.incomplete,
+    })
 }
 
 /// Each listed file's text before and after, where both are known.

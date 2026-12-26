@@ -226,9 +226,17 @@ fn folds_case(shared: &Path) -> bool {
     let settings = NativeSourceRoot::open(shared).ok();
     let settings = settings.and_then(|root| read_text(&root, "config", MAX_FILE));
     let (mut core, mut folds) = (false, false);
-    for line in settings.unwrap_or_default().lines().map(str::trim) {
+    for raw in settings.unwrap_or_default().lines() {
+        // Strip unquoted `#` or `;` comments before parsing section/key/value.
+        let line = raw.split(['#', ';']).next().unwrap_or(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
         if let Some(section) = line.strip_prefix('[') {
-            core = section.trim_end_matches(']').eq_ignore_ascii_case("core");
+            core = section
+                .trim_end_matches(']')
+                .trim()
+                .eq_ignore_ascii_case("core");
             continue;
         }
         // A setting without a value is on.

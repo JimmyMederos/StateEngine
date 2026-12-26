@@ -340,7 +340,11 @@ fn assert_leaf_link_replacement(
     assert!(postings(&reader, "stalefootoken")?.is_empty());
     assert!(postings(&reader, outside_token)?.is_empty());
     let after = walk::discover(root, &WalkOptions::default())?;
-    assert!(after.complete && !after.files.iter().any(|p| p == "src/foo.rs"));
+    assert!(
+        !after.complete
+            && after.unreadable_ignore_files >= 1
+            && !after.files.iter().any(|p| p == "src/foo.rs")
+    );
     Ok(state)
 }
 
@@ -360,7 +364,7 @@ fn windows_junction_escape_and_leaf_replacement_custody() -> TestResult {
     let root = IndexSourceRoot::open(repo.path())?;
     let discovery = walk::discover(&root, &WalkOptions::default())?;
     assert!(
-        discovery.complete && discovery.links.len() >= 2 && discovery.unreadable_ignore_files >= 1
+        !discovery.complete && discovery.links.len() >= 2 && discovery.unreadable_ignore_files >= 1
     );
     assert!(!discovery.files.iter().any(|p| p.starts_with("escaped_dir")));
     for path in ["escaped_dir/leaked.rs", "escaped_dir", "sub/.gitignore"] {
@@ -401,16 +405,21 @@ fn unix_symlink_escape_and_leaf_replacement_custody() -> TestResult {
     let mut repo = TempDir::new("repo-unix")?;
     repo.write("src/safe.rs", "pub fn safeinsidetoken() {}\n")?;
     repo.write("src/foo.rs", "pub fn stalefootoken() {}\n")?;
+    repo.write("sub/untracked.rs", "pub fn underunreadableignore() {}\n")?;
     symlink(outside.path(), repo.join("escaped_dir"))?;
     symlink(outside.join("leaked.rs"), repo.join("escaped_file.rs"))?;
-    symlink(outside.join("ignore_all"), repo.join(".gitignore"))?;
+    symlink(outside.join("ignore_all"), repo.join("sub/.gitignore"))?;
 
     let root = IndexSourceRoot::open(repo.path())?;
     let discovery = walk::discover(&root, &WalkOptions::default())?;
     assert!(
-        discovery.complete && discovery.links.len() >= 2 && discovery.unreadable_ignore_files >= 1
+        !discovery.complete && discovery.links.len() >= 2 && discovery.unreadable_ignore_files >= 1
     );
     assert!(discovery.files.iter().any(|p| p == "src/safe.rs"));
+    assert!(
+        !discovery.files.iter().any(|p| p == "sub/untracked.rs"),
+        "symlinked .gitignore must fail closed and skip untracked files in its subtree"
+    );
     assert!(!discovery.files.iter().any(|p| p.starts_with("escaped_")));
     for escaped in ["escaped_dir/leaked.rs", "escaped_file.rs"] {
         assert!(matches!(

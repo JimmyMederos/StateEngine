@@ -3,7 +3,7 @@
 use crate::service::{
     authorship::Witnesses,
     dirty::{Change, DirtyPath, DirtySet},
-    error::{index_error, poisoned, sqlite},
+    error::{index_error, poisoned},
     settle::Progress,
 };
 use se_atlas::index::{
@@ -18,7 +18,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender, SyncSender},
     },
     thread::JoinHandle,
@@ -92,11 +92,15 @@ pub(crate) struct Shared {
     pub progress: Mutex<Progress>,
     pub stopping: AtomicBool,
     prepared: AtomicBool,
+    pub(crate) cold_indexed: Arc<AtomicU64>,
+    last_tracked_check: Mutex<Option<Instant>>,
     readers: Mutex<ReaderPool>,
     sender: Sender<Msg>,
 }
 
 const IDLE_READERS: usize = 2;
+/// Minimum interval between demand-triggered tracked/external-ignore checks.
+const TRACKED_REFRESH_MIN: Duration = Duration::from_millis(250);
 
 impl Shared {
     /// Build the shared state and return its writer channel; [`Root::start`]
@@ -111,10 +115,30 @@ impl Shared {
             progress: Mutex::new(Progress::default()),
             stopping: AtomicBool::new(false),
             prepared: AtomicBool::new(false),
+            cold_indexed: Arc::new(AtomicU64::new(0)),
+            last_tracked_check: Mutex::new(None),
             readers: Mutex::new(ReaderPool::default()),
             sender,
         });
         (shared, receiver)
+    }
+
+    /// Wake the writer on query demand to check external ignore files and Git
+    /// tracked-file changes without polling on an idle timer.
+    pub(crate) fn maybe_refresh_tracked(&self) {
+        if self.stopping() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .last_tracked_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none_or(|last| now.saturating_duration_since(last) >= TRACKED_REFRESH_MIN) {
+            *guard = Some(now);
+            drop(guard);
+            self.send(Msg::Tracked);
+        }
     }
 
     pub fn db(&self) -> PathBuf {
@@ -151,28 +175,27 @@ impl Shared {
 
     /// The summary and the dirty paths it was computed from, taken under one
     /// lock, so an answer never says `Current` while its overlay drops rows.
+    /// Purely in-memory: never runs SQLite or collapses reader errors to zero.
     pub fn snapshot(&self) -> Result<(IndexSummary, Dirty)> {
-        let (mut summary, dirty) = self.published()?;
-        if matches!(summary.state, IndexState::ColdIndexing { .. }) {
-            // Counts are published when a build ends; until then the store
-            // itself knows how many files it holds. A store still being
-            // created holds none.
-            summary.coverage.indexed_files = self.with_reader(committed_files).unwrap_or(0);
-        }
-        Ok((summary, dirty))
+        self.published()
     }
 
     fn published(&self) -> Result<(IndexSummary, Dirty)> {
         // Lock order everywhere: progress, then dirty.
         let progress = self.progress()?;
         let dirty = self.dirty()?;
+        let state = progress.state(&dirty);
+        let mut coverage = progress.coverage(&dirty);
+        if matches!(state, IndexState::ColdIndexing { .. }) {
+            coverage.indexed_files = self.cold_indexed.load(Ordering::Acquire);
+        }
         let summary = IndexSummary {
             project: self.spec.project.clone(),
             root: self.spec.root.clone(),
             epoch: progress.epoch.clone(),
             generation: progress.generation.map(se_types::code::Generation),
-            state: progress.state(&dirty),
-            coverage: progress.coverage(&dirty),
+            state,
+            coverage,
             memory: None,
             worktree: self.spec.worktree.clone(),
         };
@@ -274,17 +297,6 @@ impl Shared {
     fn source_slot(&self) -> MutexGuard<'_, Option<Arc<IndexSourceRoot>>> {
         self.source.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-fn committed_files(reader: &mut Reader) -> Result<u64> {
-    let mut count = reader
-        .connection()
-        .prepare_cached("SELECT count(*) FROM files")
-        .map_err(|e| sqlite(&e))?;
-    let files: i64 = count
-        .query_row([], |row| row.get(0))
-        .map_err(|e| sqlite(&e))?;
-    Ok(u64::try_from(files).unwrap_or(0))
 }
 
 /// A started root. Dropping it does not stop the writer; call [`Root::stop`].

@@ -39,10 +39,17 @@ pub fn open_work(
     let now = now_unix_ms();
     let recent = i64::try_from(RECENT.as_millis()).unwrap_or(i64::MAX);
     let since = now.saturating_sub(recent);
+    let excluded = engine.excludes_paths(changed.paths.iter().map(String::as_str));
+    let visible: Vec<&str> = changed
+        .paths
+        .iter()
+        .zip(excluded)
+        .filter_map(|(path, skip)| (!skip).then_some(path.as_str()))
+        .collect();
     // The latest edited first; those the index saw no edit of come last.
     let ranked = |edits: &[LatestEdit]| {
         let order: HashMap<&str, usize> = (0..).zip(edits).map(|(at, e)| (&*e.path, at)).collect();
-        let mut paths: Vec<&str> = changed.paths.iter().map(String::as_str).collect();
+        let mut paths: Vec<&str> = visible.clone();
         paths.sort_by_key(|path| order.get(path).copied().unwrap_or(usize::MAX));
         paths
     };
@@ -52,7 +59,8 @@ pub fn open_work(
         .take(IMPACT_DIFF_PATHS)
         .collect();
     let settled = deadline.min(Instant::now() + SETTLE);
-    let read = touched::live(engine, &changed, &listed, settled)?;
+    let live_read = touched::live(engine, &changed, &listed, settled)?;
+    let live_incomplete = live_read.incomplete;
     // Asked again: the edits just waited for are the latest.
     let edits = engine.latest_edits(since, READ)?;
     let paths = ranked(&edits);
@@ -76,7 +84,7 @@ pub fn open_work(
         .take(LISTED)
         .map(|edit| file(&edit.path, Some(edit)))
         .collect();
-    let texts = touched::compared(&changed, &listed, &read);
+    let texts = touched::compared(&changed, &listed, &live_read.texts);
     let outlines = Outlines::read(&texts);
     let names = names::names(engine, &texts, &outlines, deadline)?;
     let left = names.found.iter().flat_map(|name| {
@@ -99,6 +107,7 @@ pub fn open_work(
     let unread = |path: &str| is_module_source(path) && !read.contains(path);
     let compared = !listed.iter().any(|path| unread(path.as_str())) && outlines.cover(&texts);
     let known = !changed.more
+        && !live_incomplete
         && compared
         && edits.len() < READ
         && listed.len() == paths.len()

@@ -1,5 +1,7 @@
 //! Applying dirty paths, reconciling lost changes, and scheduling recovery.
-use super::{DEBOUNCE, Engine, FailedOp, IDLE_TICK, UNWATCHED_RECONCILE, set_phase, settle_phase};
+use super::{
+    DEBOUNCE, Engine, FailedOp, RETRY_FAILED, UNWATCHED_RECONCILE, set_phase, settle_phase,
+};
 use crate::service::{
     authorship,
     dirty::{Change, DirtyPath},
@@ -62,23 +64,49 @@ impl Engine<'_> {
     }
 
     pub(super) fn wait_duration(&self, pending: bool) -> Option<Duration> {
-        let wait = match self.reconcile_failure.as_ref().map(|failure| failure.next) {
-            Some(Some((at, _))) => Some(at.saturating_duration_since(Instant::now())),
-            // Without a watch no dirty work can arrive: retry on the unwatched cadence.
-            Some(None) if self.needs_watch() => {
-                Some(UNWATCHED_RECONCILE.saturating_sub(self.last_reconcile.elapsed()))
-            }
-            Some(None) => None,
-            None if pending => Some(DEBOUNCE),
-            None => Some(IDLE_TICK),
+        let now = Instant::now();
+        let mut wait: Option<Duration> = None;
+        let mut arm = |next: Duration| {
+            wait = Some(wait.map_or(next, |current| current.min(next)));
         };
-        // History waits out a failed reconcile, which idles until its own retry.
-        let history = self.history.is_due() && self.reconcile_failure.is_none();
-        if self.head_waiting.is_some() || history {
-            Some(wait.map_or(DEBOUNCE, |wait| wait.min(DEBOUNCE)))
+        if let Some(failure) = &self.reconcile_failure {
+            match failure.next {
+                Some((at, _)) => arm(at.saturating_duration_since(now)),
+                // Without a watch no dirty work can arrive: retry on the unwatched cadence.
+                None if self.needs_watch() => {
+                    arm(UNWATCHED_RECONCILE.saturating_sub(self.last_reconcile.elapsed()));
+                }
+                None => {}
+            }
         } else {
-            wait
+            if pending {
+                arm(DEBOUNCE);
+            } else if let Ok(dirty) = self.shared.dirty()
+                && let Some(rest) = self.pace.next_wake(&dirty)
+            {
+                arm(rest);
+            }
+            if self.needs_watch() {
+                arm(UNWATCHED_RECONCILE.saturating_sub(self.last_reconcile.elapsed()));
+            }
+            if !self.failed.is_empty() || self.unnamed_failed > 0 {
+                arm(RETRY_FAILED.saturating_sub(self.last_retry.elapsed()));
+            }
+            if let Some((at, _)) = self.relink_retry {
+                arm(at.saturating_duration_since(now));
+            }
+            if self.compact_pending {
+                let policy = se_atlas::index::store::CompactPolicy::default();
+                arm(policy.idle_after.saturating_sub(self.last_write.elapsed()));
+            }
+            if self.history.is_due() {
+                arm(DEBOUNCE);
+            }
         }
+        if self.head_waiting.is_some() {
+            arm(DEBOUNCE);
+        }
+        wait
     }
 
     /// Try unreadable files again, so a transient lock (an antivirus scan,
@@ -601,11 +629,35 @@ mod tests {
         });
         let texts = texts.map_err(|_| "the question panicked")??;
         assert!(Instant::now() < far);
-        let known: Vec<&str> = (paths.iter().zip(&texts))
+        let known: Vec<&str> = (paths.iter().zip(&texts.texts))
             .filter_map(|(path, text)| text.as_ref().map(|_| *path))
             .collect();
         assert_eq!(known, [".atlasignore", "new.rs", "same.rs"]);
         assert_eq!(file_count(&engine.store, "old.rs")?, 0);
+
+        // Aggregate byte cap drops over-budget files and sets `incomplete = true`.
+        let capped = shared.settled_texts_capped(&["new.rs", "same.rs"], far, 1)?;
+        assert!(capped.incomplete);
+        assert!(capped.texts.iter().all(Option::is_none));
+
+        // Once compaction is not pending and watch is armed (or simulated armed),
+        // wait_duration(false) returns None (zero 2-second idle polling).
+        engine.compact_pending = false;
+        engine.reconcile_failure = None;
+        engine.head_waiting = None;
+        engine.relink_retry = None;
+        engine.failed.clear();
+        engine.unnamed_failed = 0;
+        if let Ok(mut progress) = shared.progress() {
+            progress.watch = crate::service::settle::Watch::Armed { directories: 1 };
+        }
+        if !engine.history.is_due() {
+            assert_eq!(
+                engine.wait_duration(false),
+                None,
+                "idle engine with armed watch must sleep indefinitely instead of 2s polling"
+            );
+        }
         Ok(())
     }
 }

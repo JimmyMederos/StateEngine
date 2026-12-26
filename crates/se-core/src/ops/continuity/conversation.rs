@@ -8,8 +8,8 @@ use std::num::NonZeroU64;
 
 /// Turns read to find them. The last request may be a day of work back.
 const READ: u16 = 200;
-/// How a provider, or StateEngine itself, starts a user turn no person wrote.
-const AUTOMATED: [&str; 14] = [
+/// Structured prefixes of user turns written by a provider or StateEngine rather than a person.
+const AUTOMATED_PREFIXES: [&str; 13] = [
     "<task-notification>",
     "<system-reminder>",
     "<local-command-",
@@ -23,8 +23,10 @@ const AUTOMATED: [&str; 14] = [
     "[StateEngine automated ",
     "[SYSTEM NOTIFICATION",
     "[Request interrupted by user",
-    "Tool loaded.",
 ];
+
+/// Exact standalone automated provider notices (never matched as an open-ended prefix of human prose).
+const AUTOMATED_EXACT: [&str; 1] = ["Tool loaded."];
 
 /// Slash commands that set up the provider, whatever is written after them.
 const SETTINGS: [&str; 6] = [
@@ -53,10 +55,17 @@ pub(super) fn turns<R: Snapshot>(
     // A slow disk may miss the time for so many; the newest alone will do.
     let page = read(limit.max(READ)).or_else(|_| read(limit))?;
     let limit = usize::from(limit);
-    if page.items().len() <= limit {
+    let has_notice = page
+        .items()
+        .iter()
+        .any(|turn| said(turn).is_some_and(|(role, text)| role == Role::User && automated(text)));
+    if page.items().len() <= limit && !has_notice {
         return Ok(page);
     }
     let kept = chosen(page.items(), limit);
+    if kept.len() == page.items().len() {
+        return Ok(page);
+    }
     let mut fields =
         page.window().fields().cloned().ok_or_else(|| {
             crate::scope::unreadable("recent turns", "source accounting is missing")
@@ -97,13 +106,15 @@ fn chosen(turns: &[StoredEvent], limit: usize) -> Vec<usize> {
     {
         kept[limit - 1] = last;
     }
-    // Notices fill what is left, so a session of nothing else still shows some.
-    let room = limit - kept.len();
-    kept.extend(newest().filter(notice).take(room));
+    // If a session holds nothing but automated notices, keep at most the
+    // single newest notice instead of filling the whole window with noise.
+    if kept.is_empty() && limit > 0 {
+        kept.extend(newest().filter(notice).take(1));
+    }
     kept
 }
 
-/// What a turn holds; `None` when its text was erased.
+/// What a turn holds; `None` when its text was erased or the event is not a turn.
 fn said(turn: &StoredEvent) -> Option<(Role, &str)> {
     match &turn.body {
         EventBody::SessionTurn {
@@ -111,7 +122,83 @@ fn said(turn: &StoredEvent) -> Option<(Role, &str)> {
             text: StoredText::Present(text),
             ..
         } => Some((*role, text.as_str())),
-        _ => None,
+        EventBody::SessionTurn {
+            text: StoredText::Erased { .. },
+            ..
+        }
+        | EventBody::ChannelRecorded { .. }
+        | EventBody::RemoteSecurity { .. }
+        | EventBody::RemoteMessageAttributed { .. }
+        | EventBody::RemoteLaunchAttributed { .. }
+        | EventBody::RemoteDelegateAttributed { .. }
+        | EventBody::RemoteMailboxRecorded { .. }
+        | EventBody::ProjectCaptainChanged { .. }
+        | EventBody::CaptainMessageRouted { .. }
+        | EventBody::CoordinationHomeCreated { .. }
+        | EventBody::ChiefDesignated { .. }
+        | EventBody::ProjectAttached { .. }
+        | EventBody::ProjectAttachmentRevoked { .. }
+        | EventBody::ChiefDirectiveRouted { .. }
+        | EventBody::AssignmentOpened { .. }
+        | EventBody::AssignmentTransitioned { .. }
+        | EventBody::ProjectRegistered { .. }
+        | EventBody::ProjectUpdated { .. }
+        | EventBody::ProjectMoved { .. }
+        | EventBody::ProjectRemoved { .. }
+        | EventBody::PrincipalRegistered { .. }
+        | EventBody::PrincipalRenamed { .. }
+        | EventBody::PrincipalRoleUpdated { .. }
+        | EventBody::AgentRetired { .. }
+        | EventBody::AliasImported { .. }
+        | EventBody::ProfileSaved { .. }
+        | EventBody::GrantRecorded { .. }
+        | EventBody::SessionPrepared { .. }
+        | EventBody::SessionActivated { .. }
+        | EventBody::SessionEnded { .. }
+        | EventBody::SessionRevoked { .. }
+        | EventBody::CredentialIssued { .. }
+        | EventBody::CredentialActivated { .. }
+        | EventBody::CredentialRotated { .. }
+        | EventBody::CredentialRevoked { .. }
+        | EventBody::MessageSent { .. }
+        | EventBody::WorkMessageSent { .. }
+        | EventBody::MessageDelivered { .. }
+        | EventBody::MessageRead { .. }
+        | EventBody::MessageDismissed { .. }
+        | EventBody::MessageSuperseded { .. }
+        | EventBody::DecisionProposed { .. }
+        | EventBody::DecisionRatified { .. }
+        | EventBody::DecisionRejected { .. }
+        | EventBody::DecisionRetracted { .. }
+        | EventBody::DecisionSuperseded { .. }
+        | EventBody::SessionTurnPublished { .. }
+        | EventBody::CaptureSource { .. }
+        | EventBody::CaptureProgress { .. }
+        | EventBody::CaptureVerified { .. }
+        | EventBody::CaptureFailed { .. }
+        | EventBody::CaptureSuppressed { .. }
+        | EventBody::ProcessRegistered { .. }
+        | EventBody::ProcessTransition { .. }
+        | EventBody::WorkingStateSet { .. }
+        | EventBody::CursorRecorded { .. }
+        | EventBody::CursorAcknowledged { .. }
+        | EventBody::EffectRequested { .. }
+        | EventBody::EffectOffered { .. }
+        | EventBody::EffectSettled { .. }
+        | EventBody::IntegrationRecorded { .. }
+        | EventBody::RuntimeOwnerEstablished { .. }
+        | EventBody::RuntimeHandoverRecorded { .. }
+        | EventBody::BackupRecorded { .. }
+        | EventBody::ImportStarted { .. }
+        | EventBody::ImportProgress { .. }
+        | EventBody::ImportFinished { .. }
+        | EventBody::ImportUnreadable { .. }
+        | EventBody::LegacyRetained { .. }
+        | EventBody::TurnErased { .. }
+        | EventBody::MessageErased { .. }
+        | EventBody::ErasureRequested { .. }
+        | EventBody::ErasureCompleted { .. }
+        | EventBody::RecoveryRecorded { .. } => None,
     }
 }
 
@@ -121,12 +208,16 @@ pub(super) fn person(role: &str, text: &str) -> bool {
 }
 
 fn automated(text: &str) -> bool {
-    let text = text.trim_start();
+    let trimmed = text.trim();
+    if AUTOMATED_EXACT.contains(&trimmed) {
+        return true;
+    }
     // A slash command is a request when the person wrote something after it
     // that is not for the provider itself.
-    if text.starts_with("<command-") {
+    if trimmed.starts_with("<command-") {
         let after = |tag| {
-            text.split_once(tag)
+            trimmed
+                .split_once(tag)
                 .map_or("", |(_, rest)| rest.trim_start())
         };
         let own = SETTINGS
@@ -135,5 +226,98 @@ fn automated(text: &str) -> bool {
         let written = after("<command-args>");
         return own || written.is_empty() || written.starts_with("</command-args>");
     }
-    AUTOMATED.iter().any(|start| text.starts_with(start))
+    AUTOMATED_PREFIXES
+        .iter()
+        .any(|start| trimmed.starts_with(start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use se_store::{
+        Actor, CommitDurability, Door, EventHeader, LeaseIdentity, LeaseMode, RecordId,
+        RecordIdentity, Revision, Scope, SourceEvidence, StorePosition, WriterMode,
+    };
+    use se_types::{AgentId, EventId, ProjectId, SessionId, StoreId};
+    use std::num::NonZeroU64;
+
+    fn turn_event(n: u8, role: Role, text: &str) -> Result<StoredEvent> {
+        let project = ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+        let agent = AgentId::from_parts(1_700_000_000_000, [2; 10])?;
+        let session = SessionId::from_parts(1_700_000_000_000, [3; 10])?;
+        let origin = StoreId::from_parts(1_700_000_000_000, [4; 10])?;
+        let rev = Revision {
+            value: NonZeroU64::new(u64::from(n))
+                .ok_or_else(|| se_types::SeError::invalid("rev", "nonzero"))?,
+        };
+        let position = StorePosition::new_internal(origin.clone(), 1, u64::from(n))
+            .map_err(|e| crate::store_error::store_error(&e))?;
+        let writer = WriterMode::from_lease(&LeaseIdentity {
+            store: Some(origin.clone()),
+            generation: 1,
+            mode: LeaseMode::Host,
+        });
+        Ok(StoredEvent {
+            header: EventHeader {
+                event: EventId::from_parts(1_700_000_000_000 + u64::from(n), [n; 10])?,
+                scope: Scope::Project(project),
+                actor: Actor::Agent(agent.clone()),
+                session: Some(session.clone()),
+                origin,
+                door: Door::Host,
+                occurred_at_us: 1_700_000_000_000_000 + i64::from(n),
+                cause: None,
+                supersedes: None,
+            },
+            revision: rev,
+            position,
+            recorded_at_us: 1_700_000_000_000_000 + i64::from(n),
+            recorded_incarnation: 1,
+            writer,
+            durability: CommitDurability::Full,
+            body: EventBody::SessionTurn {
+                turn: RecordId::from_parts(1_700_000_000_000 + u64::from(n), [n + 10; 10])
+                    .map_err(|e| crate::store_error::store_error(&e))?,
+                agent,
+                session,
+                provider: se_store::Provider::Claude,
+                vendor_ref: format!("v-{n}"),
+                role,
+                text: StoredText::Present(text.into()),
+                evidence: SourceEvidence {
+                    path: None,
+                    incarnation: Vec::new(),
+                    offset: 0,
+                    length: 10,
+                    sha256: Some([0; 32]),
+                },
+            },
+            erased_fields: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn human_sentence_starting_with_tool_loaded_is_not_automated() {
+        assert!(automated("Tool loaded."));
+        assert!(automated("  Tool loaded.  "));
+        assert!(!automated(
+            "Tool loaded. Now finish the export and verify it."
+        ));
+        assert!(person(
+            "user",
+            "Tool loaded. Now finish the export and verify it."
+        ));
+    }
+
+    #[test]
+    fn notices_only_session_under_limit_does_not_return_all_notices() -> Result<()> {
+        let turns = vec![
+            turn_event(1, Role::User, "Tool loaded.")?,
+            turn_event(2, Role::User, "<system-reminder>ping</system-reminder>")?,
+            turn_event(3, Role::User, "[SYSTEM NOTIFICATION] idle")?,
+        ];
+        let kept = chosen(&turns, 6);
+        assert_eq!(kept, vec![2]);
+        Ok(())
+    }
 }

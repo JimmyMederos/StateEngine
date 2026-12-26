@@ -192,7 +192,10 @@ impl<'a, 's> Search<'a, 's> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for (path, fresh) in self.request.changed.iter().zip(1i64..) {
-            if self.scope.may_admit(path) && seen.insert(path) {
+            if !crate::index::policy::file_denied(path)
+                && self.scope.may_admit(path)
+                && seen.insert(path)
+            {
                 let known = read::id_of(self.snapshot.connection(), path)?;
                 out.push(ScanFile {
                     // Below any id a tree walk gives.

@@ -386,13 +386,21 @@ fn elements(source: &Source<'_>, found: &mut Vec<Found>) {
         if found.len() >= MAX_SYMBOLS {
             break;
         }
-        let stop = crate::index::extract::char_prefix(&source.masked[at..], MAX_TAG).len() + at;
-        let raw = source.raw_slice(at, stop);
-        let name_len = raw[1..]
+        let Some(tail) = source.raw.get(at..) else {
+            continue;
+        };
+        let raw = crate::index::extract::char_prefix(tail, MAX_TAG);
+        let Some(after_lt) = raw.strip_prefix('<') else {
+            continue;
+        };
+        let name_len = after_lt
             .find(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | ':' | '_' | '.')))
-            .unwrap_or(raw.len() - 1);
-        let tag = &raw[1..=name_len];
-        let Some(close) = raw.find('>').filter(|_| !tag.is_empty()) else {
+            .unwrap_or(after_lt.len());
+        let tag = &after_lt[..name_len];
+        let Some(close) = raw
+            .find('>')
+            .filter(|&close| !tag.is_empty() && close > name_len)
+        else {
             continue;
         };
         let level = tag
@@ -699,5 +707,27 @@ fn named_calls(source: &Source<'_>, found: &mut Vec<Found>) {
                 found.push(Found::new(name, SymbolKind::Target, line.body, to, end));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markup_multibyte_char_crossing_max_tag_boundary_does_not_panic() {
+        // Place a 2-byte UTF-8 character ('\u{00e9}') across byte offset MAX_TAG (2048)
+        // inside a comment so source.masked has ASCII spaces at byte 2048 while
+        // source.raw has a mid-character boundary there.
+        let mut html = String::from(r#"<div id="hero"><!-- "#);
+        let pad = MAX_TAG - html.len() - 1;
+        html.push_str(&"a".repeat(pad));
+        html.push('é');
+        html.push_str(" --><h1>Title</h1></div>");
+        assert!(!html.is_char_boundary(MAX_TAG));
+
+        let extracted = crate::index::extract::extract("page.html", html.as_bytes(), false);
+        assert!(extracted.symbols.iter().any(|s| s.name == "hero"));
+        assert!(extracted.symbols.iter().any(|s| s.name == "Title"));
     }
 }

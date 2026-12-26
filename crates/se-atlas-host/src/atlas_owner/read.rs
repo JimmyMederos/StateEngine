@@ -1,7 +1,7 @@
 //! The owner's read port: summaries and engines for admitted queries. No
 //! query starts a build; registering a worktree only starts its writer.
 use super::*;
-use crate::atlas_runtime::read_port::{AtlasReadPort, Place};
+use crate::atlas_runtime::read_port::{AtlasReadPort, KnownPlace, Place};
 use se_repository::managed_worktree::ManagedWorktree;
 use se_types::code::{Coverage, IndexState, IndexSummary};
 
@@ -40,6 +40,10 @@ impl AtlasReadPort for Service {
         worktree: &ManagedWorktree,
     ) -> Result<RootId> {
         self.register_worktree(project, agent, worktree)
+    }
+
+    fn known_place(&self, project: &ProjectId, folder: &std::path::Path) -> Result<KnownPlace> {
+        self.known_place_of(project, folder)
     }
 
     fn place(&self, project: &ProjectId, folder: &std::path::Path) -> Result<Place> {

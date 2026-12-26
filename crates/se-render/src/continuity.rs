@@ -90,7 +90,13 @@ fn work_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
     };
     let work = match (&found.work, &found.work_note) {
         (Some(work), _) => work,
-        (None, Some(note)) => return writeln!(out, "\nWhat is unfinished?\n  {note}"),
+        (None, Some(note)) => {
+            return writeln!(
+                out,
+                "\nWhat is unfinished?\n  {}",
+                se_types::terminal::line(note)
+            );
+        }
         (None, None) => return Ok(()),
     };
     writeln!(out, "\nWhat is unfinished?")?;
@@ -98,7 +104,10 @@ fn work_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "  Every change is committed.")?;
     }
     let whose = |file: &EditedFile| {
-        let by = file.by.as_ref().map(|by| format!(" by {by}"));
+        let by = file
+            .by
+            .as_ref()
+            .map(|by| format!(" by {}", se_types::terminal::line(by)));
         let ago = file.minutes_ago.map(|m| match m {
             0..60 => format!(", {m} min ago"),
             60..2880 => format!(", {} h ago", m / 60),
@@ -107,21 +116,34 @@ fn work_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
         format!("{}{}", by.unwrap_or_default(), ago.unwrap_or_default())
     };
     for file in &work.uncommitted {
-        writeln!(out, "  not committed: {}{}", file.path, whose(file))?;
+        writeln!(
+            out,
+            "  not committed: {}{}",
+            se_types::terminal::line(&file.path),
+            whose(file)
+        )?;
     }
     for left in &work.leftovers {
-        let now = left.now.as_ref().map(|now| format!(", now {now}"));
+        let now = left
+            .now
+            .as_ref()
+            .map(|now| format!(", now {}", se_types::terminal::line(now)));
         writeln!(
             out,
             "  still says {}{}: {}:{}",
-            left.name,
+            se_types::terminal::line(&left.name),
             now.unwrap_or_default(),
-            left.path,
+            se_types::terminal::line(&left.path),
             left.line
         )?;
     }
     for file in &work.also_edited {
-        writeln!(out, "  also edited: {}{}", file.path, whose(file))?;
+        writeln!(
+            out,
+            "  also edited: {}{}",
+            se_types::terminal::line(&file.path),
+            whose(file)
+        )?;
     }
     match work.more {
         Some(0) => Ok(()),
@@ -147,22 +169,29 @@ fn orientation_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result
             let areas: Vec<_> = map
                 .areas
                 .iter()
-                .map(|(area, files)| format!("{area} {files}"))
+                .map(|(area, files)| format!("{} {files}", se_types::terminal::line(area)))
                 .collect();
             if !areas.is_empty() {
                 writeln!(out, "  areas: {}", areas.join(" · "))?;
             }
             for hub in &map.hubs {
+                let decls: Vec<_> = hub
+                    .declarations
+                    .iter()
+                    .map(|d| se_types::terminal::line(d).into_owned())
+                    .collect();
                 writeln!(
                     out,
                     "  {} ({} importers): {}",
-                    hub.path,
+                    se_types::terminal::line(&hub.path),
                     hub.importers,
-                    hub.declarations.join(", ")
+                    decls.join(", ")
                 )?;
             }
         }
-        (None, Some(note)) => writeln!(out, "No Atlas map: {note}.")?,
+        (None, Some(note)) => {
+            writeln!(out, "No Atlas map: {}.", se_types::terminal::line(note))?;
+        }
         (None, None) => (),
     }
     Ok(())
@@ -382,4 +411,100 @@ fn continue_command(
         write!(out, " --preview {agent_label}")?;
     }
     writeln!(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use se_core::ops::continuity::{Budget, ContinuityPrincipal};
+    use se_types::{AgentId, Cursor, Named, Page, ProjectId, Read, Window, code::*};
+
+    #[test]
+    fn open_work_sanitizes_newlines_in_paths_and_names() -> io::Result<()> {
+        let project =
+            ProjectId::from_parts(1_700_000_000_000, [1; 10]).map_err(io::Error::other)?;
+        let agent = AgentId::from_parts(1_700_000_000_000, [2; 10]).map_err(io::Error::other)?;
+        let cursor = Cursor::new("c1").map_err(io::Error::other)?;
+        let window: Window = serde_json::from_value(serde_json::json!({
+            "limit": 1,
+            "complete": true,
+            "omitted": {"count": 0, "reason": null}
+        }))
+        .map_err(io::Error::other)?;
+        let unread = Page::new(Vec::new(), window, None).map_err(io::Error::other)?;
+        let output = ResumeOutput {
+            schema_version: 1,
+            resume_status: "ready".into(),
+            summary: String::new(),
+            assignments: Vec::new(),
+            more_assignments: false,
+            captain: None,
+            active_peers: None,
+            principal: ContinuityPrincipal {
+                project: Named {
+                    id: project,
+                    name: "demo".into(),
+                },
+                agent: Named {
+                    id: agent,
+                    name: "alice".into(),
+                },
+                session_id: None,
+                preview: true,
+            },
+            generated_at: "2026-01-01T00:00:00Z".into(),
+            since: None,
+            complete: true,
+            budget: Budget {
+                limit_bytes: 8192,
+                used_bytes: 512,
+            },
+            working_state: Read::Absent {
+                checked: "none".into(),
+            },
+            unread,
+            required_reads: Vec::new(),
+            recent_turns: Vec::new(),
+            transcript: se_core::ops::transcript::View::default(),
+            code_changes: None,
+            code_status: None,
+            orientation: Some(Orientation {
+                map: None,
+                map_note: Some("note\nFORGED_MAP_LINE".into()),
+                work: Some(OpenWork {
+                    changed: Some(1),
+                    uncommitted: vec![EditedFile {
+                        path: "src/ok.rs\n  FORGED: malicious".into(),
+                        by: Some("bob\nFORGED_BY".into()),
+                        minutes_ago: Some(2),
+                    }],
+                    leftovers: vec![LeftoverLine {
+                        name: "sym\nFORGED_SYM".into(),
+                        now: Some("new\nFORGED_NOW".into()),
+                        path: "src/a.rs\nFORGED_LEFT".into(),
+                        line: 4,
+                    }],
+                    also_edited: Vec::new(),
+                    more: Some(0),
+                }),
+                work_note: None,
+                assignments: Vec::new(),
+                more_assignments: false,
+            }),
+            omissions: Vec::new(),
+            attention: Vec::new(),
+            cursor,
+        };
+        let mut buf = Vec::new();
+        work_section(&output, &mut buf)?;
+        orientation_section(&output, &mut buf)?;
+        let rendered = String::from_utf8_lossy(&buf);
+        assert!(
+            !rendered
+                .lines()
+                .any(|line| line.trim_start().starts_with("FORGED")),
+            "newline injection forged a line:\n{rendered}"
+        );
+        Ok(())
+    }
 }

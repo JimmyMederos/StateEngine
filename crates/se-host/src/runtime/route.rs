@@ -449,6 +449,12 @@ impl AdmittedExchange {
             .collect();
         let result = match output {
             Ok(mut completed) => {
+                if !connection
+                    .connection
+                    .client_supports(crate::CAPABILITY_ATLAS_ASK)
+                {
+                    crate::ipc::downgrade_legacy_languages(&mut completed.output);
+                }
                 completed.host_phases.admission = self.admission;
                 completed.host_phases.admitted_to_encode_us =
                     Some(timings::micros(self.admitted_at.elapsed()));

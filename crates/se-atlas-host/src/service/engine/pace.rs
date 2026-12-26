@@ -64,6 +64,17 @@ impl Pace {
     pub fn due(&self, dirty: &DirtySet) -> bool {
         dirty.overflowed() || dirty.snapshot().iter().any(|path| self.may_write(path))
     }
+
+    /// Time until the earliest resting dirty path becomes eligible to write.
+    pub fn next_wake(&self, dirty: &DirtySet) -> Option<Duration> {
+        let now = Instant::now();
+        dirty
+            .snapshot()
+            .iter()
+            .filter_map(|path| self.until.get(&path.path))
+            .map(|until| until.saturating_duration_since(now))
+            .min()
+    }
 }
 
 #[cfg(test)]

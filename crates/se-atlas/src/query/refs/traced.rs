@@ -154,11 +154,18 @@ impl Refs {
         if uses.settled {
             let some = lines.left > 0 || lines.cut;
             self.said = some.then_some((lines.total as u64, lines.cut));
+            if lines.cut {
+                self.deadline_reached |= !lines.names_cut;
+            }
         } else {
             self.loose = self.loose.max(lines.left);
-            self.deadline_reached |= lines.cut;
+            self.deadline_reached |= lines.cut && !lines.names_cut;
         }
-        self.open = lines.open;
+        self.open = if lines.cut {
+            lines.open.max(1)
+        } else {
+            lines.open
+        };
     }
 
     /// Keep the lines of `groups` the request's page holds, and where the

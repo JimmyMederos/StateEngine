@@ -43,6 +43,10 @@ fn fit(mut value: Orientation, limit: usize) -> Result<Option<Orientation>> {
             }
         } else if value.assignments.pop().is_some() {
             value.more_assignments = true;
+        } else if value.map_note.take().is_some() {
+            // Keep `work_note` ahead of `map_note` under tight budgets.
+        } else if value.work_note.as_deref() == Some("left out by the packet byte budget") {
+            value.work_note = Some("omitted (budget)".into());
         } else {
             return Ok(None);
         }
@@ -54,11 +58,15 @@ pub fn attach_resume(output: &mut ResumeOutput, value: Orientation) -> Result<()
     if output.orientation.is_some() {
         return Ok(());
     }
+    let had_work = value.work.is_some() || value.work_note.is_some();
     let base = wire_bytes("se.resume/v1", output)?;
     let mut limit = (output.budget.limit_bytes as usize).saturating_sub(base);
     let mut value = Some(value);
     while let Some(candidate) = value.take() {
         let Some(fitted) = fit(candidate, limit)? else {
+            if had_work {
+                note_omitted_work(output, base)?;
+            }
             return Ok(());
         };
         output.orientation = Some(fitted.clone());
@@ -78,7 +86,57 @@ pub fn attach_resume(output: &mut ResumeOutput, value: Orientation) -> Result<()
         limit = limit.saturating_sub(bytes - output.budget.limit_bytes as usize + 1);
         value = Some(fitted);
     }
+    if had_work && output.orientation.is_none() {
+        note_omitted_work(output, base)?;
+    }
     Ok(())
+}
+
+/// Never silently drop `OpenWork` when the packet budget cannot hold even the
+/// minimal `work_note`: record an explicit omission or attention notice if it
+/// fits, and mark `complete = false`.
+fn note_omitted_work(output: &mut ResumeOutput, base: usize) -> Result<()> {
+    output.complete = false;
+    let limit = output.budget.limit_bytes as usize;
+    let omission = crate::ops::continuity::Omission {
+        section: "open_work".into(),
+        count: None,
+        unit: None,
+        reason: "byte_budget".into(),
+        tool: "stateengine_atlas".into(),
+        command: "se atlas impact --diff".into(),
+        argv: vec!["atlas".into(), "impact".into(), "--diff".into()],
+    };
+    if !output.omissions.iter().any(|o| o.section == "open_work") {
+        output.omissions.push(omission);
+        if converge_resume_budget(output, limit)? {
+            return Ok(());
+        }
+        output.omissions.pop();
+        output.budget.used_bytes = base as u64;
+    }
+    let note = "open work omitted by byte budget".to_owned();
+    if !output.attention.contains(&note) {
+        output.attention.push(note);
+        if converge_resume_budget(output, limit)? {
+            return Ok(());
+        }
+        output.attention.pop();
+        output.budget.used_bytes = base as u64;
+    }
+    let _ = converge_resume_budget(output, usize::MAX);
+    Ok(())
+}
+
+fn converge_resume_budget(output: &mut ResumeOutput, limit: usize) -> Result<bool> {
+    for _ in 0..8 {
+        let bytes = wire_bytes("se.resume/v1", output)? as u64;
+        if bytes == output.budget.used_bytes {
+            break;
+        }
+        output.budget.used_bytes = bytes;
+    }
+    Ok(wire_bytes("se.resume/v1", output)? <= limit)
 }
 
 /// Add the orientation to a JSON model input object, if it fits `byte_budget`.
@@ -197,6 +255,93 @@ mod tests {
             assert_eq!(work.more, Some(11 - shown as u64));
             assert_eq!(work.changed, Some(5));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn attach_resume_never_silently_discards_open_work_on_tight_budget() -> Result<()> {
+        let project = se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+        let agent = se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?;
+        let cursor = se_types::Cursor::new("c1")?;
+        let mut output = ResumeOutput {
+            schema_version: 1,
+            resume_status: "ready".into(),
+            summary: String::new(),
+            assignments: Vec::new(),
+            more_assignments: false,
+            captain: None,
+            active_peers: None,
+            principal: crate::ops::continuity::ContinuityPrincipal {
+                project: se_types::Named {
+                    id: project,
+                    name: "demo".into(),
+                },
+                agent: se_types::Named {
+                    id: agent,
+                    name: "alice".into(),
+                },
+                session_id: None,
+                preview: false,
+            },
+            generated_at: "2026-01-01T00:00:00Z".into(),
+            since: None,
+            complete: true,
+            budget: crate::ops::continuity::Budget {
+                limit_bytes: 1,
+                used_bytes: 0,
+            },
+            working_state: se_types::Read::Absent {
+                checked: "none".into(),
+            },
+            unread: se_types::Page::new(
+                Vec::new(),
+                serde_json::from_value(serde_json::json!({
+                    "limit": 1,
+                    "complete": true,
+                    "omitted": {"count": 0, "reason": null}
+                }))
+                .map_err(|e| crate::scope::unreadable("window", &e.to_string()))?,
+                None,
+            )?,
+            required_reads: Vec::new(),
+            recent_turns: Vec::new(),
+            transcript: crate::ops::transcript::View::default(),
+            code_changes: None,
+            code_status: None,
+            orientation: None,
+            omissions: Vec::new(),
+            attention: Vec::new(),
+            cursor,
+        };
+        let base = wire_bytes("se.resume/v1", &output)?;
+        output.budget.limit_bytes = base as u32;
+        output.budget.used_bytes = base as u64;
+        let orientation = Orientation {
+            map: None,
+            map_note: None,
+            work: Some(OpenWork {
+                changed: Some(2),
+                uncommitted: vec![EditedFile {
+                    path: "src/lib.rs".into(),
+                    by: None,
+                    minutes_ago: Some(1),
+                }],
+                leftovers: Vec::new(),
+                also_edited: Vec::new(),
+                more: Some(0),
+            }),
+            work_note: None,
+            assignments: Vec::new(),
+            more_assignments: false,
+        };
+        attach_resume(&mut output, orientation)?;
+        assert!(
+            output.orientation.is_some()
+                || !output.complete
+                || output.omissions.iter().any(|o| o.section == "open_work")
+                || !output.attention.is_empty(),
+            "OpenWork must never be silently discarded"
+        );
         Ok(())
     }
 }

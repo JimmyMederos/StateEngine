@@ -2,7 +2,7 @@
 //! name or text the index does not have is searched for in the same call.
 use super::target::{LISTED, Meant, auto, meant, relative, spellings};
 use crate::{
-    atlas_runtime::read_port::AtlasOwnerPort,
+    atlas_runtime::read_port::{AtlasOwnerPort, KnownPlace},
     service::{RecordCheck, Root},
 };
 use se_atlas::{errors::AtlasResult, query::Resolved};
@@ -37,15 +37,28 @@ pub async fn settle(
     folder: Option<&NativePath>,
     deadline: Instant,
 ) {
+    let (Scope::Project(project), Some(options)) = (scope, asked.atlas_options()) else {
+        return;
+    };
+    if !owner.is_available() || matches!(asked, AnyOp::RemoteAtlas(_)) {
+        return;
+    }
     let start = Instant::now();
     let most = deadline.saturating_duration_since(start) / 2;
-    while patience(owner, asked, scope, folder).is_some_and(|it| start.elapsed() < it.min(most)) {
+    let place = owner
+        .place_blocking(project.clone(), options.root.clone(), folder.cloned())
+        .await;
+    let root = place.ok().and_then(|(root, _)| root);
+    while patience_for_root(owner, asked, project, root.as_ref())
+        .is_some_and(|it| start.elapsed() < it.min(most))
+    {
         tokio::time::sleep(READY_POLL).await;
     }
 }
 
 /// How long an Atlas question may wait for its index as that is now; absent
 /// for one that is ready, disabled or failed, and for any other call.
+/// Purely in-memory: never performs filesystem, libgit2, or SQLite I/O.
 pub fn patience(
     owner: &AtlasOwnerPort,
     asked: &AnyOp,
@@ -59,9 +72,24 @@ pub fn patience(
     if !owner.is_available() || matches!(asked, AnyOp::RemoteAtlas(_)) {
         return None;
     }
-    let place = owner.place(project, options.root.as_ref(), folder);
-    let root = place.ok().and_then(|(root, _)| root);
-    match owner.status(project, root.as_ref()) {
+    let root = match owner.known_place(project, options.root.as_ref(), folder) {
+        Ok(KnownPlace::Saved) => None,
+        Ok(KnownPlace::Known(root)) => Some(root),
+        // Defer out of the store read phase so `settle` resolves `folder` once
+        // on the blocking pool without holding a store snapshot.
+        Ok(KnownPlace::NeedsResolve) => return Some(OPEN_WAIT),
+        Err(_) => None,
+    };
+    patience_for_root(owner, asked, project, root.as_ref())
+}
+
+fn patience_for_root(
+    owner: &AtlasOwnerPort,
+    asked: &AnyOp,
+    project: &se_types::ProjectId,
+    root: Option<&RootId>,
+) -> Option<Duration> {
+    match owner.status(project, root) {
         Ok(Read::Present { value }) if !building(&value) => None,
         Ok(Read::Present { value }) if super::readable(&value) => {
             matches!(asked, AnyOp::AtlasAsk(_)).then_some(WHOLE_WAIT)
