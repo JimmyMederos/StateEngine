@@ -7,8 +7,8 @@ mod start;
 
 pub use cancel::plan_cancel;
 pub use completion::{
-    ApprovalNoticeInput, CaptureOutcome, CompletionNoticeInput, NOTICE_PREFIX,
-    approval_notice_batch, completion_notice_batch, notice_headline,
+    ApprovalNoticeInput, CaptureOutcome, CompletionNoticeInput, InitialTaskOutcome, NOTICE_PREFIX,
+    approval_notice_batch, completion_notice_batch, initial_task_notice, notice_headline,
 };
 pub use proof::{DelegateWorktreeReport, WorktreeChanges, WorktreeFile, WorktreeOutcome};
 pub(crate) use start::{RemoteRequest, Requester, plan_worker, require_delegate_authority};

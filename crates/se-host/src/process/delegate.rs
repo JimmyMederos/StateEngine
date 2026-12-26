@@ -480,25 +480,84 @@ impl LaunchCoordinator {
         Ok(())
     }
 
-    /// For a one-shot temporary agent, trigger normal graceful stop as soon as
-    /// turn 1 finishes (the binding reports idle and no mail is in flight).
-    /// Returns `true` if the lifecycle settled and the monitor loop should exit.
-    pub(super) async fn maybe_stop_one_shot(
+    /// Only a settled first turn can report idle. An exit takes the same
+    /// path after final capture, with the same session key and no retirement.
+    pub(super) async fn notify_initial_task(
+        &self,
+        work: &mut owned::Work,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        use se_core::ops::delegate::{InitialTaskOutcome, initial_task_notice};
+        let Some(requester) = work.initial_task_requester.clone() else {
+            return Ok(());
+        };
+        let outcome = if work.retirement.session_retired {
+            InitialTaskOutcome::Exited
+        } else if work.mail.turn.is_failed() {
+            InitialTaskOutcome::Failed
+        } else {
+            InitialTaskOutcome::Idle
+        };
+        let bound = deadline.stage(Duration::from_secs(5))?;
+        let project = work.meta.project.id.clone();
+        let agent = work.meta.agent.clone();
+        let session = work.meta.session.clone();
+        let capture = work.notice_capture();
+        let recipient = requester.clone();
+        let receipt = self
+            .store
+            .commit_if_needed(
+                self.owner_project_admission(&project),
+                &bound,
+                move |kernel, cx| {
+                    if cx
+                        .read
+                        .principal_retired(recipient.clone())
+                        .map_err(|e| store_error(&e))?
+                        || cx
+                            .read
+                            .session_sent_to(&session, &agent.id, &recipient)
+                            .map_err(|e| store_error(&e))?
+                    {
+                        return Ok(None);
+                    }
+                    initial_task_notice(kernel, agent, session, recipient, outcome, capture, cx)
+                        .map(Some)
+                },
+            )
+            .await?;
+        if receipt.is_some() {
+            self.notify_mail_recipient(project, requester)?;
+        }
+        work.initial_task_requester = None;
+        Ok(())
+    }
+
+    /// At the first settled turn, stop a one-shot helper or report a
+    /// staying helper's result before offering it any follow-up mail.
+    pub(super) async fn settle_initial_turn(
         &self,
         work: &mut owned::Work,
         job: &Job,
         deadline: &Deadline,
     ) -> super::monitor::StopOutcome {
-        if !work.meta.ephemeral_one_shot
-            || !work.session.active()
+        use super::monitor::StopOutcome;
+        if !work.session.active()
             || work.retirement.session_retired
             || work.custody.key.is_some()
-            || !work.mail.turn.settled_for_one_shot()
+            || !work.mail.turn.settled()
             || work.mail.flight.is_some()
         {
-            return super::monitor::StopOutcome::NotNeeded;
+            return StopOutcome::NotNeeded;
         }
-        self.stop_and_settle(work, job, deadline).await
+        if work.meta.ephemeral_one_shot {
+            return self.stop_and_settle(work, job, deadline).await;
+        }
+        if let Err(error) = self.notify_initial_task(work, deadline).await {
+            work.cleanup.failure = Some(error.body);
+            return StopOutcome::RetrySoon;
+        }
+        StopOutcome::NotNeeded
     }
 
     /// Commit the single atomic `Door::Host` / owner batch containing both the

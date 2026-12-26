@@ -94,7 +94,8 @@ destructive `--yes` operations still require an interactive human terminal.
 
 Endpoints must contain no credentials, query or fragment; authentication stays with
 the provider's own setup. MCP agent creation uses the same keys inside
-`provider_settings`. Claude supports `reasoning_effort` (low, medium, high or max), and ACP harnesses
+`provider_settings`. Claude Code validates its own `reasoning_effort` labels, including `xhigh`.
+StateEngine accepts 1–64 UTF-8 bytes without control characters. ACP harnesses
 that advertise a `thought_level` config option (such as Antigravity, Copilot, DeepSeek, Factory Droid, Grok, Hermes, and Oh My Pi) apply
 `reasoning_effort` through ACP `session/set_config_option`; the Codex routing
 and context fields are refused for other providers.

@@ -92,7 +92,7 @@
     "crates/se-store/src/apply/process": 5,
     "crates/se-store/src/open": 5,
     "crates/se/src/grammar": 4,
-    "crates/se/src/mcp": 4,
+    "crates/se/src/mcp": 5,
     "crates/se-render/src/event": 4,
     "crates/se/src/route/uninstall": 4,
     "crates/se-config/src/config_policy": 5,

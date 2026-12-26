@@ -167,6 +167,9 @@ impl LaunchCoordinator {
         {
             return Err(error);
         }
+        if work.session.activated() {
+            self.notify_initial_task(work, deadline).await?;
+        }
         self.retire_files(work, deadline).await?;
         if work.meta.provider == se_store::Provider::Grapt {
             self.grapt_client_closed(work, &witness, deadline).await?;

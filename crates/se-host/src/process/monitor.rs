@@ -159,7 +159,7 @@ impl LaunchCoordinator {
                 }
             }
             Ok(_) => {
-                match self.maybe_stop_one_shot(&mut state, job, &deadline).await {
+                match self.settle_initial_turn(&mut state, job, &deadline).await {
                     StopOutcome::Settled => return Pass::Done,
                     StopOutcome::RetrySoon => return Pass::RetrySoon,
                     StopOutcome::NotNeeded => {}

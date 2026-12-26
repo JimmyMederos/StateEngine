@@ -1,7 +1,10 @@
 //! An Owner's greeting while an agent launch is being recorded. Until that
 //! launch's process is on record, nobody can tell whether the caller runs
 //! inside it, so the greeting waits for the record instead of being refused.
-use super::HostedRouter;
+use super::{
+    AcceptedPeer, AuthorizedConnection, AuthorizedStop, HandshakeInput, HostedConnection,
+    HostedRouter, envelope,
+};
 use crate::{PendingIpcHandshake, client::lease::Deadline, runtime::admission::ConnectionGrant};
 use se_types::{Result, SeError};
 use std::{future::Future, time::Duration};
@@ -12,6 +15,58 @@ use tokio::sync::watch;
 const REFUSAL_RESERVE: Duration = Duration::from_secs(2);
 
 impl HostedRouter {
+    pub(super) async fn accept_greeting(
+        &self,
+        pending: PendingIpcHandshake,
+        deadline: &Deadline,
+    ) -> Result<AcceptedPeer> {
+        let (pending, grant) = self.greet(pending, deadline).await?;
+        let grant = match grant {
+            Ok(grant) => grant,
+            Err(error) => {
+                pending.refuse(envelope(&error)?).await?;
+                return Err(error);
+            }
+        };
+        let claim = grant.external_claim.clone();
+        let active = grant.external_active.clone();
+        let result = async {
+            if let Err(error) = self.check_open() {
+                pending.refuse(envelope(&error)?).await?;
+                return Err(error);
+            }
+            if matches!(pending.input(), HandshakeInput::Stop(_)) {
+                return Ok(AcceptedPeer::Stop(Box::new(AuthorizedStop { pending })));
+            }
+            let connection = pending
+                .finish_with_guest(
+                    AuthorizedConnection { _private: () },
+                    self.response_bytes,
+                    grant.connection_ticket(),
+                    self.store_id.as_deref(),
+                )
+                .await?;
+            Ok(AcceptedPeer::Operation(Box::new(HostedConnection {
+                connection,
+                grant,
+            })))
+        }
+        .await;
+        if result.is_err()
+            && let Some(claim) = claim
+        {
+            crate::external::dispatch::close_bridge_and_revoke(
+                self,
+                Some(&claim.claim_id),
+                &active,
+                "external handshake failed",
+                None,
+            )
+            .await;
+        }
+        result
+    }
+
     /// Judge one greeting, again after each commit while only an unrecorded
     /// launch withholds it. Every pass is the complete ancestry check.
     pub(super) async fn greet(
@@ -21,12 +76,26 @@ impl HostedRouter {
     ) -> Result<(PendingIpcHandshake, Result<ConnectionGrant>)> {
         let commits = self.execution.mail_waits.commits.subscribe();
         let wait = deadline.remaining()?.saturating_sub(REFUSAL_RESERVE);
+        let admission = deadline.stage(
+            deadline
+                .remaining()?
+                .saturating_sub(Duration::from_millis(100)),
+        )?;
         once_recorded(commits, wait, pending, |mut pending| {
             let context = self.context.clone();
-            self.execution.blocking.run_owned(deadline, move || {
-                let grant = context.handshake(&mut pending);
-                Ok((pending, grant))
-            })
+            let pool = &self.execution.blocking;
+            let bound = &admission;
+            async move {
+                let permit = match pool.admit_owned(bound).await {
+                    Ok(permit) => permit,
+                    Err(error) => return Ok((pending, Err(error))),
+                };
+                pool.run_admitted_owned(permit, move || {
+                    let grant = context.handshake(&mut pending);
+                    Ok((pending, grant))
+                })
+                .await
+            }
         })
         .await
     }

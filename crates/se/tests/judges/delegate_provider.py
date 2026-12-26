@@ -112,6 +112,19 @@ def child(se, home, arguments, first, mode, tag):
     write_json(repo / f"child-{tag}-ready.json", {"conversation": conversation, "cwd": str(folder),
                                                   "native_root_pid": os.getppid(),
                                                   "helper_pid": os.getpid()})
+    if mode in ("silent", "reply", "exit"):
+        (repo / f"child-{tag}-task").write_text(first)
+        while not (repo / f"release-{tag}").exists():
+            time.sleep(0.05)
+        if mode == "exit":
+            sys.exit(3)
+        if mode == "reply":
+            parent = re.search(r"Requested by agent ([\w-]+)\.", first)
+            assert parent, first
+            status, reply = call_http(server, "tools/call", {"name": "stateengine_msg_send",
+                "arguments": {"to": parent.group(1), "body": "Direct response",
+                              "idempotency_key": "direct-response"}}, 3)
+            assert status == 200 and not reply["result"].get("isError"), reply
     nested = {"nest": "deepest", "nesthold": "hold", "deepest": "complete"}.get(mode)
     if nested:
         # The session activates after this provider proves its transports.
@@ -150,7 +163,7 @@ def main():
     se, home, *arguments = sys.argv[1:]
     first = sys.stdin.readline()
     assert first, "host did not deliver its initial task"
-    marker = re.search(r"DELEGATE-CHILD:(complete|holdedit|hold|nesthold|nest|deepest|fail|edit|commit):([A-Za-z0-9-]+)", first)
+    marker = re.search(r"DELEGATE-CHILD:(silent|reply|exit|complete|holdedit|hold|nesthold|nest|deepest|fail|edit|commit):([A-Za-z0-9-]+)", first)
     if marker is None:
         sys.stdin = Replay(first)
         mail_provider.main()

@@ -263,6 +263,42 @@ def run_agent(f):
           "with matching notices", flush=True)
 
 
+def run_staying(f, mode):
+    from agent_create_cli import create, launch
+
+    f.launch()
+    owner_grant(f, True)
+    ok, created = create(f, "mcp", "Staying helper", str(uuid.uuid4()))
+    assert ok, created
+    helper = created["agent"]["id"]
+    receipt = launch(f, "mcp", helper, str(uuid.uuid4()), task(mode, mode))
+    assert receipt["state"] == "running", receipt
+    child_ready(f, mode)
+    prompt = f.repo / f"child-{mode}-task"
+    until(prompt.exists, "initial task")
+    assert f"stateengine_msg_send to {f.agent}" in prompt.read_text(), prompt.read_text()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(f.rpc, "stateengine_msg_wait", {"timeout_seconds": 15})
+        (f.repo / f"release-{mode}").touch()
+        result = waiting.result()
+    assert result["structuredContent"]["status"] == "messages", result
+    message, = result["structuredContent"]["ids"]
+    read = f.rpc("stateengine_msg_read", {"msg_id": message})
+    text = read["structuredContent"]["message"]["body"]["text"]
+    if mode == "exit":
+        assert "exited before reporting back" in text and len(notices(f, helper)) == 1, text
+        return
+    if mode == "reply":
+        assert text == "Direct response", text
+    else:
+        assert "idle and still running" in text and f"DELEGATE-ANSWER-{mode}" in text, text
+    # A second input is proof that the monitor passed the idle transition.
+    f.mail("send", helper, "Follow up")
+    until(lambda: child_turns(f, mode), "follow-up mail delivered")
+    assert retirement(f, helper) is None
+    assert len(notices(f, helper)) == (0 if mode == "reply" else 1)
+
+
 def run_capture_off(f):
     child = delegated(f, "d1", "complete")
     notice = completed_with_notice(f, child["agent_id"], "d1",
@@ -284,7 +320,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--case",
-        choices=("all", "owner", "agent", "capture-off"),
+        choices=("all", "owner", "agent", "capture-off", "silent", "reply", "exit"),
         default="all",
     )
     args = parser.parse_args()
@@ -297,7 +333,11 @@ def main():
          run_capture_off),
     ]
     if args.case != "all":
-        cases = [entry for entry in cases if entry[0] == args.case]
+        if args.case in ("silent", "reply", "exit"):
+            cases = [(args.case, lambda f: append_config(f, '[delegation]\nallow = ["claude"]\n'),
+                      lambda f: run_staying(f, args.case))]
+        else:
+            cases = [entry for entry in cases if entry[0] == args.case]
     else:
         print("1..11", flush=True)
     for name, change, run in cases:

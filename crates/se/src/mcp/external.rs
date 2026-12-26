@@ -452,45 +452,72 @@ fn open_claim(
     cwd: &NativePath,
     require_approval: bool,
 ) -> Result<OpenedClaim> {
-    let files = se_host::state_files::Files::open(state_home)
-        .map_err(|e| se_core::store_error::store_error(&e))?;
-    let endpoint = se_core::scope::require_present(
-        crate::route::execute::endpoint(&files)?,
-        "external seat host",
-        "Start the local StateEngine host (`se up`) before connecting an external MCP bridge.",
-    )?;
-    let connection_nonce = se_host::client::auth::fresh_nonce()?;
-    let bootstrap = ExternalClaimBootstrap {
-        project,
-        cwd: cwd.clone(),
-        agent: agent.to_owned(),
-        connection_nonce,
-    };
-    let options = ClientOptions {
-        expected_generation: Some(endpoint.generation),
-        timeout: Duration::from_secs(30),
-        cancelled: Arc::new(AtomicBool::new(false)),
-    };
-    let mut conn = BlockingIpcClient::connect_authenticated(
-        &endpoint,
-        ClientCredential::ExternalClaim(Box::new(bootstrap)),
-        NonZeroU32::new(DEFAULT_REPLY_BYTES)
-            .ok_or_else(|| SeError::invalid("reply budget", "positive"))?,
-        &options,
-    )?;
-    let open_env = IpcEnvelope {
-        version: se_types::API_VERSION,
-        request_id: 1,
-        generation: endpoint.generation,
-        authority: None,
-        presence: None,
-        cli_selections: None,
-        request: IpcRequest::External(Box::new(ExternalRequest::ClaimOpen)),
-    };
-    let open_out = conn.exchange(open_env, &options)?;
-    let opened: ExternalClaimOpenOutput = serde_json::from_value(open_out.value)
-        .map_err(|e| se_core::scope::unreadable("external claim open", &e.to_string()))?;
+    // A pending claim belongs to its channel. ClaimOpen only reads that
+    // claim. Neither approval nor tool execution can run inside this retry.
+    let mut observed_generation = None;
+    let (endpoint, conn, opened) = super::connect::initial(|deadline| {
+        let files = se_host::state_files::Files::open(state_home)
+            .map_err(|e| se_core::store_error::store_error(&e))?;
+        let record = crate::route::execute::endpoint(&files)?;
+        if matches!(record, se_types::Read::Absent { .. })
+            && let Some(generation) = observed_generation.clone()
+        {
+            return Err(SeError::new(se_types::Detail::RuntimeHandoverInProgress(
+                se_types::details::RuntimeHandoverInProgress { generation },
+            )));
+        }
+        let endpoint = se_core::scope::require_present(
+            record,
+            "external seat host",
+            "Start the local StateEngine host (`se up`) before connecting an external MCP bridge.",
+        )?;
+        observed_generation = Some(endpoint.generation.get().to_string());
+        // Reuse the protected digest only after rechecking the pinned image.
+        // Native server and caller verification still run on every connection.
+        se_proc::native_ipc::restore_image_hint(
+            &files.0,
+            endpoint.image_sha256,
+            Some(&endpoint.epoch.owner),
+            &deadline.native_bound(),
+        )
+        .map_err(|error| {
+            se_core::scope::unreadable("protected executable cache", &error.to_string())
+        })?;
+        let connection_nonce = se_host::client::auth::fresh_nonce()?;
+        let bootstrap = ExternalClaimBootstrap {
+            project: project.clone(),
+            cwd: cwd.clone(),
+            agent: agent.to_owned(),
+            connection_nonce,
+        };
+        let mut options = ClientOptions {
+            expected_generation: Some(endpoint.generation),
+            timeout: deadline.remaining()?,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut conn = BlockingIpcClient::connect_authenticated(
+            &endpoint,
+            ClientCredential::ExternalClaim(Box::new(bootstrap)),
+            NonZeroU32::new(DEFAULT_REPLY_BYTES)
+                .ok_or_else(|| SeError::invalid("reply budget", "positive"))?,
+            &options,
+        )?;
+        let open_env = IpcEnvelope {
+            version: se_types::API_VERSION,
+            request_id: 1,
+            generation: endpoint.generation,
+            authority: None,
+            presence: None,
+            cli_selections: None,
+            request: IpcRequest::External(Box::new(ExternalRequest::ClaimOpen)),
+        };
+        options.timeout = deadline.remaining()?;
+        let open_out = conn.exchange(open_env, &options)?;
+        let opened: ExternalClaimOpenOutput = serde_json::from_value(open_out.value)
+            .map_err(|e| se_core::scope::unreadable("external claim open", &e.to_string()))?;
 
+        Ok((endpoint, conn, opened))
+    })?;
     let claim_id = opened.claim_id.clone();
     let state = Arc::new(Mutex::new(ClaimState::Pending {
         claim_id: claim_id.clone(),

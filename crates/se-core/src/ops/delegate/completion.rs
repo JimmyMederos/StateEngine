@@ -151,6 +151,61 @@ pub fn completion_notice_batch<R: Snapshot>(
     Ok((batch, notify_agent))
 }
 
+/// The first settled turn and a witnessed exit compete for one notice.
+#[derive(Clone, Copy)]
+pub enum InitialTaskOutcome {
+    Idle,
+    Failed,
+    Exited,
+}
+
+pub fn initial_task_notice<R: Snapshot>(
+    kernel: &Kernel,
+    agent: Named<AgentId>,
+    session: SessionId,
+    requester: AgentId,
+    outcome: InitialTaskOutcome,
+    capture: CaptureOutcome,
+    cx: &mut Cx<'_, R>,
+) -> Result<AtomicBatch> {
+    let status = match outcome {
+        InitialTaskOutcome::Idle => "is now idle and still running",
+        InitialTaskOutcome::Failed => "reported a failed initial turn and is still running",
+        InitialTaskOutcome::Exited => "exited before reporting back",
+    };
+    let name = se_types::terminal::text(&agent.name);
+    let mut text = format!("{NOTICE_PREFIX} Agent {name} ({}) {status}.", agent.id);
+    match capture {
+        CaptureOutcome::Disabled => text.push_str("\nCapture disabled."),
+        CaptureOutcome::Incomplete => text.push_str("\nCapture incomplete."),
+        CaptureOutcome::Verified => {
+            let turns = crate::ops::last_reply::latest_chat_turns(&session, 64, 256 * 1024, cx)?;
+            if let Some(reply) = latest_assistant_excerpt(turns.items()) {
+                text.push_str("\n\nFinal response excerpt:\n");
+                text.push_str(&reply);
+            } else {
+                text.push_str("\nNo assistant reply found in recent captured turns.");
+            }
+        }
+    }
+    process_commit::batch(
+        kernel,
+        "agent.initial-task",
+        format!("staying_initial_turn_idle-{session}").parse()?,
+        serde_json::json!({"session": session, "requester": requester}),
+        vec![EventBody::MessageSent {
+            message: kernel.facts()?.message.clone(),
+            recipient: Actor::Agent(requester),
+            kind: "done".into(),
+            body: InputText::Inline(text),
+            refs: Vec::new(),
+            reply_to: None,
+            quiet: false,
+        }],
+        cx,
+    )
+}
+
 fn latest_assistant_excerpt(newest_first: &[StoredEvent]) -> Option<String> {
     newest_first.iter().find_map(|event| match &event.body {
         EventBody::SessionTurn {

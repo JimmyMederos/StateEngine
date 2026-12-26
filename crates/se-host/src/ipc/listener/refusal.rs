@@ -1,6 +1,18 @@
 //! Preserve native peer proof until a refused client consumes its reply.
 use super::*;
 
+/// After native proof, decoding and negotiation errors contain only fixed
+/// diagnostics. Never echo the received frame or presented credentials.
+pub(super) async fn hello_error(
+    stream: &NativeStream,
+    error: &SeError,
+    deadline: &Deadline,
+) -> Result<()> {
+    let envelope =
+        se_types::ErrorEnvelope::new(error.body.clone(), &se_types::RenderCx::default())?;
+    send_refusal(stream, &auth::encode_hello_refusal(&envelope)?, deadline).await
+}
+
 pub(super) async fn send_refusal(
     stream: &NativeStream,
     frame: &wire::WireBytes,

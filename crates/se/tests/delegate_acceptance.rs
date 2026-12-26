@@ -83,3 +83,18 @@ fn unsafe_delegate_worktrees_are_refused_before_anything_exists() -> Check {
 fn a_restarted_host_settles_the_recorded_worktree() -> Check {
     run_judge("delegate_worktree.py", "restart")
 }
+
+#[test]
+fn staying_helper_reports_its_first_reply_and_accepts_follow_up() -> Check {
+    run_case("silent")
+}
+
+#[test]
+fn staying_helper_direct_reply_suppresses_the_idle_notice() -> Check {
+    run_case("reply")
+}
+
+#[test]
+fn staying_helper_exit_wakes_the_waiting_launcher() -> Check {
+    run_case("exit")
+}

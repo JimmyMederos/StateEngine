@@ -230,13 +230,10 @@ impl AcceptedIpcStream {
     pub async fn handshake(self) -> Result<PendingIpcHandshake> {
         let deadline = self.proof_deadline;
         let incoming_slot = self.incoming_slot;
-        deadline.remaining()?;
         let stream = self.stream;
         let Some(preauth_slot) = self.preauth_slot else {
             let error = capacity_error("IPC pre-authentication capacity is occupied");
-            let envelope =
-                se_types::ErrorEnvelope::new(error.body.clone(), &se_types::RenderCx::default())?;
-            send_refusal(&stream, &auth::encode_hello_refusal(&envelope)?, &deadline).await?;
+            refusal::hello_error(&stream, &error, &deadline).await?;
             return Err(error);
         };
         let permit = match bounded(&deadline, self.blocking.clone().acquire_owned()).await {
@@ -298,19 +295,8 @@ impl AcceptedIpcStream {
                 return Err(error);
             }
         };
-        send(
-            &stream,
-            &auth::encode_challenge(challenge.challenge()?)?,
-            &deadline,
-        )
-        .await?;
-        let deadline = Deadline::from_options(&crate::client::ClientOptions {
-            expected_generation: None,
-            timeout: HELLO_TIMEOUT,
-            cancelled: self.cancelled,
-        })?;
-        let bytes = receive(&stream, &deadline, wire::MAX_ENDPOINT_BYTES).await?;
-        let input = crate::client::hello::decode(bytes.as_bytes())?;
+        let (input, deadline) =
+            receive_hello(&stream, &challenge, deadline, self.cancelled).await?;
         let mut challenge = challenge;
         if matches!(input, HandshakeInput::Stop(_)) {
             challenge.stop_domain();
@@ -328,6 +314,41 @@ impl AcceptedIpcStream {
         })
     }
 }
+async fn receive_hello(
+    stream: &NativeStream,
+    challenge: &auth::OwnerChallenge,
+    deadline: Deadline,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(HandshakeInput, Deadline)> {
+    let frame = match challenge.challenge().and_then(auth::encode_challenge) {
+        Ok(frame) => frame,
+        Err(error) => {
+            send_prechallenge_refusal(stream, &error, &deadline).await;
+            return Err(error);
+        }
+    };
+    send(stream, &frame, &deadline).await?;
+    let deadline = Deadline::from_options(&crate::client::ClientOptions {
+        expected_generation: None,
+        timeout: HELLO_TIMEOUT,
+        cancelled,
+    })?;
+    let input = match receive(stream, &deadline, wire::MAX_ENDPOINT_BYTES)
+        .await
+        .and_then(|bytes| crate::client::hello::decode(bytes.as_bytes()))
+    {
+        Ok(input) => input,
+        Err(error) => {
+            // An incomplete transport has no reliable reply channel.
+            if error.code() != se_types::Code::IpcUnavailable {
+                refusal::hello_error(stream, &error, &deadline).await?;
+            }
+            return Err(error);
+        }
+    };
+    Ok((input, deadline))
+}
+
 pub use crate::client::hello::DecodedHandshake as HandshakeInput;
 /// Runtime admission owns this value until it has checked current credentials,
 /// ancestry/provenance, revocation and generation. MAC validity alone is not Owner.
@@ -467,32 +488,25 @@ impl PendingIpcHandshake {
         let HandshakeInput::Call(hello) = self.input else {
             return Err(SeError::invalid("IPC handshake", "an operation hello"));
         };
-        let connection_slot = match self.connections.try_acquire_owned() {
-            Ok(slot) => slot,
-            Err(_) => {
-                let error = capacity_error("IPC authenticated connection capacity is occupied");
-                let envelope = se_types::ErrorEnvelope::new(
-                    error.body.clone(),
-                    &se_types::RenderCx::default(),
-                )?;
-                send_refusal(
-                    &self.stream,
-                    &auth::encode_hello_refusal(&envelope)?,
-                    &self.deadline,
-                )
-                .await?;
+        let negotiated = (|| {
+            let slot = self
+                .connections
+                .try_acquire_owned()
+                .map_err(|_| capacity_error("IPC authenticated connection capacity is occupied"))?;
+            let mut ready =
+                auth::negotiate_hello_with_store(&hello, &self.record, server_cap, store_id)?;
+            ready.lease = guest;
+            let frame = auth::encode_server_hello(&ready)?;
+            Ok((slot, ready, frame))
+        })();
+        let (connection_slot, ready, frame) = match negotiated {
+            Ok(ready) => ready,
+            Err(error) => {
+                refusal::hello_error(&self.stream, &error, &self.deadline).await?;
                 return Err(error);
             }
         };
-        let mut ready =
-            auth::negotiate_hello_with_store(&hello, &self.record, server_cap, store_id)?;
-        ready.lease = guest;
-        send(
-            &self.stream,
-            &auth::encode_server_hello(&ready)?,
-            &self.deadline,
-        )
-        .await?;
+        send(&self.stream, &frame, &self.deadline).await?;
         drop((self.preauth_slot, self.incoming_slot));
         Ok(IpcConnection {
             stream: Some(self.stream),
