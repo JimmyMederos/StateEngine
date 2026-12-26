@@ -82,9 +82,16 @@ impl Ending {
 
     /// The recorded failure, repeated for each call that meets it.
     fn failure(&self) -> Option<io::Error> {
-        self.failure.get().map(|error| match error.raw_os_error() {
+        let error = self.failure.get()?;
+        let repeated = match error.raw_os_error() {
             Some(code) => io::Error::from_raw_os_error(code),
             None => io::Error::new(error.kind(), error.to_string()),
+        };
+        // Callers retry these kinds or wait for a wake, and an ended connection
+        // has neither to offer, so the system error becomes the cause instead.
+        Some(match repeated.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => io::Error::other(repeated),
+            _ => repeated,
         })
     }
 
@@ -129,13 +136,15 @@ impl AsyncRead for Bridge {
         let (room, before) = (buf.remaining(), buf.filled().len());
         ready!(Pin::new(&mut self.incoming).poll_read(cx, buf))?;
         let drained = room > 0 && buf.filled().len() == before;
-        if drained && !self.ending.closed.load(Ordering::Acquire) {
-            return Poll::Ready(Err(self.ending.failure().unwrap_or_else(|| {
-                io::Error::new(
+        if drained {
+            // A failure outranks a close that the last receive may have seen.
+            self.ending.check()?;
+            if !self.ending.closed.load(Ordering::Acquire) {
+                return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "the inbound socket worker stopped before the peer closed",
-                )
-            })));
+                )));
+            }
         }
         Poll::Ready(Ok(()))
     }

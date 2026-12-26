@@ -69,6 +69,8 @@ pub struct SocketTransfer<S, C> {
     socket: S,
     cancel: C,
     completed: OwnedHandle,
+    /// The one receive allowed after a cancellation has been used.
+    drained: bool,
 }
 enum Transfer<'a> {
     Receive(&'a mut [u8]),
@@ -80,10 +82,12 @@ impl<S: AsSocket, C: AsRef<TransferCancel>> SocketTransfer<S, C> {
             socket,
             cancel,
             completed: event()?,
+            drained: false,
         })
     }
     /// The bytes received, zero at end of stream, or `None` once cancelled.
-    /// Bytes that arrived before the cancellation are still received.
+    /// The first receive after a cancellation still takes bytes that already
+    /// arrived, up to one buffer; a peer that keeps sending cannot extend it.
     pub fn receive(&mut self, bytes: &mut [u8]) -> io::Result<Option<usize>> {
         self.transfer(Transfer::Receive(bytes))
     }
@@ -93,8 +97,9 @@ impl<S: AsSocket, C: AsRef<TransferCancel>> SocketTransfer<S, C> {
     }
     fn transfer(&mut self, transfer: Transfer<'_>) -> io::Result<Option<usize>> {
         let cancel = self.cancel.as_ref();
-        // A receive may still take what already arrived; nothing new is sent.
-        if matches!(transfer, Transfer::Send(_)) && cancel.requested()? {
+        if cancel.requested()?
+            && (matches!(transfer, Transfer::Send(_)) || std::mem::replace(&mut self.drained, true))
+        {
             return Ok(None);
         }
         // SAFETY: retained event of this value; no operation is outstanding on it.
@@ -109,36 +114,42 @@ impl<S: AsSocket, C: AsRef<TransferCancel>> SocketTransfer<S, C> {
         // Every native use below shares this one pointer; the record is not
         // named again until the operation has been drained.
         let operation = &raw mut record;
-        let started = match transfer {
-            Transfer::Receive(bytes) => {
-                let span = WSABUF {
-                    len: bytes.len().min(u32::MAX as usize) as u32,
-                    buf: bytes.as_mut_ptr(),
-                };
-                let mut flags = 0;
-                // SAFETY: borrowed socket and one writable span. The slice, the
-                // record and its event outlive the operation, because every path
-                // out of this function first drains it.
-                unsafe {
-                    WSARecv(
-                        socket,
-                        &span,
-                        1,
-                        ptr::null_mut(),
-                        &mut flags,
-                        operation,
-                        None,
-                    )
-                }
-            }
-            Transfer::Send(bytes) => {
-                let span = WSABUF {
-                    len: bytes.len().min(u32::MAX as usize) as u32,
-                    buf: bytes.as_ptr().cast_mut(),
-                };
-                // SAFETY: as for the receive; a send only reads through the span,
-                // whose pointer is mutable solely because WSABUF is shared.
-                unsafe { WSASend(socket, &span, 1, ptr::null_mut(), 0, operation, None) }
+        let (receiving, buf, length) = match transfer {
+            Transfer::Receive(bytes) => (true, bytes.as_mut_ptr(), bytes.len()),
+            // A send only reads the span; its pointer is mutable solely because
+            // both directions share WSABUF.
+            Transfer::Send(bytes) => (false, bytes.as_ptr().cast_mut(), bytes.len()),
+        };
+        let span = WSABUF {
+            len: length.min(u32::MAX as usize) as u32,
+            buf,
+        };
+        let mut flags = 0;
+        // SAFETY: borrowed socket and one span over the caller's live slice,
+        // which is writable for a receive. The slice, span, flags, record and
+        // event outlive the operation, because every path out of this function
+        // first drains it.
+        let started = unsafe {
+            if receiving {
+                WSARecv(
+                    socket,
+                    &raw const span,
+                    1,
+                    ptr::null_mut(),
+                    &raw mut flags,
+                    operation,
+                    None,
+                )
+            } else {
+                WSASend(
+                    socket,
+                    &raw const span,
+                    1,
+                    ptr::null_mut(),
+                    0,
+                    operation,
+                    None,
+                )
             }
         };
         if started != SOCKET_ERROR {

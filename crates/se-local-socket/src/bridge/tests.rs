@@ -91,8 +91,123 @@ fn a_failed_receive_is_no_clean_close_and_refuses_writes() -> Check {
             let mut server = server;
             io::copy(&mut server, &mut io::sink())
         });
-        drop(drained.await.map_err(io::Error::other)?);
+        let drained = drained.await.map_err(io::Error::other)?;
+        assert!(
+            match &drained {
+                Ok(_) => true,
+                Err(error) => matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ),
+            },
+            "the peer did not see the connection end: {drained:?}"
+        );
         drop(bridge);
+        Ok(())
+    })
+}
+
+/// Read until the bridge reports an error; a clean end is the wrong answer.
+async fn read_until_refused(bridge: &mut Bridge) -> io::Result<io::Error> {
+    let mut buffer = vec![0; BUFFER];
+    loop {
+        match bridge.read(&mut buffer).await {
+            Ok(0) => return Err(io::Error::other("a failed connection read as a close")),
+            Ok(_) => {}
+            Err(error) => return Ok(error),
+        }
+    }
+}
+
+/// A peer that never stops sending must not postpone the failure.
+#[test]
+fn a_failed_send_ends_the_reads_of_a_busy_peer() -> Check {
+    within_deadline(async {
+        let (client, mut server) = UnixStream::pair()?;
+        client.shutdown(Shutdown::Write)?;
+        let mut bridge = start(client).await?;
+        let peer = thread::Builder::new()
+            .spawn(move || while server.write_all(&[7; BUFFER]).is_ok() {})?;
+        let refused = write_until_refused(&mut bridge).await;
+        let ended = read_until_refused(&mut bridge).await?;
+        assert_eq!(ended.raw_os_error(), refused.raw_os_error());
+        assert!(refused.raw_os_error().is_some(), "no cause: {refused:?}");
+        // Both workers released the socket, so the peer's writes ended too.
+        peer.join().map_err(|_| io::Error::other("peer panicked"))
+    })
+}
+
+/// Every byte is already waiting, so only the limit can end the receives.
+#[test]
+fn a_cancelled_receiver_takes_one_buffer_and_no_more() -> Check {
+    let (client, mut server) = UnixStream::pair()?;
+    server.write_all(b"firstsecond")?;
+    let cancel = Arc::new(TransferCancel::new()?);
+    let mut receiver = Transfer::new(Arc::new(client), Arc::clone(&cancel))?;
+    cancel.cancel()?;
+    let mut buffer = [0; 5];
+    assert_eq!(receiver.receive(&mut buffer)?, Some(5));
+    assert_eq!(&buffer, b"first");
+    assert_eq!(receiver.receive(&mut buffer)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_failure_outranks_a_clean_peer_close() -> Check {
+    within_deadline(async {
+        let (client, server) = UnixStream::pair()?;
+        client.shutdown(Shutdown::Write)?;
+        server.shutdown(Shutdown::Write)?;
+        let mut bridge = start(client).await?;
+        assert_eq!(bridge.read(&mut [0; 8]).await?, 0);
+        let refused = write_until_refused(&mut bridge).await;
+        let ended = read_until_refused(&mut bridge).await?;
+        assert_eq!(ended.raw_os_error(), refused.raw_os_error());
+        drop(server);
+        Ok(())
+    })
+}
+
+/// Stream adapters turn `WouldBlock` into a wait for a wake, and no worker is
+/// left to send one.
+#[test]
+fn a_final_would_block_is_not_retryable_and_keeps_its_cause() -> Check {
+    const WSAEWOULDBLOCK: i32 = 10035;
+    within_deadline(async {
+        let (client, server) = UnixStream::pair()?;
+        let mut bridge = start(client).await?;
+        bridge
+            .ending
+            .fail(io::Error::from_raw_os_error(WSAEWOULDBLOCK));
+        let read = read_until_refused(&mut bridge).await?;
+        let written = write_until_refused(&mut bridge).await;
+        let flushed = bridge.flush().await.err();
+        for error in [Some(read), Some(written), flushed] {
+            let error = error.ok_or_else(|| io::Error::other("a dead bridge flushed"))?;
+            assert_ne!(error.kind(), io::ErrorKind::WouldBlock);
+            let cause = error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<io::Error>())
+                .and_then(io::Error::raw_os_error);
+            assert_eq!(cause, Some(WSAEWOULDBLOCK), "lost its cause: {error:?}");
+        }
+        drop(server);
+        Ok(())
+    })
+}
+
+/// A half-close towards a peer that already left is no failure.
+#[test]
+fn a_departed_peer_still_reads_as_a_clean_close() -> Check {
+    within_deadline(async {
+        let (client, mut server) = UnixStream::pair()?;
+        let mut bridge = start(client).await?;
+        server.write_all(b"last")?;
+        drop(server);
+        bridge.shutdown().await?;
+        let mut arrived = Vec::new();
+        bridge.read_to_end(&mut arrived).await?;
+        assert_eq!(arrived, b"last");
         Ok(())
     })
 }
