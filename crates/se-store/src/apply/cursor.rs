@@ -34,7 +34,7 @@ pub(super) fn revision(c: &Connection, e: &NewEvent) -> StoreResult<u64> {
 }
 /// The last item an issued window actually returned, from its own store
 /// end cursor; None when the window carries no store-issued end cursor.
-fn confirmed_end(c: &Connection, issued: i64) -> StoreResult<Option<u64>> {
+fn confirmed_end(c: &Connection, info: &StoreInfo, issued: i64) -> StoreResult<Option<u64>> {
     let v = codec::facts(c, issued)?;
     let end: Option<Cursor> = v
         .get("cursor")
@@ -46,7 +46,7 @@ fn confirmed_end(c: &Connection, issued: i64) -> StoreResult<Option<u64>> {
         .map_err(invalid)?
         .flatten();
     let Some(end) = end else { return Ok(None) };
-    match checked_end(c, &end) {
+    match checked_end(info, &end) {
         Ok(end) => Ok(Some(end)),
         Err(error)
             if matches!(
@@ -59,15 +59,9 @@ fn confirmed_end(c: &Connection, issued: i64) -> StoreResult<Option<u64>> {
         Err(error) => Err(error),
     }
 }
-fn checked_end(c: &Connection, end: &Cursor) -> StoreResult<u64> {
-    let (store, incarnation): (Vec<u8>, u64) = c
-        .query_row(
-            "SELECT store_id,incarnation FROM store_info WHERE singleton=1",
-            [],
-            |r| Ok((r.get(0)?, crate::sql_value::value(r, 1)?)),
-        )
-        .map_err(sql)?;
-    crate::read::checked_window_end(end.as_str(), &store, incarnation)
+fn checked_end(info: &StoreInfo, end: &Cursor) -> StoreResult<u64> {
+    let store = canonical(info.id.as_str()).ok_or_else(|| invalid("canonical StoreId required"))?;
+    crate::read::checked_window_end(end.as_str(), &store, info.incarnation)
 }
 /// The window's snapshot bounds as stored columns: (from, to, returned, complete, omitted).
 fn bounds(window: &Window) -> StoreResult<(u64, u64, u64, bool, Option<u64>)> {
@@ -82,22 +76,14 @@ fn bounds(window: &Window) -> StoreResult<(u64, u64, u64, bool, Option<u64>)> {
         window.omitted().count,
     ))
 }
-pub(super) fn apply(
-    c: &Connection,
-    h: &EventHeader,
-    body: EventBody<InputText>,
-    seq: i64,
-    rev: u64,
-    facts: Value,
-) -> StoreResult<()> {
-    let p = project_id(c, &h.scope, false)?;
-    let s = scope_key(c, &h.scope, false)?;
+pub(super) fn apply(x: Ctx<'_>, body: EventBody<InputText>, facts: Value) -> StoreResult<()> {
+    let (c, h, p, s, seq, rev) = (x.c, x.header, x.project()?, x.s, x.seq, x.revision);
     let agent = match body {
-        EventBody::CursorRecorded { cursor } => record(c, h, &p, &s, &cursor, seq, rev)?,
+        EventBody::CursorRecorded { cursor } => record(x, &cursor)?,
         EventBody::CursorAcknowledged {
             cursor, evidence, ..
         } => {
-            session::reference(c, &p, &s, &evidence)?;
+            session::reference(c, p, s, &evidence)?;
             let id = cursor.as_bytes().to_vec();
             let (a, last, acknowledged): (Vec<u8>, i64, Option<i64>) = c
                 .query_row(
@@ -112,7 +98,7 @@ pub(super) fn apply(
             let evidence_seq: Option<i64> = c
                 .query_row(
                     "SELECT seq FROM events WHERE project_id=? AND event_id=?",
-                    rusqlite::params![p, key(c, "event", evidence.as_str(), &s, false)?],
+                    rusqlite::params![p, key(c, "event", evidence.as_str(), s, false)?],
                     |r| r.get(0),
                 )
                 .optional()
@@ -122,9 +108,9 @@ pub(super) fn apply(
                     "acknowledgment evidence must be committed after the cursor was issued",
                 ));
             }
-            let agent = crate::identity::decode_agent(c, wire(c, "agent", &a, &s)?, &s)?;
-            permitted(c, h, &p, &agent, &a)?;
-            let evidence_key = key(c, "event", evidence.as_str(), &s, false)?;
+            let agent = crate::identity::decode_agent(c, wire(c, "agent", &a, s)?, s)?;
+            permitted(c, h, p, &agent, &a)?;
+            let evidence_key = key(c, "event", evidence.as_str(), s, false)?;
             c.execute(
                 "INSERT INTO cursor_data(event_seq,cursor_id,agent_id,purpose,value,expected_revision,from_seq,to_seq,returned,complete,omitted,acknowledged_event)
                  SELECT ?,cursor_id,agent_id,purpose,value,?,from_seq,to_seq,returned,complete,omitted,? FROM cursor_data WHERE event_seq=?",
@@ -159,15 +145,8 @@ pub(super) fn apply(
     codec::aux(c, seq, facts)
 }
 /// Issue a cursor over the exact window it presented; returns its agent key.
-fn record(
-    c: &Connection,
-    h: &EventHeader,
-    p: &[u8],
-    s: &[u8],
-    cursor: &CursorRecord,
-    seq: i64,
-    rev: u64,
-) -> StoreResult<Vec<u8>> {
+fn record(x: Ctx<'_>, cursor: &CursorRecord) -> StoreResult<Vec<u8>> {
+    let (c, h, p, s, seq, rev) = (x.c, x.header, x.project()?, x.s, x.seq, x.revision);
     let purpose_ok = !cursor.purpose.is_empty()
         && cursor.purpose.len() <= 128
         && cursor
@@ -179,8 +158,8 @@ fn record(
     }
     let a = key(c, "agent", cursor.agent.as_str(), s, false)?;
     permitted(c, h, p, &cursor.agent, &a)?;
-    let (from, to, returned, complete, omitted) = admit_window(c, h, &cursor.window, seq)?;
-    prior_confirmed(c, p, &a, &cursor.purpose, from)?;
+    let (from, to, returned, complete, omitted) = admit_window(x, &cursor.window)?;
+    prior_confirmed(c, x.info, p, &a, &cursor.purpose, from)?;
     let id = cursor.id.as_bytes().to_vec();
     let reused: bool = c
         .query_row(
@@ -219,25 +198,14 @@ fn record(
 }
 /// The window's bounds, once it names this store and project, ends inside
 /// itself and stays behind the committed store head.
-fn admit_window(
-    c: &Connection,
-    h: &EventHeader,
-    window: &Window,
-    seq: i64,
-) -> StoreResult<(u64, u64, u64, bool, Option<u64>)> {
+fn admit_window(x: Ctx<'_>, window: &Window) -> StoreResult<(u64, u64, u64, bool, Option<u64>)> {
+    let (h, seq) = (x.header, x.seq);
     let bounds = bounds(window)?;
     let (from, to, ..) = bounds;
     // A store-backed window must name this store and this project.
     if let Some(se_types::Source::Store { store, project }) = window.fields().map(|f| &f.source) {
-        let this: Vec<u8> = c
-            .query_row(
-                "SELECT store_id FROM store_info WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(sql)?;
         let scoped = matches!(&h.scope, Scope::Project(id) if project.as_ref() == Some(id));
-        if canonical(store.as_str()).as_deref() != Some(this.as_slice()) || !scoped {
+        if store != &x.info.id || !scoped {
             return Err(scope_mismatch(
                 "cursor window names another store or project",
             ));
@@ -246,7 +214,7 @@ fn admit_window(
     // Validate a supplied opaque end when issuing, before it can become
     // durable cursor history. Later frontier fallback is not admission.
     if let Some(end) = window.fields().and_then(|f| f.end_cursor.as_ref()) {
-        let end = checked_end(c, end)?;
+        let end = checked_end(x.info, end)?;
         if !(from..=to).contains(&end) {
             return Err(fail(
                 StoreErrorCode::CursorInvalid,
@@ -267,6 +235,7 @@ fn admit_window(
 /// last returned item; before one, past the unacknowledged start.
 fn prior_confirmed(
     c: &Connection,
+    info: &StoreInfo,
     p: &[u8],
     a: &[u8],
     purpose: &str,
@@ -295,7 +264,7 @@ fn prior_confirmed(
         let limit = match (acked, complete) {
             (None, _) => prior_from,
             (Some(_), true) => prior_to,
-            (Some(_), false) => confirmed_end(c, issued)?
+            (Some(_), false) => confirmed_end(c, info, issued)?
                 .map_or(prior_from, |last| last.clamp(prior_from, prior_to)),
         };
         if from > limit {

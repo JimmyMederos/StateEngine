@@ -96,7 +96,7 @@ fn apply_prepared(
     codec::aux(c, seq, meta)?;
     let a = key(c, "agent", agent.as_str(), scope, false)?;
     if h.door != Door::Import {
-        principal::refuse_retired(c, p, &a)?;
+        principal::refuse_retired(c, authority.info, p, &a)?;
     }
     crate::authority::require(
         c,

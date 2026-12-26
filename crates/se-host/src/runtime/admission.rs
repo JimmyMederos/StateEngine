@@ -17,10 +17,7 @@ use se_core::{
 use se_store::{Actor, Admission, RuntimeLease, Scope, Snapshot};
 use se_types::{Read, Result, SeError, Sha256};
 use sha2::{Digest, Sha256 as Hasher};
-use std::{
-    io::Read as ByteRead,
-    sync::{Arc, Weak},
-};
+use std::sync::{Arc, Weak};
 use zeroize::Zeroizing;
 mod adoption;
 mod codex;
@@ -110,16 +107,11 @@ impl AdmissionContext {
     ) -> Result<se_types::Secret> {
         let expected = expected.ok_or_else(|| policy_error("original policy digest is absent"))?;
         let files = se_proc::NativeProfileFiles::open(profile).map_err(policy_error)?;
-        let mut file = files
+        let file = files
             .readback(&profile.join("host-policy.json"))
             .map_err(policy_error)?
             .ok_or_else(|| policy_error("original policy is absent"))?;
-        // Capacity past the take bound: no regrowth strands an unzeroized copy.
-        let mut bytes = Zeroizing::new(Vec::with_capacity(1_048_578));
-        std::io::Read::by_ref(&mut file)
-            .take(1_048_577)
-            .read_to_end(&mut bytes)
-            .map_err(policy_error)?;
+        let bytes = crate::state_files::read_protected(file, 1_048_576).map_err(policy_error)?;
         if bytes.len() > 1_048_576
             || <[u8; 32]>::from(Hasher::digest(bytes.as_slice())) != *expected.as_bytes()
         {
@@ -641,7 +633,7 @@ impl AdmissionContext {
     pub(crate) fn machine_key(&self) -> Result<se_types::Secret> {
         let path = self.state_directory.join("credential");
         let lease = self.lease()?;
-        let mut file = match lease.files().readback(&path).map_err(|e| store_error(&e))? {
+        let file = match lease.files().readback(&path).map_err(|e| store_error(&e))? {
             Read::Present { value } => value,
             _ => {
                 return Err(SeError::invalid(
@@ -650,10 +642,7 @@ impl AdmissionContext {
                 ));
             }
         };
-        let mut bytes = Zeroizing::new(Vec::with_capacity(33));
-        (&mut file)
-            .take(33)
-            .read_to_end(&mut bytes)
+        let mut bytes = crate::state_files::read_protected(file, 32)
             .map_err(|e| se_core::scope::unreadable("machine credential", &e.to_string()))?;
         if bytes.len() != 32 {
             return Err(SeError::invalid(

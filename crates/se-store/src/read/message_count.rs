@@ -23,7 +23,7 @@ impl SqliteSnapshot {
         let session = key(&self.db, "session", session.as_str(), &scope, false)?;
         let from = self.agent_bytes(sender)?;
         let to = self.agent_bytes(recipient)?;
-        let deliveries = connection::mail_table(&self.db)?;
+        let deliveries = connection::mail_table(&self.info);
         self.db
             .query_row(
                 &format!(
@@ -85,21 +85,16 @@ impl SqliteSnapshot {
             if let Some(own) = own.as_deref() {
                 let sent_visible = from.as_ref().is_none_or(|sender| sender == own);
                 let received_visible = to.as_ref().is_none_or(|recipient| recipient == own);
-                let sent = if sent_visible {
-                    self.count_mail(&project, &query, to.as_deref(), Some(own))?
-                } else {
-                    0
+                let visible = |allowed, to, from| {
+                    if allowed {
+                        self.count_mail(&project, &query, to, from)
+                    } else {
+                        Ok(0)
+                    }
                 };
-                let received = if received_visible {
-                    self.count_mail(&project, &query, Some(own), from.as_deref())?
-                } else {
-                    0
-                };
-                let overlap = if sent_visible && received_visible {
-                    self.count_mail(&project, &query, Some(own), Some(own))?
-                } else {
-                    0
-                };
+                let sent = visible(sent_visible, to.as_deref(), Some(own))?;
+                let received = visible(received_visible, Some(own), from.as_deref())?;
+                let overlap = visible(sent_visible && received_visible, Some(own), Some(own))?;
                 sent.checked_add(received)
                     .and_then(|n| n.checked_sub(overlap))
                     .ok_or_else(|| {

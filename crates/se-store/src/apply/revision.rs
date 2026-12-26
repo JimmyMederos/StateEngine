@@ -33,7 +33,7 @@ pub(crate) fn expected(
         .filter(|v| *v <= i64::MAX as u64)
         .ok_or_else(|| invalid("entity revision exhausted"))
 }
-pub(crate) fn revision_for(c: &Connection, e: &NewEvent) -> StoreResult<u64> {
+pub(crate) fn revision_for(c: &Connection, e: &NewEvent, info: &StoreInfo) -> StoreResult<u64> {
     use EventBody::*;
     let s = scope_key(c, &e.header.scope, false)?;
     match &e.body {
@@ -97,11 +97,11 @@ pub(crate) fn revision_for(c: &Connection, e: &NewEvent) -> StoreResult<u64> {
         RuntimeOwnerEstablished { expected: want, .. } => {
             expected(c, "runtime_owner", "singleton=1", &[], *want)
         }
-        _ => entity_revision(c, e, &s),
+        _ => entity_revision(c, e, &s, info),
     }
 }
 /// Revisions of project, principal, profile and grant records.
-fn entity_revision(c: &Connection, e: &NewEvent, s: &[u8]) -> StoreResult<u64> {
+fn entity_revision(c: &Connection, e: &NewEvent, s: &[u8], info: &StoreInfo) -> StoreResult<u64> {
     use EventBody::*;
     match &e.body {
         ProjectCaptainChanged {
@@ -191,12 +191,12 @@ fn entity_revision(c: &Connection, e: &NewEvent, s: &[u8]) -> StoreResult<u64> {
                 *want,
             )
         }
-        _ => work_revision(c, e, s),
+        _ => work_revision(c, e, s, info),
     }
 }
 /// Work inside a project: assignments, and messages, which are new on send
 /// and whose reads and supersessions advance the head.
-fn work_revision(c: &Connection, e: &NewEvent, s: &[u8]) -> StoreResult<u64> {
+fn work_revision(c: &Connection, e: &NewEvent, s: &[u8], info: &StoreInfo) -> StoreResult<u64> {
     use EventBody::*;
     match &e.body {
         AssignmentOpened {
@@ -224,7 +224,7 @@ fn work_revision(c: &Connection, e: &NewEvent, s: &[u8]) -> StoreResult<u64> {
             let m = key(c, "message", message.as_str(), s, false)?;
             expected(
                 c,
-                connection::mail_table(c)?,
+                connection::mail_table(info),
                 "project_id=? AND message_id=?",
                 &[&p, &m],
                 Expected::Absent,
@@ -254,7 +254,7 @@ fn work_revision(c: &Connection, e: &NewEvent, s: &[u8]) -> StoreResult<u64> {
                 .query_row(
                     &format!(
                         "SELECT revision FROM {} WHERE project_id=? AND message_id=? LIMIT 1",
-                        connection::mail_table(c)?
+                        connection::mail_table(info)
                     ),
                     crate::sql_value::sql_params![p, m],
                     |r| crate::sql_value::value(r, 0),

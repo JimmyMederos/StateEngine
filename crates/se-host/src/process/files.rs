@@ -4,7 +4,7 @@ use super::*;
 use crate::ConfigPlan;
 use se_proc::NativeStateFiles;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::Write;
 
 pub(super) use se_grapt_service::retain_recovery_artifact;
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -215,17 +215,13 @@ pub(super) fn publish(
         files
             .publish_no_replace(&staged.path, &path)
             .map_err(|e| error("launch configuration publication", e))?;
-        let mut reopened = files
+        let reopened = files
             .readback(&path)
             .map_err(|e| error("launch configuration readback", e))?
             .ok_or_else(|| {
                 se_core::scope::unreadable("launch configuration", "published file is absent")
             })?;
-        // Capacity past the take bound: no regrowth strands an unzeroized copy.
-        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(65538));
-        std::io::Read::by_ref(&mut reopened)
-            .take(65537)
-            .read_to_end(&mut bytes)
+        let bytes = crate::state_files::read_protected(reopened, 65536)
             .map_err(|e| error("launch configuration readback", e))?;
         if bytes.as_slice() != item.contents.expose() {
             return Err(se_core::scope::unreadable(

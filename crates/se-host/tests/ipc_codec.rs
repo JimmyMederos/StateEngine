@@ -382,3 +382,42 @@ fn uncertain_keyless_and_legacy_error_envelope_preserve_unknown_committed() -> C
     assert!(CLIENT_PEER_PROOF_TIMEOUT > PEER_PROOF_TIMEOUT);
     Ok(())
 }
+
+#[test]
+fn framed_pages_and_errors_preserve_exact_json_and_limits() -> Check {
+    let mut reply = response()?;
+    let window = serde_json::json!({"from":null,"to":null,"limit":10,"complete":true,
+        "omitted":{"count":0,"reason":null}});
+    let IpcResult::Output(output) = &mut reply.result else {
+        return Err("expected output".into());
+    };
+    output.window = Some(serde_json::from_value(window.clone())?);
+    output.value = serde_json::json!({"window":window,"items":["escaped\n".repeat(2048)]});
+    for state in ["output", "error"] {
+        if state == "error" {
+            reply.result = IpcResult::Error(refusal()?);
+        }
+        let frame = wire::encode_response(&reply, wire::MAX_FRAME_BYTES)?;
+        let body = payload(&frame)?;
+        let len = body.len();
+        let decoded = wire::decode_response(
+            &body,
+            reply.version,
+            reply.generation,
+            reply.request_id,
+            len,
+        )?;
+        assert_eq!(
+            wire::encode_response(&decoded, len)?.as_bytes(),
+            frame.as_bytes()
+        );
+        assert!(wire::encode_response(&reply, len - 1).is_err());
+        let json: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(json["result"]["state"], state);
+        if state == "output" {
+            assert_eq!(json["result"]["value"]["window"], window);
+            assert_eq!(json["result"]["value"]["value"]["window"], window);
+        }
+    }
+    Ok(())
+}

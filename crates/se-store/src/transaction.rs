@@ -481,14 +481,14 @@ impl Engine {
     fn insert_new_event(
         &self,
         e: NewEvent,
-        info: &StoreInfo,
         op: &[u8],
         full: bool,
         recorded: i64,
         authority: &apply::ApplyAuthority<'_>,
     ) -> StoreResult<i64> {
         let scope = scope_key(&self.db, &e.header.scope, true)?;
-        let revision = apply::revision_for(&self.db, &e)?;
+        let info = authority.info;
+        let revision = apply::revision_for(&self.db, &e, info)?;
         let (kind, facts) = codec::metadata(&e.body)?;
         let event = key(&self.db, "event", e.header.event.as_str(), &scope, true)?;
         let p = match &e.header.scope {
@@ -573,6 +573,7 @@ impl Engine {
             })
             .collect();
         let authority = apply::ApplyAuthority {
+            info,
             lease: &self.identity,
             remote_launch: remote_launch.as_ref(),
             local_creation,
@@ -583,7 +584,7 @@ impl Engine {
             let prior = batch
                 .events
                 .iter()
-                .map(|e| apply::natural(&self.db, e))
+                .map(|e| apply::natural(&self.db, e, info))
                 .collect::<StoreResult<Vec<_>>>()?;
             if prior.iter().all(Option::is_some) {
                 let mut seqs = Vec::new();
@@ -609,12 +610,12 @@ impl Engine {
                     session_agents.push(pair);
                 }
             }
-            let prior = apply::natural(&self.db, &e)?;
+            let prior = apply::natural(&self.db, &e, info)?;
             let seq = if let Some(seq) = prior {
                 self.compare_natural(&e, &description, seq, info)?;
                 seq
             } else {
-                self.insert_new_event(e, info, &op, full, recorded, &authority)?
+                self.insert_new_event(e, &op, full, recorded, &authority)?
             };
             self.db.execute("INSERT INTO operation_events(operation_id,ordinal,event_seq,newly_appended) VALUES(?,?,?,?)",crate::sql_value::sql_params![op,ordinal,seq,prior.is_none()]).map_err(sql)?;
         }
