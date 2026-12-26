@@ -16,6 +16,12 @@ const MAX_JSON_DEPTH: usize = 64;
 /// The kind of a logged request. It repeats the images of its message.
 const REQUEST: &str = "api-request-blob";
 
+/// Whether a line is only the zero bytes a power cut leaves where a record
+/// was never written. There is nothing in it to read, now or later.
+pub(super) fn never_written(line: &[u8]) -> bool {
+    line.iter().all(|byte| matches!(byte, 0 | b'\n'))
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum KeyTag {
     Root,
@@ -158,7 +164,11 @@ impl LineBuffer {
         self.raw_len
     }
 
+    /// The line read, blank where it was never written.
     pub(super) fn bytes(&self) -> &[u8] {
+        if never_written(&self.buf) {
+            return &[];
+        }
         &self.buf
     }
 

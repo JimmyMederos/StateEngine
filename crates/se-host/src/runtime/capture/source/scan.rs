@@ -571,6 +571,22 @@ mod tests {
     }
 
     #[test]
+    fn a_line_a_power_cut_never_wrote_reads_as_blank() -> Result<()> {
+        let mut line = LineBuffer::default();
+        for byte in [0; 2817] {
+            assert!(!line.push(byte, "test")?);
+        }
+        assert!(line.push(b'\n', "test")?);
+        assert_eq!((line.bytes(), line.raw_len()), (&[][..], 2818));
+        line.clear();
+        for byte in *b"\0{}\n" {
+            line.push(byte, "test")?;
+        }
+        assert_eq!(line.bytes(), b"\0{}\n", "a damaged record is still refused");
+        Ok(())
+    }
+
+    #[test]
     fn oversized_non_media_line_is_still_rejected() {
         let big_b64 = "A".repeat(LINE + 128 * 1024);
         let mut non_media = LineBuffer::default();
