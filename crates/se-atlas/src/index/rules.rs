@@ -90,10 +90,11 @@ pub(crate) struct Patterns(Option<Gitignore>);
 
 impl Patterns {
     /// Compile `lines`, whose patterns are relative to `base`, counting the
-    /// lines the matcher cannot read; Git skips those too.
-    fn build<'l>(base: &Path, lines: impl Iterator<Item = &'l str>) -> (Self, u32) {
+    /// lines the matcher cannot read; Git skips those too. With `fold`,
+    /// capitals and small letters are the same.
+    fn build<'l>(base: &Path, fold: bool, lines: impl Iterator<Item = &'l str>) -> (Self, u32) {
         let mut builder = GitignoreBuilder::new(base);
-        let mut invalid = 0;
+        let mut invalid = u32::from(builder.case_insensitive(fold).is_err());
         for line in lines {
             let mut line = line.to_owned();
             for (class, spelled) in CLASSES {
@@ -110,7 +111,7 @@ impl Patterns {
     }
 
     /// Compile the bytes of one ignore file, `None` when it is too large.
-    pub fn read(base: &Path, bytes: Option<&[u8]>, notes: &mut RuleNotes) -> Self {
+    pub fn read(base: &Path, fold: bool, bytes: Option<&[u8]>, notes: &mut RuleNotes) -> Self {
         let Some(bytes) = bytes.filter(|bytes| bytes.len() <= MAX_RULE_BYTES) else {
             notes.oversized += 1;
             notes.unreadable += 1;
@@ -120,7 +121,7 @@ impl Patterns {
         let lines = text.strip_prefix('\u{feff}').unwrap_or(&text).lines();
         // A lone `!` keeps nothing for Git, but everything for the matcher.
         let lines = lines.filter(|line| line.trim_end() != "!");
-        let (built, invalid) = Self::build(base, lines);
+        let (built, invalid) = Self::build(base, fold, lines);
         notes.invalid_lines += invalid;
         built
     }
@@ -216,8 +217,10 @@ impl Level {
             }
             only_tracked = Some(Why::BuildOutput);
         }
-        let git = rule_file(root, path, GIT_RULES, near, &mut notes)?;
-        let atlas = rule_file(root, path, ATLAS_RULES, near, &mut notes)?;
+        let governs = repository.as_ref().or(home(above).map(|(_, home)| home));
+        let fold = governs.is_some_and(|governs| governs.fold);
+        let git = rule_file(root, (path, GIT_RULES), fold, near, &mut notes)?;
+        let atlas = rule_file(root, (path, ATLAS_RULES), fold, near, &mut notes)?;
         if notes.oversized > 0 {
             only_tracked = Some(Why::RulesTooLarge);
         }
@@ -244,8 +247,8 @@ fn joined(folder: &str, name: &str) -> String {
 /// unreadable applies no rules; only a changed root is an error.
 fn rule_file(
     root: &IndexSourceRoot,
-    folder: &str,
-    name: &str,
+    (folder, name): (&str, &str),
+    fold: bool,
     near: &Neighbours<'_>,
     notes: &mut RuleNotes,
 ) -> Result<Patterns> {
@@ -267,7 +270,7 @@ fn rule_file(
     };
     let whole = (!file.prefix_only).then_some(file.bytes.as_slice());
     let base = root.physical_root().join(folder);
-    Ok(Patterns::read(&base, whole, notes))
+    Ok(Patterns::read(&base, fold, whole, notes))
 }
 
 /// Whether a file of this name tells which tool writes the folders beside it.

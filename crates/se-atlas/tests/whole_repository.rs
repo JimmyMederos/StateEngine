@@ -420,7 +420,7 @@ fn odd_ignore_lines_mean_what_they_mean_to_git() -> TestResult {
     for path in ["a.py", "B.py", "7.py", "_.py", "sub/a.py", "keep.txt"] {
         repo.write(path, "word\n")?;
     }
-    for lines in [
+    let lines = [
         "*.py\n!\n",
         "*.py\n! \r\n",
         "*.py\n!",
@@ -429,13 +429,20 @@ fn odd_ignore_lines_mean_what_they_mean_to_git() -> TestResult {
         "[[:digit:]_].py\n",
         "[^[:alnum:]].py\n",
         "[[:lower:]].py\n![[:upper:]].py\n",
-    ] {
-        repo.write(".gitignore", lines)?;
-        assert_eq!(
-            Built::new(&repo)?.paths()?,
-            listed(repo.path())?,
-            "{lines:?}"
-        );
+        "A.PY\nSub/\n",
+        "*.py\n!b.PY\n",
+    ];
+    // Git tells capitals apart or not by the disk it stands on.
+    for fold in ["false", "true"] {
+        git(repo.path(), &["config", "core.ignorecase", fold])?;
+        for lines in lines {
+            repo.write(".gitignore", lines)?;
+            assert_eq!(
+                Built::new(&repo)?.paths()?,
+                listed(repo.path())?,
+                "{lines:?} with core.ignorecase {fold}"
+            );
+        }
     }
     Ok(())
 }

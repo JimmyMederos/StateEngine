@@ -113,6 +113,8 @@ pub struct Repository {
     /// Git's ignore files kept outside the folder, highest rank first: each
     /// `.gitignore` above it, `info/exclude`, then the user's own list.
     files: Vec<RuleFile>,
+    /// Whether the rules read capitals and small letters as the same.
+    pub(crate) fold: bool,
     pub(crate) outside: Vec<Patterns>,
     pub(crate) notes: RuleNotes,
     /// Those rules leave out the folder itself, so only tracked files are in.
@@ -126,7 +128,7 @@ type RuleFile = (PathBuf, Option<Vec<u8>>);
 impl Repository {
     /// Whether `other` was read from the same ignore files.
     pub fn same_rules(&self, other: &Self) -> bool {
-        self.files == other.files
+        self.files == other.files && self.fold == other.fold
     }
 
     pub fn tracked(&self) -> Option<&Tracked> {
@@ -181,11 +183,14 @@ impl Repository {
             .map(|at| (at.to_path_buf(), rule_bytes(&at.join(".gitignore"))))
             .collect();
         let home = git.home();
-        let exclude = git.shared().unwrap_or(git.path).join("info/exclude");
-        let lists = std::iter::once(exclude).chain(list);
+        let shared = git.shared().unwrap_or(git.path);
+        let fold = folds_case(&shared);
+        let lists = std::iter::once(shared.join("info/exclude")).chain(list);
         files.extend(lists.map(|list| (top.to_path_buf(), linked_rules(&top.join(list)))));
         let index = stamp(&git.root, "index");
-        if let Some(known) = known.filter(|known| known.index == index && known.files == files) {
+        let same =
+            |known: &Arc<Self>| known.index == index && known.files == files && known.fold == fold;
+        if let Some(known) = known.filter(same) {
             return Some(known);
         }
         let mut notes = RuleNotes::default();
@@ -193,7 +198,7 @@ impl Repository {
         for (base, bytes) in &files {
             notes.unreadable += u32::from(bytes.is_none());
             let bytes = bytes.as_deref().unwrap_or_default();
-            outside.push(Patterns::read(base, Some(bytes), &mut notes));
+            outside.push(Patterns::read(base, fold, Some(bytes), &mut notes));
         }
         // The nth folder up from here is judged by the files above it only.
         let mut folders = spelled.ancestors().take_while(|at| *at != top).enumerate();
@@ -206,11 +211,34 @@ impl Repository {
             index,
             home,
             files,
+            fold,
             outside,
             notes,
             ignored,
         }))
     }
+}
+
+/// Whether Git takes `Build` and `build` for one name in the repository that
+/// keeps its settings in `shared`. `git init` writes so (`core.ignorecase`)
+/// where the disk does, as on macOS and Windows.
+fn folds_case(shared: &Path) -> bool {
+    let settings = NativeSourceRoot::open(shared).ok();
+    let settings = settings.and_then(|root| read_text(&root, "config", MAX_FILE));
+    let (mut core, mut folds) = (false, false);
+    for line in settings.unwrap_or_default().lines().map(str::trim) {
+        if let Some(section) = line.strip_prefix('[') {
+            core = section.trim_end_matches(']').eq_ignore_ascii_case("core");
+            continue;
+        }
+        // A setting without a value is on.
+        let (name, value) = line.split_once('=').unwrap_or((line, "true"));
+        if core && name.trim().eq_ignore_ascii_case("ignorecase") {
+            let on = ["true", "yes", "on", "1"];
+            folds = on.iter().any(|on| value.trim().eq_ignore_ascii_case(on));
+        }
+    }
+    folds
 }
 
 /// The bytes of a list that is not part of any checkout. Like Git, and unlike
