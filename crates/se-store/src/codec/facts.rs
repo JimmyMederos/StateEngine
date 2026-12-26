@@ -1,9 +1,7 @@
 //! Event facts: the closed JSON form each committed event stores beside its
 //! typed columns. Pure over contract types; reading and writing rows, and the
 //! payload text kept in its own column, stay in the parent codec.
-pub mod chief;
 pub mod cursor;
-pub mod import;
 pub mod maintenance;
 mod metadata;
 mod semantic;

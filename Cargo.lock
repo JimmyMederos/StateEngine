@@ -1342,6 +1342,7 @@ dependencies = [
  "regex",
  "se-config",
  "se-core",
+ "se-harness",
  "se-local-socket",
  "se-mcp",
  "se-proc",
@@ -1543,9 +1544,9 @@ dependencies = [
 name = "se-render"
 version = "0.1.6"
 dependencies = [
+ "se-atlas",
  "se-config",
  "se-core",
- "se-host",
  "se-mcp",
  "se-store",
  "se-types",

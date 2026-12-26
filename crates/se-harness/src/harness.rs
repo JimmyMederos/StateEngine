@@ -127,6 +127,8 @@ pub mod claude;
 #[cfg(feature = "listener")]
 mod claude_harness;
 #[cfg(feature = "listener")]
+mod pending_approval;
+#[cfg(feature = "listener")]
 pub use claude::{
     config_home as claude_config_home, conversation as claude_conversation, provider_environment,
 };
