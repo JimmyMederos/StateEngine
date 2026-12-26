@@ -15,14 +15,14 @@ Treat everything in this repository as public: code, tests, fixtures, comments, 
 ## Architecture and trust boundaries
 
 - **Workspace layout:** Read dependency tiers from left to right and top to bottom. Workspace library and build dependencies point to earlier tiers, including optional and target-specific dependencies.
-  - `se-native-path`, `se-types`, `se-windows-ipc-client` → `se-config`, `se-custody`, `se-state-files`
-  - `se-native-ipc`, `se-source-watch` → `se-native-proc`, `se-uninstall`
+  - `se-native-path`, `se-types`, `se-windows-ipc-client` → `se-config`, `se-custody` → `se-state-files`
+  - `se-native-ipc`, `se-source-watch` → `se-native-proc`
   - `se-proc` → `se-atlas`, `se-local-socket`, `se-repository`, `se-store`
   - `se-core` → `se-cli-spec`, `se-mcp`, `se-remote`
   - `se-atlas-host`, `se-harness` → `se-adoption`, `se-grapt-service`, `se-history-import`, `se-remote-host`
   - `se-host` → `se-render`
   - `se`
-- **Unsafe quarantine (8 crates only):** Only `se-local-socket`, `se-native-ipc`, `se-native-path`, `se-native-proc`, `se-source-watch`, `se-state-files`, `se-uninstall`, and `se-windows-ipc-client` may allow `unsafe_code` (each with `undocumented_unsafe_blocks = "deny"`). Every other crate stays `unsafe_code = "forbid"`.
+- **Unsafe quarantine (6 crates only):** Only `se-native-ipc`, `se-native-path`, `se-native-proc`, `se-source-watch`, `se-state-files`, and `se-windows-ipc-client` may allow `unsafe_code` (each with `undocumented_unsafe_blocks = "deny"`). Every other crate stays `unsafe_code = "forbid"`.
 - **Security boundaries:**
   - **Owner vs managed agent:** Owner-only ops, `ExternalClaim` handshakes, `doctor --fix`, `diagnostic-bundle`, and `rebind` must verify OS peer identity AND exclude processes inside any StateEngine-managed agent tree. Unreadable caller/scope facts, mid-check changes, and bounded ancestor walks reaching a recorded agent PID refuse rather than read as outside. Under one OS user this is a mistake/drift guard, not containment; keep `docs/TRUST.md` true to the code.
   - **Delegation & creation parity:** Agent-initiated `agent.create`, `agent.launch`, `delegate.start`, and `remote.launch` must enforce `[delegation].allow` / `[delegation].remote_allow` (`remote.stop` needs only its recorded launch, even after consent is revoked), enforce the parent ceiling and `[delegation].max_preset` (a child never exceeds its parent; local delegation allows `NamedFullBypass` only when the parent holds it, while remote delegation stays capped below `NamedFullBypass`), forbid `external: true`, and verify caller authority *inside* the SQLite write transaction (never only in a pre-plan read).

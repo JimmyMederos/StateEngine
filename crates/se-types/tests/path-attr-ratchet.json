@@ -87,16 +87,16 @@
    "../tests/support/staging_lease.rs",
    "../tests/support/store_fixture.rs"
   ],
-  "crates/se-uninstall/src/lib.rs": [
+  "crates/se-state-files/src/lib.rs": [
    "../../test-support/windows_policy_common.rs"
   ],
-  "crates/se-uninstall/src/uninstall/cleanup.rs": [
+  "crates/se-state-files/src/uninstall/cleanup.rs": [
    "../../tests/support/uninstall_carrier_environment.rs"
   ],
-  "crates/se-uninstall/src/uninstall/spawn.rs": [
+  "crates/se-state-files/src/uninstall/spawn.rs": [
    "../../tests/support/windows_uninstall_inheritance.rs"
   ],
-  "crates/se-uninstall/src/uninstall/staging.rs": [
+  "crates/se-state-files/src/uninstall/staging.rs": [
    "../../tests/support/windows_high_policy.rs",
    "../../tests/support/windows_staging_custody.rs"
   ],

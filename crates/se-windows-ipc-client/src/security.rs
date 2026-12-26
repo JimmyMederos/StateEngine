@@ -8,6 +8,7 @@ use std::{
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr,
+    sync::OnceLock,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, HANDLE, LocalFree},
@@ -103,9 +104,16 @@ impl TokenSid {
         Ok(sid)
     }
 
-    pub(crate) fn current() -> Result<Self> {
+    /// This process's own user, which Windows fixes when the process starts.
+    /// One successful read serves the process lifetime; a failure is not cached.
+    pub(crate) fn current() -> Result<&'static Self> {
+        static CURRENT: OnceLock<TokenSid> = OnceLock::new();
+        if let Some(user) = CURRENT.get() {
+            return Ok(user);
+        }
         // SAFETY: the current-process pseudo handle is always query-capable.
-        unsafe { Self::of(windows_sys::Win32::System::Threading::GetCurrentProcess()) }
+        let user = unsafe { Self::of(windows_sys::Win32::System::Threading::GetCurrentProcess()) }?;
+        Ok(CURRENT.get_or_init(|| user))
     }
 
     fn sid(&self) -> PSID {
@@ -360,7 +368,7 @@ pub(crate) fn verify_owner_only_pipe(handle: HANDLE) -> Result<()> {
 /// The principals trusted with a linked ancestor: the current user, the local
 /// system account and the Administrators group.
 struct Trusted {
-    user: TokenSid,
+    user: &'static TokenSid,
     others: [Vec<usize>; 2],
 }
 impl Trusted {

@@ -122,12 +122,8 @@ fn prepare(
     call.presence = caller.owner.as_ref().map(|owner| {
         se_host::client::presence::OwnerPresence::from_observation(owner.native_observation())
     });
-    se_proc::native_ipc::restore_image_cache(
-        &cx.home,
-        endpoint.image_sha256,
-        &deadline.native_bound(),
-    )
-    .map_err(|error| scope::unreadable("protected executable cache", &error.to_string()))?;
+    crate::ipc::restore_host_image(&cx.home, &endpoint, &deadline)
+        .map_err(|error| scope::unreadable("protected executable cache", &error.to_string()))?;
     let connection = BlockingIpcClient::connect_authenticated(
         &endpoint,
         execute::credential(cx, &files)?,
