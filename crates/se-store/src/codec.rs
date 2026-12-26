@@ -1,3 +1,4 @@
+mod aux;
 mod body;
 pub(crate) mod facts;
 mod retired_decision;

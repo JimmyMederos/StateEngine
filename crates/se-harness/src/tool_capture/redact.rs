@@ -1,7 +1,7 @@
 //! Secret redaction, terminal sanitization, and UTF-8-safe truncation for
 //! approval prompts, tool summaries, and refusal / approval history records.
 use super::workspace_targets::matches_any_norm;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde_json::{Map, Value};
 use std::{borrow::Cow, sync::OnceLock};
 
@@ -45,18 +45,10 @@ pub(crate) fn cap_utf8(text: &str, max_bytes: usize) -> String {
 pub(crate) fn is_sensitive_key(key: &str) -> bool {
     let clean = strip_token_punctuation(key);
     let upper = clean.to_ascii_uppercase();
-    upper.contains("TOKEN")
-        || upper.contains("SECRET")
-        || upper.contains("PASSWORD")
-        || upper.contains("PASSWD")
-        || upper.contains("API_KEY")
-        || upper.contains("API-KEY")
-        || upper.contains("APIKEY")
-        || upper.ends_with("_KEY")
+    // Normalization also covers TOKEN, API_KEY, API-KEY and their variants.
+    upper.ends_with("_KEY")
         || upper == "KEY"
         || upper.contains("AUTH")
-        || upper.contains("COOKIE")
-        || upper.contains("CREDENTIAL")
         || names_secret_material(clean)
 }
 
@@ -140,16 +132,10 @@ pub(crate) fn is_secret_flag(word: &str) -> bool {
     let lower = clean.to_ascii_lowercase();
     // `--auth` and `--proxy-authorization`, never `--author`.
     let names_auth = lower.ends_with("auth") || lower.ends_with("authorization");
-    if clean.starts_with("--")
-        && !clean.contains('=')
-        && (names_auth || names_secret_material(clean))
-    {
-        return true;
-    }
-    matches!(
-        lower.as_str(),
-        "bearer" | "basic" | "--password" | "--token" | "--api-key" | "--secret"
-    )
+    matches!(lower.as_str(), "bearer" | "basic")
+        || clean.starts_with("--")
+            && !clean.contains('=')
+            && (names_auth || names_secret_material(clean))
 }
 
 /// A credential found inside one word.
@@ -246,10 +232,10 @@ pub(crate) fn scrub_text(text: &str) -> String {
 
 /// The same for text that continues the command in `run`, as an argument does.
 pub(crate) fn scrub_text_within(text: &str, run: &Invocation) -> String {
-    let text = scrub_shapes(&user_flag::scrub(text, run));
+    let text = scrub_shapes(user_flag::scrub(text, run));
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
+    let mut rest = text.as_ref();
     for (word, scrubbed) in words.iter().zip(scrub_words(&words)) {
         let start = rest.trim_start();
         out.push_str(rest.strip_suffix(start).unwrap_or_default());
@@ -280,7 +266,7 @@ pub(crate) fn join_arguments(words: &[&str]) -> String {
 }
 
 fn redact_inline_secrets(text: &str) -> String {
-    let text = scrub_shapes(&user_flag::scrub(text, &Invocation::default()));
+    let text = scrub_shapes(user_flag::scrub(text, &Invocation::default()));
     let words: Vec<&str> = text.split_whitespace().collect();
     scrub_words(&words).join(" ")
 }
@@ -325,22 +311,35 @@ fn shape_rules() -> Vec<String> {
     ]
 }
 
-fn scrub_shapes(text: &str) -> String {
-    static RULES: OnceLock<Option<Vec<Regex>>> = OnceLock::new();
-    let rules = RULES.get_or_init(|| {
-        shape_rules()
+struct ShapeRules {
+    filter: Option<RegexSet>,
+    rules: Vec<Regex>,
+}
+
+fn scrub_shapes(mut text: Cow<'_, str>) -> Cow<'_, str> {
+    static RULES: OnceLock<Option<ShapeRules>> = OnceLock::new();
+    let Some(ShapeRules { filter, rules }) = RULES.get_or_init(|| {
+        let patterns = shape_rules();
+        let rules = patterns
             .iter()
-            .map(|rule| Regex::new(rule).ok())
-            .collect()
-    });
-    let Some(rules) = rules else {
+            .map(|p| Regex::new(p).ok())
+            .collect::<Option<_>>()?;
+        Some(ShapeRules {
+            filter: RegexSet::new(patterns).ok(),
+            rules,
+        })
+    }) else {
         // Without its rules this text cannot be shown safely.
-        return MARK.to_owned();
+        return Cow::Borrowed(MARK);
     };
-    let mut text = text.to_owned();
+    // A replacement can expose a later match. Only skip the entire pass on
+    // a definite miss; if the set cannot compile, run every rule as before.
+    if filter.as_ref().is_some_and(|set| !set.is_match(&text)) {
+        return text;
+    }
     for rule in rules {
         if let Cow::Owned(changed) = rule.replace_all(&text, "${1}[REDACTED]${keep}") {
-            text = changed;
+            text = Cow::Owned(changed);
         }
     }
     text

@@ -2,37 +2,19 @@
 //! Scans chunks in slices and stream-skips oversized non-control events using a
 //! streaming top-level JSON tokenizer in O(1) memory (immune to key order and
 //! nested `"type"` fields), while failing closed on oversized control frames.
-use super::{auth_failure, failure};
+use super::{auth_failure, connection::Message, failure};
+use crate::stdio_transport::rpc::reset_buf;
 use se_types::Result;
 use serde_json::{Value, json};
 
-const MAX_OUTBOUND_FRAME: usize = 1024 * 1024;
-const MAX_RETAINED_BUF: usize = 1024 * 1024;
 pub(super) const MAX_INBOUND_FRAME: usize = 8 * 1024 * 1024 + 64 * 1024;
 pub(super) const MAX_REPLAY_FRAME: usize = 16 * 1024 * 1024;
 const MAX_SKIPPED_FRAME: usize = 256 * 1024 * 1024;
 const MAX_SCANNED_TOKEN: usize = 64;
 const REQUEST_PREFIX: &str = "se-";
 
-pub(super) enum Envelope {
-    Response {
-        id: u64,
-        command: String,
-        outcome: Result<Value>,
-    },
-    ExtensionUiRequest {
-        id: String,
-        method: String,
-        payload: Value,
-    },
-    Event {
-        kind: String,
-        payload: Value,
-    },
-}
-
 pub(super) enum FrameOutcome {
-    Envelope(Envelope, usize),
+    Envelope(Message, usize),
     SkippedOversized,
 }
 
@@ -60,16 +42,7 @@ pub fn prompt_frame_bytes(id: u64, text: &str) -> Result<u64> {
 }
 
 pub(super) fn encode(value: &Value) -> Result<Vec<u8>> {
-    let mut bytes =
-        serde_json::to_vec(value).map_err(|_| failure("Pi RPC request", "JSON encoding failed"))?;
-    if bytes.len() >= MAX_OUTBOUND_FRAME {
-        return Err(failure(
-            "Pi RPC request",
-            "one-MiB frame bound exceeded before write",
-        ));
-    }
-    bytes.push(b'\n');
-    Ok(bytes)
+    crate::stdio_transport::rpc::encode(value, "Pi RPC request")
 }
 
 /// O(1)-memory streaming JSON tokenizer that reads ONLY top-level `"type"`
@@ -294,10 +267,10 @@ impl Default for FrameBuf {
 }
 
 #[derive(Default)]
-pub(super) struct Frames(FrameBuf);
+pub struct Frames(FrameBuf);
 
 impl Frames {
-    pub fn feed(&mut self, mut bytes: &[u8], max_frame: usize) -> Vec<Result<FrameOutcome>> {
+    pub(super) fn feed(&mut self, mut bytes: &[u8], max_frame: usize) -> Vec<Result<FrameOutcome>> {
         let mut result = Vec::new();
         while !bytes.is_empty() {
             let nl = bytes.iter().position(|&b| b == b'\n');
@@ -399,14 +372,6 @@ impl Frames {
     }
 }
 
-fn reset_buf(buf: &mut Vec<u8>) {
-    if buf.capacity() > MAX_RETAINED_BUF {
-        *buf = Vec::new();
-    } else {
-        buf.clear();
-    }
-}
-
 fn oversized_error(max_frame: usize) -> se_types::SeError {
     if max_frame >= MAX_REPLAY_FRAME {
         let mut err = failure(
@@ -437,7 +402,7 @@ fn bounded_str<'a>(
         .ok_or_else(|| failure(subject, format!("bounded {key} required")))
 }
 
-fn decode(bytes: &[u8]) -> Result<Envelope> {
+fn decode(bytes: &[u8]) -> Result<Message> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|_| failure("Pi RPC frame", "invalid UTF-8 or JSON on stdout"))?;
     let object = value
@@ -473,7 +438,7 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
                     failure("Pi RPC operation", msg)
                 })
             };
-            Ok(Envelope::Response {
+            Ok(Message::Response {
                 id,
                 command,
                 outcome,
@@ -482,13 +447,13 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
         "extension_ui_request" => {
             let id = bounded_str(object, "id", 512, "Pi RPC UI request")?.to_owned();
             let method = bounded_str(object, "method", 128, "Pi RPC UI request")?.to_owned();
-            Ok(Envelope::ExtensionUiRequest {
+            Ok(Message::ExtensionUiRequest {
                 id,
                 method,
                 payload: value,
             })
         }
-        _ => Ok(Envelope::Event {
+        _ => Ok(Message::Event {
             kind,
             payload: value,
         }),

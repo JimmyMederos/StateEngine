@@ -3,14 +3,12 @@ use super::failure;
 use se_types::Result;
 use serde_json::Value;
 
-/// The largest frame StateEngine writes to an agent.
-pub(super) const MAX_FRAME: usize = 1024 * 1024;
+pub(super) use crate::stdio_transport::rpc::MAX_FRAME;
 /// The largest frame accepted from an agent. One edit of a large file can
 /// carry its old and new text twice over, so this matches the eight-MiB turn
 /// bound plus envelope room; a longer line fails the connection, never cut.
 pub(super) const MAX_INBOUND_FRAME: usize = 8 * 1024 * 1024 + 64 * 1024;
-/// A buffer a large frame grew is released, so an idle session keeps little.
-const MAX_RETAINED_BUFFER: usize = 64 * 1024;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RpcErrorMeta {
     pub category: crate::harness::failure_class::FailureCategory,
@@ -95,10 +93,10 @@ pub(super) enum Envelope {
 }
 
 #[derive(Default)]
-pub(super) struct Frames(Vec<u8>);
+pub struct Frames(Vec<u8>);
 impl Frames {
     // Preserve completed frames even when the same read ends with invalid output.
-    pub fn feed(&mut self, mut bytes: &[u8]) -> Vec<Result<(Envelope, usize)>> {
+    pub(super) fn feed(&mut self, mut bytes: &[u8]) -> Vec<Result<(Envelope, usize)>> {
         let mut result = Vec::new();
         loop {
             let end = bytes.iter().position(|byte| *byte == b'\n');
@@ -117,11 +115,7 @@ impl Frames {
             // A blank line carries no frame; agents may separate frames with one.
             let decoded = (!self.0.iter().all(u8::is_ascii_whitespace))
                 .then(|| decode(&self.0).map(|envelope| (envelope, self.0.len())));
-            if self.0.capacity() > MAX_RETAINED_BUFFER {
-                self.0 = Vec::new();
-            } else {
-                self.0.clear();
-            }
+            crate::stdio_transport::rpc::reset_buf(&mut self.0);
             if let Some(decoded) = decoded {
                 let failed = decoded.is_err();
                 result.push(decoded);
@@ -142,16 +136,7 @@ impl Frames {
 }
 
 pub(super) fn encode(value: &Value) -> Result<Vec<u8>> {
-    let mut bytes =
-        serde_json::to_vec(value).map_err(|_| failure("ACP request", "JSON encoding failed"))?;
-    if bytes.len() >= MAX_FRAME {
-        return Err(failure(
-            "ACP request",
-            "one-MiB frame bound exceeded before write",
-        ));
-    }
-    bytes.push(b'\n');
-    Ok(bytes)
+    crate::stdio_transport::rpc::encode(value, "ACP request")
 }
 
 fn decode(bytes: &[u8]) -> Result<Envelope> {
@@ -612,7 +597,7 @@ mod tests {
             accepted.as_slice(),
             [Ok((Envelope::OtherNotification, MAX_INBOUND_FRAME))]
         ));
-        assert!(frames.0.capacity() <= MAX_RETAINED_BUFFER);
+        assert!(frames.0.capacity() <= crate::stdio_transport::rpc::MAX_RETAINED_BUFFER);
         let refused = feed_line(&mut frames, MAX_INBOUND_FRAME + 1);
         assert!(matches!(refused.as_slice(), [Err(_), ..]));
     }

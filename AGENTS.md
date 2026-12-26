@@ -19,8 +19,8 @@ Treat everything in this repository as public: code, tests, fixtures, comments, 
   - `se-native-ipc`, `se-source-watch` → `se-native-proc`, `se-uninstall`
   - `se-proc` → `se-atlas`, `se-local-socket`, `se-repository`, `se-store`
   - `se-core` → `se-cli-spec`, `se-mcp`, `se-remote`
-  - `se-atlas-host`, `se-harness` → `se-adoption`, `se-grapt-service`, `se-history-import`, `se-remote-host`
-  - `se-host` → `se-render`
+  - `se-atlas-host`, `se-harness`, `se-render` → `se-adoption`, `se-grapt-service`, `se-history-import`, `se-remote-host`
+  - `se-host`
   - `se`
 - **Unsafe quarantine (8 crates only):** Only `se-local-socket`, `se-native-ipc`, `se-native-path`, `se-native-proc`, `se-source-watch`, `se-state-files`, `se-uninstall`, and `se-windows-ipc-client` may allow `unsafe_code` (each with `undocumented_unsafe_blocks = "deny"`). Every other crate stays `unsafe_code = "forbid"`.
 - **Security boundaries:**

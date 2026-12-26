@@ -85,24 +85,6 @@ pub(crate) fn metadata<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Val
             "backup.recorded",
             json!({"generation":generation,"through":position(through),"bytes":bytes,"sha256":sha256,"schema_version":schema_version,"witness":witness}),
         ),
-        TurnErased {
-            target,
-            erasure,
-            original_bytes,
-            by,
-        } => (
-            "turn.erased",
-            json!({"target":target,"erasure":erasure,"original_bytes":original_bytes,"by":by}),
-        ),
-        MessageErased {
-            target,
-            erasure,
-            original_bytes,
-            by,
-        } => (
-            "message.erased",
-            json!({"target":target,"erasure":erasure,"original_bytes":original_bytes,"by":by}),
-        ),
         ErasureRequested {
             erasure,
             targets,
@@ -116,15 +98,6 @@ pub(crate) fn metadata<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Val
             }
             ("erasure.requested", value)
         }
-        ErasureCompleted {
-            erasure,
-            manifest_sha256,
-            incarnation,
-            witnesses,
-        } => (
-            "erasure.completed",
-            json!({"erasure":erasure,"manifest_sha256":manifest_sha256,"incarnation":incarnation,"witnesses":witnesses}),
-        ),
         RecoveryRecorded {
             recovery,
             request_key,
@@ -151,10 +124,7 @@ pub fn decode(kind: &str, v: &Value, text: Text<'_>) -> StoreResult<EventBody<St
         "runtime.owner" => runtime_owner(v),
         "runtime.handover" => runtime_handover(v),
         "backup.recorded" => backup_recorded(v),
-        "turn.erased" => turn_erased(v),
-        "message.erased" => message_erased(v),
         "erasure.requested" => erasure_requested(v),
-        "erasure.completed" => erasure_completed(v),
         "recovery.recorded" => recovery_recorded(v, text),
         _ => Err(invalid("maintenance decode dispatch")),
     }
@@ -227,26 +197,6 @@ fn backup_recorded(v: &Value) -> StoreResult<EventBody<StoredText>> {
     })
 }
 
-fn turn_erased(v: &Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(TurnErased {
-        target: field(v, "target")?,
-        erasure: field(v, "erasure")?,
-        original_bytes: field(v, "original_bytes")?,
-        by: field(v, "by")?,
-    })
-}
-
-fn message_erased(v: &Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(MessageErased {
-        target: field(v, "target")?,
-        erasure: field(v, "erasure")?,
-        original_bytes: field(v, "original_bytes")?,
-        by: field(v, "by")?,
-    })
-}
-
 fn erasure_requested(v: &Value) -> StoreResult<EventBody<StoredText>> {
     use EventBody::*;
     let targets: Vec<Value> = field(v, "targets")?;
@@ -283,16 +233,6 @@ fn erasure_requested(v: &Value) -> StoreResult<EventBody<StoredText>> {
             })
             .collect::<StoreResult<_>>()?,
         generations,
-    })
-}
-
-fn erasure_completed(v: &Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(ErasureCompleted {
-        erasure: field(v, "erasure")?,
-        manifest_sha256: field(v, "manifest_sha256")?,
-        incarnation: field(v, "incarnation")?,
-        witnesses: field(v, "witnesses")?,
     })
 }
 
