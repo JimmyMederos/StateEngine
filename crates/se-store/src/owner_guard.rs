@@ -14,18 +14,29 @@ pub(crate) fn read(
 ) -> StoreResult<OwnerGuardInventory> {
     with_source(&reader.path, files, budget, |budget, deadline| {
         let mut phase = reader.read_phase()?;
-        let result = inventory_at(&mut phase.db, &phase.path, budget, deadline);
+        let result = inventory_at(
+            &mut phase.db,
+            &phase.path,
+            budget,
+            deadline,
+            Some(&phase.info),
+        );
         phase.finish(result)
     })
 }
 pub(crate) fn read_at(
-    db: &mut Connection,
-    path: &std::path::Path,
+    phase: &mut ReadPhase,
     files: &dyn StateFiles,
     budget: ReadBudget,
 ) -> StoreResult<OwnerGuardInventory> {
-    with_source(path, files, budget, |budget, deadline| {
-        inventory_at(db, path, budget, deadline)
+    with_source(&phase.path, files, budget, |budget, deadline| {
+        inventory_at(
+            &mut phase.db,
+            &phase.path,
+            budget,
+            deadline,
+            Some(&phase.info),
+        )
     })
 }
 fn with_source(
@@ -112,7 +123,7 @@ pub(crate) fn read_for_permission_repair(
     se_proc::verify_repair_read(database).map_err(native)?;
     connection::configure(&db, path, false, reader.timeout)?;
     connection::set_temp_store(&db, path, true)?;
-    let result = inventory_at(&mut db, path, &budget, deadline);
+    let result = inventory_at(&mut db, path, &budget, deadline, None);
     reader.validate_connection(&db, true)?;
     db.close()
         .map_err(|(_, error)| context(sql(error), path, StoreIoStage::ReadSnapshot))?;
@@ -181,6 +192,7 @@ fn inventory_at(
     path: &std::path::Path,
     budget: &ReadBudget,
     deadline: Instant,
+    pinned: Option<&StoreInfo>,
 ) -> StoreResult<OwnerGuardInventory> {
     db.progress_handler(1000, Some(move || Instant::now() >= deadline))
         .map_err(sql)?;
@@ -188,13 +200,17 @@ fn inventory_at(
         .parent()
         .ok_or_else(|| invalid("owner-guard store path has no data home"))?
         .to_owned();
-    let result = inventory(db, home, budget, deadline).map_err(|mut error| {
-        if Instant::now() >= deadline {
-            error.code = StoreErrorCode::ReadIncomplete;
-            error.cause = format!("owner-guard deadline exhausted: {}", error.cause);
-        }
-        error
-    });
+    // Permission repair uses an immutable connection without a read phase.
+    let store = pinned.cloned().map_or_else(|| connection::info(db), Ok);
+    let result = store
+        .and_then(|store| inventory(db, home, budget, deadline, store))
+        .map_err(|mut error| {
+            if Instant::now() >= deadline {
+                error.code = StoreErrorCode::ReadIncomplete;
+                error.cause = format!("owner-guard deadline exhausted: {}", error.cause);
+            }
+            error
+        });
     db.progress_handler(0, None::<fn() -> bool>).map_err(sql)?;
     result.map_err(|error| context(error, path, StoreIoStage::ReadSnapshot))
 }
@@ -203,8 +219,8 @@ fn inventory(
     home: std::path::PathBuf,
     budget: &ReadBudget,
     deadline: Instant,
+    store: StoreInfo,
 ) -> StoreResult<OwnerGuardInventory> {
-    let store = connection::info(db)?;
     if store.state != StoreState::Ready {
         return Err(fail(
             StoreErrorCode::NotReady,

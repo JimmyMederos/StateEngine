@@ -1,13 +1,7 @@
 //! Imported message replacement is distinct from recipient read or dismissal.
 use super::*;
-pub(super) fn supersede(
-    c: &Connection,
-    h: &EventHeader,
-    body: EventBody<InputText>,
-    seq: i64,
-    rev: u64,
-    facts: Value,
-) -> StoreResult<()> {
+pub(super) fn supersede(x: Ctx<'_>, body: EventBody<InputText>, facts: Value) -> StoreResult<()> {
+    let (c, h, seq, rev) = (x.c, x.header, x.seq, x.revision);
     let EventBody::MessageSuperseded {
         message,
         replacement,
@@ -31,7 +25,7 @@ pub(super) fn supersede(
         new: &key_for(&replacement)?,
         counted: true,
     };
-    supersede_rows(c, &keys, h, seq, rev)?;
+    supersede_rows(x, &keys, rev)?;
     codec::aux(c, seq, facts)
 }
 /// Header-carried replacement: the new message event itself supersedes the
@@ -40,13 +34,12 @@ pub(super) fn supersede(
 /// `counted` is false for mail that never entered an unread count: a remote
 /// reply or mail to the Chief of Staff, whose replacement shares its recipient.
 pub(super) fn supersede_from_header(
-    c: &Connection,
-    h: &EventHeader,
+    x: Ctx<'_>,
     old_event: &se_types::EventId,
     new_message: &se_types::MessageId,
-    seq: i64,
     counted: bool,
 ) -> StoreResult<()> {
+    let (c, h) = (x.c, x.header);
     let p = project_id(c, &h.scope, false)?;
     let scope = scope_key(c, &h.scope, false)?;
     let event = key(c, "event", old_event.as_str(), &scope, false)?;
@@ -54,7 +47,7 @@ pub(super) fn supersede_from_header(
         .query_row(
             &format!(
                 "SELECT d.message_id,(SELECT MAX(x.revision) FROM {} x WHERE x.project_id=d.project_id AND x.message_id=d.message_id) FROM events e JOIN messages d ON d.sent_seq = e.seq WHERE e.project_id = ? AND e.event_id = ?",
-                connection::mail_table(c)?
+                connection::mail_table(x.info)
             ),
             rusqlite::params![p, event],
             |r| Ok((r.get(0)?, crate::sql_value::value(r, 1)?)),
@@ -75,7 +68,7 @@ pub(super) fn supersede_from_header(
         new: &new,
         counted,
     };
-    supersede_rows(c, &keys, h, seq, rev)
+    supersede_rows(x, &keys, rev)
 }
 struct SupersedeKeys<'a> {
     project: &'a [u8],
@@ -84,13 +77,8 @@ struct SupersedeKeys<'a> {
     new: &'a [u8],
     counted: bool,
 }
-fn supersede_rows(
-    c: &Connection,
-    k: &SupersedeKeys<'_>,
-    h: &EventHeader,
-    seq: i64,
-    rev: u64,
-) -> StoreResult<()> {
+fn supersede_rows(x: Ctx<'_>, k: &SupersedeKeys<'_>, rev: u64) -> StoreResult<()> {
+    let (c, h, seq) = (x.c, x.header, x.seq);
     let row: Option<(Vec<u8>, Vec<u8>, bool)> = c
         .query_row(
             "SELECT d.sender_id,d.recipient_id,m.read_seq IS NULL AND m.dismissed_seq IS NULL AND d.superseded_by IS NULL FROM messages d JOIN marks m ON m.message_seq=d.sent_seq WHERE d.project_id=? AND d.message_id=?",
@@ -135,7 +123,7 @@ fn supersede_rows(
             "source message already has a replacement",
         ));
     }
-    if connection::mail_table(c)? == "message_deliveries" {
+    if x.info.schema_version >= 3 {
         c.execute(
             "UPDATE message_deliveries SET superseded_by=?,revision=? WHERE project_id=? AND message_id=?",
             crate::sql_value::sql_params![k.new, rev, k.project, k.old],

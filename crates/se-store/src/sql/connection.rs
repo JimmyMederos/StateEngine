@@ -379,12 +379,12 @@ pub fn now() -> StoreResult<i64> {
 }
 
 /// The only two trusted projection names; no caller controls SQL identifiers.
-pub fn mail_table(c: &Connection) -> StoreResult<&'static str> {
-    Ok(if info(c)?.schema_version >= 3 {
+pub fn mail_table(info: &StoreInfo) -> &'static str {
+    if info.schema_version >= 3 {
         "message_deliveries"
     } else {
         "messages"
-    })
+    }
 }
 
 #[cfg(test)]

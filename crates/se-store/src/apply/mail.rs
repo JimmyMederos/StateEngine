@@ -3,12 +3,12 @@
 use super::*;
 use crate::mail::MailNotice;
 pub(super) fn validate_offer(
-    c: &Connection,
-    h: &EventHeader,
+    x: Ctx<'_>,
     effect: &RecordId,
     observation: &crate::mail::OfferObservation,
     lease: &LeaseIdentity,
-) -> StoreResult<()> {
+) -> StoreResult<Box<MailNotice>> {
+    let (c, h) = (x.c, x.header);
     observation.validate()?;
     if lease.mode != LeaseMode::Host || lease.generation != observation.generation {
         return Err(fail(
@@ -24,7 +24,7 @@ pub(super) fn validate_offer(
             |r| r.get(0),
         )
         .map_err(sql)?;
-    let original = crate::codec::event::load_event(c, requested, &crate::connection::info(c)?)?;
+    let original = crate::codec::event::load_event(c, requested, x.info)?;
     let EventBody::EffectRequested {
         kind: EffectKind::Bell,
         intent: EffectIntent::MailNotice(notice),
@@ -49,16 +49,15 @@ pub(super) fn validate_offer(
             "mail offer observation differs from the original notice target or time window",
         ));
     }
-    Ok(())
+    Ok(notice)
 }
 pub(super) fn validate(
-    c: &Connection,
-    h: &EventHeader,
+    x: Ctx<'_>,
     principal: &Option<Actor>,
     notice: &MailNotice,
 ) -> StoreResult<()> {
     notice.validate()?;
-    let info = crate::connection::info(c)?;
+    let (c, h, info) = (x.c, x.header, x.info);
     if notice.through.store != info.id || notice.through.incarnation != info.incarnation {
         return Err(fail(
             StoreErrorCode::GenerationChanged,
@@ -118,7 +117,7 @@ pub(super) fn validate(
             ));
         }
     }
-    validate_unconsumed(c, &p, &s, &agent, notice, &info)
+    validate_unconsumed(c, &p, &s, &agent, notice, info)
 }
 
 fn validate_unconsumed(

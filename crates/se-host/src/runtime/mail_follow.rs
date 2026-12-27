@@ -36,45 +36,26 @@ pub(super) async fn serve(
             let deadline = super::serve::options(Duration::from_secs(30))?;
             let (returned, result) = page(router, exchange, &input, &selections, &deadline).await?;
             exchange = returned;
-            let (output, more, display) = match result {
-                Ok(output) => {
-                    let AnyOutput::MessageList(page) = &output else {
-                        return Err(SeError::invalid("mail follow page", "message-list output"));
-                    };
-                    input.cursor = Some(
-                        page.value
-                            .page
-                            .window()
-                            .fields()
-                            .and_then(|fields| fields.end_cursor.clone())
-                            .ok_or_else(|| {
-                                SeError::invalid("mail follow page", "a resume cursor")
-                            })?,
-                    );
-                    let more = page.value.page.next().is_some();
-                    let display = initial
-                        || !page.value.page.items().is_empty()
-                        || !page.value.page.window().complete();
-                    (
-                        super::route::encode_executed(super::ExecutedCall {
-                            output,
-                            host_phases: Default::default(),
-                            write_timings: None,
-                            committed: None,
-                            capture_commits: vec![],
-                            capture_keys: vec![],
-                        }),
-                        more,
-                        display,
-                    )
-                }
+            let output = match result {
+                Ok(output) => output,
                 Err(error) => {
                     send(&mut exchange, Err(error), true).await?;
                     return Ok(());
                 }
             };
-            if display {
-                send(&mut exchange, output, false).await?;
+            let AnyOutput::MessageList(list) = &output else {
+                return Err(SeError::invalid("mail follow page", "message-list output"));
+            };
+            let page = &list.value.page;
+            input.cursor = Some(
+                page.window()
+                    .fields()
+                    .and_then(|fields| fields.end_cursor.clone())
+                    .ok_or_else(|| SeError::invalid("mail follow page", "a resume cursor"))?,
+            );
+            let more = page.next().is_some();
+            if initial || !page.items().is_empty() || !page.window().complete() {
+                send(&mut exchange, super::route::encode_output(output), false).await?;
                 heartbeat.reset();
             }
             initial = false;
@@ -154,36 +135,30 @@ async fn send(
     output: Result<OperationOutput>,
     terminal: bool,
 ) -> Result<()> {
-    let result = match output {
-        Ok(output) => IpcResult::Output(Box::new(output)),
-        Err(error) => IpcResult::Error(super::route::envelope(&error)?),
-    };
-    let mut response = IpcResponse {
-        version: se_types::API_VERSION,
-        request_id: exchange.request_id,
-        generation: exchange.connection.connection.negotiated().generation,
-        result,
-    };
-    if let Err(error) = crate::client::wire::encode_response(
-        &response,
-        exchange
-            .connection
-            .connection
-            .negotiated()
-            .maximum_reply_bytes
-            .get() as usize,
-    ) {
-        response.result = IpcResult::Error(super::route::envelope(&error)?);
-    }
+    let response = exchange.mail_response(output)?;
     let deadline = super::serve::options(Duration::from_secs(5))?;
     exchange
         .connection
         .connection
-        .reply_part(&response, &deadline, terminal)
+        .reply_or_error(response, &deadline, terminal, |error| {
+            super::route::envelope(&error)
+        })
         .await
 }
 
 impl AdmittedExchange {
+    fn mail_response(&self, output: Result<OperationOutput>) -> Result<IpcResponse> {
+        Ok(IpcResponse {
+            version: se_types::API_VERSION,
+            request_id: self.request_id,
+            generation: self.connection.connection.negotiated().generation,
+            result: match output {
+                Ok(value) => value.into(),
+                Err(error) => IpcResult::Error(super::route::envelope(&error)?),
+            },
+        })
+    }
+
     /// Stream one bounded part of a long-lived reply with cancellation at the write boundary.
     pub(crate) async fn reply_stream_part_cancellable<F>(
         &mut self,
@@ -195,16 +170,7 @@ impl AdmittedExchange {
     where
         F: std::future::Future<Output = ()> + Unpin,
     {
-        let result = match output {
-            Ok(value) => IpcResult::Output(Box::new(value)),
-            Err(error) => IpcResult::Error(super::route::envelope(&error)?),
-        };
-        let response = IpcResponse {
-            version: se_types::API_VERSION,
-            request_id: self.request_id,
-            generation: self.connection.connection.negotiated().generation,
-            result,
-        };
+        let response = self.mail_response(output)?;
         let deadline = super::serve::options(Duration::from_secs(5))?;
         self.connection
             .connection

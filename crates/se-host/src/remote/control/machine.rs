@@ -7,7 +7,7 @@ use se_store::{
 use se_types::{IdempotencyKey, Read};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{io::Read as _, num::NonZeroU64};
+use std::num::NonZeroU64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,9 +42,7 @@ impl Control {
                 Read::Absent { .. } => publish_fresh(&*files, &security, &directory, source_host, None)?,
                 read => {
                     let file = se_core::scope::require_present(read, "machine session", "Restore readable protected session custody; an unreadable record is never replaced.")?;
-                    // Capacity past the take bound: no regrowth strands an unzeroized copy.
-                    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(65538));
-                    file.take(65537).read_to_end(&mut bytes).map_err(|_| SeError::invalid("machine session", "readable protected record"))?;
+                    let bytes = crate::state_files::read_protected(file, 65536).map_err(|_| SeError::invalid("machine session", "readable protected record"))?;
                     if bytes.len() > 65536 {return Err(SeError::invalid("machine session", "at most 64 KiB"));}
                     let pending=serde_json::from_slice(&bytes).map_err(|_| SeError::invalid("machine session", "the original protected record; preserve malformed state"))?;
                     (pending,Sha256::digest(&*bytes).into())

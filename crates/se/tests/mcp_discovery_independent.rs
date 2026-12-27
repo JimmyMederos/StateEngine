@@ -300,6 +300,21 @@ async fn compare_catalogues(
     }
     let bytes = serde_json::to_vec(&stdio)?.len();
     catalogue_cost(stdio_names.len(), bytes)?;
+    // Discovery must read the protected image hint before authenticating.
+    let path = state.join("ipc-image-cache.json");
+    let saved = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&path)?;
+        std::fs::write(&path, b"{")?;
+        std::io::Result::Ok((path, bytes))
+    })
+    .await??;
+    let refused = stdio_list(state, capability).await;
+    tokio::task::spawn_blocking(move || std::fs::write(saved.0, saved.1)).await??;
+    assert!(
+        refused?["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("protected executable cache"))
+    );
     Ok(())
 }
 

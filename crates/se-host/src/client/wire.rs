@@ -35,23 +35,6 @@ impl WireBytes {
     }
 }
 
-struct LimitedBuffer {
-    bytes: Zeroizing<Vec<u8>>,
-    limit: usize,
-}
-impl Write for LimitedBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(io::Error::other("IPC JSON exceeds its byte budget"));
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 struct ByteCount {
     bytes: usize,
     limit: usize,
@@ -72,18 +55,21 @@ impl Write for ByteCount {
 /// Count the entire JSON envelope, including window/marker/error metadata.
 /// A refusal writes no prefix or partial JSON to the channel.
 pub fn encode_json<T: Serialize>(value: &T, limit: usize) -> Result<WireBytes> {
-    encode_json_with(limit, |out| {
+    encode_json_with(limit, false, |out| {
         serde_json::to_writer(out, value).map_err(io::Error::other)
     })
 }
 
 /// Encode terminal JSON, charging the byte budget for its emitted escapes.
 pub fn encode_terminal_json<T: Serialize>(value: &T, limit: usize) -> Result<WireBytes> {
-    encode_json_with(limit, |out| se_types::terminal::write_json(out, value))
+    encode_json_with(limit, false, |out| {
+        se_types::terminal::write_json(out, value)
+    })
 }
 
 fn encode_json_with(
     limit: usize,
+    framed: bool,
     encode: impl Fn(&mut dyn Write) -> io::Result<()>,
 ) -> Result<WireBytes> {
     if limit == 0 || limit > MAX_FRAME_BYTES {
@@ -91,31 +77,55 @@ fn encode_json_with(
     }
     let mut count = ByteCount { bytes: 0, limit };
     encode(&mut count).map_err(|_| invalid("complete JSON within the negotiated byte budget"))?;
-    // Size without retaining bytes, then forbid growth of the protected buffer.
-    // Erasure covers its full allocation, including unused capacity.
-    let mut output = LimitedBuffer {
-        bytes: Zeroizing::new(Vec::with_capacity(count.bytes)),
-        limit: count.bytes,
-    };
-    encode(&mut output).map_err(|_| invalid("complete JSON within the negotiated byte budget"))?;
-    if output.bytes.len() != count.bytes {
+    let prefix = if framed { 4 } else { 0 };
+    let size = prefix + count.bytes;
+    let mut output = Zeroizing::new(Vec::with_capacity(size));
+    output.resize(size, 0);
+    if framed {
+        output[..4].copy_from_slice(&(count.bytes as u32).to_be_bytes());
+    }
+    let mut rest = &mut output[prefix..];
+    encode(&mut rest).map_err(|_| invalid("complete JSON within the negotiated byte budget"))?;
+    if !rest.is_empty() {
         return Err(invalid(
             "the same JSON byte count during sizing and encoding",
         ));
     }
-    Ok(WireBytes(output.bytes))
+    Ok(WireBytes(output))
 }
 
 pub use se_mcp::wire::decode_json;
 
-#[cfg(feature = "listener")]
-struct ExactByteCount {
+/// Keep small replies on the stack until their exact size is known. Spill
+/// to independent wiped blocks, never reallocating live bytes. Past the
+/// limit only count, so stream refusals still report the exact size.
+struct ReplyBuffer {
+    head: Zeroizing<[u8; 1024]>,
+    used: usize,
+    blocks: Vec<Zeroizing<Vec<u8>>>,
     bytes: usize,
+    limit: usize,
 }
-#[cfg(feature = "listener")]
-impl Write for ExactByteCount {
+impl Write for ReplyBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.bytes = self.bytes.saturating_add(bytes.len());
+        let before = self.bytes;
+        self.bytes = before.saturating_add(bytes.len());
+        if self.bytes <= self.limit {
+            if self.bytes <= self.head.len() {
+                self.head[before..self.bytes].copy_from_slice(bytes);
+                self.used = self.bytes;
+            } else if let Some(last) = self.blocks.last_mut()
+                && bytes.len() <= last.capacity() - last.len()
+            {
+                last.extend_from_slice(bytes);
+            } else {
+                // A large string may be followed by only one closing brace.
+                let capacity = before.min(16_384).max(bytes.len()).min(self.limit - before);
+                let mut block = Zeroizing::new(Vec::with_capacity(capacity));
+                block.extend_from_slice(bytes);
+                self.blocks.push(block);
+            }
+        }
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -123,49 +133,39 @@ impl Write for ExactByteCount {
     }
 }
 
-/// Encode a length-prefixed JSON frame, returning `Ok(Err(exact_bytes))` when
-/// the serialized JSON exceeds `limit` without allocating the payload buffer.
-#[cfg(feature = "listener")]
-pub(crate) fn encode_frame_checked<T: Serialize>(
+fn encode_frame_checked<T: Serialize>(
     value: &T,
     limit: usize,
 ) -> Result<std::result::Result<WireBytes, usize>> {
     if limit == 0 || limit > MAX_FRAME_BYTES {
         return Err(invalid("a nonzero budget at most 1 MiB"));
     }
-    let mut exact = ExactByteCount { bytes: 0 };
-    serde_json::to_writer(&mut exact, value)
-        .map_err(|_| invalid("serializable JSON for IPC frame"))?;
-    if exact.bytes > limit {
-        return Ok(Err(exact.bytes));
-    }
-    let mut output = LimitedBuffer {
-        bytes: Zeroizing::new(Vec::with_capacity(exact.bytes)),
-        limit: exact.bytes,
+    let mut output = ReplyBuffer {
+        head: Zeroizing::new([0; 1024]),
+        used: 0,
+        blocks: Vec::new(),
+        bytes: 0,
+        limit,
     };
     serde_json::to_writer(&mut output, value)
-        .map_err(|_| invalid("complete JSON within the negotiated byte budget"))?;
-    if output.bytes.len() != exact.bytes {
-        return Err(invalid(
-            "the same JSON byte count during sizing and encoding",
-        ));
+        .map_err(|_| invalid("serializable JSON for IPC frame"))?;
+    if output.bytes > limit {
+        return Ok(Err(output.bytes));
     }
-    let length =
-        u32::try_from(output.bytes.len()).map_err(|_| invalid("a bounded frame length"))?;
-    let mut frame = Zeroizing::new(Vec::with_capacity(4 + output.bytes.len()));
+    let length = u32::try_from(output.bytes).map_err(|_| invalid("a bounded frame length"))?;
+    let mut frame = Zeroizing::new(Vec::with_capacity(output.bytes + 4));
     frame.extend_from_slice(&length.to_be_bytes());
-    frame.extend_from_slice(&output.bytes);
+    frame.extend_from_slice(&output.head[..output.used]);
+    for block in output.blocks {
+        frame.extend_from_slice(&block);
+    }
     Ok(Ok(WireBytes(frame)))
 }
 
 pub fn encode_frame<T: Serialize>(value: &T, limit: usize) -> Result<WireBytes> {
-    let payload = encode_json(value, limit)?;
-    let length =
-        u32::try_from(payload.as_bytes().len()).map_err(|_| invalid("a bounded frame length"))?;
-    let mut frame = Zeroizing::new(Vec::with_capacity(4 + payload.as_bytes().len()));
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.extend_from_slice(payload.as_bytes());
-    Ok(WireBytes(frame))
+    encode_json_with(limit, true, |out| {
+        serde_json::to_writer(out, value).map_err(io::Error::other)
+    })
 }
 
 pub(crate) fn io_failure(stage: &str, error: io::Error) -> SeError {
@@ -428,7 +428,6 @@ fn result_ref(result: &crate::IpcResult) -> ResultRef<'_> {
     }
 }
 
-#[cfg(feature = "listener")]
 pub(crate) fn encode_response_checked(
     response: &crate::IpcResponse,
     limit: usize,
@@ -447,17 +446,8 @@ pub(crate) fn encode_response_checked(
 }
 
 pub fn encode_response(response: &crate::IpcResponse, limit: usize) -> Result<WireBytes> {
-    let request_id =
-        NonZeroU64::new(response.request_id).ok_or_else(|| invalid("a positive request ID"))?;
-    encode_frame(
-        &ResponseRef {
-            version: response.version.into(),
-            request_id,
-            generation: response.generation,
-            result: result_ref(&response.result),
-        },
-        limit,
-    )
+    encode_response_checked(response, limit)?
+        .map_err(|_| invalid("complete JSON within the negotiated byte budget"))
 }
 
 pub fn decode_response(

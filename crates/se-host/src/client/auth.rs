@@ -357,10 +357,17 @@ pub(crate) mod secret_bytes {
                 self,
                 mut seq: A,
             ) -> std::result::Result<Self::Value, A::Error> {
-                let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(65536));
+                // JSON has no sequence length hint. Most credentials fit in
+                // the first slab; wipe it before releasing it on overflow.
+                let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(128));
                 while let Some(byte) = seq.next_element::<u8>()? {
                     if bytes.len() == 65536 {
                         return Err(de::Error::custom("credential exceeds protected byte bound"));
+                    }
+                    if bytes.len() == bytes.capacity() {
+                        let mut full = zeroize::Zeroizing::new(Vec::with_capacity(65536));
+                        full.extend_from_slice(&bytes);
+                        bytes = full;
                     }
                     bytes.push(byte);
                 }

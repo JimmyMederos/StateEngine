@@ -38,7 +38,19 @@ pub struct McpPrincipal {
     pub agent: Option<se_types::AgentId>,
 }
 
+/// Host-less initialization facts. Role and project failures are independent.
+pub struct Initialization {
+    pub atlas: bool,
+    pub role: Result<Option<String>>,
+    pub project: Result<Option<String>>,
+}
+
 pub trait McpBackend {
+    /// A transport with a local seat can read all three facts on one pin.
+    fn local_initialization(&mut self) -> Option<Initialization> {
+        None
+    }
+
     /// An authenticated transport can witness possession during initialization.
     /// Anonymous initialization stays read-only and grants no tool authority.
     fn witness_initialization(
@@ -123,10 +135,7 @@ pub trait McpBackend {
         &mut self,
         _capability: Option<Arc<Secret>>,
     ) -> impl Future<Output = bool> + Send {
-        let atlas = self
-            .configured_atlas()
-            .and_then(std::result::Result::ok)
-            .unwrap_or(false);
+        let atlas = matches!(self.configured_atlas(), Some(Ok(true)));
         async move { atlas }
     }
     /// The Owner's private instructions for the presented seat's repository
@@ -187,21 +196,18 @@ async fn handle_initialize(
     backend: &mut impl McpBackend,
 ) -> Value {
     let unbound_note = unbound_note(backend, capability.as_ref());
-    let presented = capability.clone();
-    match backend.witness_initialization(capability).await {
+    match backend.witness_initialization(capability.clone()).await {
         Ok(()) => {
-            let atlas = backend.initialize_atlas(presented.clone()).await;
-            let role = backend.initialize_agent_role(presented.clone()).await;
-            let project = backend.initialize_project_instructions(presented).await;
+            let init = match backend.local_initialization() {
+                Some(local) => local,
+                None => Initialization {
+                    atlas: backend.initialize_atlas(capability.clone()).await,
+                    role: backend.initialize_agent_role(capability.clone()).await,
+                    project: backend.initialize_project_instructions(capability).await,
+                },
+            };
             let identity = backend.initialize_seat_identity();
-            let result = initialize(
-                params,
-                atlas,
-                identity.as_ref(),
-                role,
-                project,
-                unbound_note,
-            );
+            let result = initialize(params, init, identity.as_ref(), unbound_note);
             success(id, result)
         }
         Err(error) => rpc_error(
@@ -329,35 +335,32 @@ fn unbound_note(
 
 fn initialize(
     params: &Value,
-    atlas_enabled: bool,
+    init: Initialization,
     identity: Option<&crate::prompt::SeatIdentityHeader>,
-    role: Result<Option<String>>,
-    project: Result<Option<String>>,
     unbound_note: Option<&'static str>,
 ) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
-    let version = PROTOCOLS
-        .iter()
-        .find(|known| Some(**known) == requested)
-        .unwrap_or(&PROTOCOLS[0]);
+    let version = requested
+        .filter(|version| PROTOCOLS.contains(version))
+        .unwrap_or(PROTOCOLS[0]);
     // Role and project instructions that cannot be loaded are named to the seat
     // with their cause (the role record, file, configuration or project read),
     // never silently dropped.
-    let role = role.unwrap_or_else(|error| {
+    let warning = |what: &str, error: SeError| {
         Some(format!(
-            "This agent's saved role could not be loaded: {}. Tell the Owner.",
+            "This {what} could not be loaded: {}. Tell the Owner.",
             se_types::terminal::line(&error.to_string())
         ))
-    });
-    let project = project.unwrap_or_else(|error| {
-        Some(format!(
-            "This project's instructions could not be loaded: {}. Tell the Owner.",
-            se_types::terminal::line(&error.to_string())
-        ))
-    });
+    };
+    let role = init
+        .role
+        .unwrap_or_else(|e| warning("agent's saved role", e));
+    let project = init
+        .project
+        .unwrap_or_else(|e| warning("project's instructions", e));
     let prompt = match unbound_note {
-        Some(note) => crate::prompt::unbound_prompt(note, atlas_enabled),
-        None => crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity),
+        Some(note) => crate::prompt::unbound_prompt(note, init.atlas),
+        None => crate::prompt::seat_operating_prompt_with_identity(init.atlas, identity),
     };
     json!({
         "protocolVersion": version,
@@ -377,35 +380,27 @@ fn unauthenticated_tools_list(
     capability: &Option<Arc<Secret>>,
     id: &Value,
 ) -> Option<Value> {
-    if backend.is_external_seat() {
-        // An approved seat lists through its capability, as a launched agent
-        // does. Before approval it has none, so it lists from configuration.
+    let (atlas, audience) = if backend.is_external_seat() {
         if backend.external_seat_approved() {
             return None;
         }
-        let atlas = backend.configured_atlas().unwrap_or(Ok(false));
-        return Some(
-            match atlas.and_then(|atlas| tools(atlas, Audience::Agent)) {
-                Ok(result) => success(id.clone(), result),
-                Err(error) => rpc_error(id.clone(), -32603, &error.to_string()),
-            },
-        );
-    }
-    let explicit = params.get("_meta").is_some_and(|meta| {
-        !meta.is_object() || meta.get("stateengine.session-capability-v1").is_some()
-    });
-    let guest = capability.is_none() && !explicit && std::env::var_os("SE_SESSION").is_none();
-    if guest && let Some(atlas) = backend.configured_atlas() {
-        // A guest is offered only what a guest may call; the rest would
-        // refuse with session-required, so listing it wastes the context.
-        return Some(
-            match atlas.and_then(|atlas| tools(atlas, Audience::Guest)) {
-                Ok(result) => success(id.clone(), result),
-                Err(error) => rpc_error(id.clone(), -32603, &error.to_string()),
-            },
-        );
-    }
-    None
+        (
+            backend.configured_atlas().unwrap_or(Ok(false)),
+            Audience::Agent,
+        )
+    } else {
+        let explicit = params.get("_meta").is_some_and(|meta| {
+            !meta.is_object() || meta.get("stateengine.session-capability-v1").is_some()
+        });
+        if capability.is_some() || explicit || std::env::var_os("SE_SESSION").is_some() {
+            return None;
+        }
+        (backend.configured_atlas()?, Audience::Guest)
+    };
+    Some(match atlas.and_then(|atlas| tools(atlas, audience)) {
+        Ok(result) => success(id.clone(), result),
+        Err(error) => rpc_error(id.clone(), -32603, &error.to_string()),
+    })
 }
 
 /// Who a `tools/list` answers: a bound agent, or an unbound guest.
@@ -415,39 +410,45 @@ enum Audience {
     Guest,
 }
 
-/// Discovery comes only from core's generated registry; listing is read-only.
-/// It advertises input schemas only: MCP makes outputSchema optional, the
-/// output schemas are ~97% of the catalogue's bytes, and they remain public
-/// through `se schema`. Results still carry the schema-tagged structuredContent.
-/// A guest sees only the tools core admits for a guest.
-fn tools(atlas_available: bool, audience: Audience) -> Result<Value> {
-    let meta = |name: &str| {
-        se_core::ops::CATALOGUE.iter().find(|meta| {
-            matches!(meta.mcp, se_core::registry::McpExposure::Tool { name: tool, .. } if tool == name)
-        })
-        .copied()
-    };
-    let tools: Vec<Value> = se_core::ops::mcp_tools()?
-        .into_iter()
-        .filter(|tool| {
-            let meta = meta(tool.name);
-            let atlas = meta.is_some_and(|meta| meta.feature == se_core::registry::Feature::Atlas);
-            let admitted = match audience {
-                Audience::Agent => true,
-                Audience::Guest => meta.is_some_and(se_core::admission::guest_callable),
-            };
-            (atlas_available || !atlas) && admitted
-        })
-        .map(|tool| {
-            json!({
-                "name": tool.name,
-                "title": tool.title,
-                "description": tool.description,
-                "inputSchema": tool.input_schema,
+struct Tool {
+    atlas: bool,
+    guest: bool,
+    value: Value,
+}
+
+/// Only the static catalogue is shared. Session admission and Atlas
+/// availability are evaluated again for every discovery request.
+fn catalogue() -> Result<&'static [Tool]> {
+    static TOOLS: std::sync::OnceLock<Result<Vec<Tool>>> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(|| {
+        se_core::ops::mcp_tools()?.into_iter().map(|tool| {
+            let meta = se_core::ops::CATALOGUE.iter().find(|meta| {
+                matches!(meta.mcp, se_core::registry::McpExposure::Tool { name, .. } if name == tool.name)
+            }).copied();
+            Ok(Tool {
+                atlas: meta.is_some_and(|meta| meta.feature == se_core::registry::Feature::Atlas),
+                guest: meta.is_some_and(se_core::admission::guest_callable),
+                value: json!(tool),
             })
+        }).collect()
+    }).as_deref().map_err(|error| error.body.clone().into())
+}
+
+#[test]
+fn sessions_share_the_static_tool_catalogue() -> Result<()> {
+    assert!(std::ptr::eq(catalogue()?, catalogue()?));
+    Ok(())
+}
+
+fn tools(atlas_available: bool, audience: Audience) -> Result<Value> {
+    let tools = catalogue()?
+        .iter()
+        .filter(|tool| {
+            (atlas_available || !tool.atlas) && (audience == Audience::Agent || tool.guest)
         })
+        .map(|tool| tool.value.clone())
         .collect();
-    Ok(json!({"tools": tools}))
+    Ok(std::iter::once(("tools", Value::Array(tools))).collect())
 }
 
 async fn call(
@@ -663,7 +664,9 @@ pub(crate) fn error_value(error: &SeError) -> Result<Value> {
 }
 
 fn success(id: Value, result: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "result": result})
+    let mut reply = json!({"jsonrpc": "2.0", "id": id});
+    reply["result"] = result;
+    reply
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {

@@ -2,14 +2,12 @@
 use super::*;
 
 pub(super) fn send(
-    c: &Connection,
-    header: &EventHeader,
+    x: Ctx<'_>,
     body: EventBody<InputText>,
-    seq: i64,
-    revision: u64,
     facts: Value,
     authority: &ApplyAuthority<'_>,
 ) -> StoreResult<()> {
+    let (c, header, seq, revision) = (x.c, x.header, x.seq, x.revision);
     let EventBody::WorkMessageSent {
         message,
         work,
@@ -22,13 +20,13 @@ pub(super) fn send(
     else {
         return Err(invalid("work message dispatch"));
     };
-    if connection::mail_table(c)? != "message_deliveries" {
+    if x.info.schema_version < 3 {
         return Err(fail(
             StoreErrorCode::MigrationFailed,
             "shared work mail requires schema 3; start the native host with se up to perform its verified migration",
         ));
     }
-    notification::require_schema(c, quiet)?;
+    notification::require_schema(x.info, quiet)?;
     if authority.transition_floors.contains(&header.event) {
         work.validate_allow_empty().map_err(invalid)?;
     } else {
@@ -82,22 +80,17 @@ pub(super) fn send(
         );
         let held: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM assignments WHERE project_id=? AND assignee_id=? AND state IN ('open','working','blocked'))",crate::sql_value::sql_params![project,recipient],|row| row.get(0)).map_err(sql)?;
         if !(held && closing) {
-            principal::refuse_retired(c, &project, &recipient)?;
+            principal::refuse_retired(c, x.info, &project, &recipient)?;
         }
         c.execute("INSERT INTO message_deliveries(project_id,message_id,sent_seq,sender_id,recipient_id,message_kind,is_floor,revision) VALUES(?,?,?,?,?,?,1,?)",crate::sql_value::sql_params![project,message,seq,sender,recipient,kind,revision]).map_err(sql)?;
-        notification::sent(c, seq, &recipient, quiet)?;
+        notification::sent(x, &recipient, quiet, false)?;
         count(c, &project, &recipient, 1, seq)?;
     }
     codec::aux(c, seq, facts)
 }
 
-pub(super) fn mark(
-    c: &Connection,
-    header: &EventHeader,
-    body: EventBody<InputText>,
-    seq: i64,
-    revision: u64,
-) -> StoreResult<()> {
+pub(super) fn mark(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
+    let (c, header, seq, revision) = (x.c, x.header, x.seq, x.revision);
     let (message, recipient, column, tag, evidence) = match body {
         EventBody::MessageRead { message, recipient } => {
             (message, recipient, "read_seq", "read", None)
@@ -130,7 +123,7 @@ pub(super) fn mark(
     let counted = !matches!(recipient, Actor::Chief(_))
         && !crate::chief::is_home_owner(c, &project, &recipient)?;
     let recipient = actor_key(c, &recipient, &scope, false)?;
-    let current = connection::mail_table(c)? == "message_deliveries";
+    let current = x.info.schema_version >= 3;
     let selection = if current {
         "SELECT sent_seq,read_seq IS NULL AND dismissed_seq IS NULL AND superseded_by IS NULL,is_floor FROM message_deliveries WHERE project_id=? AND message_id=? AND recipient_id=?"
     } else {
