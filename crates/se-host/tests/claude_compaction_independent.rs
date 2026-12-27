@@ -317,6 +317,121 @@ fn verify_clean_compaction(
     summary(&read_value(&shown["agent"])?["session"], compact_offset)
 }
 
+/// The summary Claude writes after its marker, then a turn and what the person
+/// typed while it ran.
+fn summarized() -> Result<(Vec<u8>, String), Box<dyn std::error::Error>> {
+    let long = "   A step that is done.\n".repeat(400);
+    let left = "7. Pending Tasks:\n   - Ship the parser\n\n8. Current Work:\n   Tests run";
+    let text = format!(
+        "This session is being continued from a previous conversation that ran out of context.\n\n1. Primary Request and Intent:\n{long}\n{left}\n\nIf you need specific details from before compaction, read the transcript."
+    );
+    let mut bytes = line(chat("user", "summary", &text))?;
+    bytes.extend(line(chat("assistant", "after-summary", "back at work"))?);
+    bytes.extend(line(
+        json!({"type":"attachment","uuid":"typed","sessionId":CONVERSATION,
+        "attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},
+        "prompt":"cover empty input too"}}),
+    )?);
+    Ok((bytes, left.to_owned()))
+}
+
+/// What the provider wrote about a shortened conversation comes back to the
+/// agent: whole when it fits, else the open tasks on, and never past a budget.
+async fn verify_summary(cx: &CompactionCx<'_>, seeded: &CompactionSeed) -> Check {
+    let (bytes, left) = summarized()?;
+    let mut file = OpenOptions::new().append(true).open(&seeded.path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    cx.capture
+        .catch_up(
+            cx.admitted.clone(),
+            cx.conversation.clone(),
+            cx.native.clone(),
+            &bound()?,
+        )
+        .await?;
+    let mut snapshot = cx.execution.reader.snapshot(cx.scope.clone())?;
+    let mut read = Cx {
+        read: &mut snapshot,
+        admission: cx.admitted,
+    };
+    let at = UnixMicros::new(u64::try_from(now()?)?)?;
+    let mut ask = |limit: u16, byte_budget: u32, since: Option<se_types::Cursor>| {
+        let input = Resume {
+            source_failure: None,
+            limit,
+            since,
+            byte_budget,
+            preview_agent: None,
+        };
+        resume(input, at, &mut read)
+    };
+    let usual = ask(3, 8192, None)?;
+    let summary = usual
+        .provider_summary
+        .ok_or("no summary in a usual packet")?;
+    assert_eq!(
+        (summary.preview.as_str(), summary.complete),
+        (left.as_str(), false)
+    );
+    assert_eq!(
+        summary.omitted_bytes,
+        Some(summary.bytes - left.len() as u64)
+    );
+    let said: Vec<_> = usual
+        .recent_turns
+        .iter()
+        .map(|turn| turn.preview.as_str())
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "real assistant after compaction",
+            "back at work",
+            "cover empty input too"
+        ]
+    );
+    let whole = ask(3, 65536, None)?
+        .provider_summary
+        .ok_or("no whole summary")?;
+    assert!(whole.complete && whole.preview.starts_with("This session is being continued"));
+    // Once the summary is gone, nothing about it takes room of its own.
+    for budget in [2176, 3072, 4096, 5000, 6000] {
+        let packet = ask(3, budget, None)?;
+        assert!(packet.budget.used_bytes <= u64::from(budget), "{budget}");
+        let turns = |left: &&se_core::ops::continuity::Omission| left.section == "recent_turns";
+        let left_out = packet.omissions.iter().find(turns);
+        assert!(
+            left_out.is_some_and(|left| left.count > Some(0)),
+            "{budget}"
+        );
+        if budget > 3000 {
+            let last = packet.recent_turns.last().ok_or("no turn shown")?;
+            assert_eq!(last.preview, "cover empty input too", "{budget}");
+        }
+    }
+    let seen = ask(3, 8192, Some(usual.cursor))?;
+    assert!(
+        seen.provider_summary.is_none(),
+        "a summary already seen is not news"
+    );
+    let handoff = |budget: u32, read: &mut Cx<'_, _>| {
+        let input = serde_json::from_value(json!({"budget":budget}))?;
+        Ok::<_, Box<dyn std::error::Error>>(se_core::ops::continuity::handoff::export(input, read)?)
+    };
+    let text = handoff(8192, &mut read)?.text;
+    assert!(
+        text.contains("## The Provider's Last Summary") && text.contains(&left),
+        "{text}"
+    );
+    assert_eq!(text.matches("Ship the parser").count(), 1, "told twice");
+    let tight = handoff(1024, &mut read)?.text;
+    assert!(tight.contains("Ship the parser"), "{tight}");
+    assert!(handoff(512, &mut read)?.bytes <= 512);
+    snapshot.close()?;
+    Ok(())
+}
+
 async fn run_compaction_checks(
     cx: &CompactionCx<'_>,
     seeded: &CompactionSeed,
@@ -373,6 +488,7 @@ async fn run_compaction_checks(
             seeded.compact_offset,
         )?;
         snapshot.close()?;
+        verify_summary(cx, seeded).await?;
     }
     Ok(())
 }

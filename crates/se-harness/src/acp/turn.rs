@@ -8,6 +8,7 @@ pub use payload::{
 };
 pub(super) use payload::{bounded_permission_tool, text};
 use payload::{bounded_tool_capture, fit, is_edit_tool};
+use se_core::ops::continuity::recorded_for;
 use se_types::{Result, SeError};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -710,7 +711,7 @@ impl Turn {
             "terminal_reply": "absent",
             "request": self.request,
             "input_key": self.input_key,
-            "offered_input": self.input,
+            "offered_input": recorded_for(se_store::Role::User, &self.input),
             "input_echo": self.echo.snapshot(&self.input),
             "messages": self.messages,
             "tools": self.tools,

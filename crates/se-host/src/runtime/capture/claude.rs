@@ -1,5 +1,6 @@
 //! Text records from the pinned Claude JSONL source. The stable record uuid is
 //! the item identity; requestId can span several records and is not a turn key.
+use se_core::ops::continuity::recorded_for;
 use se_types::{Body, ProviderSessionId, Result, SeError};
 use serde_json::Value;
 pub struct TextRecord {
@@ -21,6 +22,11 @@ pub fn decode(bytes: &[u8], conversation: &ProviderSessionId) -> Result<Option<T
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("an explicit string record type"))?;
+    if kind == "attachment"
+        && let Some(typed) = typed_mid_turn(object, conversation)?
+    {
+        return Ok(Some(typed));
+    }
     if kind != "user" && kind != "assistant" {
         return decode_metadata_record(object, kind, conversation);
     }
@@ -30,13 +36,7 @@ pub fn decode(bytes: &[u8], conversation: &ProviderSessionId) -> Result<Option<T
     if object.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return Ok(None);
     }
-    let vendor_turn = object
-        .get("uuid")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("a stable vendor record uuid"))?;
-    if vendor_turn.is_empty() || vendor_turn.len() > 512 || vendor_turn.contains('\0') {
-        return Err(invalid("a bounded nonempty vendor record uuid"));
-    }
+    let vendor_turn = vendor_uuid(object)?;
     let message = object
         .get("message")
         .and_then(Value::as_object)
@@ -63,6 +63,56 @@ pub fn decode(bytes: &[u8], conversation: &ProviderSessionId) -> Result<Option<T
         },
         text: Body::new(text)?,
     }))
+}
+
+/// What the person typed while the agent worked. Claude hands it to the model
+/// in an attachment and writes no user record of it. Messages of other agents,
+/// notices and attachments of any other shape stay bookkeeping; a person's own
+/// that cannot be read is refused like any other turn of theirs.
+fn typed_mid_turn(
+    object: &serde_json::Map<String, Value>,
+    conversation: &ProviderSessionId,
+) -> Result<Option<TextRecord>> {
+    let Some(held) = object.get("attachment") else {
+        return Ok(None);
+    };
+    let says = |key: &str, value: &str| held.get(key).and_then(Value::as_str) == Some(value);
+    let person = held.pointer("/origin/kind").and_then(Value::as_str) == Some("human");
+    if !says("type", "queued_command") || !says("commandMode", "prompt") || !person {
+        return Ok(None);
+    }
+    if object.get("sessionId").and_then(Value::as_str) != Some(conversation.as_str()) {
+        return Err(invalid(
+            "the actual bound conversation on a prompt a person queued",
+        ));
+    }
+    if object.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        return Ok(None);
+    }
+    let vendor_turn = vendor_uuid(object)?;
+    let prompt = held
+        .get("prompt")
+        .ok_or_else(|| invalid("the prompt a person queued"))?;
+    let text = extract_content_text(prompt, "user")?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(TextRecord {
+        vendor_turn: vendor_turn.into(),
+        role: se_store::Role::User,
+        text: Body::new(text)?,
+    }))
+}
+
+fn vendor_uuid(object: &serde_json::Map<String, Value>) -> Result<&str> {
+    let uuid = object
+        .get("uuid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("a stable vendor record uuid"))?;
+    if uuid.is_empty() || uuid.len() > 512 || uuid.contains('\0') {
+        return Err(invalid("a bounded nonempty vendor record uuid"));
+    }
+    Ok(uuid)
 }
 
 fn decode_metadata_record(
@@ -117,7 +167,7 @@ fn decode_metadata_record(
             reason: None,
             delivery: se_core::ops::queued_input::Delivery::Unresolved,
             outcome_position: None,
-            text: Some(text.into()),
+            text: Some(recorded_for(se_store::Role::User, text).into_owned()),
         });
     }
     Ok(Some(TextRecord {
@@ -277,6 +327,70 @@ mod tests {
             json!({"type":"mode","sessionId":"bound-session"}),
         ] {
             assert!(decode(&serde_json::to_vec(&value)?, &session)?.is_some());
+        }
+        Ok(())
+    }
+
+    /// The records Claude Code 2.1 writes for a message typed while it works.
+    #[test]
+    fn only_what_a_person_typed_mid_turn_becomes_their_turn()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let session = ProviderSessionId::new("bound-session")?;
+        let record = |prompt: Value, mode: &str, origin: Value, side: bool| {
+            json!({"type":"attachment", "uuid":"typed-1", "sessionId":"bound-session",
+                "isSidechain":side, "attachment":{"type":"queued_command", "prompt":prompt,
+                "commandMode":mode, "origin":origin}})
+        };
+        let read = |value: Value| -> Result<TextRecord> {
+            let bytes = serde_json::to_vec(&value).map_err(|_| invalid("test JSON"))?;
+            decode(&bytes, &session)?.ok_or_else(|| invalid("a record"))
+        };
+        let person = || json!({"kind":"human"});
+        let blocks = json!([{"type":"text","text":"Any language."},
+            {"type":"image","source":{"type":"base64","data":"AA=="}}]);
+        for prompt in [json!("Any language."), blocks] {
+            let typed = read(record(prompt, "prompt", person(), false))?;
+            assert_eq!(typed.role, se_store::Role::User);
+            assert_eq!(typed.vendor_turn, "typed-1");
+            assert_eq!(typed.text.as_str(), "Any language.");
+        }
+        let text = || json!("Any language.");
+        for other in [
+            record(text(), "prompt", json!({"kind":"peer"}), false),
+            record(text(), "prompt", Value::Null, false),
+            record(text(), "task-notification", person(), false),
+            record(text(), "prompt", person(), true),
+            record(json!([{"type":"new-shape"}]), "prompt", Value::Null, false),
+            record(json!(""), "prompt", person(), false),
+            json!({"type":"attachment","sessionId":"bound-session","attachment":{"type":"file"}}),
+        ] {
+            assert_eq!(read(other)?.role, se_store::Role::System);
+        }
+        // Passing over what a person typed would lose it without a word.
+        let mut unnamed = record(text(), "prompt", person(), false);
+        unnamed["uuid"] = Value::Null;
+        let mut unbound = record(text(), "prompt", person(), false);
+        unbound
+            .as_object_mut()
+            .and_then(|record| record.remove("sessionId"))
+            .ok_or("no session to leave out")?;
+        let mut foreign = record(text(), "prompt", person(), false);
+        foreign["sessionId"] = json!("another-session");
+        for lost in [
+            record(json!([{"type":"new-shape"}]), "prompt", person(), false),
+            record(json!([{"type":"text","text":7}]), "prompt", person(), false),
+            record(Value::Null, "prompt", person(), false),
+            record(
+                json!("x".repeat(Body::MAX_BYTES + 1)),
+                "prompt",
+                person(),
+                false,
+            ),
+            unnamed,
+            unbound,
+            foreign,
+        ] {
+            assert!(read(lost).is_err());
         }
         Ok(())
     }

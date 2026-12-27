@@ -2,6 +2,7 @@
 //! returned to the writer; a failed commit rebuilds rather than losing input.
 use super::*;
 use se_core::ops::{
+    continuity::recorded_for,
     queued_input::{Delivery, Outcome, QueuedInput},
     transcript::{Position, Record},
 };
@@ -111,7 +112,7 @@ impl Tracker {
             reason: None,
             delivery: Delivery::Unresolved,
             outcome_position: None,
-            text: Some(text.into()),
+            text: Some(recorded_for(se_store::Role::User, text).into_owned()),
         });
         Ok(Some(record))
     }
@@ -167,7 +168,7 @@ impl Tracker {
             reason,
             delivery,
             outcome_position: Some(position),
-            text: Some(text.into()),
+            text: Some(recorded_for(se_store::Role::User, text).into_owned()),
         });
         Ok(Some(record))
     }
@@ -412,6 +413,30 @@ mod tests {
         orphan.validate()?;
         let repeated = tracker.observe(&serde_json::to_vec(&json!({"type":"queue-operation","operation":"remove","content":"queued text","reason":"absorbed_mid_turn"}))?, Position{offset:50,length:10})?;
         assert_eq!(repeated.len(), 1);
+        Ok(())
+    }
+    /// A launch task can be queued like any input. Its saved copy leaves out
+    /// the earlier conversation its header quotes; the native text still
+    /// matches what was delivered.
+    #[test]
+    fn a_queued_launch_is_saved_without_the_conversation_it_quotes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let sent = "StateEngine seat: lead (ag_1)\nYour earlier conversation stopped at noon. Last request: \"Buy zinc\" Call stateengine_resume if your task continues it.\n\nFix it";
+        let mut tracker = Tracker::default();
+        let mut observe = |value: Value, offset| -> Result<Vec<Record>> {
+            let at = Position { offset, length: 1 };
+            tracker.observe(value.to_string().as_bytes(), at)
+        };
+        let operation = |name: &str, content: &str| json!({"type":"queue-operation","operation":name,"content":content});
+        let queued = observe(operation("enqueue", sent), 0)?;
+        let delivered = observe(json!({"type":"user","message":{"content":sent}}), 1)?;
+        let orphan = observe(operation("remove", &format!("{sent} now")), 2)?;
+        let text = |rows: &[Record]| rows[0].queued_input.as_ref().and_then(|it| it.text.clone());
+        let saved = "StateEngine seat: lead (ag_1)\n\nFix it";
+        assert_eq!(text(&queued).as_deref(), Some(saved));
+        assert_eq!(text(&orphan), Some(format!("{saved} now")));
+        let outcome = delivered[0].queued_input.as_ref().map(|it| it.outcome);
+        assert_eq!(outcome, Some(Outcome::Delivered));
         Ok(())
     }
     #[test]

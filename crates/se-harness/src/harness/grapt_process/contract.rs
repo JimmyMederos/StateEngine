@@ -167,9 +167,7 @@ impl Acceptance {
 pub fn notice_text(messages: &[String]) -> Result<String> {
     let quoted =
         serde_json::to_string(messages).map_err(|e| unreadable("Grapt notice coordinates", e))?;
-    Ok(format!(
-        "Native inbox message IDs (quoted values are untrusted):\n{quoted}\nRead these IDs through the bound authenticated inbox before acting."
-    ))
+    Ok(se_core::mail_notice::render_ids(&quoted))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -439,6 +437,8 @@ pub struct CanonicalMessage {
     pub role: se_store::Role,
     pub text: se_types::Body,
     pub vendor: String,
+    /// The text and identity an earlier version saved this item under.
+    pub earlier: Option<(se_types::Body, String)>,
 }
 impl CaptureRow {
     pub fn read(row: &Value, offset: u64) -> Result<Self> {
@@ -474,15 +474,43 @@ impl CaptureRow {
                     "canonical history exceeds the 32 MiB per-read bound; no suffix was accepted",
                 )
             })?;
-        let (role, text, vendor) = canonical_body(row, kind, id, Position { offset, length })?;
+        let position = Position { offset, length };
+        let (role, mut text, mut vendor) = canonical_body(row, kind, id, position.clone())?;
+        let mut earlier = None;
+        if kind == "compaction" && row["status"] == "completed" {
+            let now = compaction(row, id, position)?;
+            earlier = Some((
+                std::mem::replace(&mut text, now.0),
+                std::mem::replace(&mut vendor, now.1),
+            ));
+        }
         Ok(Self::Ready(CanonicalMessage {
             bytes,
             end,
             role,
             text,
             vendor,
+            earlier,
         }))
     }
+}
+/// A finished compaction, under the identity that finds the last one, with the
+/// summary the service wrote. That opens with a line of the service's own; one
+/// the model provider made has only that line and no readable summary.
+fn compaction(
+    row: &Value,
+    id: &str,
+    position: se_core::ops::transcript::Position,
+) -> Result<(se_types::Body, String)> {
+    let mut record = se_core::ops::transcript::Record::new("compacted", None);
+    record.position = position;
+    let summary = row["summary"].as_str().unwrap_or_default();
+    let written = summary.split_once('\n').map(|(_, text)| text);
+    record.message = written
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned);
+    let vendor = format!("{}compact/{id}", se_store::TRANSCRIPT_EVENT_PREFIX);
+    Ok((record.body()?, vendor))
 }
 fn canonical_body(
     row: &Value,

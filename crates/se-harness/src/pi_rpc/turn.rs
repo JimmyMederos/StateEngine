@@ -2,6 +2,7 @@
 //! `CompletedTurn` and `ActiveProgress` records consumed by `se-host`.
 use super::{failure, permission::pi_tool_kind};
 use crate::acp::{ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText, TurnItem};
+use se_core::ops::continuity::recorded_for;
 use se_types::Result;
 use serde_json::{Value, json};
 
@@ -283,7 +284,7 @@ impl PiTurn {
     pub fn interrupted_prefix(&self) -> Value {
         json!({
             "input_key": self.input_key,
-            "input": self.input,
+            "input": recorded_for(se_store::Role::User, &self.input),
             "messages": self.messages,
             "provisional_stream": self.stream_text,
             "tools": self.tools,

@@ -75,11 +75,10 @@ pub fn next(
                 "the original captured text record no longer decodes",
             )
         })?;
+        // Those bytes are verified above, so an earlier version read them as
+        // other records than this one does. Nothing in them is new.
         if request.request.new_offset != to {
-            return Err(scope::unreadable(
-                "captured source range",
-                "the original committed range differs; preserve its cursor",
-            ));
+            return Ok(None);
         }
         return Ok(Some((request, true)));
     }

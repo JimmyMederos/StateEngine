@@ -414,6 +414,7 @@ fn role_delivered_in_start_instructions_with_and_without_project_instructions() 
             complete: true,
         },
         saved_note: se_mcp::prompt::StartupNote::None,
+        earlier: Ok(None),
         chief: false,
     };
     let rendered = header.render();

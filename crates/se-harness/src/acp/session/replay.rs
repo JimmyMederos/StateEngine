@@ -7,6 +7,7 @@
 //! latest successful exchange or forging conversation text from the latest
 //! successful exchange onward is refused.
 use super::CapturedMessage;
+use se_core::ops::continuity::recorded_for;
 use std::{borrow::Cow, collections::HashSet};
 
 #[derive(Debug, Clone, Default)]
@@ -490,6 +491,10 @@ fn collapse_replay(replay: &[CapturedMessage]) -> Vec<CapturedMessage> {
                 text: normalized,
             });
         }
+    }
+    // The agent replays the whole launch message, not what was saved of it.
+    for message in collapsed.iter_mut().filter(|it| it.role == "user") {
+        message.text = recorded_for(se_store::Role::User, &message.text).into_owned();
     }
     collapsed
 }

@@ -144,6 +144,18 @@ enum DiffOutcome {
     CliFallback(String),
 }
 
+/// Whether `root` or a folder above it has Git's own entry. One that cannot
+/// be looked at counts, so that a failed read is never taken for its absence.
+pub fn has_git(root: &Path) -> bool {
+    root.ancestors().any(|folder| {
+        let found = std::fs::symlink_metadata(folder.join(".git"));
+        found.map_or_else(
+            |error| error.kind() != std::io::ErrorKind::NotFound,
+            |_| true,
+        )
+    })
+}
+
 pub fn changed_paths(
     root: &Path,
     base: &str,

@@ -15,6 +15,8 @@
 //! 6. Resume after a 429 prompt error followed by a successful prompt (with or
 //!    without divergent echo) -> succeeds when the provider rolls back the
 //!    errored prompt, and refuses when the provider drops the subsequent turn.
+//! 7. A new launch quotes the earlier conversation -> no saved record keeps the
+//!    quote, not even of an interrupted prompt, and the launch still resumes.
 #![cfg(target_os = "linux")]
 
 #[path = "../../test-support/home_reaper.rs"]
@@ -330,6 +332,24 @@ for raw in sys.stdin:
                 emit_text(reply)
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
                 emit_text(auto)
+        elif scenario == "quoted":
+            task = text.rsplit("\n", 1)[-1]
+            if task == "cut":
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": text}},
+                    },
+                })
+                emit_text("partial " + task)
+                with open(state_file + ".cut", "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                sys.exit(1)
+            save_hist(load_hist() + [["user", text], ["assistant", "reply to " + task]])
+            emit_text("reply to " + task)
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
         elif scenario in ("resume-err-rollback", "resume-err-dropped", "resume-err-echo"):
             if loaded:
                 emit_text("Resumed after error ok")
@@ -939,5 +959,55 @@ fn resume_after_prompt_error_accepts_rollback_and_echo_and_refuses_dropped_turn(
         combined.contains("Loaded history differs from committed text"),
         "expected replay mismatch refusal, got:\n{combined}"
     );
+    Ok(())
+}
+
+/// Bug: a launch's first message was saved without the earlier conversation it
+/// quotes, but an interrupted prompt kept the quote, and resume compared the
+/// agent's whole message with the saved one and refused it.
+#[test]
+fn a_quoted_earlier_conversation_is_not_saved_and_does_not_block_resume() -> Check {
+    const QUOTE: &str = "Your earlier conversation stopped at ";
+    let root = TempRoot::new("quoted")?;
+    let (home, repo) = (root.path().join("home"), root.path().join("repo"));
+    let (fake, state) = (root.path().join("fake-acp.py"), root.path().join("w.json"));
+    init_git_repo(&repo)?;
+    write_fake_acp(&fake)?;
+    let _guard = arm_host_guard(&home, &repo)?;
+    let path = repo.to_str().ok_or("utf8")?;
+    let _ = run_se_json(
+        &home,
+        &repo,
+        &["init", "--repo", path, "--preset", "default"],
+    )?;
+    setup_agent(&home, &repo, &fake, "worker", "quoted", &state)?;
+    let wait = |needle: &str| {
+        wait_until(Duration::from_secs(15), needle, || {
+            history_contains(&home, &repo, "worker", needle).then_some(())
+        })
+    };
+    let launch = ["launch", "worker", "--detach", "--task"];
+    for (task, resume) in [("first", false), ("second", false), ("third", true)] {
+        let mut args = launch.to_vec();
+        args.push(task);
+        args.extend(resume.then_some("--resume"));
+        let _ = run_se_json(&home, &repo, &args)?;
+        wait(&format!("reply to {task}"))?;
+        // The agent was told, and holds the whole message.
+        assert_eq!(fs::read_to_string(&state)?.contains(QUOTE), task != "first");
+        let _ = run_se_json(&home, &repo, &["stop", "worker"])?;
+    }
+    // This agent dies in its first prompt, which the launch may report.
+    let _ = run_se(
+        &home,
+        &repo,
+        &["launch", "worker", "--detach", "--task", "cut"],
+    )?;
+    wait("acp-interrupted-prefix")?;
+    assert!(fs::read_to_string(root.path().join("w.json.cut"))?.contains(QUOTE));
+    let saved = history_json(&home, &repo, "worker").ok_or("no history")?;
+    let saved = saved.to_string();
+    assert!(saved.contains("offered_input") && saved.contains("input_echo"));
+    assert!(!saved.contains(QUOTE), "{saved}");
     Ok(())
 }

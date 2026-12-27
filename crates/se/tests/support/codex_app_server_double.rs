@@ -6,7 +6,8 @@
 //! turn completes only when the judge writes `release-<turn>` into the login
 //! home; the connection that holds the thread then reports `turn/completed`.
 //! Every observation is a witness file under `<login>/witness`. A judge can
-//! also have the server run a command as its own child (`probe-<n>.json`).
+//! also have the server run a command as its own child (`probe-<n>.json`), or
+//! report each turn's input as a completed item, as Codex does (`items`).
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -37,6 +38,7 @@ const MAX_FRAME: u64 = 4 * 1024 * 1024;
 struct Turn {
     id: String,
     status: &'static str,
+    input: Value,
 }
 struct Thread {
     result: Value,
@@ -168,6 +170,26 @@ impl Server {
         result["thread"]["status"] = json!({"type": if active { "active" } else { "idle" }});
         Ok(result)
     }
+    /// The person's message of `turn` as Codex completes it: in the rollout,
+    /// and then as the returned event. Nothing unless the judge wants `items`.
+    fn message(&self, thread: &str, turn: &str) -> io::Result<Option<Value>> {
+        if !self.home.join("items").exists() {
+            return Ok(None);
+        }
+        let threads = self.threads.lock().map_err(|_| poisoned())?;
+        let held = threads.get(thread).ok_or_else(poisoned)?;
+        let input = held.turns.iter().find(|held| held.id == turn);
+        let input = &input.ok_or_else(poisoned)?.input;
+        let item =
+            |kind: &str| json!({"id": format!("said-{turn}"), "type": kind, "content": input});
+        let line = json!({"type": "event_msg", "payload": {"type": "item_completed",
+            "thread_id": thread, "turn_id": turn, "item": item("UserMessage")}});
+        let rollout = held.result["thread"]["path"].as_str().unwrap_or_default();
+        let mut rollout = std::fs::OpenOptions::new().append(true).open(rollout)?;
+        rollout.write_all(format!("{line}\n").as_bytes())?;
+        Ok(Some(json!({"method": "item/completed", "params": {
+            "threadId": thread, "turnId": turn, "item": item("userMessage")}})))
+    }
     /// Complete each released in-progress turn of `thread` exactly once.
     fn released(&self, thread: &str) -> io::Result<Vec<String>> {
         let mut threads = self.threads.lock().map_err(|_| poisoned())?;
@@ -250,6 +272,15 @@ impl Connection {
                 return;
             };
             for turn in done {
+                match server.message(&thread, &turn) {
+                    Ok(None) => {}
+                    Ok(Some(said)) if self.send(said.to_string().as_bytes(), 1).is_ok() => {}
+                    outcome => {
+                        let error = format!("the turn's message was not reported: {outcome:?}");
+                        let _ = server.witness("item-error", &json!({"error": error}));
+                        return;
+                    }
+                }
                 let event = json!({"method": "turn/completed", "params": {
                     "threadId": thread, "turn": {"id": turn, "status": "completed", "items": []}}});
                 if self.send(event.to_string().as_bytes(), 1).is_err() {
@@ -412,11 +443,15 @@ impl Connection {
             entry.turns.push(Turn {
                 id: turn.clone(),
                 status: "inProgress",
+                input: params["input"].clone(),
             });
             entry.turns.len()
         };
         *self.thread.lock().map_err(|_| poisoned())? = Some(thread.clone());
-        server.witness(&format!("turn-{thread}-{count}"), &json!({"turn": turn}))?;
+        server.witness(
+            &format!("turn-{thread}-{count}"),
+            &json!({"turn": turn, "input": params["input"]}),
+        )?;
         let shape = json!({"id": turn, "status": "inProgress", "items": []});
         let started = json!({"method": "turn/started",
             "params": {"threadId": thread, "turn": shape}});

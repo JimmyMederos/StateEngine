@@ -2,6 +2,7 @@
 //! The same bounded writer and pinned capture consumer serve managed sessions.
 use super::*;
 mod context;
+pub(super) mod windows;
 use crate::{
     adoption::{Action, NativeCall},
     client::lease::Deadline,
@@ -64,7 +65,10 @@ impl HostedRouter {
             return self.adopted_context(input, identity.agent, deadline).await;
         }
         let identity = observed_identity(&input, &provider, self.execution.generation)?;
-        let _serial = if input.action == Action::Mail {
+        // A window already observed is only read, so its hook need not wait
+        // for a capture in progress while the provider waits for the hook.
+        let recalled = input.action == Action::Recall && self.sources.windows.holds(&identity)?;
+        let _serial = if input.action == Action::Mail || recalled {
             None
         } else {
             Some(
@@ -90,9 +94,11 @@ impl HostedRouter {
             generation: owner.generation,
         };
         let mut state = "observed";
-        if !matches!(input.action, Action::Mail | Action::End) {
+        if !recalled && !matches!(input.action, Action::Mail | Action::End) {
+            self.retire_dead_window(&identity, &owner, deadline).await?;
+            let window = windows::Window::of(&identity, &input, &provider);
             state = self
-                .capture_observed(&input, &identity, &owner, &admitted, deadline)
+                .capture_observed(window, &owner, &admitted, deadline)
                 .await?;
         }
         let mail = if input.action == Action::Mail {
@@ -106,21 +112,22 @@ impl HostedRouter {
         } else {
             None
         };
+        let mut context = None;
+        if input.action == Action::Recall && self.sources.windows.holds(&identity)? {
+            // This window has no StateEngine tools, only the project's shell.
+            let more = "`se atlas impact --diff` lists what uncommitted edits still need.";
+            let text = recall::text(&self.execution, admitted.clone(), more, deadline).await;
+            context = Some(text);
+        }
         if input.action == Action::End {
-            self.end_observed(
-                &input,
-                &provider,
-                identity.clone(),
-                owner,
-                admitted,
-                deadline,
-            )
-            .await?;
+            let window = windows::Window::of(&identity, &input, &provider);
+            self.end_observed(window, owner, admitted, false, deadline)
+                .await?;
             state = "ended";
         }
         Ok(crate::OperationOutput {
             schema: "se.adoption/1".into(),
-            value: json!({"state":state,"agent":identity.agent,"session":identity.session,"mail":mail}),
+            value: json!({"state":state,"agent":identity.agent,"session":identity.session,"mail":mail,"context":context}),
             window: None,
         })
     }
@@ -184,12 +191,12 @@ impl HostedRouter {
     }
     async fn capture_observed(
         &self,
-        input: &crate::adoption::Input,
-        identity: &crate::SessionIdentity,
+        window: windows::Window,
         owner: &Admission,
         admitted: &Admission,
         deadline: &Deadline,
     ) -> Result<&'static str> {
+        let (input, identity) = (&window.input, &window.identity);
         let agent = identity.agent.clone();
         let session = identity.session.clone();
         let kind = input.kind;
@@ -220,6 +227,9 @@ impl HostedRouter {
                 })
                 .await?;
             self.adoption_commit(batch, deadline).await?;
+            // The session is active from here on. Should the window die, the
+            // next one has to find it, whatever becomes of this capture.
+            self.sources.windows.saw(window.clone())?;
             if matches!(handle.binding(identity.clone())?, Read::Absent { .. }) {
                 let source =
                     ops::process_commit::session_credential_id(&session, "capture-source")?;
@@ -238,7 +248,7 @@ impl HostedRouter {
                     )
                     .await?;
             }
-            if input.action != Action::Start {
+            if !matches!(input.action, Action::Start | Action::Recall) {
                 handle
                     .catch_up(
                         admitted.clone(),
@@ -333,27 +343,52 @@ impl HostedRouter {
             .await?;
         Ok((page, ended))
     }
+    /// End an observed session after its last text is saved. `died` names one
+    /// whose window went without saying so. Its text is saved if it still can
+    /// be: a session nobody will signal again must not hold back the next one.
     async fn end_observed(
         &self,
-        input: &crate::adoption::Input,
-        provider: &se_proc::native_ipc::NativeIpcPeer,
-        identity: crate::SessionIdentity,
+        window: windows::Window,
         owner: Admission,
         admitted: Admission,
+        died: bool,
         deadline: &Deadline,
     ) -> Result<()> {
+        let windows::Window {
+            identity,
+            input,
+            binding,
+            ..
+        } = window;
         let agent = identity.agent.clone();
         let session = identity.session.clone();
         let handle = self.adoption_capture();
+        let mut reason = if died {
+            "provider process ended without a session end signal".to_owned()
+        } else {
+            "provider signalled session end".to_owned()
+        };
         if matches!(handle.binding(identity.clone())?, Read::Present { .. }) {
-            handle
-                .catch_up(
-                    admitted.clone(),
-                    input.conversation.clone(),
-                    input.transcript.clone(),
-                    deadline,
-                )
-                .await?;
+            let (conversation, transcript) = (input.conversation.clone(), input.transcript.clone());
+            // The next window reads the same transcript from its start, so what
+            // a dead one leaves unread is late, not lost.
+            let bound = if died {
+                deadline.stage(std::time::Duration::from_secs(2))?
+            } else {
+                deadline.clone()
+            };
+            let saved = handle
+                .catch_up(admitted.clone(), conversation, transcript, &bound)
+                .await;
+            match saved {
+                Err(error) if died => {
+                    let why = se_types::terminal::preview_line(&error.body.message(), 300, "…");
+                    reason = format!("{reason}; its last text was not saved then: {why}");
+                }
+                saved => {
+                    saved?;
+                }
+            }
         }
         let selected = session.clone();
         let batch = self
@@ -364,7 +399,7 @@ impl HostedRouter {
                     .map_err(|e| store_error(&e))?
                 {
                     Read::Absent { .. } => Ok(None),
-                    _ => ops::adoption::end(kernel, selected, cx),
+                    _ => ops::adoption::end(kernel, selected, &reason, cx),
                 }
             })
             .await?;
@@ -379,17 +414,16 @@ impl HostedRouter {
         // capture for this adopted session, so its pin metadata is retired
         // with it; keeping it would leak one file per adopted session and
         // overflow the protected inventory on the next host start.
-        handle.retire(identity, true, deadline).await?;
+        handle.retire(identity.clone(), true, deadline).await?;
         let state_dir = self.execution.state_directory.clone();
-        let (generation, binding, input) =
-            (self.execution.generation, provider.binding(), input.clone());
+        let generation = self.execution.generation;
         self.execution
             .blocking
             .run_owned(deadline, move || {
                 crate::adoption::metadata::forget(&state_dir, generation, &binding, &input)
             })
             .await?;
-        Ok(())
+        self.sources.windows.closed(&identity)
     }
 }
 impl AdmittedExchange {

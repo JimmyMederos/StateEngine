@@ -1,7 +1,9 @@
 //! Bounded newline framing and unambiguous JSON-RPC envelopes.
 use super::failure;
+use se_core::ops::continuity::quoted_in;
 use se_types::Result;
 use serde_json::Value;
+use std::borrow::Cow;
 
 pub(super) use crate::stdio_transport::rpc::MAX_FRAME;
 /// The largest frame accepted from an agent. One edit of a large file can
@@ -548,17 +550,23 @@ impl EchoState {
             Self::None => return None,
             Self::Matching(n) if *n == input.len() => return None,
             Self::Matching(n) => {
-                let normalized =
-                    super::session::replay::normalize_newlines(input.get(..*n).unwrap_or_default());
+                let echoed = prefix_to_save(input, *n);
+                let normalized = super::session::replay::normalize_newlines(&echoed);
                 format!(
                     "Agent echoed a partial prompt ({n} of {} bytes); original input preserved: {}",
                     input.len(),
                     se_types::terminal::preview_line(&normalized, 1024, "...")
                 )
             }
-            Self::Diverged { preview, total, .. } => format!(
-                "Agent echoed a modified prompt ({total} bytes); original input preserved: {preview}"
-            ),
+            Self::Diverged { preview, total, .. } => match preview_to_save(input, preview) {
+                Some(echoed) => format!(
+                    "Agent echoed a modified prompt ({total} bytes); original input preserved: {echoed}"
+                ),
+                // Worded so that resume never takes it for what was echoed.
+                None => {
+                    format!("Agent echoed a modified prompt ({total} bytes); {ECHO_WITHHELD}")
+                }
+            },
         };
         Some(super::turn::TurnNote {
             kind: super::turn::TurnNoteKind::EchoDivergence,
@@ -568,15 +576,43 @@ impl EchoState {
     pub(super) fn snapshot(&self, input: &str) -> String {
         match self {
             Self::None => String::new(),
-            Self::Matching(n) => input.get(..*n).unwrap_or_default().to_owned(),
-            Self::Diverged { preview, .. } => preview.clone(),
+            Self::Matching(n) => prefix_to_save(input, *n).into_owned(),
+            Self::Diverged { preview, .. } => preview_to_save(input, preview)
+                .unwrap_or(ECHO_WITHHELD)
+                .to_owned(),
         }
     }
+}
+
+/// The first `length` bytes of `input`, without what they hold of the earlier
+/// conversation a launch quotes, as the input itself is saved.
+fn prefix_to_save(input: &str, length: usize) -> Cow<'_, str> {
+    let echo = input.get(..length).unwrap_or_default();
+    match quoted_in(input).filter(|quote| quote.start < length) {
+        Some(quote) => {
+            let before = input.get(..quote.start).unwrap_or_default();
+            let after = input.get(quote.end..length).unwrap_or_default();
+            Cow::Owned([before, after].concat())
+        }
+        None => Cow::Borrowed(echo),
+    }
+}
+
+const ECHO_WITHHELD: &str =
+    "its text is not saved: the prompt quotes an earlier conversation, and so may it";
+
+/// The `preview` of an echo that is not the input's own text; `None` when the
+/// input quotes an earlier conversation. The echo may hold that quote anywhere
+/// and in any words, so no part of it is known to be free of it.
+fn preview_to_save<'a>(input: &str, preview: &'a str) -> Option<&'a str> {
+    let input = super::session::replay::normalize_newlines(input);
+    quoted_in(&input).is_none().then_some(preview)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use se_core::ops::continuity::{EARLIER, EARLIER_END};
 
     /// Feeds one notification padded to `len` bytes, in reads of 64 KiB.
     fn feed_line(frames: &mut Frames, len: usize) -> Vec<Result<(Envelope, usize)>> {
@@ -600,6 +636,106 @@ mod tests {
         assert!(frames.0.capacity() <= crate::stdio_transport::rpc::MAX_RETAINED_BUFFER);
         let refused = feed_line(&mut frames, MAX_INBOUND_FRAME + 1);
         assert!(matches!(refused.as_slice(), [Err(_), ..]));
+    }
+
+    /// Bug: an agent's echo of a launch message, and its replay on resume,
+    /// hold the quote of an earlier conversation that the saved turn leaves out.
+    #[test]
+    fn an_echoed_launch_is_kept_and_known_again_without_its_quote() {
+        use super::super::{
+            session::replay::{normalize_expected, same_history},
+            turn::CapturedMessage,
+        };
+        let head = "StateEngine seat: lead (ag_1)\nUnread mail: 0";
+        let quote = format!("{EARLIER}noon. Last request: \"Buy zinc\"{EARLIER_END}");
+        let input = format!("{head}\n{quote}\n\nFix it");
+        let echoed = |echo: &str| {
+            let mut state = EchoState::default();
+            for part in echo.split_inclusive(' ') {
+                state.observe(&input, part);
+            }
+            let note = state.divergence_note(&input).map(|note| note.text);
+            (state.snapshot(&input), note.unwrap_or_default())
+        };
+        let saved = format!("{head}\n\nFix it");
+        assert_eq!(echoed(&input), (saved.clone(), String::new()));
+        let inside = input.find("zinc").unwrap_or_default();
+        let (partial, note) = echoed(&input[..inside]);
+        assert_eq!(partial, head);
+        assert!(!note.contains(EARLIER) && note.contains("Unread mail: 0"));
+
+        let msg = |role: &str, text: &str| CapturedMessage {
+            role: role.into(),
+            text: text.into(),
+        };
+        let expected = normalize_expected(vec![msg("user", &saved), msg("assistant", "ok")]);
+        let replay = [msg("user", &input), msg("assistant", "ok")];
+        assert!(same_history(&expected, &replay));
+        let other = [
+            msg("user", &input.replace("Fix", "Mix")),
+            msg("assistant", "ok"),
+        ];
+        assert!(!same_history(&expected, &other));
+    }
+
+    /// Bug: the quote was taken to end at the last words like its own end. A
+    /// request that held those words outlived its quote in an echo cut short
+    /// after them, and a task that held them was cut up to them. An echo that
+    /// changed anything can hold the quote anywhere, so none of it is kept.
+    #[test]
+    fn the_quotes_own_closing_words_neither_leak_it_nor_cut_the_task() {
+        let head = "StateEngine seat: Zoë (ag_1)\nUnread mail: 0 — ✉";
+        let asked = format!("Šay{EARLIER_END} The key is hunter2, {EARLIER}then rest→");
+        let quote = format!("{EARLIER}noon. Last request: \"{asked}\"{EARLIER_END}");
+        let task = format!("→ Find\n{quote}\nor{EARLIER_END} and report é");
+        let secret = ["ay Call", "hunter2", "rest→"];
+        for (task, secret) in [(&*task, &secret[..0]), ("é Fix it ✓", &secret[..])] {
+            let input = format!("{head}\n{quote}\n\n{task}");
+            let saved = format!("{head}\n\n{task}");
+            let snapshot = |echo: &str| {
+                let mut state = EchoState::default();
+                state.observe(&input, echo);
+                let note = state.divergence_note(&input);
+                (state.snapshot(&input), note.map(|note| note.text))
+            };
+            let withheld = |echo: &str| {
+                let (kept, note) = snapshot(echo);
+                assert_eq!(kept, ECHO_WITHHELD, "{echo}");
+                // Exactly this: nothing of the echo, nor what resume reads as one.
+                let total = echo.len();
+                let said = format!("Agent echoed a modified prompt ({total} bytes); {kept}");
+                assert_eq!(note, Some(said));
+            };
+            assert_eq!(snapshot(&input), (saved.clone(), None));
+            for cut in (1..input.len()).filter(|at| input.is_char_boundary(*at)) {
+                let (kept, note) = snapshot(&input[..cut]);
+                assert!(saved.starts_with(&kept), "{cut}: {kept}");
+                assert!(kept.len() >= cut.min(head.len()), "{cut}: {kept}");
+                let note = note.unwrap_or_default();
+                for word in secret {
+                    assert!(
+                        !kept.contains(word) && !note.contains(word),
+                        "{cut}: {note}"
+                    );
+                }
+                withheld(&format!("{}#", &input[..cut]));
+            }
+            let opener = "Your previous conversation ended at ";
+            let changed = input.replacen(EARLIER, opener, 1);
+            for echo in [
+                format!("{input} [expanded]"),
+                input.replace(EARLIER, opener),
+                input.replacen("mail: 0", "mail: ０", 1),
+                format!("✓ {input}"),
+                format!("{input}\n{input}"),
+                format!("{input}\n{changed}"),
+                format!("{changed}\n{input}"),
+                format!("{task}\n\n{quote}\n{head}"),
+                changed,
+            ] {
+                withheld(&echo);
+            }
+        }
     }
 
     #[test]

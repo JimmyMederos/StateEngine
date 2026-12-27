@@ -71,6 +71,14 @@ pub fn hooks(executable: &Path, home: &Path, atlas: bool) -> Result<Vec<(String,
         }
         result.push((event.into(), json!({"hooks":[hook]})));
     }
+    // What the conversation may have lost, where Claude shortened or reopened
+    // it. In the foreground, since Claude reads nothing from a hook it does
+    // not wait for; a new conversation has lost nothing and runs none.
+    result.push((
+        "SessionStart".into(),
+        json!({"matcher":"compact|resume", "hooks":[{"type":"command", "command":image,
+            "args":["__se-claude-adopt",home,RECALL], "onFailure":"continue", "timeout":10}]}),
+    ));
     // Indexed context before a search, file read or edit. It runs in the foreground
     // so the provider can add its output, finishes within its own deadline and
     // prints nothing when Atlas is unready or has no confident answer.

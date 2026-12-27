@@ -35,6 +35,8 @@ pub use endpoint::runtime_endpoint_address;
 #[cfg(feature = "listener")]
 pub use endpoint::{HostedListener, RetainedEndpoint, endpoint_recovery_error};
 #[cfg(feature = "listener")]
+mod recall;
+#[cfg(feature = "listener")]
 mod recovery;
 #[cfg(feature = "listener")]
 pub use recovery::{
