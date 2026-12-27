@@ -140,7 +140,7 @@ pub(super) type OpenedStore = (
     Files,
     se_store::SqliteReader,
     se_store::ReadPhase,
-    Option<std::fs::File>,
+    Option<se_store::IdleHome>,
 );
 
 fn open_store_for_op(
@@ -221,6 +221,33 @@ fn dispatch_with_cold_recovery(
     }
 }
 
+/// Settle the project and exact targets this operation acts on, and narrow the
+/// caller's read to them.
+fn select_targets(
+    cx: &Bootstrap,
+    reader: &se_store::SqliteReader,
+    snapshot: &mut se_store::SqliteSnapshot,
+    caller: &mut admit::Caller,
+    op: &mut AnyOp,
+) -> Result<se_core::ops::CliSelections> {
+    super::watch_targets::prepare(op, &caller.admission, snapshot)?;
+    let mut selections = cx.selections.clone();
+    super::chief::select_scope(cx, reader, snapshot, caller, &mut selections, op)?;
+    if let se_store::Scope::Project(project) = &caller.admission.scope {
+        snapshot
+            .select_project(project.clone())
+            .map_err(|e| store_error(&e))?;
+    }
+    // The native watch route admits the machine owner and checks ownership
+    // of the exact targets resolved here.
+    if let AnyOp::ClientWatch(input) = op {
+        super::watch_targets::resolve(input, &caller.admission, snapshot)?;
+    } else if let se_store::Scope::Project(project) = &caller.admission.scope {
+        selections.project = Some(project.clone());
+    }
+    Ok(selections)
+}
+
 fn dispatch_opened(
     cx: &Bootstrap,
     mut op: AnyOp,
@@ -261,21 +288,7 @@ fn dispatch_opened(
     let mut snapshot = phase
         .into_snapshot(se_core::admission::read_scope(&caller.admission))
         .map_err(|e| store_error(&e))?;
-    super::watch_targets::prepare(&mut op, &caller.admission, &mut snapshot)?;
-    let mut selections = cx.selections.clone();
-    super::chief::select_scope(cx, &mut snapshot, &mut caller, &mut selections, &mut op)?;
-    if let se_store::Scope::Project(project) = &caller.admission.scope {
-        snapshot
-            .select_project(project.clone())
-            .map_err(|e| store_error(&e))?;
-    }
-    // The native watch route admits the machine owner and checks ownership
-    // of the exact targets resolved here.
-    if let AnyOp::ClientWatch(input) = &mut op {
-        super::watch_targets::resolve(input, &caller.admission, &mut snapshot)?;
-    } else if let se_store::Scope::Project(project) = &caller.admission.scope {
-        selections.project = Some(project.clone());
-    }
+    let selections = select_targets(cx, &reader, &mut snapshot, &mut caller, &mut op)?;
     let seat_without_session = cx
         .selections
         .act_as
@@ -301,7 +314,8 @@ fn dispatch_opened(
         // Release the immutable reader and exclusive stopped-home lock as soon
         // as SQLite reads finish so deferred Git observation never holds
         // `runtime.lock`.
-        drop((reader, stopped_lock));
+        let retired = reader.retire().map_err(|e| store_error(&e));
+        drop(stopped_lock);
         if !sidecars_clean {
             return Ok(ControlFlow::Continue(op));
         }
@@ -310,7 +324,7 @@ fn dispatch_opened(
             super::status::complete_deferred_git(cx, &files, &mut output, None);
         }
         if cx.read_only() {
-            super::inspection::describe(cx, &mut output, recorded);
+            super::inspection::describe(cx, &mut output, recorded, retired);
         }
         return Ok(ControlFlow::Break(output));
     }

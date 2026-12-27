@@ -689,20 +689,26 @@ fn listed_generations(
     }
     Ok((Some(index.store), index.generations))
 }
-/// The newest indexed generation whose file is present. No digest is checked.
-pub(crate) fn newest_recorded(home: &Path) -> StoreResult<Option<std::path::PathBuf>> {
+/// The newest backup of `store` whose file still exists. Digests are not checked.
+pub(crate) fn newest_existing(
+    home: &Path,
+    store: &StoreId,
+) -> StoreResult<Option<std::path::PathBuf>> {
     let unreadable = |e: se_proc::StateFileError| fail(StoreErrorCode::Unreadable, e.to_string());
     let root = home.join("backups");
     let files = se_proc::NativeStateFiles::open(home).map_err(unreadable)?;
-    let (_, entries) = listed_generations(&files, &root)?;
-    let Some(newest) = entries.iter().max_by_key(|e| (e.incarnation, e.through)) else {
-        return Ok(None);
-    };
-    let path = newest.generation(&root)?.path;
-    match files.inspect_metadata(&path).map_err(unreadable)? {
-        Some(_) => Ok(Some(path)),
-        None => Err(backup_err("the newest recorded backup file is absent")),
+    let (owner, mut entries) = listed_generations(&files, &root)?;
+    if owner.is_some_and(|owner| owner != *store) || entries.iter().any(|e| e.store != *store) {
+        return Err(backup_err("the backup index belongs to another store"));
     }
+    entries.sort_by_key(|e| std::cmp::Reverse((e.incarnation, e.through)));
+    for entry in &entries {
+        let path = entry.generation(&root)?.path;
+        if files.inspect_metadata(&path).map_err(unreadable)?.is_some() {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 /// Every indexed automatic generation, each checked against its recorded size
 /// and digest; one that fails is reported unreadable, never dropped. It reads

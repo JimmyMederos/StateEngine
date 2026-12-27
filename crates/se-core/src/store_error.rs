@@ -212,6 +212,19 @@ fn migration_required_detail(error: &StoreError, ctx: Fallback) -> Detail {
                 to: u64::from(*minimum),
             })
         }
+        se_store::StoreDetail::NeedsMigration {
+            database,
+            found,
+            expected,
+            backups,
+            newest_backup,
+        } => Detail::NeedsMigration(details::NeedsMigration {
+            path: database.display().to_string(),
+            schema_version: *found,
+            expected_schema_version: *expected,
+            backup_directory: backups.display().to_string(),
+            existing_backup: newest_backup.clone(),
+        }),
         _ => conflict(ctx),
     }
 }

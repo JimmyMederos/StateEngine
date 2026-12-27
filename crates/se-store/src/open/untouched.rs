@@ -1,87 +1,69 @@
-//! Reading a store without creating or writing any file in its home.
+//! Reading a store without creating, changing or removing any file in its home.
+//!
+//! Even a read-only SQLite connection may create, lock, resize or remove the
+//! `-wal` and `-shm` files. So SQLite opens a file in the home only with
+//! `immutable=1`, which never looks at them, and only while [`IdleHome`] keeps
+//! every host and direct writer out and no log holds newer changes. In every
+//! other case it opens a [`PrivateCopy`] made with plain read-only handles.
+use super::copy::PrivateCopy;
 use super::*;
-use std::path::Path;
+use std::{fs::File, path::Path};
 
-/// How a reader may open the database file.
-#[derive(Clone, Copy, Debug)]
+/// Proof that no host and no direct writer uses a home: the exclusive lock on
+/// its `runtime.lock`, which stays held until the last clone is dropped.
+#[derive(Clone, Debug)]
+pub struct IdleHome {
+    _lock: Arc<File>,
+}
+
+impl IdleHome {
+    /// `lock` is the home's `runtime.lock`, exclusively locked by its holder.
+    pub fn new(lock: Arc<File>) -> Self {
+        Self { _lock: lock }
+    }
+}
+
+/// How a reader opens its database file.
+#[derive(Clone, Debug)]
 pub(crate) enum ReadMode {
     /// SQLite may create or write the `-wal` and `-shm` sidecars.
     Ordinary,
     /// Immutable while no sidecar exists, otherwise ordinary.
     Stopped,
-    /// Never creates or writes a file. `idle` says the caller holds the
-    /// exclusive lock on `runtime.lock` for as long as the reader lives.
-    Untouched { idle: bool },
-}
-
-/// The open a [`ReadMode`] chose for the files present now.
-pub(crate) enum Access {
-    Ordinary,
-    Immutable,
-    ExistingIndex,
+    /// Immutable, for as long as this proof is held.
+    Idle { _held: IdleHome },
+    /// Ordinary, in a folder outside the home.
+    Copied(Arc<PrivateCopy>),
 }
 
 impl ReadMode {
-    pub(crate) fn access(self, database: &Path) -> StoreResult<Access> {
-        let home = database
-            .parent()
-            .ok_or_else(|| invalid("state path parent"))?;
+    pub(crate) fn immutable(&self, database: &Path) -> bool {
         match self {
-            Self::Ordinary => Ok(Access::Ordinary),
-            Self::Stopped
-                if database.to_str().is_some() && SqliteFactory::sidecars_absent(home) =>
-            {
-                Ok(Access::Immutable)
+            Self::Ordinary | Self::Copied(_) => false,
+            Self::Idle { .. } => true,
+            Self::Stopped => {
+                database.to_str().is_some()
+                    && database
+                        .parent()
+                        .is_some_and(SqliteFactory::sidecars_absent)
             }
-            Self::Stopped => Ok(Access::Ordinary),
-            Self::Untouched { idle } => untouched_access(home, idle),
+        }
+    }
+    /// Whether SQLite's own temporary files must stay in memory: the folder it
+    /// would choose may be inside the home.
+    pub(crate) fn untouched(&self) -> bool {
+        match self {
+            Self::Ordinary | Self::Stopped => false,
+            Self::Idle { .. } | Self::Copied(_) => true,
         }
     }
 }
 
-fn untouched_access(home: &Path, idle: bool) -> StoreResult<Access> {
-    if sidecar_bytes(home, "state.db-journal")?.is_some_and(|bytes| bytes > 0) {
-        return Err(needs_recovery(
-            home,
-            "state.db-journal holds an unfinished change",
-        ));
-    }
-    let log = sidecar_bytes(home, "state.db-wal")?;
-    let index = sidecar_bytes(home, "state.db-shm")?;
-    match (log, index) {
-        // An empty log holds nothing, so the database file is the whole store.
-        (None | Some(0), _) if idle => Ok(Access::Immutable),
-        (Some(_), Some(_)) => Ok(Access::ExistingIndex),
-        (None | Some(0), _) => Err(context(
-            fail(
-                StoreErrorCode::Busy,
-                "another StateEngine process is opening or closing this store, or its runtime.lock is unavailable",
-            ),
-            &home.join("state.db"),
-            StoreIoStage::Open,
-        )),
-        (Some(_), None) => Err(needs_recovery(
-            home,
-            "state.db-wal holds changes, but its index state.db-shm is missing",
-        )),
-    }
-}
-
-/// The store can be read only after SQLite writes a recovery file.
-fn needs_recovery(home: &Path, cause: &str) -> Box<StoreError> {
-    let mut error = fail(
-        StoreErrorCode::Unreadable,
-        format!("{cause}; reading it would write to this home"),
-    );
-    error.remedy.text = "Preserve state.db and its sidecar files. Run the ordinary `se status` with the same --home, which lets SQLite finish recovery, then retry.".into();
-    context(error, &home.join("state.db"), StoreIoStage::Open)
-}
-
-/// The length of one sidecar file; `None` only when it is positively absent.
-fn sidecar_bytes(home: &Path, name: &str) -> StoreResult<Option<u64>> {
+/// The length of one sidecar file, zero when it is positively absent.
+fn sidecar_bytes(home: &Path, name: &str) -> StoreResult<u64> {
     let path = home.join(name);
     match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
+        Ok(metadata) if metadata.is_file() => Ok(metadata.len()),
         Ok(_) => Err(context(
             fail(
                 StoreErrorCode::Unreadable,
@@ -90,9 +72,22 @@ fn sidecar_bytes(home: &Path, name: &str) -> StoreResult<Option<u64>> {
             &path,
             StoreIoStage::Open,
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(io(error, &path, StoreIoStage::Open)),
     }
+}
+
+/// A rollback journal can be finished only by writing to the database.
+fn refuse_unfinished_change(home: &Path) -> StoreResult<()> {
+    if sidecar_bytes(home, "state.db-journal")? == 0 {
+        return Ok(());
+    }
+    let mut error = fail(
+        StoreErrorCode::Unreadable,
+        "state.db-journal holds an unfinished change; reading past it would write to this home",
+    );
+    error.remedy.text = "Preserve state.db and its sidecar files. Run the ordinary `se status` with the same --home, which lets SQLite finish recovery, then retry.".into();
+    Err(context(error, &home.join("state.db"), StoreIoStage::Open))
 }
 
 /// The schema version a store records, beside the versions this build knows.
@@ -132,62 +127,169 @@ impl StoreSchema {
     }
 }
 
-/// A store opened without touching its home. `reader` is absent exactly when
-/// this build cannot read the recorded schema.
+/// Whether a host may upgrade the store it opens.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MigrationPolicy {
+    /// Back an older store up, then upgrade it.
+    #[default]
+    Upgrade,
+    /// Refuse an older store before backing it up or opening it for writing.
+    Refuse,
+}
+
+/// A store opened without touching its home.
 pub struct UntouchedStore {
     pub schema: StoreSchema,
-    pub reader: Option<(SqliteReader, ReadPhase)>,
+    /// Present when this read had the home to itself.
+    pub idle: Option<IdleHome>,
+    /// Absent exactly when this build cannot read the recorded schema. The
+    /// phase comes first, so its connection closes before a private copy goes.
+    pub reader: Option<(ReadPhase, SqliteReader)>,
+}
+
+impl UntouchedStore {
+    /// The refusal of [`MigrationPolicy::Refuse`], if this store needs one.
+    pub fn needs_migration(&self, home: &Path) -> Option<Box<StoreError>> {
+        let (phase, _) = self.reader.as_ref()?;
+        needs_migration(home, &phase.info)
+    }
+    /// End the read; an error names a private copy that could not be removed.
+    pub fn retire(self) -> StoreResult<()> {
+        let Some((phase, reader)) = self.reader else {
+            return Ok(());
+        };
+        drop(phase);
+        reader.retire()
+    }
+}
+
+/// The refusal owed to a store this build would have to upgrade, naming the
+/// newest backup of that same store.
+pub(super) fn needs_migration(home: &Path, info: &StoreInfo) -> Option<Box<StoreError>> {
+    let schema = StoreSchema {
+        recorded: info.schema_version,
+    };
+    match schema.fit() {
+        SchemaFit::MigrationRequired => {}
+        SchemaFit::Current | SchemaFit::Newer | SchemaFit::Unsupported => return None,
+    }
+    let backups = home.join("backups");
+    let newest_backup = match crate::backup::newest_existing(home, &info.id) {
+        Ok(Some(path)) => Read::Present {
+            value: path.display().to_string(),
+        },
+        Ok(None) => Read::Absent {
+            checked: format!("no backup of this store exists in {}", backups.display()),
+        },
+        Err(error) => Read::Unreadable {
+            source: backups.display().to_string(),
+            reason: error.cause,
+            error: None,
+        },
+    };
+    let mut error = fail(
+        StoreErrorCode::MigrationRequired,
+        format!(
+            "schema {} would have to become {} and this start may not migrate",
+            schema.recorded,
+            StoreSchema::SUPPORTED
+        ),
+    );
+    error.detail = StoreDetail::NeedsMigration {
+        database: home.join("state.db"),
+        found: schema.recorded,
+        expected: StoreSchema::SUPPORTED,
+        backups,
+        newest_backup,
+    };
+    Some(error)
+}
+
+impl SqliteReader {
+    /// End an untouched read; an error names a private copy that could not be
+    /// removed. While a clone remains, its last holder removes the copy.
+    pub fn retire(self) -> StoreResult<()> {
+        match self.mode {
+            ReadMode::Copied(copy) => Arc::into_inner(copy).map_or(Ok(()), PrivateCopy::remove),
+            ReadMode::Ordinary | ReadMode::Stopped | ReadMode::Idle { .. } => Ok(()),
+        }
+    }
 }
 
 impl SqliteFactory {
-    /// Whether an untouched read of this home needs the exclusive lock on
-    /// `runtime.lock`. A log with content and its index can be read beside a
-    /// live host; anything else is only stable while no process uses the store.
-    pub fn untouched_read_needs_idle(home: &Path) -> StoreResult<bool> {
-        let log = sidecar_bytes(home, "state.db-wal")?;
-        Ok(log.is_none_or(|bytes| bytes == 0) || sidecar_bytes(home, "state.db-shm")?.is_none())
-    }
-
     /// Open an existing store, creating and writing no file in its home, and
-    /// report its schema even when this build cannot read the rest. Pass `idle`
-    /// only while holding the exclusive lock on `runtime.lock` for the reader's
-    /// lifetime. Busy means a process is between two stable states: retry.
-    pub fn open_untouched(o: &StoreOptions, idle: bool) -> StoreResult<Read<UntouchedStore>> {
-        Self::existing_finish_mode(
-            o,
-            crate::read_slots::ReadSlots::default(),
-            false,
-            ReadMode::Untouched { idle },
-            |reader, db| {
-                let recorded = connection::recorded_schema(&db)
-                    .map_err(|error| context(error, &reader.path, StoreIoStage::HeaderReadback))?;
+    /// report its schema even when this build cannot read the rest. Busy means
+    /// another process kept changing the store: retry.
+    pub fn open_untouched(
+        o: &StoreOptions,
+        idle: Option<IdleHome>,
+    ) -> StoreResult<Read<UntouchedStore>> {
+        existing::try_map_present(Self::existing_reader(o, Default::default())?, |found| {
+            let home = &o.state_directory;
+            refuse_unfinished_change(home)?;
+            let (directory, mode) = match &idle {
+                Some(idle)
+                    if found.path.to_str().is_some()
+                        && sidecar_bytes(home, "state.db-wal")? == 0 =>
+                {
+                    (
+                        home.clone(),
+                        ReadMode::Idle {
+                            _held: idle.clone(),
+                        },
+                    )
+                }
+                Some(_) | None => {
+                    let copy = PrivateCopy::take(home)?;
+                    let directory = copy.directory().to_owned();
+                    (directory, ReadMode::Copied(Arc::new(copy)))
+                }
+            };
+            let options = StoreOptions {
+                state_directory: directory,
+                busy_timeout: o.busy_timeout,
+            };
+            Self::existing_finish_mode(&options, Default::default(), false, mode, |reader, db| {
+                let recorded = connection::recorded_schema(&db).map_err(|error| {
+                    context(error, reader.store_path(), StoreIoStage::HeaderReadback)
+                })?;
                 let schema = StoreSchema { recorded };
-                match schema.fit() {
+                let reader = match schema.fit() {
                     SchemaFit::Newer | SchemaFit::Unsupported => {
                         db.close().map_err(|(_, error)| sql(error))?;
-                        Ok(UntouchedStore {
-                            schema,
-                            reader: None,
-                        })
+                        reader.retire()?;
+                        None
                     }
                     SchemaFit::Current | SchemaFit::MigrationRequired => {
                         let slot = reader.slots.acquire()?;
-                        let phase = reader.read_phase_on(slot, db)?;
-                        Ok(UntouchedStore {
-                            schema: StoreSchema {
-                                recorded: phase.info.schema_version,
-                            },
-                            reader: Some((reader, phase)),
-                        })
+                        Some((reader.read_phase_on(slot, db)?, reader))
                     }
-                }
-            },
-        )
+                };
+                Ok(UntouchedStore {
+                    schema,
+                    idle,
+                    reader,
+                })
+            })
+        })
     }
 
-    /// The newest automatic backup this home's index records, if any. Its file
-    /// is present, but its digest is not checked again here.
-    pub fn newest_recorded_backup(home: &Path) -> StoreResult<Option<PathBuf>> {
-        crate::backup::newest_recorded(home)
+    /// Refuse a store a host of this build would have to upgrade, touching no
+    /// file in its home. The host calls it with its own exclusive lock, before
+    /// any connection that could create a sidecar file.
+    pub fn require_no_migration(o: &StoreOptions, idle: IdleHome) -> StoreResult<()> {
+        let Read::Present { value: store } = Self::open_untouched(o, Some(idle))? else {
+            // The ordinary open that follows reports what is wrong instead.
+            return Ok(());
+        };
+        let refusal = store.needs_migration(&o.state_directory);
+        match (refusal, store.retire()) {
+            (None, retired) => retired,
+            (Some(error), Ok(())) => Err(error),
+            (Some(mut error), Err(left)) => {
+                error.cause.push_str(&format!("; {}", left.cause));
+                Err(error)
+            }
+        }
     }
 }

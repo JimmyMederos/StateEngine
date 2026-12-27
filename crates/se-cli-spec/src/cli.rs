@@ -18,7 +18,7 @@ mod help;
 mod read_only;
 mod runtime;
 pub use decode::{from_matches, from_matches_with_key};
-pub use read_only::HomeAccess;
+pub use read_only::{HomeAccess, NOT_READ_ONLY};
 
 #[derive(Clone, Debug, Default)]
 pub struct CommonArgs {

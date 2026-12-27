@@ -58,7 +58,8 @@ pub use delegation::{
 pub use event::*;
 pub use model::*;
 pub use open::{
-    SchemaFit, SqliteDirect, SqliteFactory, SqliteHost, SqliteReader, StoreSchema, UntouchedStore,
+    IdleHome, MigrationPolicy, SchemaFit, SqliteDirect, SqliteFactory, SqliteHost, SqliteReader,
+    StoreSchema, UntouchedStore,
 };
 pub use read::{Changes, ChangesQuery, SqliteSnapshot, StoredChange};
 pub use read_phase::ReadPhase;

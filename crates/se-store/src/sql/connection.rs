@@ -1,7 +1,5 @@
 use crate::sql::{error::*, identity, *};
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, config::DbConfig, functions::FunctionFlags,
-};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, functions::FunctionFlags};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -46,36 +44,13 @@ pub fn connect_immutable_checked(
     timeout: Duration,
     check: impl FnOnce(&Connection) -> StoreResult<()>,
 ) -> StoreResult<Connection> {
-    connect_uri_checked(path, timeout, se_proc::sqlite_checkpoint_uri, check)
-}
-/// Open a store whose `-wal` and `-shm` both exist, reading through them
-/// without writing either. With no live owner SQLite rebuilds the index in its
-/// own memory. Callers must verify that both files exist: SQLite would create
-/// a missing `-wal` even for this read-only connection.
-pub fn connect_existing_index_checked(
-    path: &Path,
-    timeout: Duration,
-    check: impl FnOnce(&Connection) -> StoreResult<()>,
-) -> StoreResult<Connection> {
-    let c = connect_uri_checked(path, timeout, se_proc::sqlite_existing_index_uri, check)?;
-    // Closing the last connection must not checkpoint or remove the log.
-    c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-        .map_err(|error| sqlite_context(error, path, StoreIoStage::Open))?;
-    Ok(c)
-}
-fn connect_uri_checked(
-    path: &Path,
-    timeout: Duration,
-    uri: fn(&Path) -> std::io::Result<String>,
-    check: impl FnOnce(&Connection) -> StoreResult<()>,
-) -> StoreResult<Connection> {
     let c = open_with_name(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW
             | OpenFlags::SQLITE_OPEN_URI,
-        |resolved| uri(&resolved).map(PathBuf::from),
+        |resolved| se_proc::sqlite_checkpoint_uri(&resolved).map(PathBuf::from),
     )?;
     check(&c)?;
     configure(&c, path, false, timeout)?;

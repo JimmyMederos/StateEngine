@@ -284,6 +284,7 @@ async fn take_ownership(
             kind: crate::HostKind::EmbeddedGrapt,
             writer: support::writer_options()?,
             limits: support::limits(&inputs.limits, &config)?,
+            migration: se_store::MigrationPolicy::Upgrade,
         },
         inputs.runtime.clone(),
         &deadline,

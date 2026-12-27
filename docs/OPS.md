@@ -99,7 +99,7 @@ All list results, including mail, are labelled live keysets; the surface contrac
 
 Common CLI rendering flags are `--json`, `-q`, `--no-color`, `-h/--help` and `-V/--version`. Human output is readable by default; structured output does not share stdout with diagnostics. Bare `se` uses `project.status` plus its next-step renderer, with unconfigured onboarding when there is no project; it is not another mutating operation. Global flags are not accepted inertly by unrelated operations.
 
-`--read-only` belongs to `project.status`: that status creates and writes no file in the home, starts no host, runs no migration and does not ask a running host. It adds `schema_version`, `supported_schema_version` and `schema_compatibility` (`current`, `migration-required`, `newer`, `unsupported` or `absent`), and still answers when a newer release wrote the store, naming what it could not read. Every other command that opens a home refuses the flag.
+`--read-only` belongs to `project.status`: that status creates and writes no file in the home, starts no host, runs no migration and does not ask a running host. Unless it has the home to itself, it reads a private copy of the store in the user's temporary folder and then removes it. It adds `schema_version`, `supported_schema_version` and `schema_compatibility` (`current`, `migration-required`, `newer`, `unsupported` or `absent`), and still answers when a newer release wrote the store, naming what it could not read. Every other command that opens a home refuses the flag.
 
 ## Discovery, setup and configuration
 

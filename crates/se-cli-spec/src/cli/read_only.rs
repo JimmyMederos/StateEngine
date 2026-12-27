@@ -3,6 +3,9 @@
 use super::{Arg, ArgMatches, CATALOGUE, ProjectStatus, Result, flag, toggle, unknown_flag};
 
 const ID: &str = "read-only";
+/// Why a command that may change something refuses the flag.
+pub const NOT_READ_ONLY: &str =
+    "this command changes state; only se status inspects a home read-only";
 
 /// What a command may do to the files in its state home.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -35,7 +38,7 @@ pub(super) fn requested(operation: &str, m: &ArgMatches) -> Result<HomeAccess> {
         "--read-only",
         operation,
         if changes {
-            "this command changes state; only se status inspects a home read-only"
+            NOT_READ_ONLY
         } else {
             "only se status inspects a home read-only"
         },

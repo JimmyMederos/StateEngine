@@ -6,7 +6,8 @@ use se_core::{
 };
 use se_host::client::lease::Deadline;
 use se_store::{
-    ReadPhase, SqliteFactory, SqliteReader, StoreFactory, StoreOptions, StoreResult, UntouchedStore,
+    IdleHome, ReadPhase, SqliteFactory, SqliteReader, StoreFactory, StoreOptions, StoreResult,
+    UntouchedStore,
 };
 use se_types::{Read, Result};
 use std::{path::Path, time::Duration};
@@ -76,7 +77,7 @@ pub fn inspect_phase(home: &Path, bound: Option<&Deadline>) -> Result<Phase> {
 pub(super) fn inspect_short(home: &Path, generated_at: String) -> Result<Phase> {
     phase(home, generated_at, Files::open_retained, None)
 }
-type StatusPhase = Setup<(Files, (SqliteReader, ReadPhase, Option<std::fs::File>))>;
+type StatusPhase = Setup<(Files, (SqliteReader, ReadPhase, Option<IdleHome>))>;
 fn endpoint_absent(home: &Path) -> bool {
     matches!(
         std::fs::symlink_metadata(home.join("endpoint.json")),
@@ -141,25 +142,20 @@ pub(super) fn inspect_status_short(home: &Path, generated_at: String) -> Result<
         None,
     )
 }
-pub(super) type UntouchedHome = Setup<(Files, (UntouchedStore, Option<std::fs::File>))>;
-/// One read of `home` that creates and writes no file in it. The exclusive lock
-/// on `runtime.lock` is returned when this read depends on the home being idle
-/// and got it; a live host's store is read beside it without any lock.
+pub(super) type UntouchedHome = Setup<(Files, UntouchedStore)>;
+/// One read of `home` that creates, changes and removes no file in it. It has
+/// the home to itself when `runtime.lock` is there and free; otherwise it reads
+/// a copy, so neither a live host nor a missing lock file makes it wait.
 pub(super) fn inspect_untouched(home: &Path, generated_at: String) -> Result<UntouchedHome> {
     inspect_with_files(
         home,
         generated_at,
         |files, options| {
-            let lock = if SqliteFactory::untouched_read_needs_idle(home)? {
-                super::files::DirectLease::try_exclusive_lock_if_present(
-                    files,
-                    &home.join("runtime.lock"),
-                )
-            } else {
-                None
-            };
-            let opened = SqliteFactory::open_untouched(options, lock.is_some())?;
-            Ok(opened.map(|store| (store, lock)))
+            let idle = super::files::DirectLease::try_exclusive_lock_if_present(
+                files,
+                &home.join("runtime.lock"),
+            );
+            SqliteFactory::open_untouched(options, idle)
         },
         |files| recovery::missing_database(files, false, false),
         Files::open_retained,

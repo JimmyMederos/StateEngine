@@ -1,6 +1,8 @@
 //! Public native host migration consumer; no private migration implementation.
 #[path = "../../se-store/tests/support/historical_schema.rs"]
 mod historical_schema;
+#[path = "support/home_snapshot.rs"]
+mod home_snapshot;
 #[path = "../../se-host/tests/support/wave2_host_fixture.rs"]
 mod support;
 use se_host::{HostedRuntime, initialize_host_process};
@@ -291,5 +293,57 @@ fn channel_schema_upgrade_preserves_schema_five_mail_and_original_backup() -> Ch
     );
     assert!(mail.read.is_none());
     snapshot.close()?;
+    Ok(())
+}
+
+/// The refusal itself, under a real host's lease, whoever asked for the start:
+/// no backup, no upgrade and no other change to the home.
+#[test]
+fn a_host_that_may_not_migrate_refuses_before_any_backup_or_write() -> Check {
+    let initialized = initialize_host_process()?;
+    let f = Fixture::new()?;
+    schema_four(&f)?;
+    let home = &f.options.state_directory;
+    let before = home_snapshot::snapshot(home)?;
+    let mut options = start(&f)?;
+    options.migration = MigrationPolicy::Refuse;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()?;
+    let refused = rt.block_on(async {
+        HostedRuntime::prepare(initialized, options, rt.handle().clone(), &bound()?)
+            .await
+            .err()
+            .ok_or("the host prepared a store it may not upgrade")
+            .map_err(Box::<dyn std::error::Error>::from)
+    })?;
+    let se_types::Detail::NeedsMigration(detail) = refused.body.detail() else {
+        return Err(format!("wrong refusal: {refused}").into());
+    };
+    assert_eq!(detail.schema_version, 4);
+    assert_eq!(home_snapshot::snapshot(home)?, before);
+    Ok(())
+}
+
+/// The last check before the writable open, for a store that changed after
+/// every earlier one.
+#[test]
+fn the_host_writer_refuses_an_older_store_it_may_not_migrate() -> Check {
+    let f = Fixture::new()?;
+    schema_four(&f)?;
+    let home = &f.options.state_directory;
+    let before = home_snapshot::snapshot(home)?;
+    let lease = Lease::acquire(home, LeaseMode::Host, Some(f.store.clone()))?;
+    let refused =
+        SqliteFactory::open_host_writer(&f.options, lease.as_ref(), MigrationPolicy::Refuse)
+            .err()
+            .ok_or("the writer opened a store it may not upgrade")?;
+    assert_eq!(refused.code, StoreErrorCode::MigrationRequired);
+    assert!(
+        matches!(refused.detail, StoreDetail::NeedsMigration { found: 4, .. }),
+        "{refused:?}"
+    );
+    assert_eq!(home_snapshot::snapshot(home)?, before);
     Ok(())
 }

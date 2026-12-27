@@ -65,10 +65,7 @@ pub fn run(
     {
         return Ok(code);
     }
-    let prepared = built_in(&operation)
-        .and_then(|()| operation.resolve_stdin(&mut bootstrap::text_input))
-        .and_then(|()| operation.validate());
-    if let Err(error) = prepared {
+    if let Err(error) = prepare_operation(&mut operation) {
         return refuse(
             &error,
             &operation,
@@ -86,14 +83,7 @@ pub fn run(
         };
     context.selections = selections;
     context.retry_invocation = Some(retry_invocation);
-    // Remote structured stderr is reserved for keyed status/error records.
-    // Legacy variables never contribute input or authority to these calls.
-    if context.legacy_environment_present && !(operation.is_client() && json) {
-        writeln!(
-            stderr,
-            "warning[w-legacy-env-present]: legacy STATEENGINE_* variables are present and ignored"
-        )?;
-    }
+    warn_legacy_environment(&context, &operation, json, &mut stderr)?;
     if context.selections.mail_follow {
         return route::mail_follow::run(&context, operation, &mut stdout, &mut stderr);
     }
@@ -114,16 +104,23 @@ pub fn run(
     }
     let pending_send = remote::PendingSend::before(&context, &operation, json, &mut stderr)?;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if matches!(&operation, AnyOp::RuntimeUp(input) if input.foreground) {
-        return foreground_takeover(&context, json, quiet, stdout, stderr);
+    if let AnyOp::RuntimeUp(input) = &operation
+        && input.foreground
+    {
+        return foreground::take_over(&context, input.migration(), json, quiet, stdout, stderr);
     }
     let atlas_presentation = operation.atlas_options();
     #[cfg(windows)]
-    let foreground_fallback = matches!(&operation, AnyOp::RuntimeUp(_));
+    let foreground_fallback = match &operation {
+        AnyOp::RuntimeUp(input) => Some(input.migration()),
+        _ => None,
+    };
     let result = dispatch_operation(&context, operation, &mut stderr, &mut dispatch);
     #[cfg(windows)]
-    if foreground_fallback && job_breakaway_to_foreground(&result, &mut stderr)? {
-        return foreground_takeover(&context, json, quiet, stdout, stderr);
+    if let Some(migration) = foreground_fallback
+        && foreground::replaces_detached(&result, &mut stderr)?
+    {
+        return foreground::take_over(&context, migration, json, quiet, stdout, stderr);
     }
     pending_send.after(&context, &result, &mut stderr)?;
     warn_maintenance_pending(&result, &mut stderr);
@@ -147,6 +144,30 @@ pub fn run(
         &mut stdout,
         &mut stderr,
     )
+}
+
+/// Complete and check an operation's input before any state is read.
+fn prepare_operation(operation: &mut AnyOp) -> se_types::Result<()> {
+    built_in(operation)?;
+    operation.resolve_stdin(&mut bootstrap::text_input)?;
+    operation.validate()
+}
+
+/// Remote structured stderr is reserved for keyed status/error records.
+/// Legacy variables never contribute input or authority to these calls.
+fn warn_legacy_environment(
+    context: &bootstrap::Bootstrap,
+    operation: &AnyOp,
+    json: bool,
+    stderr: &mut impl Write,
+) -> io::Result<()> {
+    if context.legacy_environment_present && !(operation.is_client() && json) {
+        writeln!(
+            stderr,
+            "warning[w-legacy-env-present]: legacy STATEENGINE_* variables are present and ignored"
+        )?;
+    }
+    Ok(())
 }
 
 fn parse_invocation(
@@ -302,9 +323,12 @@ fn bootstrap_context(
         if common.home_access == HomeAccess::ReadOnly {
             return bootstrap::Bootstrap::resolve_read_only(home, project, no_color, json);
         }
-        let context = bootstrap::Bootstrap::resolve(home, project, no_color, json, operation)?;
-        route::inspection::check_start(operation, &context.home)?;
-        Ok(context)
+        // The store's version comes first: a home a newer release uses may also
+        // hold settings this one cannot parse.
+        if let AnyOp::RuntimeUp(input) = operation {
+            route::inspection::check_start(input, &bootstrap::state_home(home.clone())?)?;
+        }
+        bootstrap::Bootstrap::resolve(home, project, no_color, json, operation)
     }) {
         Ok(context) => Ok(context),
         Err(error) => Err(refuse(
@@ -333,38 +357,6 @@ fn dispatch_operation(
     };
     dispatch(context, operation, &mut diagnostic)
         .map_err(|error| route::setup::with_recovery_remedy(error, &context.home))
-}
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn foreground_takeover(
-    context: &bootstrap::Bootstrap,
-    json: bool,
-    quiet: bool,
-    stdout: io::StdoutLock<'_>,
-    stderr: io::StderrLock<'_>,
-) -> io::Result<u8> {
-    // The Windows host loop uses its own bounded stack. Do not hold a
-    // main-thread stream lock while that loop prints startup or shutdown.
-    drop(stdout);
-    drop(stderr);
-    foreground::run(context, json, quiet)
-}
-#[cfg(windows)]
-fn job_breakaway_to_foreground(
-    result: &se_types::Result<AnyOutput>,
-    stderr: &mut io::StderrLock<'_>,
-) -> io::Result<bool> {
-    if result
-        .as_ref()
-        .is_err_and(|error| error.code() == se_types::Code::JobBreakawayRefused)
-    {
-        writeln!(
-            stderr,
-            "Windows prevented detached startup; starting in the foreground. Keep this terminal open; use se down with the same home from another terminal to stop the host."
-        )?;
-        stderr.flush()?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 fn warn_maintenance_pending(result: &se_types::Result<AnyOutput>, stderr: &mut impl Write) {
     if result.as_ref().is_ok_and(AnyOutput::maintenance_pending) {

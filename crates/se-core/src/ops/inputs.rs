@@ -349,6 +349,15 @@ pub struct RuntimeDown {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub if_idle: bool,
 }
+impl RuntimeUp {
+    pub fn migration(&self) -> se_store::MigrationPolicy {
+        if self.no_migrate {
+            se_store::MigrationPolicy::Refuse
+        } else {
+            se_store::MigrationPolicy::Upgrade
+        }
+    }
+}
 impl RuntimeDown {
     /// Stop whatever host runs, and everything in it.
     pub fn unconditional(idempotency_key: IdempotencyKey) -> Self {

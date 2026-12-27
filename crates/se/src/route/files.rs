@@ -106,14 +106,19 @@ pub struct DirectLease<F = Files> {
 }
 impl DirectLease<Files> {
     /// Nonblocking exclusive lock on `runtime.lock` when present and uncontended.
-    /// Holding the returned file proves no host and no concurrent direct writer
+    /// Holding the returned value proves no host and no concurrent direct writer
     /// holds `runtime.lock`, so stopped-home read-only status queries can safely
     /// use SQLite `immutable=1` without creating `-wal` or `-shm` sidecars.
-    pub fn try_exclusive_lock_if_present(files: &Files, lock_file: &Path) -> Option<File> {
+    pub fn try_exclusive_lock_if_present(
+        files: &Files,
+        lock_file: &Path,
+    ) -> Option<se_store::IdleHome> {
         let Ok(Read::Present { value: file }) = files.readback(lock_file) else {
             return None;
         };
-        file.try_lock().ok().map(|()| file)
+        file.try_lock()
+            .ok()
+            .map(|()| se_store::IdleHome::new(std::sync::Arc::new(file)))
     }
 }
 impl<F: Borrow<Files>> DirectLease<F> {

@@ -5,7 +5,7 @@
 use super::select;
 use crate::bootstrap::Bootstrap;
 use se_core::{ops::AnyOp, store_error::store_error};
-use se_store::{Actor, Admission, Scope, Snapshot, SqliteSnapshot};
+use se_store::{Actor, Admission, Scope, Snapshot, SqliteReader, SqliteSnapshot};
 use se_types::{AgentId, Detail, ProjectId, Read, Result, SeError, details};
 
 fn is_control(op: &AnyOp) -> bool {
@@ -120,6 +120,7 @@ fn coordination_home_id(snapshot: &mut SqliteSnapshot) -> Result<Option<ProjectI
 /// refused with the bare form.
 pub(super) fn select_scope(
     cx: &Bootstrap,
+    reader: &SqliteReader,
     snapshot: &mut SqliteSnapshot,
     caller: &mut super::admit::Caller,
     selections: &mut se_core::ops::CliSelections,
@@ -141,12 +142,12 @@ pub(super) fn select_scope(
     }
     let seat = cx.selections.act_as.as_deref();
     let chief_seat = match seat {
-        Some(seat) => seat_in(snapshot, admission, seat, &cx.home, &cx.cwd)?,
+        Some(seat) => seat_in(reader, snapshot, admission, seat, &cx.cwd)?,
         None => None,
     };
     let chief_home = match (cx.project.as_deref(), cx.selections.agent.as_deref()) {
         (Some(project), Some(agent)) if printed_for_chief(op) => {
-            seat_in(snapshot, admission, agent, &cx.home, &cx.cwd)?
+            seat_in(reader, snapshot, admission, agent, &cx.cwd)?
                 .filter(|(home, _)| home.as_str() == project)
                 .map(|(home, _)| home)
         }
@@ -154,7 +155,7 @@ pub(super) fn select_scope(
             coordination_home_id(snapshot)?.filter(|home| home.as_str() == project)
         }
         (None, Some(agent)) if is_history(op) => {
-            seat_in(snapshot, admission, agent, &cx.home, &cx.cwd)?.map(|(home, _)| home)
+            seat_in(reader, snapshot, admission, agent, &cx.cwd)?.map(|(home, _)| home)
         }
         _ => None,
     };
@@ -166,7 +167,7 @@ pub(super) fn select_scope(
     if let (Some((_, chief)), Some(seat), Scope::Project(project), true) =
         (&chief_seat, seat, &admission.scope, cx.project.is_some())
     {
-        refuse_project(&cx.home, project, seat, chief)?;
+        refuse_seat_project(reader, admission, project, seat, chief)?;
     }
     Ok(())
 }
@@ -180,7 +181,7 @@ pub(crate) fn seat(
 ) -> Result<Option<(ProjectId, AgentId)>> {
     let (reader, admission) = select::owner_registry(home)?;
     let mut snapshot = select::open_snapshot(&reader, &admission)?;
-    let read = seat_in(&mut snapshot, &admission, seat, home, cwd);
+    let read = seat_in(&reader, &mut snapshot, &admission, seat, cwd);
     super::execute::finish_read(read, snapshot.close().map_err(|e| store_error(&e)))
 }
 
@@ -188,10 +189,10 @@ pub(crate) fn seat(
 /// always names the Chief of Staff; its saved name does unless the project
 /// containing `cwd` has its own agent of that name, which keeps its seat.
 fn seat_in(
+    reader: &SqliteReader,
     snapshot: &mut SqliteSnapshot,
     admission: &Admission,
     seat: &str,
-    data_home: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Result<Option<(ProjectId, AgentId)>> {
     let chief = match snapshot.coordination().map_err(|e| store_error(&e))? {
@@ -214,7 +215,7 @@ fn seat_in(
         return Ok(None);
     }
     if let Some(project) = select::cwd_project(snapshot, admission, cwd)?
-        && project_has_seat(data_home, &project, seat)?
+        && project_has_seat(reader, admission, &project, seat)?
     {
         return Ok(None);
     }
@@ -223,10 +224,16 @@ fn seat_in(
 
 /// Whether `project` has an active agent named or identified `seat`, read
 /// by the Owner in that project. Store failures are reported, not "none".
-fn project_has_seat(home: &std::path::Path, project: &ProjectId, seat: &str) -> Result<bool> {
-    let (reader, mut admission) = select::owner_registry(home)?;
+/// The caller's own reader serves it, so a read-only caller stays read-only.
+fn project_has_seat(
+    reader: &SqliteReader,
+    owner: &Admission,
+    project: &ProjectId,
+    seat: &str,
+) -> Result<bool> {
+    let mut admission = owner.clone();
     admission.scope = Scope::Project(project.clone());
-    let mut snapshot = select::open_snapshot(&reader, &admission)?;
+    let mut snapshot = select::open_snapshot(reader, &admission)?;
     // An unknown agent name is the selector's usage refusal; anything else
     // is a read that confirmed nothing.
     let found = match se_core::external_seat::resolve(&mut snapshot, seat, false) {
@@ -246,7 +253,19 @@ pub(crate) fn refuse_project(
     seat: &str,
     chief: &AgentId,
 ) -> Result<()> {
-    if chief.as_str() == seat || !project_has_seat(home, project, seat)? {
+    let (reader, owner) = select::owner_registry(home)?;
+    refuse_seat_project(&reader, &owner, project, seat, chief)
+}
+
+/// [`refuse_project`] through an Owner reader that is already open.
+fn refuse_seat_project(
+    reader: &SqliteReader,
+    owner: &Admission,
+    project: &ProjectId,
+    seat: &str,
+    chief: &AgentId,
+) -> Result<()> {
+    if chief.as_str() == seat || !project_has_seat(reader, owner, project, seat)? {
         return Err(SeError::invalid(
             "--project",
             &format!(

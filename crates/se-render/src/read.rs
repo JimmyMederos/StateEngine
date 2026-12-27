@@ -57,7 +57,8 @@ fn not_set_up(
     writeln!(
         out,
         "  Then:  {se} status          (inspect the saved project and agent)"
-    )
+    )?;
+    pending_lines(value, false, out)
 }
 fn healthy_stopped_runtime(value: &StatusOutput) -> bool {
     value.runtime.state == "stopped"

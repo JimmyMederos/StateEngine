@@ -5,11 +5,14 @@ use super::{
     setup::{self, Setup, UntouchedHome},
 };
 use crate::bootstrap::Bootstrap;
-use se_core::ops::{
-    AnyOp, AnyOutput, NextStep, PendingFact, SchemaCompatibility, SetupState, StatusOutput,
-    receipt, status,
+use se_core::{
+    ops::{
+        AnyOutput, NextStep, PendingFact, RuntimeUp, SchemaCompatibility, SetupState, StatusOutput,
+        receipt, status,
+    },
+    store_error::store_error,
 };
-use se_store::{SchemaFit, SqliteFactory, StoreSchema};
+use se_store::{SchemaFit, StoreSchema};
 use se_types::{Code, Detail, ErrorCommitted, Read, Remedy, Result, SeError, details};
 use std::{
     ops::ControlFlow,
@@ -17,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long to wait for a process that is opening or closing the store.
+/// How long to keep copying a store that another process keeps changing.
 const SETTLE_WAIT: Duration = Duration::from_secs(5);
 
 fn observe(home: &Path) -> Result<UntouchedHome> {
@@ -43,7 +46,7 @@ fn observe(home: &Path) -> Result<UntouchedHome> {
 /// Open the store for a `--read-only` status, or answer at once when there is
 /// no store or this build cannot read its schema.
 pub(super) fn open_status(cx: &Bootstrap) -> Result<ControlFlow<AnyOutput, OpenedStore>> {
-    let (files, (store, lock)) = match observe(&cx.home)? {
+    let (files, store) = match observe(&cx.home)? {
         Setup::Absent(output) => {
             let mut output = *output;
             report_schema(cx, &mut output, None);
@@ -51,19 +54,27 @@ pub(super) fn open_status(cx: &Bootstrap) -> Result<ControlFlow<AnyOutput, Opene
         }
         Setup::Present(present) => present,
     };
-    let Some((reader, phase)) = store.reader else {
-        let mut output = unreadable_schema(cx, store.schema, lock.is_some())?;
+    let Some((phase, reader)) = store.reader else {
+        let mut output = unreadable_schema(cx, store.schema, store.idle.is_some())?;
         report_schema(cx, &mut output, Some(store.schema));
         return Ok(ControlFlow::Break(output.into()));
     };
-    Ok(ControlFlow::Continue((files, reader, phase, lock)))
+    Ok(ControlFlow::Continue((files, reader, phase, store.idle)))
 }
 
 /// Add what only a read-only inspection reports to an ordinary status.
-pub(super) fn describe(cx: &Bootstrap, output: &mut AnyOutput, recorded: u32) {
+/// `retired` is how the read ended: a private copy it left behind is named.
+pub(super) fn describe(cx: &Bootstrap, output: &mut AnyOutput, recorded: u32, retired: Result<()>) {
     let AnyOutput::ProjectStatus(status) = output else {
         return;
     };
+    if let Err(error) = retired {
+        status.value.pending.push(PendingFact {
+            what: "private copy".into(),
+            since: None,
+            detail: error.body.message(),
+        });
+    }
     report_schema(cx, &mut status.value, Some(StoreSchema { recorded }));
     // A status of every project never asks the host, with or without the flag.
     if status.value.runtime.state == "running" && !cx.selections.status_all {
@@ -148,26 +159,29 @@ fn unreadable_schema(cx: &Bootstrap, schema: StoreSchema, idle: bool) -> Result<
 /// `se up --no-migrate`: refuse, before any file in the home changes, unless a
 /// host of this build can serve the store at the schema it already has. A home
 /// without a store has nothing to upgrade; the ordinary route answers for it.
-pub(crate) fn check_start(operation: &AnyOp, home: &Path) -> Result<()> {
-    if !matches!(operation, AnyOp::RuntimeUp(input) if input.no_migrate) {
+/// The host checks again under its own lease before it opens the store.
+pub(crate) fn check_start(input: &RuntimeUp, home: &Path) -> Result<()> {
+    if !input.no_migrate {
         return Ok(());
     }
-    let schema = match observe(home)? {
-        Setup::Absent(_) => return Ok(()),
-        Setup::Present((_, (store, _))) => store.schema,
+    let Setup::Present((_, store)) = observe(home)? else {
+        return Ok(());
     };
+    let refusal = store
+        .needs_migration(home)
+        .map(|error| store_error(&error))
+        .or_else(|| unsupported_schema(store.schema, home));
+    let retired = store.retire().map_err(|error| store_error(&error));
+    match refusal {
+        Some(refusal) => Err(refusal.with_committed(ErrorCommitted::No)),
+        None => retired,
+    }
+}
+
+fn unsupported_schema(schema: StoreSchema, home: &Path) -> Option<SeError> {
     let database = home.join("state.db").display().to_string();
     match schema.fit() {
-        SchemaFit::Current => Ok(()),
-        SchemaFit::MigrationRequired => Err(SeError::new(Detail::NeedsMigration(
-            details::NeedsMigration {
-                path: database,
-                schema_version: schema.recorded,
-                expected_schema_version: StoreSchema::SUPPORTED,
-                backup_directory: home.join("backups").display().to_string(),
-                existing_backup: existing_backup(home),
-            },
-        ))),
+        SchemaFit::Current | SchemaFit::MigrationRequired => None,
         SchemaFit::Newer => {
             let mut error = SeError::new(Detail::StoreTooNew(details::StoreTooNew {
                 store_version: schema.recorded.into(),
@@ -180,9 +194,9 @@ pub(crate) fn check_start(operation: &AnyOp, home: &Path) -> Result<()> {
                 ),
                 command: None,
             });
-            Err(error)
+            Some(error)
         }
-        SchemaFit::Unsupported => Err(SeError::new(Detail::RuntimeIncompatible(
+        SchemaFit::Unsupported => Some(SeError::new(Detail::RuntimeIncompatible(
             details::RuntimeIncompatible {
                 subject: "store schema".into(),
                 reason: format!(
@@ -194,22 +208,5 @@ pub(crate) fn check_start(operation: &AnyOp, home: &Path) -> Result<()> {
                 next_step: "Preserve this home and use the se release that wrote it".into(),
             },
         ))),
-    }
-}
-
-fn existing_backup(home: &Path) -> Read<String> {
-    let index = home.join("backups");
-    match SqliteFactory::newest_recorded_backup(home) {
-        Ok(Some(path)) => Read::Present {
-            value: path.display().to_string(),
-        },
-        Ok(None) => Read::Absent {
-            checked: format!("no backup is recorded in {}", index.display()),
-        },
-        Err(error) => Read::Unreadable {
-            source: index.display().to_string(),
-            reason: error.cause,
-            error: None,
-        },
     }
 }

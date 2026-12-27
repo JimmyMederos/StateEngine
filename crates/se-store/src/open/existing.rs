@@ -94,7 +94,7 @@ impl SqliteFactory {
             },
         )
     }
-    fn existing_reader(
+    pub(super) fn existing_reader(
         o: &StoreOptions,
         slots: crate::read_slots::ReadSlots,
     ) -> StoreResult<Read<SqliteReader>> {
@@ -199,7 +199,7 @@ impl SqliteFactory {
         try_map_present(meta, |_| Self::existing_reader(o, Default::default()))
     }
 }
-fn try_map_present<A, B>(
+pub(super) fn try_map_present<A, B>(
     read: Read<A>,
     f: impl FnOnce(A) -> StoreResult<Read<B>>,
 ) -> StoreResult<Read<B>> {
