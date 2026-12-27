@@ -109,6 +109,7 @@ pub fn bind_provider<R: Snapshot>(
 pub fn end<R: Snapshot>(
     kernel: &Kernel,
     session: SessionId,
+    reason: &str,
     cx: &mut Cx<'_, R>,
 ) -> Result<Option<AtomicBatch>> {
     let record = scope::require_present(
@@ -144,9 +145,9 @@ pub fn end<R: Snapshot>(
         vec![EventBody::SessionEnded {
             session,
             expected: Expected::Revision(record.revision),
-            reason: se_store::InputText::Inline(
-                "provider signalled session end; observation detached without signalling a provider process or claiming final flush".into(),
-            ),
+            reason: se_store::InputText::Inline(format!(
+                "{reason}; observation detached without signalling a provider process or claiming final flush"
+            )),
             final_turn: None,
             final_cursor: None,
         }],

@@ -17,7 +17,8 @@ pub struct Record {
     pub schema: String,
     pub kind: String,
     pub subtype: Option<String>,
-    /// Canonical provider system text, including execution failures.
+    /// Canonical provider system text, including execution failures, and the
+    /// summary that came with a compaction. A [`View`] leaves that one out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub position: Position,
@@ -161,6 +162,17 @@ pub struct View {
     /// Exact count omitted from the newest twenty records.
     pub transcript_events_omitted: Read<u64>,
     pub last_compaction: Read<TranscriptEvent>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(super) compacted: Option<Compacted>,
+}
+/// Where the store holds the last compaction. What the provider wrote about it
+/// came with it, or else follows it as a turn.
+#[derive(Clone, Debug)]
+pub(super) struct Compacted {
+    pub at: se_store::StorePosition,
+    pub header: se_store::EventHeader,
+    pub summary: Option<String>,
 }
 impl Default for View {
     fn default() -> Self {
@@ -174,6 +186,7 @@ impl Default for View {
             last_compaction: Read::Unknown {
                 what: "Compaction metadata has not been read".into(),
             },
+            compacted: None,
         }
     }
 }
@@ -211,6 +224,18 @@ pub(super) fn event(value: StoredEvent) -> Result<TranscriptEvent> {
         record,
     })
 }
+/// A compaction's summary is a person's to erase, and its record goes with it.
+fn erased(value: &StoredEvent) -> bool {
+    let EventBody::SessionTurn { text, .. } = &value.body else {
+        return false;
+    };
+    matches!(text, StoredText::Erased { .. })
+}
+fn without_summary(mut event: TranscriptEvent) -> (TranscriptEvent, Option<String>) {
+    let compaction = event.record.is_compaction();
+    let summary = event.record.message.take_if(|_| compaction);
+    (event, summary)
+}
 pub(super) fn read<R: Snapshot>(
     agent: &AgentId,
     session: Option<SessionId>,
@@ -225,23 +250,38 @@ pub(super) fn read<R: Snapshot>(
                 super::continuity::metadata_budget()?,
             )
             .map_err(|e| store_error(&e))?;
-        let events = value
-            .events
+        let (gone, events): (Vec<_>, Vec<_>) = value.events.into_iter().partition(erased);
+        let events = events
             .into_iter()
-            .map(event)
+            .map(|value| event(value).map(|event| without_summary(event).0))
             .collect::<Result<Vec<_>>>()?;
+        let mut compacted = None;
         let last = match value.last_compaction.into_present() {
-            Ok(value) => Read::Present {
-                value: event(value)?,
+            Ok(value) if erased(&value) => Read::Absent {
+                checked: format!(
+                    "recorded provider compaction; the last one ({}) was erased",
+                    value.header.event
+                ),
             },
+            Ok(value) => {
+                let (at, header) = (value.position.clone(), value.header.clone());
+                let (value, summary) = without_summary(event(value)?);
+                compacted = Some(Compacted {
+                    at,
+                    header,
+                    summary,
+                });
+                Read::Present { value }
+            }
             Err(other) => other,
         };
         Ok::<_, SeError>(View {
             transcript_events: Read::Present { value: events },
             transcript_events_omitted: Read::Present {
-                value: value.omitted,
+                value: value.omitted.saturating_add(gone.len() as u64),
             },
             last_compaction: last,
+            compacted,
         })
     })();
     result.unwrap_or_else(|error| View {
@@ -260,5 +300,6 @@ pub(super) fn read<R: Snapshot>(
             reason: error.to_string(),
             error: Some(Box::new(error.body)),
         },
+        compacted: None,
     })
 }

@@ -93,25 +93,61 @@ impl SqliteSnapshot {
             until,
         )?;
         let count = count.first().map_or(0, |r| r.1 as u64);
-        let latest = self.query_seqs_before(
-            &format!(
-                "SELECT 1,t.event_seq,t.event_seq FROM turn_data t INDEXED BY {index} WHERE {filter} AND {} ORDER BY t.event_seq DESC LIMIT 1",
-                crate::COMPACTION_NOTICE_SQL
-            ),
-            params,
-            until,
-        )?;
-        let last_compaction = match latest.first() {
-            Some((_, seq, _)) => Read::Present {
-                value: self.record(*seq)?,
-            },
-            None => self.absent("recorded provider compaction"),
-        };
+        let last_compaction = self.last_compaction(index, &filter, params, until)?;
         query::check_deadline(until)?;
         Ok(TranscriptRecords {
             omitted: count.saturating_sub(events.len() as u64),
             events,
             last_compaction,
         })
+    }
+
+    /// The newest compaction, as it was first saved. A reopened conversation
+    /// is read from its start and saves its notices again; the first copy tells
+    /// when the compaction was seen, and what the provider wrote about it
+    /// follows that one.
+    fn last_compaction(
+        &mut self,
+        index: &str,
+        filter: &str,
+        mut params: Vec<rusqlite::types::Value>,
+        until: std::time::Instant,
+    ) -> StoreResult<Read<StoredEvent>> {
+        let select = format!(
+            "SELECT 1,t.event_seq,t.event_seq FROM turn_data t INDEXED BY {index} WHERE {filter} AND"
+        );
+        let latest = self.query_seqs_before(
+            &format!(
+                "{select} {} ORDER BY t.event_seq DESC LIMIT 1",
+                crate::COMPACTION_NOTICE_SQL
+            ),
+            params.clone(),
+            until,
+        )?;
+        let Some((_, latest, _)) = latest.first() else {
+            return Ok(self.absent("recorded provider compaction"));
+        };
+        let latest = self.record(*latest)?;
+        let compact = format!("{}compact/", crate::TRANSCRIPT_EVENT_PREFIX);
+        let place = if let EventBody::SessionTurn { vendor_ref, .. } = &latest.body {
+            vendor_ref.strip_prefix(&compact)
+        } else {
+            None
+        };
+        let Some((offset, _)) = place.and_then(|place| place.split_once('/')) else {
+            return Ok(Read::Present { value: latest });
+        };
+        params.push(format!("{compact}{offset}/").into());
+        params.push(format!("{compact}{offset}0").into());
+        let first = self.query_seqs_before(
+            &format!("{select} t.vendor_ref>=? AND t.vendor_ref<? ORDER BY t.event_seq LIMIT 1"),
+            params,
+            until,
+        )?;
+        let value = match first.first() {
+            Some((_, first, _)) => self.record(*first)?,
+            None => latest,
+        };
+        Ok(Read::Present { value })
     }
 }

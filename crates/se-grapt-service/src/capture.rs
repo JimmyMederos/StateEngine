@@ -159,6 +159,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             role,
             text,
             vendor,
+            earlier,
         } = message;
         let length = bytes.len() as u64;
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
@@ -192,14 +193,8 @@ impl<H: HostPort> Coordinator<'_, H> {
                     // Prefixes are reread to verify immutable native items.
                     // Hook replay deduplication preserves the original turn.
                     if end <= saved {
-                        let prior = se_core::scope::require_present(
-                            cx.read
-                                .native_turn(session, se_store::Provider::Grapt, &vendor)
-                                .map_err(|e| store_error(&e))?,
-                            "Grapt captured prefix",
-                            "Restore the original immutable native item.",
-                        )?;
-                        verify_grapt_captured_prefix(&prior.body, role, text.as_str(), digest)?;
+                        let text = (text, vendor);
+                        verify_grapt_captured_prefix(&session, role, text, earlier, digest, cx)?;
                         return Ok(OpStep::Complete(None));
                     }
                     if saved != offset {
@@ -295,27 +290,54 @@ fn verify_grapt_capture_source(
     Ok((incarnation, saved))
 }
 
-fn verify_grapt_captured_prefix(
-    body: &EventBody<se_store::StoredText>,
+/// The message is saved as it is read now, or as an earlier version read it.
+fn verify_grapt_captured_prefix<R: Snapshot>(
+    session: &se_types::SessionId,
     role: se_store::Role,
-    text: &str,
+    (text, vendor): (se_types::Body, String),
+    earlier: Option<(se_types::Body, String)>,
     digest: [u8; 32],
+    cx: &mut se_core::commit::Cx<'_, R>,
 ) -> Result<()> {
-    if !matches!(
-        body,
-        EventBody::SessionTurn {
-            role: found,
-            text: se_store::StoredText::Present(found_text),
-            evidence,
-            ..
-        } if *found == role && found_text == text && evidence.sha256 == Some(digest)
-    ) {
+    let mut find = |vendor: &str| {
+        cx.read
+            .native_turn(session.clone(), se_store::Provider::Grapt, vendor)
+            .map_err(|e| store_error(&e))
+    };
+    let (mut prior, mut text) = (find(&vendor)?, text);
+    if let (Read::Absent { .. }, Some((body, vendor))) = (&prior, earlier) {
+        (prior, text) = (find(&vendor)?, body);
+    }
+    let prior = se_core::scope::require_present(
+        prior,
+        "Grapt captured prefix",
+        "Restore the original immutable native item.",
+    )?;
+    if !same_message(&prior.body, role, text.as_str(), digest) {
         return Err(error(
             "Grapt captured prefix",
             "canonical message changed after capture; preserve its cursor",
         ));
     }
     Ok(())
+}
+
+/// A message whose text was erased since is still known by its digest.
+fn same_message(
+    saved: &EventBody<se_store::StoredText>,
+    role: se_store::Role,
+    text: &str,
+    digest: [u8; 32],
+) -> bool {
+    let same = |saved: &se_store::StoredText| match saved {
+        se_store::StoredText::Present(saved) => saved == text,
+        se_store::StoredText::Erased { .. } => true,
+    };
+    matches!(
+        saved,
+        EventBody::SessionTurn { role: saved, text, evidence, .. }
+            if *saved == role && same(text) && evidence.sha256 == Some(digest)
+    )
 }
 
 fn allocate_capture_facts<H: HostPort>() -> Result<hook::CaptureFacts> {
@@ -365,4 +387,42 @@ fn next_page_cursor(
         ));
     }
     Ok(Some(next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use se_store::{Role, StoredText};
+
+    #[test]
+    fn an_erased_message_is_known_by_its_digest() -> Result<()> {
+        use se_store::RecordIdentity;
+        let id = se_store::RecordId::from_parts(1_700_000_000_000, [1; 10])
+            .map_err(|e| store_error(&e))?;
+        let saved = |text| -> Result<EventBody<StoredText>> {
+            Ok(EventBody::SessionTurn {
+                turn: id,
+                agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,
+                session: se_types::SessionId::from_parts(1_700_000_000_000, [3; 10])?,
+                provider: se_store::Provider::Grapt,
+                vendor_ref: "msg_1".into(),
+                role: Role::User,
+                text,
+                evidence: se_store::SourceEvidence {
+                    path: None,
+                    incarnation: Vec::new(),
+                    offset: 0,
+                    length: 10,
+                    sha256: Some([4; 32]),
+                },
+            })
+        };
+        let present = saved(StoredText::Present("Fix it".into()))?;
+        assert!(same_message(&present, Role::User, "Fix it", [4; 32]));
+        assert!(!same_message(&present, Role::User, "Fix that", [4; 32]));
+        let erased = saved(StoredText::Erased { erasure: id })?;
+        assert!(same_message(&erased, Role::User, "Fix it", [4; 32]));
+        assert!(!same_message(&erased, Role::User, "Fix it", [5; 32]));
+        Ok(())
+    }
 }

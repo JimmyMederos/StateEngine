@@ -10,7 +10,7 @@ pub(super) mod queue;
 mod scan;
 mod tools;
 mod verification;
-use line_buffer::{LINE, LineBuffer};
+use line_buffer::{LINE, LineBuffer, never_written};
 pub(super) use verification::unresolved_at_eof;
 const CHUNK: usize = 256 * 1024;
 struct Cursor {
@@ -75,11 +75,10 @@ pub fn next(
                 "the original captured text record no longer decodes",
             )
         })?;
+        // Those bytes are verified above, so an earlier version read them as
+        // other records than this one does. Nothing in them is new.
         if request.request.new_offset != to {
-            return Err(scope::unreadable(
-                "captured source range",
-                "the original committed range differs; preserve its cursor",
-            ));
+            return Ok(None);
         }
         return Ok(Some((request, true)));
     }

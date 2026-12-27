@@ -358,6 +358,9 @@ pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+/// The hook argument of [`Action::Recall`].
+pub const RECALL: &str = "recall";
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -369,10 +372,13 @@ pub enum Action {
     Mail,
     /// Indexed Atlas context before a tool call; observes nothing and commits nothing.
     Context,
+    /// What a shortened or reopened conversation may have lost, for the
+    /// provider to add to it.
+    Recall,
 }
 impl Action {
     /// The lifecycle actions a hook names on its command line, each with its
-    /// own status row. A context lookup has neither.
+    /// own status row. A context lookup and a recall have none.
     pub const ALL: [Self; 6] = [
         Self::Start,
         Self::Prompt,
@@ -390,6 +396,7 @@ impl Action {
             Self::End => "end",
             Self::Mail => "mail",
             Self::Context => "context",
+            Self::Recall => RECALL,
         }
     }
     pub fn parse(value: &str) -> Option<Self> {

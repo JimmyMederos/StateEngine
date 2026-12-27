@@ -24,6 +24,7 @@ pub(super) fn resume_at(
     ]);
     status_header(value, out)?;
     working_state_section(value, &names, out)?;
+    summary_section(value, &names, out)?;
     waiting_section(value, &names, out)?;
     work_section(value, out)?;
     changed_section(value, out)?;
@@ -282,6 +283,27 @@ fn working_state_section(
     }
     Ok(())
 }
+/// What the provider wrote down when it last shortened the conversation.
+fn summary_section(value: &ResumeOutput, names: &Names, out: &mut impl Write) -> io::Result<()> {
+    let Some(summary) = &value.provider_summary else {
+        return Ok(());
+    };
+    writeln!(
+        out,
+        "\nThe provider's summary at {} [{}]:\n{}",
+        summary.at, summary.event_id, summary.preview
+    )?;
+    if !summary.tail.is_empty() {
+        writeln!(out, "[...]\n{}", summary.tail)?;
+    }
+    if let Some(omitted) = summary.omitted_bytes
+        && !summary.command.is_empty()
+    {
+        let command = names.rewrite_text(&summary.command);
+        writeln!(out, "{omitted} bytes left out; full summary: {command}")?;
+    }
+    Ok(())
+}
 fn waiting_section(value: &ResumeOutput, names: &Names, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "\nWhat's waiting?")?;
     for message in value.unread.items() {
@@ -464,6 +486,7 @@ mod tests {
             unread,
             required_reads: Vec::new(),
             recent_turns: Vec::new(),
+            provider_summary: None,
             transcript: se_core::ops::transcript::View::default(),
             code_changes: None,
             code_status: None,

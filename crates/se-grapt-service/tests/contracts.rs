@@ -1,5 +1,5 @@
 use se_harness::grapt_process::{
-    NoticeBinding, NoticeStatus, ServiceIdentity, registration_fields,
+    CanonicalMessage, CaptureRow, NoticeBinding, NoticeStatus, ServiceIdentity, registration_fields,
 };
 
 type Check = Result<(), Box<dyn std::error::Error>>;
@@ -209,5 +209,43 @@ fn retirement_release_requires_the_original_service_and_session() -> Check {
     different = released;
     different.hold_id = Some("still-held".into());
     assert!(different.require_released(&original).is_err());
+    Ok(())
+}
+
+/// Only a finished compaction took memory away, and only the service's own
+/// summary can be read. What an earlier version saved is still recognised.
+#[test]
+fn a_finished_compaction_keeps_the_summary_grapt_wrote() -> Check {
+    let read = |status: &str,
+                summary: &str|
+     -> Result<CanonicalMessage, Box<dyn std::error::Error>> {
+        let row = serde_json::json!({
+            "type": "compaction", "id": "msg_1", "status": status, "summary": summary, "recent": "",
+        });
+        match CaptureRow::read(&row, 7)? {
+            CaptureRow::Ready(message) => Ok(message),
+            CaptureRow::Pending { kind } => Err(format!("{kind} is pending").into()),
+        }
+    };
+    let decode = |text: &se_types::Body| se_core::ops::transcript::Record::decode(text.as_str());
+    let written = read(
+        "completed",
+        "[Compacted with Grapt summary.]\n## Next Action\nShip",
+    )?;
+    let record = decode(&written.text)?;
+    assert!(record.is_compaction());
+    assert_eq!(record.message.as_deref(), Some("## Next Action\nShip"));
+    assert_eq!(written.vendor, "se.notice.v1/compact/msg_1");
+    let (text, vendor) = written.earlier.ok_or("no earlier identity")?;
+    assert_eq!(vendor, "se.notice.v1/secode/msg_1");
+    assert_eq!(decode(&text)?.message, None);
+
+    let opaque = read(
+        "completed",
+        "[Compacted by the provider: 1 opaque item(s).]",
+    )?;
+    assert_eq!(decode(&opaque.text)?.message, None);
+    let failed = read("failed", "")?;
+    assert!(!decode(&failed.text)?.is_compaction() && failed.earlier.is_none());
     Ok(())
 }

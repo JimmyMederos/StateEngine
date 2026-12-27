@@ -138,14 +138,20 @@ impl RecentTurn {
             argv: command.argv,
         })
     }
+    /// Show only `part` of the text, counting the rest as left out.
+    pub(super) fn show(&mut self, part: String) {
+        self.complete &= part.len() as u64 == self.bytes;
+        self.omitted_bytes = (!self.complete).then(|| self.bytes.saturating_sub(part.len() as u64));
+        self.preview = part;
+    }
     /// Keep at most `width` UTF-8 bytes: the start, and the end beside it,
     /// counting the gap left in the durable event. False when it already fits.
     pub(super) fn shrink(&mut self, width: usize) -> bool {
         if self.preview.len() + self.tail.len() <= width {
             return false;
         }
-        // A whole text supplies its own end; a partial one keeps the end it has.
-        let end = if self.complete {
+        // A text not cut yet supplies its own end; a cut one keeps the end it has.
+        let end = if self.tail.is_empty() {
             &self.preview
         } else {
             &self.tail
@@ -209,6 +215,10 @@ pub struct ResumeOutput {
     pub unread: Page<MessageRow>,
     pub required_reads: Vec<RequiredRead>,
     pub recent_turns: Vec<RecentTurn>,
+    /// What the provider wrote when it last shortened this conversation: the
+    /// tasks it left open and its next step, or all of it when that fits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_summary: Option<RecentTurn>,
     #[serde(flatten, default)]
     pub transcript: crate::ops::transcript::View,
     #[serde(default, skip_serializing_if = "Option::is_none")]

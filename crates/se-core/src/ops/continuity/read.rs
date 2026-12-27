@@ -19,6 +19,7 @@ pub(super) struct Gathered {
     pub unread: se_types::Page<crate::ops::MessageRow>,
     pub unread_total: u64,
     pub turns: Vec<RecentTurn>,
+    pub summary: Option<RecentTurn>,
     pub transcript: super::super::transcript::View,
     pub window: Window,
     pub cursor: se_types::Cursor,
@@ -164,6 +165,8 @@ pub(super) fn gather<R: Snapshot>(
             value.record.position.offset, value.event_id
         ));
     }
+    let compacted = transcript.compacted.clone().filter(|_| orient);
+    let summary = new_summary(identity, input, compacted, &since, &mut failures, cx);
     let turns = if orient {
         super::conversation::turns(agent, since, limit, cx)?
     } else {
@@ -212,6 +215,7 @@ pub(super) fn gather<R: Snapshot>(
         unread: mail.page,
         unread_total,
         turns: recent,
+        summary,
         transcript,
         window,
         cursor,
@@ -220,6 +224,48 @@ pub(super) fn gather<R: Snapshot>(
         failures,
     })
 }
+
+/// The summary of a compaction, unless the caller saw it before the cursor
+/// `since`, or is the Grapt session that wrote it: Grapt asks again right after
+/// one, with its summary still in front of it. One that cannot be read is a
+/// failure of its own: the rest of the packet stands without it.
+fn new_summary<R: Snapshot>(
+    identity: &Identity,
+    input: &Resume,
+    compacted: Option<crate::ops::transcript::Compacted>,
+    since: &Option<se_store::StorePosition>,
+    failures: &mut Vec<se_types::ErrorBody>,
+    cx: &mut Cx<'_, R>,
+) -> Option<RecentTurn> {
+    let seen = since.as_ref().map(se_store::StorePosition::sequence);
+    let compacted = compacted.filter(|it| seen.is_none_or(|seen| it.at.sequence() > seen))?;
+    let principal = &identity.principal;
+    if !principal.preview
+        && identity.harness == se_store::Provider::Grapt.id()
+        && compacted.header.session == principal.session_id
+    {
+        return None;
+    }
+    let width = summary_width(input.byte_budget);
+    match super::summary::shown(identity, compacted, width, cx) {
+        Ok(found) => found,
+        Err(error) => {
+            failures.push(error.body);
+            None
+        }
+    }
+}
+
+/// What a provider's summary may take of a packet, before anything is cut.
+fn summary_width(byte_budget: u32) -> usize {
+    match byte_budget {
+        0..=4096 => SUMMARY_MIN,
+        4097..=DEFAULT_BYTES => 2048,
+        more => more as usize / 4,
+    }
+}
+/// A shorter piece of it says too little to keep.
+pub(super) const SUMMARY_MIN: usize = 512;
 
 #[derive(Default)]
 pub(super) struct SeatContext {
@@ -374,7 +420,12 @@ fn recent_turns(
             "--event".into(),
             event.header.event.to_string(),
         ])?;
+        let said = super::conversation::words(role, &text);
+        let said = (!said.is_empty() && said.len() < text.len()).then(|| said.to_owned());
         let mut turn = RecentTurn::whole(event.header, role, text, command)?;
+        if let Some(said) = said {
+            turn.show(said);
+        }
         previewed_turns += u64::from(turn.shrink(if compact { 320 } else { 1600 }));
         recent.push(turn);
     }

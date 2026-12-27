@@ -86,7 +86,11 @@ pub(super) fn tool_hints(value: &mut ResumeOutput) -> bool {
     if keep_one {
         return false;
     }
-    for turn in &mut value.recent_turns {
+    for turn in value
+        .recent_turns
+        .iter_mut()
+        .chain(&mut value.provider_summary)
+    {
         changed |= !turn.command.is_empty();
         turn.command.clear();
         turn.argv.clear();
@@ -114,6 +118,7 @@ pub(super) fn expanded(value: &mut ResumeOutput, command: crate::ops::AgentComma
         + value
             .recent_turns
             .iter()
+            .chain(&value.provider_summary)
             .filter(|item| !item.command.is_empty())
             .count()
         + usize::from(matches!(&value.working_state,
@@ -127,7 +132,11 @@ pub(super) fn expanded(value: &mut ResumeOutput, command: crate::ops::AgentComma
         omitted.command.clear();
         omitted.argv.clear();
     }
-    for turn in &mut value.recent_turns {
+    for turn in value
+        .recent_turns
+        .iter_mut()
+        .chain(&mut value.provider_summary)
+    {
         turn.command.clear();
         turn.argv.clear();
     }

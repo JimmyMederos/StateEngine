@@ -59,6 +59,7 @@ fn managed_startup_header_sanitizes_seat_and_project_labels() -> Check {
             complete: true,
         },
         saved_note: StartupNote::None,
+        earlier: Ok(None),
         chief: false,
     };
     let rendered = header.render();

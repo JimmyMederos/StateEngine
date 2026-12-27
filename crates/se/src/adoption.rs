@@ -56,10 +56,10 @@ fn run(args: &[OsString]) -> Result<u8> {
         return Ok(0);
     };
     registered(args, home.clone(), cwd, project.project.clone()).or_else(|error| {
-        // All six actions (start, prompt, capture, stop, end and mail) can run
-        // beneath managed providers. Their IPC owner ancestry refusal skips
-        // native adoption; managed hooks own capture and mail. Keep a bounded
-        // doctor diagnostic so an unexpected classification remains visible.
+        // Every action can run beneath managed providers. Their IPC owner
+        // ancestry refusal skips native adoption; managed hooks own capture and
+        // mail. Keep a bounded doctor diagnostic so an unexpected
+        // classification remains visible.
         if managed_ancestry_refusal(&error) {
             if let Some(action) = args[3].to_str().and_then(Action::parse)
                 && let Err(record_error) =
@@ -113,6 +113,7 @@ fn registered(
         Some("stop") => Action::Stop,
         Some("end") => Action::End,
         Some("mail") => Action::Mail,
+        Some(se_host::adoption::RECALL) => Action::Recall,
         _ => return Ok(0),
     };
     let mut bytes = Vec::new();
@@ -169,7 +170,13 @@ fn registered(
     if action == Action::Mail {
         return mail::wait(&cx, input);
     }
-    forward_lifecycle(&cx, input)?;
+    let answer = forward_lifecycle(&cx, input)?;
+    // Claude adds what a session-start hook prints to the conversation.
+    if let Some(text) = answer.get("context").and_then(serde_json::Value::as_str)
+        && !text.is_empty()
+    {
+        writeln!(std::io::stdout(), "{text}").map_err(failure)?;
+    }
     Ok(0)
 }
 /// The conversation and transcript a hook payload names, or `None` when it
@@ -283,7 +290,9 @@ fn forward_to(
             "the exact provider adoption family",
         ));
     }
-    se_host::adoption::status::record_for(&cx.home, kind, &project, action, None)?;
+    if action != Action::Recall {
+        se_host::adoption::status::record_for(&cx.home, kind, &project, action, None)?;
+    }
     Ok(output.value)
 }
 #[cfg(any(target_os = "linux", windows))]

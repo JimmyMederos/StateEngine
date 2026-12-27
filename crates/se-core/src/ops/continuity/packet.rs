@@ -73,11 +73,12 @@ pub(super) fn resume<R: Snapshot>(
         content.command.clear();
         content.argv.clear();
     }
-    // The provider's own bookkeeping gives way first, so what the code index
-    // attaches after this finds room.
+    // The provider's own bookkeeping gives way first, then the length of its
+    // summary, so what the code index attaches after this finds room.
     while wire_bytes("se.resume/v1", &result)? + CODE_ROOM > input.byte_budget as usize
-        && drop_last_transcript_event(&mut result)
-    {}
+        && (drop_last_transcript_event(&mut result) || shorten_summary(&mut result, 128, 1024))
+    {
+    }
     let compact_recovery = input.byte_budget <= 4096;
     fit(
         &input,
@@ -161,6 +162,7 @@ fn initial(
         unread: data.unread.clone(),
         required_reads,
         recent_turns: data.turns.clone(),
+        provider_summary: data.summary.clone(),
         transcript: data.transcript.clone(),
         code_changes: None,
         code_status: None,
@@ -316,7 +318,17 @@ fn fit<R: Snapshot, F: Fn(&ResumeOutput, &Gathered) -> Result<usize>>(
         if super::compact::recovery(result) {
             continue;
         }
+        let excess = needed - input.byte_budget as usize;
+        if shorten_summary(result, excess + 8, read::SUMMARY_MIN) {
+            continue;
+        }
         if halve_unread(result, identity, data, input, cx)? {
+            continue;
+        }
+        // The agent's own note outlasts it. It needs no notice of its own: a
+        // saved turn never shown among the recent ones, it is already counted
+        // with those left out.
+        if result.provider_summary.take().is_some() {
             continue;
         }
         if clip_working_state(result, identity, input, needed)? {
@@ -359,6 +371,14 @@ fn drop_last_transcript_event(result: &mut ResumeOutput) -> bool {
         *count = count.saturating_add(1);
     }
     true
+}
+
+/// Cut `excess` bytes from the provider's summary, down to `least`.
+fn shorten_summary(result: &mut ResumeOutput, excess: usize, least: usize) -> bool {
+    result.provider_summary.as_mut().is_some_and(|summary| {
+        let shown = summary.preview.len() + summary.tail.len();
+        summary.shrink(shown.saturating_sub(excess).max(least))
+    })
 }
 
 fn halve_unread<R: Snapshot>(

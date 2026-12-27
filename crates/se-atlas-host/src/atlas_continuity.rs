@@ -218,9 +218,11 @@ fn add_work(
         let engine = port.engine(&project, Some(&index.root))?;
         let until = deadline - WORK_MARGIN;
         let read = || crate::atlas_queries::open_work(&engine, viewer.as_ref(), until);
-        engine
-            .contained("the open work of a session", read)
-            .map(Some)
+        match engine.contained("the open work of a session", read) {
+            // Without Git there is no such thing as uncommitted.
+            Err(_) if !se_repository::has_git(&engine.spec().source) => Ok(None),
+            found => found.map(Some),
+        }
     };
     let why = match owner.queued(deadline, read) {
         // Nothing to say where Atlas is off, as the map's note does.

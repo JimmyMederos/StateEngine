@@ -274,9 +274,24 @@ resume. `se resume` in an agent session and `se resume --preview AGENT` show the
 host is running.
 
 Of the saved conversation, resume shows the newest turns somebody said and the last thing
-a person asked for, however far back in the last 200 turns. Notices a provider or
-StateEngine wrote itself, such as a finished background task, are counted among what is
-left out.
+a person asked for, however far back in the last 200 turns, a message typed while Claude
+was working included. Notices a provider or StateEngine wrote itself, such as a finished
+background task, are counted among what is left out, and so are turns in which a Grapt
+agent only used tools. When Claude or Grapt shortened the conversation, resume also shows
+the summary written then: all of it when there is room, else the tasks it left open and
+its next step. The Grapt session that wrote one still has it and is not shown it again. A
+handoff (`se handoff export`) carries the same part. Codex and ACP agents leave no summary
+that StateEngine reads: Codex usually encrypts its own.
+
+An agent need not ask. When Claude Code shortens or reopens a conversation, StateEngine
+adds a few lines to it, 1,600 bytes at most: unread mail, open assignments, the saved note,
+files not committed, lines that still use an old name, and what others edited. It says so
+when some of that could not be read, and adds nothing when there is nothing to say. This
+works in Claude Code agents StateEngine launched and in Claude Code and Codex sessions
+adopted with `se init --adopt`; re-run that on an existing adoption to add it. An agent
+launched into a new conversation is told where its last one stopped. Codex and ACP agents
+that StateEngine launched get that line too, but nothing yet when they shorten a
+conversation themselves.
 
 Launched agents are told to inspect a file or symbol with Atlas before editing it. With `hooks = true`
 in `[atlas]` (the default), managed Claude Code and Codex sessions, and sessions first

@@ -34,11 +34,20 @@ impl Capturing<'_> {
         // and the failure receipt. No store/native transaction is cancelled.
         let attempt = deadline.stage(Duration::from_secs(5))?;
         let kind = hook.kind;
+        let recall = matches!(kind, crate::ClaudeHookKind::SessionStart)
+            && super::super::recall::lost_context(&hook.payload);
         let result = self
             .capture(admission.clone(), terminal, selections, hook, &attempt)
             .await;
         let failure = match result {
-            Ok(value) => return Ok(value),
+            Ok(mut value) => {
+                if recall && let se_core::ops::AnyOutput::HookClaude(output) = &mut value.output {
+                    let more = "Call stateengine_resume for the rest.";
+                    output.value.stdout =
+                        super::super::recall::text(self.execution, admission, more, deadline).await;
+                }
+                return Ok(value);
+            }
             // SessionStart validates context only; it must remain read-only.
             Err(error) if matches!(kind, crate::ClaudeHookKind::SessionStart) => {
                 return Err(error);

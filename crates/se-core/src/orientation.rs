@@ -147,6 +147,9 @@ fn trim_for_budget(output: &mut ResumeOutput) -> bool {
         }
         return true;
     }
+    if output.provider_summary.take().is_some() {
+        return true;
+    }
     if output.summary.pop().is_some() {
         return true;
     }
@@ -314,58 +317,10 @@ mod tests {
     }
 
     fn sample_resume(summary: &str, since: Option<se_types::Cursor>) -> Result<ResumeOutput> {
-        let project = se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
-        let agent = se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?;
-        let cursor = se_types::Cursor::new("c1")?;
         Ok(ResumeOutput {
-            schema_version: 1,
-            resume_status: "ready".into(),
             summary: summary.into(),
-            assignments: Vec::new(),
-            more_assignments: false,
-            captain: None,
-            active_peers: None,
-            principal: crate::ops::continuity::ContinuityPrincipal {
-                project: se_types::Named {
-                    id: project,
-                    name: "demo".into(),
-                },
-                agent: se_types::Named {
-                    id: agent,
-                    name: "alice".into(),
-                },
-                session_id: None,
-                preview: false,
-            },
-            generated_at: "2026-01-01T00:00:00Z".into(),
             since,
-            complete: true,
-            budget: crate::ops::continuity::Budget {
-                limit_bytes: 1,
-                used_bytes: 0,
-            },
-            working_state: se_types::Read::Absent {
-                checked: "none".into(),
-            },
-            unread: se_types::Page::new(
-                Vec::new(),
-                serde_json::from_value(serde_json::json!({
-                    "limit": 1,
-                    "complete": true,
-                    "omitted": {"count": 0, "reason": null}
-                }))
-                .map_err(|e| crate::scope::unreadable("window", &e.to_string()))?,
-                None,
-            )?,
-            required_reads: Vec::new(),
-            recent_turns: Vec::new(),
-            transcript: crate::ops::transcript::View::default(),
-            code_changes: None,
-            code_status: None,
-            orientation: None,
-            omissions: Vec::new(),
-            attention: Vec::new(),
-            cursor,
+            ..crate::ops::continuity::empty_resume()?
         })
     }
 
