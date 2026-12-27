@@ -205,10 +205,10 @@ fn a_copy_that_will_not_go_is_named_beside_the_first_error() -> Check {
     Ok(())
 }
 
-#[cfg(unix)]
+/// The writer names a new log at once, so only the opened one can tell that it
+/// was removed.
 #[test]
 fn a_log_removed_while_it_is_opened_is_never_called_unsafe() -> Check {
-    use std::os::unix::fs::OpenOptionsExt;
     let home = Home::new()?;
     let files = NativeStateFiles::open(&home.0)?;
     let log = home.0.join(LOG);
@@ -217,7 +217,9 @@ fn a_log_removed_while_it_is_opened_is_never_called_unsafe() -> Check {
         let writer = scope.spawn(|| -> std::io::Result<()> {
             while !stop.load(Ordering::Relaxed) {
                 let mut options = File::options();
-                options.write(true).create_new(true).mode(0o600);
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
                 options.open(&log)?.write_all(&[7; 2 * LOG_HEADER])?;
                 fs::remove_file(&log)?;
             }
@@ -238,18 +240,35 @@ fn a_log_removed_while_it_is_opened_is_never_called_unsafe() -> Check {
     Ok(read?)
 }
 
-#[cfg(unix)]
+/// Let every account read `path`, which its home never allows.
+fn open_to_everyone(path: &Path) -> Check {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    }
+    #[cfg(windows)]
+    {
+        let granted = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .output()?;
+        assert!(granted.status.success(), "{granted:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn an_unsafe_log_is_refused_and_never_retried() -> Check {
-    use std::os::unix::fs::PermissionsExt;
     let home = Home::new()?;
     let log = home.0.join(LOG);
     fs::write(&log, [7; 2 * LOG_HEADER])?;
-    fs::set_permissions(&log, fs::Permissions::from_mode(0o644))?;
+    open_to_everyone(&log)?;
     let refused = PrivateCopy::take(&home.0)
         .err()
         .ok_or("the unsafe log was read")?;
     assert_eq!(refused.code, StoreErrorCode::Unreadable, "{refused:?}");
+    assert!(refused.cause.contains("LocationUnsafe"), "{refused:?}");
     Ok(())
 }
 
