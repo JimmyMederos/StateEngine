@@ -51,6 +51,17 @@ struct List {
 }
 
 impl Words {
+    /// Drop cached vocabulary bytes; the next search reloads them on demand.
+    pub fn evict(&self) {
+        *self.list.write().unwrap_or_else(PoisonError::into_inner) = List::default();
+    }
+
+    /// Whether no vocabulary bytes are currently held in memory.
+    pub fn is_empty(&self) -> bool {
+        let list = self.list.read().unwrap_or_else(PoisonError::into_inner);
+        list.text.is_empty() && list.stamp.is_none()
+    }
+
     fn with_room(most_bytes: usize) -> Self {
         Self {
             list: RwLock::default(),

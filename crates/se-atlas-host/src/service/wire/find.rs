@@ -3,8 +3,8 @@
 //! ranks like any other and a stale line never shows. Close spellings offered
 //! when nothing matched are a labelled fallback, never ordinary hits.
 use super::{
-    Examined, PageFacts, answer, check_scope, checked, cursor, file_id, kind, language_tags,
-    page_of, pointer, size, span, unknown,
+    Examined, PageBuilder, PageFacts, answer, check_scope, cursor, file_id, kind, language_tags,
+    page_of, pointer, present, size, span, unknown,
 };
 use crate::service::{
     dirty::Change,
@@ -372,15 +372,15 @@ fn finish(
     empty.mode = SearchMode::Literal;
     empty.bodies_omitted = budget.max_results;
     count_left(&mut empty, rows.len());
-    let mut bytes = size(&answer(index, Read::Present { value: empty }));
-    let (mut items, mut bodies_omitted) = (Vec::new(), 0u16);
+    let base = size(&answer(index, Read::Present { value: empty }));
+    let mut builder = PageBuilder::new(base, budget);
+    let mut bodies_omitted: u16 = 0;
     let mut body_bytes = 0usize;
-    let mut stopped_at = None;
     let mut guesses = query.guesses.map_or(usize::MAX, usize::from);
     for (at, row) in rows.iter().enumerate() {
         let guess = row.match_kind == MatchKind::Idea;
-        if items.len() >= usize::from(budget.max_results) || (guess && guesses == 0) {
-            stopped_at = Some(at);
+        if builder.is_full() || (guess && guesses == 0) {
+            builder.truncated = true;
             break;
         }
         let mut hit = search_hit(view, query.full, row)?;
@@ -409,39 +409,36 @@ fn finish(
                 0
             },
         );
-        let max_bytes = budget.max_bytes as usize;
         // The first hit must fit, or the page could never progress.
-        if items.is_empty() && bytes + cost > max_bytes && hit.body.take().is_some() {
+        if builder.items.is_empty()
+            && builder.bytes + cost > budget.max_bytes as usize
+            && hit.body.take().is_some()
+        {
             omitted_this = true;
             cost = hit_cost(&hit, 0);
         }
-        if items.is_empty() && bytes + cost > max_bytes {
-            return Err(super::records::over_budget(bytes + cost, budget.max_bytes));
-        }
-        if bytes + cost > max_bytes {
-            stopped_at = Some(at);
+        let kept_body = hit.body.is_some();
+        if !builder.try_push_cost(hit, cost, at)? {
             break;
         }
-        if hit.body.is_some() {
+        if kept_body {
             body_bytes += escaped_body_len;
         } else if omitted_this {
             bodies_omitted += 1;
         }
-        bytes += cost;
         guesses -= usize::from(guess);
-        items.push(hit);
     }
-    let shown = stopped_at.unwrap_or(rows.len());
-    let next = (stopped_at.is_some() || shape.more)
+    let shown = builder.items.len();
+    let next = (builder.truncated || shape.more)
         .then_some(shape.offset + shown)
-        .filter(|at| *at <= MAX_OFFSET && !items.is_empty())
+        .filter(|at| *at <= MAX_OFFSET && !builder.items.is_empty())
         .map(encode_cursor)
         .transpose()?;
-    let mut value = results(index, query, items, next, bytes, shape)?;
+    let mut value = results(index, query, builder.items, next, builder.bytes, shape)?;
     value.bodies_omitted = bodies_omitted;
-    count_left(&mut value, stopped_at.map_or(0, |at| rows.len() - at));
+    count_left(&mut value, rows.len().saturating_sub(shown));
     value.validate()?;
-    checked(answer(index, Read::Present { value }), query.budget)
+    present(index, value, query.budget)
 }
 
 /// Add the rows this page left out to those the search itself did.

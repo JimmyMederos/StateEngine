@@ -59,6 +59,7 @@ impl Engine<'_> {
         self.source.check()?;
         // The listing is authoritative once its delta is written; recording it
         // earlier would count the delta's new files twice.
+        self.counts_cache = None;
         self.record_discovery(Listing::of(&discovery));
         Ok(())
     }
@@ -101,6 +102,12 @@ impl Engine<'_> {
             }
             if self.history.is_due() {
                 arm(DEBOUNCE);
+            }
+            if let Some(rest) = self
+                .shared
+                .idle_evict_wait(crate::service::root::IDLE_EVICT_AFTER)
+            {
+                arm(rest);
             }
         }
         if self.head_waiting.is_some() {
@@ -284,9 +291,59 @@ impl Engine<'_> {
         {
             crate::service::report("An edit stays unattributed", &error);
         }
+        self.sync_counts_changes();
+    }
+
+    /// Settle the links a batch left across files, then publish file counts
+    /// and the generation. A failed relink stays noted in the store and is
+    /// tried again on a backoff ([`Self::relink_due`]), never by a reconcile:
+    /// the walk would not clear it, so the writer would spin.
+    pub(super) fn refresh(&mut self) {
+        let unlinked = match self.store.relink(&self.resolver) {
+            Ok(()) => {
+                self.relink_retry = None;
+                None
+            }
+            Err(error) => {
+                self.seed_relink_retry();
+                Some(error.to_string())
+            }
+        };
+        let snapshot = refresh_counts(&mut self.counts_cache, self.store.connection());
+        let counted = std::mem::take(&mut self.counted);
+        let mut count_error = None;
+        if let Ok(mut progress) = self.shared.progress() {
+            // Discovery and the index count change under one lock, so a
+            // reader sees both before or both after this batch.
+            if let Some(found) = counted.listing {
+                progress.listed(found);
+            }
+            progress.counts.discovered = progress
+                .counts
+                .discovered
+                .saturating_add_signed(counted.delta);
+            progress.batch_running = false;
+            progress.counts.failed = self.failed.len() as u64 + self.unnamed_failed;
+            progress.named.failed = self.failed.keys().take(NAMED).cloned().collect();
+            match snapshot {
+                Ok(counts) => {
+                    counts.apply(&mut progress);
+                    progress.unlinked = unlinked;
+                }
+                Err(error) => {
+                    progress.unlinked = unlinked.or_else(|| Some(error.to_string()));
+                    count_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = count_error {
+            let revision = self.shared.dirty().map_or(0, |dirty| dirty.revision());
+            self.pause_reconcile(revision, error);
+        }
     }
 }
 
+#[derive(Clone)]
 pub(super) struct StoreCounts {
     indexed: u64,
     generation: u64,
@@ -296,6 +353,7 @@ pub(super) struct StoreCounts {
     name_only_refs: u64,
     extract_failed_names: Vec<String>,
     truncated_names: Vec<String>,
+    pub(super) total_changes: u64,
 }
 
 impl StoreCounts {
@@ -309,16 +367,122 @@ impl StoreCounts {
         progress.named.truncated = self.truncated_names;
         progress.generation = Some(self.generation);
     }
+
+    pub(super) fn sync(&mut self, conn: &rusqlite::Connection) {
+        self.total_changes = conn.total_changes();
+    }
+}
+
+/// Reuse cached table counts when `conn.total_changes()` matches our tracked writes;
+/// otherwise rescan. Even on a cache hit, probe `files` (`LIMIT 1`) alongside `meta`
+/// so a damaged or missing `files` table fails closed as `Unreadable` rather than
+/// serving stale cached counts.
+pub(super) fn refresh_counts(
+    cache: &mut Option<StoreCounts>,
+    conn: &rusqlite::Connection,
+) -> se_atlas::index::Result<StoreCounts> {
+    if let Some(cached) = cache.as_mut()
+        && cached.total_changes == conn.total_changes()
+    {
+        let generation: i64 = conn
+            .prepare_cached(
+                "SELECT generation, (SELECT 1 FROM files LIMIT 1) FROM meta WHERE singleton=1",
+            )?
+            .query_row([], |row| row.get(0))?;
+        cached.generation =
+            u64::try_from(generation).map_err(|_| IndexError::Corrupt("negative store count"))?;
+        return Ok(cached.clone());
+    }
+    let fresh = read_store_counts(conn)?;
+    *cache = Some(fresh.clone());
+    Ok(fresh)
+}
+
+/// Read one file's contribution to `(flags, resolved_refs, name_only_refs)` for incremental cache updates.
+pub(super) fn file_contrib(
+    conn: &rusqlite::Connection,
+    path: &str,
+) -> se_atlas::index::Result<Option<(u32, u64, u64)>> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(i64, i64, i64)> = conn
+        .prepare_cached(
+            "SELECT coalesce(f.flags, 0), count(i.target_file), count(i.file) - count(i.target_file)
+             FROM files f LEFT JOIN imp i ON i.file = f.id WHERE f.path=?1 GROUP BY f.id",
+        )?
+        .query_row([path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    Ok(row.map(|(file_flags, resolved, name_only)| {
+        (
+            u32::try_from(file_flags).unwrap_or(0),
+            u64::try_from(resolved).unwrap_or(0),
+            u64::try_from(name_only).unwrap_or(0),
+        )
+    }))
+}
+
+/// Incrementally adjust the cached counts after a single-file write; invalidates on flag transitions.
+pub(super) fn update_cached_file(
+    cache: &mut Option<StoreCounts>,
+    conn: &rusqlite::Connection,
+    before: Option<Option<(u32, u64, u64)>>,
+    path: &str,
+) {
+    let tracked = flags::EXTRACT_FAILED | flags::TRUNCATED;
+    let ok = (|| -> Option<()> {
+        let old = before?;
+        let (new_flags, new_resolved, new_name_only) = file_contrib(conn, path).ok()??;
+        let cached = cache.as_mut()?;
+        let (old_flags, old_resolved, old_name_only) = old.unwrap_or((0, 0, 0));
+        if (old_flags | new_flags) & tracked != 0 {
+            return None;
+        }
+        cached.indexed += u64::from(old.is_none());
+        cached.resolved_refs = cached
+            .resolved_refs
+            .checked_sub(old_resolved)?
+            .checked_add(new_resolved)?;
+        cached.name_only_refs = cached
+            .name_only_refs
+            .checked_sub(old_name_only)?
+            .checked_add(new_name_only)?;
+        cached.total_changes = conn.total_changes();
+        Some(())
+    })();
+    if ok.is_none() {
+        *cache = None;
+    }
 }
 
 pub(super) fn read_store_counts(
     conn: &rusqlite::Connection,
 ) -> se_atlas::index::Result<StoreCounts> {
-    let count = |sql: &str, params: &[i64]| -> se_atlas::index::Result<u64> {
-        let params = rusqlite::params_from_iter(params);
-        let value = conn.query_row(sql, params, |row| row.get::<_, i64>(0))?;
+    let to_u64 = |value: i64| -> se_atlas::index::Result<u64> {
         u64::try_from(value).map_err(|_| IndexError::Corrupt("negative store count"))
     };
+    let (indexed, extract_failed, truncated_files) = conn
+        .prepare_cached(
+            "SELECT count(*), coalesce(sum(CASE WHEN flags & ?1 != 0 THEN 1 ELSE 0 END), 0),
+                    coalesce(sum(CASE WHEN flags & ?2 != 0 THEN 1 ELSE 0 END), 0)
+             FROM files",
+        )?
+        .query_row(
+            [
+                i64::from(flags::EXTRACT_FAILED),
+                i64::from(flags::TRUNCATED),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let (resolved_refs, name_only_refs) = conn
+        .prepare_cached("SELECT count(target_file), count(*) - count(target_file) FROM imp")?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let generation = conn
+        .prepare_cached("SELECT generation FROM meta WHERE singleton=1")?
+        .query_row([], |row| row.get(0))?;
+    let (indexed, extract_failed, truncated_files) = (
+        to_u64(indexed)?,
+        to_u64(extract_failed)?,
+        to_u64(truncated_files)?,
+    );
     let named = |flag: u32| -> se_atlas::index::Result<Vec<(String, i64)>> {
         let mut select = conn.prepare_cached(
             "SELECT path, coalesce(size, 0) FROM files WHERE flags & ?1 != 0 ORDER BY path LIMIT ?2",
@@ -338,76 +502,37 @@ pub(super) fn read_store_counts(
         format!("{path} ({what})")
     };
     Ok(StoreCounts {
-        extract_failed_names: named(flags::EXTRACT_FAILED)?
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect(),
-        truncated_names: named(flags::TRUNCATED)?.into_iter().map(over).collect(),
-        indexed: count("SELECT count(*) FROM files", &[])?,
-        generation: count("SELECT generation FROM meta WHERE singleton=1", &[])?,
-        extract_failed: count(
-            "SELECT count(*) FROM files WHERE flags & ?1 != 0",
-            &[i64::from(flags::EXTRACT_FAILED)],
-        )?,
-        truncated_files: count(
-            "SELECT count(*) FROM files WHERE flags & ?1 != 0",
-            &[i64::from(flags::TRUNCATED)],
-        )?,
-        resolved_refs: count(
-            "SELECT count(*) FROM imp WHERE target_file IS NOT NULL",
-            &[],
-        )?,
-        name_only_refs: count("SELECT count(*) FROM imp WHERE target_file IS NULL", &[])?,
+        extract_failed_names: if extract_failed > 0 {
+            named(flags::EXTRACT_FAILED)?
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        truncated_names: if truncated_files > 0 {
+            named(flags::TRUNCATED)?.into_iter().map(over).collect()
+        } else {
+            Vec::new()
+        },
+        indexed,
+        generation: to_u64(generation)?,
+        extract_failed,
+        truncated_files,
+        resolved_refs: to_u64(resolved_refs)?,
+        name_only_refs: to_u64(name_only_refs)?,
+        total_changes: conn.total_changes(),
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{TestResult, file_count, fresh_root};
     use super::*;
-    use crate::service::{
-        dirty::DirtySet,
-        root::{RootSpec, Shared},
-        settle::Watch,
-    };
-    use se_atlas::index::store::{PathOutcome, Store};
-    use se_types::{
-        ProjectId,
-        code::{IndexState, RootId},
-    };
-    use std::{path::PathBuf, sync::Arc};
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn fresh_root(label: &str) -> Result<(Arc<Shared>, Scratch), Box<dyn std::error::Error>> {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "se-atlas-batch-{label}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path)?;
-        #[cfg(unix)]
-        let path = std::fs::canonicalize(&path)?;
-        let scratch = Scratch(path);
-        std::fs::create_dir(scratch.0.join("source"))?;
-        let (shared, _mailbox) = Shared::new(RootSpec {
-            worktree: None,
-            project: ProjectId::from_parts(1_700_000_000_000, [3; 10])?,
-            root: RootId::from_parts(1_700_000_000_000, [4; 10])?,
-            source: scratch.0.join("source"),
-            directory: scratch.0.join("index"),
-        });
-        Ok((shared, scratch))
-    }
+    use crate::service::{dirty::DirtySet, settle::Watch};
+    use se_atlas::index::store::PathOutcome;
+    use se_types::code::IndexState;
+    use std::sync::Arc;
 
     /// A second worktree lists its files, then waits for the first.
     #[test]
@@ -443,14 +568,6 @@ mod tests {
             assert_eq!(shared.progress()?.phase, Phase::Ready);
             Ok(())
         })
-    }
-
-    fn file_count(store: &Store, path: &str) -> rusqlite::Result<i64> {
-        store.connection().query_row(
-            "SELECT count(*) FROM files WHERE path = ?1",
-            [path],
-            |row| row.get(0),
-        )
     }
 
     #[test]
@@ -591,6 +708,7 @@ mod tests {
     /// Protects: an agent that asks right after its edit, before the disk
     /// reported it (macOS), is not told that what it moved to a new file is
     /// gone, and never waits for a file that is kept out.
+    #[cfg(feature = "listener")]
     #[test]
     fn an_edit_nobody_reported_is_indexed_before_the_answer() -> TestResult {
         let (shared, scratch) = fresh_root("unreported-edit")?;
@@ -652,6 +770,7 @@ mod tests {
             progress.watch = crate::service::settle::Watch::Armed { directories: 1 };
         }
         if !engine.history.is_due() {
+            assert!(shared.evict_idle(Duration::ZERO));
             assert_eq!(
                 engine.wait_duration(false),
                 None,

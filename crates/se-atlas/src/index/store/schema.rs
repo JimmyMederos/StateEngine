@@ -84,10 +84,25 @@ pub(crate) fn configure_writer(conn: &Connection) -> Result<()> {
 
 /// While a whole index is written, move the log into the database after 64 MiB
 /// instead of 2: each time waits for the disk twice, which on a busy one took
-/// most of a first build.
+/// most of a first build. Also widen SQLite's page cache to 64 MiB during the
+/// cold build and restore the normal 8 MiB limit plus `shrink_memory` afterward.
 pub(crate) fn rare_checkpoints(conn: &Connection, rare: bool) -> Result<()> {
-    let pages = if rare { 32_768 } else { 1_000 };
+    let (pages, cache_kib) = if rare {
+        (32_768, -65_536)
+    } else {
+        (1_000, -8_192)
+    };
     conn.pragma_update(None, "wal_autocheckpoint", pages)?;
+    conn.pragma_update(None, "cache_size", cache_kib)?;
+    if !rare {
+        shrink_memory(conn)?;
+    }
+    Ok(())
+}
+
+/// Ask SQLite to release as much cached page memory on `conn` as possible.
+pub(crate) fn shrink_memory(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA shrink_memory;")?;
     Ok(())
 }
 

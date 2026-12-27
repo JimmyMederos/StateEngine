@@ -3,8 +3,8 @@
 //! marked stale or left out, and an answer read while changes are pending
 //! is never complete: the index may not list what the edit added.
 use super::{
-    Examined, PageFacts, answer, building, checked, cursor, envelope, file_id, page, pointer,
-    records, size, unknown,
+    Examined, PageBuilder, PageFacts, answer, building, cursor, file_id, pointer, present, records,
+    size, unknown,
 };
 use crate::service::{
     dirty::Change,
@@ -154,7 +154,7 @@ pub(crate) fn refs(
         [only] => super::hash(Some(only.key.clone())).map(SymbolId),
         _ => None,
     };
-    let pending = !dirty.paths.is_empty() || dirty.overflowed;
+    let pending = dirty.is_pending();
     let partial = refs.deadline_reached
         || refs.traversal_truncated
         || refs.files_read_failed > 0
@@ -174,12 +174,8 @@ pub(crate) fn refs(
     };
     // Sized with the widest cursor, so a page that gains one still fits.
     let widest = wrap_position(usize::MAX, usize::MAX)?;
-    let mut bytes = envelope::<ReferenceHit>(facts(Some(widest), refs.deadline_reached, 0))?;
-    let max_bytes = query.budget.max_bytes as usize;
-    let mut items = Vec::new();
-    // The listed line the page ends on once the item or byte limit cuts it.
-    let mut cut = None;
-    let mut last = None;
+    let mut builder =
+        PageBuilder::<ReferenceHit, _>::start(facts(Some(widest), refs.deadline_reached, 0))?;
     'groups: for (group_at, group) in refs.groups.iter().enumerate() {
         let Some((accuracy, fresh)) = listed(group, dirty, query.include_name_only) else {
             continue;
@@ -200,19 +196,13 @@ pub(crate) fn refs(
                 in_test: line.in_test,
                 definition: definition(group.definition.as_deref())?,
             });
-            let cost = size(&hit) + 1;
-            if items.is_empty() && bytes + cost > max_bytes {
-                return Err(records::over_budget(bytes + cost, query.budget.max_bytes));
-            }
-            if items.len() >= usize::from(query.budget.max_results) || bytes + cost > max_bytes {
-                cut = last;
+            if !builder.try_push(hit, (group_at, line_at))? {
                 break 'groups;
             }
-            bytes += cost;
-            items.push(hit);
-            last = Some((group_at, line_at));
         }
     }
+    // The listed line the page ends on once the item or byte limit cuts it.
+    let cut = builder.last.filter(|_| builder.truncated);
     let next = match cut {
         Some((group, line)) => refs.resume_after(group, line),
         // Omit a non-progressing cursor when the deadline hit before the first resumed file.
@@ -225,8 +215,8 @@ pub(crate) fn refs(
         .map(|(file, lines)| wrap_position(file, lines))
         .transpose()?;
     let deadline = refs.deadline_reached && cut.is_none();
-    let value = page(items, facts(next, deadline, bytes))?;
-    checked(answer(&index, Read::Present { value }), query.budget)
+    let bytes = builder.bytes;
+    builder.finish(&index, facts(next, deadline, bytes))
 }
 
 /// How a group's lines are listed, or `None` when they are left out: a
@@ -314,7 +304,7 @@ pub(crate) fn impact(
         .collect();
     targets.extend(found.symbols.iter().map(|s| ("symbol", s.key.clone())));
     let linked = records::linked(shared, checker, &targets)?;
-    let pending = !dirty.paths.is_empty() || dirty.overflowed;
+    let pending = dirty.is_pending();
     let floor = found.callers.more_is_floor
         || found.tests.more_is_floor
         || found.deadline_reached
@@ -338,7 +328,7 @@ pub(crate) fn impact(
         && value.frontier_count_complete
         && !found.definitions_capped
         && index.negative_complete();
-    checked(answer(&index, Read::Present { value }), query.budget)
+    present(&index, value, query.budget)
 }
 
 fn collect_impact_nodes(

@@ -60,20 +60,10 @@ impl Tokens {
     fn of(&self, piece: &str) -> &[i64] {
         self.by_piece.get(piece).map_or(&[], Vec::as_slice)
     }
-
-    /// Lookups `need` costs, and so roughly how common it is.
-    fn cost(&self, need: &Need) -> usize {
-        match need {
-            Need::Any => usize::MAX,
-            Need::Piece(piece) => self.of(piece).len(),
-            Need::Token(_) => 1,
-            Need::All(parts) => parts.iter().map(|p| self.cost(p)).min().unwrap_or(0),
-            Need::OneOf(parts) => parts
-                .iter()
-                .fold(0usize, |sum, p| sum.saturating_add(self.cost(p))),
-        }
-    }
 }
+
+/// Maximum vocabulary tokens per piece to sum exact `effective_df` for `Need::All` ordering.
+const PIECE_DF_CAP: usize = 32;
 
 /// Reads the files of tokens, each token once per query.
 pub(crate) struct Files<'s, 'r> {
@@ -84,6 +74,47 @@ pub(crate) struct Files<'s, 'r> {
 impl<'s, 'r> Files<'s, 'r> {
     pub fn new(snapshot: &'s ReadSnapshot<'r>, tokens: Tokens) -> Self {
         Self { snapshot, tokens }
+    }
+
+    /// Lookups `need` costs using `effective_df`, so `Need::All` intersects rarest parts first.
+    fn cost(&self, need: &Need) -> Result<(u8, u64)> {
+        Ok(match need {
+            Need::Any => (2, u64::MAX),
+            Need::Token(token) => match self.snapshot.token_id(token)? {
+                Some(id) => (0, self.snapshot.effective_df(id)?),
+                None => (0, 0),
+            },
+            Need::Piece(piece) => {
+                let ids = self.tokens.of(piece);
+                if ids.len() > MAX_PIECE_TOKENS {
+                    (2, u64::MAX)
+                } else if ids.len() <= PIECE_DF_CAP {
+                    let mut total = 0u64;
+                    for &id in ids {
+                        total = total.saturating_add(self.snapshot.effective_df(id)?);
+                    }
+                    (0, total)
+                } else {
+                    (1, ids.len() as u64)
+                }
+            }
+            Need::All(parts) => {
+                let mut best = (2, u64::MAX);
+                for part in parts {
+                    best = best.min(self.cost(part)?);
+                }
+                best
+            }
+            Need::OneOf(parts) => {
+                let (mut tier, mut sum) = (0u8, 0u64);
+                for part in parts {
+                    let (part_tier, part_cost) = self.cost(part)?;
+                    tier = tier.max(part_tier);
+                    sum = sum.saturating_add(part_cost);
+                }
+                (tier, sum)
+            }
+        })
     }
 
     /// The files that may meet `need`.
@@ -112,10 +143,13 @@ impl<'s, 'r> Files<'s, 'r> {
                 Ok(Some(any))
             }
             Need::All(parts) => {
-                let mut parts: Vec<&Need> = parts.iter().collect();
-                parts.sort_by_key(|part| self.tokens.cost(part));
+                let mut ranked: Vec<((u8, u64), &Need)> = parts
+                    .iter()
+                    .map(|part| Ok((self.cost(part)?, part)))
+                    .collect::<Result<_>>()?;
+                ranked.sort_by_key(|&(cost, _)| cost);
                 let mut every: Holders = None;
-                for part in parts.into_iter().take(PIECES_USED) {
+                for (_, part) in ranked.into_iter().take(PIECES_USED) {
                     if every.as_ref().is_some_and(|known| known.len() <= FEW_FILES) {
                         break;
                     }
@@ -124,14 +158,7 @@ impl<'s, 'r> Files<'s, 'r> {
                     };
                     every = Some(match every {
                         None => files,
-                        Some(known) => files
-                            .into_iter()
-                            .filter_map(|(file, tf)| {
-                                let at = known.binary_search_by_key(&file, |(file, _)| *file);
-                                let (_, held) = known.get(at.ok()?)?;
-                                Some((file, tf.min(*held)))
-                            })
-                            .collect(),
+                        Some(known) => intersect(known, files),
                     });
                 }
                 Ok(every)
@@ -146,6 +173,18 @@ impl<'s, 'r> Files<'s, 'r> {
         }
         Ok(Some(self.snapshot.files_of_any(ids)?))
     }
+}
+
+/// Intersect two file-sorted posting vectors by iterating the smaller one.
+fn intersect(a: Vec<(i64, u32)>, b: Vec<(i64, u32)>) -> Vec<(i64, u32)> {
+    let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    small
+        .into_iter()
+        .filter_map(|(file, tf)| {
+            let at = big.binary_search_by_key(&file, |(id, _)| *id).ok()?;
+            Some((file, tf.min(big[at].1)))
+        })
+        .collect()
 }
 
 /// Files whose words the index holds only in part.
