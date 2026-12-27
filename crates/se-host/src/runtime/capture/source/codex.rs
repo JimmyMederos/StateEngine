@@ -32,7 +32,7 @@ pub(super) fn next(
             }
             digest.update(&line);
             let start = consumed - line.len() as u64;
-            if lineage.skip(&line, conversation)? {
+            if never_written(&line) || lineage.skip(&line, conversation)? {
                 line.clear();
                 continue;
             }
