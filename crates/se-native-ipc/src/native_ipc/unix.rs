@@ -246,6 +246,37 @@ impl NativeUnixStream {
             .map_err(|e| error("configure IPC stream", e))?;
         Ok(Self { stream, bound })
     }
+    /// Consume a dedicated witness after its final reply. The host closes
+    /// the channel on retirement. No further protocol traffic is permitted.
+    pub fn wait_for_close(mut self, timeout: std::time::Duration) -> io::Result<usize> {
+        self.bound.deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        // macOS leaves the socket nonblocking and can reject SO_RCVTIMEO
+        // after peer close. Wait in the kernel and let read distinguish
+        // buffered data from EOF, including on hangup.
+        #[cfg(target_os = "linux")]
+        self.stream.set_nonblocking(true)?;
+        let events = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+        loop {
+            if !poll_socket(&self.stream, events, self.bound.remaining()?)? {
+                continue;
+            }
+            self.bound.remaining()?;
+            match self.stream.read(&mut [0]) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub fn set_bound(&mut self, bound: IpcIoBound) {
         self.bound = bound;
     }
@@ -336,27 +367,38 @@ fn connect_within(
         }
     }
 }
+
+/// Timeout and interruption both return control to the absolute deadline.
+fn poll_socket(
+    stream: &UnixStream,
+    events: libc::c_short,
+    timeout: std::time::Duration,
+) -> io::Result<bool> {
+    let mut wait = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    let millis = timeout.as_millis().clamp(1, i32::MAX as u128);
+    // SAFETY: one live descriptor and stack pollfd for this call.
+    let ready = unsafe { libc::poll(&mut wait, 1, millis as i32) };
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(ready > 0)
+}
+
 /// Wait within `bound` for an in-progress connect, then report its native result.
 fn await_connect(stream: &UnixStream, bound: &IpcIoBound) -> IpcNativeResult<()> {
     loop {
         let remaining = bound
             .remaining()
             .map_err(|e| error("connect IPC deadline", e))?;
-        let mut wait = libc::pollfd {
-            fd: stream.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: one live descriptor and stack pollfd for this call.
-        let ready = unsafe { libc::poll(&mut wait, 1, remaining.as_millis().clamp(1, 10) as i32) };
-        if ready < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error("poll IPC connect", e));
-        }
-        if ready > 0 {
+        let slice = remaining.min(std::time::Duration::from_millis(10));
+        if poll_socket(stream, libc::POLLOUT, slice).map_err(|e| error("poll IPC connect", e))? {
             if let Some(e) = stream
                 .take_error()
                 .map_err(|e| error("read IPC connect result", e))?

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-fn transient(error: &SeError) -> bool {
+pub(super) fn transient(error: &SeError) -> bool {
     match error.body.detail() {
         Detail::IpcUnavailable(_) => {
             use se_proc::native_ipc::{IpcNativeError, IpcNativeErrorCode};
