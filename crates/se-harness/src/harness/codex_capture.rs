@@ -7,6 +7,17 @@ use std::path::{Component, Path, PathBuf};
 mod lineage;
 pub use lineage::Lineage;
 
+/// Rollout records that carry nothing a conversation said. Refusing one would
+/// stop the capture for good, so each new kind Codex writes belongs here.
+const INERT: [&str; 5] = [
+    "response_item",
+    "turn_context",
+    "world_state",
+    "token_usage_record",
+    // Written when a Codex agent hands work to one of its own.
+    "inter_agent_communication_metadata",
+];
+
 pub struct Completed {
     pub vendor: String,
     pub role: se_store::Role,
@@ -240,7 +251,7 @@ pub fn decode(
                 text: notice.body()?,
             }))
         }
-        "response_item" | "turn_context" | "world_state" | "token_usage_record" => Ok(None),
+        kind if INERT.contains(&kind) => Ok(None),
         _ => Err(invalid(
             "a supported rollout record; preserve the cursor on schema drift",
         )),
@@ -368,6 +379,11 @@ mod tests {
         assert!(decode(&serde_json::to_vec(&native)?, &"foreign-thread".parse()?).is_err());
         let raw = json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"duplicate"}]}});
         assert!(decode(&serde_json::to_vec(&raw)?, &thread)?.is_none());
+        let handed =
+            json!({"type":"inter_agent_communication_metadata","payload":{"trigger_turn":true}});
+        assert!(decode(&serde_json::to_vec(&handed)?, &thread)?.is_none());
+        let unknown = json!({"type":"a_later_kind","payload":{}});
+        assert!(decode(&serde_json::to_vec(&unknown)?, &thread).is_err());
         for (native_type, live_type) in [
             ("FunctionCallOutput", "functionCallOutput"),
             ("HookPrompt", "hookPrompt"),

@@ -20,6 +20,9 @@ struct Prompt {
 }
 impl Tracker {
     pub(super) fn observe(&mut self, bytes: &[u8], position: Position) -> Result<Vec<Record>> {
+        if bytes.trim_ascii().is_empty() {
+            return Ok(Vec::new());
+        }
         let value: Value = serde_json::from_slice(bytes)
             .map_err(|_| SeError::invalid("queue provenance", "a complete native JSON record"))?;
         let kind = value.get("type").and_then(Value::as_str);
