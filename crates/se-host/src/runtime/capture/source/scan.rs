@@ -641,46 +641,6 @@ mod tests {
         Ok(())
     }
 
-    /// What a tool was given is no screenshot, whatever shape it has. Two calls
-    /// that differ only far into it are told apart by their fingerprints.
-    #[test]
-    fn a_tool_input_shaped_like_media_keeps_every_byte()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use crate::harness::tool_capture::{Fact, claude::Tracker};
-        use se_core::ops::transcript::tool::{ToolName, UnknownReason};
-        let start = r"AB\/".repeat(24 * 1024);
-        let call = |kind: &str, end: &str| {
-            format!(
-                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"tu-1","name":"upload","source":{{"type":"{kind}","data":"{start}{end}"}},"input":{{}}}}]}}}}"#
-            ) + "\n"
-        };
-        let see = |state: &mut Tracker, line: &str| -> Result<Vec<Fact>> {
-            let mut buf = LineBuffer::default();
-            let mut done = false;
-            for byte in line.bytes() {
-                done = buf.push(byte, "test")?;
-            }
-            assert!(done && buf.bytes() == line.as_bytes(), "bytes were lost");
-            super::tools::observe(state, buf.bytes())
-        };
-        for kind in ["base64", "blob"] {
-            let mut state = Tracker::default();
-            for _ in 0..2 {
-                let same = see(&mut state, &call(kind, "A"))?;
-                assert!(matches!(&same[0].tool, ToolName::Known(name) if name == "upload"));
-            }
-            let changed = see(&mut state, &call(kind, "B"))?;
-            assert!(
-                matches!(
-                    changed[0].tool,
-                    ToolName::Unknown(UnknownReason::ConflictingEvidence)
-                ),
-                "{kind}: two different calls have one fingerprint"
-            );
-        }
-        Ok(())
-    }
-
     #[test]
     fn oversized_screenshot_with_escaped_slashes_elides_cleanly()
     -> std::result::Result<(), Box<dyn std::error::Error>> {

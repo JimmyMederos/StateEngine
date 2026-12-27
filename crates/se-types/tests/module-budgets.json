@@ -4,7 +4,7 @@
   "default_crate_lines": 40000,
   "default_directory_lines": 2000,
   "crates": {
-    "se-host": 79944,
+    "se-host": 79905,
     "se-core": 39108,
     "se-store": 36744,
     "se": 31243,
@@ -34,7 +34,7 @@
   },
   "directories": {
     "crates/se-core/src/ops": 31705,
-    "crates/se-host/src/runtime": 25463,
+    "crates/se-host/src/runtime": 25424,
     "crates/se-host/src/process": 23347,
     "crates/se/src/route": 13652,
     "crates/se-harness/src/harness": 16215,
@@ -48,7 +48,7 @@
     "crates/se-host/src/external": 4288,
     "crates/se/src/runtime": 4083,
     "crates/se/src/remote_cli": 3458,
-    "crates/se-host/src/runtime/capture": 5188,
+    "crates/se-host/src/runtime/capture": 5149,
     "crates/se-atlas/src/index": 24505,
     "crates/se-atlas/src/index/extract": 18489,
     "crates/se-native-ipc/src/native_ipc": 3994,
