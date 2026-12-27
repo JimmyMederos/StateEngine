@@ -1,6 +1,6 @@
 //! Call traces on the wire: the engine's functions and calls with their
 //! evidence, cut to the byte budget from the far end inwards and counted.
-use super::{answer, building, checked, nav, size, unknown};
+use super::{answer, building, nav, note_reasons, present, size, unknown};
 use crate::service::{
     error::index_error,
     read::STARTING,
@@ -90,7 +90,7 @@ pub(crate) fn trace(
         }
     };
     let mut index = index.clone();
-    let pending = !dirty.paths.is_empty() || dirty.overflowed;
+    let pending = dirty.is_pending();
     let index_ready = !pending && !building(&index) && index.negative_complete();
     if let Some(read) = &mut found.told.own_read {
         *read &= index_ready;
@@ -105,10 +105,9 @@ pub(crate) fn trace(
         && value.unclear_uses == 0
         && ends.all(|end| end.omitted == 0)
         && value.places.iter().all(|place| !place.unfollowed);
-    checked(answer(&index, Read::Present { value }), query.budget)
+    present(&index, value, query.budget)
 }
 
-/// Say in `index` what kept the trace from being whole, if anything did.
 fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) -> bool {
     let reads = found.reads;
     let own = &found.own;
@@ -117,33 +116,26 @@ fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) -> bool 
     index.coverage.untied_lines = Some(said.left as u64).filter(|lines| *lines > 0);
     let certain = said.left > 0 && found.told.calls.iter().any(|call| call.certain);
     index.coverage.said_lines = certain.then_some((said.total as u64, said.cut));
-    let mut limited = said.open > 0;
-    for (met, reason) in [
-        (
-            found.deadline_reached || (said.cut && !said.names_cut),
-            CoverageReason::TimeLimit,
-        ),
-        (reads.unreadable > 0, CoverageReason::ReadFailure),
-        (reads.partly > 0, CoverageReason::SourceBytesLimit),
-        (
-            found.capped || reads.unread > 0 || said.names_cut,
-            CoverageReason::ResultLimit,
-        ),
-        (pending || reads.moved > 0, CoverageReason::StaleSnapshot),
-        (found.unfollowed.is_some(), CoverageReason::UnresolvedImport),
-        (found.told.unparsed.is_some(), CoverageReason::ParseErrors),
-    ] {
-        if met {
-            index.note(reason);
-            limited = true;
-        }
-    }
-    limited
+    note_reasons(
+        index,
+        &[
+            (
+                found.deadline_reached || (said.cut && !said.names_cut),
+                CoverageReason::TimeLimit,
+            ),
+            (reads.unreadable > 0, CoverageReason::ReadFailure),
+            (reads.partly > 0, CoverageReason::SourceBytesLimit),
+            (
+                found.capped || reads.unread > 0 || said.names_cut,
+                CoverageReason::ResultLimit,
+            ),
+            (pending || reads.moved > 0, CoverageReason::StaleSnapshot),
+            (found.unfollowed.is_some(), CoverageReason::UnresolvedImport),
+            (found.told.unparsed.is_some(), CoverageReason::ParseErrors),
+        ],
+    ) || said.open > 0
 }
 
-/// Keep the calls nearest the function asked about: at most `most`, and as
-/// many as `max_bytes` holds. Functions with nothing to list go before calls
-/// do, down to [`QUIET`] of them. Ways are never cut; they are few and short.
 fn fit(index: &IndexSummary, whole: &Trace, most: usize, max_bytes: usize) -> Trace {
     let tree = whole.ways.is_none();
     let mut kept = whole.calls.len().min(if tree { most } else { usize::MAX });
@@ -163,11 +155,8 @@ fn fit(index: &IndexSummary, whole: &Trace, most: usize, max_bytes: usize) -> Tr
     }
 }
 
-/// Functions with nothing to list that are still named when calls are cut.
 const QUIET: usize = 8;
 
-/// The first `kept` calls of `whole`, the functions they name and `quiet` of
-/// each end's that none does. One whose own calls went is not followed.
 fn keep(whole: &Trace, kept: usize, quiet: usize) -> Trace {
     let (calls, dropped) = whole.calls.split_at(kept.min(whole.calls.len()));
     let mut named: BTreeSet<u32> = calls.iter().flat_map(|call| [call.from, call.to]).collect();

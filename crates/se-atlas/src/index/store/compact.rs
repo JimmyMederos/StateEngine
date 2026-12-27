@@ -8,13 +8,10 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CompactPolicy {
-    /// Compact once `post_delta` holds more rows than this.
     pub max_delta_rows: u64,
-    /// ...or once the writer is idle this long with more than `idle_rows`.
     pub idle_after: Duration,
     pub idle_rows: u64,
     pub tokens_per_transaction: usize,
-    /// Tokens in more files than this wait for `hot_min_deltas` changes.
     pub hot_df: i64,
     pub hot_min_deltas: usize,
 }
@@ -41,9 +38,6 @@ pub struct CompactReport {
 }
 
 impl Store {
-    /// Whether the policy calls for compaction after `idle` without writes.
-    /// Only rows a non-forced `compact_deltas` would fold count, so deferred
-    /// hot tokens can never keep this true while compaction folds nothing.
     pub fn compaction_due(&self, policy: &CompactPolicy, idle: Duration) -> Result<bool> {
         let rows: i64 = self.connection().query_row(
             "SELECT coalesce(sum(d.n), 0) FROM
@@ -60,83 +54,80 @@ impl Store {
         Ok(rows > policy.max_delta_rows || (idle >= policy.idle_after && rows > policy.idle_rows))
     }
 
-    /// Fold deltas into the base tables. `force` also folds deferred hot
-    /// tokens, leaving both delta tables empty.
     pub fn compact_deltas(&mut self, policy: &CompactPolicy, force: bool) -> Result<CompactReport> {
         let mut report = CompactReport::default();
-        let mut cursor = 0i64;
-        let per_transaction = policy.tokens_per_transaction.max(1);
-        loop {
-            let tx = self.connection_mut().transaction()?;
-            let tokens = next_keys(
-                &tx,
-                "SELECT DISTINCT tok FROM post_delta WHERE tok > ?1 ORDER BY tok LIMIT ?2",
-                cursor,
-                per_transaction,
-            )?;
-            let Some(last) = tokens.last().copied() else {
-                break;
-            };
-            for tok in tokens {
-                if fold_token(&tx, tok, policy, force)? {
+        let per_tx = policy.tokens_per_transaction.max(1);
+        fold_batches(
+            self.connection_mut(),
+            "SELECT DISTINCT tok FROM post_delta WHERE tok > ?1 ORDER BY tok LIMIT ?2",
+            0,
+            per_tx,
+            &mut report.transactions,
+            |tx, tok| {
+                if fold_token(tx, tok, policy, force)? {
                     report.tokens += 1;
                 } else {
                     report.deferred += 1;
                 }
-            }
-            tx.commit()?;
-            report.transactions += 1;
-            cursor = last;
-        }
-        cursor = i64::MIN;
-        loop {
-            let tx = self.connection_mut().transaction()?;
-            let grams = next_keys(
-                &tx,
-                "SELECT DISTINCT g FROM gram_delta WHERE g > ?1 ORDER BY g LIMIT ?2",
-                cursor,
-                per_transaction,
-            )?;
-            let Some(last) = grams.last().copied() else {
-                break;
-            };
-            for gram in grams {
-                fold_gram(&tx, gram)?;
+                Ok(())
+            },
+        )?;
+        fold_batches(
+            self.connection_mut(),
+            "SELECT DISTINCT g FROM gram_delta WHERE g > ?1 ORDER BY g LIMIT ?2",
+            i64::MIN,
+            per_tx,
+            &mut report.transactions,
+            |tx, gram| {
+                fold_gram(tx, gram)?;
                 report.grams += 1;
-            }
-            tx.commit()?;
-            report.transactions += 1;
-            cursor = last;
-        }
+                Ok(())
+            },
+        )?;
         Ok(report)
     }
 }
 
-fn next_keys(tx: &Transaction<'_>, sql: &str, after: i64, limit: usize) -> Result<Vec<i64>> {
-    let mut select = tx.prepare_cached(sql)?;
-    let rows = select.query_map(params![after, limit as i64], |row| row.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+fn fold_batches(
+    conn: &mut rusqlite::Connection,
+    sql: &str,
+    mut cursor: i64,
+    limit: usize,
+    transactions: &mut usize,
+    mut f: impl FnMut(&Transaction<'_>, i64) -> Result<()>,
+) -> Result<()> {
+    loop {
+        let tx = conn.transaction()?;
+        let keys: Vec<i64> = tx
+            .prepare_cached(sql)?
+            .query_map(params![cursor, limit as i64], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some(&last) = keys.last() else {
+            return Ok(());
+        };
+        for key in keys {
+            f(&tx, key)?;
+        }
+        tx.commit()?;
+        *transactions += 1;
+        cursor = last;
+    }
 }
 
-/// Merge one token's deltas into its base postings. `false` when deferred.
 fn fold_token(tx: &Transaction<'_>, tok: i64, policy: &CompactPolicy, force: bool) -> Result<bool> {
-    let mut select =
-        tx.prepare_cached("SELECT file, tf FROM post_delta WHERE tok=?1 ORDER BY file")?;
-    let deltas = select
-        .query_map([tok], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })?
+    let deltas = tx
+        .prepare_cached("SELECT file, tf FROM post_delta WHERE tok=?1 ORDER BY file")?
+        .query_map([tok], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let df: i64 = tx
         .prepare_cached("SELECT df FROM vocab WHERE id=?1")?
-        .query_row([tok], |row| row.get(0))
+        .query_row([tok], |r| r.get(0))
         .optional()?
         .unwrap_or(0);
     if !force && df > policy.hot_df && deltas.len() < policy.hot_min_deltas {
         return Ok(false);
     }
-    let base = super::read::base_postings(tx, tok)?;
-    let merged = super::read::apply_deltas(base, &deltas);
+    let merged = super::read::apply_deltas(super::read::base_postings(tx, tok)?, &deltas);
     if merged.is_empty() {
         tx.prepare_cached("DELETE FROM vocab_post WHERE tok=?1")?
             .execute([tok])?;
@@ -154,7 +145,7 @@ fn fold_token(tx: &Transaction<'_>, tok: i64, policy: &CompactPolicy, force: boo
 fn fold_gram(tx: &Transaction<'_>, gram: i64) -> Result<()> {
     let mut ids = super::read::gram_base(tx, gram)?;
     let mut select = tx.prepare_cached("SELECT tok FROM gram_delta WHERE g=?1")?;
-    for id in select.query_map([gram], |row| row.get::<_, i64>(0))? {
+    for id in select.query_map([gram], |r| r.get::<_, i64>(0))? {
         ids.push(id?);
     }
     ids.sort_unstable();

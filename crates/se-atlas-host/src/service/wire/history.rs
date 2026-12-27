@@ -1,11 +1,6 @@
-//! `changes` and the resume digest on the wire. Generations order history;
-//! a resume cursor is the shared `changes-range` position naming the last
-//! generation a viewer was offered, so a later digest starts after it.
-//! Building an offer never advances anything: core commits the cursor only
-//! when the consumer acknowledges delivery.
+//! `changes` and the resume digest on the wire.
 use super::{
-    Examined, PageFacts, answer, check_scope, checked, cursor, envelope, find::admits, page,
-    pointer, records, size, unknown,
+    Examined, PageBuilder, PageFacts, check_scope, cursor, find::admits, pointer, unknown,
 };
 use crate::service::{
     authorship,
@@ -27,15 +22,10 @@ use se_types::{
     },
 };
 
-/// Bulk changes a resume digest lists.
 const RESUME_BULK: usize = 5;
-/// Change rows a resume digest scans.
 const RESUME_SCAN: i64 = 513;
-/// The cursor domain resume offers and change ranges share with core.
 const RANGE: &str = "changes-range";
 
-/// A `changes-range` cursor from `lower` (exclusive), bounded by `fence`.
-/// `index` must carry the generation the cursor is issued at.
 pub(crate) fn range_cursor(
     index: &IndexSummary,
     viewer: &AtlasPrincipal,
@@ -55,7 +45,6 @@ pub(crate) fn range_cursor(
     .encode()
 }
 
-/// The delivered generation and optional fence a `changes-range` cursor names.
 fn range(
     index: &IndexSummary,
     viewer: &AtlasPrincipal,
@@ -103,33 +92,20 @@ pub(crate) fn changes(
         examined: Examined::of(false, found.deadline_reached),
         bytes,
     };
-    // Sized with the widest cursor, so a page that gains one still fits.
     let widest = se_atlas::query::changes::resume_after(&since, i64::MAX, i64::MAX, i64::MAX);
-    let mut bytes = envelope::<CodeChange>(facts(Some(cursor::wrap('c', &widest)?), 0))?;
-    let max_bytes = query.budget.max_bytes as usize;
+    let mut builder =
+        PageBuilder::<CodeChange, _>::start(facts(Some(cursor::wrap('c', &widest)?), 0))?;
     let at = Generation(u64::try_from(found.through_generation).unwrap_or(0));
-    let mut items = Vec::new();
-    // The listed change the page ends on once the item or byte limit cuts it.
-    let mut cut = None;
-    let mut last = None;
     let redact_author = matches!(viewer, AtlasPrincipal::Remote(_));
     for entry in &found.entries {
         let Some(change) = change(entry, at, redact_author)? else {
             continue;
         };
-        let cost = size(&change) + 1;
-        if items.is_empty() && bytes + cost > max_bytes {
-            return Err(records::over_budget(bytes + cost, query.budget.max_bytes));
-        }
-        if items.len() >= usize::from(query.budget.max_results) || bytes + cost > max_bytes {
-            cut = last;
+        if !builder.try_push(change, entry)? {
             break;
         }
-        bytes += cost;
-        items.push(change);
-        last = Some(entry);
     }
-    let next = match cut {
+    let next = match builder.last.filter(|_| builder.truncated) {
         Some(entry) => Some(se_atlas::query::changes::resume_after(
             &since,
             found.through_generation,
@@ -139,12 +115,10 @@ pub(crate) fn changes(
         None => found.next_cursor.clone(),
     };
     let next = next.map(|next| cursor::wrap('c', &next)).transpose()?;
-    let value = page(items, facts(next, bytes))?;
-    checked(answer(&index, Read::Present { value }), query.budget)
+    let bytes = builder.bytes;
+    builder.finish(&index, facts(next, bytes))
 }
 
-/// One page from the store, with the start it was read from: a cursor for
-/// the same request is minted from it.
 fn read_changes(
     reader: &Reader,
     index: &IndexSummary,
@@ -176,8 +150,6 @@ fn read_changes(
     Ok((request.since, found))
 }
 
-/// The v5 start. A resume cursor starts after the generation it delivered
-/// and, for an offer's retrieval cursor, stops at the offer's fence.
 fn baseline(
     conn: &Connection,
     index: &IndexSummary,
@@ -200,8 +172,6 @@ fn baseline(
     })
 }
 
-/// The summary at the generation this connection reads, so a cursor issued
-/// from the store is judged against the store, not a cached summary.
 fn at_published(conn: &Connection, index: &IndexSummary) -> Result<IndexSummary> {
     let published: i64 = conn
         .query_row("SELECT generation FROM meta WHERE singleton=1", [], |row| {
@@ -272,13 +242,17 @@ fn attributed(entry: &ChangeEntry) -> bool {
     author.is_some_and(|author| author.agent().is_some())
 }
 
-/// A summarised change that records an index rebuild, not an edit.
+fn is_cold_build(detail: &serde_json::Value) -> bool {
+    detail.get("reason") == Some(&"cold_build".into())
+}
+
 fn rebuild(entry: &ChangeEntry) -> bool {
     matches!(entry.kind, Some(V5Change::Bulk) | None)
-        && entry.bulk_json.as_deref().is_some_and(|text| {
-            serde_json::from_str::<serde_json::Value>(text)
-                .is_ok_and(|detail| detail.get("reason") == Some(&"cold_build".into()))
-        })
+        && entry
+            .bulk_json
+            .as_deref()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+            .is_some_and(|d| is_cold_build(&d))
 }
 
 fn bulk(entry: &ChangeEntry, id: ChangeId) -> Result<Option<BulkChange>> {
@@ -287,34 +261,30 @@ fn bulk(entry: &ChangeEntry, id: ChangeId) -> Result<Option<BulkChange>> {
     };
     let detail: serde_json::Value = serde_json::from_str(text)
         .map_err(|_| SeError::invalid("Atlas change", "a stored bulk summary"))?;
-    let files = detail
-        .get("files")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1);
     Ok(Some(BulkChange {
         id,
-        reason: if rebuild(entry) {
+        reason: if is_cold_build(&detail) {
             BulkReason::WatchReconcile
         } else {
             BulkReason::FilesystemBurst
         },
-        files,
+        files: detail
+            .get("files")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1),
         semantic_changes: detail
             .get("symbol_changes")
             .and_then(serde_json::Value::as_u64),
         sample_paths: entry
             .path
             .as_deref()
-            .and_then(|path| RelativePath::new(path).ok())
+            .and_then(|p| RelativePath::new(p).ok())
             .into_iter()
             .collect(),
         complete: true,
     }))
 }
 
-/// The resume digest for one viewer. It lists rebuilds and bursts and counts
-/// edits: attributed ones among the omitted, the rest as unattributed. The
-/// retrieval cursor returns both with their authors.
 pub(crate) fn resume(
     shared: &Shared,
     index: &IndexSummary,
@@ -355,17 +325,16 @@ pub(crate) fn resume(
     };
     let next = range_cursor(&issued, &viewer, scan.published, None)?;
     let mut offer = blake3::Hasher::new();
-    offer.update(request.viewer.as_str().as_bytes());
-    offer.update(
-        request
-            .saved_cursor
-            .as_ref()
-            .map_or("", |c| c.as_str())
-            .as_bytes(),
-    );
-    offer.update(&request.cursor_revision.to_le_bytes());
-    offer.update(next.as_str().as_bytes());
-    offer.update(&(output.items.len() as u64).to_le_bytes());
+    let saved = request.saved_cursor.as_ref().map_or("", |c| c.as_str());
+    for part in [
+        request.viewer.as_str().as_bytes(),
+        saved.as_bytes(),
+        &request.cursor_revision.to_le_bytes(),
+        next.as_str().as_bytes(),
+        &(output.items.len() as u64).to_le_bytes(),
+    ] {
+        offer.update(part);
+    }
     let mut id = [0u8; 16];
     id.copy_from_slice(&offer.finalize().as_bytes()[..16]);
     output.advance = Some(ResumeAdvance {
@@ -378,9 +347,6 @@ pub(crate) fn resume(
     Ok(output)
 }
 
-/// The retrieval cursor for an offer that is about to lose items it listed:
-/// everything after the viewer's saved position, up to the offer's fence.
-/// `None` when the offer carries no advance to bound it.
 pub fn retrieval(output: &ResumeCode, viewer: &AgentId) -> Result<Option<AtlasCursor>> {
     let Some(advance) = &output.advance else {
         return Ok(None);
@@ -398,10 +364,8 @@ pub fn retrieval(output: &ResumeCode, viewer: &AgentId) -> Result<Option<AtlasCu
 struct ResumeScan {
     lower: u64,
     published: u64,
-    /// No usable saved cursor, or it predates retained history.
     gap: bool,
     bulk: Vec<BulkChange>,
-    /// Bulk changes past the listed ones, and every attributed edit.
     omitted: u64,
     unattributed: u64,
     limited: bool,
@@ -413,9 +377,9 @@ fn scan_resume(
     request: &ResumeRequest,
 ) -> Result<ResumeScan> {
     let current = at_published(conn, index)?;
-    let published = current.generation.map_or(0, |generation| {
-        i64::try_from(generation.0).unwrap_or(i64::MAX)
-    });
+    let published = current
+        .generation
+        .map_or(0, |g| i64::try_from(g.0).unwrap_or(i64::MAX));
     let floor: i64 = conn
         .query_row(
             "SELECT coalesce(min(generation), 0) FROM generations",
@@ -424,14 +388,12 @@ fn scan_resume(
         )
         .map_err(|e| sqlite(&e))?;
     let viewer = AtlasPrincipal::Agent(request.viewer.clone());
-    // A cursor from another epoch, viewer or query is a gap, never an error:
-    // the digest then starts at the oldest retained change.
     let saved = request
         .saved_cursor
         .as_ref()
         .and_then(|saved| range(&current, &viewer, saved).ok())
         .filter(|(_, fence)| fence.is_none())
-        .and_then(|(value, _)| i64::try_from(value).ok());
+        .and_then(|(v, _)| i64::try_from(v).ok());
     let (lower, gap) = match saved {
         Some(saved) if saved.saturating_add(1) >= floor && saved <= published => (saved, false),
         _ => (floor.saturating_sub(1).max(0), true),
@@ -439,8 +401,7 @@ fn scan_resume(
     let mut select = conn
         .prepare_cached(
             "SELECT c.generation, c.ordinal, c.kind, c.path, c.bulk_json, a.hint_json
-             FROM changes c
-             LEFT JOIN authors a ON a.generation = c.generation AND a.ordinal = 0
+             FROM changes c LEFT JOIN authors a ON a.generation = c.generation AND a.ordinal = 0
              WHERE c.generation > ?1 AND c.generation <= ?2
              ORDER BY c.generation DESC, c.ordinal DESC LIMIT ?3",
         )

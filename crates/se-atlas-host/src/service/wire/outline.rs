@@ -1,11 +1,8 @@
-//! `outline` on the wire. A file the watcher reported changed or removed is
-//! read through custody as it is now: an editor's atomic save reports the
-//! old name removed while the new file already sits there, so only custody
-//! decides whether the file is gone, private or present.
+//! `outline` on the wire, reading dirty files live through custody.
 use super::{
-    answer, checked, kind, language,
+    answer, kind, language,
     nav::{refused, unresolved},
-    pointer, records, size, span, unknown,
+    pointer, present, records, size, span, unknown,
 };
 use crate::service::{
     error::{index_error, sqlite},
@@ -73,38 +70,23 @@ pub(crate) fn outline(
     };
     let linked = records::linked(shared, records, &[("file", file_key(path).to_vec())])?;
     value.records = linked.hits;
-    // Symbols go first; linked records only once no symbol is left.
-    while size(&answer(
-        index,
-        Read::Present {
-            value: value.clone(),
-        },
-    )) > query.budget.max_bytes as usize
-        && (value.symbols.pop().is_some() || value.records.pop().is_some())
-    {
-        value.complete = false;
-    }
-    checked(answer(index, Read::Present { value }), query.budget)
+    fit_outline(index, &mut value, query.budget.max_bytes as usize);
+    present(index, value, query.budget)
 }
 
 fn indexed(conn: &Connection, outline: &se_atlas::query::outline::Outline) -> Result<Outline> {
-    let mut keys: HashMap<i64, [u8; 32]> = HashMap::new();
-    {
-        let mut select = conn
-            .prepare_cached("SELECT id, key FROM sym WHERE file=?1")
-            .map_err(|e| sqlite(&e))?;
-        let rows = select
-            .query_map([outline.file.id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(|e| sqlite(&e))?;
-        for row in rows {
-            let (id, key) = row.map_err(|e| sqlite(&e))?;
-            if let Some(key) = super::hash(Some(key)) {
-                keys.insert(id, key);
-            }
-        }
-    }
+    let keys: HashMap<i64, [u8; 32]> = conn
+        .prepare_cached("SELECT id, key FROM sym WHERE file=?1")
+        .and_then(|mut s| {
+            s.query_map([outline.file.id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|e| sqlite(&e))?
+        .into_iter()
+        .filter_map(|(id, key)| super::hash(Some(key)).map(|k| (id, k)))
+        .collect();
     let hash: Option<Vec<u8>> = conn
         .query_row(
             "SELECT hash FROM files WHERE id=?1 AND hash IS NOT NULL",
@@ -132,10 +114,18 @@ fn indexed(conn: &Connection, outline: &se_atlas::query::outline::Outline) -> Re
         .collect();
     let coverage = match outline.incomplete {
         None => FileCoverage::Indexed,
-        Some(Incomplete::Binary) => binary(),
-        Some(Incomplete::Minified) => partial(CoverageReason::SourceBytesLimit),
-        Some(Incomplete::Truncated) => partial(CoverageReason::ResultLimit),
-        Some(Incomplete::ExtractFailed) => partial(CoverageReason::ParseErrors),
+        Some(Incomplete::Binary) => FileCoverage::Deferred {
+            reason: CoverageReason::UnsupportedEncoding,
+        },
+        Some(Incomplete::Minified) => FileCoverage::Partial {
+            reasons: vec![CoverageReason::SourceBytesLimit],
+        },
+        Some(Incomplete::Truncated) => FileCoverage::Partial {
+            reasons: vec![CoverageReason::ResultLimit],
+        },
+        Some(Incomplete::ExtractFailed) => FileCoverage::Partial {
+            reasons: vec![CoverageReason::ParseErrors],
+        },
     };
     Ok(Outline {
         link: outline.link,
@@ -154,37 +144,11 @@ fn indexed(conn: &Connection, outline: &se_atlas::query::outline::Outline) -> Re
     })
 }
 
-/// A link the index has yet to take in, as it will be listed once it has.
-fn link(path: &str) -> Result<Outline> {
-    Ok(Outline {
-        link: true,
-        file: pointer(path, None, None, SnapshotFreshness::Current)?,
-        language: None,
-        coverage: FileCoverage::Indexed,
-        complete: true,
-        symbols: Vec::new(),
-        records: Vec::new(),
-        next: None,
-    })
-}
-
 fn names(members: &Members) -> Option<MemberNames> {
     (members.total > 0).then(|| MemberNames {
         names: members.names.clone(),
         total: u32::try_from(members.total).unwrap_or(u32::MAX),
     })
-}
-
-fn binary() -> FileCoverage {
-    FileCoverage::Deferred {
-        reason: CoverageReason::UnsupportedEncoding,
-    }
-}
-
-fn partial(reason: CoverageReason) -> FileCoverage {
-    FileCoverage::Partial {
-        reasons: vec![reason],
-    }
 }
 
 /// What custody found at a changed file's name.
@@ -208,7 +172,16 @@ fn live(shared: &Shared, path: &str, limit: usize) -> Result<Live> {
         GuardedRead::Source(file) => file,
         GuardedRead::Absent => return Ok(Live::Absent),
         GuardedRead::Refused if source.is_link(path).map_err(|e| index_error(&e.into()))? => {
-            return Ok(Live::Outline(Box::new(link(path)?)));
+            return Ok(Live::Outline(Box::new(Outline {
+                link: true,
+                file: pointer(path, None, None, SnapshotFreshness::Current)?,
+                language: None,
+                coverage: FileCoverage::Indexed,
+                complete: true,
+                symbols: Vec::new(),
+                records: Vec::new(),
+                next: None,
+            })));
         }
         GuardedRead::Denied | GuardedRead::Refused => return Ok(Live::Refused),
     };
@@ -253,7 +226,9 @@ fn live(shared: &Shared, path: &str, limit: usize) -> Result<Live> {
         reasons.push(CoverageReason::ParseErrors);
     }
     let coverage = if set(flags::BINARY) {
-        binary()
+        FileCoverage::Deferred {
+            reason: CoverageReason::UnsupportedEncoding,
+        }
     } else if reasons.is_empty() {
         FileCoverage::Indexed
     } else {
@@ -269,4 +244,44 @@ fn live(shared: &Shared, path: &str, limit: usize) -> Result<Live> {
         records: Vec::new(),
         next: None,
     })))
+}
+
+/// Fit an outline inside `max_bytes` in O(N) time without cloning.
+/// Symbols are dropped from the tail first; linked records only once no symbol remains.
+pub(crate) fn fit_outline(index: &IndexSummary, value: &mut Outline, max_bytes: usize) {
+    if size(&answer(index, Read::Present { value: &*value })) <= max_bytes
+        || (value.symbols.is_empty() && value.records.is_empty())
+    {
+        return;
+    }
+    value.complete = false;
+    let (all_symbols, all_records) = (
+        std::mem::take(&mut value.symbols),
+        std::mem::take(&mut value.records),
+    );
+    let total_records = all_records.len();
+    let mut bytes = size(&answer(index, Read::Present { value: &*value }));
+    fit_prefix(all_records, &mut value.records, &mut bytes, max_bytes);
+    if value.records.len() == total_records {
+        fit_prefix(all_symbols, &mut value.symbols, &mut bytes, max_bytes);
+    }
+    while size(&answer(index, Read::Present { value: &*value })) > max_bytes
+        && (value.symbols.pop().is_some() || value.records.pop().is_some())
+    {}
+}
+
+fn fit_prefix<T: serde::Serialize>(
+    items: Vec<T>,
+    out: &mut Vec<T>,
+    bytes: &mut usize,
+    max_bytes: usize,
+) {
+    for item in items {
+        let cost = usize::from(!out.is_empty()) + size(&item);
+        if *bytes + cost > max_bytes {
+            break;
+        }
+        *bytes += cost;
+        out.push(item);
+    }
 }

@@ -29,43 +29,28 @@ use std::time::Instant;
 /// The refusal while a root has no store to read yet.
 pub const STARTING: &str = "Atlas indexing is queued or starting; retry this query in 1 second, or use se status to watch progress";
 
-/// Smallest file a read hook outlines: a few screens of code, below which
-/// the outline would only repeat what the read shows at once.
 const HOOK_OUTLINE_BYTES: i64 = 4 * 1024;
-/// Outline entries a hook lists.
 const HOOK_OUTLINE_ENTRIES: usize = 40;
 
-/// Core's check of one record for the admitted viewer. The store only holds
-/// candidates; a record becomes a hit only through this check.
 pub trait RecordCheck {
     fn hit(&self, pointer: &RecordPointer, query: Option<&QueryText>) -> Result<Read<RecordHit>>;
 }
 
-/// Context for a hook naming a symbol: from the index alone, except the
-/// same-file callers, which come from one guarded read of the defining file
-/// while it is still the indexed revision.
+/// Index-backed context for a hook naming a symbol (plus guarded same-file callers).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookSymbol {
     pub name: String,
     pub path: String,
     pub line: u32,
-    /// Files importing the defining file and holding the name.
     pub callers: Vec<String>,
-    /// Declarations in the defining file whose code names it, outside its own
-    /// definitions, and whether that list is every one of them.
     pub local_callers: Vec<String>,
     pub local_complete: bool,
-    /// Records the viewer may read that mention the symbol or its file.
     pub mentions: usize,
 }
 
-/// Who an edit hook reads for, and when its answer stops being useful.
 pub struct HookRead {
-    /// Restricted records count toward mentions only where it may read them.
     viewer: AtlasPrincipal,
-    /// The agent about to edit, whose own edits are no news to it.
     editor: Option<AgentId>,
-    /// Store reads are interrupted, and lock waits cut short, here.
     deadline: Instant,
 }
 
@@ -78,13 +63,11 @@ impl HookRead {
         }
     }
 
-    /// Read on behalf of `editor`, who may differ from the admitted viewer.
     pub(crate) fn for_editor(self, editor: Option<AgentId>) -> Self {
         Self { editor, ..self }
     }
 }
 
-/// Index-only outline of a large file for an edit hook.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookOutline {
     pub path: String,
@@ -92,40 +75,36 @@ pub struct HookOutline {
     pub mentions: usize,
 }
 
-/// Index-only reach of one indexed file for a hook before it changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HookEdit {
     pub(crate) path: String,
-    /// Files importing it as listed, then the total including unlisted ones.
     pub(crate) importers: Vec<String>,
     pub(crate) importer_total: usize,
     pub(crate) importer_total_is_floor: bool,
-    /// Test files covering it as listed, then the total.
     pub(crate) tests: Vec<String>,
     pub(crate) test_total: usize,
-    /// Message records the viewer may read that mention it.
     pub(crate) message_mentions: usize,
-    /// Witnessed edits of this file by other agents, newest first.
     pub(crate) edits: Vec<RecentEdit>,
-    /// Authorized touches by anyone but the viewer and the agents in `edits`,
-    /// newest first: the actor's name and when, in Unix milliseconds.
     pub(crate) others: Vec<(String, i64)>,
 }
 
 impl Root {
+    fn begin_read(&self) -> Result<(se_types::code::IndexSummary, crate::service::root::Dirty)> {
+        self.shared.maybe_refresh_tracked();
+        self.shared.snapshot()
+    }
+
     pub fn find(
         &self,
         query: &FindQuery,
         records: &dyn RecordCheck,
     ) -> Result<Answer<Read<SearchResults>>> {
-        self.shared.maybe_refresh_tracked();
-        let (index, dirty) = self.shared.snapshot()?;
+        let (index, dirty) = self.begin_read()?;
         find::find(&self.shared, &index, &dirty, query, records)
     }
 
     pub fn refs(&self, query: &RefsQuery) -> Result<Answer<Read<Page<ReferenceHit>>>> {
-        self.shared.maybe_refresh_tracked();
-        let (index, dirty) = self.shared.snapshot()?;
+        let (index, dirty) = self.begin_read()?;
         nav::refs(&self.shared, &index, &dirty, query)
     }
 
@@ -137,14 +116,11 @@ impl Root {
         self.impact_of(self.walk_impact(query)?, query, records)
     }
 
-    /// The walk behind [`Self::impact`], which is most of its work and checks
-    /// no record, so several may run at once.
     pub(crate) fn walk_impact(&self, query: &ImpactQuery) -> Result<nav::ImpactWalk> {
         self.shared.maybe_refresh_tracked();
         nav::walk_impact(&self.shared, query)
     }
 
-    /// The answer to `query` from its walk.
     pub(crate) fn impact_of(
         &self,
         walk: nav::ImpactWalk,
@@ -154,10 +130,8 @@ impl Root {
         nav::impact(&self.shared, walk, query, records)
     }
 
-    /// Who calls a function, what it calls, or how one reaches another.
     pub fn trace(&self, query: &TraceQuery) -> Result<Answer<Read<Trace>>> {
-        self.shared.maybe_refresh_tracked();
-        let (index, dirty) = self.shared.snapshot()?;
+        let (index, dirty) = self.begin_read()?;
         trace::trace(&self.shared, &index, &dirty, query)
     }
 
@@ -166,12 +140,10 @@ impl Root {
         query: &OutlineQuery,
         records: &dyn RecordCheck,
     ) -> Result<Answer<Read<Outline>>> {
-        self.shared.maybe_refresh_tracked();
-        let (index, dirty) = self.shared.snapshot()?;
+        let (index, dirty) = self.begin_read()?;
         outline::outline(&self.shared, &index, &dirty, query, records)
     }
 
-    /// Changes for `viewer`; a resume range cursor is bound to its viewer.
     pub fn changes(
         &self,
         query: &ChangesQuery,
@@ -180,23 +152,18 @@ impl Root {
         history::changes(&self.shared, &self.summary()?, query, viewer)
     }
 
-    /// The resume digest; building it never moves the viewer's cursor.
     pub fn resume(&self, request: &ResumeRequest) -> Result<ResumeCode> {
         history::resume(&self.shared, &self.summary()?, request)
     }
 
-    /// The last core event folded into the store's records.
     pub fn feed_cursor(&self) -> Result<Option<EventId>> {
         Ok(crate::service::engine::feed_state(&self.shared)?.0)
     }
 
-    /// Whether any unreadable record event was skipped in this store.
     pub fn feed_degraded(&self) -> Result<bool> {
         Ok(crate::service::engine::feed_state(&self.shared)?.1)
     }
 
-    /// Whether `path` names a regular file in this worktree now, checked
-    /// through custody without reading it.
     pub fn has_file(&self, path: &str) -> Result<bool> {
         let Some(source) = self.shared.source() else {
             return Ok(false);
@@ -206,89 +173,74 @@ impl Root {
             .is_some())
     }
 
-    /// What `target` names in the index now: one file, the definitions of a
-    /// name (`capped` when the index lists only the first), or nothing.
+    pub(crate) fn read_index<T>(
+        &self,
+        f: impl FnOnce(&mut se_atlas::index::store::Reader) -> se_atlas::index::Result<T>,
+    ) -> Result<T> {
+        self.shared
+            .with_reader(|r| f(r).map_err(|e| index_error(&e)))
+    }
+
     pub fn resolve(&self, target: &AtlasTarget) -> Result<Resolved> {
         let target = nav::target(target)?;
-        self.shared.with_reader(|reader| {
-            se_atlas::query::resolve(reader, &target).map_err(|e| index_error(&e))
-        })
+        self.read_index(|r| se_atlas::query::resolve(r, &target))
     }
 
-    /// What else bears the name of resolved `symbols`.
     pub fn namesakes(&self, symbols: &[SymbolRef]) -> Result<Namesakes> {
-        self.shared
-            .with_reader(|reader| namesakes(reader, symbols).map_err(|e| index_error(&e)))
+        self.read_index(|r| namesakes(r, symbols))
     }
 
-    /// Indexed paths ending in `ending`, and whether there are more.
     #[cfg(feature = "listener")]
     pub fn paths_ending(&self, ending: &str, limit: usize) -> Result<(Vec<String>, bool)> {
-        self.shared.with_reader(|reader| {
-            se_atlas::query::paths_ending(reader, ending, limit).map_err(|e| index_error(&e))
-        })
+        self.read_index(|r| se_atlas::query::paths_ending(r, ending, limit))
     }
 
-    /// Indexed paths inside `folder`, and whether there are more.
     #[cfg(feature = "listener")]
     pub fn paths_inside(&self, folder: &str, limit: usize) -> Result<(Vec<String>, bool)> {
-        self.shared.with_reader(|reader| {
-            se_atlas::query::paths_inside(reader, folder, limit).map_err(|e| index_error(&e))
-        })
+        self.read_index(|r| se_atlas::query::paths_inside(r, folder, limit))
     }
 
-    /// The orientation map of this root, from SQL alone. `current` is false
-    /// while the index builds, catches up or holds files changed since.
-    /// `None` when the map could not be read before `deadline`.
     pub fn repo_map(&self, deadline: std::time::Instant) -> Result<Option<RepoMap>> {
         let (index, dirty) = self.shared.snapshot()?;
-        let Some(map) = self.shared.with_reader(|reader| {
-            se_atlas::query::map::map(reader, deadline).map_err(|e| index_error(&e))
-        })?
-        else {
+        let Some(map) = self.read_index(|r| se_atlas::query::map::map(r, deadline))? else {
             return Ok(None);
         };
+        let hubs = map
+            .hubs
+            .into_iter()
+            .map(|h| RepoHub {
+                path: h.path,
+                importers: h.importers,
+                declarations: h.declarations,
+            })
+            .collect();
         Ok(Some(RepoMap {
             files: map.files,
             current: map_is_current(&index, &dirty),
             areas: map.areas,
-            hubs: map
-                .hubs
-                .into_iter()
-                .map(|hub| RepoHub {
-                    path: hub.path,
-                    importers: hub.importers,
-                    declarations: hub.declarations,
-                })
-                .collect(),
+            hubs,
             complete: map.more_areas == 0 && !map.more_hubs,
         }))
     }
 
-    /// The index held to a fresh count of this root's files.
     pub fn repo_coverage(
         &self,
         deadline: std::time::Instant,
     ) -> Result<Option<se_types::code::RepoCoverage>> {
-        self.shared.maybe_refresh_tracked();
         let Some(source) = self.shared.source() else {
             return Ok(None);
         };
-        let (index, dirty) = self.shared.snapshot()?;
+        let (index, dirty) = self.begin_read()?;
         let current = map_is_current(&index, &dirty);
-        self.shared.with_reader(|reader| {
-            se_atlas::query::coverage::coverage(reader, &source, current, deadline)
-                .map(Some)
-                .map_err(|e| index_error(&e))
+        self.read_index(|r| {
+            se_atlas::query::coverage::coverage(r, &source, current, deadline).map(Some)
         })
     }
 
-    /// A unique definition of `name`, with its importers from SQL and its
-    /// same-file callers from the one defining file, read through custody.
     pub fn hook_symbol(&self, name: &str, hook: &HookRead) -> Result<Option<HookSymbol>> {
         let target = Target::Symbol(name.to_owned());
         let source = self.shared.source();
-        self.shared.with_reader(|reader| {
+        self.read_index(|reader| {
             se_atlas::query::within(reader, hook.deadline, |reader| {
                 let Found::Found(found) = hooks(reader, &target, Some(&hook.viewer))? else {
                     return Ok(None);
@@ -298,17 +250,13 @@ impl Root {
                     return Ok(None);
                 };
                 let local = match &source {
-                    // A capped list may leave out some of the symbol's own
-                    // impl blocks, which would then read as its callers.
-                    Some(source) if !found.definitions_capped => {
-                        se_atlas::query::same_file_callers(
-                            reader,
-                            source,
-                            &found.definitions,
-                            hook.deadline,
-                        )?
-                    }
-                    Some(_) | None => se_atlas::query::SameFileCallers::default(),
+                    Some(src) if !found.definitions_capped => se_atlas::query::same_file_callers(
+                        reader,
+                        src,
+                        &found.definitions,
+                        hook.deadline,
+                    )?,
+                    _ => se_atlas::query::SameFileCallers::default(),
                 };
                 Ok(Some(HookSymbol {
                     name: symbol.name.clone(),
@@ -320,7 +268,6 @@ impl Root {
                     mentions: found.mentions,
                 }))
             })
-            .map_err(|e| index_error(&e))
         })
     }
 
@@ -360,7 +307,7 @@ impl Root {
             return Ok(None);
         }
         let target = Target::File(path.to_owned());
-        self.shared.with_reader(|reader| {
+        self.read_index(|reader| {
             se_atlas::query::within(reader, hook.deadline, |reader| {
                 let Found::Found(found) = hooks(reader, &target, Some(&hook.viewer))? else {
                     return Ok(None);
@@ -413,11 +360,9 @@ impl Root {
                     others,
                 }))
             })
-            .map_err(|e| index_error(&e))
         })
     }
 
-    /// The outline of a large indexed file, or `None` for a small one.
     pub fn hook_outline(&self, path: &str, hook: &HookRead) -> Result<Option<HookOutline>> {
         let Some(source) = self.shared.source() else {
             return Ok(None);
@@ -431,7 +376,7 @@ impl Root {
             target: target.clone(),
             limit: HOOK_OUTLINE_ENTRIES,
         };
-        self.shared.with_reader(|reader| {
+        self.read_index(|reader| {
             se_atlas::query::within(reader, hook.deadline, |reader| {
                 let Found::Found(outline) = se_atlas::query::outline::outline(reader, &request)?
                 else {
@@ -448,7 +393,6 @@ impl Root {
                     mentions,
                 }))
             })
-            .map_err(|e| index_error(&e))
         })
     }
 }

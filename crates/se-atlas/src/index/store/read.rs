@@ -1,44 +1,30 @@
 //! Read helpers that present base tables and pending deltas as one index.
-//!
-//! A posting list is the base `vocab_post` blob with `post_delta` applied
-//! (tf 0 removes a file). While a cold build is still publishing, files
-//! numbered above the build's watermark are found through `file_tok`, so a
-//! reader sees every committed batch before the final postings land.
-//!
-//! Every multi-statement read runs inside one deferred read transaction, so
-//! postings, deltas, the cold watermark and `file_tok` come from a single
-//! SQLite snapshot even while the writer compacts or finishes a cold build.
 use super::{current_database, open_connection, schema, still_current, varint, words::Words};
 use crate::index::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{cell::OnceCell, path::Path, sync::Arc, time::Instant};
 
-/// Opens retried when a rebuild reaps the epoch between pointer and open.
 const OPEN_ATTEMPTS: usize = 3;
 
-/// A read-only connection to the store's current epoch. It never opens a
-/// write transaction. A rebuild after `open` leaves it on its old epoch, a
-/// consistent but stale view, until it is reopened.
+/// A read-only connection to the store's current epoch.
 pub struct Reader {
     conn: Connection,
     words: Arc<Words>,
 }
 
-/// One consistent view of the store: every read through it sees the same
-/// committed state.
+/// One consistent view of the store; caches snapshot-invariant watermark & delta state.
 pub struct ReadSnapshot<'r> {
     tx: Transaction<'r>,
     words: &'r Words,
+    watermark: OnceCell<Option<i64>>,
+    has_deltas: OnceCell<bool>,
 }
 
 impl Reader {
-    /// Open the current epoch of the store named by `path`.
     pub fn open(path: &Path) -> Result<Self> {
         Self::sharing(path, Arc::default())
     }
 
-    /// As [`Self::open`], holding words in memory together with every other
-    /// reader given the same `words`.
     pub fn sharing(path: &Path, words: Arc<Words>) -> Result<Self> {
         let mut attempt = 0;
         loop {
@@ -61,14 +47,11 @@ impl Reader {
         &self.conn
     }
 
-    /// Interrupt this connection's statements once `deadline` passes, so the
-    /// failing statement reports `OperationInterrupted`, and cut a lock wait
-    /// short of it, so a busy store reports `DatabaseBusy` in time; `None`
-    /// restores the reader defaults.
     pub fn interrupt_at(&mut self, deadline: Option<Instant>) -> Result<()> {
         let wait = deadline.map_or(schema::READER_BUSY_TIMEOUT, |deadline| {
-            let left = deadline.saturating_duration_since(Instant::now());
-            left.min(schema::READER_BUSY_TIMEOUT)
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(schema::READER_BUSY_TIMEOUT)
         });
         self.conn.busy_timeout(wait)?;
         Ok(match deadline {
@@ -79,12 +62,17 @@ impl Reader {
         }?)
     }
 
-    /// Begin a snapshot; it ends when dropped. Only one can be open at a time.
     pub fn snapshot(&self) -> Result<ReadSnapshot<'_>> {
         Ok(ReadSnapshot {
             tx: Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?,
             words: &self.words,
+            watermark: OnceCell::new(),
+            has_deltas: OnceCell::new(),
         })
+    }
+
+    pub fn shrink_memory(&self) -> Result<()> {
+        schema::shrink_memory(&self.conn)
     }
 
     pub fn token_id(&self, token: &str) -> Result<Option<i64>> {
@@ -113,8 +101,27 @@ impl ReadSnapshot<'_> {
         token_id(&self.tx, token)
     }
 
-    /// The words containing each of `pieces`, at most `most` for each; `None`
-    /// when `late` says so first.
+    fn state(&self) -> Result<(bool, Option<i64>)> {
+        let d = if let Some(&v) = self.has_deltas.get() {
+            v
+        } else {
+            let v = self
+                .tx
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM post_delta)")?
+                .query_row([], |r| r.get(0))?;
+            let _ = self.has_deltas.set(v);
+            v
+        };
+        let w = if let Some(&v) = self.watermark.get() {
+            v
+        } else {
+            let v = cold_watermark(&self.tx)?;
+            let _ = self.watermark.set(v);
+            v
+        };
+        Ok((d, w))
+    }
+
     pub(crate) fn words_holding(
         &self,
         pieces: &[&str],
@@ -125,33 +132,55 @@ impl ReadSnapshot<'_> {
     }
 
     pub fn read_postings(&self, tok: i64) -> Result<Vec<(i64, u32)>> {
-        read_postings(&self.tx, tok)
+        let (has_deltas, watermark) = self.state()?;
+        postings_at(&self.tx, tok, has_deltas, watermark)
     }
 
-    /// Every file holding any of `toks`, sorted, each with their summed tf.
     pub(crate) fn files_of_any(&self, toks: &[i64]) -> Result<Vec<(i64, u32)>> {
-        files_of_any(&self.tx, toks)
+        let (has_deltas, watermark) = self.state()?;
+        let mut tf_of: Vec<u32> = Vec::new();
+        for &tok in toks {
+            let postings = if has_deltas || watermark.is_some() {
+                postings_at(&self.tx, tok, has_deltas, watermark)?
+            } else {
+                base_postings(&self.tx, tok)?
+            };
+            for (file, tf) in postings {
+                if let Ok(file) = usize::try_from(file) {
+                    if tf_of.len() <= file {
+                        tf_of.resize(file + 1, 0);
+                    }
+                    tf_of[file] = tf_of[file].saturating_add(tf);
+                }
+            }
+        }
+        Ok(tf_of
+            .into_iter()
+            .zip(0i64..)
+            .filter(|(tf, _)| *tf > 0)
+            .map(|(tf, file)| (file, tf))
+            .collect())
     }
 
     pub fn effective_df(&self, tok: i64) -> Result<u64> {
-        effective_df(&self.tx, tok)
+        let (has_deltas, watermark) = self.state()?;
+        df_at(&self.tx, tok, has_deltas, watermark)
     }
 
     pub fn gram_tokens(&self, gram: u32) -> Result<Vec<i64>> {
         gram_tokens(&self.tx, i64::from(gram))
     }
 
-    /// Return the first token in `file` within `[prefix, upper_bound)`, if any.
     pub(crate) fn file_token_with_prefix(
         &self,
         file: i64,
         prefix: &str,
-        upper_bound: &str,
+        upper: &str,
     ) -> Result<Option<String>> {
-        let Some(blob) = self
+        let Some(blob): Option<Vec<u8>> = self
             .tx
             .prepare_cached("SELECT toks FROM file_tok WHERE file=?1")?
-            .query_row([file], |row| row.get::<_, Vec<u8>>(0))
+            .query_row([file], |r| r.get(0))
             .optional()?
         else {
             return Ok(None);
@@ -160,14 +189,14 @@ impl ReadSnapshot<'_> {
         if pairs.is_empty() {
             return Ok(None);
         }
-        let mut select = self
+        let mut sel = self
             .tx
             .prepare_cached("SELECT id, tok FROM vocab WHERE tok >= ?1 AND tok < ?2")?;
-        for row in select.query_map(rusqlite::params![prefix, upper_bound], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        for row in sel.query_map(rusqlite::params![prefix, upper], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })? {
             let (tok_id, tok) = row?;
-            if pairs.binary_search_by_key(&tok_id, |(id, _)| *id).is_ok() {
+            if pairs.binary_search_by_key(&tok_id, |&(id, _)| id).is_ok() {
                 return Ok(Some(tok));
             }
         }
@@ -182,11 +211,23 @@ pub fn token_id(conn: &Connection, token: &str) -> Result<Option<i64>> {
         .optional()?)
 }
 
-/// Every `(file, tf)` holding the token, sorted by file. Several statements:
-/// call it inside a transaction (as [`ReadSnapshot`] does) for one snapshot.
 pub fn read_postings(conn: &Connection, tok: i64) -> Result<Vec<(i64, u32)>> {
-    let mut merged = apply_deltas(base_postings(conn, tok)?, &deltas(conn, tok)?);
-    if let Some(after) = cold_watermark(conn)? {
+    postings_at(conn, tok, true, cold_watermark(conn)?)
+}
+
+fn postings_at(
+    conn: &Connection,
+    tok: i64,
+    has_deltas: bool,
+    watermark: Option<i64>,
+) -> Result<Vec<(i64, u32)>> {
+    let base = base_postings(conn, tok)?;
+    let mut merged = if has_deltas {
+        apply_deltas(base, &deltas(conn, tok)?)
+    } else {
+        base
+    };
+    if let Some(after) = watermark {
         merged.retain(|(file, _)| *file <= after);
         merged.extend(unposted(conn, tok, after)?);
         merged.sort_unstable_by_key(|(file, _)| *file);
@@ -194,51 +235,25 @@ pub fn read_postings(conn: &Connection, tok: i64) -> Result<Vec<(i64, u32)>> {
     Ok(merged)
 }
 
-/// As [`read_postings`] for many tokens at once: what is the same for all of
-/// them is read once.
-fn files_of_any(conn: &Connection, toks: &[i64]) -> Result<Vec<(i64, u32)>> {
-    let changed: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM post_delta)")?
-        .query_row([], |row| row.get(0))?;
-    let whole = changed || cold_watermark(conn)?.is_some();
-    // File ids are small and dense, so tf is summed in a slot per file.
-    let mut tf_of: Vec<u32> = Vec::new();
-    for &tok in toks {
-        let postings = if whole {
-            read_postings(conn, tok)?
-        } else {
-            base_postings(conn, tok)?
-        };
-        for (file, tf) in postings {
-            let Ok(file) = usize::try_from(file) else {
-                continue;
-            };
-            if tf_of.len() <= file {
-                tf_of.resize(file + 1, 0);
-            }
-            tf_of[file] = tf_of[file].saturating_add(tf);
-        }
-    }
-    let held = tf_of.into_iter().zip(0i64..).filter(|(tf, _)| *tf > 0);
-    Ok(held.map(|(tf, file)| (file, tf)).collect())
+pub fn effective_df(conn: &Connection, tok: i64) -> Result<u64> {
+    df_at(conn, tok, true, cold_watermark(conn)?)
 }
 
-/// Live document frequency: `vocab.df` adjusted by pending deltas.
-pub fn effective_df(conn: &Connection, tok: i64) -> Result<u64> {
-    let pending: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM post_delta WHERE tok=?1)")?
-        .query_row([tok], |row| row.get(0))?;
-    if !pending && cold_watermark(conn)?.is_none() {
+fn df_at(conn: &Connection, tok: i64, has_deltas: bool, watermark: Option<i64>) -> Result<u64> {
+    let pending = has_deltas
+        && conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM post_delta WHERE tok=?1)")?
+            .query_row([tok], |row| row.get(0))?;
+    if !pending && watermark.is_none() {
         let df: Option<i64> = conn
             .prepare_cached("SELECT df FROM vocab WHERE id=?1")?
             .query_row([tok], |row| row.get(0))
             .optional()?;
         return Ok(df.unwrap_or(0).max(0) as u64);
     }
-    Ok(read_postings(conn, tok)?.len() as u64)
+    Ok(postings_at(conn, tok, has_deltas, watermark)?.len() as u64)
 }
 
-/// Vocab ids of identifier tokens containing the trigram.
 pub fn gram_tokens(conn: &Connection, gram: i64) -> Result<Vec<i64>> {
     let mut ids = gram_base(conn, gram)?;
     let mut select = conn.prepare_cached("SELECT tok FROM gram_delta WHERE g=?1")?;
@@ -274,7 +289,6 @@ fn deltas(conn: &Connection, tok: i64) -> Result<Vec<(i64, i64)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Apply file-sorted deltas to file-sorted base postings.
 pub(crate) fn apply_deltas(base: Vec<(i64, u32)>, deltas: &[(i64, i64)]) -> Vec<(i64, u32)> {
     if deltas.is_empty() {
         return base;
@@ -302,7 +316,6 @@ pub(crate) fn apply_deltas(base: Vec<(i64, u32)>, deltas: &[(i64, i64)]) -> Vec<
     out
 }
 
-/// The cold build's watermark while one is publishing.
 fn cold_watermark(conn: &Connection) -> Result<Option<i64>> {
     let state: String = conn
         .prepare_cached("SELECT state_json FROM meta WHERE singleton=1")?

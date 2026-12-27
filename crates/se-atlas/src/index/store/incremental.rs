@@ -1,8 +1,4 @@
-//! Incremental re-index of one file. Only `(tok, file, tf)` rows whose tf
-//! changed reach `post_delta` (tf 0 is a tombstone) and only new identifier
-//! trigrams reach `gram_delta`; `vocab.df` and `vocab_post` are never written
-//! here, only by compaction. Symbols are diffed by stable key, so an edit
-//! rewrites only the rows it changed.
+//! Incremental per-file updates writing changed postings, trigrams, symbols, and imports.
 use super::{
     Store,
     history::{self, ChangeKind, FileChange, SymbolChange},
@@ -46,24 +42,13 @@ pub struct UpdateReport {
     pub generation: Option<i64>,
 }
 
-/// What `index_path` did with one path. `removed` is true when the path had
-/// been indexed and its stale rows were dropped.
+/// Outcome of indexing or removing one path.
 #[derive(Clone, Debug)]
 pub enum PathOutcome {
     Indexed(UpdateReport),
-    /// The private-file policy denies the name.
-    Denied {
-        removed: bool,
-    },
-    /// Custody refused what the name now denotes (a link, a device, a
-    /// directory, a Windows short-name alias).
-    Refused {
-        removed: bool,
-    },
-    /// No file exists at the name.
-    Absent {
-        removed: bool,
-    },
+    Denied { removed: bool },
+    Refused { removed: bool },
+    Absent { removed: bool },
 }
 
 struct Existing {
@@ -92,20 +77,20 @@ impl Store {
                 let mut changed = resolver.observe_manifest(path, &source.bytes);
                 changed |= path.ends_with(".json") && resolver.follow_settings(root);
                 if changed {
-                    self.relink.removed = true;
+                    self.relink.full = true;
                 }
                 self.update_file(resolver, path, &source)
                     .map(PathOutcome::Indexed)
             }
-            GuardedRead::Denied => self
-                .forget(resolver, path)
-                .map(|removed| PathOutcome::Denied { removed }),
-            GuardedRead::Refused => self
-                .forget(resolver, path)
-                .map(|removed| PathOutcome::Refused { removed }),
-            GuardedRead::Absent => self
-                .forget(resolver, path)
-                .map(|removed| PathOutcome::Absent { removed }),
+            GuardedRead::Denied => Ok(PathOutcome::Denied {
+                removed: self.forget(resolver, path)?,
+            }),
+            GuardedRead::Refused => Ok(PathOutcome::Refused {
+                removed: self.forget(resolver, path)?,
+            }),
+            GuardedRead::Absent => Ok(PathOutcome::Absent {
+                removed: self.forget(resolver, path)?,
+            }),
         }
     }
 
@@ -223,40 +208,16 @@ impl Store {
             .prepare_cached(
                 "SELECT DISTINCT file, spelling, kind, reexport, reexport_names FROM imp WHERE target_file=?1",
             )?
-            .query_map([file], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })?
+            .query_map([file], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let importers: Vec<i64> = affected.iter().map(|(f, _, _, _, _)| *f).collect();
         tx.execute("DELETE FROM imp WHERE target_file=?1", [file])?;
-        let mut has_remaining =
-            tx.prepare_cached("SELECT 1 FROM imp WHERE file=?1 AND spelling=?2 LIMIT 1")?;
-        let mut insert_null = tx.prepare_cached(
-            "INSERT INTO imp(file, spelling, target_file, kind, reexport, reexport_names)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
-        )?;
-        for (imp_file, spelling, kind, reexport, reexport_names) in affected {
-            if has_remaining
-                .query_row(params![imp_file, spelling], |_| Ok(()))
-                .optional()?
-                .is_none()
-            {
-                insert_null.execute(params![imp_file, spelling, kind, reexport, reexport_names])?;
-            }
-        }
-        drop(has_remaining);
-        drop(insert_null);
+        write::restore_unresolved_imports(&tx, &affected)?;
         tx.execute("DELETE FROM covers WHERE test_file=?1", [file])?;
         tx.execute("DELETE FROM covers WHERE target_file=?1", [file])?;
         tx.execute("DELETE FROM files WHERE id=?1", [file])?;
         tx.commit()?;
-        self.relink.removed = true;
+        self.relink.removed.insert(path.to_owned());
         self.relink.changed.extend(importers);
         Ok(true)
     }
@@ -327,27 +288,26 @@ fn diff_tokens(tx: &Transaction<'_>, file: i64, record: &FileRecord) -> Result<(
         tx.prepare_cached("INSERT OR REPLACE INTO post_delta(tok, file, tf) VALUES (?1, ?2, ?3)")?;
     let mut rows = 0;
     let (mut i, mut j) = (0, 0);
-    while i < old.len() || j < new.len() {
-        let (tok, before, after) = match (old.get(i), new.get(j)) {
-            (Some(o), Some(n)) if o.0 == n.0 => {
-                i += 1;
-                j += 1;
-                (o.0, o.1, n.1)
-            }
-            (Some(o), Some(n)) if o.0 < n.0 => {
-                i += 1;
-                (o.0, o.1, 0)
-            }
-            (Some(o), None) => {
-                i += 1;
-                (o.0, o.1, 0)
-            }
-            (_, Some(n)) => {
-                j += 1;
-                (n.0, 0, n.1)
-            }
-            (None, None) => break,
-        };
+    while let Some((tok, before, after)) = match (old.get(i), new.get(j)) {
+        (Some(o), Some(n)) if o.0 == n.0 => {
+            i += 1;
+            j += 1;
+            Some((o.0, o.1, n.1))
+        }
+        (Some(o), Some(n)) if o.0 < n.0 => {
+            i += 1;
+            Some((o.0, o.1, 0))
+        }
+        (Some(o), None) => {
+            i += 1;
+            Some((o.0, o.1, 0))
+        }
+        (_, Some(n)) => {
+            j += 1;
+            Some((n.0, 0, n.1))
+        }
+        (None, None) => None,
+    } {
         if before != after {
             delta.execute(params![tok, file, after])?;
             rows += 1;
@@ -365,39 +325,32 @@ fn existing_symbols(tx: &Transaction<'_>, file: i64) -> Result<HashMap<Vec<u8>, 
         "SELECT s.key, s.id, s.parent, s.line, s.end_line, s.sig_hash, s.body_hash, v.tok, s.kind,
            s.sig, s.exported FROM sym s JOIN vocab v ON v.id = s.name WHERE s.file=?1",
     )?;
-    let rows = select.query_map([file], |row| {
+    let rows = select.query_map([file], |r| {
+        let (tok, sig): (String, Option<String>) = (r.get(7)?, r.get(9)?);
         Ok((
-            row.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Vec<u8>>(0)?,
             Existing {
-                id: row.get(1)?,
-                parent: row.get(2)?,
-                line: row.get(3)?,
-                end_line: row.get(4)?,
-                exported: row.get::<_, Option<i64>>(10)?.unwrap_or(0),
-                sig_hash: row.get(5)?,
-                body_hash: row.get(6)?,
-                name: display_name(
-                    row.get::<_, Option<String>>(9)?.as_deref(),
-                    &row.get::<_, String>(7)?,
-                ),
-                kind: row
-                    .get::<_, Option<i64>>(8)?
-                    .and_then(SymbolKind::from_code),
+                id: r.get(1)?,
+                parent: r.get(2)?,
+                line: r.get(3)?,
+                end_line: r.get(4)?,
+                exported: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                sig_hash: r.get(5)?,
+                body_hash: r.get(6)?,
+                name: display_name(sig.as_deref(), &tok),
+                kind: r.get::<_, Option<i64>>(8)?.and_then(SymbolKind::from_code),
             },
         ))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Symbols by line, then id, so removals are recorded in a stable order.
 fn in_line_order(symbols: HashMap<Vec<u8>, Existing>) -> Vec<(Vec<u8>, Existing)> {
     let mut symbols: Vec<_> = symbols.into_iter().collect();
     symbols.sort_by_key(|(_, old)| (old.line, old.id));
     symbols
 }
 
-/// The history row of a symbol that left the file; none for a member, whose
-/// type's own change tells it.
 fn removed_change(key: &[u8], old: Existing) -> Option<SymbolChange> {
     if old.kind.is_some_and(SymbolKind::is_member) {
         return None;
@@ -496,22 +449,20 @@ fn sync_imports(tx: &Transaction<'_>, file: i64, record: &FileRecord) -> Result<
     )?;
     type Row = (BTreeSet<i64>, i64, bool, Option<String>);
     let mut existing: HashMap<String, Row> = HashMap::new();
-    for row in select.query_map([file], |row| {
+    for row in select.query_map([file], |r| {
         Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<i64>>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, bool>(3)?,
-            row.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, bool>(3)?,
+            r.get::<_, Option<String>>(4)?,
         ))
     })? {
         let (spelling, target, kind, re, names) = row?;
         let entry = existing
             .entry(spelling)
             .or_insert_with(|| (BTreeSet::new(), kind, re, names.clone()));
-        if let Some(id) = target {
-            entry.0.insert(id);
-        }
+        entry.0.extend(target);
         entry.1 = kind;
         reexport::merge_encoded(&mut entry.2, &mut entry.3, re, names);
     }
@@ -547,27 +498,18 @@ pub(super) fn refresh_covers(tx: &Transaction<'_>, file: i64) -> Result<()> {
         Some(test) => covers::covers_for(&test, &graph)?,
         None => Vec::new(),
     };
-    let mut select =
-        tx.prepare_cached("SELECT target_file, how, via_helper FROM covers WHERE test_file=?1")?;
-    let mut existing = select
-        .query_map([file], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                (row.get::<_, i64>(1)?, row.get::<_, bool>(2)?),
-            ))
-        })?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    let mut existing: HashMap<i64, (i64, bool)> = tx
+        .prepare_cached("SELECT target_file, how, via_helper FROM covers WHERE test_file=?1")?
+        .query_map([file], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<rusqlite::Result<_>>()?;
     let changed: Vec<_> = fresh
         .into_iter()
-        .filter(|cover| {
-            existing.remove(&cover.target_file) != Some((cover.how as i64, cover.via_helper))
-        })
+        .filter(|c| existing.remove(&c.target_file) != Some((c.how as i64, c.via_helper)))
         .collect();
     write::insert_covers(tx, &changed)?;
-    let mut delete =
-        tx.prepare_cached("DELETE FROM covers WHERE test_file=?1 AND target_file=?2")?;
+    let mut del = tx.prepare_cached("DELETE FROM covers WHERE test_file=?1 AND target_file=?2")?;
     for target in existing.into_keys() {
-        delete.execute(params![file, target])?;
+        del.execute(params![file, target])?;
     }
     Ok(())
 }
@@ -578,23 +520,21 @@ struct SqlGraph<'t, 'c> {
 
 impl CoverGraph for SqlGraph<'_, '_> {
     fn file(&self, id: i64) -> Result<Option<CoverFile>> {
-        let row: Option<(String, u32)> = self
+        let Some((path, flags)) = self
             .tx
-            .prepare_cached("SELECT path, flags FROM files WHERE id=?1")?
-            .query_row([id], |row| {
-                Ok((row.get(0)?, row.get::<_, Option<u32>>(1)?.unwrap_or(0)))
-            })
-            .optional()?;
-        let Some((path, flags)) = row else {
+            .prepare_cached("SELECT path, coalesce(flags, 0) FROM files WHERE id=?1")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+        else {
             return Ok(None);
         };
-        let mut select = self.tx.prepare_cached(
-            "SELECT DISTINCT target_file FROM imp WHERE file=?1 AND target_file IS NOT NULL
-             ORDER BY target_file",
-        )?;
-        let targets = select
-            .query_map([id], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let targets = self
+            .tx
+            .prepare_cached(
+                "SELECT DISTINCT target_file FROM imp WHERE file=?1 AND target_file IS NOT NULL ORDER BY target_file",
+            )?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Some(CoverFile {
             id,
             path,

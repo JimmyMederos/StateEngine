@@ -259,20 +259,7 @@ impl IndexSourceRoot {
 
     /// Open one file for streaming after the policy and alias checks.
     pub fn open_guarded_file(&self, path: &str) -> io::Result<GuardedOpen<'_>> {
-        note_opened(path);
-        if policy::file_denied(path) {
-            return Ok(GuardedOpen::Denied);
-        }
-        if short_name_alias(path) || !path.split('/').all(portable_name) {
-            return Ok(GuardedOpen::Refused);
-        }
-        Ok(
-            match refusing(&self.root, path, self.root.open_relative(path))? {
-                Opened::Absent => GuardedOpen::Absent,
-                Opened::Refused => GuardedOpen::Refused,
-                Opened::File(file) => GuardedOpen::File(file),
-            },
-        )
+        guarded_open(&self.root, path, || self.root.open_relative(path))
     }
 
     /// Read one file and confirm afterwards that the name still denotes the
@@ -292,10 +279,15 @@ impl IndexSourceRoot {
     }
 }
 
-impl GuardedReads<'_> {
+impl<'a> GuardedReads<'a> {
     pub fn read(&mut self, path: &str) -> io::Result<GuardedRead> {
         self.read_holding(path, |_| None::<()>)
             .map(|(read, _)| read)
+    }
+
+    /// Open one file through the scan's cached directory handles.
+    pub fn open(&mut self, path: &str) -> io::Result<GuardedOpen<'a>> {
+        guarded_open(self.root, path, || self.scan.open_relative(path))
     }
 
     /// Read one file, first handing its size to `hold`, which may wait for
@@ -305,17 +297,11 @@ impl GuardedReads<'_> {
         path: &str,
         hold: impl FnOnce(u64) -> Option<T>,
     ) -> io::Result<(GuardedRead, Option<T>)> {
-        note_opened(path);
-        if policy::file_denied(path) {
-            return Ok((GuardedRead::Denied, None));
-        }
-        if short_name_alias(path) || !path.split('/').all(portable_name) {
-            return Ok((GuardedRead::Refused, None));
-        }
-        match refusing(self.root, path, self.scan.open_relative(path))? {
-            Opened::Absent => Ok((GuardedRead::Absent, None)),
-            Opened::Refused => Ok((GuardedRead::Refused, None)),
-            Opened::File(mut file) => {
+        match self.open(path)? {
+            GuardedOpen::Denied => Ok((GuardedRead::Denied, None)),
+            GuardedOpen::Absent => Ok((GuardedRead::Absent, None)),
+            GuardedOpen::Refused => Ok((GuardedRead::Refused, None)),
+            GuardedOpen::File(mut file) => {
                 let held = hold(file.opened_revision().size);
                 Ok((GuardedRead::Source(read_retained(&mut file)?), held))
             }
@@ -327,6 +313,25 @@ impl GuardedReads<'_> {
     pub fn finish(self) -> io::Result<()> {
         self.scan.finish()
     }
+}
+
+fn guarded_open<'a>(
+    root: &'a NativeSourceRoot,
+    path: &str,
+    open: impl FnOnce() -> io::Result<Option<NativeRootFile<'a>>>,
+) -> io::Result<GuardedOpen<'a>> {
+    note_opened(path);
+    if policy::file_denied(path) {
+        return Ok(GuardedOpen::Denied);
+    }
+    if short_name_alias(path) || !path.split('/').all(portable_name) {
+        return Ok(GuardedOpen::Refused);
+    }
+    Ok(match refusing(root, path, open())? {
+        Opened::Absent => GuardedOpen::Absent,
+        Opened::Refused => GuardedOpen::Refused,
+        Opened::File(file) => GuardedOpen::File(file),
+    })
 }
 
 enum Opened<'a> {

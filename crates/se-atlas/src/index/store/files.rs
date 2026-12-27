@@ -1,17 +1,5 @@
-//! Where a store lives on disk, and the custody of every name it uses.
-//!
-//! A logical store path `dir/atlas.db` names a family of siblings: epoch
-//! databases `atlas.v5.<n>.db` and the pointer `atlas.v5.current`, which holds
-//! the current epoch's file name. A rebuild writes a new epoch and flips the
-//! pointer by atomic rename, so it never replaces a file a reader may hold
-//! open. Superseded epochs are reaped when nothing holds them any more.
-//!
-//! On Unix the directory is resolved through `se_native_path::trusted_path` (only owned
-//! symlinked ancestors are admitted) before anything is created or removed,
-//! and SQLite opens the database name with NOFOLLOW. On Windows SQLite needs
-//! a verbatim path, which NOFOLLOW cannot accompany, so the directory and its
-//! ancestors are checked for links and reparse points when the family is
-//! located, and every database, sidecar and pointer name before it is used.
+//! Epoch database files (`<stem>.v5.<n>.db`) and atomic pointer (`<stem>.v5.current`),
+//! verified against symlink/reparse-point custody on Unix and Windows.
 use crate::index::{IndexError, Result};
 use std::{
     fs,

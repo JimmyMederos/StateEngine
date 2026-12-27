@@ -98,20 +98,28 @@ pub(crate) fn record(tx: &Transaction<'_>, change: &FileChange<'_>) -> Result<Op
     let previous = change.previous.as_ref().map(<[u8; 32]>::as_slice);
     let current = change.current.as_ref().map(<[u8; 32]>::as_slice);
     let mut ordinal = 0i64;
-    if let Some(kind) = file_kind {
+    let mut emit = |sym: Option<&[u8]>,
+                    kind: ChangeKind,
+                    ptr: Option<String>,
+                    bulk: Option<String>|
+     -> Result<()> {
         insert.execute(params![
             generation,
             ordinal,
             change.key.as_slice(),
-            None::<&[u8]>,
+            sym,
             change.path,
             kind.as_str(),
-            None::<String>,
+            ptr,
             previous,
             current,
-            None::<String>,
+            bulk,
         ])?;
         ordinal += 1;
+        Ok(())
+    };
+    if let Some(kind) = file_kind {
+        emit(None, kind, None, None)?;
     }
     for symbol in change.symbols.iter().take(MAX_SYMBOL_ROWS) {
         let pointer = serde_json::json!({
@@ -120,37 +128,19 @@ pub(crate) fn record(tx: &Transaction<'_>, change: &FileChange<'_>) -> Result<Op
             "line": symbol.line,
             "end_line": symbol.end_line,
         });
-        insert.execute(params![
-            generation,
-            ordinal,
-            change.key.as_slice(),
-            symbol.key.as_slice(),
-            change.path,
-            symbol.kind.as_str(),
-            pointer.to_string(),
-            previous,
-            current,
-            None::<String>,
-        ])?;
-        ordinal += 1;
+        emit(
+            Some(symbol.key.as_slice()),
+            symbol.kind,
+            Some(pointer.to_string()),
+            None,
+        )?;
     }
     if change.symbols.len() > MAX_SYMBOL_ROWS {
         let bulk = serde_json::json!({
             "symbol_changes": change.symbols.len(),
             "listed": MAX_SYMBOL_ROWS,
         });
-        insert.execute(params![
-            generation,
-            ordinal,
-            change.key.as_slice(),
-            None::<&[u8]>,
-            change.path,
-            ChangeKind::Bulk.as_str(),
-            None::<String>,
-            previous,
-            current,
-            bulk.to_string(),
-        ])?;
+        emit(None, ChangeKind::Bulk, None, Some(bulk.to_string()))?;
     }
     Ok(Some(generation))
 }

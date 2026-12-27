@@ -48,10 +48,10 @@ impl Store {
             .query_row(
                 "SELECT oid, complete FROM history_head WHERE singleton=1",
                 [],
-                |row| {
+                |r| {
                     Ok(HistoryHead {
-                        oid: row.get(0)?,
-                        complete: row.get(1)?,
+                        oid: r.get(0)?,
+                        complete: r.get(1)?,
                     })
                 },
             )

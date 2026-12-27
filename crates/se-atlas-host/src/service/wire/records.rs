@@ -1,9 +1,7 @@
-//! Records on the wire. The store holds candidates of every visibility; a
-//! record reaches an answer only through core's check for the viewer, and
-//! pages and counts are cut after that check, so an answer never reveals
-//! that a record the viewer may not see exists. An authority that cannot
-//! answer is an error, never an empty result.
-use super::{Examined, PageFacts, answer, checked, cursor, find::RANK_VERSION, page, size};
+//! Authorized record queries on the wire; hidden records never affect counts or cursors.
+use super::{
+    Examined, PageBuilder, PageFacts, answer, cursor, find::RANK_VERSION, page, present, size,
+};
 use crate::service::{
     error::{index_error, sqlite},
     read::RecordCheck,
@@ -20,14 +18,10 @@ use se_types::{
     details,
 };
 
-/// Records one impact or outline answer lists.
 pub(crate) const MAX_LINKED: usize = 10;
-/// Candidates read per target for one impact or outline answer.
 const MAX_SCANNED: usize = 512;
-/// Candidate rows read per round trip while paging a record search.
 const CHUNK: u64 = 64;
 
-/// Core's verdict on one candidate: a hit, not visible, or an error.
 pub(crate) fn authorize(
     records: &dyn RecordCheck,
     pointer: &RecordPointer,
@@ -56,17 +50,11 @@ fn unreadable(subject: &str, reason: &str) -> SeError {
     }))
 }
 
-/// Authorized records mentioning any of `targets`, newest first.
 pub(crate) struct Linked {
     pub hits: Vec<RecordHit>,
-    /// Another record this viewer may see exists within the newest
-    /// [`MAX_SCANNED`] (512) candidates per target beyond those listed. Only
-    /// visible records decide it, so it never counts hidden ones.
     pub limited: bool,
 }
 
-/// Records whose mentions name one of `targets` (`target_kind`, key), of
-/// every visibility, checked newest first until [`MAX_LINKED`] are visible.
 pub(crate) fn linked(
     shared: &Shared,
     records: &dyn RecordCheck,
@@ -115,7 +103,6 @@ pub(crate) fn linked(
     Ok(Linked { hits, limited })
 }
 
-/// A record's pointer from the store's copy of its identity.
 fn pointer(record_id: &str, kind: &str, event: &str) -> Option<RecordPointer> {
     let kind = match kind {
         "decision" => RecordKind::Decision,
@@ -133,12 +120,6 @@ fn pointer(record_id: &str, kind: &str, event: &str) -> Option<RecordPointer> {
     })
 }
 
-/// Records of one kind whose title or body holds every query word, newest
-/// first. Every decision a viewer can see is made on records core admitted
-/// for them: a page fills with visible records, `next` appears when a further
-/// visible record exists (or after a work-deadline timeout when at least one
-/// visible record was listed), and the cursor names the page's last listed
-/// record, so no count, position or time of a hidden record leaks.
 pub(crate) fn find(
     shared: &Shared,
     index: &IndexSummary,
@@ -151,18 +132,12 @@ pub(crate) fn find(
         Some(next) => key(next)?,
         None => (i64::MAX, i64::MAX),
     };
-    let limit = usize::from(query.budget.max_results);
-    let max_bytes = query.budget.max_bytes as usize;
-    // Sized with the longest cursor, partial omission, and TimeLimit coverage
-    // reason, so adding any of them still fits the byte budget.
     let widest = key_cursor((i64::MAX, i64::MAX))?;
     let mut sized_index = index.clone();
     sized_index.note(CoverageReason::TimeLimit);
     let empty = results(&sized_index, query, Vec::new(), Some(widest), true, 0)?;
-    let mut bytes = size(&answer(&sized_index, Read::Present { value: empty }));
-    let mut items = Vec::new();
-    let mut last = None;
-    let mut more = false;
+    let base = size(&answer(&sized_index, Read::Present { value: empty }));
+    let mut builder = PageBuilder::new(base, query.budget);
     let mut timed_out = false;
     shared.with_reader(|reader| {
         let snapshot = reader.snapshot().map_err(|e| index_error(&e))?;
@@ -188,38 +163,36 @@ pub(crate) fn find(
                 let Some(value) = authorize(records, &pointer, Some(&query.query))? else {
                     continue;
                 };
-                let hit = record_hit(value);
-                let cost = size(&hit) + 1;
-                if items.is_empty() && bytes + cost > max_bytes {
-                    return Err(over_budget(bytes + cost, query.budget.max_bytes));
-                }
-                if items.len() >= limit || bytes + cost > max_bytes {
-                    more = true;
+                if !builder.try_push(record_hit(value), at)? {
                     return Ok(());
                 }
-                bytes += cost;
-                items.push(hit);
-                last = Some(at);
             }
             if exhausted {
                 return Ok(());
             }
         }
     })?;
+
     let mut summary = index.clone();
     if timed_out {
         summary.note(CoverageReason::TimeLimit);
     }
-    let next = last
-        .filter(|_| more || timed_out)
+    let next = builder
+        .last
+        .filter(|_| builder.truncated || timed_out)
         .map(key_cursor)
         .transpose()?;
-    let value = results(&summary, query, items, next, timed_out, bytes)?;
-    checked(answer(&summary, Read::Present { value }), query.budget)
+    let value = results(
+        &summary,
+        query,
+        builder.items,
+        next,
+        timed_out,
+        builder.bytes,
+    )?;
+    present(&summary, value, query.budget)
 }
 
-/// A record page cursor: the `(occurred_unix_ms, id)` of the last listed
-/// record, one the viewer was admitted to.
 fn key_cursor((at, id): (i64, i64)) -> Result<se_types::code::AtlasCursor> {
     cursor::wrap('m', &format!("{at}.{id}"))
 }
@@ -231,8 +204,6 @@ fn key(next: &se_types::code::AtlasCursor) -> Result<(i64, i64)> {
         .ok_or_else(cursor::bad)
 }
 
-/// One visible record is larger than the whole byte budget: refuse rather
-/// than return a page that cannot progress.
 pub(crate) fn over_budget(requested: usize, available: u32) -> SeError {
     exceeded(
         "Atlas response bytes",
@@ -241,7 +212,6 @@ pub(crate) fn over_budget(requested: usize, available: u32) -> SeError {
     )
 }
 
-/// A bounded Atlas resource refused rather than silently cut short.
 pub(crate) fn exceeded(resource: &str, requested: u64, available: u64) -> SeError {
     SeError::new(Detail::AtlasResourceBudget(details::AtlasResourceBudget {
         resource: resource.into(),
@@ -301,10 +271,8 @@ fn results(
     })
 }
 
-/// A candidate's record id, source event and `(occurred_unix_ms, id)` key.
 type Candidate = (String, String, (i64, i64));
 
-/// Candidates older than `after`, newest first.
 fn rows(
     conn: &Connection,
     query: &FindQuery,

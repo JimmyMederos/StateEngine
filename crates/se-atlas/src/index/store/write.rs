@@ -153,6 +153,26 @@ pub(crate) fn insert_symbol(
     Ok(())
 }
 
+/// Write import rows for one `(file, spelling)` group (a single `NULL` row when unresolved).
+pub(crate) fn write_imp_targets(
+    insert: &mut rusqlite::Statement<'_>,
+    file: i64,
+    spelling: &str,
+    targets: &[i64],
+    kind: i64,
+    reexport: bool,
+    names: Option<&str>,
+) -> Result<()> {
+    if targets.is_empty() {
+        insert.execute(params![file, spelling, None::<i64>, kind, reexport, names])?;
+    } else {
+        for &target in targets {
+            insert.execute(params![file, spelling, Some(target), kind, reexport, names])?;
+        }
+    }
+    Ok(())
+}
+
 /// Replace a file's import rows.
 pub(crate) fn replace_imports(tx: &Transaction<'_>, file: i64, record: &FileRecord) -> Result<()> {
     tx.prepare_cached("DELETE FROM imp WHERE file=?1")?
@@ -163,26 +183,37 @@ pub(crate) fn replace_imports(tx: &Transaction<'_>, file: i64, record: &FileReco
     )?;
     for (spec, targets) in record.extracted.imports.iter().zip(&record.targets) {
         let names = spec.reexport_spec.encode();
-        if targets.is_empty() {
-            insert.execute(params![
-                file,
-                spec.spelling,
-                None::<i64>,
-                spec.kind as i64,
-                spec.reexport,
-                names
-            ])?;
-        } else {
-            for target in targets {
-                insert.execute(params![
-                    file,
-                    spec.spelling,
-                    Some(*target),
-                    spec.kind as i64,
-                    spec.reexport,
-                    names
-                ])?;
-            }
+        write_imp_targets(
+            &mut insert,
+            file,
+            &spec.spelling,
+            targets,
+            spec.kind as i64,
+            spec.reexport,
+            names.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Re-insert `NULL` unresolved rows for `(file, spelling)` pairs that lost all resolved targets.
+pub(crate) fn restore_unresolved_imports(
+    tx: &Transaction<'_>,
+    dangling: &[(i64, String, i64, bool, Option<String>)],
+) -> Result<()> {
+    let mut has_remaining =
+        tx.prepare_cached("SELECT 1 FROM imp WHERE file=?1 AND spelling=?2 LIMIT 1")?;
+    let mut insert_null = tx.prepare_cached(
+        "INSERT INTO imp(file, spelling, target_file, kind, reexport, reexport_names)
+         VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+    )?;
+    for (file, spelling, kind, reexport, reexport_names) in dangling {
+        if has_remaining
+            .query_row(params![file, spelling], |_| Ok(()))
+            .optional()?
+            .is_none()
+        {
+            insert_null.execute(params![file, spelling, kind, reexport, reexport_names])?;
         }
     }
     Ok(())
