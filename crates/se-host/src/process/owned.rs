@@ -155,7 +155,7 @@ pub(super) enum Release {
     Releasing,
     Published(Box<se_proc::UnwitnessedRelease>),
     Released,
-    ExitedDuringRelease,
+    ExitedBeforePublication,
     Relinquished(Box<se_proc::UnwitnessedRelease>),
     Restored(Box<se_proc::UnwitnessedRelease>),
 }
@@ -184,7 +184,7 @@ impl Custody {
         use Release::*;
         self.release = match std::mem::take(&mut self.release) {
             Held | Released => Released,
-            Releasing | ExitedDuringRelease => ExitedDuringRelease,
+            Releasing | ExitedBeforePublication => ExitedBeforePublication,
             Published(marker) => Relinquished(marker),
             prior @ (Relinquished(_) | Restored(_)) => prior,
         };
@@ -193,21 +193,21 @@ impl Custody {
         use Release::*;
         matches!(
             self.release,
-            Released | ExitedDuringRelease | Relinquished(_) | Restored(_)
+            Released | ExitedBeforePublication | Relinquished(_) | Restored(_)
         )
     }
     pub fn releasing(&self) -> bool {
         use Release::*;
         matches!(
             self.release,
-            Releasing | Published(_) | ExitedDuringRelease | Relinquished(_)
+            Releasing | Published(_) | ExitedBeforePublication | Relinquished(_)
         )
     }
     pub fn marker(&self) -> Option<&se_proc::UnwitnessedRelease> {
         use Release::*;
         match &self.release {
             Published(m) | Restored(m) | Relinquished(m) => Some(m),
-            Held | Releasing | Released | ExitedDuringRelease => None,
+            Held | Releasing | Released | ExitedBeforePublication => None,
         }
     }
 
