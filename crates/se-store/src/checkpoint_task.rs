@@ -43,12 +43,6 @@ impl Maint {
     fn failed(&self) -> bool {
         matches!(self, Self::Failed(_))
     }
-    fn error(&self) -> Option<&StoreError> {
-        match self {
-            Self::Failed(error) => Some(error),
-            _ => None,
-        }
-    }
 }
 #[derive(Default)]
 struct State {
@@ -103,7 +97,10 @@ impl Status {
     }
     /// The retained last maintenance error, or None while the debt is clean.
     pub(crate) fn last_error(&self) -> Option<Box<StoreError>> {
-        self.state.lock().error().cloned().map(Box::new)
+        match &*self.state.lock() {
+            Maint::Failed(error) => Some(error.clone()),
+            Maint::Clear | Maint::Pending => None,
+        }
     }
     /// A writer-driven checkpoint completed fully: the pending debt the task
     /// observed (frames it could not copy yet) is paid on the writer's own
@@ -128,9 +125,6 @@ impl Status {
     pub(crate) fn request_copy(&self) {
         self.copy.store(true, Ordering::Release);
         self.wake();
-    }
-    fn take_copy(&self) -> bool {
-        self.copy.swap(false, Ordering::AcqRel)
     }
     /// Signal the maintenance task: the writer has gone idle, or the task must
     /// stop. Cheap enough for the writer's idle edge, and lost notifications
@@ -191,6 +185,16 @@ impl Status {
         if !cell.pending() {
             *cell = Maint::Pending;
         }
+    }
+    fn retry_delay(&self, failures: &mut se_types::Backoff) -> Option<Duration> {
+        let state = self.state.lock();
+        if state.failed() {
+            // After repeated failures allow one probe per minute. Writer
+            // activity and shutdown still interrupt the wait immediately.
+            return Some(failures.failed());
+        }
+        failures.succeeded();
+        state.pending().then_some(TICK)
     }
     fn set(&self, maint: Maint) {
         *self.state.lock() = maint;
@@ -312,51 +316,35 @@ fn run(
     status: Status,
     gate: crate::transaction::checkpoint::Gate,
 ) {
-    if status.wait(&closed, None) {
-        return;
-    }
-    loop {
-        if closed.load(Ordering::Acquire) {
-            return;
+    let mut failures = se_types::Backoff::new(TICK, Duration::from_secs(60));
+    let mut retry = None;
+    let mut copy = false;
+    while !status.wait(&closed, retry) {
+        // Consume the edge even when opening the database fails. Leaving
+        // the flag set would bypass every wait. Keep the request locally
+        // until the gate admits a copy, including during writer traffic.
+        copy |= status.copy.swap(false, Ordering::AcqRel);
+        let connection = crate::connection::connect(&path, true, timeout).and_then(|db| {
+            db.busy_timeout(BACKOFF).map_err(sql)?;
+            Ok(db)
+        });
+        match connection {
+            Err(error) => status.set(Maint::Failed(error)),
+            Ok(db) => match gate.acquire(BACKOFF) {
+                Ok(_permit) => tick(&db, &context, &lease, &status, std::mem::take(&mut copy)),
+                Err(_) => status.owe(),
+            },
         }
-        // Reopen until the first success so a transient lock at startup costs
-        // one tick, not the whole maintenance lifetime.
-        let db = match crate::connection::connect(&path, true, timeout) {
-            Ok(db) => db,
-            Err(error) => {
-                status.set(Maint::Failed(error));
-                if status.wait(&closed, Some(TICK)) {
-                    return;
-                }
-                continue;
-            }
-        };
-        if let Err(error) = db.busy_timeout(BACKOFF) {
-            status.set(Maint::Failed(sql(error)));
-            if status.wait(&closed, Some(TICK)) {
-                return;
-            }
-            continue;
-        }
-        match gate.acquire(BACKOFF) {
-            Ok(_permit) => tick(&db, &context, &lease, &status),
-            Err(_) => {
-                // Contention leaves debt, but cannot clear a retained failure
-                // without a successful maintenance tick.
-                status.owe();
-            }
-        }
-        // Only owe work after a tick that left debt: frames a pinned reader
-        // blocked, or a failure the next tick may clear. Anything else is the
-        // no-op tick, and waiting for the next idle edge removes it.
-        let owed = status.pending() || status.failed();
-        if status.wait(&closed, owed.then_some(TICK)) {
-            return;
-        }
+        retry = status.retry_delay(&mut failures);
     }
 }
-fn tick(db: &Connection, context: &BackupContext, lease: &Arc<dyn RuntimeLease>, status: &Status) {
-    let copy = status.take_copy();
+fn tick(
+    db: &Connection,
+    context: &BackupContext,
+    lease: &Arc<dyn RuntimeLease>,
+    status: &Status,
+    copy: bool,
+) {
     if !status.idle() && !copy {
         // The writer has traffic and no backlog worth copying yet.
         return;
@@ -364,27 +352,13 @@ fn tick(db: &Connection, context: &BackupContext, lease: &Arc<dyn RuntimeLease>,
     // The writer validates its lease before every operation; the task mirrors
     // that gate before its own I/O so a tick that outlives the writer (the
     // detached drop window) cannot touch a store that has moved on.
-    let (store, state) = match crate::connection::lease_state(db) {
-        Ok(value) => value,
-        Err(error) => {
-            status.set(Maint::Failed(error));
-            return;
-        }
+    let checked = || {
+        let (store, state) = crate::connection::lease_state(db)?;
+        let identity = lease.identity()?;
+        crate::connection::validate_lease_state(&store, state, &identity, LeaseMode::Host)?;
+        probe(db)
     };
-    let identity = match lease.identity() {
-        Ok(value) => value,
-        Err(error) => {
-            status.set(Maint::Failed(error));
-            return;
-        }
-    };
-    if let Err(error) =
-        crate::connection::validate_lease_state(&store, state, &identity, LeaseMode::Host)
-    {
-        status.set(Maint::Failed(error));
-        return;
-    }
-    let wal = match probe(db) {
+    let wal = match checked() {
         Ok(wal) => wal,
         Err(error) => {
             status.set(Maint::Failed(error));
@@ -495,6 +469,29 @@ fn after_reset(report: StoreResult<(i64, i64, i64)>, status: &Status) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failures_back_off_without_hiding_debt_and_success_resets_the_delay() {
+        let mut retry = se_types::Backoff::new(TICK, Duration::from_secs(60));
+        let status = Status::default();
+        status.set(Maint::Failed(invalid("persistent failure")));
+        assert_eq!(status.retry_delay(&mut retry), Some(TICK));
+        assert_eq!(status.retry_delay(&mut retry), Some(TICK * 2));
+        for _ in 0..10 {
+            status.retry_delay(&mut retry);
+        }
+        assert_eq!(
+            status.retry_delay(&mut retry),
+            Some(Duration::from_secs(60))
+        );
+        assert!(status.failed());
+        status.set(Maint::Pending);
+        assert_eq!(status.retry_delay(&mut retry), Some(TICK));
+        status.set(Maint::Clear);
+        assert_eq!(status.retry_delay(&mut retry), None);
+        status.set(Maint::Failed(invalid("new failure")));
+        assert_eq!(status.retry_delay(&mut retry), Some(TICK));
+    }
 
     /// Protects: a contended reset keeps its debt, so it is retried.
     #[test]

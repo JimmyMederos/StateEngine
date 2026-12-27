@@ -461,7 +461,7 @@ impl LaunchCoordinator {
         };
         let binding = {
             let state = crate::runtime::pool::within(deadline, job.state.lock()).await?;
-            state.binding.clone()
+            state.active().and_then(|work| work.binding.clone())
         };
         let Some(binding) = binding else {
             guard.commit(ApprovalOutcome::SessionEnded);

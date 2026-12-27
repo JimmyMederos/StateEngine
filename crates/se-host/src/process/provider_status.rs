@@ -92,11 +92,13 @@ impl LaunchCoordinator {
                 continue;
             }
             if let Ok(state) = job.state.try_lock()
-                && (state.retirement.session_retired || state.retirement.process_retired)
+                && state.active().is_none_or(|work| {
+                    work.retirement.session_retired || work.retirement.process_retired
+                })
             {
                 continue;
             }
-            let profile = job.plan.as_ref().map(|plan| plan.resolved.name.clone());
+            let profile = job.profile()?;
             match &matched {
                 None => matched = Some(profile),
                 Some(prev) if prev == &profile => {}
@@ -182,10 +184,11 @@ impl LaunchCoordinator {
             let Some(job) = job else {
                 return unobserved(Read::Unknown { what: "This runtime retains no turn observation for this session. Native liveness does not establish progress; check provider sign-in and saved history before resubmitting input.".into() });
             };
+            let guard = job.state.try_lock();
             if job.settled.load(Ordering::Acquire) {
                 return unobserved(Read::Absent { checked: "The provider lifecycle has settled; read saved history for its final outcome".into() });
             }
-            let Ok(state) = job.state.try_lock() else {
+            let Some(state) = guard.as_ref().ok().and_then(|state| state.active()) else {
                 let window = job.wake.awaiting_window.load(Ordering::Acquire);
                 return unobserved(Read::Unknown { what: if window {
                     "Waiting for provider setup in the existing window. Finish sign-in or workspace trust there, or explicitly stop this agent to cancel setup."
@@ -193,7 +196,7 @@ impl LaunchCoordinator {
                     "The runtime is handling provider setup or an accepted operation; turn activity cannot currently be read. Check provider sign-in and saved history; explicitly stop this agent to cancel setup rather than resubmitting uncertain input."
                 }.into() });
             };
-            let paced = self.mail_paced_until(&state, &job);
+            let paced = self.mail_paced_until(state, &job);
             found = state.process.clone();
             let Some(binding) = &state.binding else {
                 return unobserved(Read::Unknown { what: "Waiting for a provider connection; check provider sign-in. Explicitly stop this agent to cancel setup before retrying launch.".into() });

@@ -76,12 +76,15 @@ impl LaunchCoordinator {
                     }
                 ),
             );
-            let mut state = job.state.lock().await;
+            let mut locked = job.lock().await;
+            let Some(state) = locked.active() else {
+                return;
+            };
             state.cleanup.failure = Some(failure.body.clone());
-            if let Err(error) = self.report_capture_failure(&state, &failure).await {
+            if let Err(error) = self.report_capture_failure(state, &failure).await {
                 state.cleanup.failure = Some(error.body);
             }
-            drop(state);
+            drop(locked);
             if !restart || job.settled.load(Ordering::Acquire) {
                 return;
             }

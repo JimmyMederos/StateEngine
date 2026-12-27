@@ -172,8 +172,8 @@ impl HostPort for LaunchCoordinator {
             });
         };
         let Some(binding) = work
-            .binding
-            .as_ref()
+            .active()
+            .and_then(|work| work.binding.as_ref())
             .and_then(|binding| binding.get::<crate::grapt_process::Binding>())
         else {
             return Ok(se_types::Read::Absent {

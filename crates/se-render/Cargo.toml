@@ -7,12 +7,12 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-import = ["se-core/import", "se-host/import"]
+import = ["se-core/import"]
 
 [dependencies]
 se-config = { path = "../se-config" }
 se-core = { path = "../se-core" }
-se-host = { path = "../se-host", default-features = false, features = ["runtime", "listener"] }
+se-atlas = { path = "../se-atlas" }
 se-mcp = { path = "../se-mcp" }
 se-store = { path = "../se-store" }
 se-types = { path = "../se-types" }

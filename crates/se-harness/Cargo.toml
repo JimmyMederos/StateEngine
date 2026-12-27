@@ -61,3 +61,7 @@ http-body-util = { version = "0.1.5", optional = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Integration tests exercise listener-only adapters even when no host is built.
+se-harness = { path = ".", features = ["listener"] }

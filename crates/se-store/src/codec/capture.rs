@@ -125,29 +125,6 @@ fn capture_body(kind: &str, v: &serde_json::Value) -> StoreResult<EventBody<Stor
                 .transpose()?
                 .flatten(),
         },
-        "capture.verified" => EventBody::CaptureVerified {
-            source: field(v, "source")?,
-            session: field(v, "session")?,
-            offset: field(v, "offset")?,
-        },
-        "capture.failed" => EventBody::CaptureFailed {
-            source: field(v, "source")?,
-            session: field(v, "session")?,
-            from_offset: field(v, "from_offset")?,
-            to_offset: field(v, "to_offset")?,
-            code: field(v, "code")?,
-            cause: field(v, "cause")?,
-            retry: field(v, "retry")?,
-        },
-        "capture.suppressed" => EventBody::CaptureSuppressed {
-            source: field(v, "source")?,
-            session: field(v, "session")?,
-            expected: field(v, "expected")?,
-            reason: field(v, "reason")?,
-            from_offset: field(v, "from_offset")?,
-            to_offset: field(v, "to_offset")?,
-            count: field(v, "count")?,
-        },
         _ => return Err(invalid("capture kind")),
     })
 }

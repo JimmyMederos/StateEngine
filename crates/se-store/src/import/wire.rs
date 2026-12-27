@@ -1,34 +1,8 @@
 //! Legacy-import event facts decode against the store's identity rows.
 use super::*;
 pub(crate) fn decode(c: &Connection, seq: i64, kind: &str) -> StoreResult<EventBody<StoredText>> {
-    use codec::field;
     let v = codec::facts(c, seq)?;
-    use EventBody::*;
     Ok(match kind {
-        "import.started" => ImportStarted {
-            import: field(&v, "import")?,
-            source: field(&v, "source")?,
-            source_sha256: field(&v, "source_sha256")?,
-            format: field(&v, "format")?,
-            policy_version: field(&v, "policy_version")?,
-        },
-        "import.progress" => ImportProgress {
-            checkpoint: field(&v, "checkpoint")?,
-            counts: field(&v, "counts")?,
-        },
-        "import.finished" => ImportFinished {
-            import: field(&v, "import")?,
-            expected: field(&v, "expected")?,
-            counts: field(&v, "counts")?,
-            complete: field(&v, "complete")?,
-            omissions: field(&v, "omissions")?,
-        },
-        "import.unreadable" => ImportUnreadable {
-            import: field(&v, "import")?,
-            family: field(&v, "family")?,
-            evidence: field(&v, "evidence")?,
-            code: field(&v, "code")?,
-        },
         "legacy.retained" => legacy_retained(c, seq, &v)?,
         "alias.imported" => alias_imported(c, seq, &v)?,
         _ => return Err(invalid("import decode dispatch")),
