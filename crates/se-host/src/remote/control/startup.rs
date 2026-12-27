@@ -1,10 +1,9 @@
 //! Protected pre-listen binding; a restored SQLite copy cannot revive devices.
 use super::*;
-use se_core::scope;
-use se_types::{IdempotencyKey, Read, Secret};
+use se_types::{IdempotencyKey, Secret};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{io::Read as _, path::Path};
+use std::path::Path;
 
 const FILE: &str = "remote-security.json";
 const MAX_BYTES: usize = 4096;
@@ -94,32 +93,23 @@ fn binding(
     })
 }
 fn read(files: &dyn se_store::StateFiles, root: &Path) -> Result<Option<(Record, [u8; 32])>> {
-    let file = match files
-        .readback(&root.join(FILE))
-        .map_err(|error| store_error(&error))?
-    {
-        Read::Absent { .. } => return Ok(None),
-        other => scope::require_present(
-            other,
-            "remote access startup protection",
-            "Restore the original protected remote-security.json; do not discard an unresolved invalidation.",
-        )?,
+    let Some((record, hash)) = read_json_file::<Record>(
+        files,
+        &root.join(FILE),
+        MAX_BYTES,
+        "remote access startup protection",
+        "Restore the original protected remote-security.json; do not discard an unresolved invalidation.",
+        || unreadable("The startup binding is unreadable, oversized, or malformed"),
+    )?
+    else {
+        return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| unreadable("The startup binding could not be read"))?;
-    if bytes.len() > MAX_BYTES {
-        return Err(unreadable("The startup binding exceeds its size limit"));
-    }
-    let record: Record = serde_json::from_slice(&bytes)
-        .map_err(|_| unreadable("The startup binding is malformed"))?;
     if record.schema != 1 || record.binding.incarnation == 0 || record.notice.len() > 512 {
         return Err(unreadable(
             "The startup binding has an unsupported schema or invalid fields",
         ));
     }
-    Ok(Some((record, Sha256::digest(bytes).into())))
+    Ok(Some((record, hash)))
 }
 /// Public diagnostic bytes only; reading never initializes or resolves a fence.
 pub fn startup_notice(files: &dyn se_store::StateFiles, root: &Path) -> Result<Option<String>> {

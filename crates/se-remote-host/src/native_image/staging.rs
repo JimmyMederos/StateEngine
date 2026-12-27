@@ -1,6 +1,6 @@
 //! Fixed, account-owned runtime paths; partial uploads never become executable.
 // All substituted paths are generated from hexadecimal hashes and nonces.
-pub(crate) fn prepare_windows(directory: &str) -> String {
+pub(crate) fn prepare_windows_body(directory: &str) -> String {
     // Refusals print one fixed marker line naming the failing check and
     // the path; the caller parses it.
     // Variables are ${}-delimited: an unbraced $name directly before a
@@ -14,9 +14,7 @@ pub(crate) fn prepare_windows(directory: &str) -> String {
     // binds to the account-name constructor and fails translation
     // (issue 421).
     let script = r#"$ErrorActionPreference='Stop';
-$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
-$trusted=@($me,'S-1-5-18','S-1-5-32-544');
-$writes=[Security.AccessControl.FileSystemRights] 'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership';
+@INIT@
 function Refuse($reason,$p,$extra){ if ($extra) { Write-Output "image-cache-refused:${reason}:${p}:${extra}" } else { Write-Output "image-cache-refused:${reason}:${p}" }; exit 1 }
 function Harden($p) {
 try {
@@ -48,8 +46,14 @@ try { New-Item -ItemType Directory -Path $p | Out-Null } catch { Refuse 'create-
 Harden $p
 };
 Check $p
-}; exit 0"#;
-    script.replace("@DIR@", directory)
+}"#;
+    script
+        .replace("@INIT@", WINDOWS_TRUSTED_INIT)
+        .replace("@DIR@", directory)
+}
+
+pub(crate) fn prepare_windows(directory: &str) -> String {
+    format!("{}; exit 0", prepare_windows_body(directory))
 }
 
 pub(crate) fn prepare(directory: &str, windows: bool, apple: bool) -> String {
@@ -130,20 +134,36 @@ if test "$((0$mode & 022))" -ne 0; then printf "unsafe-mode:%s\n" "$mode"; exit 
     )
 }
 
+pub(crate) fn windows_acl_guards(fail: &str) -> String {
+    format!(
+        r#"if ($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{{fail}}};
+$a=Get-Acl -LiteralPath $p;
+if ($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {{{fail}}};
+foreach ($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {{
+if ($r.AccessControlType -eq 'Allow' -and ($r.FileSystemRights -band $writes) -and $r.IdentityReference.Value -notin ($trusted+@('S-1-3-0'))) {{{fail}}}
+}};"#
+    )
+}
+
+pub(crate) const WINDOWS_TRUSTED_INIT: &str = r#"$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
+$trusted=@($me,'S-1-5-18','S-1-5-32-544');
+$writes=[Security.AccessControl.FileSystemRights] 'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership';"#;
+
 fn windows_identity(path: &str) -> String {
     format!(
         r#"$ErrorActionPreference='Stop'; try {{
 $p=Join-Path $HOME '{path}'; $i=Get-Item -LiteralPath $p -Force;
-if ($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{exit 1}};
-$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
-$trusted=@($me,'S-1-5-18','S-1-5-32-544'); $a=Get-Acl -LiteralPath $p;
-if ($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {{exit 1}};
-$writes=[Security.AccessControl.FileSystemRights] 'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership';
-foreach ($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {{
-if ($r.AccessControlType -eq 'Allow' -and ($r.FileSystemRights -band $writes) -and $r.IdentityReference.Value -notin ($trusted+@('S-1-3-0'))) {{exit 1}}
-}};
-"#
+{WINDOWS_TRUSTED_INIT}
+{}
+"#,
+        windows_acl_guards("exit 1")
     )
+}
+
+pub(crate) fn powershell_b64_expr(value: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let encoded = STANDARD.encode(value.as_bytes());
+    format!("[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))")
 }
 
 /// The identity checks only, no digest proof: a promotion that is a
@@ -254,10 +274,10 @@ pub(crate) fn powershell(script: &str) -> String {
     clippy::expect_used,
     reason = "test setup and assertions retain the failing fs operation"
 )]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(super) fn decode_windows(encoded: &str) -> String {
+    pub(crate) fn decode_windows(encoded: &str) -> String {
         use base64::Engine as _;
         let b64 = encoded.split(' ').next_back().expect("encoded command");
         let raw = base64::engine::general_purpose::STANDARD
@@ -273,35 +293,39 @@ mod tests {
 
     #[test]
     fn check_is_the_identity_half_of_verify() {
-        let unix_check = check(".stateengine-runtime/abc", false, false);
-        assert!(unix_check.contains("test ! -L .stateengine-runtime/abc"));
-        assert!(unix_check.contains("owner=$(stat -c %u .stateengine-runtime/abc)"));
-        assert!(unix_check.contains("0$mode & 022"));
-        assert!(unix_check.contains("unsafe-mode:"));
-        assert!(!unix_check.contains("sha256sum"), "check must not hash");
-        assert!(!unix_check.contains("shasum"), "check must not hash");
-        let apple_check = check(".stateengine-runtime/abc", false, true);
-        assert!(apple_check.contains("stat -f"));
-        assert!(!apple_check.contains("sha256sum"));
-        let verify = verify(".stateengine-runtime/abc", "deadbeef", false, false);
-        assert!(verify.starts_with(&unix_check));
-        assert!(verify.contains("hash=$(sha256sum .stateengine-runtime/abc)"));
-        assert!(verify.contains(r#"test "${hash%% *}" = deadbeef"#));
+        let uc = check(".stateengine-runtime/abc", false, false);
+        for n in [
+            "test ! -L .stateengine-runtime/abc",
+            "owner=$(stat -c %u .stateengine-runtime/abc)",
+            "0$mode & 022",
+            "unsafe-mode:",
+        ] {
+            assert!(uc.contains(n));
+        }
+        assert!(!uc.contains("sha256sum") && !uc.contains("shasum"));
+        let ac = check(".stateengine-runtime/abc", false, true);
+        assert!(ac.contains("stat -f") && !ac.contains("sha256sum"));
+        let v = verify(".stateengine-runtime/abc", "deadbeef", false, false);
+        assert!(
+            v.starts_with(&uc)
+                && v.contains("hash=$(sha256sum .stateengine-runtime/abc)")
+                && v.contains(r#"test "${hash%% *}" = deadbeef"#)
+        );
     }
 
     #[test]
     fn windows_check_drops_only_the_file_hash() {
-        let windows_check = decode_windows(&check("abc", true, false));
-        let windows_verify = decode_windows(&verify("abc", "deadbeef", true, false));
-        assert!(windows_check.contains("Get-Acl -LiteralPath $p"));
-        assert!(!windows_check.contains("Get-FileHash"));
-        assert!(windows_verify.contains("Get-FileHash -LiteralPath $p -Algorithm SHA256"));
-        assert!(windows_verify.contains("-ne 'deadbeef'"));
-        // The identity half is byte-identical between the two commands.
+        let (wc, wv) = (
+            decode_windows(&check("abc", true, false)),
+            decode_windows(&verify("abc", "deadbeef", true, false)),
+        );
+        assert!(wc.contains("Get-Acl -LiteralPath $p") && !wc.contains("Get-FileHash"));
+        assert!(
+            wv.contains("Get-FileHash -LiteralPath $p -Algorithm SHA256")
+                && wv.contains("-ne 'deadbeef'")
+        );
         let tail = "exit 0\n} catch {exit 1}";
-        assert!(windows_check.ends_with(tail));
-        let identity = windows_check[..windows_check.len() - tail.len()].to_owned();
-        assert!(windows_verify.starts_with(&identity));
+        assert!(wc.ends_with(tail) && wv.starts_with(&wc[..wc.len() - tail.len()]));
     }
 }
 

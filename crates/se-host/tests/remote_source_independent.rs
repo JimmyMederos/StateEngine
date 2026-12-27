@@ -158,3 +158,83 @@ fn actual_mcp_source_broker_refuses_loosened_key_and_revoked_credential() -> Che
   result
  })
 }
+
+/// Protects: a verified client seeded during `remote add` works before `save()`,
+/// reuses its binding while connected, and refuses reconnect once disconnected.
+#[test]
+fn staged_signer_enforces_saved_binding_custody_after_publication() -> Check {
+    use se_host::remote::{
+        auth::VerifiedLocalOwner,
+        bindings::{ProtectedBindings, SavedBinding},
+        keys::ProtectedCredential,
+    };
+
+    let f = Fixture::new()?;
+    seed(&f)?;
+    let at = now()?;
+    let owner = VerifiedLocalOwner::from_native(
+        &f.admission(Scope::Registry, Actor::Human(f.owner.clone())),
+        &se_core::admission::HumanTerminal::OutsideAgentTree,
+    )?;
+    let files = Arc::new(se_host::state_files::Files::open(
+        &f.options.state_directory,
+    )?);
+    let records = ProtectedBindings::new(files.clone(), f.options.state_directory.clone());
+    let grant = RemoteGrantId::from_parts(1_700_000_000_000, [41; 10])?;
+    let key_path = records.key_path(&grant);
+    let key = ProtectedCredential::initialize(&owner, files, key_path)?;
+    let binding = SavedBinding {
+        connected: true,
+        forward: Some(ssh::ForwardConfig {
+            destination: "example.org".into(),
+            local: "127.0.0.1:4445".parse()?,
+            remote_port: 4445,
+            command: "se remote __authorize".into(),
+            host: paired_source::FAR,
+        }),
+        alias: "staged".into(),
+        route: "127.0.0.1:4445".parse()?,
+        paired: MachineSession {
+            host: paired_source::FAR,
+            grant,
+            device: RemoteDeviceId::from_parts(1_700_000_000_000, [42; 10])?,
+            subject: RemoteSubject::Machine {
+                host: paired_source::NEAR,
+            },
+            scope: RemoteScope {
+                targets: vec![],
+                verbs: vec![RemoteVerb::List],
+            },
+            authority_revision: 1,
+            expires_at: se_types::UnixMicros::new((at + 300_000_000) as u64)?,
+        },
+        credential_sha256: CredentialDigest(key.credential_sha256()),
+    };
+
+    let (signer, published) = records.staged_signer(binding.clone(), key);
+    // Pre-save: authorizes directly from the verified key before the alias file exists.
+    let pre = signer.credential()?;
+    require(
+        pre.expose().len() == 32,
+        "pre-save staged signer must yield the verified key",
+    )?;
+
+    // Persist connected binding and flip published: reconnect custody check passes.
+    let saved = records.save(&owner, binding.clone(), None)?;
+    published.store(true, Ordering::Release);
+    let post = signer.credential()?;
+    require(
+        post.expose() == pre.expose(),
+        "post-save staged signer must still yield the same credential while connected",
+    )?;
+
+    // Disconnect the saved binding on disk: staged signer must refuse reconnect.
+    let mut disconnected = saved.binding;
+    disconnected.connected = false;
+    records.save(&owner, disconnected, Some(saved.sha256))?;
+    require(
+        signer.credential().is_err(),
+        "staged signer must refuse reconnect after the saved binding is disconnected",
+    )?;
+    Ok(())
+}

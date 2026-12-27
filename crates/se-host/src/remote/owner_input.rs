@@ -22,6 +22,9 @@ pub enum OwnerInput {
         distribution: se_types::NativePath,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_home: Option<String>,
+        #[cfg(feature = "remote")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepared_image: Option<ssh::PreparedImage>,
     },
     PrepareAdd {
         destination: String,
@@ -92,51 +95,35 @@ impl OwnerInput {
     pub fn key(&self) -> Option<&IdempotencyKey> {
         match self {
             #[cfg(feature = "remote")]
-            Self::PairingLaunchPermissions {
-                change: Some(change),
-                ..
-            } => Some(&change.key),
-            #[cfg(feature = "remote")]
-            Self::LaunchPermissions(request) => request.change.as_ref().map(|change| &change.key),
-            #[cfg(feature = "remote")]
-            Self::PairingPermissions {
-                change: Some(change),
-                ..
-            }
-            | Self::LocalPairingPermissions {
-                change: Some(change),
-                ..
-            } => Some(&change.key),
-            #[cfg(feature = "remote")]
-            Self::SourcePermissions(request) => request.change.as_ref().map(|change| &change.key),
-            Self::Revoke { key, .. } => Some(key),
-            _ => None,
-        }
-    }
-    pub fn validate(&self) -> Result<()> {
-        match self {
-            #[cfg(feature = "remote")]
             Self::PairingLaunchPermissions { alias, change, .. } => {
                 se_core::ops::remote::validate_alias(alias)?;
-                validate_launch_change(change.as_ref())
+                check_rev(change.as_ref().and_then(|c| c.expected_revision), true)
             }
             #[cfg(feature = "remote")]
-            Self::LaunchPermissions(request) => validate_launch_change(request.change.as_ref()),
+            Self::LaunchPermissions(r) => {
+                check_rev(r.change.as_ref().and_then(|c| c.expected_revision), true)
+            }
             #[cfg(feature = "remote")]
             Self::PairingPermissions { alias, change, .. } => {
                 se_core::ops::remote::validate_alias(alias)?;
-                validate_source_change(change.as_ref())
+                check_rev(change.as_ref().and_then(|c| c.expected_revision), false)
             }
             #[cfg(feature = "remote")]
-            Self::SourcePermissions(request) => validate_source_change(request.change.as_ref()),
+            Self::SourcePermissions(r) => {
+                check_rev(r.change.as_ref().and_then(|c| c.expected_revision), false)
+            }
             #[cfg(feature = "remote")]
-            Self::LocalPairingPermissions { change, .. } => validate_source_change(change.as_ref()),
+            Self::LocalPairingPermissions { change, .. } => {
+                check_rev(change.as_ref().and_then(|c| c.expected_revision), false)
+            }
             Self::Disconnect { alias, .. } => se_core::ops::remote::validate_alias(alias),
             Self::Add {
                 destination,
                 alias,
                 distribution,
                 remote_home,
+                #[cfg(feature = "remote")]
+                prepared_image,
             } => {
                 se_core::ops::remote::validate_alias(alias)?;
                 if !distribution.to_local()?.is_absolute() {
@@ -149,7 +136,12 @@ impl OwnerInput {
                     validate_remote_home(path)?;
                 }
                 #[cfg(feature = "remote")]
-                ssh::validate_destination(destination)?;
+                {
+                    prepared_image
+                        .as_ref()
+                        .map_or(Ok(()), ssh::PreparedImage::validate)?;
+                    ssh::validate_destination(destination)?;
+                }
                 #[cfg(not(feature = "remote"))]
                 let _ = destination;
                 Ok(())
@@ -181,30 +173,20 @@ pub(crate) struct OwnerCall {
 }
 
 #[cfg(feature = "remote")]
-fn validate_launch_change(change: Option<&LaunchPermissionChange>) -> Result<()> {
-    if change.is_some_and(|c| {
-        c.expected_revision
-            .is_some_and(|r| r == 0 || r > i64::MAX as u64)
-    }) {
-        return Err(SeError::invalid(
-            "launch permission revision",
-            "its current nonzero revision, or absent for no consent",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(feature = "remote")]
-fn validate_source_change(change: Option<&SourcePermissionChange>) -> Result<()> {
-    if change.is_some_and(|change| {
-        change
-            .expected_revision
-            .is_some_and(|r| r == 0 || r > i64::MAX as u64)
-    }) {
-        return Err(SeError::invalid(
-            "source permission revision",
-            "its current nonzero revision, or absent for no override",
-        ));
+fn check_rev(rev: Option<u64>, launch: bool) -> Result<()> {
+    if rev.is_some_and(|r| r == 0 || r > i64::MAX as u64) {
+        let (subject, expected) = if launch {
+            (
+                "launch permission revision",
+                "its current nonzero revision, or absent for no consent",
+            )
+        } else {
+            (
+                "source permission revision",
+                "its current nonzero revision, or absent for no override",
+            )
+        };
+        return Err(SeError::invalid(subject, expected));
     }
     Ok(())
 }

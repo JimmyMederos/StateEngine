@@ -9,6 +9,7 @@ mod bootstrap;
 pub(super) mod command;
 pub use super::native_image::prepare::{ImageProgress, ImageStage, prepare_image};
 use super::native_image::{self as image, staging, transactions as image_commands};
+pub use super::native_image::{FileStamp, PreparedImage, RemotePlatform};
 pub use authorization::{
     Authorization, AuthorizationResult, LaunchPermissionChange, LaunchPermissionsRequest,
     PermissionsRequest, PermissionsResult, Request as SshRequest, SourcePermissionChange,

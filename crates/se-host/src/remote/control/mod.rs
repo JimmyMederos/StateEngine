@@ -114,13 +114,7 @@ impl Control {
         initialize: Option<&auth::VerifiedLocalOwner>,
     ) -> Result<Self> {
         let root = context.state_directory.clone();
-        let files: Arc<dyn se_store::StateFiles> = Arc::new(
-            crate::state_files::Files::open_with_policy(
-                &root,
-                crate::state_files::FilePolicy::Host,
-            )
-            .map_err(|error| store_error(&error))?,
-        );
+        let files: Arc<dyn se_store::StateFiles> = Arc::new(open_host_files(&root)?);
         let path = root.join("remote-keys/host.identity.key");
         let key = Arc::new(match initialize {
             Some(owner) => keys::ProtectedCredential::initialize(owner, files.clone(), path)?,
@@ -212,4 +206,34 @@ fn revision(value: Option<u64>, subject: &str) -> Result<Option<se_store::Revisi
         .map(|value| std::num::NonZeroU64::new(value).map(|value| se_store::Revision { value }))
         .map(|revision| revision.ok_or_else(|| SeError::invalid(subject, "nonzero")))
         .transpose()
+}
+
+pub(super) fn read_json_file<T: serde::de::DeserializeOwned>(
+    files: &dyn se_store::StateFiles,
+    path: &std::path::Path,
+    max_bytes: usize,
+    subject: &str,
+    missing_step: &str,
+    on_err: impl Fn() -> SeError,
+) -> Result<Option<(T, [u8; 32])>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let file = match files.readback(path).map_err(|error| store_error(&error))? {
+        se_types::Read::Absent { .. } => return Ok(None),
+        other => se_core::scope::require_present(other, subject, missing_step)?,
+    };
+    let mut bytes = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| on_err())?;
+    if bytes.len() > max_bytes {
+        return Err(on_err());
+    }
+    let parsed: T = serde_json::from_slice(&bytes).map_err(|_| on_err())?;
+    Ok(Some((parsed, Sha256::digest(bytes).into())))
+}
+
+pub(super) fn open_host_files(root: &std::path::Path) -> Result<crate::state_files::Files> {
+    crate::state_files::Files::open_with_policy(root, crate::state_files::FilePolicy::Host)
+        .map_err(|error| store_error(&error))
 }

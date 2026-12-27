@@ -65,37 +65,42 @@ pub struct PermissionsResult {
     pub result: std::result::Result<serde_json::Value, ErrorBody>,
 }
 
+async fn exchange_permissions(
+    config: &super::ForwardConfig,
+    req: Request,
+    label: &str,
+) -> se_types::Result<serde_json::Value> {
+    let response = exchange(config, encoded(&req)?, std::time::Duration::from_secs(35)).await?;
+    let response: PermissionsResult = serde_json::from_slice(&response)
+        .map_err(|_| super::unavailable(&format!("{label} response is malformed")))?;
+    if response.host != config.host {
+        return Err(super::unavailable(&format!(
+            "{label} changed the saved destination identity"
+        )));
+    }
+    response.result.map_err(|e| e.with_far_origin().into())
+}
 pub async fn permissions(
     config: &super::ForwardConfig,
     request: PermissionsRequest,
 ) -> se_types::Result<serde_json::Value> {
-    let bytes = encoded(&Request::Permissions(request))?;
-    let response = exchange(config, bytes, std::time::Duration::from_secs(35)).await?;
-    let response: PermissionsResult = serde_json::from_slice(&response)
-        .map_err(|_| super::unavailable("SSH pairing permissions response is malformed"))?;
-    if response.host != config.host {
-        return Err(super::unavailable(
-            "SSH pairing permissions changed the saved destination identity",
-        ));
-    }
-    response
-        .result
-        .map_err(|error| error.with_far_origin().into())
+    exchange_permissions(
+        config,
+        Request::Permissions(request),
+        "SSH pairing permissions",
+    )
+    .await
 }
 pub async fn launch_permissions(
     config: &super::ForwardConfig,
     request: LaunchPermissionsRequest,
 ) -> se_types::Result<serde_json::Value> {
-    let bytes = encoded(&Request::LaunchPermissions(request))?;
-    let response = exchange(config, bytes, std::time::Duration::from_secs(35)).await?;
-    let response: PermissionsResult = serde_json::from_slice(&response)
-        .map_err(|_| super::unavailable("SSH launch permissions response is malformed"))?;
-    if response.host != config.host {
-        return Err(super::unavailable(
-            "SSH launch permissions changed the saved destination identity",
-        ));
-    }
-    response.result.map_err(|e| e.with_far_origin().into())
+    exchange_permissions(
+        config,
+        Request::LaunchPermissions(request),
+        "SSH launch permissions",
+    )
+    .await
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,30 +316,20 @@ mod tests {
         };
         let command = command(&config);
         let args: Vec<_> = command.as_std().get_args().collect();
-        assert_eq!(
-            args,
-            [
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=yes",
-                "-o",
-                "ControlPath=none",
-                "-o",
-                "ControlMaster=no",
-                "-o",
-                "ForwardAgent=no",
-                "-o",
-                "ForwardX11=no",
-                "-o",
-                "PermitLocalCommand=no",
-                "-o",
-                "ClearAllForwardings=yes",
-                "localhost",
-                "se remote __authorize --json",
-            ]
-        );
+        let expected: Vec<&str> = ["-T"]
+            .into_iter()
+            .chain(crate::ssh_transport::TRUSTED_HOST_OPTIONS)
+            .chain(crate::ssh_transport::NO_FORWARDING_OPTIONS)
+            .chain(["localhost", "se remote __authorize --json"])
+            .collect();
+        assert_eq!(args, expected);
+    }
+
+    fn listener_detail(error: &se_types::SeError) -> &se_types::details::ListenerUnavailable {
+        match error.body.detail() {
+            se_types::Detail::ListenerUnavailable(detail) => detail,
+            other => panic!("expected listener-unavailable, got {other:?}"),
+        }
     }
 
     #[test]
@@ -343,30 +338,17 @@ mod tests {
             Some(255),
             b"secret-arg \x1b[31m\nssh: connect to host secret-box.internal port 22: No route to host\n",
         );
-        let se_types::Detail::ListenerUnavailable(detail) = unreachable.body.detail() else {
-            panic!(
-                "expected listener-unavailable, got {:?}",
-                unreachable.body.detail()
-            );
-        };
+        let detail = listener_detail(&unreachable);
         assert!(
-            detail.reason.contains("powered off or unreachable"),
-            "{}",
-            detail.reason
+            detail.reason.contains("powered off or unreachable")
+                && detail.reason.contains("no route to host")
         );
+        assert!(detail.next_step.contains("powered on and reachable"));
         assert!(
-            detail.reason.contains("no route to host"),
-            "{}",
-            detail.reason
+            !detail.reason.contains("secret-arg")
+                && !detail.reason.contains("secret-box")
+                && !detail.reason.contains('\x1b')
         );
-        assert!(
-            detail.next_step.contains("powered on and reachable"),
-            "{}",
-            detail.next_step
-        );
-        assert!(!detail.reason.contains("secret-arg"), "{}", detail.reason);
-        assert!(!detail.reason.contains("secret-box"), "{}", detail.reason);
-        assert!(!detail.reason.contains('\x1b'), "{}", detail.reason);
     }
 
     #[test]
@@ -423,30 +405,16 @@ mod tests {
             ),
         ] {
             let error = authorization_refusal(exit_code, stderr);
-            let se_types::Detail::ListenerUnavailable(detail) = error.body.detail() else {
-                panic!(
-                    "expected listener-unavailable, got {:?}",
-                    error.body.detail()
-                );
-            };
+            let detail = listener_detail(&error);
             assert!(
                 detail.reason.contains(expect_reason),
-                "exit={exit_code:?} stderr={:?} reason={}",
-                String::from_utf8_lossy(stderr),
+                "exit={exit_code:?} reason={}",
                 detail.reason
             );
             if forbid_off {
                 assert!(
-                    !detail.reason.contains("off or unreachable"),
-                    "stderr={:?} reason={}",
-                    String::from_utf8_lossy(stderr),
-                    detail.reason
-                );
-                assert!(
-                    !detail.next_step.contains("powered on"),
-                    "stderr={:?} next_step={}",
-                    String::from_utf8_lossy(stderr),
-                    detail.next_step
+                    !detail.reason.contains("off or unreachable")
+                        && !detail.next_step.contains("powered on")
                 );
             }
         }

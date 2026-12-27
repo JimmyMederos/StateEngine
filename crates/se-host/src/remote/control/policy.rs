@@ -1,9 +1,7 @@
 //! Protected desired listener policy; public identity only, no grant or secret.
 use super::*;
-use se_types::Read;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{io::Read as _, net::SocketAddr, path::Path};
+use std::{net::SocketAddr, path::Path};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
@@ -13,44 +11,33 @@ struct Policy {
     address: Option<SocketAddr>,
 }
 fn read(files: &dyn se_store::StateFiles, root: &Path) -> Result<Option<(Policy, [u8; 32])>> {
-    let file = match files
-        .readback(&root.join("remote-listener.json"))
-        .map_err(|error| store_error(&error))?
-    {
-        Read::Absent { .. } => return Ok(None),
-        other => se_core::scope::require_present(
-            other,
-            "remote listener policy",
-            "Restore its protected native custody before starting this host.",
-        )?,
+    let Some((policy, hash)) = read_json_file::<Policy>(
+        files,
+        &root.join("remote-listener.json"),
+        4096,
+        "remote listener policy",
+        "Restore its protected native custody before starting this host.",
+        || {
+            SeError::invalid(
+                "remote listener policy",
+                "the saved schema; preserve malformed policy for recovery",
+            )
+        },
+    )?
+    else {
+        return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.take(4097)
-        .read_to_end(&mut bytes)
-        .map_err(|_| SeError::invalid("remote listener policy", "readable protected policy"))?;
-    if bytes.len() > 4096 {
-        return Err(SeError::invalid(
-            "remote listener policy",
-            "at most 4096 bytes",
-        ));
-    }
-    let policy: Policy = serde_json::from_slice(&bytes).map_err(|_| {
-        SeError::invalid(
-            "remote listener policy",
-            "the saved schema; preserve malformed policy for recovery",
-        )
-    })?;
     if policy.schema != 1
         || policy
             .address
-            .is_some_and(|address| !address.ip().is_loopback() || address.port() == 0)
+            .is_some_and(|a| !a.ip().is_loopback() || a.port() == 0)
     {
         return Err(SeError::invalid(
             "remote listener policy",
             "schema1 and an explicit nonzero loopback address",
         ));
     }
-    Ok(Some((policy, Sha256::digest(bytes).into())))
+    Ok(Some((policy, hash)))
 }
 pub(super) fn enabled(files: &dyn se_store::StateFiles, root: &Path) -> Result<bool> {
     Ok(read(files, root)?.is_some_and(|(policy, _)| policy.address.is_some()))
@@ -75,11 +62,7 @@ impl Control {
             .execution
             .blocking
             .run_owned(deadline, move || {
-                let files = crate::state_files::Files::open_with_policy(
-                    &root,
-                    crate::state_files::FilePolicy::Host,
-                )
-                .map_err(|error| store_error(&error))?;
+                let files = open_host_files(&root)?;
                 match read(&files, &root)? {
                     None => Ok(true),
                     Some((policy, _)) if policy.owner == owner => Ok(policy.address.is_none()),
@@ -144,11 +127,7 @@ impl crate::HostedRuntime {
             .blocking
             .run_owned(deadline, move || {
                 let root = &context.state_directory;
-                let files = crate::state_files::Files::open_with_policy(
-                    root,
-                    crate::state_files::FilePolicy::Host,
-                )
-                .map_err(|error| store_error(&error))?;
+                let files = open_host_files(root)?;
                 let Some((policy, _)) = read(&files, root)? else {
                     return Ok(None);
                 };
@@ -161,23 +140,21 @@ impl crate::HostedRuntime {
                 let Some(address) = policy.address else {
                     return Ok(None);
                 };
-                if let Some(control) = context.mail_waits.remote_control() {
-                    if control.security.host() != policy.host {
-                        return Err(SeError::invalid(
-                            "remote listener policy",
-                            "the saved persistent host pin",
-                        ));
+                let (loaded, host_id) = match context.mail_waits.remote_control() {
+                    Some(control) => (None, control.security.host()),
+                    None => {
+                        let control = Control::load(&context, owner, None)?;
+                        let host_id = control.security.host();
+                        (Some(control), host_id)
                     }
-                    return Ok(Some((None, address)));
-                }
-                let control = Control::load(&context, owner, None)?;
-                if control.security.host() != policy.host {
+                };
+                if host_id != policy.host {
                     return Err(SeError::invalid(
                         "remote listener policy",
                         "the saved persistent host pin; keys cannot be silently replaced",
                     ));
                 }
-                Ok(Some((Some(control), address)))
+                Ok(Some((loaded, address)))
             })
             .await?;
         let Some((control, address)) = prepared else {

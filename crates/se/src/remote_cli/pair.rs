@@ -23,6 +23,7 @@ pub(crate) fn execute<H: OwnerCommands + 'static>(
         alias,
         distribution,
         remote_home,
+        ..
     } = input
     else {
         return host.execute_owner(context, Input::Ready(input));
@@ -45,7 +46,7 @@ pub(crate) fn execute<H: OwnerCommands + 'static>(
                 cancelled.clone(),
             )
             .await?;
-            se_host::remote::ssh::prepare_image(
+            let prepared = se_host::remote::ssh::prepare_image(
                 &destination,
                 &distribution.to_local()?,
                 &cancelled,
@@ -62,6 +63,7 @@ pub(crate) fn execute<H: OwnerCommands + 'static>(
                     alias,
                     distribution,
                     remote_home,
+                    prepared_image: Some(prepared),
                 },
                 cancelled.clone(),
             )

@@ -13,24 +13,14 @@ impl Control {
         deadline: &crate::client::lease::Deadline,
     ) -> Result<serde_json::Value> {
         self.security.owner(&owner)?;
-        let records = self.records.clone();
-        let (config, grant) = router
-            .execution
-            .blocking
-            .run_owned(deadline, move || {
-                let record = se_core::scope::require_present(
-                    records.read(&alias)?,
-                    "launch pairing permissions",
-                    "Connect the destination through remote add first.",
-                )?;
-                let config = record.binding.forward.ok_or_else(|| {
-                    SeError::invalid(
-                        "launch pairing permissions",
-                        "a saved native SSH connection",
-                    )
-                })?;
-                Ok((config, record.binding.paired.grant))
-            })
+        let (config, grant) = self
+            .saved_forward(
+                router,
+                alias,
+                "launch pairing permissions",
+                "Connect the destination through remote add first.",
+                deadline,
+            )
             .await?;
         ssh::launch_permissions(
             &config,

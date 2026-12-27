@@ -1,7 +1,7 @@
 //! Image staging is a native CLI stage, outside the short pairing IPC request.
 use super::staging;
 use super::transactions as image_commands;
-use super::{Image, describe};
+use super::{Image, PreparedImage, describe};
 use crate::channel::unavailable;
 use crate::ssh::command::{ssh, verification_error};
 use se_types::{Result, terminal};
@@ -29,31 +29,46 @@ pub struct ImageProgress {
     pub total_bytes: Option<u64>,
     pub elapsed_ms: u64,
 }
+impl ImageProgress {
+    const fn new(
+        stage: ImageStage,
+        bytes_streamed: Option<u64>,
+        total_bytes: Option<u64>,
+        elapsed_ms: u64,
+    ) -> Self {
+        Self {
+            stage,
+            bytes_streamed,
+            total_bytes,
+            elapsed_ms,
+        }
+    }
+}
 
 pub async fn prepare_image(
     destination: &str,
     distribution: &Path,
     cancelled: &AtomicBool,
     progress: &mut dyn FnMut(ImageProgress) -> Result<()>,
-) -> Result<()> {
-    progress(ImageProgress {
-        stage: ImageStage::Discovering,
-        bytes_streamed: Some(0),
-        total_bytes: None,
-        elapsed_ms: 0,
-    })?;
+) -> Result<PreparedImage> {
+    progress(ImageProgress::new(
+        ImageStage::Discovering,
+        Some(0),
+        None,
+        0,
+    ))?;
     let image = describe(destination, distribution).await?;
     if cancelled.load(Ordering::Acquire) {
         return Err(unavailable("remote image preparation was cancelled"));
     }
     if cached_image(destination, &image).await? {
-        progress(ImageProgress {
-            stage: ImageStage::Cached,
-            bytes_streamed: Some(0),
-            total_bytes: Some(image.expected),
-            elapsed_ms: 0,
-        })?;
-        return Ok(());
+        progress(ImageProgress::new(
+            ImageStage::Cached,
+            Some(0),
+            Some(image.expected),
+            0,
+        ))?;
+        return Ok(image.prepared());
     }
     let upload = format!(
         "{}.upload-{}",
@@ -67,12 +82,12 @@ pub async fn prepare_image(
             &upload,
             cancelled,
             &mut |elapsed| {
-                progress(ImageProgress {
-                    stage: ImageStage::Uploading,
-                    bytes_streamed: None,
-                    total_bytes: Some(image.expected),
-                    elapsed_ms: elapsed.as_millis().try_into().unwrap_or(u64::MAX),
-                })
+                progress(ImageProgress::new(
+                    ImageStage::Uploading,
+                    None,
+                    Some(image.expected),
+                    elapsed.as_millis().try_into().unwrap_or(u64::MAX),
+                ))
             },
         )
         .await?;
@@ -81,22 +96,22 @@ pub async fn prepare_image(
                 "remote image preparation was cancelled before publication",
             ));
         }
-        progress(ImageProgress {
-            stage: ImageStage::Verifying,
-            bytes_streamed: Some(image.expected),
-            total_bytes: Some(image.expected),
-            elapsed_ms: 0,
-        })?;
+        progress(ImageProgress::new(
+            ImageStage::Verifying,
+            Some(image.expected),
+            Some(image.expected),
+            0,
+        ))?;
         publish_image(destination, &image, &upload).await
     }
     .await;
     if let Err(error) = result {
         // A lost response or cancelled stream leaves no cleanup witness. Retry
         // removal of this invocation's nonce only; retain the original refusal.
-        let script = staging::remove(&upload, image.windows);
+        let script = staging::remove(&upload, image.windows());
         let _cleanup = ssh(
             destination,
-            if image.windows {
+            if image.windows() {
                 script
             } else {
                 staging::sh(&script)
@@ -105,13 +120,13 @@ pub async fn prepare_image(
         .await;
         return Err(error);
     }
-    progress(ImageProgress {
-        stage: ImageStage::Ready,
-        bytes_streamed: Some(image.expected),
-        total_bytes: Some(image.expected),
-        elapsed_ms: 0,
-    })?;
-    Ok(())
+    progress(ImageProgress::new(
+        ImageStage::Ready,
+        Some(image.expected),
+        Some(image.expected),
+        0,
+    ))?;
+    Ok(image.prepared())
 }
 
 fn cleanup_incomplete() -> se_types::SeError {
@@ -121,69 +136,40 @@ fn cleanup_incomplete() -> se_types::SeError {
 }
 
 async fn cached_image(destination: &str, image: &Image) -> Result<bool> {
-    // Windows retains its existing encoded commands. Nesting their encodings
-    // inside a batch can exceed the native command interpreter's length bound.
-    if image.windows {
-        let outcome = ssh(
-            destination,
-            staging::prepare(&image.directory(), true, false),
-        )
-        .await?;
-        let (prepared, detail) = (outcome.success, &outcome.stdout);
-        if !prepared {
-            return Err(cache_refusal(detail).unwrap_or_else(unsafe_cache));
-        }
-        return Ok(ssh(
-            destination,
-            staging::verify(&image.remote(), &image.digest, true, false),
-        )
-        .await?
-        .success);
-    }
-    let outcome = ssh(
-        destination,
+    let command = if image.windows() {
+        image_commands::cached_windows(&image.directory(), &image.remote(), &image.digest)
+    } else {
         image_commands::cached(
             &image.directory(),
             &image.remote(),
             &image.digest,
-            image.apple,
-        ),
-    )
-    .await?;
+            image.apple(),
+        )
+    };
+    let outcome = ssh(destination, command).await?;
     let (cached, detail) = (outcome.success, &outcome.stdout);
-    if !detail.starts_with(image_commands::CACHE_PREPARED) {
+    if !image_commands::starts_with_marker(detail, image_commands::CACHE_PREPARED) {
         return Err(cache_refusal(detail).unwrap_or_else(unsafe_cache));
     }
     Ok(cached)
 }
 
 async fn publish_image(destination: &str, image: &Image, upload: &str) -> Result<()> {
-    if image.windows {
-        verify_image(destination, image, upload).await?;
-        let outcome = ssh(destination, staging::publish(upload, &image.remote(), true)).await?;
-        if outcome.success {
-            check_image(destination, image, &image.remote()).await?;
-        } else {
-            let detail = String::from_utf8_lossy(&outcome.stdout);
-            if windows_publish_path(&detail, "incumbent").is_none() {
-                return Err(windows_publish_refusal(&detail, &image.remote()));
-            }
-            // Only a destination collision can be resolved by verifying the incumbent.
-            verify_image(destination, image, &image.remote()).await?;
-        }
-        return match ssh(destination, staging::remove(upload, true)).await {
-            Ok(outcome) if outcome.success => Ok(()),
-            _ => Err(cleanup_incomplete()),
-        };
-    }
-    let outcome = ssh(
-        destination,
-        image_commands::publish(upload, &image.remote(), &image.digest, image.apple),
-    )
-    .await?;
+    let command = if image.windows() {
+        image_commands::publish_windows(upload, &image.remote(), &image.digest)
+    } else {
+        image_commands::publish(upload, &image.remote(), &image.digest, image.apple())
+    };
+    let outcome = ssh(destination, command).await?;
     let (verified, detail) = (outcome.success, &outcome.stdout);
     if verified {
         return Ok(());
+    }
+    if image.windows() {
+        let text = String::from_utf8_lossy(detail);
+        if windows_publish_path(&text, "move-failed").is_some() {
+            return Err(windows_publish_refusal(&text, &image.remote()));
+        }
     }
     if image_commands::has_marker(detail, image_commands::CLEANUP_FAILED)
         && !image_commands::has_marker(detail, image_commands::VERIFY_FAILED)
@@ -210,44 +196,6 @@ fn windows_publish_refusal(detail: &str, expected: &str) -> se_types::SeError {
             next_step: "Check access, free disk space, and file locks at the destination, then retry pairing. Preserve any existing image.".into(),
         },
     ))
-}
-
-async fn verify_image(destination: &str, image: &Image, path: &str) -> Result<()> {
-    let script = staging::verify(path, &image.digest, image.windows, image.apple);
-    let outcome = ssh(
-        destination,
-        if image.windows {
-            script
-        } else {
-            staging::sh(&script)
-        },
-    )
-    .await?;
-    let (verified, detail) = (outcome.success, &outcome.stdout);
-    if verified {
-        Ok(())
-    } else {
-        Err(verification_error(detail))
-    }
-}
-
-async fn check_image(destination: &str, image: &Image, path: &str) -> Result<()> {
-    let script = staging::check(path, image.windows, image.apple);
-    let outcome = ssh(
-        destination,
-        if image.windows {
-            script
-        } else {
-            staging::sh(&script)
-        },
-    )
-    .await?;
-    let (checked, detail) = (outcome.success, &outcome.stdout);
-    if checked {
-        Ok(())
-    } else {
-        Err(verification_error(detail))
-    }
 }
 
 fn unsafe_cache() -> se_types::SeError {
@@ -290,61 +238,62 @@ pub(crate) fn cache_refusal(detail: &[u8]) -> Option<se_types::SeError> {
         return None;
     }
     let path = terminal::line(&path);
-    let (reason_text, next_step) = match (reason, extra.map(terminal::line)) {
+    let (reason_text, step) = match (reason, extra.map(terminal::line)) {
         ("create-failed", _) => (
             format!("could not create the runtime directory {path}"),
-            "check that the destination account can write the parent directory and that disk space is available, then retry with the original machine name".to_owned(),
+            "check that the destination account can write the parent directory and that disk space is available".to_owned(),
         ),
         ("harden-failed", _) => (
             format!("could not secure the permissions on the runtime directory {path}"),
-            format!("verify that the destination account can change the permissions on {path}, then retry with the original machine name"),
+            format!("verify that the destination account can change the permissions on {path}"),
         ),
         ("mode-confirm", _) => (
             format!("the runtime directory {path} was created without the required mode 700 and could not be corrected"),
-            format!("use chmod 700 to secure {path} on the destination, then retry with the original machine name"),
+            format!("use chmod 700 to secure {path} on the destination"),
         ),
         ("symlink", _) => (
             format!("the runtime path {path} is a symlink"),
-            format!("replace {path} with a real account-owned directory created by `mkdir -m 700`, then retry with the original machine name"),
+            format!("replace {path} with a real account-owned directory created by `mkdir -m 700`"),
         ),
         ("stat-failed", _) => (
             format!("the runtime path {path} could not be inspected"),
-            format!("verify that {path} exists as a directory readable by the destination account, then retry with the original machine name"),
+            format!("verify that {path} exists as a directory readable by the destination account"),
         ),
         ("foreign-owner", Some(owner)) => (
             format!("the runtime path {path} is owned by account {owner} instead of the destination account"),
-            format!("restore {path} to the destination account (chown on Unix, take ownership on Windows), or remove it if it is not in use, then retry with the original machine name"),
+            format!("restore {path} to the destination account (chown on Unix, take ownership on Windows), or remove it if it is not in use"),
         ),
         ("group-or-other-writable", Some(mode)) => (
             format!("the runtime path {path} has mode {mode}, which permits group or other writes"),
             if path == "." {
-                "remove group and other write permissions from the destination home directory, then retry with the original machine name".to_owned()
+                "remove group and other write permissions from the destination home directory".to_owned()
             } else {
-                format!("use chmod 700 to secure {path} on the destination, then retry with the original machine name")
+                format!("use chmod 700 to secure {path} on the destination")
             },
         ),
         ("group-or-other-accessible", Some(mode)) => (
             format!("the runtime path {path} has mode {mode}, which permits group or other access"),
-            format!("use chmod 700 to secure {path} on the destination, then retry with the original machine name"),
+            format!("use chmod 700 to secure {path} on the destination"),
         ),
         ("allow-acl", _) if path == "." => (
             "the destination home directory has an access control entry that grants write access".to_owned(),
-            "review the destination home directory's access control list and remove its write-granting entries, then retry with the original machine name".to_owned(),
+            "review the destination home directory's access control list and remove its write-granting entries".to_owned(),
         ),
         ("allow-acl", _) => (
             format!("the runtime path {path} has an access control entry that grants permissions"),
-            format!("review the access control list for {path} on the destination, remove its allow entries, then retry with the original machine name"),
+            format!("review the access control list for {path} on the destination, remove its allow entries"),
         ),
         ("unsafe-path", _) => (
             format!("the runtime path {path} is not a plain directory"),
-            format!("replace {path} with a real account-owned directory, then retry with the original machine name"),
+            format!("replace {path} with a real account-owned directory"),
         ),
         ("foreign-write-access", _) => (
             format!("the runtime path {path} grants write access to an account outside the destination account, root, and administrators"),
-            format!("remove the foreign write entries from {path}, then retry with the original machine name"),
+            format!("remove the foreign write entries from {path}"),
         ),
         _ => return None,
     };
+    let next_step = format!("{step}, then retry with the original machine name");
     Some(se_types::SeError::new(
         se_types::Detail::ListenerUnavailable(se_types::details::ListenerUnavailable {
             subject: "remote runtime cache".into(),
@@ -372,131 +321,122 @@ mod tests {
     }
 
     #[test]
-    fn cache_refusal_names_the_check_path_and_step() {
-        let refusal = cache_refusal(
+    fn cache_refusal_parses_unix_windows_crlf_unicode_and_controls() {
+        let r = cache_refusal(
             b"image-cache-refused:group-or-other-writable:/home/u/.stateengine-runtime:775\n",
         )
-        .expect("marker line must parse");
-        let detail = listener_detail(&refusal);
-        assert!(detail.reason.contains("/home/u/.stateengine-runtime"));
-        assert!(detail.reason.contains("775"));
-        assert!(detail.reason.contains("group or other writes"));
-        assert!(detail.next_step.contains("chmod 700"));
-    }
+        .expect("marker");
+        let d = listener_detail(&r);
+        assert!(
+            d.reason.contains("/home/u/.stateengine-runtime")
+                && d.reason.contains("775")
+                && d.reason.contains("group or other writes")
+                && d.next_step.contains("chmod 700")
+        );
 
-    #[test]
-    fn cache_refusal_names_the_foreign_owner() {
-        let refusal = cache_refusal(
+        let r = cache_refusal(
             b"image-cache-refused:foreign-owner:/home/u/.stateengine-runtime/abc:1003\n",
         )
-        .expect("marker line must parse");
-        let detail = listener_detail(&refusal);
-        assert!(detail.reason.contains("1003"));
-        assert!(detail.reason.contains("/home/u/.stateengine-runtime/abc"));
-        assert!(detail.next_step.contains("chown"));
-        assert!(detail.next_step.contains("take ownership"));
-    }
-
-    #[test]
-    fn cache_refusal_keeps_the_full_windows_path_with_owner() {
-        let refusal = cache_refusal(
-            b"image-cache-refused:foreign-owner:C:\\Users\\sample\\.stateengine-runtime:S-1-5-21-1234-5678-9012-1001\r\n",
-        )
-        .expect("windows marker line must parse");
-        let detail = listener_detail(&refusal);
+        .expect("marker");
+        let d = listener_detail(&r);
         assert!(
-            detail
-                .reason
-                .contains("C:\\Users\\sample\\.stateengine-runtime")
+            d.reason.contains("1003")
+                && d.reason.contains("/home/u/.stateengine-runtime/abc")
+                && d.next_step.contains("chown")
+                && d.next_step.contains("take ownership")
         );
-        assert!(detail.reason.contains("S-1-5-21-1234-5678-9012-1001"));
-        assert!(detail.next_step.contains("take ownership"));
-    }
 
-    #[test]
-    fn cache_refusal_accepts_crlf_line_endings() {
-        let refusal = cache_refusal(
+        let r = cache_refusal(b"image-cache-refused:foreign-owner:C:\\Users\\sample\\.stateengine-runtime:S-1-5-21-1234-5678-9012-1001\r\n").expect("win");
+        let d = listener_detail(&r);
+        assert!(
+            d.reason.contains("C:\\Users\\sample\\.stateengine-runtime")
+                && d.reason.contains("S-1-5-21-1234-5678-9012-1001")
+                && d.next_step.contains("take ownership")
+        );
+
+        let r = cache_refusal(
             b"image-cache-refused:group-or-other-writable:.stateengine-runtime:775\r\n",
         )
-        .expect("crlf marker line must parse");
-        let detail = listener_detail(&refusal);
-        assert!(detail.reason.contains(".stateengine-runtime"));
-        assert!(detail.reason.contains("775"));
-    }
+        .expect("crlf");
+        let d = listener_detail(&r);
+        assert!(d.reason.contains(".stateengine-runtime") && d.reason.contains("775"));
 
-    #[test]
-    fn windows_refusals_preserve_unicode_paths_and_distinguish_publication_failures() {
         let path = r"C:\Users\sample 雪\.stateengine-runtime";
-        let marker = format!("image-cache-refused:harden-failed:{path}\r\n");
-        let refusal = cache_refusal(marker.as_bytes()).expect("Windows hardening refusal");
-        assert!(listener_detail(&refusal).reason.contains(path));
-        assert!(listener_detail(&refusal).next_step.contains(path));
+        let r = cache_refusal(format!("image-cache-refused:harden-failed:{path}\r\n").as_bytes())
+            .expect("unicode");
+        assert!(
+            listener_detail(&r).reason.contains(path)
+                && listener_detail(&r).next_step.contains(path)
+        );
 
         let marker = format!("image-publish-refused:move-failed:{path}\r\n");
         assert!(windows_publish_path(&marker, "incumbent").is_none());
-        let refusal = windows_publish_refusal(&marker, "fallback");
-        assert!(listener_detail(&refusal).reason.contains(path));
-        assert!(listener_detail(&refusal).next_step.contains("file locks"));
+        let pub_refusal = windows_publish_refusal(&marker, "fallback");
+        assert!(
+            listener_detail(&pub_refusal).reason.contains(path)
+                && listener_detail(&pub_refusal)
+                    .next_step
+                    .contains("file locks")
+        );
+        assert_eq!(
+            windows_publish_path(
+                &format!("image-publish-refused:incumbent:{path}\r\n"),
+                "incumbent"
+            ),
+            Some(path)
+        );
 
-        let marker = format!("image-publish-refused:incumbent:{path}\r\n");
-        assert_eq!(windows_publish_path(&marker, "incumbent"), Some(path));
-    }
-
-    #[test]
-    fn ssh_image_diagnostics_escape_controls_in_path_and_owner() {
         let controls = "\x1b]0;title\x07\x1b[31m\u{009b}\u{009d}\u{202e}\u{2069}\u{061c}";
-        let marker =
-            format!("image-cache-refused:foreign-owner:/fixture/{controls}:account{controls}");
-        let error = cache_refusal(marker.as_bytes()).expect("fixture refusal");
-        let published = windows_publish_refusal(
+        let err = cache_refusal(
+            format!("image-cache-refused:foreign-owner:/fixture/{controls}:account{controls}")
+                .as_bytes(),
+        )
+        .expect("ctrl");
+        let pub_err = windows_publish_refusal(
             &format!("image-publish-refused:move-failed:/fixture/{controls}"),
             "fallback",
         );
-        for error in [&error, &published] {
-            let detail = listener_detail(error);
-            assert!(detail.reason.contains("/fixture/"));
-            assert!(detail.reason.contains(r"\u{202e}"));
-            for control in [
+        for e in [&err, &pub_err] {
+            let d = listener_detail(e);
+            assert!(d.reason.contains("/fixture/") && d.reason.contains(r"\u{202e}"));
+            for c in [
                 '\x1b', '\x07', '\u{009b}', '\u{009d}', '\u{202e}', '\u{2069}', '\u{061c}',
             ] {
-                assert!(!detail.reason.contains(control), "{detail:?}");
-                assert!(!detail.next_step.contains(control), "{detail:?}");
+                assert!(!d.reason.contains(c) && !d.next_step.contains(c), "{d:?}");
             }
         }
-    }
-
-    #[test]
-    fn cache_refusal_stays_general_for_unmarked_output() {
-        assert!(cache_refusal(b"").is_none());
-        assert!(cache_refusal(b"some other failure\n").is_none());
-        assert!(cache_refusal(b"image-cache-refused:\n").is_none());
-        assert!(cache_refusal(b"image-cache-refused:unknown-reason:/home/u/.x\n").is_none());
+        for bad in [
+            &b""[..],
+            b"some other failure\n",
+            b"image-cache-refused:\n",
+            b"image-cache-refused:unknown-reason:/home/u/.x\n",
+        ] {
+            assert!(cache_refusal(bad).is_none());
+        }
     }
 
     #[test]
     fn prepare_scripts_create_explicitly_and_name_refusals() {
         let unix = staging::prepare(".stateengine-runtime/abc", false, false);
-        assert!(unix.contains("mkdir -m 700"));
-        assert!(!unix.contains("umask 077 && mkdir"));
-        // The mode confirm compares the stat string, never an octal
-        // literal in test(): 0700 parses as decimal 700 in sh and bash,
-        // which would chmod an already-correct directory.
-        assert!(unix.contains("test \"$cm\" != 700"));
-        assert!(!unix.contains("-ne 0700"));
-        assert!(unix.contains("image-cache-refused:create-failed:"));
-        assert!(unix.contains("image-cache-refused:group-or-other-writable:"));
+        assert!(unix.contains("mkdir -m 700") && !unix.contains("umask 077 && mkdir"));
+        assert!(unix.contains("test \"$cm\" != 700") && !unix.contains("-ne 0700"));
+        assert!(
+            unix.contains("image-cache-refused:create-failed:")
+                && unix.contains("image-cache-refused:group-or-other-writable:")
+        );
         let apple = staging::prepare(".stateengine-runtime/abc", false, true);
-        assert!(apple.contains("mkdir -m 700"));
-        assert!(apple.contains("stat -f"));
-        assert!(apple.contains("test \"$cm\" != 700"));
+        assert!(
+            apple.contains("mkdir -m 700")
+                && apple.contains("stat -f")
+                && apple.contains("test \"$cm\" != 700")
+        );
         let windows = staging::prepare_windows(".stateengine-runtime/abc");
-        assert!(windows.contains("image-cache-refused:"));
-        // Unbraced $name before a colon is a drive-qualified reference in
-        // PowerShell; the emitted script must stay in the braced form.
-        assert!(windows.contains("${reason}:${p}"));
-        assert!(!windows.contains("$reason:"));
-        assert!(windows.contains("Refuse 'foreign-owner' $p $o"));
-        assert!(!windows.contains("throw '"));
+        assert!(
+            windows.contains("image-cache-refused:")
+                && windows.contains("${reason}:${p}")
+                && !windows.contains("$reason:")
+        );
+        assert!(windows.contains("Refuse 'foreign-owner' $p $o") && !windows.contains("throw '"));
     }
 
     #[cfg(unix)]
@@ -519,8 +459,6 @@ mod tests {
         let root = std::env::temp_dir().join(format!("se-381-prepare-{}", std::process::id()));
         let home = root.join("home");
         std::fs::create_dir_all(&home).expect("test home");
-        // The script checks the home directory itself; 755 passes the mode
-        // gate regardless of this process's ambient umask.
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).expect("home mode");
         let script = staging::prepare(
             ".stateengine-runtime/deadbeef",
@@ -532,12 +470,14 @@ mod tests {
             .arg(format!("cd {} && umask 002 && {}", home.display(), script))
             .output()
             .expect("run prepare script");
-        let result = (output.status.success(), output);
-        assert!(result.0, "prepare failed: {:?}", result.1);
+        assert!(output.status.success(), "prepare failed: {output:?}");
         for dir in [".stateengine-runtime", ".stateengine-runtime/deadbeef"] {
-            let meta = std::fs::metadata(home.join(dir)).expect("created dir");
             assert_eq!(
-                meta.permissions().mode() & 0o777,
+                std::fs::metadata(home.join(dir))
+                    .expect("created dir")
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o700,
                 "{dir} must be 700"
             );
@@ -553,7 +493,6 @@ mod tests {
         let home = root.join("home");
         std::fs::create_dir_all(home.join(".stateengine-runtime")).expect("precreate");
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).expect("home mode");
-        // Mode 775: what an ambient umask 002 leaves behind.
         std::fs::set_permissions(
             home.join(".stateengine-runtime"),
             std::fs::Permissions::from_mode(0o775),
@@ -562,41 +501,36 @@ mod tests {
         let output = run_prepare(&home);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let _ = std::fs::remove_dir_all(&root);
-        assert!(!output.status.success(), "prepare must refuse");
         assert!(
-            stdout.contains("image-cache-refused:group-or-other-writable:.stateengine-runtime:775"),
+            !output.status.success()
+                && stdout.contains(
+                    "image-cache-refused:group-or-other-writable:.stateengine-runtime:775"
+                ),
             "stdout: {stdout}"
         );
     }
 
     #[test]
     fn staged_upload_and_windows_staging_get_explicit_modes() {
-        // publish still fixes the staged file before the atomic link.
         let publish = staging::publish("u.upload", ".stateengine-runtime/abc", false);
-        assert!(publish.contains("chmod 700 u.upload"));
-        // Publication must act on the exact destination path. A bare `ln` links
-        // INSIDE an incumbent directory and succeeds; `ln -T` is GNU-only, so a
-        // per-platform split leaves a check-then-link race. `link(1)` calls link(2)
-        // on the exact path on both platforms and refuses any incumbent atomically.
         assert!(
-            publish.contains("link u.upload .stateengine-runtime/abc"),
-            "publish must call link(1) on the exact destination"
+            publish.contains("chmod 700 u.upload")
+                && publish.contains("link u.upload .stateengine-runtime/abc")
         );
-        assert!(!publish.contains("ln "), "no ln variant may remain");
         assert!(
-            !publish.contains("test -e"),
-            "a precheck would reintroduce a race"
+            !publish.contains("ln ")
+                && !publish.contains("test -e")
+                && publish.contains("image-publish-refused:link-failed")
         );
-        assert!(publish.contains("image-publish-refused:link-failed"));
-        // Windows: the staged file and product-created directories carry an
-        // explicit trusted-principal ACL instead of an inherited one.
         let windows = staging::prepare_windows(".stateengine-runtime/abc");
-        assert!(windows.contains("SetAccessRuleProtection"));
-        assert!(windows.contains("ContainerInherit,ObjectInherit"));
-        assert!(
-            windows.contains("FileSystemAccessRule([Security.Principal.SecurityIdentifier]$sid")
-        );
-        assert!(windows.contains("Refuse 'harden-failed'"));
+        for needle in [
+            "SetAccessRuleProtection",
+            "ContainerInherit,ObjectInherit",
+            "FileSystemAccessRule([Security.Principal.SecurityIdentifier]$sid",
+            "Refuse 'harden-failed'",
+        ] {
+            assert!(windows.contains(needle));
+        }
         assert!(!windows.contains("$reason:"));
     }
 
@@ -604,31 +538,20 @@ mod tests {
     fn publish_bundle_hashes_the_upload_once_and_keeps_the_incumbent_proof()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-
         let command =
             image_commands::publish("u.upload", ".stateengine-runtime/abc", "deadbeef", false);
         let encoded = command
             .rsplit_once(" sh '")
-            .and_then(|(_, word)| word.strip_suffix('\''))
+            .and_then(|(_, w)| w.strip_suffix('\''))
             .ok_or("encoded publication script missing")?;
         let bundle = String::from_utf8(STANDARD.decode(encoded)?)?;
-        // The upload is hash-verified once; a winning link takes the identity
-        // check; only a losing publisher re-hashes the incumbent.
-        assert_eq!(
-            bundle.matches("sha256sum").count(),
-            2,
-            "bundle must hash the upload and the incumbent only:\n{bundle}"
-        );
-        // link(1) acts on the exact destination and refuses any incumbent
-        // atomically; the refusal names the destination before exiting.
+        assert_eq!(bundle.matches("sha256sum").count(), 2, "bundle:\n{bundle}");
+        assert!(bundle.contains("if (chmod 700 u.upload && link u.upload .stateengine-runtime/abc || { printf \"image-publish-refused:link-failed:%s\\n\" .stateengine-runtime/abc; exit 1; }); then"));
         assert!(
-            bundle.contains("if (chmod 700 u.upload && link u.upload .stateengine-runtime/abc || { printf \"image-publish-refused:link-failed:%s\\n\" .stateengine-runtime/abc; exit 1; }); then"),
-            "publish must link the exact destination:
-{bundle}"
+            bundle.contains("else\n(test ! -L .stateengine-runtime/abc")
+                && bundle.contains("image-verification-failed")
+                && bundle.contains("image-cleanup-failed")
         );
-        assert!(bundle.contains("else\n(test ! -L .stateengine-runtime/abc"));
-        assert!(bundle.contains("image-verification-failed"));
-        assert!(bundle.contains("image-cleanup-failed"));
         Ok(())
     }
 }

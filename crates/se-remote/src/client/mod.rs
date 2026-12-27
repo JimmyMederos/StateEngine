@@ -172,116 +172,60 @@ impl Client {
             },
         )))
     }
+    async fn once_checked<T>(
+        &self,
+        call: RemoteCallContext,
+        request: RemoteRequest,
+        on_mismatch: impl FnOnce() -> SeError,
+        parse: fn(Reply) -> Option<T>,
+    ) -> Result<T> {
+        let invocation = self.invocation(&call, request)?;
+        let reply = self
+            .connection()
+            .await?
+            .once(Arc::new(call), invocation)
+            .await?;
+        parse(reply).ok_or_else(on_mismatch)
+    }
+}
+macro_rules! mutation_rpc {
+    ($fn:ident: $req:ty => $res:ty, $rv:ident/$pv:ident, $op:literal) => {
+        fn $fn(&self, call: RemoteCallContext, req: $req) -> RemoteFuture<'_, $res> {
+            let key = req.idempotency_key.to_string();
+            Box::pin(self.once_checked(
+                call,
+                RemoteRequest::$rv(req),
+                move || unknown_mutation($op, key),
+                |r| match r {
+                    Reply::$pv(v) if v.schema == <$res>::SCHEMA => Some(*v),
+                    _ => None,
+                },
+            ))
+        }
+    };
+}
+macro_rules! query_rpc {
+    ($fn:ident: $req:ty => $res:ty, $rv:ident/$pv:ident, $msg:literal) => {
+        fn $fn(&self, call: RemoteCallContext, req: $req) -> RemoteFuture<'_, $res> {
+            Box::pin(self.once_checked(
+                call,
+                RemoteRequest::$rv(req),
+                || unavailable($msg),
+                |r| match r {
+                    Reply::$pv(v) if v.schema == <$res>::SCHEMA => Some(*v),
+                    _ => None,
+                },
+            ))
+        }
+    };
 }
 impl RemoteClient for Client {
-    fn reply(
-        &self,
-        call: RemoteCallContext,
-        request: RemoteSendReply,
-    ) -> RemoteFuture<'_, RemoteSendResult> {
-        Box::pin(async move {
-            let key = request.idempotency_key.to_string();
-            let invocation = self.invocation(&call, RemoteRequest::Reply(request))?;
-            match self
-                .connection()
-                .await?
-                .once(Arc::new(call), invocation)
-                .await?
-            {
-                Reply::Send(value) if value.schema == RemoteSendResult::SCHEMA => Ok(*value),
-                _ => Err(unknown_send(key)),
-            }
-        })
-    }
-    fn resolve_contact(
-        &self,
-        call: RemoteCallContext,
-        request: RemoteResolveContact,
-    ) -> RemoteFuture<'_, RemoteContactResult> {
-        Box::pin(async move {
-            let invocation = self.invocation(&call, RemoteRequest::ResolveContact(request))?;
-            match self
-                .connection()
-                .await?
-                .once(Arc::new(call), invocation)
-                .await?
-            {
-                Reply::Contact(value) if value.schema == RemoteContactResult::SCHEMA => Ok(*value),
-                _ => Err(unavailable(
-                    "remote contact recovery is incompatible; update both installations through pairing",
-                )),
-            }
-        })
-    }
-    fn replies(
-        &self,
-        call: RemoteCallContext,
-        request: RemoteReplies,
-    ) -> RemoteFuture<'_, RemoteRepliesResult> {
-        Box::pin(async move {
-            let invocation = self.invocation(&call, RemoteRequest::Replies(request))?;
-            let connection = self.connection().await?;
-            match connection.once(Arc::new(call), invocation).await? {
-                Reply::Replies(value) if value.schema == RemoteRepliesResult::SCHEMA => Ok(*value),
-                _ => Err(unavailable(
-                    "remote return-mail response has an incompatible schema; update both installations through pairing",
-                )),
-            }
-        })
-    }
-
-    fn launch(
-        &self,
-        call: RemoteCallContext,
-        request: RemoteLaunch,
-    ) -> RemoteFuture<'_, RemoteLaunchResult> {
-        Box::pin(async move {
-            let key = request.idempotency_key.to_string();
-            let invocation = self.invocation(&call, RemoteRequest::Launch(request))?;
-            let connection = self.connection().await?;
-            match connection.once(Arc::new(call), invocation).await {
-                Ok(Reply::Launch(value)) if value.schema == RemoteLaunchResult::SCHEMA => {
-                    Ok(*value)
-                }
-                Ok(_) => Err(unknown_mutation("remote.launch", key)),
-                Err(error) => Err(error),
-            }
-        })
-    }
-    fn stop(
-        &self,
-        call: RemoteCallContext,
-        request: RemoteStop,
-    ) -> RemoteFuture<'_, RemoteStopResult> {
-        Box::pin(async move {
-            let key = request.idempotency_key.to_string();
-            let invocation = self.invocation(&call, RemoteRequest::Stop(request))?;
-            let connection = self.connection().await?;
-            match connection.once(Arc::new(call), invocation).await {
-                Ok(Reply::Stop(value)) if value.schema == RemoteStopResult::SCHEMA => Ok(*value),
-                Ok(_) => Err(unknown_mutation("remote.stop", key)),
-                Err(error) => Err(error),
-            }
-        })
-    }
-    fn delegate(
-        &self,
-        call: RemoteCallContext,
-        request: RemoteDelegate,
-    ) -> RemoteFuture<'_, RemoteDelegateResult> {
-        Box::pin(async move {
-            let key = request.idempotency_key.to_string();
-            let invocation = self.invocation(&call, RemoteRequest::Delegate(request))?;
-            let connection = self.connection().await?;
-            match connection.once(Arc::new(call), invocation).await {
-                Ok(Reply::Delegate(value)) if value.schema == RemoteDelegateResult::SCHEMA => {
-                    Ok(*value)
-                }
-                Ok(_) => Err(unknown_mutation("remote.delegate", key)),
-                Err(error) => Err(error),
-            }
-        })
-    }
+    mutation_rpc!(reply: RemoteSendReply => RemoteSendResult, Reply/Send, "remote.send");
+    query_rpc!(resolve_contact: RemoteResolveContact => RemoteContactResult, ResolveContact/Contact, "remote contact recovery is incompatible; update both installations through pairing");
+    query_rpc!(replies: RemoteReplies => RemoteRepliesResult, Replies/Replies, "remote return-mail response has an incompatible schema; update both installations through pairing");
+    mutation_rpc!(launch: RemoteLaunch => RemoteLaunchResult, Launch/Launch, "remote.launch");
+    mutation_rpc!(stop: RemoteStop => RemoteStopResult, Stop/Stop, "remote.stop");
+    mutation_rpc!(delegate: RemoteDelegate => RemoteDelegateResult, Delegate/Delegate, "remote.delegate");
     fn capabilities(&self) -> RemoteFuture<'_, RemoteCapabilities> {
         Box::pin(async move { Ok(self.connection().await?.peer()) })
     }
@@ -317,21 +261,7 @@ impl RemoteClient for Client {
             Ok(())
         })
     }
-    fn list(
-        &self,
-        call: RemoteCallContext,
-        request: RemoteList,
-    ) -> RemoteFuture<'_, RemoteListResult> {
-        Box::pin(async move {
-            let invocation = self.invocation(&call, RemoteRequest::List(request))?;
-            let connection = self.connection().await?;
-            let result = connection.once(Arc::new(call), invocation).await?;
-            match result {
-                Reply::List(value) if value.schema == RemoteListResult::SCHEMA => Ok(*value),
-                _ => Err(unavailable("remote list response type/schema mismatch")),
-            }
-        })
-    }
+    query_rpc!(list: RemoteList => RemoteListResult, List/List, "remote list response type/schema mismatch");
     fn atlas(
         &self,
         call: RemoteCallContext,
@@ -358,27 +288,7 @@ impl RemoteClient for Client {
             Ok(Box::new(stream) as Box<dyn RemoteWatchStream>)
         })
     }
-    fn send(
-        &self,
-        call: RemoteCallContext,
-        request: RemoteSend,
-    ) -> RemoteFuture<'_, RemoteSendResult> {
-        Box::pin(async move {
-            let key = request.idempotency_key.to_string();
-            let invocation = self.invocation(&call, RemoteRequest::Send(request))?;
-            let connection = self.connection().await?;
-            // Once enqueue succeeds, a missing response is UNKNOWN, never failed or accepted.
-            let result = connection.once(Arc::new(call), invocation).await;
-            match result {
-                Ok(Reply::Send(value)) if value.schema == RemoteSendResult::SCHEMA => Ok(*value),
-                Ok(_) => Err(unknown_send(key)),
-                Err(error) => Err(error),
-            }
-        })
-    }
-}
-fn unknown_send(key: String) -> SeError {
-    unknown_mutation("remote.send", key)
+    mutation_rpc!(send: RemoteSend => RemoteSendResult, Send/Send, "remote.send");
 }
 fn unknown_mutation(operation: &'static str, key: String) -> SeError {
     SeError::from(
