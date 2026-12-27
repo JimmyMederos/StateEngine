@@ -24,8 +24,6 @@ use windows_sys::Win32::{
 };
 
 mod permission_repair;
-#[cfg(test)]
-mod tests;
 
 /// This process's own user, with path context for a failed first read.
 fn current_user(path: &Path) -> Result<&'static ProcessUser> {

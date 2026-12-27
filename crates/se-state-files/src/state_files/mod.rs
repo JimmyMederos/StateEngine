@@ -65,7 +65,7 @@ impl StateFileError {
         })
     }
     /// The file's checks failed only because it had lost its last name: another
-    /// process removed it after it was opened here.
+    /// process removed it, or was removing it, while it was opened here.
     pub fn is_unlinked(&self) -> bool {
         self.source
             .as_ref()
