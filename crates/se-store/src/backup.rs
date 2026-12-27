@@ -13,6 +13,8 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+mod newest;
+pub(crate) use newest::newest_existing;
 const INDEX: &str = "backup-index.json";
 const PENDING: &str = ".se-stage-backup-pending";
 /// Generation files kept outside the index, for inspection, before a new
@@ -688,27 +690,6 @@ fn listed_generations(
         return Err(backup_err("backup index has an unsupported form"));
     }
     Ok((Some(index.store), index.generations))
-}
-/// The newest backup of `store` whose file still exists. Digests are not checked.
-pub(crate) fn newest_existing(
-    home: &Path,
-    store: &StoreId,
-) -> StoreResult<Option<std::path::PathBuf>> {
-    let unreadable = |e: se_proc::StateFileError| fail(StoreErrorCode::Unreadable, e.to_string());
-    let root = home.join("backups");
-    let files = se_proc::NativeStateFiles::open(home).map_err(unreadable)?;
-    let (owner, mut entries) = listed_generations(&files, &root)?;
-    if owner.is_some_and(|owner| owner != *store) || entries.iter().any(|e| e.store != *store) {
-        return Err(backup_err("the backup index belongs to another store"));
-    }
-    entries.sort_by_key(|e| std::cmp::Reverse((e.incarnation, e.through)));
-    for entry in &entries {
-        let path = entry.generation(&root)?.path;
-        if files.inspect_metadata(&path).map_err(unreadable)?.is_some() {
-            return Ok(Some(path));
-        }
-    }
-    Ok(None)
 }
 /// Every indexed automatic generation, each checked against its recorded size
 /// and digest; one that fails is reported unreadable, never dropped. It reads

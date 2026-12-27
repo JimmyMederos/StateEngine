@@ -204,14 +204,16 @@ fn dispatch_with_cold_recovery(
             ControlFlow::Break(output) => return Ok(output),
             ControlFlow::Continue(opened) => opened,
         };
-        match dispatch_opened(
+        let inspection = super::inspection::Inspection::begin(cx, &opened);
+        let dispatched = dispatch_opened(
             cx,
             op,
             opened,
             observation_deadline,
             recover_cold,
             diagnostic,
-        )? {
+        );
+        match inspection.end(cx, dispatched)? {
             ControlFlow::Break(output) => return Ok(output),
             ControlFlow::Continue(retry_op) => {
                 op = retry_op;
@@ -307,24 +309,19 @@ fn dispatch_opened(
     };
     if matches!(op, AnyOp::ProjectStatus(_)) {
         let held = stopped_lock.is_some();
-        let recorded = snapshot.info().schema_version;
         let result = super::status_dispatch::dispatch(ctx, &op, snapshot, owner, held);
         // A read-only inspection already chose an open that suits the sidecars.
         let sidecars_clean = !held || cx.read_only() || SqliteFactory::sidecars_absent(&cx.home);
         // Release the immutable reader and exclusive stopped-home lock as soon
         // as SQLite reads finish so deferred Git observation never holds
         // `runtime.lock`.
-        let retired = reader.retire().map_err(|e| store_error(&e));
-        drop(stopped_lock);
+        drop((reader, stopped_lock));
         if !sidecars_clean {
             return Ok(ControlFlow::Continue(op));
         }
         let mut output = result?;
         if held {
             super::status::complete_deferred_git(cx, &files, &mut output, None);
-        }
-        if cx.read_only() {
-            super::inspection::describe(cx, &mut output, recorded, retired);
         }
         return Ok(ControlFlow::Break(output));
     }

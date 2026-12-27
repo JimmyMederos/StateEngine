@@ -5,7 +5,7 @@
 //! `immutable=1`, which never looks at them, and only while [`IdleHome`] keeps
 //! every host and direct writer out and no log holds newer changes. In every
 //! other case it opens a [`PrivateCopy`] made with plain read-only handles.
-use super::copy::PrivateCopy;
+use super::copy::{PrivateCopy, ended};
 use super::*;
 use std::{fs::File, path::Path};
 
@@ -59,8 +59,8 @@ impl ReadMode {
     }
 }
 
-/// The length of one sidecar file, zero when it is positively absent.
-fn sidecar_bytes(home: &Path, name: &str) -> StoreResult<u64> {
+/// The length of one file in the home, zero when it is positively absent.
+pub(super) fn sidecar_bytes(home: &Path, name: &str) -> StoreResult<u64> {
     let path = home.join(name);
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => Ok(metadata.len()),
@@ -205,13 +205,60 @@ pub(super) fn needs_migration(home: &Path, info: &StoreInfo) -> Option<Box<Store
     Some(error)
 }
 
+/// The refusal owed to a store whose schema this build cannot read.
+fn unreadable_schema(schema: StoreSchema) -> Option<Box<StoreError>> {
+    let StoreSchema { recorded } = schema;
+    let refusal = |code| {
+        let supported = StoreSchema::SUPPORTED;
+        fail(
+            code,
+            format!("schema {recorded}; supported schema is {supported}"),
+        )
+    };
+    match schema.fit() {
+        SchemaFit::Current | SchemaFit::MigrationRequired => None,
+        SchemaFit::Newer => {
+            let mut error = refusal(StoreErrorCode::TooNew);
+            error.detail = StoreDetail::Version {
+                application_id: connection::APP,
+                found: recorded,
+                minimum: StoreSchema::OLDEST,
+                maximum: StoreSchema::SUPPORTED,
+            };
+            Some(error)
+        }
+        SchemaFit::Unsupported => Some(refusal(StoreErrorCode::VersionUnsupported)),
+    }
+}
+
 impl SqliteReader {
     /// End an untouched read; an error names a private copy that could not be
     /// removed. While a clone remains, its last holder removes the copy.
     pub fn retire(self) -> StoreResult<()> {
         match self.mode {
-            ReadMode::Copied(copy) => Arc::into_inner(copy).map_or(Ok(()), PrivateCopy::remove),
+            ReadMode::Copied(copy) => retire_copy(Some(copy)),
             ReadMode::Ordinary | ReadMode::Stopped | ReadMode::Idle { .. } => Ok(()),
+        }
+    }
+    /// A clone that keeps this reader's private copy until it is retired, if it
+    /// reads one: whoever holds it learns how the copy went on every outcome.
+    pub fn private_copy(&self) -> Option<Self> {
+        match &self.mode {
+            ReadMode::Copied(_) => Some(self.clone()),
+            ReadMode::Ordinary | ReadMode::Stopped | ReadMode::Idle { .. } => None,
+        }
+    }
+}
+
+fn retire_copy(copy: Option<Arc<PrivateCopy>>) -> StoreResult<()> {
+    copy.and_then(Arc::into_inner)
+        .map_or(Ok(()), PrivateCopy::remove)
+}
+
+impl ReadPhase {
+    pub fn schema(&self) -> StoreSchema {
+        StoreSchema {
+            recorded: self.info.schema_version,
         }
     }
 }
@@ -227,69 +274,76 @@ impl SqliteFactory {
         existing::try_map_present(Self::existing_reader(o, Default::default())?, |found| {
             let home = &o.state_directory;
             refuse_unfinished_change(home)?;
-            let (directory, mode) = match &idle {
+            let (directory, mode, copy) = match &idle {
                 Some(idle)
                     if found.path.to_str().is_some()
                         && sidecar_bytes(home, "state.db-wal")? == 0 =>
                 {
-                    (
-                        home.clone(),
-                        ReadMode::Idle {
-                            _held: idle.clone(),
-                        },
-                    )
+                    let mode = ReadMode::Idle {
+                        _held: idle.clone(),
+                    };
+                    (home.clone(), mode, None)
                 }
                 Some(_) | None => {
-                    let copy = PrivateCopy::take(home)?;
-                    let directory = copy.directory().to_owned();
-                    (directory, ReadMode::Copied(Arc::new(copy)))
+                    let copy = Arc::new(PrivateCopy::take(home)?);
+                    let mode = ReadMode::Copied(copy.clone());
+                    (copy.directory().to_owned(), mode, Some(copy))
                 }
             };
             let options = StoreOptions {
                 state_directory: directory,
                 busy_timeout: o.busy_timeout,
             };
-            Self::existing_finish_mode(&options, Default::default(), false, mode, |reader, db| {
-                let recorded = connection::recorded_schema(&db).map_err(|error| {
-                    context(error, reader.store_path(), StoreIoStage::HeaderReadback)
-                })?;
-                let schema = StoreSchema { recorded };
-                let reader = match schema.fit() {
-                    SchemaFit::Newer | SchemaFit::Unsupported => {
-                        db.close().map_err(|(_, error)| sql(error))?;
-                        reader.retire()?;
-                        None
-                    }
-                    SchemaFit::Current | SchemaFit::MigrationRequired => {
-                        let slot = reader.slots.acquire()?;
-                        Some((reader.read_phase_on(slot, db)?, reader))
-                    }
-                };
-                Ok(UntouchedStore {
-                    schema,
-                    idle,
-                    reader,
-                })
-            })
+            let opened =
+                Self::existing_finish_mode(&options, Default::default(), false, mode, |r, db| {
+                    Self::finish_untouched(r, db, idle)
+                });
+            match opened {
+                Ok(Read::Present { value }) if value.reader.is_some() => {
+                    Ok(Read::Present { value })
+                }
+                // Nothing reads the copy any more.
+                opened => ended(opened, retire_copy(copy)),
+            }
         })
     }
 
-    /// Refuse a store a host of this build would have to upgrade, touching no
-    /// file in its home. The host calls it with its own exclusive lock, before
+    fn finish_untouched(
+        reader: SqliteReader,
+        db: Connection,
+        idle: Option<IdleHome>,
+    ) -> StoreResult<UntouchedStore> {
+        let recorded = connection::recorded_schema(&db)
+            .map_err(|error| context(error, reader.store_path(), StoreIoStage::HeaderReadback))?;
+        let schema = StoreSchema { recorded };
+        let reader = match schema.fit() {
+            SchemaFit::Newer | SchemaFit::Unsupported => {
+                db.close().map_err(|(_, error)| sql(error))?;
+                None
+            }
+            SchemaFit::Current | SchemaFit::MigrationRequired => {
+                let slot = reader.slots.acquire()?;
+                Some((reader.read_phase_on(slot, db)?, reader))
+            }
+        };
+        Ok(UntouchedStore {
+            schema,
+            idle,
+            reader,
+        })
+    }
+
+    /// Refuse a store a host of this build would have to upgrade, or could not
+    /// serve at all, touching no file in its home. The host calls it with its own exclusive lock, before
     /// any connection that could create a sidecar file.
     pub fn require_no_migration(o: &StoreOptions, idle: IdleHome) -> StoreResult<()> {
         let Read::Present { value: store } = Self::open_untouched(o, Some(idle))? else {
             // The ordinary open that follows reports what is wrong instead.
             return Ok(());
         };
-        let refusal = store.needs_migration(&o.state_directory);
-        match (refusal, store.retire()) {
-            (None, retired) => retired,
-            (Some(error), Ok(())) => Err(error),
-            (Some(mut error), Err(left)) => {
-                error.cause.push_str(&format!("; {}", left.cause));
-                Err(error)
-            }
-        }
+        let refusal = store
+            .needs_migration(&o.state_directory)
+            .or_else(|| unreadable_schema(store.schema));
+        ended(refusal.map_or(Ok(()), Err), store.retire())
     }
 }

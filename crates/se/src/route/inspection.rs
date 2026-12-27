@@ -7,13 +7,13 @@ use super::{
 use crate::bootstrap::Bootstrap;
 use se_core::{
     ops::{
-        AnyOutput, NextStep, PendingFact, RuntimeUp, SchemaCompatibility, SetupState, StatusOutput,
-        receipt, status,
+        AnyOp, AnyOutput, NextStep, PendingFact, RuntimeUp, SchemaCompatibility, SetupState,
+        StatusOutput, receipt, status,
     },
     store_error::store_error,
 };
-use se_store::{SchemaFit, StoreSchema};
-use se_types::{Code, Detail, ErrorCommitted, Read, Remedy, Result, SeError, details};
+use se_store::{SchemaFit, SqliteReader, StoreSchema};
+use se_types::{Code, Detail, ErrorCommitted, Read, Remedy, RenderCx, Result, SeError, details};
 use std::{
     ops::ControlFlow,
     path::Path,
@@ -62,9 +62,55 @@ pub(super) fn open_status(cx: &Bootstrap) -> Result<ControlFlow<AnyOutput, Opene
     Ok(ControlFlow::Continue((files, reader, phase, store.idle)))
 }
 
+/// What a read-only status still owes when its read ends, however it ends.
+pub(super) struct Inspection(Option<(StoreSchema, Option<SqliteReader>)>);
+
+impl Inspection {
+    /// Nothing is owed by a command that is not `--read-only`.
+    pub(super) fn begin(cx: &Bootstrap, (_, reader, phase, _): &OpenedStore) -> Self {
+        Self(
+            cx.read_only()
+                .then(|| (phase.schema(), reader.private_copy())),
+        )
+    }
+
+    /// Remove the private copy, and say so if it would not go.
+    pub(super) fn end(
+        self,
+        cx: &Bootstrap,
+        read: Result<ControlFlow<AnyOutput, AnyOp>>,
+    ) -> Result<ControlFlow<AnyOutput, AnyOp>> {
+        let Some((schema, copy)) = self.0 else {
+            return read;
+        };
+        let retired = copy
+            .map_or(Ok(()), SqliteReader::retire)
+            .map_err(|error| store_error(&error));
+        match (read, retired) {
+            (Ok(ControlFlow::Break(mut output)), retired) => {
+                describe(cx, &mut output, schema, retired);
+                Ok(ControlFlow::Break(output))
+            }
+            (Ok(ControlFlow::Continue(op)), retired) => retired.map(|()| ControlFlow::Continue(op)),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(left)) => Err(leaving(error, left)),
+        }
+    }
+}
+
+/// `error`, also telling its reader about the private copy that stays behind.
+fn leaving(mut error: SeError, left: SeError) -> SeError {
+    let cx = RenderCx::default();
+    if let (Ok(mut remedy), Ok(also)) = (error.body.remedy(&cx), left.body.remedy(&cx)) {
+        remedy.text = format!("{}. {}", remedy.text.trim_end_matches('.'), also.text);
+        error.body = error.body.with_remedy(remedy);
+    }
+    error.with_cause(left)
+}
+
 /// Add what only a read-only inspection reports to an ordinary status.
 /// `retired` is how the read ended: a private copy it left behind is named.
-pub(super) fn describe(cx: &Bootstrap, output: &mut AnyOutput, recorded: u32, retired: Result<()>) {
+fn describe(cx: &Bootstrap, output: &mut AnyOutput, schema: StoreSchema, retired: Result<()>) {
     let AnyOutput::ProjectStatus(status) = output else {
         return;
     };
@@ -75,7 +121,7 @@ pub(super) fn describe(cx: &Bootstrap, output: &mut AnyOutput, recorded: u32, re
             detail: error.body.message(),
         });
     }
-    report_schema(cx, &mut status.value, Some(StoreSchema { recorded }));
+    report_schema(cx, &mut status.value, Some(schema));
     // A status of every project never asks the host, with or without the flag.
     if status.value.runtime.state == "running" && !cx.selections.status_all {
         status.value.pending.push(PendingFact {
@@ -172,9 +218,12 @@ pub(crate) fn check_start(input: &RuntimeUp, home: &Path) -> Result<()> {
         .map(|error| store_error(&error))
         .or_else(|| unsupported_schema(store.schema, home));
     let retired = store.retire().map_err(|error| store_error(&error));
-    match refusal {
-        Some(refusal) => Err(refusal.with_committed(ErrorCommitted::No)),
-        None => retired,
+    match (refusal, retired) {
+        (None, retired) => retired,
+        (Some(refusal), Ok(())) => Err(refusal.with_committed(ErrorCommitted::No)),
+        (Some(refusal), Err(left)) => {
+            Err(leaving(refusal, left).with_committed(ErrorCommitted::No))
+        }
     }
 }
 

@@ -296,16 +296,13 @@ fn channel_schema_upgrade_preserves_schema_five_mail_and_original_backup() -> Ch
     Ok(())
 }
 
-/// The refusal itself, under a real host's lease, whoever asked for the start:
-/// no backup, no upgrade and no other change to the home.
-#[test]
-fn a_host_that_may_not_migrate_refuses_before_any_backup_or_write() -> Check {
+/// Start a real host that may not migrate; the refusal must leave no backup, no
+/// upgrade and no other change in the home, SQLite's own files included.
+fn refused_start(f: &Fixture) -> Result<se_types::SeError, Box<dyn std::error::Error>> {
     let initialized = initialize_host_process()?;
-    let f = Fixture::new()?;
-    schema_four(&f)?;
     let home = &f.options.state_directory;
     let before = home_snapshot::snapshot(home)?;
-    let mut options = start(&f)?;
+    let mut options = start(f)?;
     options.migration = MigrationPolicy::Refuse;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -315,14 +312,52 @@ fn a_host_that_may_not_migrate_refuses_before_any_backup_or_write() -> Check {
         HostedRuntime::prepare(initialized, options, rt.handle().clone(), &bound()?)
             .await
             .err()
-            .ok_or("the host prepared a store it may not upgrade")
+            .ok_or("the host prepared a store it may not open")
             .map_err(Box::<dyn std::error::Error>::from)
     })?;
+    assert_eq!(home_snapshot::snapshot(home)?, before);
+    Ok(refused)
+}
+
+#[test]
+fn a_host_that_may_not_migrate_refuses_before_any_backup_or_write() -> Check {
+    let f = Fixture::new()?;
+    schema_four(&f)?;
+    let refused = refused_start(&f)?;
     let se_types::Detail::NeedsMigration(detail) = refused.body.detail() else {
         return Err(format!("wrong refusal: {refused}").into());
     };
     assert_eq!(detail.schema_version, 4);
-    assert_eq!(home_snapshot::snapshot(home)?, before);
+    Ok(())
+}
+
+fn record_schema(f: &Fixture, version: u32) -> Check {
+    seed(f)?;
+    let db = rusqlite::Connection::open(f.options.state_directory.join("state.db"))?;
+    db.pragma_update(None, "user_version", version)?;
+    db.close().map_err(|(_, error)| error)?;
+    Ok(())
+}
+
+#[test]
+fn a_host_that_may_not_migrate_refuses_a_newer_store_untouched() -> Check {
+    let f = Fixture::new()?;
+    record_schema(&f, StoreSchema::SUPPORTED + 1)?;
+    let refused = refused_start(&f)?;
+    let se_types::Detail::StoreTooNew(detail) = refused.body.detail() else {
+        return Err(format!("wrong refusal: {refused}").into());
+    };
+    assert_eq!(detail.store_version, u64::from(StoreSchema::SUPPORTED) + 1);
+    assert_eq!(detail.supported, u64::from(StoreSchema::SUPPORTED));
+    Ok(())
+}
+
+#[test]
+fn a_host_that_may_not_migrate_refuses_an_unsupported_store_untouched() -> Check {
+    let f = Fixture::new()?;
+    record_schema(&f, 0)?;
+    let refused = refused_start(&f)?;
+    assert!(refused.to_string().contains("schema 0"), "{refused}");
     Ok(())
 }
 

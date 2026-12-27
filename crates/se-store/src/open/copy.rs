@@ -3,8 +3,9 @@ use super::*;
 use se_proc::{NativeFileIdentity, NativeStateFiles};
 use std::{
     fs::{self, File},
-    io::{Read as _, Seek as _},
+    io::{Read as _, Seek as _, Write as _},
     path::Path,
+    time::{Instant, SystemTime},
 };
 
 #[cfg(test)]
@@ -14,10 +15,78 @@ const DATABASE: &str = "state.db";
 const LOG: &str = "state.db-wal";
 /// A log no longer than its own header holds no change.
 const LOG_HEADER: usize = 32;
-const COMPARED: u64 = 64 * 1024;
+const CHUNK: usize = 256 * 1024;
+/// The largest database and log together that are copied for one read.
+const LARGEST: u64 = 1024 * 1024 * 1024;
+/// How long one copy may take, beside the time its size allows it.
+const COPY_WAIT: Duration = Duration::from_secs(5);
+/// How often a file that failed its checks is looked at again.
+const LOOKS: usize = 3;
+/// File systems stamp a write with a clock that ticks at least this often.
+const CLOCK_TICK: Duration = Duration::from_millis(20);
 
-/// A folder outside the home, readable by this user only. The last holder
-/// removes it; [`Self::remove`] also reports a folder that would not go.
+/// What one copy may still use: a store that is too large, or that grows while
+/// it is read, must not fill the temporary folder or hold its reader forever.
+struct Allowance {
+    limit: u64,
+    left: u64,
+    until: Instant,
+}
+
+impl Allowance {
+    fn new(limit: u64, wait: Duration) -> Self {
+        Self {
+            limit,
+            left: limit,
+            until: Instant::now() + wait,
+        }
+    }
+
+    /// Refuse before the first byte what cannot fit. SQLite may move the log
+    /// into the copied database, so a copy needs up to twice its size.
+    fn measure(home: &Path, copy: &Path) -> StoreResult<Self> {
+        let store = untouched::sidecar_bytes(home, DATABASE)?
+            .saturating_add(untouched::sidecar_bytes(home, LOG)?);
+        let free = NativeStateFiles::open(copy)
+            .and_then(|files| files.available_bytes())
+            .map_err(unreadable)?;
+        let limit = LARGEST.min(free / 2);
+        if store > limit {
+            return Err(Self::exceeded(limit));
+        }
+        let wait = COPY_WAIT + crate::backup_allowance::bytes_allowance(store);
+        Ok(Self::new(limit, wait))
+    }
+
+    fn spend(&mut self, bytes: usize) -> StoreResult<()> {
+        if Instant::now() >= self.until {
+            return Err(refused(
+                "copying this store for reading took too long".into(),
+            ));
+        }
+        self.left = u64::try_from(bytes)
+            .ok()
+            .and_then(|bytes| self.left.checked_sub(bytes))
+            .ok_or_else(|| Self::exceeded(self.limit))?;
+        Ok(())
+    }
+
+    fn exceeded(limit: u64) -> Box<StoreError> {
+        refused(format!(
+            "this store is too large to copy for reading: at most {limit} bytes fit the {LARGEST}-byte ceiling and half the free space of the temporary folder"
+        ))
+    }
+}
+
+/// A copy that was not made. A home nothing else uses needs none.
+fn refused(cause: String) -> Box<StoreError> {
+    let mut error = fail(StoreErrorCode::ReadBudgetTooSmall, cause);
+    error.remedy.text = "Stop the host with `se down` for this --home, which lets the store be read in place, or point TMPDIR (Unix) or TEMP (Windows) at a folder with more space; then retry.".into();
+    error
+}
+
+/// A folder outside the home, readable by this user only. [`Self::remove`]
+/// deletes it and reports a folder that would not go.
 #[derive(Debug)]
 pub(crate) struct PrivateCopy {
     directory: PathBuf,
@@ -29,8 +98,12 @@ impl PrivateCopy {
     /// under the copy: take another.
     pub(super) fn take(home: &Path) -> StoreResult<Self> {
         let copy = Self::create(home)?;
-        copy.fill(home)?;
-        Ok(copy)
+        let filled = Allowance::measure(home, &copy.directory)
+            .and_then(|mut allowance| copy.fill(home, &mut allowance));
+        match filled {
+            Ok(()) => Ok(copy),
+            Err(error) => ended(Err(error), copy.remove()),
+        }
     }
 
     pub(super) fn directory(&self) -> &Path {
@@ -42,12 +115,13 @@ impl PrivateCopy {
         &self.source
     }
 
-    pub(super) fn remove(self) -> StoreResult<()> {
-        fs::remove_dir_all(&self.directory).map_err(|error| {
-            let mut error = io(error, &self.directory, StoreIoStage::Stage);
+    pub(super) fn remove(mut self) -> StoreResult<()> {
+        let directory = std::mem::take(&mut self.directory);
+        fs::remove_dir_all(&directory).map_err(|error| {
+            let mut error = io(error, &directory, StoreIoStage::Stage);
             error.remedy.text = format!(
                 "Delete {}: it is a private copy of the store that this command no longer needs. The state home was not changed.",
-                self.directory.display()
+                directory.display()
             );
             error
         })
@@ -75,7 +149,7 @@ impl PrivateCopy {
         })
     }
 
-    fn fill(&self, home: &Path) -> StoreResult<()> {
+    fn fill(&self, home: &Path, allowance: &mut Allowance) -> StoreResult<()> {
         let files = NativeStateFiles::open(home).map_err(unreadable)?;
         let path = home.join(DATABASE);
         let named = || {
@@ -84,17 +158,23 @@ impl PrivateCopy {
         let identity = named()?;
         let generation = log_generation(&files, home)?;
         let mut database = open_source(&files, home, DATABASE)?;
-        self.write(DATABASE, &mut database)?;
         let settled = if generation.is_some() {
+            self.write(DATABASE, &mut database, allowance)?;
             // Pages a checkpoint replaced during the copy above came from this
             // same log, which is copied after them, so replaying it completes
             // them. Only a restarted log could have lost some, and it differs.
-            self.write(LOG, &mut open_source(&files, home, LOG)?)?;
+            self.write(LOG, &mut open_source(&files, home, LOG)?, allowance)?;
             true
         } else {
             // Without a log no checkpoint is under way, so the file is complete
-            // now. The copy is that file only if nothing changed around it.
-            log_generation(&files, home)?.is_none() && self.matches(DATABASE, &mut database)?
+            // now. The copy is that file only if nothing wrote to it since. A
+            // second reading alone cannot tell: writes that go back and forth
+            // between two states can show both readings the same mixture.
+            let stamp = Stamp::settled(&database).map_err(|e| io(e, &path, StoreIoStage::Open))?;
+            self.write(DATABASE, &mut database, allowance)?;
+            log_generation(&files, home)?.is_none()
+                && self.matches(DATABASE, &mut database, allowance)?
+                && Stamp::of(&database).map_err(|e| io(e, &path, StoreIoStage::Open))? == stamp
         };
         if !settled || log_generation(&files, home)? != generation || named()? != identity {
             return Err(moving(home));
@@ -102,8 +182,9 @@ impl PrivateCopy {
         Ok(())
     }
 
-    fn write(&self, name: &str, source: &mut File) -> StoreResult<()> {
+    fn write(&self, name: &str, source: &mut File, allowance: &mut Allowance) -> StoreResult<()> {
         let path = self.directory.join(name);
+        let failed = |error| io(error, &path, StoreIoStage::Stage);
         let mut options = File::options();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -111,41 +192,106 @@ impl PrivateCopy {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        options
-            .open(&path)
-            .and_then(|mut target| std::io::copy(source, &mut target))
-            .map(|_| ())
-            .map_err(|error| io(error, &path, StoreIoStage::Stage))
+        let mut target = options.open(&path).map_err(failed)?;
+        let mut chunk = Vec::with_capacity(CHUNK);
+        while next_chunk(source, &mut chunk).map_err(failed)? {
+            allowance.spend(chunk.len())?;
+            target.write_all(&chunk).map_err(failed)?;
+        }
+        Ok(())
     }
 
-    fn matches(&self, name: &str, source: &mut File) -> StoreResult<bool> {
+    fn matches(
+        &self,
+        name: &str,
+        source: &mut File,
+        allowance: &mut Allowance,
+    ) -> StoreResult<bool> {
         let path = self.directory.join(name);
-        let mut compare = || -> std::io::Result<bool> {
-            source.rewind()?;
-            let mut copied = File::open(&path)?;
-            let (mut left, mut right) = (Vec::new(), Vec::new());
-            loop {
-                left.clear();
-                right.clear();
-                source.by_ref().take(COMPARED).read_to_end(&mut left)?;
-                copied.by_ref().take(COMPARED).read_to_end(&mut right)?;
-                if left != right {
-                    return Ok(false);
-                }
-                if left.is_empty() {
-                    return Ok(true);
-                }
+        let failed = |error| io(error, &path, StoreIoStage::Stage);
+        source.rewind().map_err(failed)?;
+        let copied = File::open(&path).map_err(failed)?;
+        let (mut left, mut right) = (Vec::with_capacity(CHUNK), Vec::with_capacity(CHUNK));
+        loop {
+            allowance.spend(0)?;
+            let more = next_chunk(source, &mut left).map_err(failed)?;
+            next_chunk(&copied, &mut right).map_err(failed)?;
+            if left != right {
+                return Ok(false);
             }
-        };
-        compare().map_err(|error| io(error, &path, StoreIoStage::Stage))
+            if !more {
+                return Ok(true);
+            }
+        }
     }
 }
 
+/// Replace `chunk` with the next bytes of `source`; false at its end.
+fn next_chunk(source: &File, chunk: &mut Vec<u8>) -> std::io::Result<bool> {
+    chunk.clear();
+    source.take(CHUNK as u64).read_to_end(chunk)?;
+    Ok(!chunk.is_empty())
+}
+
+/// The size and last write of a file: any write after a settled stamp changes it.
+#[derive(Debug, Eq, PartialEq)]
+struct Stamp {
+    bytes: u64,
+    written: SystemTime,
+}
+
+impl Stamp {
+    fn of(file: &File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            bytes: metadata.len(),
+            written: metadata.modified()?,
+        })
+    }
+
+    /// Outlast the tick of a write that just happened, or another in the same
+    /// tick would leave the same time.
+    fn settled(file: &File) -> std::io::Result<Self> {
+        let stamp = Self::of(file)?;
+        // A time in the future is no recent write: the next one would change it.
+        if let Ok(age) = stamp.written.elapsed() {
+            std::thread::sleep(CLOCK_TICK.saturating_sub(age));
+        }
+        Ok(stamp)
+    }
+}
+
+/// The outcome of a read and of removing the copy it used, losing neither.
+pub(super) fn ended<T>(read: StoreResult<T>, removed: StoreResult<()>) -> StoreResult<T> {
+    let Err(mut left) = removed else {
+        return read;
+    };
+    let Err(mut error) = read else {
+        return Err(left);
+    };
+    if error.code == StoreErrorCode::Busy {
+        // Busy is retried and then forgotten; a folder left behind may not be.
+        left.cause.push_str(&format!("; {}", error.cause));
+        return Err(left);
+    }
+    error.cause.push_str(&format!("; {}", left.cause));
+    error.remedy.text = format!("{} {}", error.remedy.text, left.remedy.text);
+    Err(error)
+}
+
 impl Drop for PrivateCopy {
+    /// A backstop for a panic: every return goes through [`Self::remove`],
+    /// which reports and leaves nothing to do here.
     fn drop(&mut self) {
-        // Reached with the folder still there only while another error is being
-        // returned; a completed read goes through `remove`, which reports.
-        let _ = fs::remove_dir_all(&self.directory);
+        if self.directory.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(error) = fs::remove_dir_all(&self.directory) {
+            eprintln!(
+                "warning: a private copy of the store remains at {}: {error}",
+                self.directory.display()
+            );
+        }
     }
 }
 
@@ -175,7 +321,7 @@ fn temporary_place(home: &Path) -> StoreResult<PathBuf> {
 /// restarts the log, so an equal header is the same, only longer, log.
 fn log_generation(files: &NativeStateFiles, home: &Path) -> StoreResult<Option<[u8; LOG_HEADER]>> {
     let path = home.join(LOG);
-    let Some(log) = files.readback(&path).map_err(unreadable)? else {
+    let Some(log) = open_present(files, home, LOG)? else {
         return Ok(None);
     };
     let mut start = Vec::with_capacity(LOG_HEADER + 1);
@@ -189,10 +335,35 @@ fn log_generation(files: &NativeStateFiles, home: &Path) -> StoreResult<Option<[
 }
 
 fn open_source(files: &NativeStateFiles, home: &Path, name: &str) -> StoreResult<File> {
-    files
-        .readback(&home.join(name))
-        .map_err(unreadable)?
-        .ok_or_else(|| moving(home))
+    open_present(files, home, name)?.ok_or_else(|| moving(home))
+}
+
+/// Open one of the home's own files, or nothing when it is absent.
+fn open_present(files: &NativeStateFiles, home: &Path, name: &str) -> StoreResult<Option<File>> {
+    let path = home.join(name);
+    steady(home, &path, || files.readback(&path))
+}
+
+/// SQLite removes and creates its log at any moment, so the checks of a file's
+/// ownership can meet one that has just lost its name. Such a file is gone or
+/// passes when looked at again; one that is really unsafe fails every time.
+fn steady<T>(
+    home: &Path,
+    path: &Path,
+    read: impl Fn() -> std::result::Result<Option<T>, se_proc::StateFileError>,
+) -> StoreResult<Option<T>> {
+    let error = match read() {
+        Ok(found) => return Ok(found),
+        Err(error) => error,
+    };
+    for _ in 0..LOOKS {
+        let gone = fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if gone || read().is_ok() {
+            return Err(moving(home));
+        }
+    }
+    Err(unreadable(error))
 }
 
 fn unreadable(error: se_proc::StateFileError) -> Box<StoreError> {

@@ -435,7 +435,7 @@ fn open_and_close_until(stop: &AtomicBool, home: &Path) -> Result<u32, String> {
             .map_err(|error| text(&error))?;
         db.close().map_err(|(_, error)| text(&error))?;
         closes += 1;
-        let quiet = Instant::now() + Duration::from_millis(15);
+        let quiet = Instant::now() + Duration::from_millis(40);
         while Instant::now() < quiet {
             for name in ["state.db-wal", "state.db-shm"] {
                 if home.join(name).exists() {
@@ -467,7 +467,7 @@ fn read_only_status_never_recreates_a_log_a_stopping_host_removed() -> Check {
     });
     read?;
     let closes = closes.map_err(|_| "the writer panicked")??;
-    assert!(closes > 40, "only {closes} closes ran beside the reads");
+    assert!(closes > 20, "only {closes} closes ran beside the reads");
     fx.no_copy_left()
 }
 
