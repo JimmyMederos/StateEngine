@@ -142,7 +142,10 @@ pub fn actor(db: &Connection, bytes: &[u8], scope: &[u8]) -> StoreResult<Actor> 
             )?));
         }
     }
-    if let Some(chief) = chief(db, bytes, scope)? {
+    let schema = crate::sql::connection::info(db)?.schema_version;
+    if schema >= 20
+        && let Some(chief) = chief(db, bytes, scope)?
+    {
         return Ok(Actor::Chief(Box::new(chief)));
     }
     let owner: bool = db
@@ -157,7 +160,7 @@ pub fn actor(db: &Connection, bytes: &[u8], scope: &[u8]) -> StoreResult<Actor> 
                 .map_err(invalid)?,
         ));
     }
-    if crate::sql::connection::info(db)?.schema_version >= 7 {
+    if schema >= 7 {
         let remote: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM remote_grants WHERE principal_id=?)",
@@ -165,7 +168,7 @@ pub fn actor(db: &Connection, bytes: &[u8], scope: &[u8]) -> StoreResult<Actor> 
                 |r| r.get(0),
             )
             .map_err(sql)?;
-        let returned = if crate::sql::connection::info(db)?.schema_version >= 12 {
+        let returned = if schema >= 12 {
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM remote_mail_contacts WHERE principal_id=?)",
                 [bytes],
@@ -194,9 +197,6 @@ pub fn actor(db: &Connection, bytes: &[u8], scope: &[u8]) -> StoreResult<Actor> 
 /// Staff writing in a project other than its coordination home. A later
 /// designation never changes who wrote an earlier event.
 fn chief(db: &Connection, bytes: &[u8], scope: &[u8]) -> StoreResult<Option<crate::sql::ChiefRef>> {
-    if crate::sql::connection::info(db)?.schema_version < 20 {
-        return Ok(None);
-    }
     let home: Option<Vec<u8>> = db
         .prepare_cached("SELECT home_id FROM coordination_chiefs WHERE chief_id=?")
         .map_err(sql)?

@@ -42,18 +42,20 @@ fn refusal(from: &Actor, to: &str, count: u64, cause: String) -> Box<StoreError>
 /// newest rows. Floor fan-out toward the recipient is delivery of the
 /// sender's floor broadcast, not a direct message, so it never counts
 /// against the pair.
-pub(super) fn direct(
-    c: &Connection,
-    header: &EventHeader,
-    project: &[u8],
-    scope: &[u8],
-    sender: &Actor,
-    recipient: &Actor,
-) -> StoreResult<()> {
+pub(super) fn direct(x: Ctx<'_>, recipient: &Actor) -> StoreResult<()> {
+    let (header, sender) = (x.header, &x.header.actor);
     if exempt(header, recipient) {
         return Ok(());
     }
-    let count = pair_count(c, project, scope, sender, recipient, header.occurred_at_us)?;
+    let count = pair_count(
+        x.c,
+        x.info,
+        x.project()?,
+        x.s,
+        sender,
+        recipient,
+        header.occurred_at_us,
+    )?;
     if count >= LIMIT {
         let (from, to) = (sender.wire(), recipient.wire());
         let cause = format!(
@@ -79,7 +81,15 @@ pub(crate) fn returned(
 ) -> StoreResult<()> {
     let s = scope_key(c, scope, false)?;
     let project = project_id(c, scope, false)?;
-    let count = pair_count(c, &project, &s, peer, recipient, now_us)?;
+    let count = pair_count(
+        c,
+        &crate::connection::info(c)?,
+        &project,
+        &s,
+        peer,
+        recipient,
+        now_us,
+    )?;
     if count.saturating_add(page) > LIMIT {
         let (from, to) = (peer.wire(), recipient.wire());
         let cause = format!(
@@ -93,6 +103,7 @@ pub(crate) fn returned(
 /// The pair's direct rows recorded inside the window ending at `now_us`.
 fn pair_count(
     c: &Connection,
+    info: &StoreInfo,
     project: &[u8],
     scope: &[u8],
     sender: &Actor,
@@ -105,7 +116,7 @@ fn pair_count(
     // Homes older than schema 15 lack the stamp column, so their count joins
     // the event stamp; it stays exact by time, not by sequence, until a host
     // open migrates the home.
-    let count: i64 = if crate::connection::info(c)?.schema_version >= 15 {
+    let count: i64 = if info.schema_version >= 15 {
         c.query_row(
             "SELECT COUNT(*) FROM messages
              WHERE project_id = ? AND sender_id = ? AND recipient_id = ?
