@@ -305,7 +305,7 @@ async fn execute_claim_wait(
 /// bounded by host shutdown, explicit revocation/retirement, and lease expiry.
 /// Returns the close reason for the connection's single `release_connection` pass.
 pub(crate) async fn hold_approved_bridge(
-    connection: HostedConnection,
+    connection: &HostedConnection,
     mut witness: ApprovedBridgeWitness,
     shutdown: &mut watch::Receiver<Option<Deadline>>,
 ) -> Result<&'static str> {

@@ -249,11 +249,24 @@ impl NativeUnixStream {
     /// Consume a dedicated witness after its final reply. The host closes
     /// the channel on retirement. No further protocol traffic is permitted.
     pub fn wait_for_close(mut self, timeout: std::time::Duration) -> io::Result<usize> {
+        self.bound.deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(io::ErrorKind::InvalidInput)?;
         self.stream.set_nonblocking(false)?;
-        self.stream.set_read_timeout(Some(timeout))?;
         loop {
+            self.stream
+                .set_read_timeout(Some(self.bound.remaining()?))?;
             match self.stream.read(&mut [0]) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
                 result => return result,
             }
         }

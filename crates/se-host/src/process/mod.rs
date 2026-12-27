@@ -209,13 +209,18 @@ impl LaunchCoordinator {
     ) -> Result<(Arc<Self>, Reconciliation)> {
         host_runtime.bind_loopback()?;
         let coordinator = Self::open(host_runtime, requested, deadline).await?;
-        crate::external::reconcile::retire_prior_seats(
+        let mut seat_failures = Vec::new();
+        if let Err(failure) = crate::external::reconcile::retire_prior_seats(
             &coordinator.store,
             &coordinator.capability_admission.external,
             &coordinator.human,
             deadline,
+            &mut seat_failures,
         )
-        .await?;
+        .await
+        {
+            seat_failures.push(format!("External seat inventory: {}", failure.body));
+        }
         coordinator.watch_external_seats()?;
         host_runtime.install_prepared_request_proofs(coordinator.prepared_request_proofs())?;
         host_runtime.install_custody(
@@ -225,6 +230,7 @@ impl LaunchCoordinator {
         let inventory = host_runtime.take_retained_custody();
         let service_failures = coordinator.grapt().recover_grapt_services(deadline).await?;
         let mut report = coordinator.reconcile(inventory, deadline).await?;
+        report.unproved.extend(seat_failures);
         report.unproved.extend(service_failures);
         if let Err(failure) = coordinator.adopt_recorded_codex_server(deadline).await {
             report

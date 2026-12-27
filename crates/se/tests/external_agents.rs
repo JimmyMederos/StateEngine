@@ -95,3 +95,18 @@ fn a_crash_preserves_approval_policy_and_owner_revocation() -> Check {
 fn an_expired_lease_records_its_own_ending() -> Check {
     run_case("expiry")
 }
+
+#[test]
+fn a_mid_restart_call_preserves_reclaim_and_revocation_guidance() -> Check {
+    run_case("restart-call")
+}
+
+#[test]
+fn a_second_restart_during_reclaim_keeps_the_last_approved_generation() -> Check {
+    run_case("double-restart")
+}
+
+#[test]
+fn timer_expiry_ends_the_reclaim_watcher_promptly() -> Check {
+    run_case("timer")
+}

@@ -270,26 +270,32 @@ async fn connection(
     };
     let ext_claim = connection.grant.external_claim.clone();
     let ext_active = Arc::clone(&connection.grant.external_active);
-    let mut ext_close_reason = se_core::external_seat::BRIDGE_ENDED;
-    let outcome = connection_loop(&router, connection, &mut ext_close_reason, &mut shutdown).await;
-    if shutdown.borrow().is_some() && ext_close_reason == se_core::external_seat::BRIDGE_ENDED {
-        ext_close_reason = crate::external::HOST_SHUTDOWN_REASON;
-    }
+    let mut witness = None;
+    let outcome = connection_loop(&router, connection, &mut witness, &mut shutdown).await;
+    let reason = match &witness {
+        Some((reason, _)) => *reason,
+        None if shutdown.borrow().is_some() => crate::external::HOST_SHUTDOWN_REASON,
+        None => se_core::external_seat::BRIDGE_ENDED,
+    };
     crate::external::dispatch::release_connection(
         &router,
         ext_claim,
         &ext_active,
-        ext_close_reason,
+        reason,
         shutdown,
     )
     .await;
+    // Publish the durable ending before the bridge can observe EOF.
+    drop(witness);
     outcome
 }
+
+type BridgeWitness = Option<(&'static str, Box<HostedConnection>)>;
 
 async fn connection_loop(
     router: &HostedRouter,
     mut connection: HostedConnection,
-    ext_close_reason: &mut &'static str,
+    held: &mut BridgeWitness,
     shutdown: &mut watch::Receiver<Option<Deadline>>,
 ) -> Result<ConnectionEnd> {
     loop {
@@ -302,15 +308,8 @@ async fn connection_loop(
             return Ok(ConnectionEnd::Closed);
         };
         if let Some(call) = exchange.take_external() {
-            let Some(returned) = serve_external_exchange(
-                router,
-                exchange,
-                call,
-                &deadline,
-                ext_close_reason,
-                shutdown,
-            )
-            .await?
+            let Some(returned) =
+                serve_external_exchange(router, exchange, call, &deadline, held, shutdown).await?
             else {
                 return Ok(ConnectionEnd::Closed);
             };
@@ -428,7 +427,7 @@ async fn serve_external_exchange(
     exchange: AdmittedExchange,
     call: super::admission::external::ExternalCall,
     deadline: &Deadline,
-    ext_close_reason: &mut &'static str,
+    held: &mut BridgeWitness,
     shutdown: &mut watch::Receiver<Option<Deadline>>,
 ) -> Result<Option<HostedConnection>> {
     let active_binding = Arc::clone(&exchange.connection.grant.external_active);
@@ -487,9 +486,10 @@ async fn serve_external_exchange(
         }) => {
             let _work = router.execution.mail_waits.client_work()?;
             let connection = exchange.reply_external(Ok(output), &reply_deadline).await?;
-            *ext_close_reason =
-                crate::external::dispatch::hold_approved_bridge(connection, witness, shutdown)
+            let reason =
+                crate::external::dispatch::hold_approved_bridge(&connection, witness, shutdown)
                     .await?;
+            *held = Some((reason, Box::new(connection)));
             Ok(None)
         }
         Ok(crate::external::dispatch::DispatchOutput {

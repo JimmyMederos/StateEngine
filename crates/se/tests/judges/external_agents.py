@@ -9,6 +9,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import signal
 import subprocess
 from pathlib import Path
 import threading
@@ -434,33 +435,135 @@ def run_reclaim(f):
     until(lambda: view().get("revocation_reason") == "bridge_ended", "abrupt bridge close")
 
 
-def run_expiry(f):
+def watch_ends(seat):
+    # The approved bridge has one blocking witness alongside its stdio thread.
+    # A reconnect loop would leave that witness thread alive for minutes.
+    tasks = Path(f"/proc/{seat.process.pid}/task")
+    until(lambda: len(list(tasks.iterdir())) == 1, "the closed witness to retire", seconds=5)
+    assert seat.process.poll() is None
+
+
+def run_restart_call(f):
+    desk = added(f, "Desk", "--external")["agent"]["id"]
+    seat = Seat(f, "Desk")
+    try:
+        crash_host(f)
+        # A call during rediscovery may fail or reach the replacement host.
+        # It must not make this Owner bridge permanently wait for approval.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            request = pool.submit(seat.request, "tools/call",
+                                  {"name": "stateengine_whoami", "arguments": {}})
+            time.sleep(0.2)
+            f.ok("up")
+            reply = request.result(timeout=30)
+            assert "error" in reply or "result" in reply, reply
+        until(lambda: row(f, desk)["external_seat"]["state"] == "active",
+              "recovery after a mid-restart call", seconds=20)
+        current = seat.whoami()
+        assert current and current != seat.session
+        revoke_seat(f)
+        watch_ends(seat)
+        denied = seat.tool("stateengine_whoami", project=f.project, agent_id=desk)
+        assert denied["isError"], denied
+        [claim] = f.ok("external", "list")["pending_claims"]
+        assert claim["agent_id"] == desk
+        assert "external approve " + claim["claim_id"] in json.dumps(denied), denied
+        assert row(f, desk)["external_seat"]["revocation_reason"] == "taken_back"
+        f.ok("external", "approve", claim["claim_id"])
+        assert seat.whoami() not in (None, current)
+    finally:
+        seat.close()
+
+
+def run_double_restart(f):
+    desk = added(f, "Desk", "--external")["agent"]["id"]
+    library = f.root / "claim-wait.so"
+    marker = f.root / "pause-approval"
+    waiting = f.root / "approving"
+    subprocess.run(["cc", "-shared", "-fPIC", str(Path(__file__).with_name("claim_wait.c")),
+                    "-o", str(library)], check=True, timeout=30)
+    # Only this bridge pauses. Its real Owner approval still goes through IPC.
+    f.env.update(LD_PRELOAD=str(library), CLAIM_PAUSE=str(marker), CLAIM_WAITING=str(waiting))
+    try:
+        seat = Seat(f, "Desk")
+    finally:
+        for name in ("LD_PRELOAD", "CLAIM_PAUSE", "CLAIM_WAITING"):
+            del f.env[name]
+    try:
+        f.ok("down")
+        marker.touch()
+        f.ok("up")
+        until(waiting.exists, "the second host's pending approval", seconds=20)
+        [claim] = f.ok("external", "list")["pending_claims"]
+        assert claim["agent_id"] == desk
+        crash_host(f)
+        marker.unlink()
+        f.ok("up")
+        until(lambda: row(f, desk)["external_seat"]["state"] == "active",
+              "reclaim on a third host without a tool call", seconds=30)
+        assert seat.whoami() not in (None, seat.session)
+    finally:
+        marker.unlink(missing_ok=True)
+        seat.close()
+
+
+def run_expiry(f, timer=False):
     desk = added(f, "Desk", "--external")["agent"]["id"]
     f.ok("down")
-    # Advance only this fixture host's wall clock after its real lease is issued.
+    # A wall-clock jump exercises reconciliation. A monotonic jump fires
+    # the parked witness's own timer without expiring the registry by time.
     library = f.root / "lease-clock.so"
     marker = f.root / "advance-clock"
     subprocess.run(["cc", "-shared", "-fPIC", str(Path(__file__).with_name("lease_clock.c")),
                     "-o", str(library)], check=True, timeout=30)
+    environment = {**f.env, "LD_PRELOAD": str(library), "LEASE_CLOCK_MARKER": str(marker)}
+    if timer:
+        environment["LEASE_CLOCK_TIMER"] = "1"
+    command = [str(f.se), "--home", str(f.home), "up", "--foreground", "--json"]
     with (f.root / "host.log").open("wb") as log:
-        host = subprocess.Popen([str(f.se), "--home", str(f.home), "up", "--foreground", "--json"],
-                                env={**f.env, "LD_PRELOAD": str(library), "LEASE_CLOCK_MARKER": str(marker)},
+        host = subprocess.Popen(command, env=environment,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     try:
         until(lambda: (f.home / "endpoint.json").exists(), "foreground host", seconds=30)
         seat = Seat(f, "Desk")
         try:
             marker.touch()
-            until(lambda: row(f, desk)["external_seat"].get("revocation_reason") == "lease_expired",
-                  "the host to reconcile its expired lease", seconds=20)
-            assert row(f, desk)["external_seat"]["state"] == "expired"
+            if timer:
+                f.ok("external", "list")  # Wake the reactor with a wall-clock-valid lease.
+            else:
+                until(lambda: row(f, desk)["external_seat"].get("revocation_reason") == "lease_expired",
+                      "the host to reconcile its expired lease", seconds=20)
+            watch_ends(seat)
+            ended = row(f, desk)["external_seat"]
+            assert ended["state"] == "expired" and ended["revocation_reason"] == "lease_expired", ended
             assert not f.ok("external", "list")["pending_claims"]
         finally:
-            marker.unlink(missing_ok=True)
+            # Never wind a running reactor's monotonic clock backwards.
+            if not timer:
+                marker.unlink(missing_ok=True)
             seat.close()
     finally:
-        f.close()
-        assert host.wait(timeout=30) == 0
+        if timer:
+            # The synthetic monotonic jump does not advance kernel wait
+            # deadlines. Prove durability across a crash, then drain a host
+            # using the real clock. The unreaped child pins this exact PID.
+            assert host.poll() is None
+            actual = Path(f"/proc/{host.pid}/cmdline").read_bytes().split(b"\0")[:-1]
+            assert actual == [os.fsencode(word) for word in command]
+            host.kill()
+            assert host.wait(timeout=30) == -signal.SIGKILL
+            marker.unlink(missing_ok=True)
+        else:
+            f.close()
+            assert host.wait(timeout=30) == 0
+    if timer:
+        f.ok("up")
+        try:
+            recovered = row(f, desk)["external_seat"]
+            assert recovered["session_id"] == seat.session
+            assert recovered["revocation_reason"] == "lease_expired", recovered
+        finally:
+            f.close()
 
 
 def run_mail(f):
@@ -498,6 +601,9 @@ CASES = {
     "mail": (run_mail, None),
     "reclaim": (run_reclaim, None),
     "expiry": (run_expiry, None),
+    "timer": (run_expiry, None),
+    "restart-call": (run_restart_call, None),
+    "double-restart": (run_double_restart, None),
 }
 
 
@@ -515,7 +621,7 @@ def main():
     f.ok("up")
     if run is run_expiry:
         # The clock fixture owns its foreground host and waits for its exit.
-        return run_expiry(f)
+        return run_expiry(f, timer=args.case == "timer")
     try:
         run(f)
     finally:

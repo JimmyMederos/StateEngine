@@ -138,3 +138,20 @@ fn peer_close_after_observed_pending_write_still_fails() -> Check {
     );
     Ok(())
 }
+
+#[test]
+fn claim_witness_distinguishes_peer_eof_from_timeout() -> Check {
+    let (server, peer) = pair()?;
+    drop(peer);
+    assert_eq!(server.wait_for_close(Duration::from_secs(5))?, 0);
+
+    let (server, _peer) = pair()?;
+    let bound = Duration::from_millis(40);
+    let start = Instant::now();
+    assert_eq!(
+        server.wait_for_close(bound).err().map(|e| e.kind()),
+        Some(io::ErrorKind::TimedOut)
+    );
+    assert!(start.elapsed() >= bound && start.elapsed() < Duration::from_secs(5));
+    Ok(())
+}

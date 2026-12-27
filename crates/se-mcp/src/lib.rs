@@ -284,6 +284,15 @@ async fn dispatch_inner(
                 "session-required: tools need the launched session's capability",
             ));
         }
+        // A previously approved external seat can end before caller
+        // assertions run. Preserve its actionable tool refusal on this path.
+        Err(error)
+            if method == "tools/call"
+                && backend.is_external_seat()
+                && error.code() == se_types::Code::CapabilityInvalid =>
+        {
+            return McpReply::Json(resume::failure(id, &error));
+        }
         Err(error) => {
             let message = if error.code() == se_types::Code::JobBreakawayRefused {
                 match error.body.remedy(&se_types::RenderCx::default()) {

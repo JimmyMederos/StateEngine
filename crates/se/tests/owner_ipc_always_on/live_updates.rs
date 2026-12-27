@@ -292,6 +292,18 @@ fn is_stored(event: &EventPushFrame) -> bool {
     }
 }
 
+/// Close stdin and reap the bridge even if an earlier assertion fails.
+struct Bridge(std::process::Child);
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        if let Err(error) = self.0.wait() {
+            eprintln!("could not reap external bridge: {error}");
+        }
+    }
+}
+
 /// An idle stdio bridge sends no MCP frames. The replacement host must
 /// replay the old seat's durable end and announce a new session on its own.
 #[test]
@@ -311,13 +323,15 @@ fn an_idle_bridge_reclaims_only_a_host_retirement() -> Check {
     stream.baseline()?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_se"));
     isolate(&mut command, owner.root.path());
-    let mut bridge = command
-        .current_dir(&owner.repo)
-        .arg("--home")
-        .arg(&owner.home)
-        .args(["mcp", "--stdio", "--as", "visitor"])
-        .stdin(Stdio::piped())
-        .spawn()?;
+    let mut bridge = Bridge(
+        command
+            .current_dir(&owner.repo)
+            .arg("--home")
+            .arg(&owner.home)
+            .args(["mcp", "--stdio", "--as", "visitor"])
+            .stdin(Stdio::piped())
+            .spawn()?,
+    );
     let first = stream.expect(
         EventStreamKind::AgentChanged,
         json!({"change":"seat_changed","state":"connected"}),
@@ -347,8 +361,8 @@ fn an_idle_bridge_reclaims_only_a_host_retirement() -> Check {
     let row = owner.seat("visitor")?;
     assert_eq!(row["external_seat"]["session_id"], rebound["session_id"]);
     assert!(row["external_seat"]["revocation_reason"].is_null());
-    drop(bridge.stdin.take());
-    assert!(bridge.wait()?.success());
+    drop(bridge.0.stdin.take());
+    assert!(bridge.0.wait()?.success());
     let closed = next()?;
     assert_eq!(closed["session_id"], rebound["session_id"]);
     assert_eq!(closed["revocation_reason"], "bridge_ended");

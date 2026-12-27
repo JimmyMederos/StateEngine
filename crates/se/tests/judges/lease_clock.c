@@ -1,4 +1,4 @@
-/* Private Linux host fixture. Leave monotonic I/O deadlines unchanged. */
+/* Advance just one clock in a private Linux host after its seat binds. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdlib.h>
@@ -8,7 +8,8 @@
 
 int clock_gettime(clockid_t clock, struct timespec *now) {
     int result = syscall(SYS_clock_gettime, clock, now);
-    if (!result && clock == CLOCK_REALTIME) {
+    clockid_t selected = getenv("LEASE_CLOCK_TIMER") ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+    if (!result && clock == selected) {
         int saved = errno;
         const char *marker = getenv("LEASE_CLOCK_MARKER");
         if (marker && access(marker, F_OK) == 0)

@@ -309,8 +309,9 @@ unsafe fn wait(
             }
         };
         // SAFETY: the event belongs to the retained operation and the wait is bounded by its original deadline.
-        let outcome =
-            unsafe { WaitForSingleObject(event, remaining.as_millis().clamp(1, wait_ms) as u32) };
+        let outcome = unsafe {
+            WaitForSingleObject(event, remaining.as_millis().clamp(1, wait_ms.max(1)) as u32)
+        };
         if outcome == WAIT_FAILED {
             let reason = io::Error::last_os_error();
             // SAFETY: cancel and join this exact operation before its buffers/event can be dropped.

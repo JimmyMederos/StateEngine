@@ -57,9 +57,10 @@ struct ExternalSeatSpec {
 /// Why a running bridge opens a fresh claim.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReopenReason {
-    /// The seat ended on the same live host: an Owner revoke, an expiry, or
-    /// a claim that closed. The bridge never approves itself again.
+    /// The old host refused the seat's own identity probe.
     SeatEnded,
+    /// A closed witness or failed claim does not identify the next host.
+    Disconnected,
     /// The host restarted onto a new generation, which ends every seat.
     HostRestarted,
 }
@@ -73,12 +74,6 @@ struct OpenedClaim {
     watcher: ClaimWatcher,
 }
 
-enum CapabilitySnapshot {
-    Approved(Arc<Secret>),
-    Pending(String),
-    Failed(String),
-}
-
 struct ApprovedSeat {
     project: ProjectId,
     agent: AgentId,
@@ -86,15 +81,15 @@ struct ApprovedSeat {
     secret: Arc<Secret>,
 }
 
+#[derive(Clone)]
 enum ClaimState {
     Pending { claim_id: String },
-    Approved(ApprovedSeat),
+    Approved(Arc<ApprovedSeat>),
+    Closed(String),
     Failed(String),
 }
 
 struct ClaimWatcher {
-    /// Closing the channel ends authority, even though the claim was approved.
-    closed: Option<String>,
     handle: std::thread::JoinHandle<()>,
     retire: Arc<AtomicBool>,
 }
@@ -147,7 +142,7 @@ struct ExternalBackend {
     watcher: ClaimWatcher,
     /// The session of the last seat this bridge was approved for, whose
     /// recorded ending decides whether a restart may self-approve.
-    last_session: Option<SessionId>,
+    last_session: Option<(SessionId, se_types::Generation)>,
 }
 
 impl ExternalBackend {
@@ -212,31 +207,23 @@ impl ExternalBackend {
         })
     }
 
-    /// Remember the approved seat's session, if the current claim has one.
-    fn remember_seat(&mut self) {
-        let session = self.state.lock().ok().and_then(|state| match &*state {
-            ClaimState::Approved(seat) => Some(seat.session.clone()),
-            _ => None,
-        });
-        if session.is_some() {
-            self.last_session = session;
+    /// Only approval advances this pair. An intervening failed or pending
+    /// handshake belongs to a different generation than the seat it lost.
+    fn remember_seat(&mut self) -> Result<()> {
+        if let ClaimState::Approved(seat) = snapshot(&self.state)? {
+            self.last_session = Some((seat.session.clone(), self.endpoint.generation));
         }
+        Ok(())
     }
 
-    /// Whether this reopen's claim must wait for the Owner. A seat seen to
-    /// end on a live host latches that for the bridge's lifetime. After a
-    /// host restart, the bridge approves itself only when the store proves
-    /// its previous seat ended because the host stopped: an Owner revoke
-    /// recorded before the restart latches too, and an unreadable record
-    /// keeps just this claim waiting.
-    fn requires_approval(&mut self, reason: ReopenReason) -> bool {
-        self.remember_seat();
-        if reason == ReopenReason::SeatEnded || self.spec.require_approval {
+    /// An Owner revoke or a same-host ending is permanent for this bridge.
+    /// An unreadable record makes only this claim wait.
+    fn requires_approval(&mut self, replaced: bool) -> bool {
+        if !replaced || self.spec.require_approval {
             self.spec.require_approval = true;
             return true;
         }
-        let Some(previous) = &self.last_session else {
-            // No seat was ever bound, so no ending could be forgotten.
+        let Some((previous, generation)) = &self.last_session else {
             return false;
         };
         match reclaim::prior_ending(
@@ -244,7 +231,7 @@ impl ExternalBackend {
             &self.spec.project_id,
             &self.spec.agent_id,
             previous,
-            self.endpoint.generation.get(),
+            generation.get(),
         ) {
             reclaim::PriorEnding::HostStopped => false,
             reclaim::PriorEnding::Other => {
@@ -277,13 +264,21 @@ impl ExternalBackend {
                 "the original canonical (project_id, agent_id); seat identity cannot change across reconnect",
             ));
         }
-        if reason == ReopenReason::HostRestarted && !replacement(&claim.endpoint, &self.endpoint) {
+        // Discovery can race a handover. Only the authenticated endpoint
+        // tells us which host actually accepted the new claim.
+        let replaced = replacement(&claim.endpoint, &self.endpoint);
+        if !replaced
+            && (reason == ReopenReason::HostRestarted
+                || claim.endpoint.generation != self.endpoint.generation
+                || claim.endpoint.epoch != self.endpoint.epoch)
+        {
             return Err(SeError::invalid(
                 "external seat bridge",
                 "a verified replacement host",
             ));
         }
-        let require_approval = self.requires_approval(reason);
+        self.remember_seat()?;
+        let require_approval = self.requires_approval(replaced);
         let opened = bind_claim(
             self.bridge.clone(),
             &self.spec.state_home,
@@ -294,16 +289,31 @@ impl ExternalBackend {
         self.endpoint = opened.endpoint;
         self.state = opened.state;
         self.watcher = opened.watcher;
-        self.remember_seat();
+        self.remember_seat()?;
         match snapshot(&self.state)? {
-            CapabilitySnapshot::Approved(secret) => Ok(secret),
-            CapabilitySnapshot::Failed(reason) => Err(SeError::invalid(
+            ClaimState::Approved(seat) => Ok(Arc::clone(&seat.secret)),
+            ClaimState::Failed(reason) | ClaimState::Closed(reason) => Err(SeError::invalid(
                 "external seat bridge",
                 &format!(
                     "a reopened seat (previous seat or claim ended: {previous_reason}); the fresh claim also failed: {reason}"
                 ),
             )),
-            CapabilitySnapshot::Pending(claim_id) => Err(SeError::invalid(
+            ClaimState::Pending { claim_id } if !replaced && self.last_session.is_some() => {
+                Err(SeError::new(se_types::Detail::CapabilityInvalid(
+                    se_types::details::CapabilityInvalid {
+                        subject: "external seat".into(),
+                        reason: previous_reason.to_owned(),
+                        next_step: format!(
+                            "Run `{}` for Owner approval.",
+                            super::approve_hint::command(
+                                self.spec.approve_home.as_deref(),
+                                &claim_id
+                            )
+                        ),
+                    },
+                )))
+            }
+            ClaimState::Pending { claim_id } => Err(SeError::invalid(
                 "external seat approval",
                 &format!(
                     "out-of-band Owner approval first (previous seat or claim ended: {previous_reason}); opened fresh claim {claim_id}; run `{}`",
@@ -313,16 +323,25 @@ impl ExternalBackend {
         }
     }
 
-    fn call_sync(&mut self, capability: &Secret, operation: AnyOp) -> Result<Value> {
-        // A previously bound tool call reports a domain refusal. Do not
-        // forward its old capability, even on the same host.
-        if let Some(reason) = self.watcher.closed.clone() {
-            self.reopen_claim(ReopenReason::SeatEnded, &reason)?;
-            return Err(SeError::invalid(
-                "external seat call",
-                "retry after the new approval",
-            ));
+    /// Both caller assertions and execution require the current grant.
+    /// The dispatcher holds the bridge lock between these two checks.
+    fn active_seat(&self, capability: &Secret) -> Result<Arc<ApprovedSeat>> {
+        match snapshot(&self.state)? {
+            ClaimState::Approved(seat) if std::ptr::eq(seat.secret.as_ref(), capability) => {
+                Ok(seat)
+            }
+            ClaimState::Approved(_)
+            | ClaimState::Pending { .. }
+            | ClaimState::Failed(_)
+            | ClaimState::Closed(_) => Err(SeError::invalid(
+                "external seat",
+                "the current Owner-approved claim",
+            )),
         }
+    }
+
+    fn call_sync(&mut self, capability: &Secret, operation: AnyOp) -> Result<Value> {
+        self.active_seat(capability)?;
         let timeout = if let AnyOp::MessageWait(ref input) = operation {
             Duration::from_secs(input.bounded_timeout_seconds().saturating_add(10))
         } else {
@@ -394,7 +413,7 @@ fn seat_ended_code(code: se_types::Code) -> bool {
 
 /// Reopen only when the seat itself proved ended (its own `whoami` refuses
 /// with `CapabilityInvalid`, `SessionAlreadyEnded` or `SessionNotActive`) or
-/// when a transport failure is backed by an newer host endpoint.
+/// when a transport failure is backed by a newer host endpoint.
 /// An operation's own refusal, transient transport errors and handovers keep
 /// the live watcher and approved seat intact.
 fn reopen_reason(
@@ -428,15 +447,11 @@ fn endpoint_changed(state_home: &std::path::Path, current: &EndpointRecord) -> b
     }
 }
 
-fn snapshot(state: &Mutex<ClaimState>) -> Result<CapabilitySnapshot> {
-    let guard = state
+fn snapshot(state: &Mutex<ClaimState>) -> Result<ClaimState> {
+    state
         .lock()
-        .map_err(|_| se_core::scope::unreadable("external seat state", "lock poisoned"))?;
-    Ok(match &*guard {
-        ClaimState::Approved(seat) => CapabilitySnapshot::Approved(Arc::clone(&seat.secret)),
-        ClaimState::Pending { claim_id } => CapabilitySnapshot::Pending(claim_id.clone()),
-        ClaimState::Failed(reason) => CapabilitySnapshot::Failed(reason.clone()),
-    })
+        .map(|state| state.clone())
+        .map_err(|_| bridge_error())
 }
 
 /// Wait briefly for the watcher to leave `Pending` after an approval.
@@ -453,26 +468,26 @@ fn await_delivery(state: &Mutex<ClaimState>, grace: Duration) {
 
 fn claim_notice(
     opened: &ExternalClaimOpenOutput,
-    state: &CapabilitySnapshot,
+    state: &ClaimState,
     self_approval: Option<&Result<()>>,
     approve_home: Option<&std::path::Path>,
 ) -> String {
     let (claim, agent) = (&opened.claim_id, &opened.agent_name);
     let approve = super::approve_hint::command(approve_home, claim);
     match (state, self_approval) {
-        (CapabilitySnapshot::Approved(_), _) => format!(
+        (ClaimState::Approved(_), _) => format!(
             "External seat for {agent} is bound: approved as the verified Owner outside every StateEngine agent tree"
         ),
-        (CapabilitySnapshot::Failed(reason), _) => format!(
+        (ClaimState::Failed(reason) | ClaimState::Closed(reason), _) => format!(
             "External seat claim {claim} for {agent} ended before its capability arrived ({reason}); the bridge opens a fresh claim on its next call"
         ),
-        (CapabilitySnapshot::Pending(_), Some(Err(err))) => format!(
+        (ClaimState::Pending { .. }, Some(Err(err))) => format!(
             "Pending external seat claim {claim} for {agent} (not approved automatically: {err}); approve with: {approve}"
         ),
-        (CapabilitySnapshot::Pending(_), Some(Ok(()))) => format!(
+        (ClaimState::Pending { .. }, Some(Ok(()))) => format!(
             "External seat claim {claim} for {agent} was approved; its capability has not arrived yet"
         ),
-        (CapabilitySnapshot::Pending(_), None) => {
+        (ClaimState::Pending { .. }, None) => {
             format!("Pending external seat claim {claim} for {agent}; approve with: {approve}")
         }
     }
@@ -617,11 +632,7 @@ fn bind_claim(
         agent_id: opened.agent_id,
         agent_name: opened.agent_name,
         state,
-        watcher: ClaimWatcher {
-            handle,
-            retire,
-            closed: None,
-        },
+        watcher: ClaimWatcher { handle, retire },
     })
 }
 
@@ -641,11 +652,7 @@ impl McpBackend for ExternalBackend {
     }
 
     fn external_seat_approved(&self) -> bool {
-        self.watcher.closed.is_none()
-            && self
-                .state
-                .lock()
-                .is_ok_and(|state| matches!(&*state, ClaimState::Approved(_)))
+        matches!(snapshot(&self.state), Ok(ClaimState::Approved(_)))
     }
 
     fn configured_atlas(&mut self) -> Option<Result<bool>> {
@@ -721,36 +728,25 @@ impl McpBackend for ExternalBackend {
         }
         let restarted = || endpoint_changed(&self.spec.state_home, &self.endpoint);
         match snapshot(&self.state)? {
-            CapabilitySnapshot::Approved(_) if self.watcher.closed.is_some() && restarted() => self
-                .reopen_claim(ReopenReason::HostRestarted, "the previous host stopped")
-                .map(Some),
-            CapabilitySnapshot::Approved(secret) => {
-                self.remember_seat();
-                Ok(Some(secret))
-            }
+            ClaimState::Approved(seat) => Ok(Some(Arc::clone(&seat.secret))),
             // A claim from a host generation that has since exited can never
             // be approved; open one on the new host instead.
-            CapabilitySnapshot::Pending(_) if restarted() => self
+            ClaimState::Pending { .. } if restarted() => self
                 .reopen_claim(
                     ReopenReason::HostRestarted,
                     "the host restarted while this claim waited",
                 )
                 .map(Some),
-            CapabilitySnapshot::Pending(claim_id) => Err(SeError::invalid(
+            ClaimState::Pending { claim_id } => Err(SeError::invalid(
                 "external seat approval",
                 &format!(
                     "out-of-band Owner approval first; run `{}`",
                     super::approve_hint::command(self.spec.approve_home.as_deref(), &claim_id)
                 ),
             )),
-            CapabilitySnapshot::Failed(reason) => {
-                let why = if restarted() {
-                    ReopenReason::HostRestarted
-                } else {
-                    ReopenReason::SeatEnded
-                };
-                self.reopen_claim(why, &reason).map(Some)
-            }
+            ClaimState::Closed(reason) | ClaimState::Failed(reason) => self
+                .reopen_claim(ReopenReason::Disconnected, &reason)
+                .map(Some),
         }
     }
 
@@ -763,21 +759,12 @@ impl McpBackend for ExternalBackend {
         self.call_sync(&capability, operation)
     }
 
-    async fn bound_principal(&mut self, _capability: Arc<Secret>) -> Result<McpPrincipal> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| se_core::scope::unreadable("external seat state", "lock poisoned"))?;
-        match &*guard {
-            ClaimState::Approved(seat) if self.watcher.closed.is_none() => Ok(McpPrincipal {
-                project: seat.project.clone(),
-                agent: Some(seat.agent.clone()),
-            }),
-            _ => Err(SeError::invalid(
-                "external seat",
-                "an owner-approved external seat",
-            )),
-        }
+    async fn bound_principal(&mut self, capability: Arc<Secret>) -> Result<McpPrincipal> {
+        let seat = self.active_seat(&capability)?;
+        Ok(McpPrincipal {
+            project: seat.project.clone(),
+            agent: Some(seat.agent.clone()),
+        })
     }
 
     fn response_limit(&self) -> usize {

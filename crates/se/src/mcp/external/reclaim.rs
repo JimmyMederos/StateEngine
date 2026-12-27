@@ -18,11 +18,16 @@ pub(super) fn spawn_claim_watcher(
         if let Ok(mut guard) = state_bg.lock() {
             *guard = outcome;
         }
-        if approved {
-            let closed = conn.wait_for_claim_close();
-            if !retire.load(Ordering::Acquire) {
-                after_close(bridge, state_bg, &retire, closed);
-            }
+        let closed = if approved {
+            Some(conn.wait_for_claim_close())
+        } else {
+            // A second host can exit before delivering the replacement grant.
+            // Keep watching for its successor using the last approved session.
+            drop(conn);
+            None
+        };
+        if !retire.load(Ordering::Acquire) {
+            after_close(bridge, state_bg, &retire, closed);
         }
     })
 }
@@ -66,7 +71,7 @@ fn await_approval(
             })
         });
     match approved {
-        Ok(seat) => ClaimState::Approved(seat),
+        Ok(seat) => ClaimState::Approved(Arc::new(seat)),
         Err(err) => ClaimState::Failed(err.to_string()),
     }
 }
@@ -75,9 +80,10 @@ fn after_close(
     bridge: Weak<Bridge>,
     state: Arc<Mutex<ClaimState>>,
     retire: &AtomicBool,
-    closed: Result<()>,
+    closed: Option<Result<()>>,
 ) {
     let mut delay = Duration::from_millis(50);
+    let mut ending = PriorEnding::Unknown;
     // Stop rediscovery after roughly five minutes without a replacement.
     // No timer runs before the connection closes.
     for attempt in 0..37 {
@@ -93,34 +99,42 @@ fn after_close(
         if retire.load(Ordering::Acquire) || !Arc::ptr_eq(&backend.state, &state) {
             return;
         }
-        if attempt == 0 {
-            backend.remember_seat();
-            backend.watcher.closed = Some(match &closed {
+        if attempt == 0
+            && let Some(result) = &closed
+        {
+            if backend.remember_seat().is_err() {
+                return;
+            }
+            let Ok(mut claim) = state.lock() else { return };
+            *claim = ClaimState::Closed(match result {
                 Ok(()) => "the host closed the external seat connection".into(),
                 Err(error) => error.to_string(),
             });
         }
-        let Some(session) = &backend.last_session else {
+        let Some((session, generation)) = &backend.last_session else {
             return;
         };
         let spec = &backend.spec;
-        let replaced = endpoint_changed(&spec.state_home, &backend.endpoint);
-        if !replaced && attempt > 0 {
-            continue;
+        // EOF from an older host may precede the durable revocation. Never
+        // assume an unknown ending is a host stop or wait out a proved revoke.
+        if ending == PriorEnding::Unknown {
+            ending = prior_ending(
+                &spec.state_home,
+                &spec.project_id,
+                &spec.agent_id,
+                session,
+                generation.get(),
+            );
         }
-        match prior_ending(
-            &spec.state_home,
-            &spec.project_id,
-            &spec.agent_id,
-            session,
-            backend.endpoint.generation.get(),
-        ) {
+        match ending {
             PriorEnding::Other => {
                 backend.spec.require_approval = true;
                 return;
             }
             PriorEnding::Unknown => continue,
-            PriorEnding::HostStopped if !replaced => continue,
+            PriorEnding::HostStopped if !endpoint_changed(&spec.state_home, &backend.endpoint) => {
+                continue;
+            }
             PriorEnding::HostStopped => {}
         }
         // The regular path repeats Owner verification and canonical binding.

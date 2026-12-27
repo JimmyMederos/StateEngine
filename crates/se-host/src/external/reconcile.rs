@@ -245,6 +245,7 @@ pub(crate) async fn retire_prior_seats(
     external: &ExternalRegistry,
     owner: &HumanId,
     deadline: &Deadline,
+    unproved: &mut Vec<String>,
 ) -> Result<()> {
     let mut after = 0;
     loop {
@@ -263,10 +264,16 @@ pub(crate) async fn retire_prior_seats(
         let Some(last) = page.last else { return Ok(()) };
         after = last;
         for (project, agent) in page.targets {
-            reconcile_external_for_launch_on_store(
+            if let Err(failure) = reconcile_external_for_launch_on_store(
                 store, external, owner, &project, &agent, deadline,
             )
-            .await?;
+            .await
+            {
+                unproved.push(format!(
+                    "External seat recovery for {project}/{agent}: {}",
+                    failure.body
+                ));
+            }
         }
     }
 }
@@ -555,6 +562,14 @@ pub(crate) async fn fenced_disconnect_locked_on_execution(
             revoked: false,
             observer_warning: None,
         });
+    };
+    // Wall time may have passed the deadline while the host was asleep.
+    let reason = if reason != se_core::external_seat::TAKEN_BACK
+        && now_unix_micros()? >= lease.expires_at_us
+    {
+        EXPIRED_LEASE_REASON
+    } else {
+        reason
     };
     let revoke_identity = execution.external.ensure_revoke_identity(
         target.project_id,
