@@ -197,7 +197,7 @@ impl Plan {
             let hit = TermHit {
                 kind: found.kind,
                 evidence: found.evidence,
-                idf: idf(files, snapshot.read_postings(found.id)?.len()),
+                idf: idf(files, effective_df(snapshot, found.id)?),
             };
             self.token(found.id, &found.text, covers, hit);
         }
@@ -228,7 +228,8 @@ impl Plan {
         )?;
         for row in rows {
             let (id, text) = row?;
-            if !fuzzy::is_live(snapshot, id)? {
+            let df = effective_df(snapshot, id)?;
+            if df == 0 && !fuzzy::is_live(snapshot, id)? {
                 continue;
             }
             let kind = if text == joined {
@@ -237,7 +238,7 @@ impl Plan {
                 MatchKind::Compact
             };
             let hit = TermHit {
-                idf: idf(files, snapshot.read_postings(id)?.len()),
+                idf: idf(files, df),
                 ..plain(kind)
             };
             self.token(id, &text, Covers::Words, hit);
@@ -418,6 +419,10 @@ impl Plan {
 }
 
 /// Evidence of a match that no index statistic weighs.
+fn effective_df(snapshot: &ReadSnapshot<'_>, id: i64) -> Result<usize> {
+    Ok(usize::try_from(snapshot.effective_df(id)?).unwrap_or(usize::MAX))
+}
+
 fn plain(kind: MatchKind) -> TermHit {
     TermHit {
         kind,

@@ -139,8 +139,8 @@ impl Store {
     ) -> Result<BuildReport> {
         schema::rare_checkpoints(self.connection(), true)?;
         let built = self.build(root, options, &discovery);
-        schema::rare_checkpoints(self.connection(), false)?;
-        built
+        let restored = schema::rare_checkpoints(self.connection(), false);
+        built.and_then(|report| restored.map(|()| report))
     }
 
     fn build(

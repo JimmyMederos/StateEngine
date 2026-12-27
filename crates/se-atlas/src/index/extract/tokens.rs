@@ -43,6 +43,7 @@ pub(crate) fn tokenize_bounded(
     let mut missed = Missed::default();
     let mut long_pieces = 0;
     let mut i = 0;
+    let mut scratch = (String::new(), String::new());
     while i < text.len() {
         let Some(width) = word_width(text, i) else {
             i += text[i..].chars().next().map_or(1, char::len_utf8);
@@ -50,7 +51,7 @@ pub(crate) fn tokenize_bounded(
         };
         let end = token_end(text, i + width);
         let raw = &text[i..end];
-        missed.distinct = add_token(raw, counts, max_unique, dashed)
+        missed.distinct = add_token(raw, counts, max_unique, dashed, &mut scratch)
             || (raw.len() > MAX_TOKEN_BYTES
                 && add_long(raw, counts, max_unique, &mut long_pieces, &mut missed.long));
         if missed.distinct {
@@ -83,7 +84,7 @@ fn add_long(
         *pieces += 1;
         let from = word.floor_char_boundary(start);
         let to = word.ceil_char_boundary(start + 2 * MAX_TOKEN_BYTES);
-        if bump(counts, word[from..to].to_owned(), max_unique) {
+        if bump(counts, &word[from..to], max_unique) {
             return true;
         }
     }
@@ -127,20 +128,35 @@ pub fn trigrams(token: &str) -> impl Iterator<Item = u32> + '_ {
 /// letter/digit transitions. Slices of the original spelling.
 pub fn split_parts(token: &str) -> Vec<&str> {
     let mut parts = Vec::new();
+    for_each_part(token, |part| {
+        parts.push(part);
+        false
+    });
+    parts
+}
+
+/// Visit each word part of `token` without allocating a scratch vector; stops early when `visit` returns true.
+fn for_each_part<'a>(token: &'a str, mut visit: impl FnMut(&'a str) -> bool) -> bool {
     for piece in token.split(|c: char| !in_part(c)) {
+        let mut chars = piece.char_indices().peekable();
+        let Some((_, mut prev)) = chars.next() else {
+            continue;
+        };
         let mut start = 0;
-        let chars: Vec<(usize, char)> = piece.char_indices().collect();
-        for k in 1..chars.len() {
-            if boundary(chars[k - 1].1, chars[k].1, chars.get(k + 1).map(|c| c.1)) {
-                parts.push(&piece[start..chars[k].0]);
-                start = chars[k].0;
+        while let Some((idx, ch)) = chars.next() {
+            if boundary(prev, ch, chars.peek().map(|&(_, c)| c)) {
+                if visit(&piece[start..idx]) {
+                    return true;
+                }
+                start = idx;
             }
+            prev = ch;
         }
-        if start < piece.len() {
-            parts.push(&piece[start..]);
+        if start < piece.len() && visit(&piece[start..]) {
+            return true;
         }
     }
-    parts
+    false
 }
 
 /// Whether an identifier splits between `previous` and `current`.
@@ -154,76 +170,98 @@ pub fn boundary(previous: char, current: char, next: Option<char>) -> bool {
 
 /// Count a token and its identifier parts. A whole token over the byte cap is
 /// left to [`add_long`]; its parts that fit are counted here all the same.
+/// Lowercase `text` into `buf` without allocating for ASCII strings; falls back to
+/// Unicode `to_lowercase` when non-ASCII characters are present.
+fn to_lower_into<'a>(text: &'a str, buf: &'a mut String) -> &'a str {
+    if text.is_ascii() {
+        if !text.bytes().any(|b| b.is_ascii_uppercase()) {
+            return text;
+        }
+        buf.clear();
+        buf.push_str(text);
+        buf.make_ascii_lowercase();
+        return buf.as_str();
+    }
+    buf.clear();
+    for ch in text.chars() {
+        for lower in ch.to_lowercase() {
+            buf.push(lower);
+        }
+    }
+    buf.as_str()
+}
+
 fn add_token(
     raw: &str,
     counts: &mut HashMap<String, u32>,
     max_unique: usize,
     dashed: bool,
+    (whole_buf, part_buf): &mut (String, String),
 ) -> bool {
-    let whole = (raw.len() <= MAX_TOKEN_BYTES).then(|| raw.to_lowercase());
+    let whole = (raw.len() <= MAX_TOKEN_BYTES).then(|| to_lower_into(raw, whole_buf));
     // A long hex run is a hash or id: its digit/letter splits are noise.
     let hex = raw.len() >= 16 && raw.bytes().all(|b| b.is_ascii_hexdigit());
-    for part in split_parts(raw).into_iter().filter(|_| !hex) {
-        if part.len() > MAX_TOKEN_BYTES {
-            continue;
-        }
-        let part = part.to_lowercase();
-        if whole.as_ref() != Some(&part) && bump(counts, part, max_unique) {
-            return true;
-        }
+    if !hex
+        && for_each_part(raw, |part| {
+            part.len() <= MAX_TOKEN_BYTES && {
+                let lowered = to_lower_into(part, part_buf);
+                whole != Some(lowered) && bump(counts, lowered, max_unique)
+            }
+        })
+    {
+        return true;
     }
-    for name in joined_names(raw, dashed) {
-        if name.len() <= MAX_TOKEN_BYTES && bump(counts, name.to_lowercase(), max_unique) {
-            return true;
-        }
+    if for_each_joined_name(raw, dashed, |name| {
+        name.len() <= MAX_TOKEN_BYTES && bump(counts, to_lower_into(name, part_buf), max_unique)
+    }) {
+        return true;
     }
-    if let Some(whole) = whole {
-        return bump(counts, whole, max_unique);
-    }
-    false
+    whole.is_some_and(|whole| bump(counts, whole, max_unique))
 }
 
 /// The names inside a joined word that [`split_parts`] does not already give
 /// whole: `bar_baz` in `foo::bar_baz`, `headerLen` in `n-headerLen`, `pair1`
 /// in the Rust field `pair1.0` and `build_dir` in `$build_dir`.
-fn joined_names(raw: &str, dashed: bool) -> Vec<&str> {
-    let mut names = Vec::new();
-    if !raw.contains(['-', '$', ':', '.']) {
-        return names;
+fn for_each_joined_name<'a, F: FnMut(&'a str) -> bool>(
+    raw: &'a str,
+    dashed: bool,
+    mut visit: F,
+) -> bool {
+    if !raw.bytes().any(|b| matches!(b, b'-' | b'$' | b':' | b'.')) {
+        return false;
     }
     let apart = |name: &str, within: &str| {
-        let whole = |part: &&str| part.len() == name.len();
         // `6423c9` in the outline of an icon is no name.
         name.starts_with(|c: char| !c.is_ascii_digit())
             && name.len() < within.len()
-            && !split_parts(name).iter().any(whole)
+            && !for_each_part(name, |part| part.len() == name.len())
     };
-    for path in raw.split("::") {
-        names.extend(Some(path).filter(|path| apart(path, raw)));
-        // A name does not go on into the next one's `$`.
-        let each: Vec<&str> = if dashed {
-            path.split("-$").collect()
-        } else {
-            path.split(['-', '.']).collect()
-        };
-        for name in each {
-            names.extend(Some(name).filter(|name| apart(name, path)));
-            let bare = name.split('$');
-            names.extend(bare.filter(|bare| apart(bare, name)));
-        }
-    }
-    names
+    let visit_piece = |name: &'a str, path: &str, visit: &mut F| {
+        apart(name, path) && visit(name)
+            || name.split('$').any(|bare| apart(bare, name) && visit(bare))
+    };
+    raw.split("::").any(|path| {
+        apart(path, raw) && visit(path)
+            // A name does not go on into the next one's `$`.
+            || if dashed {
+                path.split("-$")
+                    .any(|name| visit_piece(name, path, &mut visit))
+            } else {
+                path.split(['-', '.'])
+                    .any(|name| visit_piece(name, path, &mut visit))
+            }
+    })
 }
 
-fn bump(counts: &mut HashMap<String, u32>, token: String, max_unique: usize) -> bool {
-    if let Some(tf) = counts.get_mut(&token) {
+fn bump(counts: &mut HashMap<String, u32>, token: &str, max_unique: usize) -> bool {
+    if let Some(tf) = counts.get_mut(token) {
         *tf = tf.saturating_add(1);
         return false;
     }
     if counts.len() >= max_unique {
         return true;
     }
-    counts.insert(token, 1);
+    counts.insert(token.to_owned(), 1);
     false
 }
 
