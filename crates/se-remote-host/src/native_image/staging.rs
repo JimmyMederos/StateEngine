@@ -15,38 +15,10 @@ pub(crate) fn prepare_windows_body(directory: &str) -> String {
     // (issue 421).
     let script = r#"$ErrorActionPreference='Stop';
 @INIT@
-function Refuse($reason,$p,$extra){ if ($extra) { Write-Output "image-cache-refused:${reason}:${p}:${extra}" } else { Write-Output "image-cache-refused:${reason}:${p}" }; exit 1 }
-function Harden($p) {
-try {
-$i=Get-Item -LiteralPath $p -Force; $a=$i.GetAccessControl('Access');
-$a.SetAccessRuleProtection($true,$false);
-foreach ($sid in @($me,'S-1-5-18','S-1-5-32-544')) { $a.SetAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))) };
-$i.SetAccessControl($a)
-} catch { Refuse 'harden-failed' $p }
-}
-function Check($p) {
-try { $i=Get-Item -LiteralPath $p -Force } catch { Refuse 'stat-failed' $p };
-if (-not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {Refuse 'unsafe-path' $p $null};
-try {
-$a=Get-Acl -LiteralPath $p;
-$o=$a.GetOwner([Security.Principal.SecurityIdentifier]).Value;
-$rules=$a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
-} catch { Refuse 'stat-failed' $p };
-if ($o -notin $trusted) {Refuse 'foreign-owner' $p $o};
-foreach ($r in $rules) {
-if ($r.AccessControlType -eq 'Allow' -and ($r.FileSystemRights -band $writes) -and $r.IdentityReference.Value -notin ($trusted+@('S-1-3-0'))) {Refuse 'foreign-write-access' $p $null}
-}
-}
-Check $HOME;
-foreach ($d in @('.stateengine-runtime','@DIR@')) {
-$p=Join-Path $HOME $d;
-try { $exists=Test-Path -LiteralPath $p } catch { Refuse 'stat-failed' $p };
-if (-not $exists) {
-try { New-Item -ItemType Directory -Path $p | Out-Null } catch { Refuse 'create-failed' $p };
-Harden $p
-};
-Check $p
-}"#;
+function Refuse($reason,$p,$extra){$m="image-cache-refused:${reason}:${p}";if($extra){$m+=":${extra}"};Write-Output $m;exit 1}
+function Harden($p){try{$i=Get-Item -LiteralPath $p -Force;$a=$i.GetAccessControl('Access');$a.SetAccessRuleProtection($true,$false);foreach($sid in $trusted){$a.SetAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow')))};$i.SetAccessControl($a)}catch{Refuse 'harden-failed' $p}}
+function Check($p){try{$i=Get-Item -LiteralPath $p -Force}catch{Refuse 'stat-failed' $p};if(-not $i.PSIsContainer -or ($i.Attributes -band $rp)){Refuse 'unsafe-path' $p};try{$a=Get-Acl -LiteralPath $p;$o=$a.GetOwner($si).Value;$rules=$a.GetAccessRules($true,$true,$si)}catch{Refuse 'stat-failed' $p};if($o -notin $trusted){Refuse 'foreign-owner' $p $o};foreach($r in $rules){if($r.AccessControlType -eq 'Allow' -and ($r.FileSystemRights -band $writes) -and $r.IdentityReference.Value -notin $wt){Refuse 'foreign-write-access' $p}}}
+Check $HOME;foreach($d in @('.stateengine-runtime','@DIR@')){$p=Join-Path $HOME $d;try{$e=Test-Path -LiteralPath $p}catch{Refuse 'stat-failed' $p};if(-not $e){try{New-Item -ItemType Directory -Path $p|Out-Null}catch{Refuse 'create-failed' $p};Harden $p};Check $p}"#;
     script
         .replace("@INIT@", WINDOWS_TRUSTED_INIT)
         .replace("@DIR@", directory)
@@ -136,18 +108,14 @@ if test "$((0$mode & 022))" -ne 0; then printf "unsafe-mode:%s\n" "$mode"; exit 
 
 pub(crate) fn windows_acl_guards(fail: &str) -> String {
     format!(
-        r#"if ($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{{fail}}};
+        r#"if ($i.PSIsContainer -or ($i.Attributes -band $rp)) {{{fail}}};
 $a=Get-Acl -LiteralPath $p;
-if ($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {{{fail}}};
-foreach ($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {{
-if ($r.AccessControlType -eq 'Allow' -and ($r.FileSystemRights -band $writes) -and $r.IdentityReference.Value -notin ($trusted+@('S-1-3-0'))) {{{fail}}}
-}};"#
+if ($a.GetOwner($si).Value -notin $trusted) {{{fail}}};
+foreach ($r in $a.GetAccessRules($true,$true,$si)) {{if ($r.AccessControlType -eq 'Allow' -and ($r.FileSystemRights -band $writes) -and $r.IdentityReference.Value -notin $wt) {{{fail}}}}};"#
     )
 }
 
-pub(crate) const WINDOWS_TRUSTED_INIT: &str = r#"$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
-$trusted=@($me,'S-1-5-18','S-1-5-32-544');
-$writes=[Security.AccessControl.FileSystemRights] 'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership';"#;
+pub(crate) const WINDOWS_TRUSTED_INIT: &str = r#"$si=[Security.Principal.SecurityIdentifier];$rp=[IO.FileAttributes]::ReparsePoint;$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;$trusted=@($me,'S-1-5-18','S-1-5-32-544');$wt=$trusted+@('S-1-3-0');$writes=[Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership';"#;
 
 fn windows_identity(path: &str) -> String {
     format!(

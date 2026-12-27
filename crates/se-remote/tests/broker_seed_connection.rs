@@ -138,7 +138,7 @@ fn fixture_device(
 fn dummy_admission() -> Result<Admission> {
     Ok(Admission {
         scope: Scope::Registry,
-        actor: Actor::Human(se_types::HumanId::from_bytes([1; 16])?),
+        actor: Actor::Human(se_types::HumanId::from_parts(1_700_000_000_000, [1; 10])?),
         session: None,
         generation: 1,
     })
