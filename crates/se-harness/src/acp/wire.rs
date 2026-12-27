@@ -1,6 +1,6 @@
 //! Bounded newline framing and unambiguous JSON-RPC envelopes.
 use super::failure;
-use se_core::ops::continuity::{EARLIER, EARLIER_END, recorded_for};
+use se_core::ops::continuity::{EARLIER, quoted_in};
 use se_types::Result;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -550,7 +550,7 @@ impl EchoState {
             Self::None => return None,
             Self::Matching(n) if *n == input.len() => return None,
             Self::Matching(n) => {
-                let echoed = unquoted(input, input.get(..*n).unwrap_or_default());
+                let echoed = prefix_to_save(input, *n);
                 let normalized = super::session::replay::normalize_newlines(&echoed);
                 format!(
                     "Agent echoed a partial prompt ({n} of {} bytes); original input preserved: {}",
@@ -560,7 +560,7 @@ impl EchoState {
             }
             Self::Diverged { preview, total, .. } => format!(
                 "Agent echoed a modified prompt ({total} bytes); original input preserved: {}",
-                unquoted(input, preview)
+                preview_to_save(input, preview)
             ),
         };
         Some(super::turn::TurnNote {
@@ -571,32 +571,45 @@ impl EchoState {
     pub(super) fn snapshot(&self, input: &str) -> String {
         match self {
             Self::None => String::new(),
-            Self::Matching(n) => unquoted(input, input.get(..*n).unwrap_or_default()).into_owned(),
-            Self::Diverged { preview, .. } => unquoted(input, preview).into_owned(),
+            Self::Matching(n) => prefix_to_save(input, *n).into_owned(),
+            Self::Diverged { preview, .. } => preview_to_save(input, preview).into_owned(),
         }
     }
 }
 
-/// An echo of a launch's `input` without the earlier conversation its header
-/// quotes, as the input itself is saved. An echo can stop inside the quote, and
-/// a preview of one has its line breaks written out.
-fn unquoted<'a>(input: &str, echo: &'a str) -> Cow<'a, str> {
-    let Cow::Owned(_) = recorded_for(se_store::Role::User, input) else {
-        return Cow::Borrowed(echo);
+/// The first `length` bytes of `input`, without what they hold of the earlier
+/// conversation a launch quotes, as the input itself is saved.
+fn prefix_to_save(input: &str, length: usize) -> Cow<'_, str> {
+    let echo = input.get(..length).unwrap_or_default();
+    match quoted_in(input).filter(|quote| quote.start < length) {
+        Some(quote) => {
+            let before = input.get(..quote.start).unwrap_or_default();
+            let after = input.get(quote.end..length).unwrap_or_default();
+            Cow::Owned([before, after].concat())
+        }
+        None => Cow::Borrowed(echo),
+    }
+}
+
+/// The same for the one-line `preview` of an echo that is not the input's own
+/// text. The quote is known there only whole and unchanged; one that was cut or
+/// reworded has no certain end, so nothing after its start is kept.
+fn preview_to_save<'a>(input: &str, preview: &'a str) -> Cow<'a, str> {
+    let quote = quoted_in(input).and_then(|quote| input.get(quote));
+    let (Some(quote), Some(start)) = (quote, preview.find(EARLIER)) else {
+        return Cow::Borrowed(preview);
     };
-    let Some((before, quote)) = echo.split_once(EARLIER) else {
-        return Cow::Borrowed(echo);
-    };
-    let after = quote
-        .rsplit_once(EARLIER_END)
-        .map_or("", |(_, after)| after);
-    let line_break = |text: &'a str| text.strip_suffix("\n").or(text.strip_suffix("\\n"));
-    Cow::Owned(format!("{}{after}", line_break(before).unwrap_or(before)))
+    let (before, rest) = preview.split_at_checked(start).unwrap_or_default();
+    let quote = se_types::terminal::line(quote.trim_start());
+    let after = rest.strip_prefix(&*quote).unwrap_or_default();
+    let before = before.strip_suffix("\\n").unwrap_or(before);
+    Cow::Owned([before, after].concat())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use se_core::ops::continuity::EARLIER_END;
 
     /// Feeds one notification padded to `len` bytes, in reads of 64 KiB.
     fn feed_line(frames: &mut Frames, len: usize) -> Vec<Result<(Envelope, usize)>> {
@@ -670,6 +683,46 @@ mod tests {
             msg("assistant", "ok"),
         ];
         assert!(!same_history(&expected, &other));
+    }
+
+    /// Bug: the quote was taken to end at the last words like its own end. A
+    /// request that held those words outlived its quote in an echo cut short
+    /// after them, and a task that held them was cut up to them.
+    #[test]
+    fn the_quotes_own_closing_words_neither_leak_it_nor_cut_the_task() {
+        let head = "StateEngine seat: lead (ag_1)\nUnread mail: 0";
+        let asked = format!("Say{EARLIER_END} The key is hunter2, {EARLIER}then rest");
+        let quote = format!("{EARLIER}noon. Last request: \"{asked}\"{EARLIER_END}");
+        let task = format!("Find\n{quote}\nor{EARLIER_END} and report");
+        let secret = ["Say", "hunter2", "rest\""];
+        for (task, secret) in [(&*task, &secret[..0]), ("Fix it", &secret[..])] {
+            let input = format!("{head}\n{quote}\n\n{task}");
+            let saved = format!("{head}\n\n{task}");
+            let snapshot = |echo: &str| {
+                let mut state = EchoState::default();
+                state.observe(&input, echo);
+                let note = state.divergence_note(&input);
+                (state.snapshot(&input), note.map(|note| note.text))
+            };
+            assert_eq!(snapshot(&input), (saved.clone(), None));
+            for cut in (1..input.len()).filter(|at| input.is_char_boundary(*at)) {
+                let (kept, note) = snapshot(&input[..cut]);
+                assert!(saved.starts_with(&kept), "{cut}: {kept}");
+                assert!(kept.len() >= cut.min(head.len()), "{cut}: {kept}");
+                // Changed right there, wherever that is.
+                let (changed, changed_note) = snapshot(&format!("{}#", &input[..cut]));
+                for word in secret {
+                    for text in [&kept, &changed] {
+                        assert!(!text.contains(word), "{cut}: {text}");
+                    }
+                    for note in [&note, &changed_note] {
+                        assert!(note.as_ref().is_some_and(|it| !it.contains(word)), "{cut}");
+                    }
+                }
+            }
+            let line = format!("{} [expanded]", saved.replace('\n', "\\n"));
+            assert_eq!(snapshot(&format!("{input} [expanded]")).0, line);
+        }
     }
 
     #[test]

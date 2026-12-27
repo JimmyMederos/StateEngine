@@ -4,7 +4,7 @@
 use super::read;
 use se_store::{EventBody, Provider, Role, Snapshot, StoredEvent, StoredText};
 use se_types::{Omission, OmissionReason, Page, Result, StopReason, Window};
-use std::{borrow::Cow, num::NonZeroU64};
+use std::{borrow::Cow, num::NonZeroU64, ops::Range};
 
 /// Turns read to find them. The last request may be a day of work back.
 const READ: u16 = 200;
@@ -371,11 +371,25 @@ pub fn recorded_for(role: Role, text: &str) -> Cow<'_, str> {
 }
 
 fn recorded(text: &str) -> Option<String> {
-    let (before, header, task) = launch(text)?;
-    let quote = |line: &&str| line.starts_with(EARLIER) && line.ends_with(EARLIER_END);
-    let kept: Vec<_> = header.split('\n').filter(|line| !quote(line)).collect();
-    let kept = kept.join("\n");
-    (kept.len() < header.len()).then(|| format!("{before}{kept}\n\n{task}"))
+    let quote = quoted_in(text)?;
+    Some([text.get(..quote.start)?, text.get(quote.end..)?].concat())
+}
+
+/// Where the header of a launch quotes an earlier conversation: that line, with
+/// the line break before it. The quote and the task may hold any words, those
+/// that open and end the line among them; only its place tells it apart.
+pub fn quoted_in(text: &str) -> Option<Range<usize>> {
+    let (before, header, _) = launch(text)?;
+    let mut end = before.len();
+    for line in header.split_inclusive('\n') {
+        let start = end;
+        end += line.len();
+        let line = line.trim_end_matches('\n');
+        if line.starts_with(EARLIER) && line.ends_with(EARLIER_END) {
+            return Some(start.checked_sub(1)?..start + line.len());
+        }
+    }
+    None
 }
 
 fn automated(text: &str) -> bool {

@@ -370,21 +370,18 @@ fn followup_sections(value: &ResumeOutput, names: &Names, out: &mut impl Write) 
     // the command that reads it reads nothing else.
     let alone = |omitted: &Omission| omitted.section == "provider_summary";
     for omitted in &value.omissions {
-        let raw_command = if omitted.command.is_empty() {
-            let mut others = value.omissions.iter().filter(|other| !alone(other));
-            others
-                .find(|other| {
-                    !alone(omitted) && other.tool == omitted.tool && !other.command.is_empty()
-                })
-                .or_else(|| {
-                    value
-                        .omissions
-                        .iter()
-                        .find(|other| other.section == "recovery_commands")
-                })
-                .map_or(omitted.tool.as_str(), |other| other.command.as_str())
-        } else {
+        let raw_command = if !omitted.command.is_empty() {
             &omitted.command
+        } else if alone(omitted) {
+            &omitted.tool
+        } else {
+            let lends = |other: &&Omission| !alone(other) && !other.command.is_empty();
+            let mut others = value.omissions.iter().filter(lends);
+            others
+                .clone()
+                .find(|other| other.tool == omitted.tool)
+                .or_else(|| others.find(|other| other.section == "recovery_commands"))
+                .map_or(&omitted.tool, |other| &other.command)
         };
         writeln!(
             out,
@@ -568,6 +565,20 @@ mod tests {
         let text = shown(vec![own, left("recent_turns", ""), turns])?;
         assert_eq!(text.matches("--event ev_1").count(), 1, "{text}");
         assert_eq!(text.matches(listing).count(), 2, "{text}");
+        // Nor does the read that restores the other commands stand in for it.
+        let mut shared = left("recovery_commands", "se resume --budget 65536");
+        shared.tool = "stateengine_resume".into();
+        let (summary, turns) = (left("provider_summary", ""), left("recent_turns", ""));
+        let text = shown(vec![summary, turns, shared])?;
+        let restored = "(1 item(s); byte budget): se resume --budget 65536";
+        assert!(
+            text.contains(&format!("Omitted recent_turns {restored}")),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("Omitted provider_summary {restored}")),
+            "{text}"
+        );
         Ok(())
     }
 
