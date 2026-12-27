@@ -145,7 +145,7 @@ fn dummy_admission() -> Result<Admission> {
 }
 
 async fn list_marker(
-    broker: &RemoteBroker,
+    broker: &RemoteBroker<TestBudget>,
     admission: &Admission,
 ) -> std::result::Result<String, Box<dyn std::error::Error>> {
     let binding = broker
