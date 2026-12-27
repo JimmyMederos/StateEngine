@@ -149,7 +149,7 @@ fn codex_thread_start_and_resume_request_user_approvals_reviewer() -> Check {
 }
 
 #[test]
-fn verify_thread_accepts_user_and_legacy_omission_when_asking() -> Check {
+fn verify_thread_accepts_user_reviewer_when_asking() -> Check {
     let dir = std::env::current_dir()?;
     let saved = ProviderSessionId::new("thread-parent")?;
 
@@ -170,13 +170,11 @@ fn verify_thread_accepts_user_and_legacy_omission_when_asking() -> Check {
             mcp_port: 21345,
             socket: None,
         };
-        for reviewer in [Some(json!("user")), None] {
-            let reply = thread_reply(&dir, wire_policy, "thread-1", None, reviewer);
-            assert_eq!(
-                verify_thread(&start_plan, &reply, None)?.as_str(),
-                "thread-1"
-            );
-        }
+        let reply = thread_reply(&dir, wire_policy, "thread-1", None, Some(json!("user")));
+        assert_eq!(
+            verify_thread(&start_plan, &reply, None)?.as_str(),
+            "thread-1"
+        );
 
         let (resume_req, resume_res) = make_request(
             &dir,
@@ -207,7 +205,7 @@ fn verify_thread_accepts_user_and_legacy_omission_when_asking() -> Check {
 }
 
 #[test]
-fn verify_thread_refuses_non_user_reviewer_when_asking() -> Check {
+fn verify_thread_refuses_non_user_or_omitted_reviewer_when_asking() -> Check {
     let dir = std::env::current_dir()?;
     let saved = ProviderSessionId::new("thread-parent")?;
 
@@ -243,29 +241,26 @@ fn verify_thread_refuses_non_user_reviewer_when_asking() -> Check {
         };
 
         for bad in [
-            json!("auto_review"),
-            json!("guardian_subagent"),
-            Value::Null,
-            json!(true),
-            json!(42),
-            json!({"reviewer": "user"}),
+            None,
+            Some(json!("auto_review")),
+            Some(json!("guardian_subagent")),
+            Some(Value::Null),
+            Some(json!(true)),
+            Some(json!(42)),
+            Some(json!({"reviewer": "user"})),
         ] {
-            let expected_echo = bad.to_string();
+            let expected_echo = bad
+                .as_ref()
+                .map_or_else(|| "nothing".to_owned(), Value::to_string);
             let cases = [
                 (
                     &start_plan,
-                    thread_reply(&dir, wire_policy, "thread-1", None, Some(bad.clone())),
+                    thread_reply(&dir, wire_policy, "thread-1", None, bad.clone()),
                     None,
                 ),
                 (
                     &resume_plan,
-                    thread_reply(
-                        &dir,
-                        wire_policy,
-                        "thread-child",
-                        Some(saved.as_str()),
-                        Some(bad),
-                    ),
+                    thread_reply(&dir, wire_policy, "thread-child", Some(saved.as_str()), bad),
                     Some(&saved),
                 ),
             ];
@@ -281,6 +276,15 @@ fn verify_thread_refuses_non_user_reviewer_when_asking() -> Check {
                 assert!(
                     message.contains("approvalsReviewer") && message.contains(&expected_echo),
                     "error must name approvalsReviewer and echoed {expected_echo}: {message}"
+                );
+                let Detail::ProviderIncompatible(info) = err.body.detail() else {
+                    return Err("expected ProviderIncompatible detail".into());
+                };
+                assert!(
+                    info.next_step.contains("close any other client")
+                        && info.next_step.contains("fresh or forked thread"),
+                    "next_step should guide recovery: {}",
+                    info.next_step
                 );
             }
         }
@@ -393,16 +397,73 @@ mod handshake {
         echoed_reviewer: Option<Value>,
         reply_thread_id: &'static str,
         reply_forked_from: Option<&'static str>,
+        recovery_reply: Option<(&'static str, Option<Value>)>,
+    }
+
+    struct ServerReplyConfig {
+        cwd: PathBuf,
+        policy: &'static str,
+        status: &'static str,
+        reviewer: Option<Value>,
+        thread_id: &'static str,
+        forked_from: Option<&'static str>,
+        recovery_reply: Option<(&'static str, Option<Value>)>,
     }
 
     type RecordedRequests = Arc<Mutex<Vec<(String, Value)>>>;
 
     struct HandshakeRun {
+        harness: CodexHarness,
+        request: HarnessRequest,
         outcome: se_types::Result<se_harness::LaunchOutcome>,
         seen: Vec<(String, Value)>,
         recorded: RecordedRequests,
         server: tokio::task::JoinHandle<()>,
         _root: directory::PrivateDirectory,
+    }
+
+    fn build_rpc_reply(cfg: &ServerReplyConfig, id: Value, method: &str, params: &Value) -> Value {
+        match method {
+            "initialize" => json!({"id": id, "result": {"userAgent": "codex-test"}}),
+            "config/read" => json!({
+                "id": id,
+                "error": {"code": -32601, "message": "method not found"}
+            }),
+            "thread/read" => json!({
+                "id": id,
+                "result": {"thread": {"status": {"type": cfg.status}}}
+            }),
+            "thread/resume" if params.get("config").is_none() => {
+                let (pol, rev) = cfg
+                    .recovery_reply
+                    .clone()
+                    .unwrap_or((cfg.policy, cfg.reviewer.clone()));
+                let mut res = json!({
+                    "thread": {
+                        "id": cfg.thread_id,
+                        "turns": [],
+                        "status": {"type": "idle"},
+                    },
+                    "approvalPolicy": pol,
+                });
+                if let Some(rev) = rev {
+                    res["approvalsReviewer"] = rev;
+                }
+                json!({"id": id, "result": res})
+            }
+            "thread/start" | "thread/resume" | "thread/fork" => json!({
+                "id": id,
+                "result": thread_reply(
+                    &cfg.cwd,
+                    cfg.policy,
+                    cfg.thread_id,
+                    cfg.forked_from,
+                    cfg.reviewer.clone(),
+                )
+            }),
+            "turn/start" => json!({"id": id, "result": {"turn": {"id": "turn-1"}}}),
+            _ => json!({"id": id, "result": {}}),
+        }
     }
 
     fn spawn_ws_server(
@@ -412,70 +473,54 @@ mod handshake {
     ) -> (RecordedRequests, tokio::task::JoinHandle<()>) {
         let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let recorded_server = recorded.clone();
-        let reply_policy = match scenario.approval {
-            Approval::Never => "never",
-            Approval::OnRequest => "on-request",
-            Approval::Untrusted => "untrusted",
+        let cfg = ServerReplyConfig {
+            cwd: reply_cwd,
+            policy: match scenario.approval {
+                Approval::Never => "never",
+                Approval::OnRequest => "on-request",
+                Approval::Untrusted => "untrusted",
+            },
+            status: scenario.thread_read_status,
+            reviewer: scenario.echoed_reviewer.clone(),
+            thread_id: scenario.reply_thread_id,
+            forked_from: scenario.reply_forked_from,
+            recovery_reply: scenario.recovery_reply.clone(),
         };
-        let status = scenario.thread_read_status;
-        let echoed_reviewer = scenario.echoed_reviewer.clone();
-        let reply_thread_id = scenario.reply_thread_id;
-        let reply_forked_from = scenario.reply_forked_from;
-
+        let max_conns = if cfg.recovery_reply.is_some() { 2 } else { 1 };
         let server = tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
-                return;
-            };
-            let (mut writer, mut reader) = ws.split();
-            while let Some(Ok(frame)) = reader.next().await {
-                let text = match frame {
-                    WsMessage::Text(text) => text,
-                    WsMessage::Close(_) => break,
-                    _ => continue,
-                };
-                let Ok(message): Result<Value, _> = serde_json::from_str(&text) else {
+            for _ in 0..max_conns {
+                let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                let method = message["method"].as_str().unwrap_or_default().to_owned();
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
-                if let Ok(mut log) = recorded_server.lock() {
-                    log.push((method.clone(), params));
-                }
-                let Some(id) = message.get("id").cloned() else {
+                let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
                     continue;
                 };
-                let response = match method.as_str() {
-                    "initialize" => json!({"id": id, "result": {"userAgent": "codex-test"}}),
-                    "config/read" => json!({
-                        "id": id,
-                        "error": {"code": -32601, "message": "method not found"}
-                    }),
-                    "thread/read" => json!({
-                        "id": id,
-                        "result": {"thread": {"status": {"type": status}}}
-                    }),
-                    "thread/start" | "thread/resume" | "thread/fork" => json!({
-                        "id": id,
-                        "result": thread_reply(
-                            &reply_cwd,
-                            reply_policy,
-                            reply_thread_id,
-                            reply_forked_from,
-                            echoed_reviewer.clone(),
-                        )
-                    }),
-                    "turn/start" => json!({"id": id, "result": {"turn": {"id": "turn-1"}}}),
-                    _ => json!({"id": id, "result": {}}),
-                };
-                if writer
-                    .send(WsMessage::text(response.to_string()))
-                    .await
-                    .is_err()
-                {
-                    break;
+                let (mut writer, mut reader) = ws.split();
+                while let Some(Ok(frame)) = reader.next().await {
+                    let text = match frame {
+                        WsMessage::Text(text) => text,
+                        WsMessage::Close(_) => break,
+                        _ => continue,
+                    };
+                    let Ok(message): Result<Value, _> = serde_json::from_str(&text) else {
+                        break;
+                    };
+                    let method = message["method"].as_str().unwrap_or_default().to_owned();
+                    let params = message.get("params").cloned().unwrap_or(Value::Null);
+                    if let Ok(mut log) = recorded_server.lock() {
+                        log.push((method.clone(), params.clone()));
+                    }
+                    let Some(id) = message.get("id").cloned() else {
+                        continue;
+                    };
+                    let response = build_rpc_reply(&cfg, id, &method, &params);
+                    if writer
+                        .send(WsMessage::text(response.to_string()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
         });
@@ -493,7 +538,12 @@ mod handshake {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
         let fake_codex = root.join("codex");
-        std::fs::write(&fake_codex, "#!/bin/sh\necho 'codex-cli 0.152.0'\n")?;
+        std::fs::write(
+            &fake_codex,
+            "#!/bin/sh
+echo 'codex-cli 0.152.0'
+",
+        )?;
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700))?;
 
         let (mut request, _) = make_request(&work_dir, scenario.approval, scenario.resume.clone())?;
@@ -552,6 +602,8 @@ mod handshake {
             .await;
         let seen = recorded.lock().map_err(|_| "recorded lock")?.clone();
         Ok(HandshakeRun {
+            harness,
+            request,
             outcome,
             seen,
             recorded,
@@ -560,11 +612,42 @@ mod handshake {
         })
     }
 
-    #[tokio::test]
-    async fn handshake_start_resume_and_fork_send_user_approvals_reviewer() -> Check {
-        let cx = CallContext::new(Generation::new(1)?, Duration::from_secs(10));
+    async fn assert_handshake_refused(
+        expected_method: &str,
+        scenario: Scenario,
+        expected_echo: &str,
+    ) -> Check {
+        let run = run_handshake(scenario).await?;
+        let err = run
+            .outcome
+            .err()
+            .ok_or("mismatched or omitted approvalsReviewer must fail attach_transport")?;
+        assert!(
+            matches!(err.body.detail(), Detail::ProviderIncompatible(_)),
+            "expected incompatible refusal for {expected_method}, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("approvalsReviewer") && message.contains(expected_echo),
+            "refusal for {expected_method} must name approvalsReviewer and {expected_echo}: {message}"
+        );
+        let req = run
+            .seen
+            .iter()
+            .find(|(m, _)| m == expected_method)
+            .ok_or("expected thread request missing")?;
+        assert_eq!(req.1["approvalsReviewer"], "user");
+        assert!(
+            !run.seen.iter().any(|(m, _)| m == "turn/start"),
+            "no turn/start may be sent after reviewer mismatch on {expected_method}"
+        );
+        run.server.abort();
+        Ok(())
+    }
 
-        // 1. Fresh thread/start with explicit `"user"` echo -> succeeds and starts initial turn.
+    #[tokio::test]
+    async fn handshake_start_sends_user_approvals_reviewer_and_starts_turn() -> Check {
+        let cx = CallContext::new(Generation::new(1)?, Duration::from_secs(10));
         let run = run_handshake(Scenario {
             approval: Approval::OnRequest,
             resume: Read::Absent {
@@ -574,6 +657,7 @@ mod handshake {
             echoed_reviewer: Some(json!("user")),
             reply_thread_id: "thread-start-1",
             reply_forked_from: None,
+            recovery_reply: None,
         })
         .await?;
         let outcome = run.outcome?;
@@ -583,23 +667,25 @@ mod handshake {
             .find(|(method, _)| method == "thread/start")
             .ok_or("missing thread/start request")?;
         assert_eq!(start_req.1["approvalsReviewer"], "user");
-        outcome.binding.start_initial(cx.clone()).await?;
+        outcome.binding.start_initial(cx).await?;
         let after = run.recorded.lock().map_err(|_| "recorded lock")?.clone();
         assert!(after.iter().any(|(method, _)| method == "turn/start"));
         drop(outcome);
         run.server.abort();
+        Ok(())
+    }
 
-        // 2. Resume (`thread/read` reports idle) -> sends `"thread/resume"` with `"user"`.
+    #[tokio::test]
+    async fn handshake_resume_sends_user_approvals_reviewer() -> Check {
         let saved = ProviderSessionId::new("thread-saved")?;
         let run = run_handshake(Scenario {
             approval: Approval::Untrusted,
-            resume: Read::Present {
-                value: saved.clone(),
-            },
+            resume: Read::Present { value: saved },
             thread_read_status: "idle",
-            echoed_reviewer: None,
+            echoed_reviewer: Some(json!("user")),
             reply_thread_id: "thread-saved",
             reply_forked_from: None,
+            recovery_reply: None,
         })
         .await?;
         let outcome = run.outcome?;
@@ -611,8 +697,12 @@ mod handshake {
         assert_eq!(resume_req.1["approvalsReviewer"], "user");
         drop(outcome);
         run.server.abort();
+        Ok(())
+    }
 
-        // 3. Fork (`thread/read` reports systemError) -> sends `"thread/fork"` with `"user"`.
+    #[tokio::test]
+    async fn handshake_fork_sends_user_approvals_reviewer() -> Check {
+        let saved = ProviderSessionId::new("thread-saved")?;
         let run = run_handshake(Scenario {
             approval: Approval::OnRequest,
             resume: Read::Present { value: saved },
@@ -620,6 +710,7 @@ mod handshake {
             echoed_reviewer: Some(json!("user")),
             reply_thread_id: "thread-forked",
             reply_forked_from: Some("thread-saved"),
+            recovery_reply: None,
         })
         .await?;
         let outcome = run.outcome?;
@@ -631,84 +722,74 @@ mod handshake {
         assert_eq!(fork_req.1["approvalsReviewer"], "user");
         drop(outcome);
         run.server.abort();
-
         Ok(())
     }
 
     #[tokio::test]
-    async fn handshake_refuses_mismatched_approvals_reviewer_without_starting_turn() -> Check {
+    async fn handshake_refuses_mismatched_or_omitted_reviewer_without_starting_turn() -> Check {
         let saved = ProviderSessionId::new("thread-saved")?;
-        let cases = [
-            (
-                "thread/start",
-                Scenario {
-                    approval: Approval::OnRequest,
-                    resume: Read::Absent {
-                        checked: "fresh".into(),
-                    },
-                    thread_read_status: "idle",
-                    echoed_reviewer: Some(json!("auto_review")),
-                    reply_thread_id: "thread-bad-1",
-                    reply_forked_from: None,
+        assert_handshake_refused(
+            "thread/start",
+            Scenario {
+                approval: Approval::OnRequest,
+                resume: Read::Absent {
+                    checked: "fresh".into(),
                 },
-                "\"auto_review\"",
-            ),
-            (
-                "thread/resume",
-                Scenario {
-                    approval: Approval::Untrusted,
-                    resume: Read::Present {
-                        value: saved.clone(),
-                    },
-                    thread_read_status: "idle",
-                    echoed_reviewer: Some(json!("guardian_subagent")),
-                    reply_thread_id: "thread-saved",
-                    reply_forked_from: None,
+                thread_read_status: "idle",
+                echoed_reviewer: Some(json!("auto_review")),
+                reply_thread_id: "thread-bad-1",
+                reply_forked_from: None,
+                recovery_reply: None,
+            },
+            "\"auto_review\"",
+        )
+        .await?;
+        assert_handshake_refused(
+            "thread/start",
+            Scenario {
+                approval: Approval::OnRequest,
+                resume: Read::Absent {
+                    checked: "fresh".into(),
                 },
-                "\"guardian_subagent\"",
-            ),
-            (
-                "thread/fork",
-                Scenario {
-                    approval: Approval::OnRequest,
-                    resume: Read::Present { value: saved },
-                    thread_read_status: "systemError",
-                    echoed_reviewer: Some(json!(true)),
-                    reply_thread_id: "thread-forked",
-                    reply_forked_from: Some("thread-saved"),
+                thread_read_status: "idle",
+                echoed_reviewer: None,
+                reply_thread_id: "thread-bad-omitted",
+                reply_forked_from: None,
+                recovery_reply: None,
+            },
+            "nothing",
+        )
+        .await?;
+        assert_handshake_refused(
+            "thread/resume",
+            Scenario {
+                approval: Approval::Untrusted,
+                resume: Read::Present {
+                    value: saved.clone(),
                 },
-                "true",
-            ),
-        ];
-
-        for (expected_method, scenario, expected_echo) in cases {
-            let run = run_handshake(scenario).await?;
-            let err = run
-                .outcome
-                .err()
-                .ok_or("mismatched approvalsReviewer must fail attach_transport")?;
-            assert!(
-                matches!(err.body.detail(), Detail::ProviderIncompatible(_)),
-                "expected incompatible refusal for {expected_method}, got {err:?}"
-            );
-            let message = err.to_string();
-            assert!(
-                message.contains("approvalsReviewer") && message.contains(expected_echo),
-                "refusal for {expected_method} must name approvalsReviewer and {expected_echo}: {message}"
-            );
-            let req = run
-                .seen
-                .iter()
-                .find(|(method, _)| method == expected_method)
-                .ok_or("expected thread request missing")?;
-            assert_eq!(req.1["approvalsReviewer"], "user");
-            assert!(
-                !run.seen.iter().any(|(method, _)| method == "turn/start"),
-                "no turn/start may be sent after reviewer mismatch on {expected_method}"
-            );
-            run.server.abort();
-        }
-        Ok(())
+                thread_read_status: "idle",
+                echoed_reviewer: Some(json!("guardian_subagent")),
+                reply_thread_id: "thread-saved",
+                reply_forked_from: None,
+                recovery_reply: None,
+            },
+            "\"guardian_subagent\"",
+        )
+        .await?;
+        assert_handshake_refused(
+            "thread/fork",
+            Scenario {
+                approval: Approval::OnRequest,
+                resume: Read::Present { value: saved },
+                thread_read_status: "systemError",
+                echoed_reviewer: Some(json!(true)),
+                reply_thread_id: "thread-forked",
+                reply_forked_from: Some("thread-saved"),
+                recovery_reply: None,
+            },
+            "true",
+        )
+        .await
     }
 
     #[tokio::test]
@@ -723,6 +804,7 @@ mod handshake {
             echoed_reviewer: Some(json!("auto_review")),
             reply_thread_id: "thread-never",
             reply_forked_from: None,
+            recovery_reply: None,
         })
         .await?;
         let outcome = run.outcome?;
@@ -731,6 +813,79 @@ mod handshake {
         assert!(after.iter().any(|(method, _)| method == "turn/start"));
         drop(outcome);
         run.server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_enforces_user_approvals_reviewer() -> Check {
+        let cases = [
+            (
+                "on-request",
+                Some(json!("auto_review")),
+                Some("\"auto_review\""),
+            ),
+            ("on-request", None, Some("nothing")),
+            (
+                "untrusted",
+                Some(json!("guardian_subagent")),
+                Some("\"guardian_subagent\""),
+            ),
+            ("on-request", Some(json!("user")), None),
+            ("never", Some(json!("auto_review")), None),
+            ("never", None, None),
+        ];
+        for (recovery_policy, recovery_reviewer, expected_err_echo) in cases {
+            let run = run_handshake(Scenario {
+                approval: Approval::OnRequest,
+                resume: Read::Absent {
+                    checked: "fresh".into(),
+                },
+                thread_read_status: "idle",
+                echoed_reviewer: Some(json!("user")),
+                reply_thread_id: "thread-recover-1",
+                reply_forked_from: None,
+                recovery_reply: Some((recovery_policy, recovery_reviewer)),
+            })
+            .await?;
+            let initial = run.outcome?;
+            let conversation = initial.witness.conversation.clone();
+            let cx = CallContext::new(Generation::new(2)?, Duration::from_secs(10));
+            run.harness
+                .close_binding(&initial.binding, cx.clone())
+                .await?;
+            drop(initial);
+
+            let recovered = run
+                .harness
+                .recover(&run.request.identity, &conversation, None, false, cx)
+                .await;
+            let all = run.recorded.lock().map_err(|_| "recorded lock")?.clone();
+            let resume_req = all
+                .iter()
+                .find(|(m, p)| m == "thread/resume" && p.get("config").is_none())
+                .ok_or("missing recovery thread/resume request")?;
+            assert_eq!(resume_req.1["threadId"], conversation.as_str());
+            assert_eq!(resume_req.1["approvalsReviewer"], "user");
+
+            match expected_err_echo {
+                Some(echo) => {
+                    let err = recovered
+                        .err()
+                        .ok_or("recovery must refuse mismatched or omitted reviewer")?;
+                    assert!(
+                        matches!(err.body.detail(), Detail::ProviderIncompatible(_)),
+                        "expected incompatible recovery refusal, got {err:?}"
+                    );
+                    let message = err.to_string();
+                    assert!(
+                        message.contains("approvalsReviewer") && message.contains(echo),
+                        "recovery refusal must name approvalsReviewer and {echo}: {message}"
+                    );
+                }
+                None => drop(recovered?),
+            }
+            run.server.abort();
+        }
         Ok(())
     }
 }

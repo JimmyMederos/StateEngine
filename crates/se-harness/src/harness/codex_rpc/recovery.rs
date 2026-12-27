@@ -42,23 +42,21 @@ impl CodexHarness {
                     &context(cx.generation, deadline.remaining()?),
                 )
                 .await?;
-            if let Err(error) = resume_recovered_thread(
-                &binding,
-                identity,
-                conversation,
-                transcript,
-                &deadline,
-                &cx,
-            )
-            .await
-            {
-                let _ = close(&binding, &cx).await;
-                return Err(error);
+            let ready = async {
+                resume_recovered_thread(
+                    &binding,
+                    identity,
+                    conversation,
+                    transcript,
+                    &deadline,
+                    &cx,
+                )
+                .await?;
+                self.verify_endpoint_after_resume(identity, socket, &deadline)
+                    .await
             }
-            if let Err(error) = self
-                .verify_endpoint_after_resume(identity, socket, &deadline)
-                .await
-            {
+            .await;
+            if let Err(error) = ready {
                 let _ = close(&binding, &cx).await;
                 return Err(error);
             }
@@ -115,10 +113,11 @@ async fn resume_recovered_thread(
             &context(cx.generation, deadline.remaining()?),
         )
         .await?;
+    let params = json!({"threadId": conversation.as_str(), "approvalsReviewer": input::USER_APPROVALS_REVIEWER});
     let response = binding
         .request(
             "thread/resume",
-            json!({"threadId":conversation.as_str()}),
+            params,
             &context(cx.generation, deadline.remaining()?),
         )
         .await?;
@@ -128,22 +127,18 @@ async fn resume_recovered_thread(
             "the exact original conversation",
         ));
     }
+    input::verify_recovered_approvals_reviewer(&response)?;
     if let Some(pin) = transcript {
+        let rollout_err = |what| SeError::invalid("Codex restart rollout", what);
         let path = response
             .pointer("/thread/path")
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                SeError::invalid(
-                    "Codex restart rollout",
-                    "the provider-reported persistent path",
-                )
-            })?;
+            .ok_or_else(|| rollout_err("the provider-reported persistent path"))?;
         if pin.identity != *identity
             || pin.conversation != *conversation
             || pin.path.to_local()? != Path::new(path)
         {
-            return Err(SeError::invalid(
-                "Codex restart rollout",
+            return Err(rollout_err(
                 "the original protected path, conversation and session",
             ));
         }

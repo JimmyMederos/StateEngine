@@ -23,7 +23,14 @@ pub fn initialize() -> Value {
     }, "capabilities": {"experimentalApi":true}})
 }
 
-const USER_APPROVALS_REVIEWER: &str = "user";
+pub(crate) const USER_APPROVALS_REVIEWER: &str = "user";
+
+fn policy_mismatch(detail: &str) -> SeError {
+    incompatible(
+        &format!("the provider did not echo the selected policy — {detail}"),
+        "Correct the provider/profile configuration, or close any other client holding this thread and start a fresh or forked thread; the host will not widen policy to continue.",
+    )
+}
 
 fn approval(policy: &ResolvedProfile) -> &'static str {
     match policy.approval {
@@ -298,8 +305,7 @@ pub fn verify_thread(
         ("sandbox", expected),
         ("cwd", json!(path(&cwd)?)),
     ];
-    // Codex app-server v2 echoes `approvalsReviewer` at the top level; older builds omit it.
-    if launch.resolved.approval != Approval::Never && result.get("approvalsReviewer").is_some() {
+    if launch.resolved.approval != Approval::Never {
         wanted.push(("approvalsReviewer", json!(USER_APPROVALS_REVIEWER)));
     }
     let settings = &launch.request.profile.provider_settings;
@@ -322,13 +328,7 @@ pub fn verify_thread(
         })
         .collect::<Vec<_>>();
     if !mismatches.is_empty() {
-        return Err(incompatible(
-            &format!(
-                "the provider did not echo the selected policy — {}",
-                mismatches.join("; ")
-            ),
-            "Correct the provider/profile configuration; the host will not widen policy to continue.",
-        ));
+        return Err(policy_mismatch(&mismatches.join("; ")));
     }
     let id = result
         .pointer("/thread/id")
@@ -357,6 +357,22 @@ pub fn verify_thread(
         ));
     }
     Ok(id)
+}
+
+/// Refuse recovered threads whose approval policy can prompt unless Codex
+/// echoes `approvalsReviewer: "user"`.
+pub(crate) fn verify_recovered_approvals_reviewer(result: &Value) -> Result<()> {
+    if result.get("approvalPolicy").and_then(Value::as_str) == Some("never")
+        || result.get("approvalsReviewer").and_then(Value::as_str) == Some(USER_APPROVALS_REVIEWER)
+    {
+        return Ok(());
+    }
+    let echoed = result
+        .get("approvalsReviewer")
+        .map_or_else(|| "nothing".to_owned(), Value::to_string);
+    Err(policy_mismatch(&format!(
+        "approvalsReviewer: expected \"{USER_APPROVALS_REVIEWER}\", provider echoed {echoed}"
+    )))
 }
 
 pub fn turn(
@@ -554,45 +570,18 @@ pub fn forwarder_invocation(
 /// Codex receives its own login/configuration variables, never another
 /// provider's API credentials or operator/fleet authority.
 pub fn provider_environment() -> Vec<(OsString, OsString)> {
-    const ALLOWED: &[&str] = &[
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "LANG",
-        "TZ",
-        "TMPDIR",
-        "TERM",
-        "SSH_AUTH_SOCK",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "XDG_RUNTIME_DIR",
-        "CODEX_HOME",
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "SystemRoot",
-        "windir",
-        "ComSpec",
-        "PATHEXT",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "TEMP",
-        "TMP",
-        "ProgramData",
-        "ProgramFiles",
-        "ProgramW6432",
-        "DISPLAY",
-        "XAUTHORITY",
-    ];
+    const ALLOWED: &str = concat!(
+        "PATH HOME USER LOGNAME SHELL LANG TZ TMPDIR TERM SSH_AUTH_SOCK ",
+        "XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR ",
+        "CODEX_HOME OPENAI_API_KEY OPENAI_BASE_URL SystemRoot windir ComSpec PATHEXT ",
+        "USERPROFILE APPDATA LOCALAPPDATA TEMP TMP ProgramData ProgramFiles ProgramW6432 ",
+        "DISPLAY XAUTHORITY",
+    );
     std::env::vars_os()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
             ALLOWED
-                .iter()
+                .split_ascii_whitespace()
                 .any(|allowed| allowed.eq_ignore_ascii_case(&name))
                 || crate::network_env::is_network_environment(&name)
                 || name.starts_with("LC_")
