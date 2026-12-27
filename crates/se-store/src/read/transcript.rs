@@ -125,11 +125,10 @@ impl SqliteSnapshot {
             params.clone(),
             until,
         )?;
-        let Some((_, latest, _)) = latest.first() else {
+        let Some(&(_, latest_seq, _)) = latest.first() else {
             return Ok(self.absent("recorded provider compaction"));
         };
-        let seq = *latest;
-        let latest = self.record(seq)?;
+        let latest = self.record(latest_seq)?;
         let compact = format!("{}compact/", crate::TRANSCRIPT_EVENT_PREFIX);
         let EventBody::SessionTurn {
             vendor_ref,
@@ -143,23 +142,18 @@ impl SqliteSnapshot {
         let Some((offset, _)) = place.and_then(|place| place.split_once('/')) else {
             return Ok(Read::Present { value: latest });
         };
-        let source = if evidence.path.is_some() {
-            "source_path"
-        } else {
-            "session_id"
-        };
+        let path = evidence.path.as_ref();
+        let source = path.map_or("session_id", |_| "source_path");
         params.push(format!("{compact}{offset}/").into());
         params.push(format!("{compact}{offset}0").into());
-        params.push(seq.into());
+        params.push(latest_seq.into());
         let first = self.query_seqs_before(
             &format!("{select} t.vendor_ref>=? AND t.vendor_ref<? AND t.{source}=(SELECT {source} FROM turn_data WHERE event_seq=?) ORDER BY t.event_seq LIMIT 1"),
             params,
             until,
         )?;
-        let value = match first.first() {
-            Some((_, first, _)) => self.record(*first)?,
-            None => latest,
-        };
+        let first = first.first().map_or(latest_seq, |row| row.1);
+        let value = self.record(first)?;
         Ok(Read::Present { value })
     }
 }

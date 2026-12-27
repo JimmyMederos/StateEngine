@@ -799,18 +799,32 @@ mod tests {
                 r#"{{"type":"{kind}","sessionId":"shot-unit","message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{image}"}}}},{{"type":"text","text":"look"}}]}}}}"#
             ) + "\n"
         };
+        let exact = LINE - line("api-request-blob", 0).len();
+        let mut buf = LineBuffer::default();
         for (kind, image) in [
             ("api-request-blob", 96 * 1024),
             ("a-later-kind", 96 * 1024),
             ("user", 96 * 1024),
+            ("api-request-blob", exact),
+            ("api-request-blob", exact + 1),
             ("api-request-blob", LINE + 1),
         ] {
-            let mut buf = LineBuffer::default();
+            buf.clear();
+            let raw = line(kind, image);
             let mut done = false;
-            for byte in line(kind, image).bytes() {
+            for byte in raw.bytes() {
                 done = buf.push(byte, "test")?;
             }
             assert!(done, "{kind}");
+            assert_eq!(buf.raw_len(), raw.len());
+            if raw.len() <= LINE {
+                assert!(
+                    buf.bytes() == raw.as_bytes(),
+                    "{kind} changed within the limit"
+                );
+            } else {
+                assert!(buf.bytes().len() < LINE);
+            }
             let kept: serde_json::Value = serde_json::from_slice(buf.bytes())?;
             assert_eq!(kept["type"], kind);
             assert_eq!(kept["message"]["content"][1]["text"], "look");
