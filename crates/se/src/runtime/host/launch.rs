@@ -228,7 +228,7 @@ fn authenticate_endpoint(
     // The exclusive host publishes this protected file-identity hint before
     // its endpoint. Reuse it under the original deadline, just as ordinary
     // forwarding does; the native peer proof still rechecks the live image.
-    se_proc::native_ipc::restore_image_cache(home, endpoint.image_sha256, &bound.native_bound())
+    crate::ipc::restore_host_image(home, endpoint, bound)
         .map_err(|error| startup_ipc_error("protected executable cache", error))?;
     #[cfg(unix)]
     let stream = match &endpoint.address {

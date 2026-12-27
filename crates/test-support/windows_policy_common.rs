@@ -78,7 +78,8 @@ impl Drop for Descriptor {
 }
 pub(crate) fn user() -> Check<String> {
     // SAFETY: current-process pseudo handle is always valid for token query.
-    unsafe { se_native_ipc::windows_process::process_sid(GetCurrentProcess()) }
+    unsafe { se_native_path::windows::sid::ProcessUser::of(GetCurrentProcess()) }
+        .map(|user| user.text().to_owned())
         .map_err(|e| format!("{}: {}", e.operation, e.source).into())
 }
 pub(crate) struct Home(pub(crate) PathBuf);

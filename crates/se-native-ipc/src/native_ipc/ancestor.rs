@@ -69,13 +69,16 @@ pub fn provider_ancestor(
     ))
 }
 type Step = (Birth, Option<NativeIpcPeer>, Option<NativeIpcPeer>);
-/// A process's start identity and, on Windows, its place in creation order:
-/// the start alone is a wall-clock reading that a clock step can reverse.
+/// A process's start identity. Windows adds its place in creation order, as the
+/// start alone is a wall-clock reading that a clock step can reverse. Linux adds
+/// the running image, so an exec between observations is a change.
 #[derive(Eq, PartialEq)]
 pub(super) struct Birth {
     pub started: se_types::StartIdentity,
     #[cfg(windows)]
     pub order: crate::creation_order::CreationOrder,
+    #[cfg(target_os = "linux")]
+    pub facts: super::linux::ProcessFacts,
 }
 fn observe_step(
     pid: u32,
@@ -105,24 +108,35 @@ fn observe_step(
             });
         Ok((birth, None, matched))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
+        // Facts alone rule out the shells and wrappers in between. Only the hook
+        // peer and a process running the provider's path need an image digest.
+        let birth = observe_birth(pid, hook_peer.principal(), bound)?;
+        let hook = pid == hook_peer.pid();
+        if !hook && birth.facts.image != expected {
+            return Ok((birth, None, None));
+        }
         let current = observe(pid, hook_peer.principal(), bound)?;
-        let found = pid != hook_peer.pid()
-            && current
-                .image()
-                .to_local()
-                .map_err(|e| error("decode provider image", std::io::Error::other(e)))?
-                == expected
-            && current.image_sha256() == *expected_hash;
-        let birth = Birth {
-            started: current.started().clone(),
-        };
-        Ok(if found {
-            (birth, None, Some(current))
-        } else {
+        if current.started() != &birth.started {
+            return Err(changed("provider ancestor changed during its proof"));
+        }
+        Ok(if hook {
             (birth, Some(current), None)
+        } else {
+            let matched = current.image_sha256() == *expected_hash
+                && current
+                    .image()
+                    .to_local()
+                    .map_err(|e| error("decode provider image", std::io::Error::other(e)))?
+                    == expected;
+            (birth, None, matched.then_some(current))
         })
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (expected, expected_hash);
+        observe_birth(pid, hook_peer.principal(), bound).map(|birth| (birth, None, None))
     }
 }
 fn observe_birth(pid: u32, principal: &IpcPrincipal, bound: &IpcIoBound) -> IpcNativeResult<Birth> {
@@ -136,7 +150,17 @@ fn observe_birth(pid: u32, principal: &IpcPrincipal, bound: &IpcIoBound) -> IpcN
             .then_some(birth)
             .ok_or_else(|| changed("provider owner differs"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let facts = super::linux::observe_facts(pid, unix_owner(principal)?)?;
+        Ok(Birth {
+            started: se_types::StartIdentity::Linux {
+                start_ticks: facts.start_ticks,
+            },
+            facts,
+        })
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     Ok(Birth {
         started: observe(pid, principal, bound)?.started().clone(),
     })
@@ -165,15 +189,7 @@ fn observe(
     bound: &IpcIoBound,
 ) -> IpcNativeResult<NativeIpcPeer> {
     #[cfg(target_os = "linux")]
-    let current = match principal {
-        IpcPrincipal::Unix { uid } => super::linux::observe(pid, *uid, bound)?,
-        _ => {
-            return Err(refuse(
-                IpcNativeErrorCode::Unsupported,
-                "native owner kind differs",
-            ));
-        }
-    };
+    let current = super::linux::observe(pid, unix_owner(principal)?, bound)?;
     #[cfg(windows)]
     let current = super::windows_peer::observe(pid, bound)?;
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -190,6 +206,16 @@ fn observe(
             return Err(changed("provider owner differs"));
         }
         Ok(current)
+    }
+}
+#[cfg(target_os = "linux")]
+fn unix_owner(principal: &IpcPrincipal) -> IpcNativeResult<u32> {
+    match principal {
+        IpcPrincipal::Unix { uid } => Ok(*uid),
+        IpcPrincipal::Windows { .. } => Err(refuse(
+            IpcNativeErrorCode::Unsupported,
+            "native owner kind differs",
+        )),
     }
 }
 fn parent(pid: u32) -> IpcNativeResult<u32> {

@@ -190,14 +190,12 @@ fn after_request(
     }
 }
 pub(super) fn apply(
-    c: &Connection,
-    h: &EventHeader,
+    x: Ctx<'_>,
     body: EventBody<InputText>,
-    seq: i64,
-    rev: u64,
     facts: Value,
     lease: &LeaseIdentity,
 ) -> StoreResult<()> {
+    let (c, h, seq, rev) = (x.c, x.header, x.seq, x.revision);
     let p = project_id(c, &h.scope, false)?;
     let scope = scope_key(c, &h.scope, false)?;
     match body {
@@ -219,7 +217,7 @@ pub(super) fn apply(
                 .transpose()?;
             authorize(c, h, &p, &scope, a.as_deref())?;
             if let EffectIntent::MailNotice(notice) = &intent {
-                super::mail::validate(c, h, &principal, notice)?;
+                super::mail::validate(x, &principal, notice)?;
             }
             let k = a.as_ref().map(|a| principal_kind(c, &p, a)).transpose()?;
             c.execute(
@@ -229,7 +227,7 @@ pub(super) fn apply(
             .map_err(sql)?;
             debt(c, &p, &a, k.as_deref().unwrap_or("human"), 1, seq)?;
             if let EffectIntent::MailNotice(notice) = &intent {
-                super::notification::reserved(c, h, notice, seq)?;
+                super::notification::reserved(x, notice)?;
             }
         }
         EventBody::EffectOffered {
@@ -255,21 +253,23 @@ pub(super) fn apply(
                     "offer principal differs from the requested principal",
                 ));
             }
-            match &evidence {
+            let observed = match &evidence {
                 crate::mail::OfferEvidence::Committed(event) => {
                     if event == &h.event {
                         return Err(invalid("an effect offer cannot witness itself"));
                     }
-                    after_request(c, &p, &scope, &id, event)?
+                    after_request(c, &p, &scope, &id, event)?;
+                    None
                 }
-                crate::mail::OfferEvidence::Observed(observation) => {
-                    super::mail::validate_offer(c, h, &effect, observation, lease)?
-                }
-            }
+                crate::mail::OfferEvidence::Observed(observation) => Some((
+                    super::mail::validate_offer(x, &effect, observation, lease)?,
+                    observation,
+                )),
+            };
             attempt_fresh(c, &p, &effect, &attempt)?;
             update(c, &p, &id, rev, seq, "offered")?;
-            if let crate::mail::OfferEvidence::Observed(observation) = &evidence {
-                super::notification::observed(c, h, &effect, observation, seq)?;
+            if let Some((notice, observation)) = observed {
+                super::notification::observed(x, &notice, observation)?;
             }
         }
         b @ EventBody::EffectSettled { .. } => settle(c, h, &p, &scope, b, seq, rev)?,

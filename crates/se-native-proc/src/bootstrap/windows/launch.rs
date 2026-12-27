@@ -251,9 +251,7 @@ pub(in crate::bootstrap) fn receive() -> ProcResult<(Frame, File, File, File, In
     // SAFETY: `parent` is a retained query-capable process handle.
     let expected_sid = unsafe { crate::windows_native::process_sid(parent.as_raw_handle()) }
         .map_err(|e| fail(e.operation, e.source))?;
-    // SAFETY: immutable current-process pseudo handle for native token observation.
-    let own_sid = unsafe { crate::windows_native::process_sid(GetCurrentProcess()) }
-        .map_err(|e| fail(e.operation, e.source))?;
+    let own_sid = crate::windows_native::current_sid().map_err(|e| fail(e.operation, e.source))?;
     // SAFETY: retained query/synchronize-capable actual parent reference.
     if unsafe { WaitForSingleObject(parent.as_raw_handle(), 0) } != WAIT_TIMEOUT
         || expected_sid != own_sid

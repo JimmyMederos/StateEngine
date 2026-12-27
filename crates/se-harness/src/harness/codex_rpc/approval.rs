@@ -1,7 +1,10 @@
 //! Headless Codex app-server approval request parsing and response encoding.
 use super::wire;
+#[cfg(test)]
+use crate::harness::pending_approval::MAX_PENDING_APPROVALS;
+use crate::harness::pending_approval::{Entry, PendingApprovalQueue};
 use crate::{
-    harness::binding::{ApprovalDecision, ApprovalSummary, PendingApproval},
+    harness::binding::{ApprovalDecision, ApprovalSummary},
     tool_capture::{
         approval_request::{Asked, CallNotes},
         coverage,
@@ -11,26 +14,14 @@ use crate::{
 use se_core::ops::ApprovalGrant;
 use se_types::{ProviderSessionId, Result, SeError};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
-const MAX_PENDING_APPROVALS: usize = 32;
-
-struct PendingCodexApproval {
+pub(super) struct CodexRequest {
     rpc_id: wire::RequestId,
     method: String,
     params: Value,
-    view: PendingApproval,
-    responded: bool,
 }
 
-/// Parked requests by StateEngine's own sequence. Codex may use an RPC ID again
-/// once a request settled, so that ID never names a request here.
-#[derive(Default)]
-pub(super) struct CodexApprovals {
-    entries: BTreeMap<String, PendingCodexApproval>,
-    /// Survives `clear`: no key is ever handed out twice.
-    next_approval_seq: u64,
-}
+pub(super) type CodexApprovals = PendingApprovalQueue<CodexRequest>;
 
 impl CodexApprovals {
     /// Hold a request for the Owner. False when the queue is full and nothing was
@@ -42,41 +33,20 @@ impl CodexApprovals {
         method: String,
         params: Value,
     ) -> Result<bool> {
-        if self.entries.values().any(|e| &e.rpc_id == rpc_id) {
+        if self.contains(|e| &e.rpc_id == rpc_id) {
             return Err(SeError::invalid(
                 "Codex approval queue",
                 "a unique approval request ID; duplicate open request cannot be silently dropped",
             ));
         }
-        if self.entries.len() >= MAX_PENDING_APPROVALS {
-            return Ok(false);
-        }
-        self.next_approval_seq = self.next_approval_seq.checked_add(1).ok_or_else(|| {
-            SeError::invalid("Codex approval queue", "an unused approval sequence number")
-        })?;
-        let key = format!("codex:{}", self.next_approval_seq);
-        let entry = parse(key.clone(), rpc_id.clone(), method, params);
-        self.entries.insert(key, entry);
-        Ok(true)
+        self.insert("Codex approval queue", "codex", |key| {
+            parse(key, rpc_id.clone(), method, params)
+        })
     }
 
     /// Codex settled the open request with this RPC ID itself.
     pub(super) fn settled(&mut self, rpc_id: &wire::RequestId) -> bool {
-        let open = self.entries.len();
-        self.entries.retain(|_, e| &e.rpc_id != rpc_id);
-        self.entries.len() < open
-    }
-
-    pub(super) fn list(&self) -> Vec<PendingApproval> {
-        self.entries
-            .values()
-            .filter(|e| !e.responded)
-            .map(|e| e.view.clone())
-            .collect()
-    }
-
-    pub(super) fn has_pending(&self) -> bool {
-        self.entries.values().any(|e| !e.responded)
+        self.cancel(|e| &e.rpc_id == rpc_id)
     }
 
     pub(super) fn begin_response(
@@ -84,33 +54,9 @@ impl CodexApprovals {
         harness_request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<Vec<u8>> {
-        let entry = self
-            .entries
-            .get_mut(harness_request_id)
-            .filter(|e| !e.responded)
-            .ok_or_else(|| {
-                SeError::invalid(
-                    "Codex approval",
-                    "an active pending approval request on this session",
-                )
-            })?;
-        let frame = encode_response(entry, decision)?;
-        entry.responded = true;
-        Ok(frame)
-    }
-
-    pub(super) fn rollback(&mut self, harness_request_id: &str) {
-        if let Some(entry) = self.entries.get_mut(harness_request_id) {
-            entry.responded = false;
-        }
-    }
-
-    pub(super) fn finish(&mut self, harness_request_id: &str) {
-        self.entries.remove(harness_request_id);
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
+        self.begin(harness_request_id, "Codex approval", |entry| {
+            encode_response(entry, decision)
+        })
     }
 }
 
@@ -152,34 +98,28 @@ fn parse(
     rpc_id: wire::RequestId,
     method: String,
     params: Value,
-) -> PendingCodexApproval {
+) -> Entry<CodexRequest> {
     let grant = match method.as_str() {
         // Codex holds these until the turn ends; see `encode_response`.
         "item/permissions/requestApproval" => ApprovalGrant::PERMISSIONS_FOR_TURN,
         _ => ApprovalGrant::ONE_CALL,
     };
     let (tool, summary) = describe(&method, &params);
-    let requested_at_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_micros()).ok())
-        .unwrap_or(0);
-    PendingCodexApproval {
-        rpc_id,
-        method,
-        params,
-        view: PendingApproval {
-            harness_request_id: key,
-            tool,
-            summary,
-            grant,
-            requested_at_us,
+    Entry::new(
+        CodexRequest {
+            rpc_id,
+            method,
+            params,
         },
-        responded: false,
-    }
+        key,
+        tool,
+        summary,
+        grant,
+    )
 }
 
-fn encode_response(entry: &PendingCodexApproval, decision: ApprovalDecision) -> Result<Vec<u8>> {
+fn encode_response(approval: &Entry<CodexRequest>, decision: ApprovalDecision) -> Result<Vec<u8>> {
+    let entry = &approval.request;
     let result = match entry.method.as_str() {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
             let word = match decision {

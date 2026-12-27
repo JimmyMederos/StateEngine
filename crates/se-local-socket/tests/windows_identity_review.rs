@@ -1,5 +1,5 @@
 //! Protects: Windows AF_UNIX socket and directory identity checks, exact
-//! handle-disposed removal, and nonblocking tokio bridge liveness/half-close.
+//! handle-disposed removal, and tokio bridge liveness, half-close and teardown.
 #![cfg(windows)]
 
 use se_local_socket::identity::{ObjectId, Removal};
@@ -7,11 +7,13 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::PathBuf,
+    pin::Pin,
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uds_windows::UnixListener;
 
 type Check<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -174,7 +176,7 @@ fn swapped_directory_returns_invalid_data_and_preserves_replacement() -> Check {
 }
 
 #[test]
-fn bridge_survives_idle_ticks_round_trips_half_closes_and_reports_stale_refused() -> Check {
+fn bridge_survives_idle_round_trips_half_closes_and_reports_stale_refused() -> Check {
     let scratch = Scratch::new("br")?;
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
 
@@ -194,7 +196,7 @@ fn bridge_survives_idle_ticks_round_trips_half_closes_and_reports_stale_refused(
         ),
     }
 
-    // Live socket: stay idle across multiple 250 ms WSAPoll ticks, round-trip,
+    // Live socket: stay idle, round-trip,
     // half-close outbound writes (Shutdown::Write), and receive final server frames.
     let live = scratch.0.join("live");
     let listener = UnixListener::bind(&live)?;
@@ -221,7 +223,7 @@ fn bridge_survives_idle_ticks_round_trips_half_closes_and_reports_stale_refused(
 
     runtime.block_on(async {
         let mut stream = se_local_socket::connect(&live).await?;
-        // Span more than two 250 ms WSAPoll ticks with zero traffic.
+        // An idle connection must stay valid with zero traffic.
         std::thread::sleep(Duration::from_millis(650));
 
         stream.write_all(b"ping-after-idle\n").await?;
@@ -239,6 +241,62 @@ fn bridge_survives_idle_ticks_round_trips_half_closes_and_reports_stale_refused(
     })?;
 
     server.join().map_err(|_| "server thread panicked")??;
+    Ok(())
+}
+
+/// Write until every buffer up to the unread peer stays full.
+fn fill_until_stalled(stream: &mut se_local_socket::Stream) -> Check {
+    let mut context = Context::from_waker(Waker::noop());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stalled = 0;
+    while stalled < 30 {
+        if Instant::now() >= deadline {
+            return Err("the peer's buffers never filled".into());
+        }
+        match Pin::new(&mut *stream).poll_write(&mut context, &[7; 64 * 1024]) {
+            Poll::Ready(written) => {
+                written?;
+                stalled = 0;
+            }
+            Poll::Pending => {
+                stalled += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Both workers must leave their untimed waits when the bridge is dropped: one
+/// idle in a receive, the other blocked sending to a peer that never reads. The
+/// peer sees the connection close only once both have released the socket.
+#[test]
+fn dropping_a_bridge_ends_idle_and_blocked_workers() -> Check {
+    for blocked in [false, true] {
+        let scratch = Scratch::new("drop")?;
+        let path = scratch.0.join("s");
+        let listener = UnixListener::bind(&path)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let mut stream = runtime.block_on(se_local_socket::connect(&path))?;
+        let (mut peer, _) = listener.accept()?;
+        if blocked {
+            fill_until_stalled(&mut stream)?;
+        }
+        drop(stream);
+        let (sender, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Reads drain what was sent. A write then fails only when the
+            // socket itself is closed, not merely half-closed.
+            let drained = io::copy(&mut peer, &mut io::sink());
+            let closed = (0..500).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                peer.write_all(b"x").is_err()
+            });
+            sender.send((drained.map(drop), closed))
+        });
+        let (_, closed) = ended.recv_timeout(Duration::from_secs(10))?;
+        assert!(closed, "a worker kept the socket open (blocked: {blocked})");
+    }
     Ok(())
 }
 

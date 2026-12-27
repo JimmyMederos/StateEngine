@@ -15,7 +15,6 @@ members = [
     "crates/se-state-files",
     "crates/se-native-path",
     "crates/se-custody",
-    "crates/se-uninstall",
     "crates/se-grapt-service",
     "crates/se-local-socket",
     "crates/se-windows-ipc-client",
@@ -99,6 +98,18 @@ opt-level = 3
 opt-level = 3
 
 [profile.distribution.package.hmac]
+opt-level = 3
+
+[profile.distribution.package.se-atlas]
+opt-level = 3
+
+[profile.distribution.package.regex-automata]
+opt-level = 3
+
+[profile.distribution.package.memchr]
+opt-level = 3
+
+[profile.distribution.package.blake3]
 opt-level = 3
 
 # The embedding workspace overrides this unpublished permissive package with

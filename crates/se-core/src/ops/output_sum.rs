@@ -4,8 +4,7 @@ use super::*;
 use serde::{Serialize, Serializer};
 macro_rules! output_types {
     ($( $( #[$cfg:meta] )* $variant:ident => $input:ty, $output:ty; )+) => {
-        #[derive(Clone, Debug, JsonSchema)]
-        #[serde(untagged)]
+        #[derive(Clone, Debug)]
         pub enum AnyOutput { $( $( #[$cfg] )* $variant(Box<Envelope<$output>>), )+ }
         impl AnyOutput {
             pub fn family(&self) -> Family { match self { $( $( #[$cfg] )* Self::$variant(_)=><$input>::META.family, )+ } }

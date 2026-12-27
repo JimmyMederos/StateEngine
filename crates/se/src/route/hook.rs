@@ -31,11 +31,10 @@ pub fn forward(
     // As for ordinary automatic calls, startup precedes the hook request's
     // own fixed IPC budget. Exchange never renews that request clock.
     let bound = Deadline::from_options(&options)?;
-    se_proc::native_ipc::restore_image_cache(&cx.home, target.image_sha256, &bound.native_bound())
-        .map_err(|error| {
-            se_core::scope::unreadable("protected executable cache", &error.to_string())
-                .with_cause(error)
-        })?;
+    crate::ipc::restore_host_image(&cx.home, &target, &bound).map_err(|error| {
+        se_core::scope::unreadable("protected executable cache", &error.to_string())
+            .with_cause(error)
+    })?;
     crate::ipc::forward_hook(
         &target,
         execute::credential(cx, files)?,

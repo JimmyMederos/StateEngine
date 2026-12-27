@@ -158,14 +158,8 @@ fn require_current_captain(
     Ok(())
 }
 
-pub(super) fn apply(
-    c: &Connection,
-    h: &EventHeader,
-    body: EventBody<InputText>,
-    seq: i64,
-    revision: u64,
-    facts: Value,
-) -> StoreResult<()> {
+pub(super) fn apply(x: Ctx<'_>, body: EventBody<InputText>, facts: Value) -> StoreResult<()> {
+    let (c, h, seq, revision) = (x.c, x.header, x.seq, x.revision);
     let p = project_id(c, &h.scope, false)?;
     let scope = scope_key(c, &h.scope, false)?;
     let Scope::Project(project_id) = &h.scope else {
@@ -214,7 +208,7 @@ pub(super) fn apply(
             if !registered {
                 return Err(reference_missing("choose a registered project agent"));
             }
-            principal::refuse_retired(c, &p, &a)?;
+            principal::refuse_retired(c, x.info, &p, &a)?;
             (assignment, a, AssignmentState::Open, true)
         }
         EventBody::AssignmentTransitioned {

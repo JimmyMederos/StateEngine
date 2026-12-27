@@ -41,7 +41,7 @@ pub fn hook_session(cx: &Bootstrap, files: &Files, mut phase: ReadPhase) -> Resu
         Ok(())
     };
     let subject = "hook session credential";
-    let (admission, record) =
+    let (admission, record, _) =
         session_caller(&mut phase, files, secret, (subject, &states), current)?;
     let mut read = phase
         .into_snapshot(se_core::admission::read_scope(&admission))
@@ -69,64 +69,14 @@ pub fn hook_session(cx: &Bootstrap, files: &Files, mut phase: ReadPhase) -> Resu
     super::execute::finish_read(result, read.close().map_err(|e| store_error(&e)))
 }
 
-/// The project and row a launched seat's pin is bound to, read locally for MCP
-/// `initialize`. It never connects to, renews or starts a host and grants no
-/// authority; a prepared pin counts, since discovery precedes activation.
-pub fn seat_project(
+/// Authenticate once and keep one read transaction for the local seat.
+/// Owner visibility is used only by the existing instructions resolver,
+/// after it checks the seat's launch lineage on that same pin.
+pub fn seat_initialization(
     home: &std::path::Path,
     secret: &se_types::Secret,
-) -> Result<(se_types::ProjectId, se_core::project_row::ProjectRow)> {
-    seat_read(home, secret, |phase, seat, project| {
-        let mut read = phase
-            .into_snapshot(se_core::admission::read_scope(&seat))
-            .map_err(|e| store_error(&e))?;
-        let bound = se_core::project_row::current(&mut read, project.clone(), "seat scope")
-            .map(|row| (project, row));
-        super::execute::finish_read(bound, read.close().map_err(|e| store_error(&e)))
-    })
-}
-
-/// A launched seat's saved role, read locally on the seat's own pin for MCP
-/// `initialize` even when the project has no configured instructions file.
-pub fn seat_role(home: &std::path::Path, secret: &se_types::Secret) -> Result<Option<String>> {
-    seat_read(home, secret, |phase, seat, _| {
-        let se_store::Actor::Agent(agent) = seat.actor.clone() else {
-            return super::execute::finish_read(
-                Ok(None),
-                phase.close().map_err(|e| store_error(&e)),
-            );
-        };
-        let mut read = phase
-            .into_snapshot(se_core::admission::read_scope(&seat))
-            .map_err(|e| store_error(&e))?;
-        let role = se_core::ops::agent::read_agent_role(&mut read, agent);
-        super::execute::finish_read(role, read.close().map_err(|e| store_error(&e)))
-    })
-}
-
-/// A launched seat's instructions source, resolved like [`seat_project`] on
-/// the seat's own pin, with the protected Owner's registry visibility.
-pub fn seat_instructions(
-    home: &std::path::Path,
-    secret: &se_types::Secret,
-    configuration: &se_config::config_policy::ConfigFile,
-) -> Result<Option<se_host::project_instructions::Source>> {
-    if configuration.projects.is_empty() {
-        return Ok(None);
-    }
-    let (_, owner) = super::select::owner_registry(home)?;
-    seat_read(home, secret, |phase, seat, _| {
-        se_host::project_instructions::on_pin(configuration, phase, &seat, owner.actor)
-    })
-}
-
-/// Check a launched seat's current session pin, then hand `read` that pin,
-/// the seat's admission and its project.
-fn seat_read<T>(
-    home: &std::path::Path,
-    secret: &se_types::Secret,
-    read: impl FnOnce(ReadPhase, Admission, se_types::ProjectId) -> Result<T>,
-) -> Result<T> {
+    config: Option<&se_config::config_policy::ConfigFile>,
+) -> Result<se_mcp::Initialization> {
     let super::setup::Setup::Present((files, (_reader, mut phase))) =
         super::setup::inspect_phase(home, None)?
     else {
@@ -137,9 +87,52 @@ fn seat_read<T>(
     };
     let states = [CredentialState::Prepared, CredentialState::Active];
     let subject = ("seat scope credential", &states[..]);
-    let (seat, _) = session_caller(&mut phase, &files, secret, subject, |_, _| Ok(()))?;
-    let project = scope::project(&seat)?;
-    read(phase, seat, project)
+    let (seat, record, owners) =
+        session_caller(&mut phase, &files, secret, subject, |_, _| Ok(()))?;
+    let (phase, (atlas, role)) = phase
+        .with_snapshot(se_core::admission::read_scope(&seat), |read| {
+            let atlas = config.is_some_and(|config| config.atlas.enabled)
+                && se_core::project_row::current(read, record.project, "seat scope").is_ok_and(
+                    |row| {
+                        !matches!(
+                            row,
+                            se_core::project_row::ProjectRow::CoordinationHome { .. }
+                        )
+                    },
+                );
+            (
+                atlas,
+                se_core::ops::agent::read_agent_role(read, record.agent),
+            )
+        })
+        .map_err(|e| store_error(&e))?;
+    let project = match config.filter(|config| !config.projects.is_empty()) {
+        None => {
+            phase.close().map_err(|e| store_error(&e))?;
+            Ok(None)
+        }
+        Some(config) => match owners.as_slice() {
+            [owner] => se_host::project_instructions::on_pin(
+                config,
+                phase,
+                &seat,
+                Actor::Human(owner.clone()),
+            )
+            .and_then(|source| source.map_or(Ok(None), |source| source.read())),
+            _ => super::execute::finish_read(
+                Err(scope::unreadable(
+                    "project selection",
+                    "one retained protected owner is required",
+                )),
+                phase.close().map_err(|e| store_error(&e)),
+            ),
+        },
+    };
+    Ok(se_mcp::Initialization {
+        atlas,
+        role,
+        project,
+    })
 }
 
 /// The one CLI admission of `SE_SESSION`, for direct reads (MCP `initialize`,
@@ -152,25 +145,18 @@ fn session_caller(
     secret: &se_types::Secret,
     (subject, states): (&str, &[CredentialState]),
     current: impl FnOnce(&ReadPhase, &se_store::CredentialRecord) -> Result<()>,
-) -> Result<(Admission, se_store::CredentialRecord)> {
+) -> Result<(
+    Admission,
+    se_store::CredentialRecord,
+    Vec<se_types::HumanId>,
+)> {
     let (admission, record) = session_admission(phase, secret, subject, states)?;
     current(phase, &record)?;
-    session_process(phase, files, &admission)?;
-    Ok((admission, record))
-}
-
-/// A direct read runs in this process, so it is refused inside another
-/// agent's tree exactly as the host refuses that agent's IPC peer.
-fn session_process(phase: &mut ReadPhase, files: &Files, admission: &Admission) -> Result<()> {
-    let agent = match &admission.actor {
-        Actor::Agent(agent) => agent,
-        Actor::Chief(chief) => &chief.agent,
-        Actor::Human(_) | Actor::Remote(_) | Actor::Guest => return Ok(()),
-    };
     let inventory = phase
         .owner_guard(files, owner::budget()?)
         .map_err(|error| store_error(&error))?;
-    se_host::verify_session_process(&inventory, se_proc::OwnerTarget::Current, agent)
+    se_host::verify_session_process(&inventory, se_proc::OwnerTarget::Current, &record.agent)?;
+    Ok((admission, record, inventory.owners))
 }
 
 /// A session credential's own admission and record: present, session-purpose,

@@ -13,7 +13,7 @@ se-harness = { path = "../se-harness", features = ["listener"] }
 se-proc = { path = "../se-proc" }
 se-store = { path = "../se-store" }
 se-types = { path = "../se-types" }
-reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "json"] }
+http = "1.5"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true

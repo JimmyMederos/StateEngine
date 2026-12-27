@@ -195,7 +195,7 @@ impl LaunchCoordinator {
             &job.session,
             crate::events::live::ApprovalOutcome::SessionEnded,
         );
-        if !job.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        if job.mark_settled() {
             self.dec_activity();
         }
     }
@@ -336,10 +336,8 @@ impl LaunchCoordinator {
             let mut locks = self.agent_launch_locks.lock().map_err(|_| {
                 se_core::scope::unreadable("agent launch lock", "coordinator lock poisoned")
             })?;
-            locks
-                .entry((project.clone(), agent.clone()))
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            Arc::clone(locks.entry((project.clone(), agent.clone())).or_default())
         };
         crate::runtime::pool::within(deadline, lock.lock_owned()).await
     }

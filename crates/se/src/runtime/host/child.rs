@@ -440,7 +440,9 @@ fn drop_engine(engine: tokio::runtime::Runtime) {
         "host shutdown pid={} stage=runtime-drop-start elapsed_ms=0",
         std::process::id()
     ));
-    drop(engine);
+    // Custody and storage have their own drain witnesses. A wedged
+    // blocking task must not hold the standalone process open forever.
+    engine.shutdown_timeout(std::time::Duration::from_secs(2));
     #[cfg(windows)]
     super::report(format_args!(
         "host shutdown pid={} stage=runtime-drop-return elapsed_ms={}",

@@ -103,6 +103,60 @@ Immediately after accepting a connection and observing the client's native OS pe
 
 The client MUST verify that `version`, `epoch`, and `image_sha256` match the verified `endpoint.json` before proceeding.
 
+### Owner control (`se.runtime.stop/v1`)
+
+After verifying the challenge, the Owner can send one stop request in place of
+`ClientHello`. A well-formed stop request receives one `StopReply` on that channel.
+A malformed stop frame receives a hello refusal (`{"error": ErrorEnvelope}`)
+because the host cannot establish the stop request's identity. Both use the
+length prefix above. The request is limited to 16 KiB and the reply to 256 KiB.
+This control protocol is independent of the operation API. The following closed
+request and reply shapes are stable for v1. Incompatible changes require a new
+protocol version.
+
+| Request field | JSON value |
+| --- | --- |
+| `protocol` | Literal string `"se.runtime.stop/v1"` |
+| `expected_epoch` | The complete verified `HostEpoch` object from the challenge |
+| `generation` | Positive integer from the endpoint's top-level `generation` |
+| `key` | The caller's idempotency key string |
+| `deadline_at` | Absolute Unix time in microseconds as an integer, including time spent connecting |
+| `nonce` | Fresh client nonce as an array of 32 byte integers |
+| `mac` | Owner proof as an array of 32 byte integers |
+| `if_idle` | Optional boolean, false when omitted. Send only when true so older hosts reject an unsupported condition. |
+
+Compute HMAC-SHA-256 with the machine key. Prefix **each** field with its own
+four-byte big-endian byte length, in this order.
+
+1. The ASCII bytes of `se.runtime.stop/v1` (`ProofDomain::RuntimeStop`).
+2. The challenge version, major then minor as two big-endian u16 values in one field.
+3. The challenge epoch as compact UTF-8 JSON with recursively sorted object keys.
+4. The raw challenge image SHA-256 digest.
+5. The challenge nonce.
+6. The client nonce.
+7. The native binding of the verified client process.
+
+The one-use proof is specific to the channel. The host also checks Owner
+authority and refuses a different epoch or generation. With `if_idle: true`,
+the host checks for live work and closes admission atomically. Managed agents
+(including a running Chief of Staff), active seats, pending claims, seat changes,
+unproved exits and outstanding custody requests cause a `state-conflict` refusal.
+The host continues serving on refusal. An accepted stop uses the remaining
+deadline for normal shutdown.
+
+`StopReply` has exactly `protocol`, `epoch`, `generation`, `key` and `outcome`.
+The first four echo the request's protocol, expected epoch, generation and key.
+Reject any mismatch. The `outcome` object takes one of two shapes.
+
+- `{"state":"refused","error":ErrorEnvelope}` carries the typed refusal.
+- `{"state":"facts","achieved":[...],"retained_resume":[...],"pending":[...]}`
+  reports observed shutdown results. Each `achieved` string is one of
+  `agents_stopped`, `resume_saved`, `capture_flushed`, `debt_flushed`,
+  `writer_joined`, `resources_closed` or `lease_released`. Each retained resume
+  object has three string fields, `project`, `agent` and `conversation`.
+  `outcome.pending` lists unresolved work as strings, including any agent whose
+  stop remains unproved. A facts reply alone does not establish complete shutdown.
+
 ### Step 2: Client -> Host (`ClientHello`)
 
 The client replies with a `ClientHello`:

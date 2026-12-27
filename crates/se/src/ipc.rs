@@ -8,14 +8,30 @@ use se_host::{
     EndpointRecord, IpcEnvelope, IpcRequest, OperationOutput,
     client::{
         BlockingIpcClient, ClientOptions,
-        lease::{ClientCredential, ExchangeProgress},
+        lease::{ClientCredential, Deadline, ExchangeProgress},
         presence::OwnerPresence,
         wire::DEFAULT_REPLY_BYTES,
     },
 };
 use se_types::{Detail, Result, SeError, details};
 use sha2::{Digest, Sha256};
-use std::{num::NonZeroU32, time::Instant};
+use std::{num::NonZeroU32, path::Path, time::Instant};
+
+/// Reuse the host's published executable digest before an exchange. Naming the
+/// endpoint's owner lets a caller that runs the host's own image skip hashing
+/// it where file revisions are unavailable; the native proof still decides.
+pub(crate) fn restore_host_image(
+    home: &Path,
+    endpoint: &EndpointRecord,
+    bound: &Deadline,
+) -> se_proc::native_ipc::IpcNativeResult<se_proc::native_ipc::ImageCacheRead> {
+    se_proc::native_ipc::restore_image_hint_at(
+        home,
+        endpoint.image_sha256,
+        Some(&endpoint.epoch.owner),
+        &bound.native_bound(),
+    )
+}
 
 pub fn forward(
     endpoint: &EndpointRecord,

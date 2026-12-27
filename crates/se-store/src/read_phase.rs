@@ -105,7 +105,7 @@ impl ReadPhase {
         files: &dyn StateFiles,
         budget: ReadBudget,
     ) -> StoreResult<OwnerGuardInventory> {
-        crate::owner_guard::read_at(&mut self.db, &self.path, files, budget)
+        crate::owner_guard::read_at(self, files, budget)
     }
 
     /// Re-read the presented credential on this pin, retaining the ordinary

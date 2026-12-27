@@ -7,29 +7,24 @@ use super::{
 };
 pub use crate::stdio_transport::Diagnostics;
 use crate::{
-    CallContext, ProviderIoPlatform, ProviderStream, ProviderTransport,
-    stdio_transport::{self, StdioTransport},
-};
-use se_types::{ErrorBody, Generation, Result, SeError};
-use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+    CallContext,
+    stdio_transport::{
+        self,
+        rpc::{self, Protocol, StdioRpcConnection},
     },
 };
+use se_types::{Result, SeError};
+use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::sync::{Arc, atomic::Ordering};
 use tokio::{
     sync::{mpsc, oneshot},
     time::Instant,
 };
 
-pub struct Incoming {
-    pub sequence: u64,
-    /// Raw length of the stdout frame this message was decoded from.
-    pub bytes: usize,
-    pub message: Message,
-}
+pub type Incoming = rpc::Incoming<Message>;
+pub type Connection = StdioRpcConnection<Acp>;
+
 pub enum Message {
     Update(Value),
     Request {
@@ -44,61 +39,39 @@ pub enum Message {
         error_meta: Option<wire::RpcErrorMeta>,
     },
 }
-struct Pending {
-    method: &'static str,
-    reply: oneshot::Sender<Result<Value>>,
-}
-pub struct Connection {
-    transport: Arc<StdioTransport>,
-    next: AtomicU64,
-    pending: Mutex<BTreeMap<u64, Pending>>,
-    events: mpsc::Sender<Incoming>,
-}
-impl Connection {
-    pub async fn open(
-        io: Arc<dyn ProviderIoPlatform>,
-        transport: ProviderTransport,
-        generation: Generation,
-    ) -> (Arc<Self>, mpsc::Receiver<Incoming>) {
+
+pub struct Acp(mpsc::Sender<Incoming>);
+
+impl Protocol for Acp {
+    type Message = Message;
+    type Frames = Frames;
+    const LABEL: &'static str = "ACP";
+    const PROVIDER: &'static str = "ACP";
+    const RECOVER_POISON: bool = false;
+
+    fn channel() -> (Self, mpsc::Receiver<Incoming>) {
         let (events, receiver) = mpsc::channel(4);
-        let shared = StdioTransport::new(io, transport, generation, "ACP");
-        let connection = Arc::new(Self {
-            transport: shared,
-            next: AtomicU64::new(1),
-            pending: Mutex::new(BTreeMap::new()),
-            events,
-        });
-        let out_conn = Arc::clone(&connection);
-        let fail_conn = Arc::clone(&connection);
-        connection
-            .transport
-            .spawn_readers(
-                move || async move { out_conn.drain_stdout().await },
-                move |body| {
-                    let _ = fail_conn.fail(body);
-                },
-            )
-            .await;
-        (connection, receiver)
+        (Self(events), receiver)
     }
 
-    pub fn generation(&self) -> Generation {
-        self.transport.generation()
+    fn sender(&self) -> Result<Cow<'_, mpsc::Sender<Incoming>>> {
+        Ok(Cow::Borrowed(&self.0))
     }
 
-    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.transport.subscribe()
+    async fn feed(connection: &Connection, frames: &mut Frames, bytes: &[u8]) -> Result<()> {
+        for frame in frames.feed(bytes) {
+            let (frame, length) = frame?;
+            connection.receive(frame, length).await?;
+        }
+        Ok(())
     }
 
-    /// Clear any live stderr warning once a turn completes cleanly.
-    pub(super) fn clear_live_stderr(&self) {
-        self.transport.clear_live_stderr();
+    fn eof(frames: &Frames) -> Result<()> {
+        frames.eof()
     }
+}
 
-    pub fn diagnostics(&self) -> Result<Diagnostics> {
-        self.transport.diagnostics()
-    }
-
+impl Connection {
     pub async fn request(
         self: &Arc<Self>,
         method: &'static str,
@@ -160,25 +133,7 @@ impl Connection {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| failure("ACP request identity", "identity space exhausted"))?;
         let bytes = request_frame(id, method, params)?;
-        let (reply, response) = oneshot::channel();
-        {
-            let mut pending = self.pending_lock()?;
-            if pending.len() >= 64 {
-                return Err(failure(
-                    "ACP requests",
-                    "64 original requests remain unsettled; no new request offered",
-                )
-                .into());
-            }
-            self.transport.require_open()?;
-            pending.insert(id, Pending { method, reply });
-        }
-        if let Err(offer_error) = self.send_tracked(bytes, until).await {
-            if offer_error.completed_bytes == Some(0) {
-                self.pending_lock()?.remove(&id);
-            }
-            return Err(offer_error);
-        }
+        let response = self.track(id, method, bytes, until).await?;
         Ok((id, response))
     }
 
@@ -236,76 +191,9 @@ impl Connection {
         .await
     }
 
-    fn pending_lock(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<u64, Pending>>> {
-        self.pending
-            .lock()
-            .map_err(|_| failure("ACP requests", "poisoned state"))
-    }
-    fn fail(&self, error: ErrorBody) -> Result<()> {
-        self.transport.record_failure(error.clone())?;
-        let pending = std::mem::take(&mut *self.pending_lock()?);
-        for (_, pending) in pending {
-            let _ = pending.reply.send(Err(SeError::from(error.clone())));
-        }
-        Ok(())
-    }
-
     async fn send(self: &Arc<Self>, bytes: Vec<u8>, until: Instant) -> Result<()> {
-        self.send_tracked(bytes, until).await.map_err(|e| e.error)
+        self.write_frame(bytes, until).await.map_err(|e| e.error)
     }
-    async fn send_tracked(
-        self: &Arc<Self>,
-        bytes: Vec<u8>,
-        until: Instant,
-    ) -> std::result::Result<(), OfferFailure> {
-        let owned = Arc::clone(self);
-        self.transport
-            .send_tracked(bytes, until, move |body| {
-                let _ = owned.fail(body);
-            })
-            .await
-    }
-
-    async fn drain_stdout(&self) -> Result<()> {
-        let mut frames = Frames::default();
-        loop {
-            let (bytes, terminal) = self.transport.read_stream(ProviderStream::Output).await?;
-            for frame in frames.feed(&bytes) {
-                let (frame, length) = frame?;
-                self.receive(frame, length).await?;
-            }
-            if let Some(terminal) = terminal {
-                frames.eof()?;
-                if let Some(error) = terminal {
-                    return Err(SeError::from(error));
-                }
-                self.transport.mark_stdout_complete()?;
-                if !self.pending_lock()?.is_empty() {
-                    self.transport.mark_unsettled_eof();
-                    if let Some(category) = self.transport.stderr_failure_category() {
-                        let mut err = failure(
-                            "ACP connection",
-                            format!(
-                                "{} (provider exited before answering; original request is not replayed)",
-                                category.summary()
-                            ),
-                        );
-                        err.body = err.body.with_remedy(se_types::Remedy {
-                            text: category.next_step("ACP"),
-                            command: Some(se_types::Cmd::Manual),
-                        });
-                        return Err(err);
-                    }
-                    return Err(failure(
-                        "ACP connection",
-                        "protocol EOF; unsettled requests retain uncertain input",
-                    ));
-                }
-                return Ok(());
-            }
-        }
-    }
-
     async fn receive(&self, frame: Envelope, bytes: usize) -> Result<()> {
         let mut reply = None;
         let recovered = matches!(
@@ -322,9 +210,7 @@ impl Connection {
                 mut outcome,
                 mut error_meta,
             } => {
-                let original = self.pending_lock()?.remove(&id).ok_or_else(|| {
-                    failure("ACP response", "unknown or duplicate request identity")
-                })?;
+                let original = self.take_request(id, "unknown or duplicate request identity")?;
                 if let Err(err) = &outcome
                     && let Some((upgraded, cat)) = self.upgrade_error_from_stderr(err)
                 {
@@ -333,14 +219,11 @@ impl Connection {
                         meta.category = cat;
                     }
                 }
-                let copied = match &outcome {
-                    Ok(value) => Ok(value.clone()),
-                    Err(error) => Err(SeError::from(error.body.clone())),
-                };
-                reply = Some((original.reply, copied));
+                let method = original.method;
+                reply = Some(original.reply(&outcome));
                 Message::Response {
                     id,
-                    method: original.method,
+                    method,
                     outcome,
                     error_meta,
                 }
@@ -349,25 +232,7 @@ impl Connection {
             Envelope::Update(params) => Message::Update(params),
             Envelope::OtherNotification => return Ok(()),
         };
-        let sequence = self.transport.next_event_sequence()?;
-        self.events
-            .send(Incoming {
-                sequence,
-                bytes,
-                message: event,
-            })
-            .await
-            .map_err(|_| {
-                failure(
-                    "ACP updates",
-                    "consumer closed before pending protocol work settled",
-                )
-            })?;
-        self.transport.record_event_queued(sequence, recovered)?;
-        if let Some((sender, outcome)) = reply {
-            let _ = sender.send(outcome);
-        }
-        Ok(())
+        self.publish(event, bytes, recovered, reply).await
     }
 
     fn upgrade_error_from_stderr(
@@ -396,22 +261,6 @@ impl Connection {
             command: Some(se_types::Cmd::Manual),
         });
         Some((upgraded, category))
-    }
-
-    /// Close provider stdin after accepted writes settle; native stop retains
-    /// responsibility for proving the resulting process/scope exit.
-    pub async fn finish_input(&self, cx: CallContext) -> Result<()> {
-        self.transport.finish_input(cx).await
-    }
-
-    /// Called once native exit is witnessed, or to release an unproved scope.
-    /// Timed-out joins stay retained in the connection for the next close.
-    pub async fn close(&self, cx: CallContext) -> Result<()> {
-        self.transport
-            .close(cx, |body| {
-                let _ = self.fail(body);
-            })
-            .await
     }
 }
 pub(super) fn request_frame(id: u64, method: &str, params: Value) -> Result<Vec<u8>> {

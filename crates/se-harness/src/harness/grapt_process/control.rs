@@ -1,16 +1,19 @@
+use super::control_rebind::{Operation, response_limit, verified};
 use super::{
     Acceptance, CapabilityRepair, NoticeBinding, ServiceIdentity, registration_fields, unreadable,
 };
 use crate::Deadline;
-use reqwest::{Method, Url};
+use http_body_util::BodyExt;
+use hyper::{Method, StatusCode};
 use se_types::{Result, Secret};
 use serde_json::Value;
-use std::{collections::BTreeSet, io::Read, path::Path, sync::Arc};
+use std::{collections::BTreeSet, io::Read, net::SocketAddr, path::Path, sync::Arc};
+use tokio::time::timeout_at;
+use url::Url;
 
-fn transport_reason(error: reqwest::Error) -> String {
-    let error = error.without_url();
+fn transport_reason(error: &dyn std::error::Error) -> String {
     let mut reason = error.to_string();
-    let mut source = std::error::Error::source(&error);
+    let mut source = error.source();
     while let Some(cause) = source {
         reason.push_str(": ");
         reason.push_str(&cause.to_string());
@@ -36,7 +39,7 @@ fn private_reason(reason: impl AsRef<str>, secret: &str, body: Option<&Value>) -
 pub struct Control {
     endpoint: Url,
     credential: Arc<Secret>,
-    client: reqwest::Client,
+    address: SocketAddr,
     restart: Option<super::control_rebind::RestartProof>,
 }
 impl Control {
@@ -138,30 +141,26 @@ impl Control {
 
     pub fn open(profile: &Path, endpoint: &str) -> Result<Self> {
         let endpoint = Url::parse(endpoint).map_err(|e| unreadable("Grapt endpoint", e))?;
-        let loopback = endpoint
+        let Some(address) = endpoint
             .host_str()
-            .and_then(|host| {
-                host.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .ok()
+            .and_then(|host| host.trim_matches(['[', ']']).parse().ok())
+            .zip(endpoint.port_or_known_default())
+            .map(|(ip, port)| SocketAddr::new(ip, port))
+            .filter(|address| address.ip().is_loopback() && address.port() != 0)
+            .filter(|_| {
+                endpoint.scheme() == "http"
+                    && endpoint.username().is_empty()
+                    && endpoint.password().is_none()
+                    && endpoint.query().is_none()
+                    && endpoint.fragment().is_none()
+                    && endpoint.path() == "/"
             })
-            .is_some_and(|address| address.is_loopback());
-        if !loopback
-            || endpoint.scheme() != "http"
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || endpoint.path() != "/"
-            || endpoint
-                .port_or_known_default()
-                .is_none_or(|port| port == 0)
-        {
+        else {
             return Err(unreadable(
                 "Grapt endpoint",
                 "an exact loopback HTTP origin without credentials or routing suffixes is required",
             ));
-        }
+        };
         let files = se_proc::NativeProfileFiles::open(profile)
             .map_err(|e| unreadable("Grapt private profile", e))?;
         let mut file = files
@@ -199,19 +198,10 @@ impl Control {
                 "credential has no username or secret",
             ));
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            // The private service spends a finite request budget per connection.
-            // Start each operation on a fresh connection rather than exhausting
-            // a retained socket or retrying an unconfirmed write.
-            .pool_max_idle_per_host(0)
-            .build()
-            .map_err(|e| unreadable("Grapt HTTP control", e))?;
         Ok(Self {
             endpoint,
             credential: Arc::new(Secret::new(std::mem::take(&mut *credential))?),
-            client,
+            address,
             restart: None,
         })
     }
@@ -234,7 +224,8 @@ impl Control {
             .restart
             .as_ref()
             .ok_or_else(|| unreadable("Grapt control proof", "restart proof is absent"))?;
-        super::control_rebind::check(&self.endpoint, proof, deadline).await
+        verified(self.address, proof, None, deadline).await?;
+        Ok(())
     }
 
     pub async fn read(&self, segments: &[&str], deadline: &Deadline) -> Result<Value> {
@@ -290,56 +281,50 @@ impl Control {
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query.iter().copied());
         }
+        let request = Operation {
+            method,
+            url: &url,
+            body,
+            credential: &self.credential,
+        };
         if let Some(proof) = &self.restart {
-            return super::control_rebind::request(
-                &self.endpoint,
-                proof,
-                &self.credential,
-                method,
-                &url,
-                body,
-                deadline,
-            )
-            .await;
+            return verified(self.address, proof, Some(request), deadline).await;
         }
         let credential = std::str::from_utf8(self.credential.expose())
             .map_err(|_| unreadable("Grapt credential", "invalid retained encoding"))?;
-        let (username, secret) = credential
+        let (_, secret) = credential
             .split_once(':')
             .ok_or_else(|| unreadable("Grapt credential", "invalid retained fields"))?;
-        let operation = format!("{method} {}", url.path());
-        let mut request = self
-            .client
-            .request(method, url)
-            .basic_auth(username, Some(secret))
-            .timeout(deadline.remaining()?);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let mut response = request.send().await.map_err(|e| {
-            // Display omits the transport cause. Keep it without a credential-
-            // bearing URL so a timeout and a refused connection remain distinct.
+        let operation = format!("{} {}", request.method, url.path());
+        let failure = |reason: &str| {
+            let detail = format!("{operation}: error sending request: {reason}");
             unreadable(
                 "Grapt authenticated control",
-                private_reason(
-                    format!("{operation}: {}", transport_reason(e)),
-                    secret,
-                    body,
-                ),
+                private_reason(detail, secret, body),
             )
-        })?;
-        let status = response.status();
-        let limit: usize = if status.is_success() {
-            8 * 1024 * 1024
-        } else {
-            65536
         };
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        deadline.remaining()?;
+        let until = deadline.at().into();
+        let (response, _driver) = timeout_at(until, request.start(self.address))
             .await
-            .map_err(|e| unreadable("Grapt control read", e))?
+            .map_err(|_| failure("operation timed out"))?
+            .map_err(|e| failure(&transport_reason(e.as_ref())))?;
+        let status = response.status();
+        let limit = response_limit(status);
+        let mut bytes = Vec::new();
+        let mut incoming = response.into_body();
+        let read_error = |error: &dyn std::error::Error| {
+            let detail = format!("error decoding response body: {}", transport_reason(error));
+            unreadable("Grapt control read", private_reason(detail, secret, body))
+        };
+        while let Some(frame) = timeout_at(until, incoming.frame())
+            .await
+            .map_err(|error| read_error(&error))?
         {
+            let frame = frame.map_err(|error| read_error(&error))?;
+            let Ok(chunk) = frame.into_data() else {
+                continue;
+            };
             deadline.remaining()?;
             if chunk.len() > limit.saturating_sub(bytes.len()) {
                 return Err(unreadable(
@@ -371,7 +356,7 @@ impl Control {
                 ),
             ));
         }
-        if status == reqwest::StatusCode::NO_CONTENT && bytes.is_empty() {
+        if status == StatusCode::NO_CONTENT && bytes.is_empty() {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&bytes).map_err(|e| unreadable("Grapt control JSON", e))

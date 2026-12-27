@@ -65,6 +65,7 @@ impl LaunchCoordinator {
                         .into(),
                 });
             };
+            let guard = job.state.try_lock();
             if job.settled.load(std::sync::atomic::Ordering::Acquire) {
                 return Ok(Read::Absent {
                     checked:
@@ -72,12 +73,16 @@ impl LaunchCoordinator {
                             .into(),
                 });
             }
-            let state = job.state.try_lock().map_err(|_| {
-                error(
-                    "ACP status",
-                    "the original owner is handling an accepted operation; retry status",
-                )
-            })?;
+            let state = guard
+                .as_ref()
+                .ok()
+                .and_then(|s| s.active())
+                .ok_or_else(|| {
+                    error(
+                        "ACP status",
+                        "the original owner is handling an accepted operation; retry status",
+                    )
+                })?;
             found = state.process.clone();
             let Some(binding) = state
                 .binding

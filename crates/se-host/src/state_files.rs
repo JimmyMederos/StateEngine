@@ -321,6 +321,61 @@ impl StateFiles for Files {
     }
 }
 
+/// Read through the first excess byte from a protected regular-file handle.
+/// Never grow an allocation containing secrets. A concurrent append beyond
+/// the observed length is a failed read, never a successful prefix.
+#[cfg(feature = "listener")]
+pub(crate) fn read_protected(
+    file: File,
+    max: usize,
+) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    read_observed(file, len, max)
+}
+
+#[cfg(feature = "listener")]
+fn read_observed(
+    mut file: impl std::io::Read,
+    observed: usize,
+    max: usize,
+) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::{Error, ErrorKind};
+    let len = observed.min(max);
+    let mut bytes = zeroize::Zeroizing::new(vec![0; len + 1]);
+    let mut used = 0;
+    while used < bytes.len() {
+        match file.read(&mut bytes[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if used > len && len < max {
+        return Err(Error::other("protected file grew during read; retry"));
+    }
+    bytes.truncate(used);
+    Ok(bytes)
+}
+
+#[cfg(all(test, feature = "listener"))]
+#[test]
+fn protected_reads_bound_growth_and_retain_the_oversize_witness()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = crate::test_directory::private_directory()?;
+    let path = root.join("record");
+    std::fs::write(&path, b"test")?;
+    let small = read_protected(File::open(&path)?, 1_048_576)?;
+    assert_eq!(small.capacity(), 5);
+    assert_eq!(&**small, b"test");
+    assert!(read_observed(File::open(&path)?, 3, 64).is_err());
+    let excess = read_protected(File::open(&path)?, 2)?;
+    assert_eq!(excess.capacity(), 3);
+    assert_eq!(&**excess, b"tes");
+    root.close()?;
+    Ok(())
+}
+
 /// The protected machine identity under a command home, for reboot proofs.
 pub fn machine_identity_in(home: &Path) -> se_types::Result<se_types::MachineId> {
     let files = Files::open(home)

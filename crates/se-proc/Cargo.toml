@@ -22,8 +22,5 @@ zeroize.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(windows)'.dependencies]
-se-uninstall = { path = "../se-uninstall" }
-
 [lints]
 workspace = true

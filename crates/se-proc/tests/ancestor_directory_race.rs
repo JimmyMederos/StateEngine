@@ -18,9 +18,14 @@ fn account_race_child() -> Check {
     let result = NativeStateFiles::open(&state);
     let mode = std::env::var("SE_ANCESTOR_RACE_MODE")?;
     match mode.as_str() {
-        "once" => {
+        "siblings" | "once" => {
             let files = result?;
             assert!(files.readback(&state.join("absent"))?.is_none());
+            assert!(parent.join("sibling-0").exists());
+            // A one-time chmod requires a second account proof. Creating
+            // a sibling alone must not cause even one extra lookup.
+            assert_eq!(parent.join("sibling-1").exists(), mode == "once");
+            assert!(!parent.join("sibling-2").exists());
         }
         "continuous" => {
             assert_eq!(
@@ -53,7 +58,7 @@ fn concurrent_directory_entries_reprove_authority() -> Check {
         .arg("-ldl")
         .output()?;
     assert!(built.status.success(), "NSS fixture build: {built:?}");
-    for mode in ["once", "continuous", "unsafe"] {
+    for mode in ["siblings", "once", "continuous", "unsafe"] {
         let output = Command::new(std::env::current_exe()?)
             .args(["--ignored", "--exact", "account_race_child"])
             .env("SE_ANCESTOR_RACE_PARENT", root.join(mode))

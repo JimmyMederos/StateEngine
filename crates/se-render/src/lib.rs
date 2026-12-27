@@ -99,11 +99,11 @@ pub fn output_with_hints(
     let atlas_code = atlas.and_then(|options| value.atlas_exit(options.require_complete));
     if !json
         && let Some(options) = atlas
-        && let Some((text, truncated)) = se_host::atlas_queries::compact_checked(
+        && let Some((text, truncated)) = se_mcp::compact_checked(
             value,
             options.byte_budget as usize,
             options.explain,
-            se_host::atlas_queries::Surface::Cli,
+            se_atlas::render::Surface::Cli,
         )
         .map_err(io::Error::other)?
     {
@@ -162,13 +162,8 @@ fn render_output(
         || value.exit_code() != 0
         || matches!(value.human_kind(), HumanKind::Help | HumanKind::Guide)
     {
-        if let Some(text) = se_host::atlas_queries::compact(
-            value,
-            4096,
-            false,
-            se_host::atlas_queries::Surface::Cli,
-        )
-        .map_err(io::Error::other)?
+        if let Some(text) = se_mcp::compact(value, 4096, false, se_atlas::render::Surface::Cli)
+            .map_err(io::Error::other)?
         {
             write!(TerminalWriter(out), "{text}")?;
             out.flush()?;

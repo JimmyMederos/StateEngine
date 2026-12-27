@@ -10,11 +10,11 @@ publish.workspace = true
 default = ["runtime", "listener"]
 import = ["se-core/import", "dep:se-history-import", "se-history-import/import"]
 runtime = ["se-harness/runtime", "dep:tokio"]
-listener = ["runtime", "se-adoption/listener", "se-harness/listener", "se-remote/listener", "se-atlas-host/listener", "dep:reqwest", "tokio/macros", "tokio/net", "tokio/io-util", "tokio/time", "tokio/sync", "tokio/process", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:se-grapt-service"]
+listener = ["runtime", "se-adoption/listener", "se-harness/listener", "se-remote/listener", "se-atlas-host/listener", "tokio/macros", "tokio/net", "tokio/io-util", "tokio/time", "tokio/sync", "tokio/process", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:futures-util", "dep:base64", "dep:se-grapt-service"]
 grapt = ["runtime", "listener", "se-harness/grapt", "dep:secode-stateengine-api"]
 # Legacy feature name kept for callers that still pass `--features secode`.
 secode = ["grapt"]
-remote = ["se-harness/remote", "dep:se-remote-host", "se-remote/remote", "dep:base64", "listener", "tokio/fs", "dep:chacha20poly1305", "tokio/macros"]
+remote = ["se-harness/remote", "dep:se-remote-host", "se-remote/remote", "dep:base64", "listener", "tokio/fs", "tokio/macros"]
 
 [dependencies]
 se-adoption = { path = "../se-adoption" }
@@ -33,34 +33,22 @@ se-proc = { path = "../se-proc" }
 se-repository = { path = "../se-repository" }
 se-grapt-service = { path = "../se-grapt-service", optional = true }
 se-atlas-host = { path = "../se-atlas-host" }
-reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "json"], optional = true }
 serde_json.workspace = true
 serde.workspace = true
-shlex = "2.0.1"
 toml_edit = { version = "0.25.13", features = ["serde"] }
-similar = "=2.7.0"
 hmac.workspace = true
-subtle = "2.6"
 base64 = { version = "0.23.1", optional = true }
 sha2.workspace = true
-ignore = "=0.4.33"
 uuid = { workspace = true, features = ["v4"] }
 zeroize.workspace = true
 tokio = { workspace = true, optional = true }
-# HTTP/1 server plus the verified loopback control client; no TLS.
-hyper = { version = "1.11", default-features = false, features = ["server", "client", "http1"], optional = true }
+hyper = { version = "1.11", default-features = false, features = ["server", "http1"], optional = true }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"], optional = true }
 http-body-util = { version = "0.1.5", optional = true }
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 # The embedded host reads the owner's config.toml itself (same version as se),
 # and the Codex launch reads the user's own provider file before it starts.
 toml = "0.9.11"
-chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["std"], optional = true }
-
-# The stock Codex control socket is AF_UNIX on Windows too; std has no client for it.
-[target.'cfg(windows)'.dependencies]
-uds_windows = "1.2.1"
 
 [lints]
 workspace = true
@@ -76,5 +64,7 @@ path = "tests/w3_lifecycle_independent.rs"
 required-features = ["grapt"]
 
 [dev-dependencies]
+ignore = "=0.4.33"
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 rusqlite = { version = "0.41", features = ["hooks"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "io-util"] }

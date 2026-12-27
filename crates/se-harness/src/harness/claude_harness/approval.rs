@@ -1,6 +1,9 @@
 //! Claude Code stream-json `control_request` / `control_response` approval bridge.
+#[cfg(test)]
+use crate::harness::pending_approval::MAX_PENDING_APPROVALS;
+use crate::harness::pending_approval::{Entry, PendingApprovalQueue};
 use crate::{
-    harness::binding::{ApprovalDecision, ApprovalSummary, PendingApproval},
+    harness::binding::{ApprovalDecision, ApprovalSummary},
     tool_capture::{
         approval_request::{Asked, CallNotes},
         coverage,
@@ -11,25 +14,13 @@ use crate::{
 use se_core::ops::ApprovalGrant;
 use se_types::{Result, SeError};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 
-pub(super) const MAX_PENDING_APPROVALS: usize = 32;
-
-pub(super) struct PendingClaudeApproval {
-    pub request_id: String,
-    pub input: Value,
-    pub view: PendingApproval,
-    pub responded: bool,
+pub(super) struct ClaudeRequest {
+    request_id: String,
+    input: Value,
 }
 
-/// Parked requests by StateEngine's own sequence. Claude may use a `request_id`
-/// again after a cancel, so its ID never names a request here.
-#[derive(Default)]
-pub(super) struct ClaudeApprovals {
-    entries: BTreeMap<String, PendingClaudeApproval>,
-    /// Survives `clear`: no key is ever handed out twice.
-    next_seq: u64,
-}
+pub(super) type ClaudeApprovals = PendingApprovalQueue<ClaudeRequest>;
 
 impl ClaudeApprovals {
     pub(super) fn observe_control_request(&mut self, line: &[u8]) -> Result<bool> {
@@ -52,54 +43,35 @@ impl ClaudeApprovals {
         if req.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
             return Ok(false);
         }
-        if self.entries.values().any(|e| e.request_id == request_id) {
+        if self.contains(|e| e.request_id == request_id) {
             return Err(SeError::invalid(
                 "Claude approval queue",
                 "a unique control_request ID; duplicate request cannot be silently dropped",
             ));
         }
-        if self.entries.len() >= MAX_PENDING_APPROVALS {
+        let parked = self.insert("Claude approval queue", "claude", |key| {
+            let raw_tool = tool_name(req).unwrap_or("tool");
+            let tool: String = se_types::terminal::line(&scrub_text(raw_tool))
+                .chars()
+                .take(64)
+                .collect();
+            let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+            let summary = describe_request(req, raw_tool, &tool);
+            let request = ClaudeRequest {
+                request_id: request_id.to_owned(),
+                input,
+            };
+            Entry::new(request, key, tool, summary, ApprovalGrant::ONE_CALL)
+        })?;
+        if !parked {
             return Err(SeError::invalid(
                 "Claude approval queue",
                 "at most 32 simultaneous pending approvals; answer open approvals before continuing",
             ));
         }
-        self.next_seq = self.next_seq.checked_add(1).ok_or_else(|| {
-            SeError::invalid(
-                "Claude approval queue",
-                "an unused approval sequence number",
-            )
-        })?;
-        let key = format!("claude:{}", self.next_seq);
-        let raw_tool = tool_name(req).unwrap_or("tool");
-        let tool: String = se_types::terminal::line(&scrub_text(raw_tool))
-            .chars()
-            .take(64)
-            .collect();
-        let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
-        let summary = describe_request(req, raw_tool, &tool);
-        let requested_at_us = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_micros()).ok())
-            .unwrap_or(0);
-        self.entries.insert(
-            key.clone(),
-            PendingClaudeApproval {
-                request_id: request_id.to_owned(),
-                input,
-                view: PendingApproval {
-                    harness_request_id: key,
-                    tool,
-                    summary,
-                    grant: ApprovalGrant::ONE_CALL,
-                    requested_at_us,
-                },
-                responded: false,
-            },
-        );
         Ok(true)
     }
+
     pub(super) fn observe_control_cancel(&mut self, line: &[u8]) -> bool {
         let Ok(value) = serde_json::from_slice::<Value>(line) else {
             return false;
@@ -110,76 +82,35 @@ impl ClaudeApprovals {
         let Some(request_id) = value.get("request_id").and_then(Value::as_str) else {
             return false;
         };
-        let open = self.entries.len();
-        self.entries.retain(|_, e| e.request_id != request_id);
-        self.entries.len() < open
+        self.cancel(|e| e.request_id == request_id)
     }
-    pub(super) fn list(&self) -> Vec<PendingApproval> {
-        self.entries
-            .values()
-            .filter(|e| !e.responded)
-            .map(|e| e.view.clone())
-            .collect()
-    }
-    pub(super) fn has_pending(&self) -> bool {
-        self.entries.values().any(|e| !e.responded)
-    }
+
     pub(super) fn begin_response(
         &mut self,
         harness_request_id: &str,
         decision: ApprovalDecision,
         reason: Option<&str>,
     ) -> Result<Vec<u8>> {
-        let entry = self
-            .entries
-            .get_mut(harness_request_id)
-            .filter(|e| !e.responded)
-            .ok_or_else(|| {
-                SeError::invalid(
-                    "Claude approval",
-                    "an active pending approval request on this session",
-                )
-            })?;
-        let payload = match decision {
-            ApprovalDecision::Approve => json!({
-                "type": "control_response",
-                "response": {
-                    "subtype": "success",
-                    "request_id": entry.request_id,
-                    "response": {
-                        "behavior": "allow",
-                        "updatedInput": entry.input
-                    }
+        self.begin(harness_request_id, "Claude approval", |entry| {
+            let request = &entry.request;
+            let response = match decision {
+                ApprovalDecision::Approve => {
+                    json!({"behavior":"allow", "updatedInput":request.input})
                 }
-            }),
-            ApprovalDecision::Deny => json!({
-                "type": "control_response",
-                "response": {
-                    "subtype": "success",
-                    "request_id": entry.request_id,
-                    "response": {
-                        "behavior": "deny",
-                        "message": reason.filter(|s| !s.trim().is_empty()).unwrap_or("Denied by Owner.")
-                    }
-                }
-            }),
-        };
-        let mut bytes = serde_json::to_vec(&payload)
-            .map_err(|_| SeError::invalid("Claude control_response", "valid JSON"))?;
-        bytes.push(b'\n');
-        entry.responded = true;
-        Ok(bytes)
-    }
-    pub(super) fn rollback(&mut self, harness_request_id: &str) {
-        if let Some(entry) = self.entries.get_mut(harness_request_id) {
-            entry.responded = false;
-        }
-    }
-    pub(super) fn finish(&mut self, harness_request_id: &str) {
-        self.entries.remove(harness_request_id);
-    }
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
+                ApprovalDecision::Deny => json!({
+                    "behavior":"deny",
+                    "message":reason.filter(|s| !s.trim().is_empty()).unwrap_or("Denied by Owner.")
+                }),
+            };
+            let payload = json!({
+                "type":"control_response",
+                "response":{"subtype":"success","request_id":request.request_id,"response":response}
+            });
+            let mut bytes = serde_json::to_vec(&payload)
+                .map_err(|_| SeError::invalid("Claude control_response", "valid JSON"))?;
+            bytes.push(b'\n');
+            Ok(bytes)
+        })
     }
 }
 

@@ -185,18 +185,19 @@ macro_rules! ops {
             scope:Scope::$scope, runtime:RuntimeNeed::$runtime, feature:operation_feature($name),
             family:Family { name:$family, major:1 }, human:HumanKind::$render,
             since:API_VERSION, journeys:$journeys,
-        }; })+
+        };
+        fn advertised_schema() -> serde_json::Value { advertised_input_schema(schemars::schema_for!(Self).to_value()) } })+
         pub static CATALOGUE: &[&OpMeta] = &[ $( $( #[$cfg] )* &<$input>::META, )+ ];
         impl AnyOp {
             pub fn meta(&self) -> &'static OpMeta { match self { $( $( #[$cfg] )* Self::$variant(_)=><$input>::META_REF(), )+ } }
             pub fn validate(&self) -> Result<()> { match self { $( $( #[$cfg] )* Self::$variant(value)=>value.validate(), )+ } }
-            pub fn input_schema(&self) -> serde_json::Value { match self { $( $( #[$cfg] )* Self::$variant(_)=>advertised_input_schema(schemars::schema_for!($input).to_value()), )+ } }
+            pub fn input_schema(&self) -> serde_json::Value { match self { $( $( #[$cfg] )* Self::$variant(_)=><$input>::advertised_schema(), )+ } }
             /// The original request identity each mutation declares at registration.
             pub fn idempotency_key(&self) -> Option<&IdempotencyKey> { match self { $( $( #[$cfg] )* Self::$variant(op_key!(bind value $($key)*))=>op_key!(read value $($key)*), )+ } }
         }
         $( $( #[$cfg] )* impl $input { #[allow(non_snake_case)] fn META_REF() -> &'static OpMeta { &Self::META } })+
         pub(crate) fn input_schema(name:&str) -> Option<serde_json::Value> {
-            match name { $( $( #[$cfg] )* $name=>Some(advertised_input_schema(schemars::schema_for!($input).to_value())), )+ _=>None }
+            match name { $( $( #[$cfg] )* $name=>Some(<$input>::advertised_schema()), )+ _=>None }
         }
         pub fn schemas(name:&str) -> Option<(serde_json::Value,serde_json::Value)> {
             match name { $( $( #[$cfg] )* $name=>{

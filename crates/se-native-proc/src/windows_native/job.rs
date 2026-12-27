@@ -1,5 +1,5 @@
 //! Low-level Windows Job Object FFI and owner-only DACL primitives.
-use super::{Error, acl, allocation::Allocation, last, process_sid, sid_text};
+use super::{Error, acl, allocation::Allocation, current_sid, last, sid_text};
 use std::{
     ffi::OsStr,
     mem::{size_of, size_of_val, zeroed},
@@ -9,7 +9,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, *},
-    System::{JobObjects::*, Threading::GetCurrentProcess},
+    System::JobObjects::*,
 };
 
 /// Managed jobs never grant `JOB_OBJECT_LIMIT_BREAKAWAY_OK` (or the silent
@@ -58,8 +58,7 @@ pub(crate) struct Security {
 
 impl Security {
     pub(crate) fn owner_only() -> Result<Self, Error> {
-        // SAFETY: immutable current-process pseudo handle; shared token code owns its query reference.
-        let sid = unsafe { process_sid(GetCurrentProcess()) }?;
+        let sid = current_sid()?;
         let sddl: Vec<u16> = OsStr::new(&format!("O:{sid}D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
             .encode_wide()
             .chain(Some(0))
@@ -109,9 +108,7 @@ pub(crate) unsafe fn verify_dacl(job: HANDLE) -> Result<(), DaclFailure> {
         )
     }
     .map_err(|e| DaclFailure::Native("read old job protection", e))?;
-    // SAFETY: immutable current-process pseudo handle.
-    let current = unsafe { process_sid(GetCurrentProcess()) }
-        .map_err(|e| DaclFailure::Native(e.operation, e.source))?;
+    let current = current_sid().map_err(|e| DaclFailure::Native(e.operation, e.source))?;
     let control = descriptor
         .control()
         .map_err(|e| DaclFailure::Native("read old job DACL control", e))?;

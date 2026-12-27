@@ -97,8 +97,8 @@ fn verify_upstream_peer(stream: &Upstream, expected_peer: Option<ExpectedPeer>) 
     };
     #[cfg(windows)]
     let observed = {
-        use std::os::windows::io::AsRawSocket;
-        crate::ready::peer_identity(stream.as_raw_socket())
+        use std::os::windows::io::AsSocket;
+        se_proc::native_ipc::local_socket::peer_identity(stream.as_socket())
     };
     #[cfg(not(windows))]
     let observed: Option<(u32, u64)> = {

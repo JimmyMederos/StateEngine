@@ -118,19 +118,18 @@ use windows::{observe, remove};
 #[cfg(windows)]
 mod windows {
     use super::{Kind, ObjectId, Removal, replaced, unexpected};
+    use se_native_path::windows::file::{attribute_tag, file_id};
     use std::{
         fs::{File, OpenOptions},
         io,
-        mem::{size_of, zeroed},
-        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        os::windows::fs::OpenOptionsExt,
         path::Path,
     };
     use windows_sys::Win32::{
         Storage::FileSystem::{
             DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdInfo, GetFileInformationByHandleEx,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         },
         System::SystemServices::IO_REPARSE_TAG_AF_UNIX,
     };
@@ -171,20 +170,7 @@ mod windows {
     }
 
     fn identify(file: &File, kind: Kind) -> io::Result<ObjectId> {
-        // SAFETY: POD output initialized before its exact sized query.
-        let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { zeroed() };
-        // SAFETY: retained handle and a correctly sized writable output.
-        if unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileAttributeTagInfo,
-                (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
-                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let tag = attribute_tag(file)?;
         let directory = tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let reparse = tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         let matches = match kind {
@@ -194,23 +180,10 @@ mod windows {
         if !matches {
             return Err(unexpected(kind));
         }
-        // SAFETY: POD output initialized before its exact sized query.
-        let mut id: FILE_ID_INFO = unsafe { zeroed() };
-        // SAFETY: retained handle and a correctly sized writable output.
-        if unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                (&mut id as *mut FILE_ID_INFO).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let id = file_id(file)?;
         let mut bytes = [0; 32];
-        bytes[..8].copy_from_slice(&id.VolumeSerialNumber.to_be_bytes());
-        bytes[16..].copy_from_slice(&id.FileId.Identifier);
+        bytes[..8].copy_from_slice(&id.volume.to_be_bytes());
+        bytes[16..].copy_from_slice(&id.index);
         Ok(ObjectId(bytes))
     }
 }

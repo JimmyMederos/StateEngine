@@ -80,6 +80,12 @@ impl IpcConnection {
             .as_deref()
             .is_some_and(|caps| caps.iter().any(|cap| cap == capability))
     }
+    fn take_stream(&mut self) -> Result<Arc<NativeStream>> {
+        self.stream
+            .take()
+            .ok_or_else(|| SeError::invalid("IPC channel", "a complete prior exchange"))
+    }
+
     /// EOF before any next-frame byte is an ordinary connection close. Partial
     /// headers and bodies still refuse; no incomplete call can reach dispatch.
     pub async fn read_request_or_closed(
@@ -92,10 +98,7 @@ impl IpcConnection {
                 "one outstanding operation per connection",
             ));
         }
-        let stream = self
-            .stream
-            .take()
-            .ok_or_else(|| SeError::invalid("IPC channel", "a complete prior exchange"))?;
+        let stream = self.take_stream()?;
         let Some(bytes) = receive_optional(&stream, deadline, wire::MAX_FRAME_BYTES).await? else {
             return Ok(None);
         };
@@ -117,10 +120,7 @@ impl IpcConnection {
         if self.awaiting.is_some() {
             return Err(SeError::invalid("IPC request", "one outstanding operation"));
         }
-        let stream = self
-            .stream
-            .take()
-            .ok_or_else(|| SeError::invalid("IPC channel", "a complete prior exchange"))?;
+        let stream = self.take_stream()?;
         let Some((bytes, deadline)) =
             super::channel::receive_after_idle(&stream, idle, wire::MAX_FRAME_BYTES).await?
         else {
@@ -146,33 +146,14 @@ impl IpcConnection {
         Ok(Some((call, deadline)))
     }
     pub async fn reply(&mut self, response: &IpcResponse, deadline: &Deadline) -> Result<()> {
-        self.reply_part(response, deadline, true).await
+        self.validate_reply(response)?;
+        let frame = self.encode_reply(response)?;
+        self.send_frame(&frame, deadline, true, std::future::pending())
+            .await?;
+        Ok(())
     }
-    /// A read stream retains the outstanding request until its terminal frame.
-    pub(crate) async fn reply_part(
-        &mut self,
-        response: &IpcResponse,
-        deadline: &Deadline,
-        terminal: bool,
-    ) -> Result<()> {
-        let max_bytes = self.hello.maximum_reply_bytes.get() as usize;
-        self.reply_part_bounded(response, deadline, max_bytes, terminal)
-            .await
-    }
-    /// Encode once against `min(negotiated, max_bytes)` and write a single stream frame,
-    /// interrupting cleanly on `cancel`. If partial bytes were already written, the
-    /// underlying socket is dropped immediately so no terminal frame is appended to them.
-    pub(crate) async fn reply_part_cancellable<F>(
-        &mut self,
-        response: &IpcResponse,
-        deadline: &Deadline,
-        max_bytes: usize,
-        terminal: bool,
-        cancel: F,
-    ) -> Result<StreamWriteOutcome>
-    where
-        F: std::future::Future<Output = ()> + Unpin,
-    {
+
+    fn validate_reply(&self, response: &IpcResponse) -> Result<()> {
         if self.awaiting != Some(response.request_id)
             || response.version != self.hello.version
             || response.generation != self.hello.generation
@@ -182,23 +163,71 @@ impl IpcConnection {
                 "the exact outstanding request ID, API and generation",
             ));
         }
+        Ok(())
+    }
+
+    fn encode_reply(&self, response: &IpcResponse) -> Result<wire::WireBytes> {
+        wire::encode_response_checked(response, self.hello.maximum_reply_bytes.get() as usize)?
+            .map_err(|_| {
+                SeError::invalid(
+                    "IPC reply",
+                    "complete JSON within the negotiated byte budget",
+                )
+            })
+    }
+
+    /// Format a refusal (including any known commit) before taking the socket.
+    pub(crate) async fn reply_or_error(
+        &mut self,
+        mut response: IpcResponse,
+        deadline: &Deadline,
+        terminal: bool,
+        refusal: impl FnOnce(SeError) -> Result<se_types::ErrorEnvelope>,
+    ) -> Result<()> {
+        self.validate_reply(&response)?;
+        let limit = self.hello.maximum_reply_bytes.get() as usize;
+        let frame = match wire::encode_response(&response, limit) {
+            Ok(frame) => frame,
+            Err(error) => {
+                response.result = crate::IpcResult::Error(refusal(error)?);
+                self.encode_reply(&response)?
+            }
+        };
+        drop(response);
+        self.send_frame(&frame, deadline, terminal, std::future::pending())
+            .await?;
+        Ok(())
+    }
+
+    /// Encode once against `min(negotiated, max_bytes)` and write a single stream frame,
+    /// interrupting cleanly on `cancel`. If partial bytes were already written, the
+    /// underlying socket is dropped immediately so no terminal frame is appended to them.
+    pub(crate) async fn reply_part_cancellable(
+        &mut self,
+        response: &IpcResponse,
+        deadline: &Deadline,
+        max_bytes: usize,
+        terminal: bool,
+        cancel: impl std::future::Future<Output = ()> + Unpin,
+    ) -> Result<StreamWriteOutcome> {
+        self.validate_reply(response)?;
         let limit = (self.hello.maximum_reply_bytes.get() as usize).min(max_bytes);
         let frame = match wire::encode_response_checked(response, limit)? {
             Ok(frame) => frame,
             Err(exact_bytes) => return Ok(StreamWriteOutcome::Oversize { exact_bytes }),
         };
-        let stream = self
-            .stream
-            .take()
-            .ok_or_else(|| SeError::invalid("IPC channel", "a complete prior exchange"))?;
-        match super::channel::send_cancellable(
-            &stream,
-            &frame,
-            &deadline.stage(WRITE_TIMEOUT)?,
-            cancel,
-        )
-        .await?
-        {
+        self.send_frame(&frame, deadline, terminal, cancel).await
+    }
+    async fn send_frame(
+        &mut self,
+        frame: &wire::WireBytes,
+        deadline: &Deadline,
+        terminal: bool,
+        cancel: impl std::future::Future<Output = ()> + Unpin,
+    ) -> Result<StreamWriteOutcome> {
+        let stream = self.take_stream()?;
+        let write = deadline.stage(WRITE_TIMEOUT)?;
+        match super::channel::send_cancellable(&stream, frame, &write, cancel).await? {
             super::channel::SendOutcome::Sent => {
                 if terminal {
                     self.awaiting = None;
@@ -212,37 +241,7 @@ impl IpcConnection {
             }
             super::channel::SendOutcome::InterruptedPartial => {
                 self.awaiting = None;
-                drop(stream);
                 Ok(StreamWriteOutcome::InterruptedPartial)
-            }
-        }
-    }
-
-    /// Encode once against `min(negotiated, max_bytes)` and write a single stream frame.
-    pub(crate) async fn reply_part_bounded(
-        &mut self,
-        response: &IpcResponse,
-        deadline: &Deadline,
-        max_bytes: usize,
-        terminal: bool,
-    ) -> Result<()> {
-        match self
-            .reply_part_cancellable(
-                response,
-                deadline,
-                max_bytes,
-                terminal,
-                std::future::pending(),
-            )
-            .await?
-        {
-            StreamWriteOutcome::Sent => Ok(()),
-            StreamWriteOutcome::Oversize { .. } => Err(SeError::invalid(
-                "IPC reply",
-                "complete JSON within the negotiated byte budget",
-            )),
-            StreamWriteOutcome::CancelledBeforeWrite | StreamWriteOutcome::InterruptedPartial => {
-                Err(SeError::invalid("IPC reply", "a completed write"))
             }
         }
     }

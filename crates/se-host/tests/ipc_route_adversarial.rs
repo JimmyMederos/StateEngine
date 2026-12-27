@@ -12,6 +12,30 @@ use std::{
     time::Duration,
 };
 
+fn stop_frame(
+    endpoint: &EndpointRecord,
+    mode: &str,
+    nonce: [u8; 32],
+    mac: se_types::Secret,
+) -> se_types::Result<wire::WireBytes> {
+    let mut expected_epoch = endpoint.epoch.clone();
+    let mut generation = endpoint.generation;
+    if mode == "stale-epoch" {
+        expected_epoch.generation = se_types::HostGeneration::new(8)?;
+    } else if mode == "stale-generation" {
+        generation = se_types::Generation::new(12)?;
+    }
+    endpoint::encode_stop(&endpoint::RuntimeStopRequest {
+        expected_epoch,
+        generation,
+        key: se_types::IdempotencyKey::new("native-stop-fixture")?,
+        deadline_at: se_types::UnixMicros::new(1_800_000_000_000_000)?,
+        nonce,
+        mac,
+        if_idle: false,
+    })
+}
+
 /// Every proof crosses the actual Tokio listener and native protected endpoint.
 #[test]
 fn wire_mac_binding_domains_and_cross_connection_replay_are_enforced() -> Check {
@@ -22,6 +46,8 @@ fn wire_mac_binding_domains_and_cross_connection_replay_are_enforced() -> Check 
         "call-signed-stop",
         "stop-signed-owner",
         "valid-stop",
+        "stale-epoch",
+        "stale-generation",
         "replay",
     ] {
         let home = Home::new()?;
@@ -42,23 +68,16 @@ fn wire_mac_binding_domains_and_cross_connection_replay_are_enforced() -> Check 
                         }
                         let key = secret(if mode == "wrong-key" { 9 } else { 1 })?;
                         let nonce = [7; 32];
-                        let stop = matches!(mode, "stop-signed-owner" | "valid-stop");
-                        let domain = if matches!(mode, "call-signed-stop" | "valid-stop") {
+                        let stale = matches!(mode, "stale-epoch" | "stale-generation");
+                        let stop = stale || matches!(mode, "stop-signed-owner" | "valid-stop");
+                        let domain = if stale || matches!(mode, "call-signed-stop" | "valid-stop") {
                             auth::ProofDomain::RuntimeStop
                         } else {
                             auth::ProofDomain::Owner
                         };
                         let mac = auth::create_owner_mac(&key, domain, &challenge, &nonce, &peer)?;
                         let frame = if stop {
-                            endpoint::encode_stop(&endpoint::RuntimeStopRequest {
-                                expected_epoch: endpoint.epoch.clone(),
-                                generation: endpoint.generation,
-                                key: se_types::IdempotencyKey::new("native-stop-fixture")?,
-                                deadline_at: se_types::UnixMicros::new(1_800_000_000_000_000)?,
-                                nonce,
-                                mac,
-                                if_idle: false,
-                            })?
+                            stop_frame(&endpoint, mode, nonce, mac)?
                         } else {
                             auth::encode_client_hello(&ClientHello {
                                 version: endpoint.api,
@@ -126,19 +145,18 @@ fn product_listener_refuses_closed_and_pre_auth_bounded_frames() -> Check {
     ] {
         let home = Home::new()?;
         let (rt, mut server, endpoint) = listener(&home)?;
-        let (release, wait) = std::sync::mpsc::channel();
         let client = std::thread::spawn(move || -> Result<(), String> {
             let work = || -> Check {
                 let mut stream = raw_connect(&endpoint)?;
-                let _challenge = challenge(&mut stream, &endpoint)?;
-                let hello = auth::encode_client_hello(&ClientHello {
+                let challenge = challenge(&mut stream, &endpoint)?;
+                let hello = ClientHello {
                     version: endpoint.api,
                     expected_generation: None,
                     maximum_reply_bytes: nonzero(4096)?,
                     authority: PresentedAuthority::Session(secret(3)?),
                     client_capabilities: None,
-                })?;
-                let text = String::from_utf8(payload(&hello)?)?;
+                };
+                let text = String::from_utf8(payload(&auth::encode_client_hello(&hello)?)?)?;
                 let body = match mode {
                     "unknown" => text.replacen('{', "{\"unknown\":true,", 1).into_bytes(),
                     "duplicate" => text
@@ -162,10 +180,16 @@ fn product_listener_refuses_closed_and_pre_auth_bounded_frames() -> Check {
                 };
                 stream.write_all(&(length as u32).to_be_bytes())?;
                 stream.write_all(&body)?;
-                if mode == "partial" {
-                    drop(stream);
-                } else {
-                    let _ = wait.recv_timeout(Duration::from_secs(3));
+                if mode != "partial" {
+                    let frame = wire::read_payload(&mut stream, wire::MAX_ENDPOINT_BYTES)?;
+                    let error = auth::decode_server_hello(frame.as_bytes(), &hello, &challenge)
+                        .err()
+                        .ok_or("malformed hello accepted")?;
+                    assert!(
+                        matches!(error.body.detail(), se_types::Detail::UsageInvalidValue(detail)
+                        if detail.argument == "IPC frame"),
+                        "{mode}: {error}"
+                    );
                 }
                 Ok(())
             };
@@ -181,7 +205,6 @@ fn product_listener_refuses_closed_and_pre_auth_bounded_frames() -> Check {
             })
             .await
         });
-        let _ = release.send(());
         let client_result = client.join().map_err(|_| "malformed client panicked")?;
         let refused = matches!(outcome.as_ref(), Ok(Err(_)));
         drop(outcome);
