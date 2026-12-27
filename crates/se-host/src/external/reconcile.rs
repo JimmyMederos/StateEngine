@@ -9,10 +9,10 @@ use crate::{
 };
 use se_core::store_error::store_error;
 use se_store::{EventBody, RecordId, Revision, Snapshot};
-use se_types::{AgentId, HumanId, ProjectId, Read, Result, SeError, SessionId};
+use se_types::{AgentId, HumanId, ProjectId, Result, SeError, SessionId};
 use tokio::sync::watch;
 
-pub(crate) const EXPIRED_LEASE_REASON: &str = "external seat lease expired";
+pub(crate) const EXPIRED_LEASE_REASON: &str = se_core::external_seat::LEASE_EXPIRED;
 
 /// Result of a fenced disconnect cleanup: preserves any post-commit observer
 /// warning separately from pre-commit retryable errors so retries never erase it.
@@ -153,7 +153,7 @@ pub(crate) async fn reconcile_expired_on_execution(
                 session_id: &lease.session_id,
                 lease_generation: lease.lease_generation,
             },
-            EXPIRED_LEASE_REASON,
+            lease.cleanup_reason.unwrap_or(EXPIRED_LEASE_REASON),
             deadline,
         )
         .await?;
@@ -203,7 +203,7 @@ async fn revoke_expired_lease_on_store(
                 session_id: &lease.session_id,
                 session_rev,
                 cred: Some((lease.credential_id, commit::rev(2))),
-                reason: EXPIRED_LEASE_REASON,
+                reason: lease.cleanup_reason.unwrap_or(EXPIRED_LEASE_REASON),
                 identity: revoke_identity,
                 deadline,
             },
@@ -235,6 +235,46 @@ async fn revoke_expired_lease_on_store(
             lease.lease_generation,
         )?;
         Ok(false)
+    }
+}
+
+/// Retire crashed hosts' seats before publishing readiness, even if their
+/// bridges never return. No read transaction spans a revocation.
+pub(crate) async fn retire_prior_seats(
+    store: &crate::runtime::store::Store,
+    external: &ExternalRegistry,
+    owner: &HumanId,
+    deadline: &Deadline,
+    unproved: &mut Vec<String>,
+) -> Result<()> {
+    let mut after = 0;
+    loop {
+        let reads = store.reads.clone();
+        let generation = store.generation;
+        let page = store
+            .pool
+            .run_owned(deadline, move || {
+                let phase = commit::external_phase(&reads, generation, "external seat recovery")?;
+                crate::runtime::executor::with_phase(phase, |pin| {
+                    pin.prior_external_seats(after, generation)
+                        .map_err(|error| store_error(&error))
+                })
+            })
+            .await?;
+        let Some(last) = page.last else { return Ok(()) };
+        after = last;
+        for (project, agent) in page.targets {
+            if let Err(failure) = reconcile_external_for_launch_on_store(
+                store, external, owner, &project, &agent, deadline,
+            )
+            .await
+            {
+                unproved.push(format!(
+                    "External seat recovery for {project}/{agent}: {}",
+                    failure.body
+                ));
+            }
+        }
     }
 }
 
@@ -434,8 +474,14 @@ fn active_revision(
     snap: &mut se_store::SqliteSnapshot,
     session: SessionId,
 ) -> Result<Option<Revision>> {
-    let Read::Present { value } = snap.session(session).map_err(|e| store_error(&e))? else {
-        return Ok(None);
+    let value = match snap.session(session).map_err(|e| store_error(&e))? {
+        // An approval with an indeterminate outcome may never have committed.
+        se_types::Read::Absent { .. } => return Ok(None),
+        read => se_core::scope::require_present(
+            read,
+            "external seat cleanup",
+            "Restore the recorded session before reconciling its lease.",
+        )?,
     };
     Ok(matches!(
         value.current.body,
@@ -516,6 +562,14 @@ pub(crate) async fn fenced_disconnect_locked_on_execution(
             revoked: false,
             observer_warning: None,
         });
+    };
+    // Wall time may have passed the deadline while the host was asleep.
+    let reason = if reason != se_core::external_seat::TAKEN_BACK
+        && now_unix_micros()? >= lease.expires_at_us
+    {
+        EXPIRED_LEASE_REASON
+    } else {
+        reason
     };
     let revoke_identity = execution.external.ensure_revoke_identity(
         target.project_id,

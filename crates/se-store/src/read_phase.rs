@@ -27,6 +27,13 @@ pub struct ReadPhase {
     pub(crate) recycle: Option<crate::read_phase_pool::Recycle>,
 }
 
+/// A bounded startup inventory. An empty target list can still advance.
+#[derive(Default)]
+pub struct ExternalSeatPage {
+    pub last: Option<i64>,
+    pub targets: Vec<(se_types::ProjectId, se_types::AgentId)>,
+}
+
 impl SqliteReader {
     /// Begin one fresh read pin for a finite synchronous phase. Clones share
     /// the same capacity budget with ordinary snapshots and private lookups.
@@ -125,6 +132,51 @@ impl ReadPhase {
     /// StopUnproved process in any session, which fences all its operations.
     pub fn credential_stop_unproved(&self, hash: [u8; 32]) -> StoreResult<bool> {
         crate::credential::stop_unproved_at(&self.db, &self.info, hash)
+    }
+
+    /// Advance through the active-session index at startup. Return only seats
+    /// prepared by an older host. The caller rechecks each target under its
+    /// agent lock before writing, after this read pin has closed.
+    pub fn prior_external_seats(
+        &self,
+        after: i64,
+        generation: se_types::Generation,
+    ) -> StoreResult<ExternalSeatPage> {
+        if self.info.state != StoreState::Ready {
+            return Err(fail(StoreErrorCode::NotReady, "store is in maintenance"));
+        }
+        let mut query = self
+            .db
+            .prepare(
+                "SELECT s.first_seq FROM sessions s INDEXED BY sessions_one_active
+                 JOIN session_data d ON d.event_seq=s.last_seq
+                 WHERE s.state='active' AND d.process_id IS NULL AND s.first_seq>?
+                 ORDER BY s.first_seq LIMIT 128",
+            )
+            .map_err(sql)?;
+        let mut page = ExternalSeatPage::default();
+        for row in query
+            .query_map([after], |row| row.get::<_, i64>(0))
+            .map_err(sql)?
+        {
+            let seq = row.map_err(sql)?;
+            page.last = Some(seq);
+            let event = crate::read::load_event(&self.db, seq, &self.info)?;
+            if let EventBody::SessionPrepared {
+                agent,
+                surface: Some(SessionSurface::External),
+                generation: prior,
+                ..
+            } = event.body
+                && prior < generation.get()
+            {
+                let Scope::Project(project) = event.header.scope else {
+                    return Err(invalid("external session outside a project"));
+                };
+                page.targets.push((project, agent));
+            }
+        }
+        Ok(page)
     }
 
     /// Read the original and current events for one named agent's session on
