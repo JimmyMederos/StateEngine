@@ -129,67 +129,67 @@ async fn agent_can_delegate(
         .blocking
         .run(BlockingClass::Foreground, deadline, move || {
             let phase = crate::runtime::executor::checked_pooled_phase(&reader, generation)?;
-            let mut snapshot = phase
-                .into_snapshot(se_core::admission::read_scope(&admission))
-                .map_err(|error| store_error(&error))?;
-            let authorized = (|| -> Result<Option<se_store::Profile>> {
-                let ephemeral = match snapshot
-                    .principal(Actor::Agent(creator.clone()))
-                    .map_err(|e| store_error(&e))?
-                {
-                    Read::Present { value } => {
-                        let original = value.original.as_deref().unwrap_or(&value.current);
+            crate::runtime::with_snapshot(
+                phase,
+                se_core::admission::read_scope(&admission),
+                |snapshot| {
+                    let ephemeral = match snapshot
+                        .principal(Actor::Agent(creator.clone()))
+                        .map_err(|e| store_error(&e))?
+                    {
+                        Read::Present { value } => {
+                            let original = value.original.as_deref().unwrap_or(&value.current);
+                            matches!(
+                                original.body,
+                                EventBody::PrincipalRegistered {
+                                    ephemeral: Some(_),
+                                    ..
+                                }
+                            )
+                        }
+                        _ => return Ok(None),
+                    };
+                    let can_delegate = if ephemeral {
+                        snapshot.delegation_lineage(max_depth, now_us).is_ok()
+                    } else {
                         matches!(
-                            original.body,
-                            EventBody::PrincipalRegistered {
-                                ephemeral: Some(_),
-                                ..
-                            }
+                            snapshot
+                                .grant(
+                                    Actor::Agent(creator.clone()),
+                                    GrantKey::AgentCanCreate(creator.clone()),
+                                )
+                                .map_err(|e| store_error(&e))?,
+                            Read::Present { value }
+                                if matches!(
+                                    value.current.body,
+                                    EventBody::GrantRecorded { active: true, .. }
+                                )
                         )
+                    };
+                    if !can_delegate {
+                        return Ok(None);
                     }
-                    _ => return Ok(None),
-                };
-                let can_delegate = if ephemeral {
-                    snapshot.delegation_lineage(max_depth, now_us).is_ok()
-                } else {
-                    matches!(
-                        snapshot
-                            .grant(
-                                Actor::Agent(creator.clone()),
-                                GrantKey::AgentCanCreate(creator.clone()),
-                            )
-                            .map_err(|e| store_error(&e))?,
-                        Read::Present { value }
-                            if matches!(
-                                value.current.body,
-                                EventBody::GrantRecorded { active: true, .. }
-                            )
-                    )
-                };
-                if !can_delegate {
-                    return Ok(None);
-                }
-                let Read::Present { value: saved } =
-                    snapshot.profile(creator).map_err(|e| store_error(&e))?
-                else {
-                    return Ok(None);
-                };
-                let EventBody::ProfileSaved {
-                    profile: parent_profile,
-                    ..
-                } = saved.current.body
-                else {
-                    return Ok(None);
-                };
-                let allowed = se_core::ops::agent::authorized_agent_catalog_profile(
-                    &cfg,
-                    &parent_profile,
-                    &harness,
-                    requested_profile.as_deref(),
-                )?;
-                Ok(allowed.map(|_| parent_profile))
-            })();
-            crate::runtime::executor::close_read(authorized, snapshot.close())
+                    let Read::Present { value: saved } =
+                        snapshot.profile(creator).map_err(|e| store_error(&e))?
+                    else {
+                        return Ok(None);
+                    };
+                    let EventBody::ProfileSaved {
+                        profile: parent_profile,
+                        ..
+                    } = saved.current.body
+                    else {
+                        return Ok(None);
+                    };
+                    let allowed = se_core::ops::agent::authorized_agent_catalog_profile(
+                        &cfg,
+                        &parent_profile,
+                        &harness,
+                        requested_profile.as_deref(),
+                    )?;
+                    Ok(allowed.map(|_| parent_profile))
+                },
+            )
         })
         .await
 }

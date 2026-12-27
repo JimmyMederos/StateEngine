@@ -4,7 +4,7 @@ use super::*;
 impl Mailboxes {
     pub(super) async fn mail_cycle(
         &self,
-        host: &dyn ReturnMailHost,
+        host: &impl ReturnMailHost,
         source: &VerifiedSourceSession,
         route: &Route,
     ) -> Result<()> {
@@ -37,7 +37,7 @@ impl Mailboxes {
 
     pub(super) async fn recover_contact(
         &self,
-        host: &dyn ReturnMailHost,
+        host: &impl ReturnMailHost,
         source: &VerifiedSourceSession,
         pending: PendingContact,
     ) -> Result<()> {
@@ -82,7 +82,7 @@ impl Mailboxes {
 
     async fn mail_connection(
         &self,
-        host: &dyn ReturnMailHost,
+        host: &impl ReturnMailHost,
         source: &VerifiedSourceSession,
         route: &Route,
     ) -> Result<(Binding, Arc<dyn RemoteClient>, String)> {
@@ -102,7 +102,7 @@ impl Mailboxes {
 
 /// Reach `peer` under its saved name, as the source agent and never its Owner.
 pub(super) async fn connect(
-    host: &dyn ReturnMailHost,
+    host: &impl ReturnMailHost,
     source: &VerifiedSourceSession,
     alias: &str,
     peer: RemoteHostId,

@@ -8,7 +8,6 @@ use crate::{
     external::EXTERNAL_SESSION_CAPABILITY,
     runtime::admission::{AdmissionContext, ConnectionGrant, SESSION_CAPABILITY},
 };
-use se_core::store_error::store_error;
 use se_store::{Actor, Scope};
 use se_types::{AgentId, HumanId, ProjectId, Result, SeError, Secret, SessionId};
 use std::sync::Arc;
@@ -106,14 +105,12 @@ pub(crate) fn admit_subscribe(
         kinds.dedup();
         kinds
     });
-    let mut phase = context.reads.read_phase().map_err(|e| store_error(&e))?;
-    let res = (|| {
-        context.check_generation(&phase)?;
+    context.with_read_phase(|phase| {
         let effective = override_authority.unwrap_or(connection);
         match effective {
             PresentedAuthority::OwnerProof { .. } => {
                 let (admission, _) = context.caller(
-                    &mut phase,
+                    phase,
                     crate::runtime::admission::CallerProof {
                         peer,
                         connection,
@@ -145,7 +142,7 @@ pub(crate) fn admit_subscribe(
                 };
                 admit_session_subscribe(
                     context,
-                    &mut phase,
+                    phase,
                     SessionAdmit {
                         peer,
                         secret,
@@ -163,8 +160,7 @@ pub(crate) fn admit_subscribe(
                 "an authenticated Owner, managed session, or approved external seat capability",
             )),
         }
-    })();
-    crate::runtime::executor::close_read(res, phase.close())
+    })
 }
 
 struct SessionAdmit<'a> {

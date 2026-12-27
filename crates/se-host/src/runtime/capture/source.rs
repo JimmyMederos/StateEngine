@@ -1,7 +1,7 @@
 //! Validate the protected binding in a finite snapshot, close it, then read
 //! only the retained native pin. No SQL read lease survives native file work.
 use super::*;
-use se_core::{admission::read_scope, scope, store_error::store_error};
+use se_core::{scope, store_error::store_error};
 use se_store::{Consent, EventBody, Snapshot};
 use sha2::{Digest, Sha256};
 mod codex;
@@ -303,12 +303,8 @@ fn cursor(
 ) -> Result<Cursor> {
     // Generation and the cursor belong to one fresh read pin. Close it before
     // checking the committed prefix or scanning any new transcript bytes.
-    let mut read =
-        super::super::executor::checked_pooled_phase(&context.reads, context.generation)?
-            .into_snapshot(read_scope(admission))
-            .map_err(|error| store_error(&error))?;
-    let result = (|| {
-        let provider = verify_capture_session(&mut read, source, allow_ended)?;
+    context.read_snapshot(admission, |read| {
+        let provider = verify_capture_session(read, source, allow_ended)?;
         let record = scope::require_present(
             read.capture_source(source.source)
                 .map_err(|error| store_error(&error))?,
@@ -316,7 +312,7 @@ fn cursor(
             "Restore access to the original trusted capture source binding before repeating capture with the same session/provider/turn identities; preserve the saved cursor.",
         )?;
         verify_capture_source_record(&record, source)?;
-        let progress = verify_capture_progress(&mut read, &record, source)?;
+        let progress = verify_capture_progress(read, &record, source)?;
         Ok(Cursor {
             provider,
             revision: record.revision,
@@ -324,8 +320,7 @@ fn cursor(
             previous: progress.previous,
             evidence: progress.evidence,
         })
-    })();
-    super::super::executor::close_read(result, read.close())
+    })
 }
 fn facts() -> Result<se_core::ops::hook::CaptureFacts> {
     use se_store::RecordIdentity;

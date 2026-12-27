@@ -226,13 +226,6 @@ impl Capture {
     pub fn mark_flushed(&mut self) {
         self.outcome = CaptureOutcome::Flushed;
     }
-    pub fn set_flushed(&mut self, flushed: bool) {
-        if flushed {
-            self.outcome = CaptureOutcome::Flushed;
-        } else if matches!(self.outcome, CaptureOutcome::Flushed) {
-            self.outcome = CaptureOutcome::Pending;
-        }
-    }
     pub fn clear_failure(&mut self) {
         if matches!(self.outcome, CaptureOutcome::Failed { .. }) {
             self.outcome = CaptureOutcome::Pending;

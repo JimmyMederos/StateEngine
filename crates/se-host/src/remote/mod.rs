@@ -3,8 +3,6 @@
 #[cfg(feature = "remote")]
 use se_types::Result;
 #[cfg(feature = "remote")]
-use std::sync::Arc;
-#[cfg(feature = "remote")]
 pub mod client;
 #[cfg(feature = "remote")]
 pub(crate) mod control;
@@ -80,43 +78,15 @@ pub(crate) use se_remote_host::view_request;
 pub struct RemoteBlockingRunner(pub crate::runtime::BlockingPool);
 
 #[cfg(feature = "remote")]
-fn deadline_for(timeout: std::time::Duration) -> Result<crate::client::lease::Deadline> {
-    crate::client::lease::Deadline::from_options(&crate::client::ClientOptions {
-        expected_generation: None,
-        timeout,
-        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    })
-}
-
-#[cfg(feature = "remote")]
 impl se_remote_host::BlockingRunner for RemoteBlockingRunner {
-    fn run_foreground(
-        &self,
-        timeout: std::time::Duration,
-        work: Box<dyn FnOnce() -> Result<Box<dyn std::any::Any + Send>> + Send>,
-    ) -> RemoteFuture<'_, Box<dyn std::any::Any + Send>> {
-        Box::pin(async move {
-            let deadline = deadline_for(timeout)?;
-            self.0
-                .run(crate::runtime::BlockingClass::Foreground, &deadline, work)
-                .await
-        })
-    }
-    fn run_owned(
-        &self,
-        timeout: std::time::Duration,
-        work: Box<dyn FnOnce() -> Result<Box<dyn std::any::Any + Send>> + Send>,
-    ) -> RemoteFuture<'_, Box<dyn std::any::Any + Send>> {
-        Box::pin(async move {
-            let deadline = deadline_for(timeout)?;
-            self.0.run_owned(&deadline, work).await
-        })
+    fn pool(&self) -> &crate::BlockingPool {
+        &self.0
     }
 }
 
 #[cfg(feature = "remote")]
 pub(crate) fn remote_deadline() -> Result<crate::client::lease::Deadline> {
-    deadline_for(std::time::Duration::from_secs(30))
+    se_remote_host::ports::deadline_for(se_remote_host::SESSION_BLOCKING_TIMEOUT)
 }
 
 #[cfg(feature = "remote")]

@@ -82,13 +82,13 @@ impl AdmissionContext {
         // Only the Owner outside every managed agent tree may open a claim. This
         // runs before any cwd, project or seat lookup and before a pending slot
         // is taken, so a managed agent learns nothing and holds no slot.
-        let mut owner_phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let outside = self
-            .check_generation(&owner_phase)
-            .and_then(|()| self.owner_peer(&mut owner_phase, peer, OwnerInventoryMode::Write))
-            .map(drop)
-            .map_err(claim_refusal);
-        crate::runtime::executor::close_read(outside, owner_phase.close())?;
+        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        crate::runtime::executor::with_phase(phase, |phase| {
+            self.check_generation(phase)
+                .and_then(|()| self.owner_peer(phase, peer, OwnerInventoryMode::Write))
+                .map(drop)
+                .map_err(claim_refusal)
+        })?;
         let project = match &claim.project {
             Some(project) => project.clone(),
             None => {
@@ -98,10 +98,7 @@ impl AdmissionContext {
                 self.guest_project(&cwd)?
             }
         };
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        if let Err(error) = self.check_generation(&phase) {
-            return crate::runtime::executor::close_read(Err(error), phase.close());
-        }
+        let phase = self.admission_phase()?;
         let (agent_id, agent_name, _) = resolve_external_agent(
             phase,
             &project,
@@ -255,11 +252,9 @@ impl AdmissionContext {
         request: ExternalRequest,
     ) -> Result<ExternalCall> {
         request.validate()?;
-        let mut pin = Some(self.reads.read_phase().map_err(|e| store_error(&e))?);
+        let mut pin = Some(self.admission_phase()?);
         let caller = (peer, connection, override_authority, grant, presence);
-        let res = owner::pinned(&mut pin)
-            .and_then(|phase| self.check_generation(phase))
-            .and_then(|()| self.admit_pinned(&mut pin, caller, request));
+        let res = self.admit_pinned(&mut pin, caller, request);
         crate::runtime::executor::close_read(res, pin.map_or(Ok(()), se_store::ReadPhase::close))
     }
 

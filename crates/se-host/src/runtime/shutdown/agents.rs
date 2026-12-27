@@ -2,7 +2,7 @@
 use super::*;
 use crate::client::closure::AgentClosure;
 use se_core::{scope, store_error::store_error};
-use se_store::{Actor, Admission, EventBody, ReadScope, ReadStore, Scope, Snapshot, Visibility};
+use se_store::{Actor, EventBody, ReadStore, Scope, Snapshot};
 
 pub(super) async fn observe(
     runtime: &HostedRuntime,
@@ -22,19 +22,14 @@ pub(super) async fn observe(
             for target in &mut observed {
                 let result = (|| {
                     bound.remaining()?;
-                    let mut read = reader
-                        .snapshot(ReadScope {
-                            admission: Admission {
-                                scope: Scope::Project(target.project.clone()),
-                                actor: Actor::Human(owner.clone()),
-                                session: None,
-                                generation,
-                            },
-                            visibility: Visibility::Owner,
-                        })
-                        .map_err(|e| store_error(&e))?;
-                    let result = exit(&mut read, target);
-                    super::super::executor::close_read(result, read.close())
+                    let scope = crate::runtime::owner_read_scope(
+                        &owner,
+                        Scope::Project(target.project.clone()),
+                        generation,
+                    );
+                    crate::runtime::with_open_snapshot(reader.snapshot(scope), |read| {
+                        exit(read, target)
+                    })
                 })();
                 match result {
                     Ok(witness) => {

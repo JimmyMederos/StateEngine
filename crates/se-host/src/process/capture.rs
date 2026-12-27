@@ -13,37 +13,6 @@ impl LaunchCoordinator {
             generation: self.store.generation.get(),
         }
     }
-    /// A complete canonical read must cover the durable capture cursor.
-    pub(super) async fn verify_captured_end(
-        &self,
-        admission: se_store::Admission,
-        source: se_store::RecordId,
-        end: u64,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        use se_store::{EventBody, Snapshot};
-        self.store
-            .read(admission, deadline, move |cx| {
-                let source = se_core::scope::require_present(
-                    cx.read.capture_source(source).map_err(store_error)?,
-                    "captured prefix",
-                    "Preserve the original source and cursor.",
-                )?;
-                let saved = match &source.current.body {
-                    EventBody::CaptureSource { .. } => 0,
-                    EventBody::CaptureProgress { new_offset, .. } => *new_offset,
-                    _ => return Err(error("captured prefix", "cursor unavailable")),
-                };
-                if saved != end {
-                    return Err(error(
-                        "captured prefix",
-                        "canonical history ended before covering the saved cursor",
-                    ));
-                }
-                Ok(())
-            })
-            .await
-    }
     async fn refresh_acp_crash_resumable(&self, work: &mut Work, deadline: &Deadline) {
         let Ok(source_id) = se_core::ops::process_commit::session_credential_id(
             &work.meta.session,
@@ -216,13 +185,18 @@ impl LaunchCoordinator {
     ) -> Result<()> {
         let grapt_live = work.session.active() && !work.retirement.process_retired;
         if work.meta.provider == se_store::Provider::Grapt && grapt_live {
-            self.deny_grapt_approvals(work, deadline).await?;
+            self.grapt()
+                .deny_grapt_approvals(work.grapt.as_ref(), deadline)
+                .await?;
         }
         if work.capture.flushed() || !work.meta.capture || !work.session.activated() {
             return Ok(());
         }
         if work.meta.provider == se_store::Provider::Grapt {
-            return self.capture_grapt(work, deadline).await;
+            return self
+                .grapt()
+                .capture_grapt(work.grapt_capture(), deadline)
+                .await;
         }
         if work.meta.provider == se_store::Provider::Acp {
             return self.capture_acp(work, deadline).await;

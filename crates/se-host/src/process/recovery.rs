@@ -62,15 +62,13 @@ impl LaunchCoordinator {
             let secret=se_proc::read_session_pin(&state,meta.session.as_str()).map_err(|e|error("retained launch pin",e))?;
             use sha2::{Digest,Sha256};
             let digest=Sha256::digest(secret.expose()).into();
-            let phase=reader.read_phase().map_err(|e|se_core::store_error::store_error(&e))?;
-            let result=(|| {
+            crate::runtime::executor::with_phase(reader.read_phase().map_err(store_error)?, |phase| {
                 let owner=se_core::scope::require_present(phase.runtime_owner().map_err(|e|se_core::store_error::store_error(&e))?,"pin recovery generation","Keep current writer ownership.")?;
                 if owner.generation!=generation { return Err(error("pin recovery generation","owner changed")); }
                 let credential=se_core::scope::require_present(phase.credential(digest).map_err(|e|se_core::store_error::store_error(&e))?,"retained session pin","Keep its exact committed credential hash.")?;
                 if credential.session!=meta.session || credential.agent!=meta.agent.id || credential.project!=meta.project.id || credential.purpose!="session" { return Err(error("retained pin credential","identity differs")); }
                 Ok((Some(digest),Vec::new(),false))
-            })();
-            crate::runtime::executor::close_read(result,phase.close())
+            })
         }).await?;
         work.cleanup.pin_hash = pin;
         work.cleanup.pin_file_hash = pin;

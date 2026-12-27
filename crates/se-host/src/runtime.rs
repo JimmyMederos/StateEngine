@@ -148,3 +148,50 @@ pub(crate) mod test_support;
 
 #[cfg(feature = "listener")]
 mod local_client;
+
+/// A failure to release the pin is secondary to any original read failure.
+pub(crate) fn close_read<T>(
+    result: se_types::Result<T>,
+    closed: se_store::StoreResult<()>,
+) -> se_types::Result<T> {
+    match (result, closed) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(se_core::store_error::store_error(&error)),
+        (Err(original), Err(error)) => Err(original.with_cause(error)),
+    }
+}
+
+/// Consume the same admitted pin, then explicitly close before returning to the caller.
+pub(crate) fn with_snapshot<T>(
+    phase: se_store::ReadPhase,
+    scope: se_store::ReadScope,
+    work: impl FnOnce(&mut se_store::SqliteSnapshot) -> se_types::Result<T>,
+) -> se_types::Result<T> {
+    with_open_snapshot(phase.into_snapshot(scope), work)
+}
+
+/// Also used when the reader opens a direct snapshot or enforces remote launch scope.
+pub(crate) fn with_open_snapshot<T>(
+    opened: se_store::StoreResult<se_store::SqliteSnapshot>,
+    work: impl FnOnce(&mut se_store::SqliteSnapshot) -> se_types::Result<T>,
+) -> se_types::Result<T> {
+    let mut read = opened.map_err(|e| se_core::store_error::store_error(&e))?;
+    close_read(work(&mut read), se_store::Snapshot::close(read))
+}
+
+#[cfg(feature = "listener")]
+pub(crate) fn owner_read_scope(
+    owner: &se_types::HumanId,
+    scope: se_store::Scope,
+    generation: u64,
+) -> se_store::ReadScope {
+    se_store::ReadScope {
+        admission: se_store::Admission {
+            scope,
+            actor: se_store::Actor::Human(owner.clone()),
+            session: None,
+            generation,
+        },
+        visibility: se_store::Visibility::Owner,
+    }
+}

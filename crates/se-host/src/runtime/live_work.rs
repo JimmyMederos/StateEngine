@@ -1,7 +1,7 @@
 //! What a host is doing for its agents right now, for a stop asked for only
 //! while that is nothing.
 use super::ExecutionContext;
-use se_core::{admission::read_scope, ops::receipt, store_error::store_error};
+use se_core::{ops::receipt, store_error::store_error};
 use se_store::{Actor, Admission, Scope, Snapshot};
 use se_types::{AgentId, Detail, LifecycleId, ProjectId, Read, Result, SeError, details};
 use std::collections::BTreeMap;
@@ -161,11 +161,7 @@ fn snapshot<T>(
         session: None,
         generation: context.generation.get(),
     };
-    let mut snapshot = super::executor::checked_pooled_phase(&context.reads, context.generation)?
-        .into_snapshot(read_scope(&owner))
-        .map_err(|error| store_error(&error))?;
-    let result = read(&mut snapshot);
-    super::executor::close_read(result, snapshot.close())
+    context.read_snapshot(&owner, read)
 }
 
 /// Everything live in this host. When that is nothing, neither the seat

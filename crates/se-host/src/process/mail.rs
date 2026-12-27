@@ -134,7 +134,8 @@ impl LaunchCoordinator {
         }
         work.mail.reoffer |= reoffer;
         self.reconcile_restart_grapt_mail(work, deadline).await?;
-        self.reconcile_recovered_grapt_notice(work, deadline)
+        self.grapt()
+            .reconcile_recovered_grapt_notice(work.notice_work(), deadline)
             .await?;
         let target = self.mail_target(work)?;
         self.reconcile_mail(work, &target, deadline).await?;
@@ -144,7 +145,8 @@ impl LaunchCoordinator {
             .is_some_and(|binding| binding.get::<crate::codex_rpc::Binding>().is_some());
         let grapt = work.grapt.is_some();
         if grapt {
-            self.require_grapt_capability_settled(work, deadline)
+            self.grapt()
+                .require_grapt_capability_settled(work.meta.client(), deadline)
                 .await?;
         }
         if !codex
@@ -419,7 +421,8 @@ impl LaunchCoordinator {
                     )));
                 }
             };
-            self.offer_grapt_notice(work, &reserved, deadline)
+            self.grapt()
+                .offer_grapt_notice(work.notice_work(), &reserved, deadline)
                 .await
                 .map(|event_id| se_store::mail::OfferReport::VendorReported {
                     provider: se_store::Provider::Grapt,

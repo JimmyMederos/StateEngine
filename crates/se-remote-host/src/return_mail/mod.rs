@@ -68,7 +68,7 @@ impl Mailboxes {
 
     pub async fn start_mail(
         self: &Arc<Self>,
-        host: &Arc<dyn ReturnMailHost>,
+        host: &Arc<impl ReturnMailHost>,
         source: VerifiedSourceSession,
     ) -> Result<Option<se_types::ErrorBody>> {
         host.check_open()?;
@@ -153,7 +153,7 @@ impl Mailboxes {
     }
 
     /// Call once something is committed and before starting its courier.
-    fn note_saved(&self, host: &dyn ReturnMailHost) {
+    fn note_saved(&self, host: &impl ReturnMailHost) {
         host.enable_return_mail();
         self.saved.fetch_add(1, Ordering::Release);
     }
