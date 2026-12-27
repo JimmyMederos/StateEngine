@@ -738,3 +738,26 @@ fn no_migrate_refuses_a_newer_store_with_both_versions() -> Check {
     }
     Ok(())
 }
+
+#[test]
+fn a_damaged_store_shows_its_recovery_steps_exactly_once() -> Check {
+    let fx = Fixture::stopped("damaged")?;
+    let mut bytes = fs::read(fx.database())?;
+    bytes
+        .get_mut(..16)
+        .ok_or("state.db has no header")?
+        .fill(b'x');
+    fs::write(fx.database(), bytes)?;
+    for args in [
+        &["--read-only", "--json", "status", "--all"][..],
+        &["up", "--no-migrate", "--json"],
+    ] {
+        let refused = fx.untouched(|| fx.refused(args))?;
+        assert_eq!(refused["code"], "store-corrupt", "{refused}");
+        assert_eq!(refused["committed"], "no", "{refused}");
+        let steps = refused["remedy"]["text"].as_str().ok_or("no remedy")?;
+        let shown = steps.matches("BEGIN SE RESTORE COMMAND").count();
+        assert_eq!(shown, 1, "{steps}");
+    }
+    Ok(())
+}

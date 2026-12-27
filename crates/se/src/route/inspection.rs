@@ -34,9 +34,7 @@ fn observe(home: &Path) -> Result<UntouchedHome> {
                 pause = (pause * 2).min(Duration::from_millis(50));
             }
             Err(error) => {
-                return Err(
-                    setup::with_recovery_remedy(error, home).with_committed(ErrorCommitted::No)
-                );
+                return Err(error.with_committed(ErrorCommitted::No));
             }
             Ok(observed) => return Ok(observed),
         }

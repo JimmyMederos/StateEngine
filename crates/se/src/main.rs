@@ -326,7 +326,11 @@ fn bootstrap_context(
         // The store's version comes first: a home a newer release uses may also
         // hold settings this one cannot parse.
         if let AnyOp::RuntimeUp(input) = operation {
-            route::inspection::check_start(input, &bootstrap::state_home(home.clone())?)?;
+            let home = bootstrap::state_home(home.clone())?;
+            route::inspection::check_start(input, &home).map_err(|error| {
+                route::setup::with_recovery_remedy(error, &home)
+                    .with_committed(se_types::ErrorCommitted::No)
+            })?;
         }
         bootstrap::Bootstrap::resolve(home, project, no_color, json, operation)
     }) {

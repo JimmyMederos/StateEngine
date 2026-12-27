@@ -19,17 +19,29 @@ pub(super) use recovery::{quarantine, require_no_prior_store_metadata};
 
 /// CLI presentation adds literal home-bound commands without changing the cause
 /// or losing what the remedy already added to the error's own, such as a private
-/// copy to delete.
-pub fn with_recovery_remedy(mut error: SeError, home: &Path) -> SeError {
+/// copy to delete. Doing it again changes nothing.
+pub fn with_recovery_remedy(error: SeError, home: &Path) -> SeError {
+    recovery_remedy(error, home, space::free_bytes)
+}
+
+fn recovery_remedy(
+    mut error: SeError,
+    home: &Path,
+    free: impl FnOnce(&Path) -> Option<u64>,
+) -> SeError {
     let added = added_remedy(&error);
-    error = space::diagnose(error, home);
-    if error.code() == se_types::Code::StoreCorrupt
-        && let Ok(text) = recovery::corrupt_remedy(home)
-    {
-        error.body = error.body.with_remedy(se_types::Remedy {
-            text,
-            command: None,
-        });
+    error = space::diagnose(error, home, free);
+    if error.code() == se_types::Code::StoreCorrupt {
+        let shown = error.body.remedy(&RenderCx::default());
+        if shown.is_ok_and(|shown| recovery::is_corrupt_remedy(&shown.text)) {
+            return error;
+        }
+        if let Ok(text) = recovery::corrupt_remedy(home) {
+            error.body = error.body.with_remedy(se_types::Remedy {
+                text,
+                command: None,
+            });
+        }
     }
     if let Some(added) = added
         && let Ok(mut remedy) = error.body.remedy(&RenderCx::default())
@@ -379,10 +391,10 @@ mod tests {
     use super::*;
     use se_store::{StoreDetail, StoreError, StoreErrorCode};
 
-    fn corrupt(detail: StoreDetail) -> SeError {
+    fn failed(code: StoreErrorCode, detail: StoreDetail) -> SeError {
         store_error(&StoreError {
-            code: StoreErrorCode::Corrupt,
-            cause: "the database image is malformed".into(),
+            code,
+            cause: "the store could not be read".into(),
             detail,
             remedy: se_types::Remedy {
                 text: "Preserve the database.".into(),
@@ -392,30 +404,77 @@ mod tests {
         })
     }
 
+    fn corrupt(detail: StoreDetail) -> SeError {
+        failed(StoreErrorCode::Corrupt, detail)
+    }
+
+    fn left_behind(first: StoreDetail) -> StoreDetail {
+        StoreDetail::LeftBehind {
+            directory: "/tmp/copy".into(),
+            first: Box::new(first),
+        }
+    }
+
+    fn shown(error: &SeError) -> Result<String> {
+        Ok(error.body.remedy(&RenderCx::default())?.text)
+    }
+
     #[test]
     fn a_corrupt_stores_recovery_steps_keep_the_copy_to_delete() -> Result<()> {
-        let shown = |error: SeError| -> Result<String> {
-            Ok(error.body.remedy(&RenderCx::default())?.text)
-        };
         let home = std::env::temp_dir().join("se-no-such-home");
-        let left = StoreDetail::LeftBehind {
-            directory: "/tmp/copy".into(),
-            first: Box::new(StoreDetail::None),
-        };
         // Named by the store's own error, and by a read that failed for another
         // reason and then could not remove its copy.
-        let own = corrupt(left.clone());
-        let beside = super::super::inspection::leaving(corrupt(StoreDetail::None), corrupt(left));
+        let own = corrupt(left_behind(StoreDetail::None));
+        let beside = super::super::inspection::leaving(
+            corrupt(StoreDetail::None),
+            corrupt(left_behind(StoreDetail::None)),
+        );
         for error in [own, beside] {
-            let text = shown(with_recovery_remedy(error, &home))?;
+            let once = with_recovery_remedy(error, &home);
+            let text = shown(&once)?;
             assert!(text.contains("BEGIN SE RESTORE COMMANDS"), "{text}");
             assert!(text.contains("delete /tmp/copy"), "{text}");
+            // The steps name the time, so making them again would show.
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(shown(&with_recovery_remedy(once, &home))?, text);
         }
         // With nothing left behind the steps stand alone, as before.
-        let plain = shown(with_recovery_remedy(corrupt(StoreDetail::None), &home))?;
+        let plain = shown(&with_recovery_remedy(corrupt(StoreDetail::None), &home))?;
         assert!(plain.contains("BEGIN SE RESTORE COMMANDS"), "{plain}");
         assert!(!plain.contains("private copy"), "{plain}");
         assert_eq!(added_remedy(&corrupt(StoreDetail::None)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_disk_is_diagnosed_once_and_keeps_the_copy_to_delete() -> Result<()> {
+        let home = std::env::temp_dir().join("se-no-such-home");
+        let error = failed(
+            StoreErrorCode::Unreadable,
+            left_behind(StoreDetail::Io {
+                path: "state.db".into(),
+                opened_path: home.join("state.db").display().to_string(),
+                stage: se_store::StoreIoStage::Open,
+                sqlite_extended_code: Some(10),
+                native_os_code: None,
+            }),
+        );
+        let full = |error| recovery_remedy(error, &home, |_| Some(0));
+        let once = full(error);
+        assert_eq!(once.code(), se_types::Code::StoreDiskFull);
+        let text = shown(&once)?;
+        assert!(text.contains("delete /tmp/copy"), "{text}");
+        let twice = full(once);
+        assert_eq!(shown(&twice)?, text);
+        let cause = twice
+            .cause
+            .as_ref()
+            .and_then(|c| c.downcast_ref::<SeError>());
+        assert_eq!(
+            cause.map(SeError::code),
+            Some(se_types::Code::SourceUnreadable),
+            "a full disk was wrapped in another"
+        );
         Ok(())
     }
 }
