@@ -28,9 +28,9 @@ pub(crate) use registry::{
 
 /// The reason recorded when a seat ends because its host is shutting down.
 /// A running bridge reads it to tell a host stop from an Owner revoke.
-pub const HOST_SHUTDOWN_REASON: &str = "host is shutting down";
+pub const HOST_SHUTDOWN_REASON: &str = se_core::external_seat::HOST_REPLACED;
 /// The reason recorded when a seat from an exited host generation is retired.
-pub const HOST_GENERATION_EXITED_REASON: &str = "previous host generation exited";
+pub const HOST_GENERATION_EXITED_REASON: &str = se_core::external_seat::HOST_REPLACED;
 
 /// Dedicated credential purpose for owner-approved external seats.
 /// Separate from `session` (managed CLI/IPC) and `http` (managed loopback MCP).

@@ -310,7 +310,7 @@ async fn finish_complete(
             .await?;
     }
     // Before custody settles each row state from what was observed.
-    super::external_rows::observe(&context, &admission, &mut output);
+    super::external_rows::observe(&context, &admission, &mut output)?;
     if let Some(custody) = context.custody.get() {
         output = custody.observe_output(output, &deadline).await?;
         output = custody.observe_peers(output, &admission, &deadline).await?;

@@ -572,3 +572,37 @@ fn default_peer_proof_timeout_covers_cold_disk_and_explicit_zero_bound_times_out
     drop(client);
     Ok(())
 }
+
+#[test]
+fn claim_witness_distinguishes_peer_eof_timeout_and_cancellation() -> Check {
+    let scratch = Scratch::new()?;
+    let path = scratch.socket();
+    let endpoint = NativeUnixEndpoint::bind(&path)?;
+    let pair = || -> Result<_, Box<dyn std::error::Error>> {
+        let client = NativeUnixStream::connect(&path, generous())?;
+        Ok((client, endpoint.listener().accept()?.0))
+    };
+    let (client, peer) = pair()?;
+    drop(peer);
+    assert_eq!(client.wait_for_close(Duration::from_secs(5))?, 0);
+
+    let (client, _peer) = pair()?;
+    let timeout = Duration::from_millis(40);
+    let start = Instant::now();
+    assert_eq!(
+        client.wait_for_close(timeout).err().map(|e| e.kind()),
+        Some(ErrorKind::TimedOut)
+    );
+    assert!(start.elapsed() >= timeout && start.elapsed() < Duration::from_secs(5));
+
+    let (mut client, _other) = pair()?;
+    let cancelled = generous();
+    cancelled.cancelled.store(true, Ordering::Release);
+    client.set_bound(cancelled);
+    assert_eq!(
+        client.wait_for_close(timeout).err().map(|e| e.kind()),
+        Some(ErrorKind::Interrupted)
+    );
+    endpoint.close()?;
+    Ok(())
+}

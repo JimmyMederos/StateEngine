@@ -17,7 +17,13 @@ pub(super) fn apply<R: Snapshot>(
         EventBody::SessionPrepared { .. } => ("prepared", None),
         EventBody::SessionActivated { process, .. } => ("activated", process.clone()),
         EventBody::SessionEnded { .. } => ("ended", None),
-        EventBody::SessionRevoked { .. } => ("revoked", None),
+        EventBody::SessionRevoked { reason, .. } => {
+            if session.surface.as_deref() == Some("external") {
+                session.end_reason =
+                    crate::external_seat::revocation_reason(reason).map(str::to_owned);
+            }
+            ("revoked", None)
+        }
         _ => {
             return Err(scope::unreadable(
                 "session projection",

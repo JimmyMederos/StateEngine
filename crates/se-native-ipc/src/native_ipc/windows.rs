@@ -175,7 +175,16 @@ impl NativePipeStream {
     pub fn set_bound(&mut self, bound: IpcIoBound) {
         self.bound = bound;
     }
-    fn transfer(&mut self, buffer: PipeBuffer<'_>) -> io::Result<usize> {
+    /// Consume a dedicated witness after its final reply. Only the host
+    /// closing the pipe or the lease bound needs to wake this read.
+    pub fn wait_for_close(mut self, timeout: std::time::Duration) -> io::Result<usize> {
+        self.bound.deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        self.transfer(PipeBuffer::Read(&mut [0]), u128::from(u32::MAX - 1))
+    }
+
+    fn transfer(&mut self, buffer: PipeBuffer<'_>, wait_ms: u128) -> io::Result<usize> {
         let length = match &buffer {
             PipeBuffer::Read(bytes) => bytes.len(),
             PipeBuffer::Write(bytes) => bytes.len(),
@@ -244,6 +253,7 @@ impl NativePipeStream {
                 self.event.as_raw_handle(),
                 reading,
                 &self.bound,
+                wait_ms,
             )
         }
     }
@@ -261,6 +271,7 @@ unsafe fn wait(
     event: HANDLE,
     reading: bool,
     bound: &IpcIoBound,
+    wait_ms: u128,
 ) -> io::Result<usize> {
     loop {
         let mut count = 0;
@@ -298,8 +309,9 @@ unsafe fn wait(
             }
         };
         // SAFETY: the event belongs to the retained operation and the wait is bounded by its original deadline.
-        let outcome =
-            unsafe { WaitForSingleObject(event, remaining.as_millis().clamp(1, 10) as u32) };
+        let outcome = unsafe {
+            WaitForSingleObject(event, remaining.as_millis().clamp(1, wait_ms.max(1)) as u32)
+        };
         if outcome == WAIT_FAILED {
             let reason = io::Error::last_os_error();
             // SAFETY: cancel and join this exact operation before its buffers/event can be dropped.
@@ -321,12 +333,12 @@ enum PipeBuffer<'a> {
 }
 impl Read for NativePipeStream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.transfer(PipeBuffer::Read(bytes))
+        self.transfer(PipeBuffer::Read(bytes), 10)
     }
 }
 impl Write for NativePipeStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.transfer(PipeBuffer::Write(bytes))
+        self.transfer(PipeBuffer::Write(bytes), 10)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.bound.remaining()?;

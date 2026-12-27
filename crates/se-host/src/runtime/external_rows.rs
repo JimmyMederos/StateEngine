@@ -3,46 +3,58 @@
 use super::ExecutionContext;
 use se_core::ops::{AgentRow, AnyOutput};
 use se_store::{Admission, Scope};
-use se_types::{ProjectId, Read};
+use se_types::{ProjectId, Read, Result};
 
 /// Overlay the live leases on the rows of an agent read.
-pub(super) fn observe(context: &ExecutionContext, admission: &Admission, output: &mut AnyOutput) {
+pub(super) fn observe(
+    context: &ExecutionContext,
+    admission: &Admission,
+    output: &mut AnyOutput,
+) -> Result<()> {
     let Scope::Project(project) = &admission.scope else {
-        return;
+        return Ok(());
     };
     let rows: &mut [AgentRow] = match output {
         AnyOutput::ProjectStatus(status) => match &mut status.value.agents {
             Some(agents) => agents.items_mut(),
-            None => return,
+            None => return Ok(()),
         },
         AnyOutput::AgentList(list) => list.value.page.items_mut(),
         AnyOutput::AgentShow(status) => match &mut status.value.agent {
             Read::Present { value } => std::slice::from_mut(value),
-            _ => return,
+            _ => return Ok(()),
         },
-        _ => return,
+        _ => return Ok(()),
     };
-    let now_us = super::start::now_unix_micros().unwrap_or(0);
+    let now_us = super::start::now_unix_micros()?;
     for row in rows {
-        overlay(context, project, row, now_us);
+        overlay(context, project, row, now_us)?;
     }
+    Ok(())
 }
 
-fn overlay(context: &ExecutionContext, project: &ProjectId, row: &mut AgentRow, now_us: i64) {
+fn overlay(
+    context: &ExecutionContext,
+    project: &ProjectId,
+    row: &mut AgentRow,
+    now_us: i64,
+) -> Result<()> {
     let Some(view) = row.external_seat.as_mut() else {
-        return;
+        return Ok(());
     };
-    if let Ok(Some(lease)) = context.external.active_lease(project, &row.id, now_us) {
+    if let Some(lease) = context.external.active_lease(project, &row.id, now_us)? {
         view.state = "active".into();
         view.session_id = Some(lease.session_id);
         view.lease_generation = Some(lease.lease_generation);
         view.activity = Some(lease.activity.borrow().phase.reported().as_str().into());
-        view.expires_at = se_core::ops::receipt::timestamp(lease.expires_at_us).ok();
+        view.expires_at = Some(se_core::ops::receipt::timestamp(lease.expires_at_us)?);
         view.revocation_reason = None;
     } else if view.state == "active" {
-        // Host restarted without an active connection in this generation.
+        // A missing live lease alone cannot prove why the seat ended.
+        // Only the durable session event supplies a revocation reason.
         view.state = "expired".into();
         view.lease_generation = None;
         view.expires_at = None;
     }
+    Ok(())
 }

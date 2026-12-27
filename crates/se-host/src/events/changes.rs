@@ -245,7 +245,17 @@ fn configured(change: &StoredChange, agent: &AgentId) -> Option<Changed> {
 
 fn seat_change(change: &StoredChange, session: &SessionId, state: &str) -> Option<Changed> {
     let agent = seat_holder(change.origin.as_ref())?;
-    let facts = json!({ "change": "seat_changed", "session_id": session, "state": state });
+    let mut facts = json!({ "change": "seat_changed", "session_id": session, "state": state });
+    if let EventBody::SessionRevoked { reason, .. } = &change.event.body
+        && let Some(code) = se_core::external_seat::revocation_reason(reason)
+    {
+        facts["revocation_reason"] = json!(code);
+        if code == se_core::external_seat::TAKEN_BACK
+            && matches!(change.event.header.actor, Actor::Human(_))
+        {
+            facts["revoked_by"] = json!("owner");
+        }
+    }
     agent_change(change, agent, Some(session), facts)
 }
 
