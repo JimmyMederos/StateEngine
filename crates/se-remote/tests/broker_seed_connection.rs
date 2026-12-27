@@ -144,6 +144,38 @@ fn dummy_admission() -> Result<Admission> {
     })
 }
 
+async fn list_marker(
+    broker: &RemoteBroker,
+    admission: &Admission,
+) -> std::result::Result<String, Box<dyn std::error::Error>> {
+    let binding = broker
+        .resolve(
+            "box",
+            RemoteCallContext::human_device(),
+            admission,
+            &HumanTerminal::OutsideAgentTree,
+            &TestBudget,
+        )
+        .await?;
+    let client = broker
+        .connection(&binding, &RemoteCallContext::human_device())
+        .await?;
+    let err = client
+        .list(
+            RemoteCallContext::human_device(),
+            RemoteList {
+                targets: vec![],
+                cursor: None,
+                limit: 1,
+                budget: 1024,
+            },
+        )
+        .await
+        .err()
+        .ok_or("stub client list must return stub id marker")?;
+    Ok(err.to_string())
+}
+
 #[tokio::test]
 async fn seed_connection_reuses_verified_client_and_reconnects_after_disconnect() -> Check {
     let source = RemoteHostId(se_types::Sha256::from_bytes([1; 32]));
@@ -177,33 +209,9 @@ async fn seed_connection_reuses_verified_client_and_reconnects_after_disconnect(
 
     // Immediate post-add resolve + connection reuses the seeded client: zero connector.connect() calls.
     let admission = dummy_admission()?;
-    let binding = broker
-        .resolve(
-            "box",
-            RemoteCallContext::human_device(),
-            &admission,
-            &HumanTerminal::OutsideAgentTree,
-            &TestBudget,
-        )
-        .await?;
-    let client = broker
-        .connection(&binding, &RemoteCallContext::human_device())
-        .await?;
+    let marker = list_marker(&broker, &admission).await?;
     assert_eq!(connects.load(Ordering::SeqCst), 0);
-    let err = client
-        .list(
-            RemoteCallContext::human_device(),
-            RemoteList {
-                targets: vec![],
-                cursor: None,
-                limit: 1,
-                budget: 1024,
-            },
-        )
-        .await
-        .err()
-        .ok_or("stub client list must return stub id marker")?;
-    assert!(err.to_string().contains("stub-1"), "{err}");
+    assert!(marker.contains("stub-1"), "{marker}");
 
     // Seeding a duplicate client when one is already live closes the extra client safely.
     let extra_closes = Arc::new(AtomicUsize::new(0));
@@ -229,33 +237,9 @@ async fn seed_connection_reuses_verified_client_and_reconnects_after_disconnect(
     // Disconnect closes the seeded client; the next call reconnects via connector.
     broker.disconnect(host).await?;
     assert_eq!(seeded_closes.load(Ordering::SeqCst), 1);
-    let binding2 = broker
-        .resolve(
-            "box",
-            RemoteCallContext::human_device(),
-            &admission,
-            &HumanTerminal::OutsideAgentTree,
-            &TestBudget,
-        )
-        .await?;
-    let reconnected = broker
-        .connection(&binding2, &RemoteCallContext::human_device())
-        .await?;
+    let marker2 = list_marker(&broker, &admission).await?;
     assert_eq!(connects.load(Ordering::SeqCst), 1);
-    let err2 = reconnected
-        .list(
-            RemoteCallContext::human_device(),
-            RemoteList {
-                targets: vec![],
-                cursor: None,
-                limit: 1,
-                budget: 1024,
-            },
-        )
-        .await
-        .err()
-        .ok_or("reconnected stub must return marker")?;
-    assert!(err2.to_string().contains("stub-101"), "{err2}");
+    assert!(marker2.contains("stub-101"), "{marker2}");
 
     // Closing the broker closes cached clients, and late seeding closes immediately.
     broker.close().await?;

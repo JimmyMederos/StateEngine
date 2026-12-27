@@ -88,35 +88,14 @@ impl Control {
             .clone()
             .ok_or_else(|| SeError::invalid("SSH forward", "verified configuration"))?;
         forwards.activate(config.clone()).await?;
-        let verified = match self
+        if let Err(error) = self
             .verify_and_save(router, owner, &binding, key, expected, deadline)
             .await
         {
-            Ok(verified) => verified,
-            Err(error) => {
-                if !unchanged && let Err(close) = forwards.disconnect(config).await {
-                    return Err(error.with_cause(close));
-                }
-                return Err(error);
+            if !unchanged && let Err(close) = forwards.disconnect(config).await {
+                return Err(error.with_cause(close));
             }
-        };
-        let (host_id, waits) = (self.security.host(), &router.execution.mail_waits);
-        let broker = waits.remote().cloned().or_else(|| {
-            let fresh = Arc::new(broker::RemoteBroker::from_protected(
-                host_id,
-                Arc::new(verified.0),
-                self.records.clone(),
-                router.execution.blocking.clone(),
-            ));
-            match waits.install_remote(fresh) {
-                Ok(()) | Err(_) => waits.remote().cloned(),
-            }
-        });
-        match broker {
-            Some(b) if b.source_host() == host_id => {
-                b.seed_connection(&binding.paired, verified.1).await?
-            }
-            _ => verified.1.close().await?,
+            return Err(error);
         }
         Ok(
             serde_json::json!({"state":"connected","name":alias,"host":binding.paired.host,"reused":prior.is_some()}),
@@ -162,7 +141,7 @@ impl Control {
         key: keys::ProtectedCredential,
         expected: Option<[u8; 32]>,
         deadline: &crate::client::lease::Deadline,
-    ) -> Result<(client::ClientConnector, Arc<dyn RemoteClient>)> {
+    ) -> Result<()> {
         let connector = client::ClientConnector::with_forwards(
             router.execution.blocking.clone(),
             router.execution.mail_waits.forwards(),
@@ -189,7 +168,23 @@ impl Control {
             });
         }
         published.store(true, Ordering::Release);
-        Ok((connector, connected))
+        let (host_id, waits) = (self.security.host(), &router.execution.mail_waits);
+        let broker = waits.remote().cloned().or_else(|| {
+            let fresh = Arc::new(broker::RemoteBroker::from_protected(
+                host_id,
+                Arc::new(connector),
+                self.records.clone(),
+                router.execution.blocking.clone(),
+            ));
+            let _ = waits.install_remote(fresh);
+            waits.remote().cloned()
+        });
+        match broker {
+            Some(b) if b.source_host() == host_id => {
+                b.seed_connection(&binding.paired, connected).await
+            }
+            _ => connected.close().await,
+        }
     }
     async fn close_source(
         &self,
