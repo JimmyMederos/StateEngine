@@ -362,7 +362,9 @@ impl Connection {
         let meta = json!({"type": "session_meta", "payload": {"id": thread, "cwd": cwd}});
         std::fs::write(&rollout, format!("{meta}\n"))?;
         let result = json!({"thread": {"id": thread, "path": rollout},
-            "approvalPolicy": params["approvalPolicy"], "sandbox": sandbox, "cwd": cwd});
+            "approvalPolicy": params["approvalPolicy"],
+            "approvalsReviewer": params["approvalsReviewer"],
+            "sandbox": sandbox, "cwd": cwd});
         let session = config
             .get("shell_environment_policy.set.SE_SESSION")
             .and_then(Value::as_str)

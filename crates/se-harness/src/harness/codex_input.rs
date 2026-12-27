@@ -23,6 +23,15 @@ pub fn initialize() -> Value {
     }, "capabilities": {"experimentalApi":true}})
 }
 
+pub(crate) const USER_APPROVALS_REVIEWER: &str = "user";
+
+fn policy_mismatch(detail: &str) -> SeError {
+    incompatible(
+        &format!("the provider did not echo the selected policy — {detail}"),
+        "Correct the provider/profile configuration, or close any other client holding this thread and start a fresh or forked thread; the host will not widen policy to continue.",
+    )
+}
+
 fn approval(policy: &ResolvedProfile) -> &'static str {
     match policy.approval {
         Approval::Never => "never",
@@ -190,6 +199,7 @@ pub fn thread(launch: &CodexLaunch<'_>) -> Result<(&'static str, Value)> {
     let mut params = json!({
         "cwd": cwd,
         "approvalPolicy":approval(launch.resolved),
+        "approvalsReviewer": USER_APPROVALS_REVIEWER,
         "sandbox":mode(launch.resolved), "config":config,
         // Resumption otherwise restores the prior launch's scratch directory
         // as an implicit writable root, even when config overrides are supplied.
@@ -239,16 +249,14 @@ fn thread_developer_instructions(launch: &CodexLaunch<'_>) -> Option<String> {
         .then_some(
             "Sandbox note: Codex keeps .git read-only in this mode, so git add and git commit will fail with permission denied. Leave your edits in the workspace for the owner to commit, and never clone the repo elsewhere or report a commit SHA you did not create.",
         );
-    let mut sections = Vec::with_capacity(3);
-    if let Some(section) = se_mcp::prompt::agent_role_section(role) {
-        sections.push(section);
-    }
-    if let Some(section) = se_mcp::prompt::project_instructions_section(project) {
-        sections.push(section);
-    }
-    if let Some(note) = git_readonly {
-        sections.push(note.to_owned());
-    }
+    let sections: Vec<_> = [
+        se_mcp::prompt::agent_role_section(role),
+        se_mcp::prompt::project_instructions_section(project),
+        git_readonly.map(str::to_owned),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 pub fn developer_instructions(effective: Option<&Value>, params: &mut Value) -> Result<()> {
@@ -295,8 +303,11 @@ pub fn verify_thread(
     let mut wanted = vec![
         ("approvalPolicy", json!(approval(launch.resolved))),
         ("sandbox", expected),
-        ("cwd", json!(path(&launch.request.cwd.to_local()?)?)),
+        ("cwd", json!(path(&cwd)?)),
     ];
+    if launch.resolved.approval != Approval::Never {
+        wanted.push(("approvalsReviewer", json!(USER_APPROVALS_REVIEWER)));
+    }
     let settings = &launch.request.profile.provider_settings;
     if let Some(provider) = &settings.model_provider {
         wanted.push(("modelProvider", json!(provider)));
@@ -310,21 +321,14 @@ pub fn verify_thread(
             let actual = result.get(field);
             (actual != Some(&wanted)).then(|| {
                 format!(
-                    "{field}: expected {}, provider echoed {}",
-                    wanted,
+                    "{field}: expected {wanted}, provider echoed {}",
                     actual.map_or_else(|| "nothing".to_owned(), Value::to_string)
                 )
             })
         })
         .collect::<Vec<_>>();
     if !mismatches.is_empty() {
-        return Err(incompatible(
-            &format!(
-                "the provider did not echo the selected policy — {}",
-                mismatches.join("; ")
-            ),
-            "Correct the provider/profile configuration; the host will not widen policy to continue.",
-        ));
+        return Err(policy_mismatch(&mismatches.join("; ")));
     }
     let id = result
         .pointer("/thread/id")
@@ -353,6 +357,22 @@ pub fn verify_thread(
         ));
     }
     Ok(id)
+}
+
+/// Refuse recovered threads whose approval policy can prompt unless Codex
+/// echoes `approvalsReviewer: "user"`.
+pub(crate) fn verify_recovered_approvals_reviewer(result: &Value) -> Result<()> {
+    if result.get("approvalPolicy").and_then(Value::as_str) == Some("never")
+        || result.get("approvalsReviewer").and_then(Value::as_str) == Some(USER_APPROVALS_REVIEWER)
+    {
+        return Ok(());
+    }
+    let echoed = result
+        .get("approvalsReviewer")
+        .map_or_else(|| "nothing".to_owned(), Value::to_string);
+    Err(policy_mismatch(&format!(
+        "approvalsReviewer: expected \"{USER_APPROVALS_REVIEWER}\", provider echoed {echoed}"
+    )))
 }
 
 pub fn turn(
@@ -433,8 +453,7 @@ pub fn invocation_naming(
     // Values are TOML-compatible scalar/array literals. No string interpolation
     // into shell commands and no per-launch replacement config home.
     for (key, value) in settings {
-        arguments.push("-c".into());
-        arguments.push(format!("{key}={value}").into());
+        arguments.extend(["-c".into(), format!("{key}={value}").into()]);
     }
     arguments.extend([
         "app-server".into(),
@@ -483,12 +502,10 @@ pub fn scoped_control_socket(
     use sha2::{Digest, Sha256};
     const LIMIT: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
     let mut hasher = Sha256::new();
-    let home_bytes = state_home.as_os_str().as_encoded_bytes();
-    let login_bytes = codex_home.as_os_str().as_encoded_bytes();
-    hasher.update((home_bytes.len() as u64).to_le_bytes());
-    hasher.update(home_bytes);
-    hasher.update((login_bytes.len() as u64).to_le_bytes());
-    hasher.update(login_bytes);
+    for bytes in [state_home, codex_home].map(|p| p.as_os_str().as_encoded_bytes()) {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
     let key = se_types::hex_lower(&hasher.finalize());
     let short = &key[..16];
     let preferred = state_home.join("cs").join(short).join("s");
@@ -553,45 +570,18 @@ pub fn forwarder_invocation(
 /// Codex receives its own login/configuration variables, never another
 /// provider's API credentials or operator/fleet authority.
 pub fn provider_environment() -> Vec<(OsString, OsString)> {
-    const ALLOWED: &[&str] = &[
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "LANG",
-        "TZ",
-        "TMPDIR",
-        "TERM",
-        "SSH_AUTH_SOCK",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "XDG_RUNTIME_DIR",
-        "CODEX_HOME",
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "SystemRoot",
-        "windir",
-        "ComSpec",
-        "PATHEXT",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "TEMP",
-        "TMP",
-        "ProgramData",
-        "ProgramFiles",
-        "ProgramW6432",
-        "DISPLAY",
-        "XAUTHORITY",
-    ];
+    const ALLOWED: &str = concat!(
+        "PATH HOME USER LOGNAME SHELL LANG TZ TMPDIR TERM SSH_AUTH_SOCK ",
+        "XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR ",
+        "CODEX_HOME OPENAI_API_KEY OPENAI_BASE_URL SystemRoot windir ComSpec PATHEXT ",
+        "USERPROFILE APPDATA LOCALAPPDATA TEMP TMP ProgramData ProgramFiles ProgramW6432 ",
+        "DISPLAY XAUTHORITY",
+    );
     std::env::vars_os()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
             ALLOWED
-                .iter()
+                .split_ascii_whitespace()
                 .any(|allowed| allowed.eq_ignore_ascii_case(&name))
                 || crate::network_env::is_network_environment(&name)
                 || name.starts_with("LC_")
