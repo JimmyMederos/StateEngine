@@ -138,12 +138,9 @@ fn fixture_device(
 fn dummy_admission() -> Admission {
     Admission {
         scope: Scope::Registry,
-        actor: Actor::Human(se_types::HumanId::default()),
+        actor: Actor::Human(se_types::HumanId::from_bytes([1; 16])),
         session: None,
         generation: 1,
-        capabilities: Default::default(),
-        project_name: None,
-        principal_name: None,
     }
 }
 
