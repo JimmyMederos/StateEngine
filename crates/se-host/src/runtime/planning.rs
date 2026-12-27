@@ -42,9 +42,9 @@ impl Planner {
             return true;
         }
         match (call.input.as_op(), &call.admission.scope) {
-            (Some(AnyOp::ProjectStatus(_) | AnyOp::AgentShow(_)), _) => {
+            (Some(AnyOp::ProjectStatus(_) | AnyOp::AgentShow(_) | AnyOp::AgentList(_)), _) => {
                 super::start::now_unix_micros()
-                    .is_ok_and(|now_us| self.external.has_reconcilable_leases(now_us))
+                    .map_or(true, |now_us| self.external.has_reconcilable_leases(now_us))
             }
             (Some(asked), scope) => {
                 crate::atlas_queries::patience(&self.atlas, asked, scope, call.folder()).is_some()

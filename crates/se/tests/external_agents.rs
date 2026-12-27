@@ -85,3 +85,13 @@ fn a_restarted_host_settles_the_seats_its_predecessor_lost() -> Check {
 fn a_stdio_seat_waits_for_mail() -> Check {
     run_case("mail")
 }
+
+#[test]
+fn a_crash_preserves_approval_policy_and_owner_revocation() -> Check {
+    run_case("reclaim")
+}
+
+#[test]
+fn an_expired_lease_records_its_own_ending() -> Check {
+    run_case("expiry")
+}

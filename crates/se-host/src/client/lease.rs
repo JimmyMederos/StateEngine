@@ -507,6 +507,30 @@ impl crate::client::BlockingIpcClient {
     }
 }
 impl BlockingConnection {
+    /// An approved claim has received its last frame. Its dedicated channel
+    /// now witnesses lease retirement or host loss, without periodic reads.
+    pub fn wait_for_claim_close(self) -> Result<()> {
+        let (ClientCredential::ExternalClaim(_), Some(stream)) = (self.credential, self.stream)
+        else {
+            return Err(SeError::invalid(
+                "external seat witness",
+                "an open claim channel",
+            ));
+        };
+        let bound = Duration::from_secs(crate::external::EXTERNAL_LEASE_TTL_SECS + 60);
+        match stream.wait_for_close(bound) {
+            Ok(0) => Ok(()),
+            Ok(_) => Err(SeError::invalid(
+                "external seat witness",
+                "no traffic after approval",
+            )),
+            Err(error) => Err(se_core::scope::unreadable(
+                "external seat witness",
+                &error.to_string(),
+            )),
+        }
+    }
+
     pub fn negotiated(&self) -> &crate::ServerHello {
         &self.hello
     }

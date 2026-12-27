@@ -209,6 +209,13 @@ impl LaunchCoordinator {
     ) -> Result<(Arc<Self>, Reconciliation)> {
         host_runtime.bind_loopback()?;
         let coordinator = Self::open(host_runtime, requested, deadline).await?;
+        crate::external::reconcile::retire_prior_seats(
+            &coordinator.store,
+            &coordinator.capability_admission.external,
+            &coordinator.human,
+            deadline,
+        )
+        .await?;
         coordinator.watch_external_seats()?;
         host_runtime.install_prepared_request_proofs(coordinator.prepared_request_proofs())?;
         host_runtime.install_custody(

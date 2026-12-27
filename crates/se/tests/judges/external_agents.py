@@ -9,6 +9,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import subprocess
 from pathlib import Path
 import threading
 import time
@@ -384,6 +385,84 @@ def run_restart(f):
     print("ok - a new host stops the lost seat's helpers and then retires the agent", flush=True)
 
 
+def run_reclaim(f):
+    desk = added(f, "Desk", "--external")["agent"]["id"]
+
+    def view():
+        return row(f, desk)["external_seat"]
+
+    seat = Seat(f, "Desk")
+    crash_host(f)
+    f.ok("up")
+    # Nothing has been sent over the bridge since the crash.
+    def rebound():
+        current = view()
+        if current["state"] == "active" and current["session_id"] != seat.session:
+            return current["session_id"]
+
+    current = until(rebound, "automatic claim after host loss", seconds=20)
+    assert seat.whoami() == current
+    revoke_seat(f)
+    assert view()["revocation_reason"] == "taken_back"
+    status = f.ok("--project", f.project, "status")
+    [stopped] = [agent for agent in status["agents"]["items"] if agent["id"] == desk]
+    assert stopped["external_seat"]["revocation_reason"] == "taken_back"
+    f.ok("down")
+    f.ok("up")
+    stays(lambda: view().get("revocation_reason") == "taken_back", "a revoked seat returned", 2)
+    assert not f.ok("external", "list")["pending_claims"]
+    refused = seat.request("tools/call", {"name": "stateengine_whoami", "arguments": {}})
+    assert refused["error"]["code"] == -32001 and "Owner approval" in refused["error"]["message"], refused
+    assert view()["revocation_reason"] == "taken_back"
+    seat.close()
+    until(lambda: not f.ok("external", "list")["pending_claims"], "revoked bridge EOF")
+
+    manual = Bridge(f, "Desk", "--require-approval")
+    until(lambda: f.ok("external", "list")["pending_claims"], "initial manual claim")
+    f.ok("--project", f.project, "external", "approve", "Desk")
+    approved = manual.request("tools/call", {"name": "stateengine_whoami", "arguments": {}})
+    assert approved["result"]["structuredContent"]["session"]["id"] == view()["session_id"]
+    crash_host(f)
+    f.ok("up")
+    until(lambda: f.ok("external", "list")["pending_claims"], "replacement manual claim")
+    assert view()["revocation_reason"] == "host_replaced"
+    manual.close()
+
+    until(lambda: not f.ok("external", "list")["pending_claims"], "pending bridge EOF")
+    abrupt = Seat(f, "Desk")
+    abrupt.drop()
+    until(lambda: view().get("revocation_reason") == "bridge_ended", "abrupt bridge close")
+
+
+def run_expiry(f):
+    desk = added(f, "Desk", "--external")["agent"]["id"]
+    f.ok("down")
+    # Advance only this fixture host's wall clock after its real lease is issued.
+    library = f.root / "lease-clock.so"
+    marker = f.root / "advance-clock"
+    subprocess.run(["cc", "-shared", "-fPIC", str(Path(__file__).with_name("lease_clock.c")),
+                    "-o", str(library)], check=True, timeout=30)
+    with (f.root / "host.log").open("wb") as log:
+        host = subprocess.Popen([str(f.se), "--home", str(f.home), "up", "--foreground", "--json"],
+                                env={**f.env, "LD_PRELOAD": str(library), "LEASE_CLOCK_MARKER": str(marker)},
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    try:
+        until(lambda: (f.home / "endpoint.json").exists(), "foreground host", seconds=30)
+        seat = Seat(f, "Desk")
+        try:
+            marker.touch()
+            until(lambda: row(f, desk)["external_seat"].get("revocation_reason") == "lease_expired",
+                  "the host to reconcile its expired lease", seconds=20)
+            assert row(f, desk)["external_seat"]["state"] == "expired"
+            assert not f.ok("external", "list")["pending_claims"]
+        finally:
+            marker.unlink(missing_ok=True)
+            seat.close()
+    finally:
+        f.close()
+        assert host.wait(timeout=30) == 0
+
+
 def run_mail(f):
     added(f, "Desk", "--external")
     seat = Seat(f, "Desk")
@@ -417,6 +496,8 @@ CASES = {
     "idle": (run_idle, "60000"),
     "restart": (run_restart, "2000"),
     "mail": (run_mail, None),
+    "reclaim": (run_reclaim, None),
+    "expiry": (run_expiry, None),
 }
 
 
@@ -432,6 +513,9 @@ def main():
         f.env["SE_EXTERNAL_PARENT_GRACE_MS"] = grace
     f.ok("down")
     f.ok("up")
+    if run is run_expiry:
+        # The clock fixture owns its foreground host and waits for its exit.
+        return run_expiry(f)
     try:
         run(f)
     finally:

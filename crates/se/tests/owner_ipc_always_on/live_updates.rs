@@ -196,7 +196,10 @@ fn follow_a_seat(owner: &Owner, stream: &Follow) -> Fallible<Vec<EventPushFrame>
     revoke(owner, "visitor")?;
     seen.push(stream.expect(AgentChanged, seat("activity", "busy"))?);
     seen.push(stream.expect(AgentChanged, seat("activity", "idle"))?);
-    seen.push(stream.expect(AgentChanged, seat("seat_changed", "revoked"))?);
+    let revoked = stream.expect(AgentChanged, seat("seat_changed", "revoked"))?;
+    assert_eq!(revoked.payload["revocation_reason"], "taken_back");
+    assert_eq!(revoked.payload["revoked_by"], "owner");
+    seen.push(revoked);
     Ok(seen)
 }
 
@@ -287,4 +290,71 @@ fn is_stored(event: &EventPushFrame) -> bool {
         EventStreamKind::ApprovalRequested | EventStreamKind::ApprovalDecided => false,
         _ => event.payload["change"] != "activity",
     }
+}
+
+/// An idle stdio bridge sends no MCP frames. The replacement host must
+/// replay the old seat's durable end and announce a new session on its own.
+#[test]
+fn an_idle_bridge_reclaims_only_a_host_retirement() -> Check {
+    use std::process::Stdio;
+    let owner = Owner::new("seat-restart")?;
+    owner.json(&[
+        "agent",
+        "add",
+        "visitor",
+        "--provider",
+        "claude",
+        "--external",
+    ])?;
+    owner.json(&["up"])?;
+    let stream = Follow::open(&owner, live(None))?;
+    stream.baseline()?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_se"));
+    isolate(&mut command, owner.root.path());
+    let mut bridge = command
+        .current_dir(&owner.repo)
+        .arg("--home")
+        .arg(&owner.home)
+        .args(["mcp", "--stdio", "--as", "visitor"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let first = stream.expect(
+        EventStreamKind::AgentChanged,
+        json!({"change":"seat_changed","state":"connected"}),
+    )?;
+    owner.json(&["down"])?;
+    owner.json(&["up"])?;
+    let replay = Follow::open(&owner, live(Some(first.cursor)))?;
+    let next = || -> Fallible<Value> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            match replay.frame()? {
+                SubscribeFrame::Event(event) => return Ok(event.payload),
+                SubscribeFrame::Control(
+                    ControlFrame::LiveGap { .. } | ControlFrame::Heartbeat { .. },
+                ) => {}
+                frame => return Err(format!("unexpected frame: {frame:?}").into()),
+            }
+        }
+        Err("no seat event".into())
+    };
+    let ended = next()?;
+    assert_eq!(ended["session_id"], first.payload["session_id"]);
+    assert_eq!(ended["revocation_reason"], "host_replaced");
+    let rebound = next()?;
+    assert_eq!(rebound["state"], "connected");
+    assert_ne!(rebound["session_id"], ended["session_id"]);
+    let row = owner.seat("visitor")?;
+    assert_eq!(row["external_seat"]["session_id"], rebound["session_id"]);
+    assert!(row["external_seat"]["revocation_reason"].is_null());
+    drop(bridge.stdin.take());
+    assert!(bridge.wait()?.success());
+    let closed = next()?;
+    assert_eq!(closed["session_id"], rebound["session_id"]);
+    assert_eq!(closed["revocation_reason"], "bridge_ended");
+    assert_eq!(
+        owner.seat("visitor")?["external_seat"]["revocation_reason"],
+        "bridge_ended"
+    );
+    Ok(())
 }

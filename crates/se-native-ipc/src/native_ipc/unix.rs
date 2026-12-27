@@ -246,6 +246,19 @@ impl NativeUnixStream {
             .map_err(|e| error("configure IPC stream", e))?;
         Ok(Self { stream, bound })
     }
+    /// Consume a dedicated witness after its final reply. The host closes
+    /// the channel on retirement. No further protocol traffic is permitted.
+    pub fn wait_for_close(mut self, timeout: std::time::Duration) -> io::Result<usize> {
+        self.stream.set_nonblocking(false)?;
+        self.stream.set_read_timeout(Some(timeout))?;
+        loop {
+            match self.stream.read(&mut [0]) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+
     pub fn set_bound(&mut self, bound: IpcIoBound) {
         self.bound = bound;
     }

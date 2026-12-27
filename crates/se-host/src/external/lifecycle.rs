@@ -46,7 +46,7 @@ async fn ensure_agent_clear_locked(
                     session_id: &lease.session_id,
                     lease_generation: lease.lease_generation,
                 },
-                EXPIRED_LEASE_REASON,
+                lease.cleanup_reason.unwrap_or(EXPIRED_LEASE_REASON),
                 deadline,
             )
             .await?;
@@ -253,7 +253,7 @@ pub(crate) async fn approve_claim(
         peer_image_sha256: consumed.peer_image_sha256,
         host_generation,
         expires_at_us,
-        reconcile_required: false,
+        cleanup_reason: None,
         pending_write: None,
         approval_observer_lost: false,
         retired: Arc::new(retired_tx),
@@ -284,7 +284,7 @@ async fn settle_approve_commit(
         submit::RetainedCommit::Committed { observer_warning } => Ok(observer_warning),
         submit::RetainedCommit::ObserverLost(err) => {
             let mut pending = active.clone();
-            pending.reconcile_required = true;
+            pending.cleanup_reason = Some(se_core::external_seat::BRIDGE_ENDED);
             pending.pending_write = Some(identity.clone());
             pending.approval_observer_lost = true;
             let _ = router.execution.external.record_active_lease(pending);
@@ -312,7 +312,7 @@ async fn settle_approve_commit(
                 }
                 Err(read_err) => {
                     let mut pending = active.clone();
-                    pending.reconcile_required = true;
+                    pending.cleanup_reason = Some(se_core::external_seat::BRIDGE_ENDED);
                     pending.pending_write = Some(identity.clone());
                     let _ = router.execution.external.record_active_lease(pending);
                     Err(err.with_cause(read_err))
@@ -373,7 +373,7 @@ async fn handoff_to_bridge_locked(
                 session_id: &session_id,
                 lease_generation,
             },
-            "external bridge disconnected before capability delivery",
+            se_core::external_seat::BRIDGE_ENDED,
             Some(shutdown.clone()),
         )
         .await
@@ -401,6 +401,7 @@ async fn handoff_to_bridge_locked(
                     &consumed.agent_id,
                     &session_id,
                     lease_generation,
+                    se_core::external_seat::BRIDGE_ENDED,
                 );
                 return Err(SeError::invalid(
                     "external claim approval",

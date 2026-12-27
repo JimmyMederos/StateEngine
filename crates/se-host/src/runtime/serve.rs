@@ -270,9 +270,9 @@ async fn connection(
     };
     let ext_claim = connection.grant.external_claim.clone();
     let ext_active = Arc::clone(&connection.grant.external_active);
-    let mut ext_close_reason = "external bridge disconnected";
+    let mut ext_close_reason = se_core::external_seat::BRIDGE_ENDED;
     let outcome = connection_loop(&router, connection, &mut ext_close_reason, &mut shutdown).await;
-    if shutdown.borrow().is_some() && ext_close_reason == "external bridge disconnected" {
+    if shutdown.borrow().is_some() && ext_close_reason == se_core::external_seat::BRIDGE_ENDED {
         ext_close_reason = crate::external::HOST_SHUTDOWN_REASON;
     }
     crate::external::dispatch::release_connection(

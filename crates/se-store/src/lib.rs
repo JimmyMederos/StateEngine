@@ -59,7 +59,7 @@ pub use event::*;
 pub use model::*;
 pub use open::{SqliteDirect, SqliteFactory, SqliteHost, SqliteReader};
 pub use read::{Changes, ChangesQuery, SqliteSnapshot, StoredChange};
-pub use read_phase::ReadPhase;
+pub use read_phase::{ExternalSeatPage, ReadPhase};
 pub use read_phase_pool::{ReadConnectionIdentity, ReadPhasePool};
 use sql::{connection, error, identity, sql_value};
 pub use transcript::*;

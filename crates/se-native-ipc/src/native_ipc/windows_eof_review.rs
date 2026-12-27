@@ -72,6 +72,7 @@ fn peer_close_after_observed_pending_read_is_eof() -> Check {
             event.as_raw_handle(),
             true,
             &server.bound,
+            10,
         )
     };
     assert_eq!(result?, 0);
@@ -128,6 +129,7 @@ fn peer_close_after_observed_pending_write_still_fails() -> Check {
             event.as_raw_handle(),
             false,
             &server.bound,
+            10,
         )
     };
     assert!(

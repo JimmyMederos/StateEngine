@@ -83,7 +83,7 @@ pub(crate) async fn execute(
                 router,
                 project,
                 &agent,
-                "revoked by owner via `se external revoke`",
+                se_core::external_seat::TAKEN_BACK,
                 deadline,
             )
             .await?;
@@ -249,7 +249,7 @@ async fn execute_claim_wait(
                 router,
                 Some(&claim_id),
                 active_binding,
-                "external claim expired before bridge received capability",
+                se_core::external_seat::BRIDGE_ENDED,
                 Some(shutdown.clone()),
             )
             .await;
@@ -265,7 +265,7 @@ async fn execute_claim_wait(
                     router,
                     Some(&claim_id),
                     active_binding,
-                    "external claim closed before capability delivery",
+                    se_core::external_seat::BRIDGE_ENDED,
                     Some(shutdown.clone()),
                 )
                 .await;
@@ -313,7 +313,7 @@ pub(crate) async fn hold_approved_bridge(
         return Ok(super::HOST_SHUTDOWN_REASON);
     }
     if *witness.retired.borrow() {
-        return Ok("external bridge disconnected");
+        return Ok(se_core::external_seat::BRIDGE_ENDED);
     }
     let now_us = crate::runtime::start::now_unix_micros()?;
     let remaining_us = witness.expires_at_us.saturating_sub(now_us);
@@ -328,12 +328,12 @@ pub(crate) async fn hold_approved_bridge(
         biased;
         _ = shutdown.changed() => Ok(super::HOST_SHUTDOWN_REASON),
         _ = async { let _ = witness.retired.wait_for(|retired| *retired).await; } => {
-            Ok("external bridge disconnected")
+            Ok(se_core::external_seat::BRIDGE_ENDED)
         }
         _ = &mut expiry => Ok(lifecycle::EXPIRED_LEASE_REASON),
         closed = connection.wait_for_peer_close() => {
             closed?;
-            Ok("external bridge disconnected")
+            Ok(se_core::external_seat::BRIDGE_ENDED)
         }
     }
 }
@@ -346,7 +346,7 @@ pub(crate) async fn close_bridge_and_revoke(
     router: &HostedRouter,
     claim_id: Option<&str>,
     active_binding: &Arc<Mutex<ActiveConnectionBinding>>,
-    reason: &str,
+    reason: &'static str,
     shutdown: Option<watch::Receiver<Option<Deadline>>>,
 ) {
     let active = active_binding.lock().ok().and_then(|mut b| {
@@ -359,7 +359,6 @@ pub(crate) async fn close_bridge_and_revoke(
     }
     let router = router.clone();
     let binding = Arc::clone(active_binding);
-    let reason = reason.to_owned();
     let handle = tokio::spawn(async move {
         if let Some((project_id, agent_id, session_id, lease_generation)) = &active {
             match lifecycle::fenced_disconnect_with_retry(
@@ -370,7 +369,7 @@ pub(crate) async fn close_bridge_and_revoke(
                     session_id,
                     lease_generation: *lease_generation,
                 },
-                &reason,
+                reason,
                 shutdown.clone(),
             )
             .await
@@ -398,6 +397,7 @@ pub(crate) async fn close_bridge_and_revoke(
                         agent_id,
                         session_id,
                         *lease_generation,
+                        reason,
                     );
                 }
             }
@@ -415,7 +415,7 @@ pub(crate) async fn close_bridge_and_revoke(
                     session_id: &undelivered.session_id,
                     lease_generation: undelivered.lease_generation,
                 },
-                &reason,
+                reason,
                 shutdown,
             )
             .await
@@ -440,6 +440,7 @@ pub(crate) async fn close_bridge_and_revoke(
                         &undelivered.agent_id,
                         &undelivered.session_id,
                         undelivered.lease_generation,
+                        reason,
                     );
                 }
             }
@@ -455,7 +456,7 @@ pub(crate) async fn release_connection(
     router: &HostedRouter,
     claim: Option<PendingClaimHandle>,
     active_binding: &Arc<Mutex<ActiveConnectionBinding>>,
-    reason: &str,
+    reason: &'static str,
     shutdown: watch::Receiver<Option<Deadline>>,
 ) {
     close_bridge_and_revoke(

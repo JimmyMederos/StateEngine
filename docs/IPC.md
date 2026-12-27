@@ -417,7 +417,7 @@ A session that names an Owner-only kind is refused with `owner-required`. A sess
 | `renamed` | `name` | its display name changed |
 | `config` | none | a saved setting, profile or grant changed; read the agent for the new values |
 | `retired` | `reason`, `session_id` (may be `null`) | a temporary agent finished, was cancelled or expired |
-| `seat_changed` | `session_id`, `state`: `connected`, `ended` or `revoked` | an external seat connected or ended |
+| `seat_changed` | `session_id`, `state`: `connected`, `ended` or `revoked` | an external seat connected or ended. Revocations include the known `revocation_reason` and, for Owner actions, `revoked_by: "owner"` |
 | `activity` | `session_id`, `state`: `busy` or `idle` | an external seat reported a new turn state |
 
 The process of a managed agent is not reported here; follow `agent.state` for it.
@@ -484,6 +484,17 @@ Environment **values** are never returned, only names: a value written into a pe
 | `true` | `true` | temporary agents, retired ones too |
 
 `only_active` keeps agents with an open session or with a process that is not recorded as exited. An agent whose stop could not be proved therefore stays listed.
+
+The last revoked external session reports `external_seat.revocation_reason` on agent rows.
+The same code appears in the stored session and credential revocations and the
+`seat_changed` event. A new seat has its own session ID and no revocation reason.
+
+| Code | What happened |
+|---|---|
+| `bridge_ended` | The bridge disconnected or closed before delivery. |
+| `lease_expired` | The lease reached its time limit. |
+| `host_replaced` | The host shut down or its successor retired the old generation. |
+| `taken_back` | The Owner revoked the seat or cancelled its temporary agent. |
 
 The derived `state` of an external seat (`state.state` on a row of `agent.list`, `agent.show` or `project.status`) now says what the seat does. `external_seat` stays as it was and gains `activity`.
 

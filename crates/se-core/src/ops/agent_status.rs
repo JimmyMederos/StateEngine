@@ -340,7 +340,8 @@ fn external_seat_view(
             match session.recorded_state.as_deref() {
                 Some("activated") => "active",
                 Some("revoked")
-                    if session.end_reason.as_deref() == Some("external seat lease expired") =>
+                    if session.end_reason.as_deref()
+                        == Some(crate::external_seat::LEASE_EXPIRED) =>
                 {
                     "expired"
                 }
