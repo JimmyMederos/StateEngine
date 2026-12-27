@@ -2,9 +2,11 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use se_remote_host::native_image::test_support::{
     CACHE_PREPARED, CLEANUP_FAILED, VERIFY_FAILED, WINDOWS_COMMAND_MAX_CHARS, accept_windows,
-    cached, cached_windows, discover_platform_with, has_marker, hash_local_image, publish,
-    publish_windows, reuse_or_describe, starts_with_marker,
+    cached_windows, discover_platform_with, has_marker, hash_local_image, publish_windows,
+    reuse_or_describe, starts_with_marker,
 };
+#[cfg(unix)]
+use se_remote_host::native_image::test_support::{cached, publish};
 use se_remote_host::ssh::{FileStamp, PreparedImage, RemotePlatform};
 use se_remote_host::ssh_transport::{SshFailure, SshOutcome};
 use se_types::Sha256;
