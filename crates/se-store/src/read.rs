@@ -67,6 +67,8 @@ pub struct SqliteSnapshot {
     /// The one saved agent whose capture facts this snapshot may read to
     /// verify a captain's resume, set only after that authority is checked.
     resume_target: Option<se_types::AgentId>,
+    // Schema checks are valid for this SQLite read transaction only.
+    mail_source_checked: std::cell::Cell<bool>,
     assignment_captain: std::cell::OnceCell<Option<Actor>>,
     assignment_floor_exists: std::cell::OnceCell<bool>,
     recycle: Option<crate::read_phase_pool::Recycle>,
@@ -111,6 +113,7 @@ impl SqliteSnapshot {
             db: phase.db,
             remote_launch_grant: None,
             resume_target: None,
+            mail_source_checked: Default::default(),
             assignment_captain: std::cell::OnceCell::new(),
             assignment_floor_exists: std::cell::OnceCell::new(),
             recycle: phase.recycle,

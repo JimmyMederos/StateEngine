@@ -545,3 +545,31 @@ fn warm_phase_replaced_mid_phase_closes_ok_and_refuses_subsequent_checkouts() ->
     pool.close()?;
     Ok(())
 }
+
+#[test]
+fn mail_sources_and_guard_metadata_belong_to_one_pin() -> Check {
+    let f = initialized_fixture()?;
+    let (writer, lease) = f.direct()?;
+    writer.close()?;
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let pool = reader.phase_pool(native::open_identity)?;
+    let mut phase = pool.read_phase()?;
+    let guard = phase.owner_guard(&lease.files, budget(20, 32768, None)?)?;
+    let mut mail = phase.into_snapshot(f.scoped(Visibility::Owner))?;
+    assert_eq!(guard.store.id, mail.info().id);
+    assert_eq!(guard.store.head, mail.info().head);
+    let count = || query(Some(Actor::Agent(f.a.clone())), true);
+    assert_eq!(mail.message_count(count())?, 0);
+    assert_eq!(mail.message_count(count())?, 0);
+    mail.close()?;
+    let db = rusqlite::Connection::open(f.options.state_directory.join("state.db"))?;
+    db.execute_batch("DROP TABLE marks")?;
+    let mut next = pool
+        .read_phase()?
+        .into_snapshot(f.scoped(Visibility::Owner))?;
+    assert!(next.message_count(count()).is_err());
+    assert!(next.message_count(count()).is_err());
+    next.close()?;
+    pool.close()?;
+    Ok(())
+}

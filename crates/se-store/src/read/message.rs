@@ -16,17 +16,28 @@ impl SqliteSnapshot {
     /// Preparing these finite sources preserves storage failure even when a
     /// maintained count or an empty delivery index would otherwise short-cut.
     pub(super) fn mail_source(&self) -> StoreResult<()> {
+        if self.db.is_autocommit() {
+            return Err(fail(
+                StoreErrorCode::Unreadable,
+                "mail snapshot ended; reopen the read",
+            ));
+        }
+        if self.mail_source_checked.get() {
+            return Ok(());
+        }
         self.db.prepare("SELECT d.sent_seq,m.message_seq FROM messages d JOIN marks m ON m.message_seq=d.sent_seq WHERE 0")
             .map_err(|error| self.read_sql(error))?;
-        if self.info.schema_version >= 3 {
-            self.db
-                .prepare("SELECT sent_seq FROM message_deliveries WHERE 0")
-                .map_err(|error| self.read_sql(error))?;
+        let delivery = match self.info.schema_version {
+            0..=2 => None,
+            3 => Some("SELECT sent_seq FROM message_deliveries WHERE 0"),
+            _ => Some(
+                "SELECT sent_seq,quiet,wake_state,wake_event_seq,wake_code FROM message_deliveries WHERE 0",
+            ),
+        };
+        if let Some(sql) = delivery {
+            self.db.prepare(sql).map_err(|error| self.read_sql(error))?;
         }
-        if self.info.schema_version >= 4 {
-            self.db.prepare("SELECT quiet,wake_state,wake_event_seq,wake_code FROM message_deliveries WHERE 0")
-                .map_err(|error| self.read_sql(error))?;
-        }
+        self.mail_source_checked.set(true);
         Ok(())
     }
 
@@ -46,11 +57,11 @@ impl SqliteSnapshot {
             .db
             .query_row(statement, crate::sql_value::sql_params![p, m], |r| {
                 Ok((
-                    crate::sql_value::value(r, 0)?,
-                    crate::sql_value::value(r, 1)?,
-                    crate::sql_value::value(r, 2)?,
-                    crate::sql_value::value(r, 3)?,
-                    crate::sql_value::value(r, 4)?,
+                    value(r, 0)?,
+                    value(r, 1)?,
+                    value(r, 2)?,
+                    value(r, 3)?,
+                    value(r, 4)?,
                 ))
             })
             .optional()
@@ -61,14 +72,6 @@ impl SqliteSnapshot {
                 value: self.message_at(s, v, d, r, x, None)?,
             }),
         }
-    }
-
-    pub(super) fn read_messages(
-        &mut self,
-        query: MessageQuery,
-        budget: ReadBudget,
-    ) -> StoreResult<Page<MessageRecord>> {
-        self.read_messages_with_delivery(query, budget, false, false, 0)
     }
 
     pub(super) fn read_messages_with_delivery(

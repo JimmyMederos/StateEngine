@@ -44,12 +44,13 @@ fn revision_conflict(msg: impl Into<String>) -> Box<StoreError> {
 }
 /// Keep the writer lease and this transaction's closed launch validation together.
 pub(crate) struct ApplyAuthority<'a> {
+    pub info: &'a StoreInfo,
     pub lease: &'a LeaseIdentity,
     pub remote_launch: Option<&'a crate::remote::LaunchAuthority>,
     pub local_creation: bool,
     pub transition_floors: &'a [se_types::EventId],
 }
-pub(crate) fn natural(c: &Connection, e: &NewEvent) -> StoreResult<Option<i64>> {
+pub(crate) fn natural(c: &Connection, e: &NewEvent, info: &StoreInfo) -> StoreResult<Option<i64>> {
     let scope = scope_key(c, &e.header.scope, false)?;
     let event = key(c, "event", e.header.event.as_str(), &scope, false)?;
     let existing = c
@@ -85,7 +86,7 @@ pub(crate) fn natural(c: &Connection, e: &NewEvent) -> StoreResult<Option<i64>> 
             .query_row(
                 &format!(
                     "SELECT sent_seq FROM {} WHERE project_id=? AND message_id=? LIMIT 1",
-                    connection::mail_table(c)?
+                    connection::mail_table(info)
                 ),
                 crate::sql_value::sql_params![p, m],
                 |r| crate::sql_value::value(r, 0),
@@ -119,7 +120,7 @@ pub(crate) fn natural(c: &Connection, e: &NewEvent) -> StoreResult<Option<i64>> 
     let project = project_id(c, &e.header.scope, false)?;
     let message = key(c, "message", message.as_str(), &scope, false)?;
     let recipient = actor_key(c, recipient, &scope, false)?;
-    let statement = if connection::mail_table(c)? == "message_deliveries" {
+    let statement = if info.schema_version >= 3 {
         format!(
             "SELECT {col} FROM message_deliveries WHERE project_id=? AND message_id=? AND recipient_id=?"
         )
@@ -141,6 +142,7 @@ pub(crate) fn natural(c: &Connection, e: &NewEvent) -> StoreResult<Option<i64>> 
 /// its scope keys and the sequence and revision this event writes.
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
+    info: &'a StoreInfo,
     c: &'a Connection,
     header: &'a EventHeader,
     s: &'a [u8],
@@ -196,6 +198,7 @@ pub(crate) fn apply(
     }
     crate::chief::require_write(c, header, pk.as_deref(), &body)?;
     let x = Ctx {
+        info: authority.info,
         c,
         header,
         s: &s,
@@ -214,17 +217,13 @@ pub(crate) fn apply(
             process::apply(c, header, b, seq, revision, authority)?
         }
         b @ (AssignmentOpened { .. } | AssignmentTransitioned { .. }) => {
-            assignment::apply(c, header, b, seq, revision, facts)?
+            assignment::apply(x, b, facts)?
         }
         b @ MessageSent { .. } => send_message(x, b)?,
-        body @ MessageSuperseded { .. } => {
-            message::supersede(c, header, body, seq, revision, facts)?
-        }
-        body @ WorkMessageSent { .. } => {
-            work_message::send(c, header, body, seq, revision, facts, authority)?
-        }
+        body @ MessageSuperseded { .. } => message::supersede(x, body, facts)?,
+        body @ WorkMessageSent { .. } => work_message::send(x, body, facts, authority)?,
         body @ (MessageRead { .. } | MessageDismissed { .. } | MessageDelivered { .. }) => {
-            work_message::mark(c, header, body, seq, revision)?
+            work_message::mark(x, body)?
         }
         b @ WorkingStateSet { .. } => set_working_state(x, b)?,
         SessionTurnPublished { turn, body } => published_turn::apply(c, header, seq, turn, body)?,
@@ -247,9 +246,7 @@ pub(crate) fn apply(
         b @ (EffectRequested { .. }
         | EffectOffered { .. }
         | EffectSettled { .. }
-        | IntegrationRecorded { .. }) => {
-            effect::apply(c, header, b, seq, revision, facts, authority.lease)?
-        }
+        | IntegrationRecorded { .. }) => effect::apply(x, b, facts, authority.lease)?,
         b @ ProjectUpdated { .. } => project::update(c, header, b, seq, revision, facts)?,
         b @ ProjectMoved { .. } => project::move_root(c, header, b, seq, revision, facts)?,
         b @ ProjectRemoved { .. } => project::apply(c, header, b, seq, revision, facts)?,
@@ -260,9 +257,7 @@ pub(crate) fn apply(
             crate::chief::apply::apply(c, header, x.project()?, b, seq, revision)?;
             codec::aux(c, seq, facts)?;
         }
-        b @ (CursorRecorded { .. } | CursorAcknowledged { .. }) => {
-            cursor::apply(c, header, b, seq, revision, facts)?
-        }
+        b @ (CursorRecorded { .. } | CursorAcknowledged { .. }) => cursor::apply(x, b, facts)?,
         b @ (ImportStarted { .. }
         | ImportProgress { .. }
         | ImportFinished { .. }
@@ -412,7 +407,7 @@ fn record_recovery(
     target_incarnation: u64,
     receipt: &InputText,
 ) -> StoreResult<()> {
-    let info = connection::info(x.c)?;
+    let info = x.info;
     if x.pk.is_some()
         || !x.owner()?
         || lease.mode != LeaseMode::Host
@@ -468,7 +463,7 @@ fn change_captain(x: Ctx<'_>, target: &ProjectId, captain: Option<Actor>) -> Sto
                     "choose a registered project agent",
                 ));
             }
-            principal::refuse_retired(c, p, &principal)?;
+            principal::refuse_retired(c, x.info, p, &principal)?;
         }
         Some(Actor::Human(ref human)) if header.actor == Actor::Human(human.clone()) => {}
         Some(_) => {
@@ -554,7 +549,7 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
     else {
         return later("projection");
     };
-    notification::require_schema(c, quiet)?;
+    notification::require_schema(x.info, quiet)?;
     if refs.len() > 64 || !MESSAGE_KINDS.contains(&kind.as_str()) {
         return Err(invalid("message refs/kind bounds"));
     }
@@ -565,7 +560,7 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
             "encoded remote reply exceeds its delivery frame; send a shorter reply",
         ));
     }
-    mail_rate::direct(c, header, x.project()?, s, &header.actor, &recipient)?;
+    mail_rate::direct(x, &recipient)?;
     // The Chief of Staff is never a principal in an attached project, and the
     // coordination home registers no Owner principal row for its Owner.
     let to_chief = matches!(recipient, Actor::Chief(_));
@@ -586,7 +581,7 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
         ));
     }
     if exists {
-        principal::refuse_retired(c, x.project()?, &recipient)?;
+        principal::refuse_retired(c, x.info, x.project()?, &recipient)?;
     }
     let body = payload(
         c,
@@ -598,8 +593,7 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
         .map(|id| key(c, "message", id.as_str(), s, false))
         .transpose()?;
     message_refs(x, &refs)?;
-    let schema_version = connection::info(c)?.schema_version;
-    let message_insert = if schema_version >= 4 {
+    let message_insert = if x.info.schema_version >= 4 {
         format!(
             "INSERT INTO message_data(event_seq,message_id,recipient_id,message_kind,body_payload,refs,reply_to,quiet) VALUES(?,?,?,?,?,?,?,{})",
             u8::from(quiet)
@@ -612,20 +606,16 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
         crate::sql_value::sql_params![seq, m, recipient, kind, body, codec::encode(&refs)?, reply],
     )
     .map_err(sql)?;
-    message_rows(x, schema_version, &m, &sender, &recipient, &kind)?;
+    message_rows(x, &m, &sender, &recipient, &kind)?;
     let is_remote_reply = remote_reply.is_some();
     crate::remote::enqueue_reply(c, remote_reply, x.project()?, &m, seq)?;
-    if to_chief || to_home_owner {
-        notification::sent_elsewhere(c, seq, &recipient, quiet)?;
-    } else {
-        notification::sent(c, seq, &recipient, quiet)?;
-    }
+    notification::sent(x, &recipient, quiet, to_chief || to_home_owner)?;
     if !is_remote_reply && !to_chief && !to_home_owner {
         count(c, x.project()?, &recipient, 1, seq)?;
     }
     if let Some(old) = &header.supersedes {
         let counted = !is_remote_reply && !to_chief && !to_home_owner;
-        message::supersede_from_header(c, header, old, &message, seq, counted)?;
+        message::supersede_from_header(x, old, &message, counted)?;
     }
     Ok(())
 }
@@ -652,7 +642,6 @@ fn message_refs(x: Ctx<'_>, refs: &[se_types::EventId]) -> StoreResult<()> {
 /// The message head, the recipient's mark and, where present, its delivery row.
 fn message_rows(
     x: Ctx<'_>,
-    schema_version: u32,
     m: &[u8],
     sender: &[u8],
     recipient: &[u8],
@@ -662,7 +651,7 @@ fn message_rows(
     // Schema 15 added the append-stamp column; direct writes to older
     // homes keep the pre-15 row shape and count through the events
     // stamp until a host open migrates them.
-    if schema_version >= 15 {
+    if x.info.schema_version >= 15 {
         let recorded: i64 = c
             .query_row(
                 "SELECT recorded_at_us FROM events WHERE seq=?",
@@ -681,7 +670,7 @@ fn message_rows(
         crate::sql_value::sql_params![seq, x.project()?, recipient],
     )
     .map_err(sql)?;
-    if connection::mail_table(c)? == "message_deliveries" {
+    if x.info.schema_version >= 3 {
         c.execute("INSERT INTO message_deliveries(project_id,message_id,sent_seq,sender_id,recipient_id,message_kind,is_floor,revision) VALUES(?,?,?,?,?,?,0,?)",crate::sql_value::sql_params![x.project()?,m,seq,sender,recipient,kind,revision]).map_err(sql)?;
     }
     Ok(())

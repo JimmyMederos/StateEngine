@@ -45,7 +45,7 @@ impl McpBackend for Backend {
 }
 
 async fn initialize(
-    backend: &mut Backend,
+    backend: &mut impl McpBackend,
 ) -> std::result::Result<Value, Box<dyn std::error::Error>> {
     let request = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
     let capability = Arc::new(Secret::new(vec![7; 32])?);
@@ -205,5 +205,35 @@ async fn an_unloadable_agent_role_is_named_to_the_seat_instead_of_dropped() -> C
     );
     assert!(section.contains("saved agent role"), "{section}");
     assert!(section.contains("corrupt principal record"), "{section}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_local_read_supplies_both_sections_without_a_host() -> Check {
+    struct Local(usize);
+    impl McpBackend for Local {
+        fn local_initialization(&mut self) -> Option<se_mcp::Initialization> {
+            self.0 += 1;
+            Some(se_mcp::Initialization {
+                atlas: false,
+                role: Ok(Some("saved role".into())),
+                project: Ok(Some("saved instructions".into())),
+            })
+        }
+        fn response_limit(&self) -> usize {
+            65536
+        }
+        async fn check_session(&mut self, _: Arc<Secret>) -> Result<()> {
+            panic!("unexpected host check")
+        }
+        async fn call(&mut self, _: Arc<Secret>, _: AnyOp) -> Result<Value> {
+            panic!("unexpected host call")
+        }
+    }
+    let mut local = Local(0);
+    let reply = initialize(&mut local).await?;
+    let text = instructions(&reply).ok_or("no instructions")?;
+    assert!(text.contains("saved role") && text.contains("saved instructions"));
+    assert_eq!(local.0, 1);
     Ok(())
 }
