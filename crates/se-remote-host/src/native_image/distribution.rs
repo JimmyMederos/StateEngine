@@ -75,7 +75,7 @@ impl PreparedImage {
     }
 }
 
-pub(crate) struct Image {
+pub struct Image {
     pub path: PathBuf,
     pub expected: u64,
     pub digest: String,
@@ -120,7 +120,7 @@ fn file_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
     })
 }
 
-pub(super) async fn hash_local_image(path: &Path) -> Result<(u64, DigestBytes, Option<FileStamp>)> {
+pub async fn hash_local_image(path: &Path) -> Result<(u64, DigestBytes, Option<FileStamp>)> {
     let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|_| unavailable("matching native distribution image is unreadable"))?;
@@ -169,7 +169,7 @@ pub(super) async fn hash_local_image(path: &Path) -> Result<(u64, DigestBytes, O
 
 /// Reuse a verified `PreparedImage` when the resolved local binary's file stamp
 /// is unchanged, avoiding duplicate platform probes and full-binary SHA-256 passes.
-pub(super) async fn reuse_or_describe(
+pub async fn reuse_or_describe(
     destination: &str,
     distribution: &Path,
     prepared: Option<&PreparedImage>,
@@ -231,7 +231,7 @@ fn unsupported_os(uname: &str) -> SeError {
     ))
 }
 
-pub(super) async fn discover_platform_with<F, Fut>(
+pub async fn discover_platform_with<F, Fut>(
     destination: &str,
     mut run_probe: F,
 ) -> Result<RemotePlatform>
@@ -431,9 +431,9 @@ mod tests {
     use super::{discovery_failure, reported_discovery_cause};
     use se_types::Detail;
 
-    fn listener_detail(error: &se_types::SeError) -> &se_types::details::ListenerUnavailable {
+    fn listener_detail(error: se_types::SeError) -> se_types::details::ListenerUnavailable {
         match error.body.detail() {
-            Detail::ListenerUnavailable(detail) => detail,
+            Detail::ListenerUnavailable(detail) => detail.clone(),
             other => panic!("expected listener-unavailable, got {other:?}"),
         }
     }
@@ -457,7 +457,7 @@ mod tests {
             "ssh: connect to host sleeper port 22: Network is unreachable",
             "",
         ] {
-            let d = listener_detail(&discovery_failure("sleeper", Some(255), tail, None));
+            let d = listener_detail(discovery_failure("sleeper", Some(255), tail, None));
             assert!(
                 d.reason.contains("powered off or unreachable")
                     && d.next_step.contains("powered on and reachable")
@@ -507,7 +507,7 @@ mod tests {
             ),
             (Some(1), "", "supported native platform"),
         ] {
-            let d = listener_detail(&discovery_failure("sleeper", code, tail, None));
+            let d = listener_detail(discovery_failure("sleeper", code, tail, None));
             assert!(
                 d.reason.contains(expect)
                     && !d.reason.contains("off or unreachable")

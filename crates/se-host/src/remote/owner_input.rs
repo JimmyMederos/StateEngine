@@ -95,6 +95,21 @@ impl OwnerInput {
     pub fn key(&self) -> Option<&IdempotencyKey> {
         match self {
             #[cfg(feature = "remote")]
+            Self::PairingLaunchPermissions { change, .. } => change.as_ref().map(|c| &c.key),
+            #[cfg(feature = "remote")]
+            Self::LaunchPermissions(r) => r.change.as_ref().map(|c| &c.key),
+            #[cfg(feature = "remote")]
+            Self::PairingPermissions { change, .. }
+            | Self::LocalPairingPermissions { change, .. } => change.as_ref().map(|c| &c.key),
+            #[cfg(feature = "remote")]
+            Self::SourcePermissions(r) => r.change.as_ref().map(|c| &c.key),
+            Self::Revoke { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            #[cfg(feature = "remote")]
             Self::PairingLaunchPermissions { alias, change, .. } => {
                 se_core::ops::remote::validate_alias(alias)?;
                 check_rev(change.as_ref().and_then(|c| c.expected_revision), true)

@@ -1,12 +1,12 @@
 //! Fixed Unix and Windows image transactions retain checks while reducing SSH round trips.
 use super::staging;
 
-pub(super) const CACHE_PREPARED: &str = "image-cache-prepared";
-pub(super) const VERIFY_FAILED: &str = "image-verification-failed";
-pub(super) const CLEANUP_FAILED: &str = "image-cleanup-failed";
-pub(super) const WINDOWS_COMMAND_MAX_CHARS: usize = 7500;
+pub const CACHE_PREPARED: &str = "image-cache-prepared";
+pub const VERIFY_FAILED: &str = "image-verification-failed";
+pub const CLEANUP_FAILED: &str = "image-cleanup-failed";
+pub const WINDOWS_COMMAND_MAX_CHARS: usize = 7500;
 
-pub(super) fn cached(directory: &str, path: &str, digest: &str, apple: bool) -> String {
+pub fn cached(directory: &str, path: &str, digest: &str, apple: bool) -> String {
     let prepare = staging::prepare(directory, false, apple);
     let verify = staging::verify(path, digest, false, apple);
     staging::sh(&format!(
@@ -14,7 +14,7 @@ pub(super) fn cached(directory: &str, path: &str, digest: &str, apple: bool) -> 
     ))
 }
 
-pub(super) fn cached_windows(directory: &str, path: &str, digest: &str) -> String {
+pub fn cached_windows(directory: &str, path: &str, digest: &str) -> String {
     let prepare = staging::prepare_windows_body(directory);
     let guards = staging::windows_acl_guards("exit 1");
     staging::powershell(&format!(
@@ -25,7 +25,7 @@ pub(super) fn cached_windows(directory: &str, path: &str, digest: &str) -> Strin
     ))
 }
 
-pub(super) fn publish(upload: &str, path: &str, digest: &str, apple: bool) -> String {
+pub fn publish(upload: &str, path: &str, digest: &str, apple: bool) -> String {
     let harden = staging::harden_unix_upload(upload, apple);
     let staged = staging::verify(upload, digest, false, apple);
     let publish = staging::publish(upload, path, false);
@@ -41,7 +41,7 @@ pub(super) fn publish(upload: &str, path: &str, digest: &str, apple: bool) -> St
     ))
 }
 
-pub(super) fn publish_windows(upload: &str, path: &str, digest: &str) -> String {
+pub fn publish_windows(upload: &str, path: &str, digest: &str) -> String {
     let init = staging::WINDOWS_TRUSTED_INIT;
     let guards = staging::windows_acl_guards("return $false");
     staging::powershell(&format!(
@@ -64,13 +64,13 @@ pub(super) fn publish_windows(upload: &str, path: &str, digest: &str) -> String 
     ))
 }
 
-pub(super) fn accept(verify: &str, invoke: &str) -> String {
+pub fn accept(verify: &str, invoke: &str) -> String {
     staging::sh(&format!(
         "se_detail=$({verify}) || {{ printf \"{VERIFY_FAILED}\\n%s\\n\" \"$se_detail\"; exit 1; }}\n{invoke}"
     ))
 }
 
-pub(super) fn accept_windows(remote_bin: &str, args: &[&str]) -> Option<String> {
+pub fn accept_windows(remote_bin: &str, args: &[&str]) -> Option<String> {
     let exe_expr = staging::powershell_b64_expr(remote_bin);
     let arg_exprs: Vec<String> = args
         .iter()
@@ -89,13 +89,13 @@ pub(super) fn accept_windows(remote_bin: &str, args: &[&str]) -> Option<String> 
     (encoded.len() <= WINDOWS_COMMAND_MAX_CHARS).then_some(encoded)
 }
 
-pub(super) fn starts_with_marker(bytes: &[u8], marker: &str) -> bool {
+pub fn starts_with_marker(bytes: &[u8], marker: &str) -> bool {
     bytes
         .strip_prefix(marker.as_bytes())
         .is_some_and(|rest| rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
 }
 
-pub(super) fn has_marker(bytes: &[u8], marker: &str) -> bool {
+pub fn has_marker(bytes: &[u8], marker: &str) -> bool {
     bytes
         .split(|byte| *byte == b'\n')
         .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == marker.as_bytes())
