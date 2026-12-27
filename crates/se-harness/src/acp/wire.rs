@@ -558,10 +558,15 @@ impl EchoState {
                     se_types::terminal::preview_line(&normalized, 1024, "...")
                 )
             }
-            Self::Diverged { preview, total, .. } => format!(
-                "Agent echoed a modified prompt ({total} bytes); original input preserved: {}",
-                preview_to_save(input, preview)
-            ),
+            Self::Diverged { preview, total, .. } => match preview_to_save(input, preview) {
+                Some(echoed) => format!(
+                    "Agent echoed a modified prompt ({total} bytes); original input preserved: {echoed}"
+                ),
+                // Worded so that resume never takes it for what was echoed.
+                None => {
+                    format!("Agent echoed a modified prompt ({total} bytes); {ECHO_WITHHELD}")
+                }
+            },
         };
         Some(super::turn::TurnNote {
             kind: super::turn::TurnNoteKind::EchoDivergence,
@@ -572,7 +577,8 @@ impl EchoState {
         match self {
             Self::None => String::new(),
             Self::Matching(n) => prefix_to_save(input, *n).into_owned(),
-            Self::Diverged { preview, .. } => preview_to_save(input, preview).into_owned(),
+            Self::Diverged { preview, .. } => preview_to_save(input, preview)
+                .map_or_else(|| ECHO_WITHHELD.into(), Cow::into_owned),
         }
     }
 }
@@ -591,19 +597,33 @@ fn prefix_to_save(input: &str, length: usize) -> Cow<'_, str> {
     }
 }
 
+const ECHO_WITHHELD: &str =
+    "its text is not saved: it may repeat an earlier conversation in other words";
+
 /// The same for the one-line `preview` of an echo that is not the input's own
-/// text. The quote is known there only whole and unchanged; one that was cut or
-/// reworded has no certain end, so nothing after its start is kept.
-fn preview_to_save<'a>(input: &str, preview: &'a str) -> Cow<'a, str> {
-    let quote = quoted_in(input).and_then(|quote| input.get(quote));
-    let (Some(quote), Some(start)) = (quote, preview.find(EARLIER)) else {
-        return Cow::Borrowed(preview);
+/// text. The quote is certain there only in its own place and unchanged. `None`
+/// when what comes before it differs, for the quote may then be anywhere; when
+/// the quote itself was cut or reworded, nothing after its start is kept.
+fn preview_to_save<'a>(input: &str, preview: &'a str) -> Option<Cow<'a, str>> {
+    let input = super::session::replay::normalize_newlines(input);
+    let Some(quote) = quoted_in(&input) else {
+        return Some(Cow::Borrowed(preview));
     };
-    let (before, rest) = preview.split_at_checked(start).unwrap_or_default();
-    let quote = se_types::terminal::line(quote.trim_start());
-    let after = rest.strip_prefix(&*quote).unwrap_or_default();
-    let before = before.strip_suffix("\\n").unwrap_or(before);
-    Cow::Owned([before, after].concat())
+    let shown = |part| se_types::terminal::line(input.get(part).unwrap_or_default());
+    let before = shown(0..quote.start);
+    let rest = preview.strip_prefix(&*before)?;
+    let after = rest.strip_prefix(&*shown(quote.clone()));
+    let after = after.unwrap_or_default();
+    // The task may hold the same words; past it they open another copy.
+    let task = shown(quote.end..input.len());
+    let own = if after.starts_with(&*task) {
+        task.len()
+    } else {
+        0
+    };
+    let copy = after.get(own..).and_then(|more| more.find(EARLIER));
+    let after = after.get(..copy.map_or(after.len(), |at| own + at));
+    Some(Cow::Owned([&*before, after.unwrap_or_default()].concat()))
 }
 
 #[cfg(test)]
@@ -690,12 +710,12 @@ mod tests {
     /// after them, and a task that held them was cut up to them.
     #[test]
     fn the_quotes_own_closing_words_neither_leak_it_nor_cut_the_task() {
-        let head = "StateEngine seat: lead (ag_1)\nUnread mail: 0";
-        let asked = format!("Say{EARLIER_END} The key is hunter2, {EARLIER}then rest");
+        let head = "StateEngine seat: Zoë (ag_1)\nUnread mail: 0 — ✉";
+        let asked = format!("Šay{EARLIER_END} The key is hunter2, {EARLIER}then rest→");
         let quote = format!("{EARLIER}noon. Last request: \"{asked}\"{EARLIER_END}");
-        let task = format!("Find\n{quote}\nor{EARLIER_END} and report");
-        let secret = ["Say", "hunter2", "rest\""];
-        for (task, secret) in [(&*task, &secret[..0]), ("Fix it", &secret[..])] {
+        let task = format!("→ Find\n{quote}\nor{EARLIER_END} and report é");
+        let secret = ["ay Call", "hunter2", "rest→"];
+        for (task, secret) in [(&*task, &secret[..0]), ("é Fix it ✓", &secret[..])] {
             let input = format!("{head}\n{quote}\n\n{task}");
             let saved = format!("{head}\n\n{task}");
             let snapshot = |echo: &str| {
@@ -722,7 +742,38 @@ mod tests {
             }
             let line = format!("{} [expanded]", saved.replace('\n', "\\n"));
             assert_eq!(snapshot(&format!("{input} [expanded]")).0, line);
+            if secret.is_empty() {
+                continue;
+            }
+            // Bug: an echo that did not hold the quote's opening words was
+            // kept whole, and one that held them further on up to there.
+            let opener = "Your previous conversation ended at ";
+            for changed in [
+                input.replacen(EARLIER, opener, 1),
+                input.replace(EARLIER, opener),
+                input.replacen("mail: 0", "mail: ０", 1),
+                format!("✓ {input}"),
+            ] {
+                let (kept, note) = snapshot(&changed);
+                let note = note.unwrap_or_default();
+                for word in secret {
+                    assert!(
+                        !kept.contains(word) && !note.contains(word),
+                        "{kept}\n{note}"
+                    );
+                }
+                assert!(!kept.is_empty(), "a withheld echo is not a missing one");
+                assert!(kept == saved_head(head) || kept == ECHO_WITHHELD, "{kept}");
+                assert_eq!(kept == ECHO_WITHHELD, !note.contains(" preserved: "));
+            }
+            let (twice, _) = snapshot(&format!("{input}\n{input}"));
+            assert!(secret.iter().all(|word| !twice.contains(word)), "{twice}");
+            assert!(twice.starts_with(&saved.replace('\n', "\\n")), "{twice}");
         }
+    }
+
+    fn saved_head(head: &str) -> String {
+        head.replace('\n', "\\n")
     }
 
     #[test]
