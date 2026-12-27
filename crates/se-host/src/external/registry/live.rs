@@ -34,7 +34,7 @@ impl RegistryState {
     /// revocation without a proved outcome stays until it is settled.
     fn live_work(&self, now_us: i64) -> Vec<LiveWork> {
         let seated =
-            |lease: &&ActiveLease| lease.reconcile_required || lease.expires_at_us > now_us;
+            |lease: &&ActiveLease| lease.cleanup_reason.is_some() || lease.expires_at_us > now_us;
         let seats = self
             .active
             .values()

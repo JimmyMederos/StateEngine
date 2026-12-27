@@ -280,7 +280,7 @@ mod tests {
             peer_image_sha256: [1; 32],
             host_generation: se_types::Generation::new(1)?,
             expires_at_us: i64::MAX,
-            reconcile_required: false,
+            cleanup_reason: None,
             pending_write: None,
             approval_observer_lost: false,
             retired: Arc::new(tokio::sync::watch::channel(false).0),
@@ -335,7 +335,7 @@ mod tests {
             assert!(external.record_active_lease(lease(&f)?).is_err());
             external.agent_lock(&f.project, &f.a)?;
             external.record_active_lease(ActiveLease {
-                reconcile_required: true,
+                cleanup_reason: Some(se_core::external_seat::BRIDGE_ENDED),
                 ..lease(&f)?
             })?;
             drop(context);

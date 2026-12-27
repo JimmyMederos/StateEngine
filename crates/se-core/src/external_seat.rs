@@ -14,6 +14,35 @@ use se_store::{Actor, Admission, EventBody, ReadBudget, Scope, Snapshot};
 use se_types::{AgentId, Detail, PageRequest, Result, SeError, SessionId, details};
 use std::{num::NonZeroU32, time::Duration};
 
+/// Stable codes shared by durable revocations, status, and seat change events.
+pub const BRIDGE_ENDED: &str = "bridge_ended";
+pub const LEASE_EXPIRED: &str = "lease_expired";
+pub const HOST_REPLACED: &str = "host_replaced";
+pub const TAKEN_BACK: &str = "taken_back";
+
+/// Only publish recognized seat endings. Older hosts wrote prose to the same
+/// field. Erasure and unfamiliar text are never evidence for self-approval.
+pub fn revocation_reason(reason: &se_store::StoredText) -> Option<&'static str> {
+    let se_store::StoredText::Present(text) = reason else {
+        return None;
+    };
+    match text.as_str() {
+        BRIDGE_ENDED
+        | "external bridge disconnected"
+        | "external bridge disconnected before capability delivery"
+        | "external claim closed before capability delivery"
+        | "external claim expired before bridge received capability" => Some(BRIDGE_ENDED),
+        LEASE_EXPIRED | "external seat lease expired" => Some(LEASE_EXPIRED),
+        HOST_REPLACED | "host is shutting down" | "previous host generation exited" => {
+            Some(HOST_REPLACED)
+        }
+        TAKEN_BACK
+        | "revoked by owner via `se external revoke`"
+        | "temporary external agent cancelled by its Owner" => Some(TAKEN_BACK),
+        _ => None,
+    }
+}
+
 /// Seat operations that read or write only the seat's own records, so they
 /// run without a live session. Every other agent operation acts in the
 /// seat's live lease session.

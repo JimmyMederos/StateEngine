@@ -268,7 +268,7 @@ impl LaunchCoordinator {
             &self.capability_admission.external,
             &self.human,
             (project, agent),
-            "temporary external agent cancelled by its Owner",
+            se_core::external_seat::TAKEN_BACK,
             deadline,
         )
         .await?;

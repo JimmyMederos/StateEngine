@@ -132,7 +132,7 @@ pub(crate) struct ActiveLease {
     pub expires_at_us: i64,
     /// Set when an indeterminate approval or failed rollback must be reconciled
     /// against durable store state before the slot can be treated as healthy.
-    pub reconcile_required: bool,
+    pub cleanup_reason: Option<&'static str>,
     /// Original approval `WriteIdentity` retained while indeterminate so
     /// subsequent reconciliation retires it from `PendingWrites` once settled.
     pub pending_write: Option<crate::runtime::WriteIdentity>,
@@ -409,13 +409,13 @@ impl ExternalRegistry {
     /// debt to settle, so it is kept even while this host closes.
     pub(crate) fn record_active_lease(&self, lease: ActiveLease) -> Result<()> {
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
-        if !lease.reconcile_required {
+        if lease.cleanup_reason.is_none() {
             guard.require_open()?;
         }
         let key = (lease.project_id.clone(), lease.agent_id.clone());
         let new_session = lease.session_id.clone();
         let new_gen = lease.lease_generation;
-        if !lease.reconcile_required {
+        if lease.cleanup_reason.is_none() {
             guard.settled_revocations.remove(&key);
             guard.orphans.remove(&key);
         }
@@ -511,7 +511,7 @@ impl ExternalRegistry {
             .active
             .get(&(project_id.clone(), agent_id.clone()))
             .is_some_and(|lease| {
-                lease.reconcile_required
+                lease.cleanup_reason.is_some()
                     || lease.approval_observer_lost
                     || lease.expires_at_us <= now_us
             }))
@@ -639,7 +639,7 @@ impl ExternalRegistry {
     ) -> Result<Option<ActiveLease>> {
         Ok(self
             .matching_lease(project_id, agent_id, session_id, lease_generation)?
-            .filter(|lease| !lease.reconcile_required && lease.expires_at_us > now_us))
+            .filter(|lease| lease.cleanup_reason.is_none() && lease.expires_at_us > now_us))
     }
 
     /// Mark an active lease as requiring durable reconciliation (e.g. after a
@@ -651,6 +651,7 @@ impl ExternalRegistry {
         agent_id: &AgentId,
         session_id: &SessionId,
         lease_generation: u64,
+        reason: &'static str,
     ) {
         if let Ok(mut guard) = self.state.lock()
             && let Some(lease) = guard
@@ -659,19 +660,19 @@ impl ExternalRegistry {
             && lease.session_id == *session_id
             && lease.lease_generation == lease_generation
         {
-            lease.reconcile_required = true;
+            lease.cleanup_reason = Some(reason);
         }
         self.request_sweep();
     }
 
-    /// Cheap lock check used by `prepare_route` to defer `ProjectStatus`/`AgentShow`
+    /// Cheap lock check used by `prepare_route` to defer agent reads
     /// only when an expired or indeterminate external lease requires reconciliation.
     pub(crate) fn has_reconcilable_leases(&self, now_us: i64) -> bool {
         self.state.lock().is_ok_and(|guard| {
             guard
                 .active
                 .values()
-                .any(|lease| lease.reconcile_required || lease.expires_at_us <= now_us)
+                .any(|lease| lease.cleanup_reason.is_some() || lease.expires_at_us <= now_us)
         })
     }
 
@@ -693,7 +694,7 @@ impl ExternalRegistry {
             .filter(|active| {
                 active.session_id == lease.session_id
                     && active.lease_generation == lease.lease_generation
-                    && !active.reconcile_required
+                    && active.cleanup_reason.is_none()
                     && active.expires_at_us > now_us
             })
             .map(|active| super::activity::report(&active.activity, state));
@@ -719,7 +720,7 @@ impl ExternalRegistry {
         Ok(guard
             .active
             .get(&(project_id.clone(), agent_id.clone()))
-            .filter(|lease| !lease.reconcile_required && lease.expires_at_us > now_us)
+            .filter(|lease| lease.cleanup_reason.is_none() && lease.expires_at_us > now_us)
             .cloned())
     }
 
@@ -734,7 +735,7 @@ impl ExternalRegistry {
             .active
             .values()
             .filter(|lease| {
-                (lease.reconcile_required || lease.expires_at_us <= now_us)
+                (lease.cleanup_reason.is_some() || lease.expires_at_us <= now_us)
                     && project.is_none_or(|p| &lease.project_id == p)
             })
             .cloned()
@@ -771,7 +772,7 @@ impl ExternalRegistry {
             .active
             .values()
             .filter(|lease| {
-                !lease.reconcile_required
+                lease.cleanup_reason.is_none()
                     && lease.expires_at_us > now_us
                     && listed(&lease.project_id)
             })
