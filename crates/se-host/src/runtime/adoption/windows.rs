@@ -124,6 +124,10 @@ impl HostedRouter {
                 .lock_owned(),
         )
         .await?;
+        // Another hook may have retired it while this one waited.
+        if !self.sources.windows.holds(&window.identity)? {
+            return Ok(());
+        }
         let admitted = Admission {
             actor: Actor::Agent(window.identity.agent.clone()),
             session: Some(window.identity.session.clone()),

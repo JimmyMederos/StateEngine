@@ -126,6 +126,11 @@ pub fn plan<R: Snapshot>(
         false,
     )?;
     validate_system_notice(&mut input, &session, &agent, cx)?;
+    if input.role == Role::User
+        && let Some(text) = super::continuity::recorded(input.text.as_str())
+    {
+        input.text = Body::new(text)?;
+    }
     let metadata = validated_metadata(
         input.provider,
         input.source,

@@ -9,14 +9,16 @@ pub mod handoff;
 pub use brief::brief;
 #[cfg(test)]
 pub(crate) use brief::tests::empty_resume;
-pub use conversation::{Exchange, INSTRUCTIONS, SEAT_HEADER, UNTASKED, last_exchange};
+pub use conversation::{
+    EARLIER, EARLIER_END, Exchange, INSTRUCTIONS, SEAT_HEADER, UNTASKED, last_exchange, recorded,
+};
 pub use cursor::resume_since;
 pub(crate) use cursor::validate_resume_since;
 pub use handoff::{HandoffExport, HandoffOutput};
 mod identity;
 pub(crate) mod packet;
 mod read;
-mod summary;
+pub(crate) mod summary;
 pub mod types;
 use crate::commit::Cx;
 use se_store::Snapshot;

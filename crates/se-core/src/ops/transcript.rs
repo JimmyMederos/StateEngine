@@ -172,7 +172,18 @@ pub struct View {
 pub(super) struct Compacted {
     pub at: se_store::StorePosition,
     pub header: se_store::EventHeader,
+    pub session: SessionId,
+    /// The transcript it was read from, when the provider keeps one.
+    pub path: Option<se_types::NativePath>,
     pub summary: Option<String>,
+}
+impl View {
+    /// Whether the last compaction's summary came in its record. It is no turn
+    /// then, so no count of turns left out covers it.
+    pub(super) fn summary_apart(&self) -> bool {
+        let last = self.compacted.as_ref();
+        last.is_some_and(|last| last.summary.is_some())
+    }
 }
 impl Default for View {
     fn default() -> Self {
@@ -265,10 +276,16 @@ pub(super) fn read<R: Snapshot>(
             },
             Ok(value) => {
                 let (at, header) = (value.position.clone(), value.header.clone());
+                let path = match &value.body {
+                    EventBody::SessionTurn { evidence, .. } => evidence.path.clone(),
+                    _ => None,
+                };
                 let (value, summary) = without_summary(event(value)?);
                 compacted = Some(Compacted {
                     at,
                     header,
+                    session: value.session_id.clone(),
+                    path,
                     summary,
                 });
                 Read::Present { value }

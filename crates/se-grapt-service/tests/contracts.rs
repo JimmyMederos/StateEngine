@@ -240,11 +240,12 @@ fn a_finished_compaction_keeps_the_summary_grapt_wrote() -> Check {
     assert_eq!(vendor, "se.notice.v1/secode/msg_1");
     assert_eq!(decode(&text)?.message, None);
 
-    let opaque = read(
-        "completed",
+    for opaque in [
         "[Compacted by the provider: 1 opaque item(s).]",
-    )?;
-    assert_eq!(decode(&opaque.text)?.message, None);
+        "[Compacted by the provider: 1 opaque item(s).]\n",
+    ] {
+        assert_eq!(decode(&read("completed", opaque)?.text)?.message, None);
+    }
     let failed = read("failed", "")?;
     assert!(!decode(&failed.text)?.is_compaction() && failed.earlier.is_none());
     Ok(())

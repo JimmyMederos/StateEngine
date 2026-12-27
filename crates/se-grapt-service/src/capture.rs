@@ -153,16 +153,6 @@ impl<H: HostPort> Coordinator<'_, H> {
         message: CanonicalMessage,
         deadline: &Deadline,
     ) -> Result<Option<se_types::EventId>> {
-        let CanonicalMessage {
-            bytes,
-            end,
-            role,
-            text,
-            vendor,
-            earlier,
-        } = message;
-        let length = bytes.len() as u64;
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let session = target.session.clone();
         let conversation = se_types::ProviderSessionId::new(target.managed.session.clone())?;
         let expected = target.managed.clone();
@@ -190,41 +180,19 @@ impl<H: HostPort> Coordinator<'_, H> {
                         &session,
                         &expected,
                     )?;
-                    // Prefixes are reread to verify immutable native items.
-                    // Hook replay deduplication preserves the original turn.
-                    if end <= saved {
-                        let text = (text, vendor);
-                        verify_grapt_captured_prefix(&session, role, text, earlier, digest, cx)?;
-                        return Ok(OpStep::Complete(None));
-                    }
-                    if saved != offset {
-                        return Err(error(
-                            "Grapt capture cursor",
-                            "history no longer aligns with the original canonical prefix",
-                        ));
-                    }
-                    let facts = allocate_capture_facts::<H>()?;
-                    let input = hook::CaptureRequest {
+                    let read = MessageRead {
+                        session,
+                        conversation,
                         recovery_owner,
                         source,
-                        expected: source_row.revision,
-                        conversation,
-                        provider: se_store::Provider::Grapt,
-                        vendor_turn: vendor,
-                        role,
-                        text,
-                        evidence: se_store::SourceEvidence {
-                            path: None,
-                            incarnation,
-                            offset,
-                            length,
-                            sha256: Some(digest),
-                        },
-                        new_offset: end,
-                        metadata: Vec::new(),
+                        revision: source_row.revision,
+                        incarnation,
+                        saved,
+                        offset,
+                        message,
                     };
-                    match hook::plan(input, facts, cx)? {
-                        OpStep::Complete(_) => Ok(OpStep::Complete(None)),
+                    match read.plan(allocate_capture_facts::<H>, cx)? {
+                        OpStep::Complete(()) => Ok(OpStep::Complete(None)),
                         OpStep::Commit { batch, then } => Ok(OpStep::Commit { batch, then }),
                         OpStep::Custody(never) => match never {},
                     }
@@ -245,6 +213,75 @@ impl<H: HostPort> Coordinator<'_, H> {
                 },
             )
             .await
+    }
+}
+
+/// One canonical message, against what its verified capture source has saved.
+pub struct MessageRead {
+    pub session: se_types::SessionId,
+    pub conversation: se_types::ProviderSessionId,
+    pub recovery_owner: Option<se_types::HumanId>,
+    pub source: se_store::RecordId,
+    pub revision: se_store::Revision,
+    pub incarnation: Vec<u8>,
+    /// Where the saved messages end, and where this one starts.
+    pub saved: u64,
+    pub offset: u64,
+    pub message: CanonicalMessage,
+}
+
+impl MessageRead {
+    /// Prefixes are reread to verify immutable native items: a saved message
+    /// needs nothing more, the next one is committed. Hook replay
+    /// deduplication preserves the original turn.
+    pub fn plan<R: Snapshot>(
+        self,
+        facts: impl FnOnce() -> Result<hook::CaptureFacts>,
+        cx: &mut se_core::commit::Cx<'_, R>,
+    ) -> Result<OpStep<(), se_core::ports::Then>> {
+        let CanonicalMessage {
+            bytes,
+            end,
+            role,
+            text,
+            vendor,
+            earlier,
+        } = self.message;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if end <= self.saved {
+            verify_grapt_captured_prefix(&self.session, role, (text, vendor), earlier, digest, cx)?;
+            return Ok(OpStep::Complete(()));
+        }
+        if self.saved != self.offset {
+            return Err(error(
+                "Grapt capture cursor",
+                "history no longer aligns with the original canonical prefix",
+            ));
+        }
+        let input = hook::CaptureRequest {
+            recovery_owner: self.recovery_owner,
+            source: self.source,
+            expected: self.revision,
+            conversation: self.conversation,
+            provider: se_store::Provider::Grapt,
+            vendor_turn: vendor,
+            role,
+            text,
+            evidence: se_store::SourceEvidence {
+                path: None,
+                incarnation: self.incarnation,
+                offset: self.offset,
+                length: bytes.len() as u64,
+                sha256: Some(digest),
+            },
+            new_offset: end,
+            metadata: Vec::new(),
+        };
+        match hook::plan(input, facts()?, cx)? {
+            OpStep::Complete(_) => Ok(OpStep::Complete(())),
+            OpStep::Commit { batch, then } => Ok(OpStep::Commit { batch, then }),
+            OpStep::Custody(never) => match never {},
+        }
     }
 }
 
@@ -322,22 +359,34 @@ fn verify_grapt_captured_prefix<R: Snapshot>(
     Ok(())
 }
 
-/// A message whose text was erased since is still known by its digest.
+/// Whether a saved turn is this message. Erasing one clears its digest with its
+/// text, so its native identity and role are all that is left to know it by.
 fn same_message(
     saved: &EventBody<se_store::StoredText>,
     role: se_store::Role,
     text: &str,
     digest: [u8; 32],
 ) -> bool {
-    let same = |saved: &se_store::StoredText| match saved {
-        se_store::StoredText::Present(saved) => saved == text,
-        se_store::StoredText::Erased { .. } => true,
+    let EventBody::SessionTurn {
+        role: was,
+        text: saved,
+        evidence,
+        ..
+    } = saved
+    else {
+        return false;
     };
-    matches!(
-        saved,
-        EventBody::SessionTurn { role: saved, text, evidence, .. }
-            if *saved == role && same(text) && evidence.sha256 == Some(digest)
-    )
+    let same = match (saved, evidence.sha256) {
+        (se_store::StoredText::Present(saved), Some(known)) => {
+            // A launch's first turn is saved without what its header quoted.
+            let kept = Some(text).filter(|_| role == se_store::Role::User);
+            let kept = kept.and_then(se_core::ops::continuity::recorded);
+            saved == kept.as_deref().unwrap_or(text) && known == digest
+        }
+        (se_store::StoredText::Erased { .. }, known) => known.is_none_or(|known| known == digest),
+        (se_store::StoredText::Present(_), None) => false,
+    };
+    *was == role && same
 }
 
 fn allocate_capture_facts<H: HostPort>() -> Result<hook::CaptureFacts> {
@@ -395,11 +444,11 @@ mod tests {
     use se_store::{Role, StoredText};
 
     #[test]
-    fn an_erased_message_is_known_by_its_digest() -> Result<()> {
+    fn only_an_erased_message_is_known_without_its_digest() -> Result<()> {
         use se_store::RecordIdentity;
         let id = se_store::RecordId::from_parts(1_700_000_000_000, [1; 10])
             .map_err(|e| store_error(&e))?;
-        let saved = |text| -> Result<EventBody<StoredText>> {
+        let saved = |text, sha256| -> Result<EventBody<StoredText>> {
             Ok(EventBody::SessionTurn {
                 turn: id,
                 agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,
@@ -413,16 +462,20 @@ mod tests {
                     incarnation: Vec::new(),
                     offset: 0,
                     length: 10,
-                    sha256: Some([4; 32]),
+                    sha256,
                 },
             })
         };
-        let present = saved(StoredText::Present("Fix it".into()))?;
+        let present = saved(StoredText::Present("Fix it".into()), Some([4; 32]))?;
         assert!(same_message(&present, Role::User, "Fix it", [4; 32]));
         assert!(!same_message(&present, Role::User, "Fix that", [4; 32]));
-        let erased = saved(StoredText::Erased { erasure: id })?;
+        assert!(!same_message(&present, Role::User, "Fix it", [5; 32]));
+        let unproved = saved(StoredText::Present("Fix it".into()), None)?;
+        assert!(!same_message(&unproved, Role::User, "Fix it", [4; 32]));
+        // As the store leaves a turn it erased.
+        let erased = saved(StoredText::Erased { erasure: id }, None)?;
         assert!(same_message(&erased, Role::User, "Fix it", [4; 32]));
-        assert!(!same_message(&erased, Role::User, "Fix it", [5; 32]));
+        assert!(!same_message(&erased, Role::Assistant, "Fix it", [4; 32]));
         Ok(())
     }
 }

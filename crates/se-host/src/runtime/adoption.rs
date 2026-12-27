@@ -96,11 +96,10 @@ impl HostedRouter {
         let mut state = "observed";
         if !recalled && !matches!(input.action, Action::Mail | Action::End) {
             self.retire_dead_window(&identity, &owner, deadline).await?;
-            state = self
-                .capture_observed(&input, &identity, &owner, &admitted, deadline)
-                .await?;
             let window = windows::Window::of(&identity, &input, &provider);
-            self.sources.windows.saw(window)?;
+            state = self
+                .capture_observed(window, &owner, &admitted, deadline)
+                .await?;
         }
         let mail = if input.action == Action::Mail {
             let (page, ended) = self
@@ -192,12 +191,12 @@ impl HostedRouter {
     }
     async fn capture_observed(
         &self,
-        input: &crate::adoption::Input,
-        identity: &crate::SessionIdentity,
+        window: windows::Window,
         owner: &Admission,
         admitted: &Admission,
         deadline: &Deadline,
     ) -> Result<&'static str> {
+        let (input, identity) = (&window.input, &window.identity);
         let agent = identity.agent.clone();
         let session = identity.session.clone();
         let kind = input.kind;
@@ -228,6 +227,9 @@ impl HostedRouter {
                 })
                 .await?;
             self.adoption_commit(batch, deadline).await?;
+            // The session is active from here on. Should the window die, the
+            // next one has to find it, whatever becomes of this capture.
+            self.sources.windows.saw(window.clone())?;
             if matches!(handle.binding(identity.clone())?, Read::Absent { .. }) {
                 let source =
                     ops::process_commit::session_credential_id(&session, "capture-source")?;

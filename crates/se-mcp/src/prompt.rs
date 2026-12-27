@@ -3,7 +3,7 @@
 //! One shared source of truth delivered through MCP `initialize` `instructions`
 //! and startup prompt channels for harnesses that do not inject MCP instructions.
 
-use se_core::ops::continuity::{Exchange, SEAT_HEADER};
+use se_core::ops::continuity::{EARLIER, EARLIER_END, Exchange, SEAT_HEADER};
 
 /// Core seat operating prompt included for every StateEngine session. The
 /// startup calls are conditional: a launch's first message already carries
@@ -293,7 +293,7 @@ fn earlier(last: &Exchange) -> String {
         Some(format!(" {name}: \"{text}\""))
     };
     format!(
-        "Your earlier conversation stopped at {}.{}{} Call stateengine_resume if your task continues it.",
+        "{EARLIER}{}.{}{}{EARLIER_END}",
         last.at,
         side("Last request", &last.asked).unwrap_or_default(),
         side("Last reply", &last.answered).unwrap_or_default(),
@@ -501,6 +501,10 @@ mod tests {
         assert!(said.as_str().ends_with(&format!("\n{line}\n\nNext task")));
         assert!(said.as_str().starts_with(SEAT_HEADER));
         assert!(!said.as_str().contains(NOTHING_WAITS));
+        // The turn this becomes is saved without the quote.
+        let saved = se_core::ops::continuity::recorded(said.as_str());
+        let without = said.as_str().replace(&format!("\n{line}"), "");
+        assert_eq!(saved, Some(without));
         last.earlier = Err(StartupReadFault::Unreadable);
         assert!(
             last.render()

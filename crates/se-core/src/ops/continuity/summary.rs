@@ -1,13 +1,17 @@
 //! The summary a provider wrote when it shortened a conversation: the fullest
 //! note there is of what the agent was doing, and the agent never sees it
 //! again once a new conversation or another model takes over.
-use super::{identity::Identity, read, types::RecentTurn};
+use super::{
+    identity::Identity,
+    read,
+    types::{RecentTurn, ResumeOutput},
+};
 use crate::{commit::Cx, ops::transcript::Compacted, store_error::store_error};
 use se_store::{
-    EventBody, EventHeader, EventKind, HistoryDirection, HistoryQuery, Role, Snapshot, StoredText,
-    TranscriptFilter,
+    EventBody, EventHeader, EventKind, HistoryDirection, HistoryQuery, Role, Snapshot, StoredEvent,
+    StoredText, TranscriptFilter,
 };
-use se_types::{AgentId, Result};
+use se_types::{AgentId, Result, SeError, SessionId};
 
 /// How Claude opens it.
 pub(super) const OPENING: &str = "This session is being continued from a previous conversation";
@@ -17,7 +21,8 @@ const LEFT: [&str; 2] = ["Pending Tasks", "Open Items and Blockers"];
 const CLOSING: &str = "\nIf you need specific details from before compaction";
 
 /// The summary written at a compaction: with it, or in one of the first turns
-/// after it.
+/// after it. That turn is of the same conversation: usually the same session,
+/// or a later one that read the transcript again.
 pub(super) fn find<R: Snapshot>(
     agent: &AgentId,
     compacted: Compacted,
@@ -26,35 +31,77 @@ pub(super) fn find<R: Snapshot>(
     if let Some(summary) = compacted.summary {
         return Ok(Some((compacted.header, summary)));
     }
-    let query = HistoryQuery {
-        agent: Some(agent.clone()),
-        session: None,
-        kinds: vec![EventKind::SessionTurn],
-        families: Vec::new(),
-        transcript: TranscriptFilter::Chat,
-        since: Some(compacted.at),
-        direction: HistoryDirection::OldestFirst,
-    };
-    let page = cx
-        .read
-        .history(query, read::budget(4)?)
-        .map_err(|e| store_error(&e))?;
-    Ok(page.into_items().into_iter().find_map(|event| {
-        let EventBody::SessionTurn {
-            role: Role::User,
-            text: StoredText::Present(text),
-            ..
-        } = &event.body
-        else {
-            return None;
+    let mut first = |session: Option<SessionId>, limit| {
+        let query = HistoryQuery {
+            agent: Some(agent.clone()),
+            session,
+            kinds: vec![EventKind::SessionTurn],
+            families: Vec::new(),
+            transcript: TranscriptFilter::Chat,
+            since: Some(compacted.at.clone()),
+            direction: HistoryDirection::OldestFirst,
         };
-        let text = text
-            .as_str()
-            .trim_start()
-            .starts_with(OPENING)
-            .then(|| text.as_str().to_owned())?;
-        Some((event.header, text))
-    }))
+        let page = cx.read.history(query, read::budget(limit)?);
+        let turns = page.map_err(|e| store_error(&e))?.into_items();
+        Ok::<_, SeError>(turns.into_iter().find_map(|turn| written(turn, &compacted)))
+    };
+    let found = first(Some(compacted.session.clone()), 4)?;
+    if found.is_some() || compacted.path.is_none() {
+        return Ok(found);
+    }
+    first(None, 64)
+}
+
+/// A turn that is the provider's summary, from where the compaction was read.
+fn written(turn: StoredEvent, compacted: &Compacted) -> Option<(EventHeader, String)> {
+    let EventBody::SessionTurn {
+        role: Role::User,
+        text: StoredText::Present(text),
+        session,
+        evidence,
+        ..
+    } = turn.body
+    else {
+        return None;
+    };
+    let same = match &compacted.path {
+        Some(path) => evidence.path.as_ref() == Some(path),
+        None => evidence.path.is_none() && session == compacted.session,
+    };
+    (same && text.trim_start().starts_with(OPENING)).then_some((turn.header, text))
+}
+
+/// Say what `result` leaves out of a `summary` of which it shows `shown` bytes.
+/// One that is a saved turn is already counted with the turns left out.
+pub(crate) fn note_cut(result: &mut ResumeOutput, summary: &RecentTurn, shown: usize) {
+    let cut = summary.bytes.saturating_sub(shown as u64);
+    if cut == 0 || !result.transcript.summary_apart() {
+        return;
+    }
+    result.complete = false;
+    let known = |left: &&mut super::Omission| left.section == "provider_summary";
+    if let Some(left) = result.omissions.iter_mut().find(known) {
+        left.count = Some(cut);
+        return;
+    }
+    let command = crate::ops::AgentCommand {
+        command: summary.command.clone(),
+        argv: summary.argv.clone(),
+    };
+    let reason = "packet byte budget";
+    let tool = "stateengine_event_read";
+    let mut left = read::omission("provider_summary", Some(cut), reason, command, tool);
+    left.unit = Some("UTF-8 bytes".into());
+    result.omissions.push(left);
+}
+
+/// Give up the summary for its room, saying so. False when there is none.
+pub(crate) fn drop_from(result: &mut ResumeOutput) -> bool {
+    let Some(summary) = result.provider_summary.take() else {
+        return false;
+    };
+    note_cut(result, &summary, 0);
+    true
 }
 
 /// The summary as resume shows it, within `width` bytes: whole, or else the
@@ -93,7 +140,7 @@ pub(super) fn turn(
 fn left_to_do(text: &str) -> &str {
     let text = text.rfind(CLOSING).map_or(text, |end| &text[..end]);
     let heading = |line: &str| {
-        let line = line.trim_start_matches(|c: char| c.is_ascii_digit() || "#*. ".contains(c));
+        let line = line.trim_start_matches(|c: char| c.is_ascii_digit() || "#*.) \t".contains(c));
         LEFT.iter().any(|left| line.starts_with(left))
     };
     let mut start = 0;
@@ -117,6 +164,8 @@ mod tests {
         for heading in [
             "7. Pending Tasks:",
             "## 7. Pending Tasks",
+            "7) Pending Tasks:",
+            "\t7.\tPending Tasks:",
             "**Pending Tasks**",
             "## Open Items and Blockers",
         ] {

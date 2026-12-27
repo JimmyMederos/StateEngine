@@ -1,7 +1,7 @@
 //! Bounded streaming JSONL line accumulator that elides large base64 `"data"`
 //! payloads strictly inside Claude `image`/`document` `"source"` objects so >4 MiB
 //! screenshots advance capture cleanly without altering ordinary tool inputs or
-//! permitting oversized non-media fields.
+//! permitting oversized non-media fields. A line within 4 MiB keeps every byte.
 use se_types::{Result, SeError};
 
 pub(super) const LINE: usize = 4 * 1024 * 1024;
@@ -135,6 +135,9 @@ enum ScanMode {
 #[derive(Default)]
 pub(super) struct LineBuffer {
     buf: Vec<u8>,
+    /// Every byte of a line something was elided from, while it is within the
+    /// limit: only the end of the line tells whether it needed any elision.
+    whole: Vec<u8>,
     raw_len: usize,
     str_buf: Vec<u8>,
     stack: Vec<Frame>,
@@ -147,6 +150,7 @@ pub(super) struct LineBuffer {
 impl LineBuffer {
     pub(super) fn clear(&mut self) {
         self.buf.clear();
+        self.whole.clear();
         self.raw_len = 0;
         self.str_buf.clear();
         self.stack.clear();
@@ -169,7 +173,27 @@ impl LineBuffer {
         if never_written(&self.buf) {
             return &[];
         }
+        if self.keeps_whole() {
+            return &self.whole;
+        }
         &self.buf
+    }
+
+    fn keeps_whole(&self) -> bool {
+        self.stripped_media && self.raw_len <= LINE
+    }
+
+    /// Leave `bytes` out of the elided line.
+    fn elide(&mut self, bytes: &[u8]) {
+        if !self.stripped_media {
+            self.stripped_media = true;
+            if self.keeps_whole() {
+                self.whole.clone_from(&self.buf);
+            }
+        }
+        if self.keeps_whole() {
+            self.whole.extend_from_slice(bytes);
+        }
     }
 
     /// Push one raw byte. Returns `Ok(true)` when a complete `\n`-terminated line
@@ -181,6 +205,9 @@ impl LineBuffer {
             .ok_or_else(|| SeError::too_large(label, MEDIA_LINE_MAX, usize::MAX))?;
         if self.raw_len > MEDIA_LINE_MAX {
             return Err(SeError::too_large(label, MEDIA_LINE_MAX, self.raw_len));
+        }
+        if self.raw_len > LINE && !self.whole.is_empty() {
+            self.whole = Vec::new();
         }
         match self.mode {
             ScanMode::InDataValue(state) => self.push_in_data_value(byte, label, state)?,
@@ -206,8 +233,8 @@ impl LineBuffer {
         if byte != b'\n' {
             return Ok(false);
         }
-        // A line within the limit is taken whatever it is: refusing it would stop
-        // the capture for good, and only a long image can be missing from it.
+        // A line within the limit is taken whatever it is, with all its bytes:
+        // refusing it would stop the capture for good.
         if self.raw_len > LINE
             && (self.invalid_elision
                 || !(self.stripped_media && has_claude_base64_media(&self.buf)))
@@ -403,7 +430,7 @@ impl LineBuffer {
             if byte == b'/' && state.base64 {
                 if held {
                     state.field_elided = true;
-                    self.stripped_media = true;
+                    self.elide(b"\\/");
                 } else {
                     self.push_buf(b'/', label)?;
                 }
@@ -458,7 +485,7 @@ impl LineBuffer {
                 || (!confirmed && self.buf.len() >= MEDIA_UNCONFIRMED_START);
             if elide_now {
                 state.field_elided = true;
-                self.stripped_media = true;
+                self.elide(&[byte]);
             } else {
                 self.push_buf(byte, label)?;
             }
@@ -661,6 +688,9 @@ impl LineBuffer {
 
     fn push_buf(&mut self, byte: u8, label: &str) -> Result<()> {
         self.buf.push(byte);
+        if self.keeps_whole() {
+            self.whole.push(byte);
+        }
         if self.buf.len() > LINE {
             return Err(SeError::too_large(label, LINE, self.raw_len));
         }

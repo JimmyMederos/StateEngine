@@ -22,7 +22,7 @@ pub fn decode(bytes: &[u8], conversation: &ProviderSessionId) -> Result<Option<T
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("an explicit string record type"))?;
     if kind == "attachment"
-        && let Some(typed) = typed_mid_turn(object, conversation)
+        && let Some(typed) = typed_mid_turn(object, conversation)?
     {
         return Ok(Some(typed));
     }
@@ -35,13 +35,7 @@ pub fn decode(bytes: &[u8], conversation: &ProviderSessionId) -> Result<Option<T
     if object.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return Ok(None);
     }
-    let vendor_turn = object
-        .get("uuid")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("a stable vendor record uuid"))?;
-    if vendor_turn.is_empty() || vendor_turn.len() > 512 || vendor_turn.contains('\0') {
-        return Err(invalid("a bounded nonempty vendor record uuid"));
-    }
+    let vendor_turn = vendor_uuid(object)?;
     let message = object
         .get("message")
         .and_then(Value::as_object)
@@ -72,12 +66,15 @@ pub fn decode(bytes: &[u8], conversation: &ProviderSessionId) -> Result<Option<T
 
 /// What the person typed while the agent worked. Claude hands it to the model
 /// in an attachment and writes no user record of it. Messages of other agents,
-/// notices and attachments of any other shape stay bookkeeping.
+/// notices and attachments of any other shape stay bookkeeping; a person's own
+/// that cannot be read is refused like any other turn of theirs.
 fn typed_mid_turn(
     object: &serde_json::Map<String, Value>,
     conversation: &ProviderSessionId,
-) -> Option<TextRecord> {
-    let held = object.get("attachment")?;
+) -> Result<Option<TextRecord>> {
+    let Some(held) = object.get("attachment") else {
+        return Ok(None);
+    };
     let says = |key: &str, value: &str| held.get(key).and_then(Value::as_str) == Some(value);
     let person = held.pointer("/origin/kind").and_then(Value::as_str) == Some("human");
     if !says("type", "queued_command")
@@ -86,21 +83,32 @@ fn typed_mid_turn(
         || object.get("sessionId").and_then(Value::as_str) != Some(conversation.as_str())
         || object.get("isSidechain").and_then(Value::as_bool) == Some(true)
     {
-        return None;
+        return Ok(None);
     }
-    let vendor_turn = object.get("uuid").and_then(Value::as_str)?;
-    if vendor_turn.is_empty() || vendor_turn.len() > 512 || vendor_turn.contains('\0') {
-        return None;
-    }
-    let text = extract_content_text(held.get("prompt")?, "user").ok()?;
+    let vendor_turn = vendor_uuid(object)?;
+    let prompt = held
+        .get("prompt")
+        .ok_or_else(|| invalid("the prompt a person queued"))?;
+    let text = extract_content_text(prompt, "user")?;
     if text.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(TextRecord {
+    Ok(Some(TextRecord {
         vendor_turn: vendor_turn.into(),
         role: se_store::Role::User,
-        text: Body::new(text).ok()?,
-    })
+        text: Body::new(text)?,
+    }))
+}
+
+fn vendor_uuid(object: &serde_json::Map<String, Value>) -> Result<&str> {
+    let uuid = object
+        .get("uuid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("a stable vendor record uuid"))?;
+    if uuid.is_empty() || uuid.len() > 512 || uuid.contains('\0') {
+        return Err(invalid("a bounded nonempty vendor record uuid"));
+    }
+    Ok(uuid)
 }
 
 fn decode_metadata_record(
@@ -348,11 +356,28 @@ mod tests {
             record(text(), "prompt", Value::Null, false),
             record(text(), "task-notification", person(), false),
             record(text(), "prompt", person(), true),
-            record(json!([{"type":"new-shape"}]), "prompt", person(), false),
+            record(json!([{"type":"new-shape"}]), "prompt", Value::Null, false),
             record(json!(""), "prompt", person(), false),
             json!({"type":"attachment","sessionId":"bound-session","attachment":{"type":"file"}}),
         ] {
             assert_eq!(read(other)?.role, se_store::Role::System);
+        }
+        // Passing over what a person typed would lose it without a word.
+        let mut unnamed = record(text(), "prompt", person(), false);
+        unnamed["uuid"] = Value::Null;
+        for lost in [
+            record(json!([{"type":"new-shape"}]), "prompt", person(), false),
+            record(json!([{"type":"text","text":7}]), "prompt", person(), false),
+            record(Value::Null, "prompt", person(), false),
+            record(
+                json!("x".repeat(Body::MAX_BYTES + 1)),
+                "prompt",
+                person(),
+                false,
+            ),
+            unnamed,
+        ] {
+            assert!(read(lost).is_err());
         }
         Ok(())
     }

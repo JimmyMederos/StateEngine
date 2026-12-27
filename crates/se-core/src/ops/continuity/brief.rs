@@ -18,8 +18,14 @@ const LISTED: usize = 6;
 /// nothing is open. `more` says how to get the rest.
 pub fn brief(value: &ResumeOutput, more: &str) -> Option<String> {
     let mut out = String::new();
+    // First, so that no lack of room cuts it.
+    if value.resume_status == "integrity_blocked" {
+        out.push_str("Some of this could not be read; a full resume says what.\n");
+    }
     waiting(value, &mut out);
-    if let Read::Present { value: note } = &value.working_state {
+    if let Read::Present { value: note } = &value.working_state
+        && !note.value.text.trim().is_empty()
+    {
         let _ = writeln!(
             out,
             "Your saved note ({}): {}",
@@ -28,9 +34,6 @@ pub fn brief(value: &ResumeOutput, more: &str) -> Option<String> {
         );
     }
     open_work(value, &mut out);
-    if value.resume_status == "integrity_blocked" {
-        out.push_str("Some of this could not be read; a full resume says what.\n");
-    }
     if out.is_empty() {
         return None;
     }
@@ -46,12 +49,17 @@ pub fn brief(value: &ResumeOutput, more: &str) -> Option<String> {
 
 fn waiting(value: &ResumeOutput, out: &mut String) {
     let unread = value.unread.items();
-    let further = value.unread.window().omitted().count.unwrap_or(0);
+    let window = value.unread.window();
+    let shown = unread.len() as u64;
+    let count = match window.omitted().count {
+        Some(further) => (shown + further).to_string(),
+        None if window.complete() => shown.to_string(),
+        None => format!("at least {shown}"),
+    };
     if let Some(first) = unread.first() {
         let _ = writeln!(
             out,
-            "Unread mail: {}. From {}: {}",
-            unread.len() as u64 + further,
+            "Unread mail: {count}. From {}: {}",
             preview_line(&first.from.name, 80, "…"),
             preview_line(&first.body.text, 160, "…")
         );
@@ -269,15 +277,76 @@ pub(crate) mod tests {
             "{said}"
         );
 
-        // However much is open, it stays short, whole lines only, and says so.
+        // However much is open, it stays short: whole lines only, what was
+        // not read first, and a mark where it was cut.
         work.leftovers = vec![work.leftovers[0].clone(); 40];
         for left in &mut work.leftovers {
             left.path = "long/".repeat(60);
         }
         work.uncommitted = vec![edited(&"é/".repeat(90)); 40];
-        let said = open(work);
+        value.resume_status = "integrity_blocked".into();
+        value.orientation = found(Some(work), None);
+        let said = brief(&value, "More.").unwrap_or_default();
         assert!(said.len() <= MAXIMUM, "{}", said.len());
         assert!(said.ends_with("\n…\nMore."), "{said}");
+        assert!(
+            said.contains(".\nSome of this could not be read;"),
+            "{said}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_blank_note_says_nothing() -> Result<()> {
+        let mut value = empty_resume()?;
+        let mut told = |text: &str| {
+            let note = serde_json::from_value(serde_json::json!({
+                "text": text, "revision": 1,
+                "updated_at": "2026-01-01T00:00:00Z", "complete": true, "bytes": text.len(),
+                "changed": null, "command": null, "argv": null,
+            }));
+            let note = note.map_err(|e| crate::scope::unreadable("note", &e.to_string()))?;
+            value.working_state = Read::Present { value: note };
+            Ok::<_, se_types::SeError>(brief(&value, "More."))
+        };
+        assert_eq!(told("")?, None);
+        assert_eq!(told(" \n\t")?, None);
+        assert!(told("Go on")?.is_some_and(|said| said.contains("): Go on\n")));
+        Ok(())
+    }
+
+    fn mail() -> Result<crate::ops::MessageRow> {
+        let who = serde_json::json!({"kind": "owner", "id": "hu_1", "name": "Owner"});
+        let row = serde_json::json!({
+            "id": se_types::MessageId::from_parts(1_700_000_000_000, [4; 10])?,
+            "event_id": se_types::EventId::from_parts(1_700_000_000_000, [5; 10])?,
+            "from": who, "to": who, "kind": "note", "sent_at": "2026-01-01T00:00:00Z",
+            "reply_to": null, "refs": [], "delivery": {"state": "pending", "at": null},
+            "disposition": {"state": "unread", "at": null},
+            "notification": {"intent": "wake", "recipients": []}, "unreadable": null,
+            "body": {"text": "Release at noon", "complete": true, "bytes": 15,
+                "command": null, "argv": null},
+        });
+        serde_json::from_value(row).map_err(|e| crate::scope::unreadable("mail", &e.to_string()))
+    }
+
+    /// A count nobody has is told as a lower bound, never as none.
+    #[test]
+    fn mail_is_counted_only_as_far_as_it_was_read() -> Result<()> {
+        let mut value = empty_resume()?;
+        let failed = |e: serde_json::Error| crate::scope::unreadable("mail", &e.to_string());
+        for (complete, omitted, says) in [
+            (true, Some(0), "Unread mail: 1."),
+            (false, Some(4), "Unread mail: 5."),
+            (false, None, "Unread mail: at least 1."),
+        ] {
+            let window = serde_json::json!({"limit": 1, "complete": complete,
+                "omitted": {"count": omitted, "reason": (!complete).then_some("budget")}});
+            let window = serde_json::from_value(window).map_err(failed)?;
+            value.unread = se_types::Page::new(vec![mail()?], window, None)?;
+            let said = brief(&value, "More.").unwrap_or_default();
+            assert!(said.contains(says), "{said}");
+        }
         Ok(())
     }
 }

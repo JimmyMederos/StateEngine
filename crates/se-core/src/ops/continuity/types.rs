@@ -138,6 +138,10 @@ impl RecentTurn {
             argv: command.argv,
         })
     }
+    /// Bytes of the text shown.
+    pub(super) fn shown(&self) -> usize {
+        self.preview.len() + self.tail.len()
+    }
     /// Show only `part` of the text, counting the rest as left out.
     pub(super) fn show(&mut self, part: String) {
         self.complete &= part.len() as u64 == self.bytes;

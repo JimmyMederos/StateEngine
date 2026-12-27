@@ -133,9 +133,9 @@ impl World {
         }
         Ok(())
     }
-    /// Run hooks in one new window, which then dies without its end hook.
-    /// Returns what they printed and what they complained about.
-    fn window(&self, actions: &[&str]) -> Check<(String, String)> {
+    /// One new window that runs hooks, then the shell lines `after` them, and
+    /// dies without its end hook.
+    fn open(&self, actions: &[&str], after: &str) -> Command {
         let payload = json!({"session_id":CONVERSATION, "transcript_path":self.transcript,
             "cwd":self.repo, "source":"resume"});
         let hooks = actions.iter().map(|action| {
@@ -145,16 +145,25 @@ impl World {
                 home.display()
             )
         });
-        let output = self
-            .command(&self.root.join("claude"))
-            .args(["play", CONVERSATION, &hooks.collect::<String>()])
-            .stdin(Stdio::null())
-            .output()?;
-        assert!(output.status.success(), "{output:?}");
+        let script = hooks.collect::<String>() + after;
+        let mut window = self.command(&self.root.join("claude"));
+        window
+            .args(["play", CONVERSATION, &script])
+            .stdin(Stdio::null());
+        window
+    }
+    /// Run hooks in one new window until it dies. Returns what they printed and
+    /// what they complained about.
+    fn window(&self, actions: &[&str]) -> Check<(String, String)> {
+        let output = self.open(actions, "").output()?;
         Ok((
             String::from_utf8(output.stdout)?,
             String::from_utf8(output.stderr)?,
         ))
+    }
+    fn adopt(&self) -> Check {
+        self.se(&["init", "--adopt", "--provider", "claude", "--key", "adopt"])?;
+        Ok(())
     }
 }
 
@@ -166,7 +175,7 @@ fn said(kind: &str, id: &str, text: &str) -> Value {
 fn a_killed_window_reopens_and_hears_what_its_conversation_lost() -> Check {
     let _account = installation_claim_guard::acquire()?;
     let world = World::new()?;
-    world.se(&["init", "--adopt", "--provider", "claude", "--key", "adopt"])?;
+    world.adopt()?;
     let settings: Value =
         serde_json::from_slice(&fs::read(world.root.join("owner/claude/settings.json"))?)?;
     let starts = settings["hooks"]["SessionStart"]
@@ -249,5 +258,65 @@ fn a_killed_window_reopens_and_hears_what_its_conversation_lost() -> Check {
         "7. Pending Tasks:\n   - Cover empty input"
     );
     assert_eq!(summary["complete"], false);
+    Ok(())
+}
+
+/// Bug: a window whose transcript did not exist yet counted as observed. Its
+/// recall then told the agent that its session could not be read, and the
+/// window that did hold the conversation was forgotten and never ended.
+#[test]
+fn a_window_without_a_transcript_neither_recalls_nor_displaces_a_live_one() -> Check {
+    let _account = installation_claim_guard::acquire()?;
+    let world = World::new()?;
+    world.adopt()?;
+    let (told, complaints) = world.window(&["recall"])?;
+    assert_eq!((&*told, &*complaints), ("", ""), "nothing is saved yet");
+
+    world.write(&[said("user", "u-1", "Fix the parser")])?;
+    let (ready, done) = (world.root.join("ready"), world.root.join("done"));
+    // It gives up by itself, so a failed test leaves no window behind.
+    let wait = format!(
+        "touch '{}'\nn=0; while [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n",
+        ready.display(),
+        done.display()
+    );
+    let mut live = world.open(&["start", "stop"], &wait);
+    let live = live.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let until = Instant::now() + Duration::from_secs(25);
+    while !ready.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready.exists(), "the live window never got to work");
+    let away = world.transcript.with_extension("away");
+    fs::rename(&world.transcript, &away)?;
+    let other = world.window(&["start", "recall"]);
+    fs::rename(&away, &world.transcript)?;
+    fs::write(&done, "")?;
+    let live = live.wait_with_output()?;
+    assert!(live.status.success() && live.stderr.is_empty(), "{live:?}");
+    let (told, complaints) = other?;
+    assert_eq!((&*told, &*complaints), ("", ""), "the window without one");
+
+    // Only the live window held the conversation, and it is gone now.
+    let (_, complaints) = world.window(&["start", "stop"])?;
+    assert_eq!(complaints, "", "the window after both was refused");
+    Ok(())
+}
+
+/// Bug: a window was remembered only once its first capture had succeeded. One
+/// that died before that kept the conversation for good.
+#[test]
+fn a_window_that_died_in_its_first_capture_gives_the_conversation_back() -> Check {
+    let _account = installation_claim_guard::acquire()?;
+    let world = World::new()?;
+    world.adopt()?;
+    world.write(&[json!({"type":"user", "sessionId":CONVERSATION, "uuid":"u-0"})])?;
+    let (_, complaints) = world.window(&["stop"])?;
+    assert!(!complaints.is_empty(), "a broken record was accepted");
+
+    fs::remove_file(&world.transcript)?;
+    world.write(&[said("user", "u-1", "Fix the parser")])?;
+    let (_, complaints) = world.window(&["start", "stop"])?;
+    assert_eq!(complaints, "", "the next window was refused");
     Ok(())
 }

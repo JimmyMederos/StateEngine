@@ -140,7 +140,7 @@ fn initial(
         id: message.id.to_string(),
         why: "Unread message addressed to you; a context preview is not a committed read acknowledgment.".into(),
     }).collect();
-    Ok(ResumeOutput {
+    let mut result = ResumeOutput {
         schema_version: 1,
         resume_status: "ready".into(),
         summary: summary(identity, data, input.byte_budget),
@@ -179,7 +179,11 @@ fn initial(
             )
             .collect(),
         cursor: data.cursor.clone(),
-    })
+    };
+    if let Some(summary) = &data.summary {
+        super::summary::note_cut(&mut result, summary, summary.shown());
+    }
+    Ok(result)
 }
 fn summary(identity: &Identity, data: &Gathered, byte_budget: u32) -> String {
     let count = data.seat.assignments.len();
@@ -325,10 +329,8 @@ fn fit<R: Snapshot, F: Fn(&ResumeOutput, &Gathered) -> Result<usize>>(
         if halve_unread(result, identity, data, input, cx)? {
             continue;
         }
-        // The agent's own note outlasts it. It needs no notice of its own: a
-        // saved turn never shown among the recent ones, it is already counted
-        // with those left out.
-        if result.provider_summary.take().is_some() {
+        // The agent's own note outlasts it.
+        if super::summary::drop_from(result) {
             continue;
         }
         if clip_working_state(result, identity, input, needed)? {
@@ -375,10 +377,15 @@ fn drop_last_transcript_event(result: &mut ResumeOutput) -> bool {
 
 /// Cut `excess` bytes from the provider's summary, down to `least`.
 fn shorten_summary(result: &mut ResumeOutput, excess: usize, least: usize) -> bool {
-    result.provider_summary.as_mut().is_some_and(|summary| {
-        let shown = summary.preview.len() + summary.tail.len();
-        summary.shrink(shown.saturating_sub(excess).max(least))
-    })
+    let Some(mut summary) = result.provider_summary.take() else {
+        return false;
+    };
+    let shorter = summary.shrink(summary.shown().saturating_sub(excess).max(least));
+    if shorter {
+        super::summary::note_cut(result, &summary, summary.shown());
+    }
+    result.provider_summary = Some(summary);
+    shorter
 }
 
 fn halve_unread<R: Snapshot>(

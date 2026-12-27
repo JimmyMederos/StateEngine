@@ -167,10 +167,7 @@ impl Acceptance {
 pub fn notice_text(messages: &[String]) -> Result<String> {
     let quoted =
         serde_json::to_string(messages).map_err(|e| unreadable("Grapt notice coordinates", e))?;
-    Ok(format!(
-        "{}\n{quoted}\nRead these IDs through the bound authenticated inbox before acting.",
-        se_core::mail_notice::IDS_HEADER
-    ))
+    Ok(se_core::mail_notice::render_ids(&quoted))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -508,7 +505,10 @@ fn compaction(
     let mut record = se_core::ops::transcript::Record::new("compacted", None);
     record.position = position;
     let summary = row["summary"].as_str().unwrap_or_default();
-    record.message = summary.split_once('\n').map(|(_, text)| text.to_owned());
+    let written = summary.split_once('\n').map(|(_, text)| text);
+    record.message = written
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned);
     let vendor = format!("{}compact/{id}", se_store::TRANSCRIPT_EVENT_PREFIX);
     Ok((record.body()?, vendor))
 }

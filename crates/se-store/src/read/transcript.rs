@@ -105,7 +105,8 @@ impl SqliteSnapshot {
     /// The newest compaction, as it was first saved. A reopened conversation
     /// is read from its start and saves its notices again; the first copy tells
     /// when the compaction was seen, and what the provider wrote about it
-    /// follows that one.
+    /// follows that one. Another conversation may have one at the same place, so
+    /// only copies from the same transcript count, or without one, the session.
     fn last_compaction(
         &mut self,
         index: &str,
@@ -127,20 +128,31 @@ impl SqliteSnapshot {
         let Some((_, latest, _)) = latest.first() else {
             return Ok(self.absent("recorded provider compaction"));
         };
-        let latest = self.record(*latest)?;
+        let seq = *latest;
+        let latest = self.record(seq)?;
         let compact = format!("{}compact/", crate::TRANSCRIPT_EVENT_PREFIX);
-        let place = if let EventBody::SessionTurn { vendor_ref, .. } = &latest.body {
-            vendor_ref.strip_prefix(&compact)
-        } else {
-            None
+        let EventBody::SessionTurn {
+            vendor_ref,
+            evidence,
+            ..
+        } = &latest.body
+        else {
+            return Ok(Read::Present { value: latest });
         };
+        let place = vendor_ref.strip_prefix(&compact);
         let Some((offset, _)) = place.and_then(|place| place.split_once('/')) else {
             return Ok(Read::Present { value: latest });
         };
+        let source = if evidence.path.is_some() {
+            "source_path"
+        } else {
+            "session_id"
+        };
         params.push(format!("{compact}{offset}/").into());
         params.push(format!("{compact}{offset}0").into());
+        params.push(seq.into());
         let first = self.query_seqs_before(
-            &format!("{select} t.vendor_ref>=? AND t.vendor_ref<? ORDER BY t.event_seq LIMIT 1"),
+            &format!("{select} t.vendor_ref>=? AND t.vendor_ref<? AND t.{source}=(SELECT {source} FROM turn_data WHERE event_seq=?) ORDER BY t.event_seq LIMIT 1"),
             params,
             until,
         )?;

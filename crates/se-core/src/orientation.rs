@@ -147,7 +147,7 @@ fn trim_for_budget(output: &mut ResumeOutput) -> bool {
         }
         return true;
     }
-    if output.provider_summary.take().is_some() {
+    if crate::ops::continuity::summary::drop_from(output) {
         return true;
     }
     if output.summary.pop().is_some() {
