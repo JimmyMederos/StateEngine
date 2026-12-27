@@ -55,7 +55,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         images: Arc<std::sync::Mutex<Images>>,
         deadline: &Deadline,
     ) -> Result<Registration> {
-        let owner = service.process.clone().ok_or_else(|| {
+        let owner = service.process().cloned().ok_or_else(|| {
             error(
                 "Grapt authenticated readiness",
                 "original native owner absent",

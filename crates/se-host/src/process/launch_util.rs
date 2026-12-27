@@ -553,10 +553,10 @@ pub(super) fn prepare_native(
 /// The pinned coordination folder a Chief of Staff launch's paused root must
 /// be in when it is authorized to exec, with that root's PID.
 pub(super) fn cwd_check(
-    work: &super::owned::Work,
+    start: &super::owned::Startup,
     root: &se_proc::RootCheckpoint,
 ) -> Option<(crate::chief::workdir::PreparedDir, u32)> {
-    let folder = work.launch.chief_folder.clone();
+    let folder = start.chief_folder.clone();
     folder.map(|prepared| (prepared, root.pre_exec.pid.0))
 }
 

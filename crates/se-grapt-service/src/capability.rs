@@ -20,7 +20,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         if service
             .restart
             .as_ref()
-            .is_some_and(|restart| !restart.adopted)
+            .is_some_and(|restart| !restart.adopted())
         {
             return Err(repair_error(
                 "the replacement control has not proved its restart capability; retry while mail remains unread",
@@ -65,7 +65,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             let restart_pending = service
                 .restart
                 .as_ref()
-                .is_some_and(|restart| !restart.adopted);
+                .is_some_and(|restart| !restart.adopted());
             let result = if service.restart.is_some() {
                 self.host.adopt_restart(&mut service, &bound).await
             } else {

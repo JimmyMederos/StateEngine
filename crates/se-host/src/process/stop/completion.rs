@@ -192,7 +192,7 @@ impl LaunchCoordinator {
             })
             .await?;
         }
-        work.custody.released = true;
+        work.custody.complete_release();
         work.session.deactivate();
         work.binding = None;
         #[cfg(unix)]
@@ -222,7 +222,7 @@ impl LaunchCoordinator {
         if work.meta.capture
             && work.session.activated()
             // A release never waits for capture its owner's receipt reports failed.
-            && !(work.custody.releasing && work.capture.failure().is_some())
+            && !(work.custody.releasing() && work.capture.failure().is_some())
             && let Some(binding) = work
                 .binding
                 .as_ref()
@@ -244,26 +244,22 @@ impl LaunchCoordinator {
                 .close_binding(binding, call(self.store.generation, deadline)?)
                 .await?;
         }
-        if let Some(transport) = &work.pending_transport {
+        if let owned::Launch::Fresh(start) = &mut work.launch
+            && let Some(transport) = &start.pending_transport
+        {
             self.io
                 .close(transport, call(self.store.generation, deadline)?)
                 .await?;
-            work.pending_transport = None;
+            start.pending_transport = None;
         }
-        let (home, session, pin, files, codex) = (
-            self.options.home.clone(),
-            work.meta.session.clone(),
-            work.cleanup.pin_file_hash,
-            work.cleanup.files.clone(),
-            self.codex.clone(),
-        );
+        let home = self.options.home.clone();
+        let session = work.meta.session.clone();
+        let codex = self.codex.clone();
         let is_codex = work.meta.provider == se_store::Provider::Codex;
         // Retain one absolute cleanup bound across every file, leaving time to
         // deliver a busy refusal before the caller's end-to-end request expires.
-        let cleanup_deadline = deadline
-            .at()
-            .checked_sub(Duration::from_secs(1))
-            .unwrap_or(deadline.at());
+        let at = deadline.at();
+        let cleanup_deadline = at.checked_sub(Duration::from_secs(1)).unwrap_or(at);
         let state = self
             .on_pool(deadline, move || {
                 let state = se_proc::NativeStateFiles::open(&home)
@@ -274,6 +270,8 @@ impl LaunchCoordinator {
                 Ok(Arc::new(state))
             })
             .await?;
+        let pin = work.cleanup.pin_file_hash;
+        let files = work.cleanup.files.clone();
         let removals = pin
             .map(|pin| CleanupFile::SessionPin(work.meta.session.clone(), pin))
             .into_iter()

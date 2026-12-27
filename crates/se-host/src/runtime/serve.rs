@@ -1,6 +1,6 @@
 //! One supplied-runtime listener/dispatch supervisor. The returned owner retains
 //! every shutdown obligation; an ended loop never claims a native close witness.
-use super::*;
+use super::{drain::Lifecycle, *};
 use crate::client::{
     ClientOptions,
     lease::{CALL_TIMEOUT, Deadline, HELLO_TIMEOUT},
@@ -307,35 +307,40 @@ async fn connection_loop(
         let Some((mut exchange, deadline)) = next else {
             return Ok(ConnectionEnd::Closed);
         };
-        if let Some(call) = exchange.take_external() {
-            let Some(returned) =
-                serve_external_exchange(router, exchange, call, &deadline, held, shutdown).await?
-            else {
+        use super::route::RouteChoice;
+        let call = match exchange.take_route() {
+            Ok(RouteChoice::External(call)) => {
+                let Some(returned) =
+                    serve_external_exchange(router, exchange, *call, &deadline, held, shutdown)
+                        .await?
+                else {
+                    return Ok(ConnectionEnd::Closed);
+                };
+                connection = returned;
+                continue;
+            }
+            Ok(RouteChoice::Subscribe(sub)) => {
+                crate::events::stream::serve(router, exchange, *sub, shutdown).await?;
                 return Ok(ConnectionEnd::Closed);
-            };
-            connection = returned;
-            continue;
-        }
-        if let Some(sub) = exchange.take_subscribe() {
-            crate::events::stream::serve(router, exchange, sub, shutdown).await?;
-            return Ok(ConnectionEnd::Closed);
-        }
-        if let Some(input) = exchange.adopted.take() {
-            let output = router.execute_adoption(input, &deadline).await;
-            connection = exchange.reply_adoption(output, &deadline).await?;
-            continue;
-        }
-        #[cfg(feature = "remote")]
-        if let Some(call) = exchange.take_owner_call() {
-            let result = crate::remote::control::execute(router, call, &deadline).await;
-            connection = exchange.reply_owner(result, &deadline).await?;
-            continue;
-        }
-        let call = exchange.take_call();
+            }
+            Ok(RouteChoice::Adopt(input)) => {
+                let output = router.execute_adoption(*input, &deadline).await;
+                connection = exchange.reply_adoption(output, &deadline).await?;
+                continue;
+            }
+            #[cfg(feature = "remote")]
+            Ok(RouteChoice::Owner(call)) => {
+                let result = crate::remote::control::execute(router, *call, &deadline).await;
+                connection = exchange.reply_owner(result, &deadline).await?;
+                continue;
+            }
+            Ok(RouteChoice::Core(call)) => Ok(*call),
+            Err(error) => Err(error),
+        };
         // Taken now, so no branch keeps it for the connection's life.
         let sign_in = exchange.sign_in.take();
         if let Ok(RoutedCall::Deferred { admitted, .. }) = &call
-            && admitted.selections.as_ref().is_some_and(|s| s.mail_follow)
+            && admitted.selections.as_ref().is_some_and(|s| s.mail.follow)
         {
             let Some(se_core::ops::AnyOp::MessageList(input)) = admitted.input.as_op() else {
                 return Err(SeError::invalid("mail follow", "message list input"));
@@ -636,7 +641,7 @@ impl HostedRuntime {
     /// Before listener publication: true only for a host started on demand
     /// (a launch, a hook, an Grapt handback), never an explicit `se up`.
     pub fn configure_auto_start(&mut self, enabled: bool) -> Result<()> {
-        if self.phase != crate::HostPhase::Prepared {
+        if self.phase() != crate::HostPhase::Prepared {
             return Err(SeError::invalid(
                 "host start origin",
                 "a prepared runtime before listener publication",

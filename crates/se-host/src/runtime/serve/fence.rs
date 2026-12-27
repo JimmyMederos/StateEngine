@@ -13,7 +13,7 @@ impl HostServeExit {
         if let Err(error) = self.runtime.execution.mail_waits.close() {
             self.failure.get_or_insert(error);
         }
-        self.runtime.phase = crate::HostPhase::Draining;
+        self.runtime.lifecycle.advance(Lifecycle::Fenced);
         // Waiting for the next request is cancellable; an admitted request owns
         // its execution and reply until completion. Charge that join against the
         // same shutdown budget used by storage drain, rather than renewing it.

@@ -143,7 +143,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 // A service may have died after final client capture. Prove
                 // its native scope closed before skipping the dead endpoint;
                 // failed HTTP alone never grants registration retirement.
-                if let Some(owner) = service.process.clone() {
+                if let Some(owner) = service.process().cloned() {
                     let observed = self.run_native(deadline, move |native| {
                         native.witness_exit(&owner).map_err(|e| error("Grapt service exit", e))
                     }).await?;
@@ -151,7 +151,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                         self.retire_grapt_auxiliary(&mut service, Auxiliary::Service, &witness, deadline).await?;
                     }
                 }
-                if service.control.is_some() && service.process.is_some() {
+                if service.control.is_some() && service.process().is_some() {
                     self.observe_grapt_birth(&service, deadline).await?;
                     // A recovered service can precede session identity publication.
                     // That permits authenticated service cleanup, never session effects.
@@ -223,7 +223,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         deadline: &Deadline,
     ) -> Result<()> {
         if let Some(restart) = &service.restart {
-            if !restart.reply_sent {
+            if !restart.reply_sent() {
                 return Err(error(
                     "Grapt service shutdown",
                     "stop incomplete: the restart reply has not been delivered",
@@ -253,7 +253,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 }
             }
             service.live.invalidate()?;
-            if let Some(owner) = service.process.clone() {
+            if let Some(owner) = service.process().cloned() {
                 let observed_owner = owner.clone();
                 let witness = self.run_native(deadline, move |native| {
                     let observed = native.witness_exit(&observed_owner).map_err(|cause| error("superseded Grapt scope", cause))?;
@@ -273,7 +273,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                         .map_err(|cause| error("superseded Grapt scope", cause))
                 })
                 .await?;
-                service.process = None;
+                *service.owner_mut(Auxiliary::Service) = None;
             }
             service.journal.retired = true;
             return service.persist(self.host, deadline).await;

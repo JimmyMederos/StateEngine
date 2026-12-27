@@ -58,15 +58,10 @@ pub enum RoutedCall {
 pub struct AdmittedExchange {
     pub(super) connection: HostedConnection,
     pub(super) request_id: u64,
-    call: Option<Result<RoutedCall>>,
+    route: Option<Result<RouteChoice>>,
     /// An owner terminal's launch sign-in, scoped around this call's execution.
     pub(super) sign_in: Option<crate::launch_sign_in::SignIn>,
-    pub(super) adopted: Option<crate::adoption::NativeCall>,
-    #[cfg(feature = "remote")]
-    owner: Option<crate::remote::OwnerCall>,
-    external: Option<super::admission::external::ExternalCall>,
-    subscribe: Option<crate::events::AdmittedSubscribe>,
-    admission: Option<se_core::ops::HostPhaseSpan>,
+    admission: se_core::ops::HostPhaseSpan,
     admitted_at: Instant,
 }
 #[derive(Clone)]
@@ -84,7 +79,7 @@ pub struct HostedRouter {
 }
 impl HostedRuntime {
     pub fn router(&self) -> Result<HostedRouter> {
-        if self.phase != crate::HostPhase::Ready {
+        if self.phase() != crate::HostPhase::Ready {
             return Err(SeError::invalid("host router", "a ready runtime"));
         }
         Ok(HostedRouter {
@@ -240,7 +235,7 @@ impl HostedRouter {
         let execution = self.execution.clone();
         let request_deadline = deadline.clone();
         let fenced = std::sync::Arc::clone(&self.fenced);
-        let (mut exchange, span) =
+        let ((connection, route), admission) =
             timings::blocking(&self.execution.blocking, Mode::Owned, deadline, move || {
                 let call = if fenced.load(std::sync::atomic::Ordering::Acquire) {
                     Err(SeError::invalid(
@@ -257,52 +252,17 @@ impl HostedRouter {
                         admitted_at,
                     )
                 };
-                #[cfg(feature = "remote")]
-                let mut owner = None;
-                let mut adopted = None;
-                let mut external = None;
-                let mut subscribe = None;
-                let call = match call {
-                    Ok(RouteChoice::Adopt(call)) => {
-                        adopted = Some(*call);
-                        None
-                    }
-                    #[cfg(feature = "remote")]
-                    Ok(RouteChoice::Owner(call)) => {
-                        owner = Some(*call);
-                        None
-                    }
-                    Ok(RouteChoice::External(call)) => {
-                        external = Some(*call);
-                        None
-                    }
-                    Ok(RouteChoice::Subscribe(call)) => {
-                        subscribe = Some(*call);
-                        None
-                    }
-                    Ok(RouteChoice::Core(call)) => Some(Ok(*call)),
-                    Err(error) => Some(Err(error)),
-                };
-                Ok(Some(AdmittedExchange {
-                    connection,
-                    request_id,
-                    call,
-                    sign_in: None,
-                    adopted,
-                    #[cfg(feature = "remote")]
-                    owner,
-                    external,
-                    subscribe,
-                    admission: None,
-                    admitted_at,
-                }))
+                Ok((connection, call))
             })
             .await?;
-        if let Some(exchange) = &mut exchange {
-            exchange.admission = Some(span);
-            exchange.sign_in = sign_in;
-        }
-        Ok(exchange)
+        Ok(Some(AdmittedExchange {
+            connection,
+            request_id,
+            route: Some(route),
+            sign_in,
+            admission,
+            admitted_at,
+        }))
     }
 }
 impl HostedConnection {
@@ -316,22 +276,12 @@ impl AdmittedExchange {
     }
 
     #[cfg(feature = "remote")]
-    pub(crate) fn take_owner_call(&mut self) -> Option<crate::remote::OwnerCall> {
-        self.owner.take()
-    }
-    #[cfg(feature = "remote")]
     pub(crate) async fn reply_owner(
         self,
         result: Result<crate::remote::OwnerOutput>,
         deadline: &Deadline,
     ) -> Result<HostedConnection> {
         self.reply_ipc_result(result, deadline).await
-    }
-    pub(crate) fn take_external(&mut self) -> Option<super::admission::external::ExternalCall> {
-        self.external.take()
-    }
-    pub(crate) fn take_subscribe(&mut self) -> Option<crate::events::AdmittedSubscribe> {
-        self.subscribe.take()
     }
     pub(crate) async fn reply_external(
         self,
@@ -361,10 +311,16 @@ impl AdmittedExchange {
             .await?;
         Ok(self.connection)
     }
+    pub(super) fn take_route(&mut self) -> Result<RouteChoice> {
+        self.route.take().ok_or_else(consumed)?
+    }
     pub fn take_call(&mut self) -> Result<RoutedCall> {
-        self.call
-            .take()
-            .ok_or_else(|| SeError::invalid("admitted exchange", "one owned call consumer"))?
+        let route = self.take_route()?;
+        if let RouteChoice::Core(call) = route {
+            return Ok(*call);
+        }
+        self.route = Some(Ok(route));
+        Err(consumed())
     }
 
     /// The original id/API/G are taken from the admitted exchange. A complete
@@ -425,7 +381,7 @@ impl AdmittedExchange {
                 if !supports_atlas_ask {
                     crate::ipc::downgrade_legacy_atlas_output(&mut completed.output);
                 }
-                completed.host_phases.admission = self.admission;
+                completed.host_phases.admission = Some(self.admission);
                 completed.host_phases.admitted_to_encode_us =
                     Some(timings::micros(self.admitted_at.elapsed()));
                 encode_executed(completed).map(|o| IpcResult::Output(Box::new(o)))
@@ -474,7 +430,10 @@ impl AdmittedExchange {
         Ok(connection)
     }
 }
-enum RouteChoice {
+fn consumed() -> SeError {
+    SeError::invalid("admitted exchange", "one owned call consumer")
+}
+pub(super) enum RouteChoice {
     Adopt(Box<crate::adoption::NativeCall>),
     #[cfg(feature = "remote")]
     Owner(Box<crate::remote::OwnerCall>),
@@ -655,7 +614,7 @@ fn prepare_route(
     let deferred = planner.defers(&admitted)
         || hook.is_some()
         || crate::harness_setup::live::needs_reload(&admitted.input, &admitted.admission)
-        || admitted.selections.as_ref().is_some_and(|s| s.mail_follow)
+        || admitted.selections.as_ref().is_some_and(|s| s.mail.follow)
         || matches!(admitted.input.as_op(), Some(op) if op.runs_outside_planner());
     if deferred {
         super::executor::close_read(

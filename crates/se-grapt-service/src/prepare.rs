@@ -137,9 +137,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             .values()
             .filter(|slot| {
                 slot.try_lock().map_or(true, |service| {
-                    service.process.is_some()
-                        || service.bootstrap.is_some()
-                        || service.retirement.is_some()
+                    service.auxiliaries.iter().any(|slot| slot.owner.is_some())
                         || service.failure.is_some()
                 })
             })
@@ -233,7 +231,7 @@ impl<H: HostPort> Coordinator<'_, H> {
     ) -> Result<()> {
         loop {
             let owner = service
-                .bootstrap
+                .owner(Auxiliary::Bootstrap)
                 .clone()
                 .ok_or_else(|| error("Grapt bootstrap", "native initializer reference absent"))?;
             let observed = self
@@ -253,7 +251,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                         format!(
                             "initializer did not exit successfully; bounded private diagnostic: {}; no retry was made",
                             service
-                                .bootstrap_output
+                                .output(Auxiliary::Bootstrap)
                                 .as_ref()
                                 .map(|output| output.path().display().to_string())
                                 .unwrap_or_else(|| "unavailable after runtime recovery".into())
@@ -339,8 +337,8 @@ impl<H: HostPort> Coordinator<'_, H> {
                 .run_blocking(deadline, move || ready(&path))
                 .await?;
             let owner = service
-                .process
-                .clone()
+                .process()
+                .cloned()
                 .ok_or_else(|| error("Grapt service readiness", "owned process absent"))?;
             let observed = self
                 .run_native(deadline, move |native| {

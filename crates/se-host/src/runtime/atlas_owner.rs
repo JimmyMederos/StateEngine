@@ -74,7 +74,7 @@ impl HostedRuntime {
     /// begins only in serve, after readiness has been published.
     pub fn install_native_atlas(&mut self) -> Result<()> {
         if self.kind != crate::HostKind::Standalone
-            || self.phase != crate::HostPhase::Prepared
+            || self.phase() != crate::HostPhase::Prepared
             || self.atlas_owner.is_some()
         {
             return Err(SeError::invalid(

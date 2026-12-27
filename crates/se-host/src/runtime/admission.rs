@@ -669,10 +669,7 @@ impl AdmissionContext {
             ));
         }
         let has_live_pending = self.owner_peer(phase, peer, owner_mode)?;
-        let peer_owner = match peer.native().principal() {
-            se_proc::native_ipc::IpcPrincipal::Unix { uid } => uid.to_string(),
-            se_proc::native_ipc::IpcPrincipal::Windows { sid } => sid.clone(),
-        };
+        let peer_owner = peer_owner(peer);
         if presence.is_some() {
             OwnerPresence::require_owner_cli(presence, peer, "owner IPC")?;
         }
@@ -776,4 +773,11 @@ fn remote_credential(
 
 fn policy_error(cause: impl std::fmt::Display) -> SeError {
     se_core::scope::unreadable("Grapt capability policy", &cause.to_string())
+}
+
+pub(crate) fn peer_owner(peer: &PeerProof) -> String {
+    match peer.native().principal() {
+        se_proc::native_ipc::IpcPrincipal::Unix { uid } => uid.to_string(),
+        se_proc::native_ipc::IpcPrincipal::Windows { sid } => sid.clone(),
+    }
 }

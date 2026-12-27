@@ -23,12 +23,17 @@ impl LaunchCoordinator {
         AgentCommand::stop_in_home(agent, &self.options.home, project)
     }
     pub(super) async fn cleanup_failed(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
-        if work.launch.commit == owned::Commit::Uncertain {
+        use owned::{Commit, Launch};
+        if let Launch::Fresh(start) = &work.launch
+            && let Commit::Uncertain(reservation) = &start.commit
+        {
             self.verify_uncertain_reservation(work, deadline).await?;
-            work.launch.commit = owned::Commit::Committed;
+            work.launch.startup()?.commit = Commit::Committed(reservation.clone());
         }
         work.admission = work.cleanup_admission.clone();
-        if work.launch.commit != owned::Commit::Committed {
+        if let Launch::Fresh(start) = &work.launch
+            && matches!(start.commit, Commit::Pending)
+        {
             return Ok(());
         }
         if work.custody.reconciled() {
@@ -39,7 +44,7 @@ impl LaunchCoordinator {
         match actual.session_lifecycle() {
             Some(se_store::SessionLifecycle::Prepared) => {}
             Some(se_store::SessionLifecycle::Active) => {
-                work.session.phase = owned::SessionPhase::Active;
+                work.session = owned::SessionPhase::Active;
             }
             Some(se_store::SessionLifecycle::Ended | se_store::SessionLifecycle::Revoked) => {
                 work.retirement.session_retired = true;
@@ -75,14 +80,12 @@ impl LaunchCoordinator {
             se_core::scope::unreadable("native exit observation", "owned reference is unavailable")
         })?;
         let native = self.native.clone();
-        self.store
-            .pool
-            .run_owned(deadline, move || {
-                native
-                    .witness_exit(&owner)
-                    .map_err(|e| error("native scope exit witness", e))
-            })
-            .await
+        self.on_pool(deadline, move || {
+            native
+                .witness_exit(&owner)
+                .map_err(|e| error("native scope exit witness", e))
+        })
+        .await
     }
     pub(super) async fn stop_native(
         &self,
@@ -160,9 +163,7 @@ impl LaunchCoordinator {
         let generation = self.options.epoch.generation;
         let at = deadline.at();
         let prepared = self
-            .store
-            .pool
-            .run_owned(deadline, move || {
+            .on_pool(deadline, move || {
                 native
                     .prepare_stop(&owner, generation, at)
                     .map_err(|e| error("native stop preparation", e))
@@ -170,9 +171,7 @@ impl LaunchCoordinator {
             .await?;
         let native = self.native.clone();
         let attempt = self
-            .store
-            .pool
-            .run_owned(deadline, move || {
+            .on_pool(deadline, move || {
                 native
                     .request_stop(prepared)
                     .map_err(|e| error("exact native stop", e))
@@ -193,11 +192,7 @@ impl LaunchCoordinator {
         self.finish_stop_wait(work, ticket, result, dispatch.map(|_| ()), force, deadline)
             .await
     }
-    async fn verify_uncertain_reservation(
-        &self,
-        work: &mut Work,
-        deadline: &Deadline,
-    ) -> Result<()> {
+    async fn verify_uncertain_reservation(&self, work: &Work, deadline: &Deadline) -> Result<()> {
         let actor = work.admission.actor.clone();
         let key = work.meta.request.clone();
         let session = work.meta.session.clone();
@@ -224,12 +219,15 @@ impl LaunchCoordinator {
         }).await
     }
     async fn retire_failed_preparation(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
-        let reconnecting = work.launch.plan.as_ref().is_some_and(|plan| {
+        let reconnecting = if let owned::Launch::Fresh(start) = &work.launch {
+            let plan = &start.request.plan;
             !plan.input.fresh()
                 && !plan.input.detach
                 && matches!(&plan.control.latest_session, se_types::Read::Present { value }
                     if se_core::ops::agent_launch::retryable_attended_setup(value))
-        });
+        } else {
+            false
+        };
         let reason = if reconnecting {
             se_core::ops::agent_launch::ATTENDED_RECONNECT_FAILED
         } else {
@@ -246,15 +244,20 @@ impl LaunchCoordinator {
         if work.process.is_some() {
             return Ok(None);
         }
-        let reservation = work.launch.reservation.clone().ok_or_else(|| {
+        let reservation = match &work.launch {
+            owned::Launch::Fresh(start) => match &start.commit {
+                owned::Commit::Committed(r) => Some(r.clone()),
+                owned::Commit::Pending | owned::Commit::Uncertain(_) => None,
+            },
+            owned::Launch::Recovered | owned::Launch::RecoverProvider => None,
+        }
+        .ok_or_else(|| {
             se_core::scope::unreadable("launch cleanup", "the durable reservation is unavailable")
         })?;
         let native = self.native.clone();
         let generation = self.options.epoch.generation;
         let result = self
-            .store
-            .pool
-            .run_owned(deadline, move || {
+            .on_pool(deadline, move || {
                 let plan = native
                     .plan_recovery(se_proc::RecoverySource::Reservation(Box::new(reservation)))
                     .map_err(|e| error("failed preparation recovery", e))?;
@@ -284,7 +287,7 @@ impl LaunchCoordinator {
     async fn record_exec_observed(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
         // If exec was genuinely witnessed before provider readiness failed,
         // record that historical native fact without activating the session.
-        if let Some(record) = work.record.as_ref().filter(|_| work.launch.exec_observed) {
+        if let owned::Execution::Observed(record) = &work.execution {
             let head = self.head(work, deadline).await?;
             if matches!(
                 head.current.body,
@@ -340,9 +343,7 @@ impl LaunchCoordinator {
                     let generation = self.options.epoch.generation;
                     let at = graceful.at();
                     let attempt = self
-                        .store
-                        .pool
-                        .run_owned(&graceful, move || {
+                        .on_pool(&graceful, move || {
                             let prepared = native
                                 .prepare_stop(&owner, generation, at)
                                 .map_err(|e| error("graceful stop preparation", e))?;
@@ -416,15 +417,13 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<(se_proc::StopTicket, StopObservation)> {
         let native = self.native.clone();
-        self.store
-            .pool
-            .run_owned(deadline, move || {
-                let observed = native
-                    .witness_stop(&ticket)
-                    .map_err(|e| error("native stop witness", e))?;
-                Ok((ticket, observed))
-            })
-            .await
+        self.on_pool(deadline, move || {
+            let observed = native
+                .witness_stop(&ticket)
+                .map_err(|e| error("native stop witness", e))?;
+            Ok((ticket, observed))
+        })
+        .await
     }
 
     async fn finish_stop_wait(
@@ -476,7 +475,7 @@ impl LaunchCoordinator {
                     let release = self
                         .stop_in_home(&work.meta.agent.id, &work.meta.project.id)
                         .map(|command| format!("{} --release", command.command));
-                    let cause = match UnprovedCause::of(work.record.as_ref()) {
+                    let cause = match UnprovedCause::of(&work.execution) {
                         UnprovedCause::LegacyRecord => {
                             "The root exited, but this agent's saved custody record predates process-group history tracking, so its descendants cannot be proved from it. Retrying this stop cannot change that."
                         }
@@ -527,7 +526,7 @@ impl LaunchCoordinator {
             // active forever. Publication of that failure must have succeeded
             // before this retirement is legal.
             let exited = work.retirement.process_retired && work.custody.witness().is_some();
-            if !(exited || work.custody.releasing) || work.capture.failure().is_none() {
+            if !(exited || work.custody.releasing()) || work.capture.failure().is_none() {
                 return Err(error);
             }
         }
@@ -616,9 +615,10 @@ enum UnprovedCause {
 }
 
 impl UnprovedCause {
-    fn of(record: Option<&se_proc::ProcessRecord>) -> Self {
+    fn of(execution: &owned::Execution) -> Self {
         use se_proc::ScopeIdentity as S;
-        let Some(record) = record else {
+        let (owned::Execution::Observed(record) | owned::Execution::Recorded(record)) = execution
+        else {
             return Self::Observed;
         };
         match (&record.scope, &record.tracked_obligations) {
@@ -707,7 +707,7 @@ fn one_shot_outcome_detail(work: &Work, base: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::UnprovedCause;
+    use super::{UnprovedCause, owned::Execution};
     use se_proc::*;
 
     fn record(
@@ -756,18 +756,21 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let legacy = record(true, false)?;
         assert_eq!(
-            UnprovedCause::of(Some(&legacy)),
+            UnprovedCause::of(&Execution::Observed(legacy)),
             UnprovedCause::LegacyRecord
         );
         assert_eq!(
-            UnprovedCause::of(Some(&record(true, true)?)),
+            UnprovedCause::of(&Execution::Observed(record(true, true)?)),
             UnprovedCause::Observed
         );
         assert_eq!(
-            UnprovedCause::of(Some(&record(false, false)?)),
+            UnprovedCause::of(&Execution::Recorded(record(false, false)?)),
             UnprovedCause::Observed
         );
-        assert_eq!(UnprovedCause::of(None), UnprovedCause::Observed);
+        assert_eq!(
+            UnprovedCause::of(&Execution::Unrecorded),
+            UnprovedCause::Observed
+        );
         Ok(())
     }
 }

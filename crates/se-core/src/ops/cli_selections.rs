@@ -41,13 +41,20 @@ pub fn command_name(operation: &str) -> String {
         .unwrap_or_else(|| "se".into())
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MailSelection {
+    #[serde(rename = "mail_to")]
+    pub to: Option<String>,
+    #[serde(rename = "mail_list")]
+    pub list: bool,
+    #[serde(rename = "mail_follow", skip_serializing_if = "std::ops::Not::not")]
+    pub follow: bool,
+}
+
 /// Authenticated CLI routing metadata, separate from model-facing operation DTOs.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "pre-existing at guardrail establishment; delete this expect when the lint is fixed"
-)]
 pub struct CliSelections {
     pub preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,10 +63,8 @@ pub struct CliSelections {
     /// The host must select/check this scope before opening an admitted snapshot.
     pub project: Option<se_types::ProjectId>,
     pub agent: Option<String>,
-    pub mail_to: Option<String>,
-    pub mail_list: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub mail_follow: bool,
+    #[serde(flatten)]
+    pub mail: MailSelection,
     pub status_all: bool,
     pub control_all: bool,
     pub stop_release: bool,
@@ -81,7 +86,7 @@ impl CliSelections {
     pub fn validate(&self) -> Result<()> {
         for (name, selector) in [
             ("agent", &self.agent),
-            ("to", &self.mail_to),
+            ("to", &self.mail.to),
             ("preview", &self.preview),
             ("resume agent", &self.resume_agent),
             ("as", &self.act_as),
@@ -98,8 +103,8 @@ impl CliSelections {
         }
         if self.act_as.is_some()
             && (self.agent.is_some()
-                || self.mail_to.is_some()
-                || self.mail_follow
+                || self.mail.to.is_some()
+                || self.mail.follow
                 || self.status_all
                 || self.control_all)
         {
@@ -108,7 +113,7 @@ impl CliSelections {
                 "the seat's own inbox and state, without --agent, --to, --follow or --all",
             ));
         }
-        if self.mail_follow && (!self.mail_list || self.mail_to.is_some()) {
+        if self.mail.follow && (!self.mail.list || self.mail.to.is_some()) {
             return Err(SeError::invalid("--follow", "your own inbox without --to"));
         }
         Ok(())
@@ -130,16 +135,14 @@ impl CliSelections {
             ));
         }
         if self.status_all {
-            match op {
-                AnyOp::ProjectStatus(input) => input.scope = StatusScope::All,
-                _ => {
-                    return Err(unknown_flag(
-                        "--all",
-                        op.meta().name,
-                        "only status accepts all-project routing",
-                    ));
-                }
-            }
+            let AnyOp::ProjectStatus(input) = op else {
+                return Err(unknown_flag(
+                    "--all",
+                    op.meta().name,
+                    "only status accepts all-project routing",
+                ));
+            };
+            input.scope = StatusScope::All;
         }
         if let Some(target) = &self.resume_agent {
             return match op {
@@ -166,32 +169,27 @@ impl CliSelections {
             }
         }
         if self.stop_release {
-            match op {
-                AnyOp::AgentStop(input) => input.release = true,
-                _ => {
-                    return Err(unknown_flag(
-                        "--release",
-                        op.meta().name,
-                        "only a single-agent stop can release ownership",
-                    ));
-                }
-            }
+            let AnyOp::AgentStop(input) = op else {
+                return Err(unknown_flag(
+                    "--release",
+                    op.meta().name,
+                    "only a single-agent stop can release ownership",
+                ));
+            };
+            input.release = true;
         }
         if let Some(provider) = self.launch_provider {
-            match op {
-                AnyOp::AgentLaunch(input) => input.owner_provider = Some(provider),
-                _ => {
-                    return Err(unknown_flag(
-                        "--provider",
-                        op.meta().name,
-                        "this control selection is only a launch override",
-                    ));
-                }
-            }
+            let AnyOp::AgentLaunch(input) = op else {
+                return Err(unknown_flag(
+                    "--provider",
+                    op.meta().name,
+                    "this control selection is only a launch override",
+                ));
+            };
+            input.owner_provider = Some(provider);
         }
         self.apply_agent(op, cx)?;
-        self.apply_mail(op, cx)?;
-        Ok(())
+        self.apply_mail(op, cx)
     }
     fn apply_preview<R: se_store::Snapshot>(
         &self,
@@ -272,37 +270,33 @@ impl CliSelections {
         op: &mut AnyOp,
         cx: &mut crate::commit::Cx<'_, R>,
     ) -> Result<()> {
-        if self.mail_list || self.mail_to.is_some() {
-            match op {
-                AnyOp::MessageList(input) => {
-                    input.cli_list = self.mail_list;
-                    input.owner_to = self.mail_to.clone();
-                    if self.mail_follow {
-                        if !matches!(cx.admission.actor, se_store::Actor::Human(_)) {
-                            return Err(SeError::new(se_types::Detail::OwnerRequired(
-                                se_types::details::OwnerRequired {
-                                    op: "msg list --follow".into(),
-                                },
-                            )));
-                        }
-                        if !matches!(input.mailbox, MessageBox::Inbox) {
-                            return Err(SeError::invalid(
-                                "--follow",
-                                "your own inbox, not --box sent",
-                            ));
-                        }
-                        // A read mark in another terminal must not hide new mail.
-                        input.cli_list = false;
-                        input.view = MessageView::All;
-                    }
+        if self.mail.list || self.mail.to.is_some() {
+            let AnyOp::MessageList(input) = op else {
+                return Err(unknown_flag(
+                    "--to",
+                    op.meta().name,
+                    "this operation has no mail filter",
+                ));
+            };
+            input.cli_list = self.mail.list;
+            input.owner_to = self.mail.to.clone();
+            if self.mail.follow {
+                if !matches!(cx.admission.actor, se_store::Actor::Human(_)) {
+                    return Err(SeError::new(se_types::Detail::OwnerRequired(
+                        se_types::details::OwnerRequired {
+                            op: "msg list --follow".into(),
+                        },
+                    )));
                 }
-                _ => {
-                    return Err(unknown_flag(
-                        "--to",
-                        op.meta().name,
-                        "this operation has no mail filter",
+                if !matches!(input.mailbox, MessageBox::Inbox) {
+                    return Err(SeError::invalid(
+                        "--follow",
+                        "your own inbox, not --box sent",
                     ));
                 }
+                // A read mark in another terminal must not hide new mail.
+                input.cli_list = false;
+                input.view = MessageView::All;
             }
         }
         Ok(())

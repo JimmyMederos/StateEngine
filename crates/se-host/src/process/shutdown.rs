@@ -67,9 +67,7 @@ impl LaunchCoordinator {
         }
         let native = self.native.clone();
         match self
-            .store
-            .pool
-            .run_owned(deadline, move || {
+            .on_pool(deadline, move || {
                 native
                     .arena_snapshot()
                     .map_err(|e| error("shutdown native inventory", e))
@@ -136,7 +134,7 @@ impl LaunchCoordinator {
                     )
                 })?;
                 let Some(work) = locked.active() else { return Ok(false); };
-                if !work.custody.released {
+                if !work.custody.released() {
                     work.admission = work.cleanup_admission.clone();
                     if !work.session.active() {
                         self.cleanup_failed(work, deadline).await?;

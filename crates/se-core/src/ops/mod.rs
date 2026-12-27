@@ -124,7 +124,9 @@ pub mod status;
 pub use crate::commit::{MessageSend, WorkingStateSet};
 use crate::registry::*;
 pub use agent_command::AgentCommand;
-pub use cli_selections::{CliSelections, command_name, diagnostic_word, unknown_flag};
+pub use cli_selections::{
+    CliSelections, MailSelection, command_name, diagnostic_word, unknown_flag,
+};
 pub use event::{EventOutput, EventRead, HistoryEvent};
 pub use hook::{HookClaude, HookEvent, HookResult};
 pub use inputs::*;

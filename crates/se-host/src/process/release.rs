@@ -52,7 +52,7 @@ impl LaunchCoordinator {
                 remaining,
             )?
         };
-        work.custody.releasing = true;
+        work.custody.release = owned::Release::Releasing;
         if !work.retirement.session_retired {
             self.retire_session(work, "owner released an unproved tracked process", deadline)
                 .await?;
@@ -82,19 +82,17 @@ impl LaunchCoordinator {
                 .await?;
             work.custody.published = Some(event);
         }
-        work.custody.ownership_release = Some(marker.clone());
+        work.custody.release = owned::Release::Published(Box::new(marker.clone()));
         if let Some(process) = work.process.clone() {
             let native = self.native.clone();
-            self.store
-                .pool
-                .run_owned(deadline, move || {
-                    native
-                        .release_uncontained(&process, &marker)
-                        .map_err(|e| error("native ownership release", e))
-                })
-                .await?;
+            self.on_pool(deadline, move || {
+                native
+                    .release_uncontained(&process, &marker)
+                    .map_err(|e| error("native ownership release", e))
+            })
+            .await?;
         }
-        work.custody.released = true;
+        work.custody.complete_release();
         work.session.deactivate();
         work.binding = None;
         #[cfg(feature = "remote")]
@@ -150,7 +148,7 @@ impl LaunchCoordinator {
         work: &Work,
         deadline: &Deadline,
     ) -> Result<()> {
-        let marker = work.custody.ownership_release.as_ref().ok_or_else(|| {
+        let marker = work.custody.marker().ok_or_else(|| {
             se_core::scope::unreadable(
                 "ownership release receipt",
                 "the durable release marker is unavailable",
@@ -176,9 +174,7 @@ impl LaunchCoordinator {
         for identity in marker.remaining.known_live.clone() {
             let at = deadline.at();
             match self
-                .store
-                .pool
-                .run_owned(deadline, move || super::launch_util::view(&identity, at))
+                .on_pool(deadline, move || super::launch_util::view(&identity, at))
                 .await
             {
                 Ok(view) => diagnostics.push(view),

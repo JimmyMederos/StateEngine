@@ -380,7 +380,7 @@ impl LaunchCoordinator {
                 .map_err(|e| StopOutcomeError::from(error("stop launch identity", e)))?,
         );
         row.target.process = work.process_view.clone();
-        if work.custody.ownership_release.is_some() {
+        if work.custody.marker().is_some() {
             self.fill_release(row, work, ctx.deadline).await?;
             return Ok(());
         }
@@ -391,7 +391,7 @@ impl LaunchCoordinator {
             self.settle(&job);
             return Ok(());
         }
-        if work.custody.released {
+        if work.custody.released() {
             if let Err(error) = self.flush_capture(work, ctx.deadline).await
                 && work.capture.failure().is_none()
             {

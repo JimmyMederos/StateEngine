@@ -114,8 +114,8 @@ impl<H: HostPort> Coordinator<'_, H> {
             }
         };
         let owner = service
-            .process
-            .clone()
+            .process()
+            .cloned()
             .ok_or_else(|| error("Grapt native custody", "original service owner is absent"))?;
         self.run_native(deadline, move |native| {
             let observed = native

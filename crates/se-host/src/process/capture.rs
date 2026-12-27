@@ -37,7 +37,7 @@ impl LaunchCoordinator {
         // A closed protocol stream cannot be reopened as a vendor transcript.
         // Keep its durable incomplete outcome rather than replacing it on retry.
         if work.meta.provider == se_store::Provider::Acp
-            && (work.custody.released || work.binding.is_none())
+            && (work.custody.released() || work.binding.is_none())
             && let Some(failure) = work.capture.failure().cloned()
         {
             self.refresh_acp_crash_resumable(work, deadline).await;
