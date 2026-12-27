@@ -12,7 +12,7 @@ pub(crate) fn read(
     files: &dyn StateFiles,
     budget: ReadBudget,
 ) -> StoreResult<OwnerGuardInventory> {
-    with_source(&reader.path, files, budget, |budget, deadline| {
+    with_source(reader.store_path(), files, budget, |budget, deadline| {
         let mut phase = reader.read_phase()?;
         let result = inventory_at(
             &mut phase.db,

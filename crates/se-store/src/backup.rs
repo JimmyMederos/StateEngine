@@ -13,6 +13,8 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+mod newest;
+pub(crate) use newest::newest_existing;
 const INDEX: &str = "backup-index.json";
 const PENDING: &str = ".se-stage-backup-pending";
 /// Generation files kept outside the index, for inspection, before a new

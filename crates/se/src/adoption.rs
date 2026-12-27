@@ -154,6 +154,8 @@ fn registered(
         log: None,
         no_color: true,
         json: false,
+        home_access: Default::default(),
+        config_fault: None,
         retry_invocation: None,
         watch: Default::default(),
         legacy_environment_present: false,

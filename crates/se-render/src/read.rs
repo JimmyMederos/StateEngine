@@ -57,7 +57,8 @@ fn not_set_up(
     writeln!(
         out,
         "  Then:  {se} status          (inspect the saved project and agent)"
-    )
+    )?;
+    pending_lines(value, false, out)
 }
 fn healthy_stopped_runtime(value: &StatusOutput) -> bool {
     value.runtime.state == "stopped"
@@ -73,6 +74,11 @@ fn header_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "State home: {}", value.setup.home)?;
     if let Some(reason) = &value.setup.reason {
         writeln!(out, "Setup: {reason}")?;
+    }
+    if let (Some(recorded), Some(supported)) =
+        (value.schema_version, value.supported_schema_version)
+    {
+        writeln!(out, "Store schema: {recorded} (this se uses {supported})")?;
     }
     Ok(())
 }

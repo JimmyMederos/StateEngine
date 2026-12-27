@@ -521,6 +521,7 @@ fn decode_runtime(
             }
             "runtime.up" => AnyOp::RuntimeUp(RuntimeUp {
                 foreground: flag(m, "foreground"),
+                no_migrate: flag(m, "no-migrate"),
                 idempotency_key: key()?,
             }),
             "runtime.down" => AnyOp::RuntimeDown(RuntimeDown {

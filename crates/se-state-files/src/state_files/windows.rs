@@ -127,6 +127,9 @@ fn metadata(file: &File, path: &Path, directory: bool, check_security: bool) -> 
             path,
         ));
     }
+    if !directory && info.nNumberOfLinks == 0 {
+        return Err(unlinked("state file was removed", path));
+    }
     if !directory && info.nNumberOfLinks != 1 {
         return Err(unsafe_path("state file has external hard links", path));
     }
@@ -141,9 +144,13 @@ fn metadata(file: &File, path: &Path, directory: bool, check_security: bool) -> 
     })
 }
 fn metadata_for(file: &File, path: &Path, directory: bool, layout: Layout) -> Result<Identity> {
-    let identity = metadata(file, path, directory, false)?;
-    security::verify_for(file, path, !directory, layout)?;
-    Ok(identity)
+    let identity = metadata(file, path, directory, false);
+    // A removed file is reported as one only if nothing else is wrong with it.
+    let flawed = identity.as_ref().is_err_and(|e| !e.is_unlinked());
+    if !flawed {
+        security::verify_for(file, path, !directory, layout)?;
+    }
+    identity
 }
 fn open(path: &Path, directory: bool, create: bool, write: bool) -> Result<File> {
     open_access(path, directory, create, write, 0)

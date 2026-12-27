@@ -1,6 +1,6 @@
 use crate::{
     AgentId, Cursor, DecisionId, EventId, Generation, LaunchId, LifecycleId, MessageId,
-    ObservationId, ProjectId, SessionId, UnixMicros,
+    ObservationId, ProjectId, Read, SessionId, UnixMicros,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,16 @@ impl<T: HumanValue> HumanValue for Option<T> {
         self.as_ref()
             .map(HumanValue::human)
             .unwrap_or_else(|| "unknown".into())
+    }
+}
+impl<T: HumanValue> HumanValue for Read<T> {
+    fn human(&self) -> String {
+        match self {
+            Self::Present { value } => value.human(),
+            Self::Absent { .. } => "none".into(),
+            Self::Unreadable { reason, .. } => format!("unreadable: {reason}"),
+            Self::Unknown { what } => format!("unknown: {what}"),
+        }
     }
 }
 impl<T: HumanValue> HumanValue for [T] {

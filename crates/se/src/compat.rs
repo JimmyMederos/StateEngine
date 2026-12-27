@@ -44,7 +44,7 @@ fn command_start(args: &[OsString]) -> Option<usize> {
                 args.get(index + 1)?;
                 index += 2;
             }
-            "--json" | "--quiet" | "-q" | "--no-color" => index += 1,
+            "--json" | "--quiet" | "-q" | "--no-color" | "--read-only" => index += 1,
             "--" => return args.get(index + 1).map(|_| index + 1),
             value
                 if value.starts_with("--home=")
