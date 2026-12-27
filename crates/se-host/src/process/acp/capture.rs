@@ -265,7 +265,7 @@ impl ItemCapture {
                 "ACP captured prefix",
                 "Restore the original immutable item.",
             )?;
-            verify_prefix(&prior, self.role, self.text.as_str(), &evidence)?;
+            verify_prefix(&prior.body, self.role, self.text.as_str(), &evidence)?;
             return Ok(OpStep::Complete(None));
         }
         if saved != offset {
@@ -406,19 +406,19 @@ fn verify_tool(prior: &se_store::StoredEvent, expected: &str) -> Result<()> {
     }
 }
 fn verify_prefix(
-    prior: &se_store::StoredEvent,
+    prior: &EventBody<StoredText>,
     role: se_store::Role,
     text: &str,
     evidence: &se_store::SourceEvidence,
 ) -> Result<()> {
-    match &prior.body {
+    match prior {
         EventBody::SessionTurn {
             role: found_role,
             text: StoredText::Present(found_text),
             evidence: found,
             ..
         } if *found_role == role
-            && found_text == text
+            && *found_text == se_core::ops::continuity::recorded_for(role, text)
             && found.sha256 == evidence.sha256
             && found.offset == evidence.offset
             && found.length == evidence.length
@@ -430,5 +430,45 @@ fn verify_prefix(
             "ACP capture",
             "captured facts differ or were erased; preserve the source cursor",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use se_store::{Role, SourceEvidence};
+
+    /// Bug: a launch's first message is saved without the earlier conversation
+    /// its header quotes, and a retried capture took it for another message.
+    #[test]
+    fn a_retried_capture_knows_the_launch_message_it_saved() -> Result<()> {
+        let sent = "StateEngine seat: lead (ag_1)\nYour earlier conversation stopped at noon. Last request: \"Buy zinc\" Call stateengine_resume if your task continues it.\n\nFix it";
+        let evidence = SourceEvidence {
+            path: None,
+            incarnation: vec![1],
+            offset: 0,
+            length: 9,
+            sha256: Some([7; 32]),
+        };
+        let (turn, ..) = identity()?;
+        let saved = |role, text: &str| -> Result<EventBody<StoredText>> {
+            Ok(EventBody::SessionTurn {
+                turn,
+                agent: se_types::AgentId::from_parts(1_700_000_000_000, [1; 10])?,
+                session: se_types::SessionId::from_parts(1_700_000_000_000, [2; 10])?,
+                provider: se_store::Provider::Acp,
+                vendor_ref: "input".into(),
+                role,
+                text: StoredText::Present(text.into()),
+                evidence: evidence.clone(),
+            })
+        };
+        let user = saved(Role::User, "StateEngine seat: lead (ag_1)\n\nFix it")?;
+        verify_prefix(&user, Role::User, sent, &evidence)?;
+        assert!(verify_prefix(&user, Role::User, &sent.replace("Fix", "Mix"), &evidence).is_err());
+        // Nobody else's text is saved shorter than it is.
+        let reply = saved(Role::Assistant, sent)?;
+        verify_prefix(&reply, Role::Assistant, sent, &evidence)?;
+        Ok(())
     }
 }

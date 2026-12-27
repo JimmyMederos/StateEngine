@@ -10,7 +10,8 @@ pub use brief::brief;
 #[cfg(test)]
 pub(crate) use brief::tests::empty_resume;
 pub use conversation::{
-    EARLIER, EARLIER_END, Exchange, INSTRUCTIONS, SEAT_HEADER, UNTASKED, last_exchange, recorded,
+    EARLIER, EARLIER_END, Exchange, INSTRUCTIONS, SEAT_HEADER, UNTASKED, last_exchange,
+    recorded_for,
 };
 pub use cursor::resume_since;
 pub(crate) use cursor::validate_resume_since;

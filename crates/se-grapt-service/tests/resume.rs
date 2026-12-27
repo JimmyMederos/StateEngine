@@ -188,10 +188,11 @@ fn a_cut_or_dropped_grapt_summary_is_never_a_complete_packet() -> Check {
         let shown = packet.provider_summary.as_ref();
         let shown = shown.map_or(0, |it| it.preview.len() + it.tail.len()) as u64;
         assert_eq!(left.count, Some(summary.bytes - shown), "{budget}");
-        assert!(
-            left.command.is_empty() || left.command.contains(summary.event_id.as_str()),
-            "{left:?}"
-        );
+        // The one command that finds it: no listing of turns has it.
+        let read = format!("history --event {}", summary.event_id);
+        assert!(left.command.contains(&read), "{budget}: {left:?}");
+        let argv = left.argv.iter().rev().take(3).rev();
+        assert_eq!(argv.map(|it| &**it).collect::<Vec<_>>().join(" "), read);
         dropped |= shown == 0;
     }
     assert!(dropped, "no budget dropped it");

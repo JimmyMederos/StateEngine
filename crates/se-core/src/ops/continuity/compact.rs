@@ -15,6 +15,13 @@ pub(super) fn unread_preview(value: &mut ResumeOutput, excess: usize) -> bool {
     true
 }
 
+/// Whether another section's read can stand in for this one. A provider's
+/// summary saved as metadata is in no listing of turns; its event is all that
+/// names it.
+fn shares_recovery(omitted: &super::Omission) -> bool {
+    omitted.section != super::summary::SECTION
+}
+
 pub(super) fn recovery(value: &mut ResumeOutput) -> bool {
     let mut changed = false;
     let shared = value
@@ -22,7 +29,11 @@ pub(super) fn recovery(value: &mut ResumeOutput) -> bool {
         .iter()
         .any(|item| item.section == "recovery_commands");
     for omitted in &mut value.omissions {
-        if shared && omitted.section != "recovery_commands" && !omitted.command.is_empty() {
+        if shared
+            && shares_recovery(omitted)
+            && omitted.section != "recovery_commands"
+            && !omitted.command.is_empty()
+        {
             omitted.command.clear();
             omitted.argv.clear();
             changed = true;
@@ -67,24 +78,26 @@ pub(super) fn recovery(value: &mut ResumeOutput) -> bool {
     changed
 }
 
-/// Keep one runnable scoped command, plus tool names and record IDs for the
-/// other reads, when a small packet cannot afford repeated shell commands.
+/// Keep one runnable scoped command and the summary's own, plus tool names and
+/// record IDs for the other reads, when a small packet cannot afford repeated
+/// shell commands.
 pub(super) fn tool_hints(value: &mut ResumeOutput) -> bool {
     let mut changed = false;
-    let mut keep_one = true;
-    for omission in &mut value.omissions {
-        if !omission.command.is_empty() {
-            if keep_one {
-                keep_one = false;
-            } else {
-                omission.command.clear();
-                omission.argv.clear();
-                changed = true;
-            }
-        }
-    }
-    if keep_one {
+    let mut commands = value
+        .omissions
+        .iter_mut()
+        .filter(|omission| !omission.command.is_empty())
+        .peekable();
+    if commands.peek().is_none() {
         return false;
+    }
+    for omission in commands
+        .filter(|omission| shares_recovery(omission))
+        .skip(1)
+    {
+        omission.command.clear();
+        omission.argv.clear();
+        changed = true;
     }
     for turn in value
         .recent_turns
@@ -113,7 +126,7 @@ pub(super) fn expanded(value: &mut ResumeOutput, command: crate::ops::AgentComma
     let mut count = value
         .omissions
         .iter()
-        .filter(|item| !item.command.is_empty())
+        .filter(|item| shares_recovery(item) && !item.command.is_empty())
         .count()
         + value
             .recent_turns
@@ -126,9 +139,9 @@ pub(super) fn expanded(value: &mut ResumeOutput, command: crate::ops::AgentComma
     if count < 2 {
         return false;
     }
-    // One target-preserving expanded read recovers all per-section commands.
+    // One target-preserving expanded read recovers the per-section commands.
     // Keep each section's count, unit, reason and tool in this small result.
-    for omitted in &mut value.omissions {
+    for omitted in value.omissions.iter_mut().filter(|it| shares_recovery(it)) {
         omitted.command.clear();
         omitted.argv.clear();
     }
@@ -160,4 +173,47 @@ pub(super) fn expanded(value: &mut ResumeOutput, command: crate::ops::AgentComma
     omitted.unit = Some("commands".into());
     value.omissions.push(omitted);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug: small packets cleared the command that reads a cut summary, and
+    /// the listing of turns left in its place does not have that summary.
+    #[test]
+    fn a_small_packet_keeps_the_command_that_reads_its_cut_summary() -> se_types::Result<()> {
+        let command = |words: &str| crate::ops::AgentCommand {
+            command: words.into(),
+            argv: words.split_whitespace().map(str::to_owned).collect(),
+        };
+        let mut value = crate::ops::continuity::empty_resume()?;
+        let listing = "se history --kind session.turn";
+        let summary = "se history --event ev_1";
+        for (section, words) in [
+            ("recent_turn_content", listing),
+            (super::super::summary::SECTION, summary),
+            ("recent_turns", listing),
+        ] {
+            let tool = "stateengine_event_read";
+            let left = super::super::read::omission(section, Some(1), "cut", command(words), tool);
+            value.omissions.push(left);
+        }
+        let commands = |value: &ResumeOutput| -> Vec<String> {
+            let left = value.omissions.iter();
+            left.map(|left| left.command.clone()).collect()
+        };
+        let mut hinted = value.clone();
+        assert!(tool_hints(&mut hinted));
+        assert_eq!(commands(&hinted), [listing, summary, ""]);
+        assert!(!tool_hints(&mut hinted), "nothing left to give up");
+
+        let resume = "se resume --budget 65536";
+        assert!(expanded(&mut value, command(resume)));
+        assert_eq!(commands(&value), ["", summary, "", resume]);
+        recovery(&mut value);
+        assert_eq!(commands(&value), ["", summary, "", resume]);
+        assert_eq!(value.omissions[1].argv.len(), 4);
+        Ok(())
+    }
 }

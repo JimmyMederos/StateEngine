@@ -378,12 +378,7 @@ fn same_message(
     };
     let same = match (saved, evidence.sha256) {
         (se_store::StoredText::Present(saved), Some(known)) => {
-            // A launch's first turn is saved without what its header quoted.
-            let kept = match role {
-                se_store::Role::User => se_core::ops::continuity::recorded(text),
-                se_store::Role::Assistant | se_store::Role::System | se_store::Role::Tool => None,
-            };
-            saved == kept.as_deref().unwrap_or(text) && known == digest
+            *saved == se_core::ops::continuity::recorded_for(role, text) && known == digest
         }
         (se_store::StoredText::Erased { .. }, known) => known.is_none_or(|known| known == digest),
         (se_store::StoredText::Present(_), None) => false,

@@ -1,5 +1,6 @@
 //! Text records from the pinned Claude JSONL source. The stable record uuid is
 //! the item identity; requestId can span several records and is not a turn key.
+use se_core::ops::continuity::recorded_for;
 use se_types::{Body, ProviderSessionId, Result, SeError};
 use serde_json::Value;
 pub struct TextRecord {
@@ -77,12 +78,15 @@ fn typed_mid_turn(
     };
     let says = |key: &str, value: &str| held.get(key).and_then(Value::as_str) == Some(value);
     let person = held.pointer("/origin/kind").and_then(Value::as_str) == Some("human");
-    if !says("type", "queued_command")
-        || !says("commandMode", "prompt")
-        || !person
-        || object.get("sessionId").and_then(Value::as_str) != Some(conversation.as_str())
-        || object.get("isSidechain").and_then(Value::as_bool) == Some(true)
-    {
+    if !says("type", "queued_command") || !says("commandMode", "prompt") || !person {
+        return Ok(None);
+    }
+    if object.get("sessionId").and_then(Value::as_str) != Some(conversation.as_str()) {
+        return Err(invalid(
+            "the actual bound conversation on a prompt a person queued",
+        ));
+    }
+    if object.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return Ok(None);
     }
     let vendor_turn = vendor_uuid(object)?;
@@ -163,7 +167,7 @@ fn decode_metadata_record(
             reason: None,
             delivery: se_core::ops::queued_input::Delivery::Unresolved,
             outcome_position: None,
-            text: Some(text.into()),
+            text: Some(recorded_for(se_store::Role::User, text).into_owned()),
         });
     }
     Ok(Some(TextRecord {
@@ -365,6 +369,13 @@ mod tests {
         // Passing over what a person typed would lose it without a word.
         let mut unnamed = record(text(), "prompt", person(), false);
         unnamed["uuid"] = Value::Null;
+        let mut unbound = record(text(), "prompt", person(), false);
+        unbound
+            .as_object_mut()
+            .and_then(|record| record.remove("sessionId"))
+            .ok_or("no session to leave out")?;
+        let mut foreign = record(text(), "prompt", person(), false);
+        foreign["sessionId"] = json!("another-session");
         for lost in [
             record(json!([{"type":"new-shape"}]), "prompt", person(), false),
             record(json!([{"type":"text","text":7}]), "prompt", person(), false),
@@ -376,6 +387,8 @@ mod tests {
                 false,
             ),
             unnamed,
+            unbound,
+            foreign,
         ] {
             assert!(read(lost).is_err());
         }

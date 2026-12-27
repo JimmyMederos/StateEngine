@@ -501,10 +501,9 @@ mod tests {
         assert!(said.as_str().ends_with(&format!("\n{line}\n\nNext task")));
         assert!(said.as_str().starts_with(SEAT_HEADER));
         assert!(!said.as_str().contains(NOTHING_WAITS));
-        // The turn this becomes is saved without the quote.
-        let saved = se_core::ops::continuity::recorded(said.as_str());
-        let without = said.as_str().replace(&format!("\n{line}"), "");
-        assert_eq!(saved, Some(without));
+        // By these the turn this becomes is saved without the quote.
+        use se_core::ops::continuity::{EARLIER, EARLIER_END};
+        assert!(line.starts_with(EARLIER) && line.ends_with(EARLIER_END));
         last.earlier = Err(StartupReadFault::Unreadable);
         assert!(
             last.render()

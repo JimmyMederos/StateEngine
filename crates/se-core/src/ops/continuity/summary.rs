@@ -13,6 +13,8 @@ use se_store::{
 };
 use se_types::{AgentId, Result, SeError, SessionId};
 
+/// What an omission of it is called.
+pub const SECTION: &str = "provider_summary";
 /// How Claude opens it.
 pub(super) const OPENING: &str = "This session is being continued from a previous conversation";
 /// Claude's and Grapt's heading over the tasks they left open. The next step
@@ -79,7 +81,7 @@ pub(crate) fn note_cut(result: &mut ResumeOutput, summary: &RecentTurn, shown: u
         return;
     }
     result.complete = false;
-    let known = |left: &&mut super::Omission| left.section == "provider_summary";
+    let known = |left: &&mut super::Omission| left.section == SECTION;
     if let Some(left) = result.omissions.iter_mut().find(known) {
         left.count = Some(cut);
         return;
@@ -90,7 +92,7 @@ pub(crate) fn note_cut(result: &mut ResumeOutput, summary: &RecentTurn, shown: u
     };
     let reason = "packet byte budget";
     let tool = "stateengine_event_read";
-    let mut left = read::omission("provider_summary", Some(cut), reason, command, tool);
+    let mut left = read::omission(SECTION, Some(cut), reason, command, tool);
     left.unit = Some("UTF-8 bytes".into());
     result.omissions.push(left);
 }

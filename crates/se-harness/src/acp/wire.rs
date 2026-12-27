@@ -1,7 +1,9 @@
 //! Bounded newline framing and unambiguous JSON-RPC envelopes.
 use super::failure;
+use se_core::ops::continuity::{EARLIER, EARLIER_END, recorded_for};
 use se_types::Result;
 use serde_json::Value;
+use std::borrow::Cow;
 
 pub(super) use crate::stdio_transport::rpc::MAX_FRAME;
 /// The largest frame accepted from an agent. One edit of a large file can
@@ -548,8 +550,8 @@ impl EchoState {
             Self::None => return None,
             Self::Matching(n) if *n == input.len() => return None,
             Self::Matching(n) => {
-                let normalized =
-                    super::session::replay::normalize_newlines(input.get(..*n).unwrap_or_default());
+                let echoed = unquoted(input, input.get(..*n).unwrap_or_default());
+                let normalized = super::session::replay::normalize_newlines(&echoed);
                 format!(
                     "Agent echoed a partial prompt ({n} of {} bytes); original input preserved: {}",
                     input.len(),
@@ -557,7 +559,8 @@ impl EchoState {
                 )
             }
             Self::Diverged { preview, total, .. } => format!(
-                "Agent echoed a modified prompt ({total} bytes); original input preserved: {preview}"
+                "Agent echoed a modified prompt ({total} bytes); original input preserved: {}",
+                unquoted(input, preview)
             ),
         };
         Some(super::turn::TurnNote {
@@ -568,10 +571,27 @@ impl EchoState {
     pub(super) fn snapshot(&self, input: &str) -> String {
         match self {
             Self::None => String::new(),
-            Self::Matching(n) => input.get(..*n).unwrap_or_default().to_owned(),
-            Self::Diverged { preview, .. } => preview.clone(),
+            Self::Matching(n) => unquoted(input, input.get(..*n).unwrap_or_default()).into_owned(),
+            Self::Diverged { preview, .. } => unquoted(input, preview).into_owned(),
         }
     }
+}
+
+/// An echo of a launch's `input` without the earlier conversation its header
+/// quotes, as the input itself is saved. An echo can stop inside the quote, and
+/// a preview of one has its line breaks written out.
+fn unquoted<'a>(input: &str, echo: &'a str) -> Cow<'a, str> {
+    let Cow::Owned(_) = recorded_for(se_store::Role::User, input) else {
+        return Cow::Borrowed(echo);
+    };
+    let Some((before, quote)) = echo.split_once(EARLIER) else {
+        return Cow::Borrowed(echo);
+    };
+    let after = quote
+        .rsplit_once(EARLIER_END)
+        .map_or("", |(_, after)| after);
+    let line_break = |text: &'a str| text.strip_suffix("\n").or(text.strip_suffix("\\n"));
+    Cow::Owned(format!("{}{after}", line_break(before).unwrap_or(before)))
 }
 
 #[cfg(test)]
@@ -600,6 +620,56 @@ mod tests {
         assert!(frames.0.capacity() <= crate::stdio_transport::rpc::MAX_RETAINED_BUFFER);
         let refused = feed_line(&mut frames, MAX_INBOUND_FRAME + 1);
         assert!(matches!(refused.as_slice(), [Err(_), ..]));
+    }
+
+    /// Bug: an agent's echo of a launch message, and its replay on resume,
+    /// hold the quote of an earlier conversation that the saved turn leaves out.
+    #[test]
+    fn an_echoed_launch_is_kept_and_known_again_without_its_quote() {
+        use super::super::{
+            session::replay::{normalize_expected, same_history},
+            turn::CapturedMessage,
+        };
+        let head = "StateEngine seat: lead (ag_1)\nUnread mail: 0";
+        let quote = format!("{EARLIER}noon. Last request: \"Buy zinc\"{EARLIER_END}");
+        let input = format!("{head}\n{quote}\n\nFix it");
+        let echoed = |echo: &str| {
+            let mut state = EchoState::default();
+            for part in echo.split_inclusive(' ') {
+                state.observe(&input, part);
+            }
+            let note = state.divergence_note(&input).map(|note| note.text);
+            (state.snapshot(&input), note.unwrap_or_default())
+        };
+        let saved = format!("{head}\n\nFix it");
+        assert_eq!(echoed(&input), (saved.clone(), String::new()));
+        let inside = input.find("zinc").unwrap_or_default();
+        let (partial, note) = echoed(&input[..inside]);
+        assert_eq!(partial, head);
+        assert!(!note.contains(EARLIER) && note.contains("Unread mail: 0"));
+        let (changed, note) = echoed(&format!("{input} [expanded]"));
+        let line = format!("{} [expanded]", saved.replace('\n', "\\n"));
+        assert_eq!(changed, line);
+        assert!(note.ends_with(&format!("preserved: {line}")), "{note}");
+
+        let msg = |role: &str, text: &str| CapturedMessage {
+            role: role.into(),
+            text: text.into(),
+        };
+        let expected = normalize_expected(vec![
+            msg("user", &saved),
+            msg("echo_alternate", &line),
+            msg("assistant", "ok"),
+        ]);
+        for told in [&input, &format!("{input} [expanded]")] {
+            let replay = [msg("user", told), msg("assistant", "ok")];
+            assert!(same_history(&expected, &replay), "{told}");
+        }
+        let other = [
+            msg("user", &input.replace("Fix", "Mix")),
+            msg("assistant", "ok"),
+        ];
+        assert!(!same_history(&expected, &other));
     }
 
     #[test]

@@ -23,6 +23,10 @@ use std::{
     time::Duration,
 };
 
+/// A launch message as it is sent. What is saved of it leaves out the earlier
+/// conversation that its header quotes.
+const LAUNCH: &str = "StateEngine seat: lead (ag_1)\nYour earlier conversation stopped at noon. Last request: \"Buy zinc\" Call stateengine_resume if your task continues it.\n\nFix it";
+
 #[tokio::test]
 async fn pi_rpc_unacked_prompt_crash_preserves_queued_reply() -> Check {
     let (_g, cwd, sessions) = temp_workspace("unacked-crash")?;
@@ -37,7 +41,7 @@ async fn pi_rpc_unacked_prompt_crash_preserves_queued_reply() -> Check {
     .await?;
     let offer = tokio::spawn({
         let s = session.clone();
-        async move { s.prompt("k-unacked".into(), "hello".into(), cx()?).await }
+        async move { s.prompt("k-unacked".into(), LAUNCH.into(), cx()?).await }
     });
     let req = io.write(2).await?;
     assert_eq!(req["type"], "prompt");
@@ -51,6 +55,7 @@ async fn pi_rpc_unacked_prompt_crash_preserves_queued_reply() -> Check {
         .interrupted_prefix()?
         .ok_or("missing interrupted_prefix")?;
     assert_eq!(key, "k-unacked");
+    assert_eq!(prefix["input"], "StateEngine seat: lead (ag_1)\n\nFix it");
     assert_eq!(prefix["messages"][0]["text"], "reply before unacked crash");
     session.close(cx()?).await?;
     Ok(())

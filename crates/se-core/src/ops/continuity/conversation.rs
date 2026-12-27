@@ -2,9 +2,9 @@
 //! said, and what its person last asked for. A session's newest turns are
 //! often notices its own program wrote.
 use super::read;
-use se_store::{EventBody, Role, Snapshot, StoredEvent, StoredText};
+use se_store::{EventBody, Provider, Role, Snapshot, StoredEvent, StoredText};
 use se_types::{Omission, OmissionReason, Page, Result, StopReason, Window};
-use std::num::NonZeroU64;
+use std::{borrow::Cow, num::NonZeroU64};
 
 /// Turns read to find them. The last request may be a day of work back.
 const READ: u16 = 200;
@@ -143,12 +143,8 @@ pub fn last_exchange<R: Snapshot>(
     let Some(last) = page.items().last() else {
         return Ok(None);
     };
-    let side = |wanted: Role| {
-        // An agent's reply may quote a notice; only a user turn can be one.
-        let notice = |role: Role, text: &str| role == Role::User && automated(text);
-        let of = |turn| said(turn).filter(|(role, text)| *role == wanted && !notice(*role, text));
-        let (role, text) = page.items().iter().rev().find_map(of)?;
-        let text = words(role, text).trim();
+    let side = |wanted| {
+        let text = last_words(page.items(), wanted)?;
         Some(se_types::terminal::preview_line(text, maximum, "…"))
     };
     let (asked, answered) = (side(Role::User), side(Role::Assistant));
@@ -162,12 +158,22 @@ pub fn last_exchange<R: Snapshot>(
     }))
 }
 
+/// What `wanted` said last. An agent's reply may open like a notice; only a
+/// user turn can be one.
+fn last_words(turns: &[StoredEvent], wanted: Role) -> Option<&str> {
+    let notice = |it: &Said<'_>| it.role == Role::User && automated(it.text);
+    let mut newest = turns.iter().rev().filter_map(said);
+    let last = newest.find(|it| it.role == wanted && !notice(it))?;
+    Some(words(last.harness, last.role, last.text).trim())
+}
+
 fn chosen(turns: &[StoredEvent], limit: usize) -> Vec<usize> {
     let newest = || (0..turns.len()).rev();
-    let user = |at: &usize| said(&turns[*at]).filter(|(role, _)| *role == Role::User);
-    let notice = |at: &usize| user(at).is_some_and(|(_, text)| automated(text));
-    let person = |at: &usize| user(at).is_some_and(|(_, text)| !automated(text));
-    let silent = |at: &usize| said(&turns[*at]).is_some_and(|(role, text)| silent(role, text));
+    let user = |at: &usize| said(&turns[*at]).filter(|it| it.role == Role::User);
+    let notice = |at: &usize| user(at).is_some_and(|it| automated(it.text));
+    let person = |at: &usize| user(at).is_some_and(|it| !automated(it.text));
+    let silent =
+        |at: &usize| said(&turns[*at]).is_some_and(|it| silent(it.harness, it.role, it.text));
     let mut kept: Vec<usize> = newest()
         .filter(|at| !notice(at) && !silent(at))
         .take(limit)
@@ -187,14 +193,25 @@ fn chosen(turns: &[StoredEvent], limit: usize) -> Vec<usize> {
     kept
 }
 
+struct Said<'a> {
+    harness: &'static str,
+    role: Role,
+    text: &'a str,
+}
+
 /// What a turn holds; `None` when its text was erased or the event is not a turn.
-fn said(turn: &StoredEvent) -> Option<(Role, &str)> {
+fn said(turn: &StoredEvent) -> Option<Said<'_>> {
     match &turn.body {
         EventBody::SessionTurn {
+            provider,
             role,
             text: StoredText::Present(text),
             ..
-        } => Some((*role, text.as_str())),
+        } => Some(Said {
+            harness: provider.id(),
+            role: *role,
+            text,
+        }),
         EventBody::SessionTurn {
             text: StoredText::Erased { .. },
             ..
@@ -281,17 +298,19 @@ pub(super) fn person(role: &str, text: &str) -> bool {
 }
 
 /// What was said in a turn, without what StateEngine or a tool put beside it.
-pub(super) fn words(role: Role, text: &str) -> &str {
+pub(super) fn words<'a>(harness: &str, role: Role, text: &'a str) -> &'a str {
     match role {
         Role::User => spoken(text),
-        Role::Assistant => answer(text),
-        Role::System | Role::Tool => text,
+        // Only Grapt saves its tool records in the turn; from any other
+        // agent the same JSON is part of what it said.
+        Role::Assistant if harness == Provider::Grapt.id() => answer(text),
+        Role::Assistant | Role::System | Role::Tool => text,
     }
 }
 
 /// Whether an agent's turn only used tools.
-pub(super) fn silent(role: Role, text: &str) -> bool {
-    role == Role::Assistant && !text.is_empty() && answer(text).trim().is_empty()
+pub(super) fn silent(harness: &str, role: Role, text: &str) -> bool {
+    role == Role::Assistant && !text.is_empty() && words(harness, role, text).trim().is_empty()
 }
 
 /// A Grapt turn that used tools is saved with one line of JSON after its
@@ -340,10 +359,18 @@ fn spoken(text: &str) -> &str {
         .unwrap_or(said)
 }
 
-/// A user turn as it is saved, when that is not all of it: without the line in
-/// which a launch header quotes an earlier conversation. Saved here, the quote
-/// would outlast `se forget` of the turn it came from.
-pub fn recorded(text: &str) -> Option<String> {
+/// A turn as it is saved: a user turn goes without the line in which a launch
+/// header quotes an earlier conversation. Saved here, the quote would outlast
+/// `se forget` of the turn it came from. The provider keeps the whole text, so
+/// what it reports later is compared with a saved turn through this too.
+pub fn recorded_for(role: Role, text: &str) -> Cow<'_, str> {
+    match role {
+        Role::User => recorded(text).map_or(Cow::Borrowed(text), Cow::Owned),
+        Role::Assistant | Role::System | Role::Tool => Cow::Borrowed(text),
+    }
+}
+
+fn recorded(text: &str) -> Option<String> {
     let (before, header, task) = launch(text)?;
     let quote = |line: &&str| line.starts_with(EARLIER) && line.ends_with(EARLIER_END);
     let kept: Vec<_> = header.split('\n').filter(|line| !quote(line)).collect();
@@ -481,12 +508,12 @@ mod tests {
             format!("{heading}\n[1]\nRead"),
         ] {
             assert!(person("user", &asked), "{asked}");
-            assert_eq!(words(Role::User, &asked), asked);
+            assert_eq!(words("claude", Role::User, &asked), asked);
         }
         // Resume and a new launch show the request, not the notice before it.
         for notice in [notice, ids] {
             let added = format!("{notice}\n\nAlso fix the parser");
-            assert_eq!(words(Role::User, &added), "Also fix the parser");
+            assert_eq!(words("claude", Role::User, &added), "Also fix the parser");
             let twice = format!("{notice}\n<system-reminder>idle</system-reminder>");
             assert!(!person("user", &twice));
         }
@@ -508,20 +535,48 @@ mod tests {
         }
     }
 
+    /// Notices reach an agent as user turns. A reply that opens like one is
+    /// still the agent's reply.
+    #[test]
+    fn only_a_user_turn_is_passed_over_as_a_notice() -> Result<()> {
+        let id = format!("notice-{}", "0a".repeat(16));
+        let mail = crate::mail_notice::render(&id, "[]", Some(0));
+        for notice in [&*mail, "[SYSTEM NOTIFICATION] idle", "Tool loaded."] {
+            let turns = [
+                turn_event(1, Role::User, "Fix the parser")?,
+                turn_event(2, Role::Assistant, notice)?,
+                turn_event(3, Role::User, notice)?,
+            ];
+            assert_eq!(last_words(&turns, Role::Assistant), Some(notice.trim()));
+            assert_eq!(last_words(&turns, Role::User), Some("Fix the parser"));
+            assert_eq!(chosen(&turns, 2), [1, 0]);
+        }
+        Ok(())
+    }
+
     #[test]
     fn tool_records_are_not_what_a_grapt_agent_said() -> Result<()> {
+        let grapt = Provider::Grapt.id();
         let tool = r#"{"id":"t-1","name":"shell","state":{"status":"completed"},"type":"tool"}"#;
         let (user, agent) = (Role::User, Role::Assistant);
         let used = format!(
             "Done.\nTests pass.\n[{{\"text\":\"Done.\\nTests pass.\",\"type\":\"text\"}},{tool}]"
         );
-        assert_eq!(words(agent, &used), "Done.\nTests pass.");
+        assert_eq!(words(grapt, agent, &used), "Done.\nTests pass.");
         let only = format!("\n[{{\"text\":\"hm\",\"type\":\"reasoning\"}},{tool}]");
-        assert!(silent(agent, &only) && !silent(agent, &used) && !silent(agent, ""));
+        let quiet = |text| silent(grapt, agent, text);
+        assert!(quiet(&only) && !quiet(&used) && !quiet(""));
         // JSON that a person or an agent wrote is part of what they said.
         let shown = format!("The call was:\n[{tool}]");
-        assert_eq!(words(agent, &shown), shown);
-        assert_eq!(words(user, &used), used);
+        assert_eq!(words(grapt, agent, &shown), shown);
+        assert_eq!(words(grapt, user, &used), used);
+        // No other agent's turn is taken apart, whatever it looks like.
+        for other in [Provider::Claude, Provider::Codex, Provider::Acp] {
+            for text in [&used, &only] {
+                assert_eq!(words(other.id(), agent, text), text);
+                assert!(!silent(other.id(), agent, text));
+            }
+        }
         let turns = [
             (user, "Go on"),
             (agent, &*used),
@@ -531,7 +586,14 @@ mod tests {
         let turns = (1..)
             .zip(turns)
             .map(|(n, (role, text))| turn_event(n, role, text));
-        assert_eq!(chosen(&turns.collect::<Result<Vec<_>>>()?, 2), [1, 0]);
+        let mut turns = turns.collect::<Result<Vec<_>>>()?;
+        assert_eq!(chosen(&turns, 2), [3, 0], "another agent's");
+        for turn in &mut turns {
+            if let EventBody::SessionTurn { provider, .. } = &mut turn.body {
+                *provider = Provider::Grapt;
+            }
+        }
+        assert_eq!(chosen(&turns, 2), [1, 0]);
         Ok(())
     }
 

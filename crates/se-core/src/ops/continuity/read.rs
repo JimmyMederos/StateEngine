@@ -388,6 +388,7 @@ fn recent_turns(
     for event in turns.into_items() {
         let EventBody::SessionTurn {
             agent: target,
+            provider,
             text,
             role,
             ..
@@ -420,7 +421,7 @@ fn recent_turns(
             "--event".into(),
             event.header.event.to_string(),
         ])?;
-        let said = super::conversation::words(role, &text);
+        let said = super::conversation::words(provider.id(), role, &text);
         let said = (!said.is_empty() && said.len() < text.len()).then(|| said.to_owned());
         let mut turn = RecentTurn::whole(event.header, role, text, command)?;
         if let Some(said) = said {

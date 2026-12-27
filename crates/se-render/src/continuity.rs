@@ -1,5 +1,5 @@
 use super::read::named::Names;
-use se_core::ops::continuity::{HandoffOutput, ResumeOutput};
+use se_core::ops::continuity::{HandoffOutput, Omission, ResumeOutput};
 use se_types::{Read, code::EditedFile};
 use std::io::{self, Write};
 pub fn handoff(value: &HandoffOutput, out: &mut impl Write) -> io::Result<()> {
@@ -366,12 +366,16 @@ fn followup_sections(value: &ResumeOutput, names: &Names, out: &mut impl Write) 
             required.kind, required.id, required.why
         )?;
     }
+    // A provider's summary saved as metadata is in no listing of turns, and
+    // the command that reads it reads nothing else.
+    let alone = |omitted: &Omission| omitted.section == "provider_summary";
     for omitted in &value.omissions {
         let raw_command = if omitted.command.is_empty() {
-            value
-                .omissions
-                .iter()
-                .find(|other| other.tool == omitted.tool && !other.command.is_empty())
+            let mut others = value.omissions.iter().filter(|other| !alone(other));
+            others
+                .find(|other| {
+                    !alone(omitted) && other.tool == omitted.tool && !other.command.is_empty()
+                })
                 .or_else(|| {
                     value
                         .omissions
@@ -533,6 +537,37 @@ mod tests {
                 .any(|line| line.trim_start().starts_with("FORGED")),
             "newline injection forged a line:\n{rendered}"
         );
+        Ok(())
+    }
+
+    /// Bug: a cut summary without its command was given one that lists turns,
+    /// where a summary saved as metadata never is.
+    #[test]
+    fn a_cut_summary_and_other_omissions_never_borrow_each_others_command() -> io::Result<()> {
+        let left = |section: &str, command: &str| Omission {
+            section: section.into(),
+            count: Some(1),
+            unit: None,
+            reason: "byte budget".into(),
+            tool: "stateengine_event_read".into(),
+            command: command.into(),
+            argv: Vec::new(),
+        };
+        let listing = "se history --kind session.turn";
+        let shown = |omissions| -> io::Result<String> {
+            let mut value = sample_resume(None)?;
+            value.omissions = omissions;
+            let mut out = Vec::new();
+            resume_at(&value, None, &mut out)?;
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        };
+        let turns = left("recent_turns", listing);
+        let text = shown(vec![turns.clone(), left("provider_summary", "")])?;
+        assert_eq!(text.matches(listing).count(), 1, "{text}");
+        let own = left("provider_summary", "se history --event ev_1");
+        let text = shown(vec![own, left("recent_turns", ""), turns])?;
+        assert_eq!(text.matches("--event ev_1").count(), 1, "{text}");
+        assert_eq!(text.matches(listing).count(), 2, "{text}");
         Ok(())
     }
 

@@ -400,14 +400,24 @@ fn committed_turns<R: Snapshot>(
     let mut events: Vec<_> = page.into_items().into_iter().rev().collect();
     super::conversation::as_said(&mut events);
     for event in events {
-        let (target, text, role) = match event.body {
+        let (target, text, role, harness) = match event.body {
             EventBody::SessionTurn {
-                agent, text, role, ..
-            } => (agent, TurnText::stored(text), role),
+                agent,
+                text,
+                role,
+                provider,
+                ..
+            } => (
+                agent,
+                TurnText::stored(text),
+                role,
+                provider.id().to_owned(),
+            ),
             EventBody::SessionTurnPublished { turn, body } => (
                 turn.agent,
                 body.map_or(TurnText::NoProse, TurnText::published),
                 turn.role,
+                turn.harness,
             ),
             _ => {
                 return Err(scope::unreadable(
@@ -433,8 +443,8 @@ fn committed_turns<R: Snapshot>(
         let text = match role {
             Role::User if told && text.trim_start().starts_with(summary::OPENING) => continue,
             Role::User => abbreviate_notice(&text).unwrap_or(text),
-            _ if super::conversation::silent(role, &text) => continue,
-            _ => super::conversation::words(role, &text).to_owned(),
+            _ if super::conversation::silent(&harness, role, &text) => continue,
+            _ => super::conversation::words(&harness, role, &text).to_owned(),
         };
         let command = identity.command([
             "history".into(),

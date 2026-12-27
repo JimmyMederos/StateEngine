@@ -386,7 +386,7 @@ async fn an_incomplete_stdout_eof_still_lets_the_owner_close_complete() -> Check
     let _ = f.finish(first, "end_turn").await?;
     let _in_flight = f
         .session
-        .prompt("key-2".into(), "in-flight prompt".into(), cx()?)
+        .prompt("key-2".into(), "StateEngine seat: lead (ag_1)\nYour earlier conversation stopped at noon. Last request: \"Buy zinc\" Call stateengine_resume if your task continues it.\n\nFix it".into(), cx()?)
         .await?;
     f.io.output
         .send(StreamRead::Failed {
@@ -407,6 +407,11 @@ async fn an_incomplete_stdout_eof_still_lets_the_owner_close_complete() -> Check
     assert!(
         !prefix["failure"].is_null(),
         "interrupted prefix must embed the recorded incomplete-EOF failure"
+    );
+    // The earlier conversation a launch quotes is not saved again here.
+    assert_eq!(
+        prefix["offered_input"],
+        "StateEngine seat: lead (ag_1)\n\nFix it"
     );
     f.session.close(cx()?).await?;
     let failure = f
