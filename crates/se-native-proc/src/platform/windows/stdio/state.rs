@@ -82,17 +82,17 @@ pub(super) enum Gates {
     Write,
     All,
 }
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent stdio binding, notice, release, and abandonment flags"
-)]
+pub(super) enum Attachment {
+    Ready,
+    Rebinding(Arc<binding::Binding>),
+    Fenced(Arc<binding::Binding>),
+}
 pub(super) struct State {
     pub identity: StdioIdentity,
     pub limits: StdioLimits,
     pub binding: Arc<binding::Binding>,
-    pub old_binding: Option<Arc<binding::Binding>>,
+    pub attachment: Attachment,
     pub binding_serial: u64,
-    pub bound: bool,
     pub init: InitPhase,
     pub handles: [Option<Handle>; 3],
     pub operations: BTreeMap<u64, Operation>,
@@ -111,9 +111,8 @@ impl State {
             identity: config.identity.clone(),
             limits: config.limits,
             binding: binding::Binding::new(config),
-            old_binding: None,
+            attachment: Attachment::Ready,
             binding_serial: 1,
-            bound: true,
             init: InitPhase::Uninitialized,
             handles: [None, None, None],
             operations: BTreeMap::new(),
@@ -128,16 +127,12 @@ impl State {
         }
     }
     pub fn binding_state(&self) -> StdioBinding {
-        if self
-            .old_binding
-            .as_ref()
-            .is_some_and(|binding| binding.draining())
-        {
-            StdioBinding::Draining
-        } else if self.bound {
-            StdioBinding::Ready
-        } else {
-            StdioBinding::Unbound
+        match &self.attachment {
+            Attachment::Rebinding(old) | Attachment::Fenced(old) if old.draining() => {
+                StdioBinding::Draining
+            }
+            Attachment::Fenced(_) => StdioBinding::Unbound,
+            Attachment::Ready | Attachment::Rebinding(_) => StdioBinding::Ready,
         }
     }
     pub fn is_closed_for_init(&self) -> bool {

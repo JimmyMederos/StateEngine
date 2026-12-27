@@ -13,7 +13,7 @@ impl HostedRuntime {
         &mut self,
         reader: std::sync::Arc<dyn crate::atlas_runtime::read_port::AtlasReadPort>,
     ) -> Result<()> {
-        if self.phase != crate::HostPhase::Prepared {
+        if self.phase() != crate::HostPhase::Prepared {
             return Err(SeError::invalid(
                 "Atlas read port",
                 "installation before host readiness",
@@ -23,7 +23,7 @@ impl HostedRuntime {
     }
     /// Install the coordinator's exact registry before either listener serves.
     pub fn install_prepared_request_proofs(&mut self, proofs: PreparedRequestProofs) -> Result<()> {
-        if self.phase != crate::HostPhase::Prepared {
+        if self.phase() != crate::HostPhase::Prepared {
             return Err(SeError::invalid(
                 "launch proof handoff",
                 "installation before readiness",

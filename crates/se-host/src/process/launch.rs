@@ -181,7 +181,6 @@ impl LaunchCoordinator {
                 .map_err(|e| error("launch clock", e))?
                 .as_nanos(),
         };
-        work.launch.reservation = Some(reservation.clone());
         let stored = native_record::identity(
             plan,
             CheckpointKind::Reservation(reservation.clone()),
@@ -222,11 +221,11 @@ impl LaunchCoordinator {
                 failure.body.detail(),
                 Detail::CommitOutcomeUnknown(_) | Detail::CommittedResponseUnavailable(_)
             ) {
-                work.launch.commit = owned::Commit::Uncertain;
+                work.launch.startup()?.commit = owned::Commit::Uncertain(reservation);
             }
             return Err(failure);
         }
-        work.launch.commit = owned::Commit::Committed;
+        work.launch.startup()?.commit = owned::Commit::Committed(reservation.clone());
         Ok(reservation)
     }
 
@@ -283,7 +282,7 @@ impl LaunchCoordinator {
                 super::launch_util::prepare_native(&native, reservation, spec, folder)
             })
             .await?;
-        work.launch.chief_folder = folder;
+        work.launch.startup()?.chief_folder = folder;
         let owner = Arc::new(prepared.process);
         work.process = Some(owner.clone());
         let stored = native_record::identity(
@@ -391,7 +390,7 @@ impl LaunchCoordinator {
         // Retain cleanup custody before a native creation or readiness failure
         // can drop the transport that the harness has not accepted yet.
         if provider_pipes {
-            work.pending_transport = Some(io.host.clone());
+            work.launch.startup()?.pending_transport = Some(io.host.clone());
         }
         let (ticket, transport, argv) = super::pty_launch::start_and_begin(
             self,
@@ -420,14 +419,10 @@ impl LaunchCoordinator {
         qualified_command: Option<super::launch_util::QualifiedCommand>,
         deadline: &Deadline,
     ) -> Result<LaunchResult> {
-        work.launch.startup_timing = (work.meta.provider == se_store::Provider::Codex)
+        let start = work.launch.startup()?;
+        start.startup_timing = (work.meta.provider == se_store::Provider::Codex)
             .then(|| crate::startup_timing::Timing::new(&work.meta.conversation));
-        let plan = work.launch.plan.clone().ok_or_else(|| {
-            unreadable(
-                "launch execution",
-                "a recovered lifecycle cannot create another provider",
-            )
-        })?;
+        let plan = start.request.plan.clone();
         let harness = self.harness_for(plan.profile.provider)?;
         unstarted(&plan)?;
         self.check_resume_source(&plan, &work.admission, deadline)
@@ -570,9 +565,12 @@ impl LaunchCoordinator {
             ticket = returned;
             match progress? {
                 LaunchProgress::Started(success) => {
-                    work.launch.exec_observed =
-                        matches!(success.exec_observed, se_proc::ProcessObservation::Live(_));
-                    work.record = Some(success.record.clone());
+                    work.execution =
+                        if matches!(success.exec_observed, se_proc::ProcessObservation::Live(_)) {
+                            owned::Execution::Observed(success.record.clone())
+                        } else {
+                            owned::Execution::Recorded(success.record.clone())
+                        };
                     break success.record;
                 }
                 LaunchProgress::Failed(failure) => {
@@ -594,7 +592,7 @@ impl LaunchCoordinator {
                         deadline,
                     )
                     .await?;
-                    let check = super::launch_util::cwd_check(work, &root);
+                    let check = super::launch_util::cwd_check(work.launch.startup()?, &root);
                     let native = self.native.clone();
                     ticket = self
                         .on_pool(deadline, move || {

@@ -65,14 +65,9 @@ pub enum AncestryBound {
 /// terminal flags. Environment values (including session credentials) are not
 /// retained or exposed.
 #[derive(Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent observed console/session/marker facts, not a state machine"
-)]
 pub struct OwnerObservation {
     owner: NativeOwner,
-    stdin_console: bool,
-    stdout_console: bool,
+    console: (bool, bool),
     session_present: bool,
     provider_marker_present: bool,
     agent_trees: Vec<AgentTreeMatch>,
@@ -83,10 +78,10 @@ impl OwnerObservation {
         &self.owner
     }
     pub fn stdin_console(&self) -> bool {
-        self.stdin_console
+        self.console.0
     }
     pub fn stdout_console(&self) -> bool {
-        self.stdout_console
+        self.console.1
     }
     pub fn session_present(&self) -> bool {
         self.session_present
@@ -207,13 +202,12 @@ pub fn observe_owner(
 pub fn observe_owner_self(records: &[ProcessRecord]) -> Result<OwnerObservation> {
     let observed = observe_owner(OwnerTarget::Current, records)?;
     #[cfg(unix)]
-    let (stdin_console, stdout_console) = unix::console()?;
+    let console = unix::console()?;
     #[cfg(windows)]
-    let (stdin_console, stdout_console) = windows::console_presence()?;
+    let console = windows::console_presence()?;
     Ok(OwnerObservation {
         owner: observed.owner,
-        stdin_console,
-        stdout_console,
+        console,
         session_present: std::env::var_os("SE_SESSION").is_some(),
         provider_marker_present: ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_CI"]
             .iter()

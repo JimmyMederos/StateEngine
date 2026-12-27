@@ -49,29 +49,50 @@ pub(super) enum OneShotExit {
 }
 
 /// Whether this launch's durable reservation is proved committed.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Commit {
     /// A fresh launch before its reservation commits.
-    #[default]
     Pending,
     /// The reservation commit returned no outcome; cleanup must verify it.
-    Uncertain,
-    Committed,
-}
-/// This lifecycle's launch: plan, timing, takeover, reservation, commit, proof.
-#[derive(Default)]
-pub(super) struct Launch {
-    pub commit: Commit,
-    pub exec_observed: bool,
-    /// Provider control restoration this recovered lifecycle still owes.
-    pub recover_provider: bool,
+    Uncertain(se_proc::LaunchReservation),
     /// The durable launch reservation this launch planned.
-    pub reservation: Option<se_proc::LaunchReservation>,
-    pub plan: Option<Arc<LaunchPlan>>,
-    pub startup_timing: Option<crate::startup_timing::Timing>,
+    Committed(se_proc::LaunchReservation),
+}
+
+/// This lifecycle's launch: plan, timing, takeover, reservation, commit, proof.
+pub(super) enum Launch {
+    Fresh(Box<Startup>),
+    /// Provider control restoration this recovered lifecycle still owes.
+    RecoverProvider,
+    Recovered,
+}
+pub(super) struct PendingLaunch {
+    pub plan: Arc<LaunchPlan>,
     pub takeover: Option<se_core::ops::agent_launch::TakeoverReport>,
+}
+pub(super) struct Startup {
+    pub request: Arc<PendingLaunch>,
+    pub commit: Commit,
+    pub startup_timing: Option<crate::startup_timing::Timing>,
     /// The Chief of Staff's coordination folder as checked for this launch.
     pub chief_folder: Option<crate::chief::workdir::PreparedDir>,
+    /// Streams opened before a harness binding exists, retained for rollback.
+    pub pending_transport: Option<crate::ProviderTransport>,
+}
+impl Launch {
+    pub fn startup(&mut self) -> se_types::Result<&mut Startup> {
+        match self {
+            Self::Fresh(start) => Ok(start),
+            Self::Recovered | Self::RecoverProvider => Err(se_core::scope::unreadable(
+                "launch execution",
+                "a recovered lifecycle cannot create another provider",
+            )),
+        }
+    }
+}
+pub(super) enum Execution {
+    Unrecorded,
+    Recorded(se_proc::ProcessRecord),
+    Observed(se_proc::ProcessRecord),
 }
 /// Session activation, from its prepared credential to its last serving moment.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -79,6 +100,7 @@ pub(super) enum SessionPhase {
     /// Activation is not proved.
     #[default]
     Prepared,
+    AwaitingSetup(i64),
     /// Activation is proved and the session serves.
     Active,
     /// Activation was proved; the session no longer serves.
@@ -87,26 +109,21 @@ pub(super) enum SessionPhase {
     SetupExpired,
 }
 /// Session activation and the attended setup window.
-#[derive(Default)]
-pub(super) struct Session {
-    pub phase: SessionPhase,
-    pub setup_deadline: Option<i64>,
-}
-impl Session {
+impl SessionPhase {
     pub fn active(&self) -> bool {
-        self.phase == SessionPhase::Active
+        *self == Self::Active
     }
     /// Whether activation was ever proved, serving or not.
     pub fn activated(&self) -> bool {
-        matches!(self.phase, SessionPhase::Active | SessionPhase::Inactive)
+        matches!(self, Self::Active | Self::Inactive)
     }
     pub fn setup_expired(&self) -> bool {
-        self.phase == SessionPhase::SetupExpired
+        *self == Self::SetupExpired
     }
     /// Stop serving; an activation proof is kept.
     pub fn deactivate(&mut self) {
-        if self.phase == SessionPhase::Active {
-            self.phase = SessionPhase::Inactive;
+        if *self == Self::Active {
+            *self = Self::Inactive;
         }
     }
 }
@@ -130,15 +147,25 @@ pub(super) enum CustodyExit {
     Reconciled(se_proc::StopWitness),
 }
 
+#[derive(Default)]
+pub(super) enum Release {
+    #[default]
+    Held,
+    /// Its owner is relinquishing this scope, whose exit may never be proved.
+    Releasing,
+    Published(Box<se_proc::UnwitnessedRelease>),
+    Released,
+    ExitedBeforePublication,
+    Relinquished(Box<se_proc::UnwitnessedRelease>),
+    Restored(Box<se_proc::UnwitnessedRelease>),
+}
+
 /// Native custody and this lifecycle's stop attempt, from fence to release.
 #[derive(Default)]
 pub(super) struct Custody {
-    pub released: bool,
-    /// Its owner is relinquishing this scope, whose exit may never be proved.
-    pub releasing: bool,
+    pub release: Release,
     pub exit: CustodyExit,
     pub exit_watch: Option<se_proc::ExitWatch>,
-    pub ownership_release: Option<se_proc::UnwitnessedRelease>,
     /// A remote stop's grant fences for its remote-actor commits.
     pub fence: crate::runtime::store::StopFence,
     /// The exact StopRequested transition this attempt committed under its own
@@ -153,6 +180,37 @@ pub(super) struct Custody {
     pub unconfirmed_cleanup: Option<String>,
 }
 impl Custody {
+    pub fn complete_release(&mut self) {
+        use Release::*;
+        self.release = match std::mem::take(&mut self.release) {
+            Held | Released => Released,
+            Releasing | ExitedBeforePublication => ExitedBeforePublication,
+            Published(marker) => Relinquished(marker),
+            prior @ (Relinquished(_) | Restored(_)) => prior,
+        };
+    }
+    pub fn released(&self) -> bool {
+        use Release::*;
+        matches!(
+            self.release,
+            Released | ExitedBeforePublication | Relinquished(_) | Restored(_)
+        )
+    }
+    pub fn releasing(&self) -> bool {
+        use Release::*;
+        matches!(
+            self.release,
+            Releasing | Published(_) | ExitedBeforePublication | Relinquished(_)
+        )
+    }
+    pub fn marker(&self) -> Option<&se_proc::UnwitnessedRelease> {
+        use Release::*;
+        match &self.release {
+            Published(m) | Restored(m) | Relinquished(m) => Some(m),
+            Held | Releasing | Released | ExitedBeforePublication => None,
+        }
+    }
+
     pub fn reconciled(&self) -> bool {
         matches!(self.exit, CustodyExit::Reconciled(_))
     }
@@ -186,12 +244,12 @@ pub(super) enum CaptureOutcome {
     #[default]
     Pending,
     Flushed,
-    Failed {
-        error: se_types::ErrorBody,
+    Failed(
+        se_types::ErrorBody,
         /// True only when an ACP session lost its live pipe after a witnessed exit
         /// with a durably settled completed turn and no other capture failure.
-        acp_crash_resumable: bool,
-    },
+        bool,
+    ),
 }
 
 /// Durable transcript capture progress and the source it is proved against.
@@ -210,40 +268,27 @@ impl Capture {
     }
     pub fn failure(&self) -> Option<&se_types::ErrorBody> {
         match &self.outcome {
-            CaptureOutcome::Failed { error, .. } => Some(error),
+            CaptureOutcome::Failed(error, _) => Some(error),
             CaptureOutcome::Pending | CaptureOutcome::Flushed => None,
         }
     }
     pub fn acp_crash_resumable(&self) -> bool {
-        matches!(
-            self.outcome,
-            CaptureOutcome::Failed {
-                acp_crash_resumable: true,
-                ..
-            }
-        )
+        matches!(self.outcome, CaptureOutcome::Failed(_, true))
     }
     pub fn mark_flushed(&mut self) {
         self.outcome = CaptureOutcome::Flushed;
     }
     pub fn clear_failure(&mut self) {
-        if matches!(self.outcome, CaptureOutcome::Failed { .. }) {
+        if matches!(self.outcome, CaptureOutcome::Failed(..)) {
             self.outcome = CaptureOutcome::Pending;
         }
     }
     pub fn set_failure(&mut self, error: se_types::ErrorBody, acp_crash_resumable: bool) {
-        self.outcome = CaptureOutcome::Failed {
-            error,
-            acp_crash_resumable,
-        };
+        self.outcome = CaptureOutcome::Failed(error, acp_crash_resumable);
     }
     pub fn set_acp_crash_resumable(&mut self, resumable: bool) {
-        if let CaptureOutcome::Failed {
-            acp_crash_resumable,
-            ..
-        } = &mut self.outcome
-        {
-            *acp_crash_resumable = resumable;
+        if let CaptureOutcome::Failed(_, current) = &mut self.outcome {
+            *current = resumable;
         }
     }
 }
@@ -271,17 +316,15 @@ pub(super) struct Work {
     pub remote_permit: Option<crate::remote::auth::AdmissionPermit>,
     pub cleanup_admission: Admission,
     pub launch: Launch,
-    pub session: Session,
+    pub session: SessionPhase,
     pub retirement: Retirement,
     pub custody: Custody,
     pub capture: Capture,
     pub cleanup: Cleanup,
     pub process: Option<Arc<se_proc::OwnedProcess>>,
-    pub record: Option<se_proc::ProcessRecord>,
+    pub execution: Execution,
     pub process_view: Option<se_core::ops::ProcessView>,
     pub binding: Option<crate::HarnessBinding>,
-    /// Streams opened before a harness binding exists, retained for rollback.
-    pub pending_transport: Option<crate::ProviderTransport>,
     #[cfg(unix)]
     pub pty_bridge: Option<super::pty_bridge::PtyBridgeHandle>,
     pub grapt: Option<super::grapt::Prepared>,
@@ -309,16 +352,22 @@ impl Work {
             session: self.meta.session.clone(),
         }
     }
-    pub fn new(plan: Arc<LaunchPlan>, admission: Admission) -> Self {
-        let mut work = Self::recovered(LifecycleMetadata::from_launch(&plan), admission);
+    pub fn new(request: PendingLaunch, admission: Admission) -> Self {
+        let plan = &request.plan;
+        let mut work = Self::recovered(LifecycleMetadata::from_launch(plan), admission);
         if !plan.ephemeral_one_shot
             && plan.input.task.is_some()
             && let se_store::Actor::Agent(requester) = &work.admission.actor
         {
             work.initial_task_requester = Some(requester.clone());
         }
-        work.launch.plan = Some(plan);
-        work.launch.commit = Commit::Pending;
+        work.launch = Launch::Fresh(Box::new(Startup {
+            request: Arc::new(request),
+            commit: Commit::Pending,
+            startup_timing: None,
+            chief_folder: None,
+            pending_transport: None,
+        }));
         work.cleanup.known = true;
         work
     }
@@ -358,20 +407,16 @@ impl Work {
             #[cfg(feature = "remote")]
             remote_permit: None,
             cleanup_admission,
-            launch: Launch {
-                commit: Commit::Committed,
-                ..Launch::default()
-            },
-            session: Session::default(),
+            launch: Launch::Recovered,
+            session: SessionPhase::default(),
             retirement: Retirement::default(),
             custody: Custody::default(),
             capture: Capture::default(),
             cleanup: Cleanup::default(),
             process: None,
-            record: None,
+            execution: Execution::Unrecorded,
             process_view: None,
             binding: None,
-            pending_transport: None,
             #[cfg(unix)]
             pty_bridge: None,
             grapt: None,
@@ -394,7 +439,7 @@ pub(super) struct StopFacts {
     admission: Admission,
     custody: Custody,
     retirement: Retirement,
-    session: Session,
+    session: SessionPhase,
     capture: Capture,
     process: Option<se_core::ops::ProcessView>,
     grapt: Option<Box<super::grapt::Prepared>>,
@@ -438,13 +483,8 @@ impl Locked<'_> {
             work.capture = std::mem::take(&mut facts.capture);
             work.grapt = facts.grapt.take().map(|managed| *managed);
             work.process_view = facts.process.take().or_else(|| {
-                self.job
-                    .ready
-                    .borrow()
-                    .as_ref()?
-                    .as_ref()
-                    .ok()
-                    .map(|r| r.process.clone())
+                let ready = self.job.ready.borrow();
+                Some(ready.as_ref()?.as_ref().ok()?.process.clone())
             });
             *self.state = JobState::Active(Box::new(work));
         }
@@ -471,16 +511,8 @@ impl Drop for Locked<'_> {
                 retirement: std::mem::take(&mut work.retirement),
                 session: std::mem::take(&mut work.session),
                 capture: std::mem::take(&mut work.capture),
-                process: if replayed {
-                    None
-                } else {
-                    work.process_view.take()
-                },
-                grapt: if owed {
-                    work.grapt.take().map(Box::new)
-                } else {
-                    None
-                },
+                process: work.process_view.take().filter(|_| !replayed),
+                grapt: work.grapt.take().filter(|_| owed).map(Box::new),
             }));
         }
     }
@@ -488,23 +520,21 @@ impl Drop for Locked<'_> {
 
 #[cfg(test)]
 mod session_phase_tests {
-    use super::{Session, SessionPhase};
+    use super::SessionPhase::*;
 
     #[test]
     fn deactivation_keeps_the_activation_proof_only_once_proved() {
         for (from, to) in [
-            (SessionPhase::Active, SessionPhase::Inactive),
-            (SessionPhase::Prepared, SessionPhase::Prepared),
-            (SessionPhase::SetupExpired, SessionPhase::SetupExpired),
+            (Active, Inactive),
+            (Prepared, Prepared),
+            (AwaitingSetup(7), AwaitingSetup(7)),
+            (SetupExpired, SetupExpired),
         ] {
-            let mut session = Session {
-                phase: from,
-                setup_deadline: None,
-            };
+            let mut session = from;
             session.deactivate();
-            assert_eq!(session.phase, to);
+            assert_eq!(session, to);
             assert!(!session.active());
-            assert_eq!(session.activated(), from == SessionPhase::Active);
+            assert_eq!(session.activated(), from == Active);
         }
     }
 }

@@ -20,19 +20,15 @@ impl LaunchCoordinator {
         prepared: Option<crate::BindingWitness>,
         deadline: &Deadline,
     ) -> Result<LaunchResult> {
-        let plan = work.launch.plan.clone().ok_or_else(|| {
-            se_core::scope::unreadable(
-                "provider attach",
-                "only a new owned launch can bind its stdout transport",
-            )
-        })?;
+        let pending = work.launch.startup()?.request.clone();
+        let plan = &pending.plan;
         let attended = request.mode == se_proc::LaunchMode::Window
             && plan.profile.provider == se_store::Provider::Claude;
         if attended {
-            work.session.setup_deadline =
-                Some(self.window_activation_deadline(work, deadline).await?);
+            work.session = owned::SessionPhase::AwaitingSetup(
+                self.window_activation_deadline(work, deadline).await?,
+            );
         }
-        work.record = Some(record.clone());
         let owner = work.process.clone().ok_or_else(|| {
             se_core::scope::unreadable("provider attach", "owned process is absent")
         })?;
@@ -69,14 +65,14 @@ impl LaunchCoordinator {
         } else {
             deadline
         };
-        verify_witness(&plan, &outcome.witness)?;
+        verify_witness(plan, &outcome.witness)?;
         let witness = outcome.witness;
         self.adopt_binding(work, outcome.binding, &witness)?;
         let native_pin = self
-            .pin_transcript(work, &plan, &witness, &owner, deadline)
+            .pin_transcript(work, plan, &witness, &owner, deadline)
             .await?;
         let activated = self
-            .activate(work, &plan, &record, &witness, &owner, deadline)
+            .activate(work, plan, &record, &witness, &owner, deadline)
             .await?;
         if let Some(native_pin) = native_pin {
             self.bind_native_capture(work, native_pin, deadline).await?;
@@ -88,7 +84,7 @@ impl LaunchCoordinator {
             .await?;
         self.launch_result(
             work,
-            &plan,
+            &pending,
             &record,
             attended,
             witness.conversation,
@@ -103,14 +99,12 @@ impl LaunchCoordinator {
         let native = self.native.clone();
         let copied = record.clone();
         let generation = self.options.epoch.generation;
-        self.store
-            .pool
-            .run_owned(deadline, move || {
-                native
-                    .re_adopt(&copied, generation, generation)
-                    .map_err(|e| error("attach process reference", e))
-            })
-            .await
+        self.on_pool(deadline, move || {
+            native
+                .re_adopt(&copied, generation, generation)
+                .map_err(|e| error("attach process reference", e))
+        })
+        .await
     }
     /// Lazy witnessed-exit proof the harness evaluates only when its
     /// handshake fails.
@@ -153,13 +147,13 @@ impl LaunchCoordinator {
         let wake = work.wake.clone();
         let relaunch = self.window_command(work, true);
         let cx = call(self.store.generation, deadline)?;
-        let attach = if let Some(timing) = &mut work.launch.startup_timing {
+        let attach = if let Some(timing) = &mut work.launch.startup()?.startup_timing {
             self.codex.attach_timed(input, cx, timing)
         } else {
             self.harness_for(provider)?
                 .attach(input, &mut work.binding, cx)
         };
-        let Some(activation_deadline) = work.session.setup_deadline else {
+        let owned::SessionPhase::AwaitingSetup(activation_deadline) = work.session else {
             return wake.readiness(attach).await;
         };
         wake.awaiting_window
@@ -178,7 +172,7 @@ impl LaunchCoordinator {
         witness: &crate::BindingWitness,
     ) -> Result<()> {
         work.binding = Some(binding);
-        work.pending_transport = None;
+        work.launch.startup()?.pending_transport = None;
         #[cfg(feature = "remote")]
         self.attach_remote_live(work);
         work.meta.conversation = Read::Present {
@@ -246,9 +240,7 @@ impl LaunchCoordinator {
         })?;
         let validate = harness.transcript_validator();
         let pin = self
-            .store
-            .pool
-            .run_owned(deadline, move || {
+            .on_pool(deadline, move || {
                 validate(&mut pin, &conversation)?;
                 Ok(pin)
             })
@@ -314,13 +306,10 @@ impl LaunchCoordinator {
         path: std::path::PathBuf,
         deadline: &Deadline,
     ) -> Result<Option<se_proc::NativeSourcePin>> {
-        self.store
-            .pool
-            .run_owned(deadline, move || {
-                se_proc::NativeSourcePin::open(&path)
-                    .map_err(|e| error("provider transcript pin", e))
-            })
-            .await
+        self.on_pool(deadline, move || {
+            se_proc::NativeSourcePin::open(&path).map_err(|e| error("provider transcript pin", e))
+        })
+        .await
     }
     /// Polls for a transcript the live provider has not yet created, until
     /// it appears, the provider exits, or `readiness` expires.
@@ -342,9 +331,7 @@ impl LaunchCoordinator {
             let agent = agent.clone();
             let observed_until = readiness.at();
             pin = self
-                .store
-                .pool
-                .run_owned(readiness, move || {
+                .on_pool(readiness, move || {
                     let observed = native.observe_until(&owner, observed_until).map_err(|e| {
                         refused(
                             &agent,
@@ -429,7 +416,7 @@ impl LaunchCoordinator {
                 )
             })
             .await?;
-        work.session.phase = owned::SessionPhase::Active;
+        work.session = owned::SessionPhase::Active;
         Ok(Activated {
             event_id: receipt.primary_event,
             containment_cause,
@@ -516,12 +503,13 @@ impl LaunchCoordinator {
     fn launch_result(
         &self,
         work: &Work,
-        plan: &se_core::ops::agent_launch::LaunchPlan,
+        pending: &owned::PendingLaunch,
         record: &se_proc::ProcessRecord,
         attended: bool,
         conversation: se_types::ProviderSessionId,
         activated: Activated,
     ) -> Result<LaunchResult> {
+        let plan = &pending.plan;
         Ok(LaunchResult {
             mail_notifications: if attended {
                 self.harness.mail_connected(&plan.session)
@@ -532,7 +520,7 @@ impl LaunchCoordinator {
             },
             harness_policy_notice: harness_policy_notice(work, plan)?,
             grapt_binding: activated.grapt_binding.map(|value| Read::Present { value }),
-            takeover: work.launch.takeover.clone(),
+            takeover: pending.takeover.clone(),
             idempotency_key: plan.input.idempotency_key.clone(),
             event_id: activated.event_id,
             launch_id: se_proc::session_launch_id(&plan.session)
@@ -640,9 +628,7 @@ impl LaunchCoordinator {
             owner.clone(),
         );
         let observed = self
-            .store
-            .pool
-            .run_owned(deadline, move || {
+            .on_pool(deadline, move || {
                 native
                     .observe_until(&probe, until)
                     .map_err(|e| refused(&id, witness, format!("{e:?}")))

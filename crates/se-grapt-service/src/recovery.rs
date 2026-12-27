@@ -31,7 +31,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 continue;
             }
             let mut service = Service::new(journal, path);
-            service.digest = Some(digest);
+            service.publication = Publication::Current(Some(digest));
             let slot = Arc::new(tokio::sync::Mutex::new(service));
             services.insert(key.clone(), slot.clone());
             retained.push((key, slot));
@@ -229,7 +229,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 ));
             }
         }
-        if service.restart.is_some() || service.process.is_none() {
+        if service.restart.is_some() || service.process().is_none() {
             return Ok(());
         }
         if service
