@@ -1,6 +1,6 @@
 //! Bounded newline framing and unambiguous JSON-RPC envelopes.
 use super::failure;
-use se_core::ops::continuity::{EARLIER, quoted_in};
+use se_core::ops::continuity::quoted_in;
 use se_types::Result;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -578,7 +578,8 @@ impl EchoState {
             Self::None => String::new(),
             Self::Matching(n) => prefix_to_save(input, *n).into_owned(),
             Self::Diverged { preview, .. } => preview_to_save(input, preview)
-                .map_or_else(|| ECHO_WITHHELD.into(), Cow::into_owned),
+                .unwrap_or(ECHO_WITHHELD)
+                .to_owned(),
         }
     }
 }
@@ -598,38 +599,20 @@ fn prefix_to_save(input: &str, length: usize) -> Cow<'_, str> {
 }
 
 const ECHO_WITHHELD: &str =
-    "its text is not saved: it may repeat an earlier conversation in other words";
+    "its text is not saved: the prompt quotes an earlier conversation, and so may it";
 
-/// The same for the one-line `preview` of an echo that is not the input's own
-/// text. The quote is certain there only in its own place and unchanged. `None`
-/// when what comes before it differs, for the quote may then be anywhere; when
-/// the quote itself was cut or reworded, nothing after its start is kept.
-fn preview_to_save<'a>(input: &str, preview: &'a str) -> Option<Cow<'a, str>> {
+/// The `preview` of an echo that is not the input's own text; `None` when the
+/// input quotes an earlier conversation. The echo may hold that quote anywhere
+/// and in any words, so no part of it is known to be free of it.
+fn preview_to_save<'a>(input: &str, preview: &'a str) -> Option<&'a str> {
     let input = super::session::replay::normalize_newlines(input);
-    let Some(quote) = quoted_in(&input) else {
-        return Some(Cow::Borrowed(preview));
-    };
-    let shown = |part| se_types::terminal::line(input.get(part).unwrap_or_default());
-    let before = shown(0..quote.start);
-    let rest = preview.strip_prefix(&*before)?;
-    let after = rest.strip_prefix(&*shown(quote.clone()));
-    let after = after.unwrap_or_default();
-    // The task may hold the same words; past it they open another copy.
-    let task = shown(quote.end..input.len());
-    let own = if after.starts_with(&*task) {
-        task.len()
-    } else {
-        0
-    };
-    let copy = after.get(own..).and_then(|more| more.find(EARLIER));
-    let after = after.get(..copy.map_or(after.len(), |at| own + at));
-    Some(Cow::Owned([&*before, after.unwrap_or_default()].concat()))
+    quoted_in(&input).is_none().then_some(preview)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use se_core::ops::continuity::EARLIER_END;
+    use se_core::ops::continuity::{EARLIER, EARLIER_END};
 
     /// Feeds one notification padded to `len` bytes, in reads of 64 KiB.
     fn feed_line(frames: &mut Frames, len: usize) -> Vec<Result<(Envelope, usize)>> {
@@ -680,24 +663,14 @@ mod tests {
         let (partial, note) = echoed(&input[..inside]);
         assert_eq!(partial, head);
         assert!(!note.contains(EARLIER) && note.contains("Unread mail: 0"));
-        let (changed, note) = echoed(&format!("{input} [expanded]"));
-        let line = format!("{} [expanded]", saved.replace('\n', "\\n"));
-        assert_eq!(changed, line);
-        assert!(note.ends_with(&format!("preserved: {line}")), "{note}");
 
         let msg = |role: &str, text: &str| CapturedMessage {
             role: role.into(),
             text: text.into(),
         };
-        let expected = normalize_expected(vec![
-            msg("user", &saved),
-            msg("echo_alternate", &line),
-            msg("assistant", "ok"),
-        ]);
-        for told in [&input, &format!("{input} [expanded]")] {
-            let replay = [msg("user", told), msg("assistant", "ok")];
-            assert!(same_history(&expected, &replay), "{told}");
-        }
+        let expected = normalize_expected(vec![msg("user", &saved), msg("assistant", "ok")]);
+        let replay = [msg("user", &input), msg("assistant", "ok")];
+        assert!(same_history(&expected, &replay));
         let other = [
             msg("user", &input.replace("Fix", "Mix")),
             msg("assistant", "ok"),
@@ -707,7 +680,8 @@ mod tests {
 
     /// Bug: the quote was taken to end at the last words like its own end. A
     /// request that held those words outlived its quote in an echo cut short
-    /// after them, and a task that held them was cut up to them.
+    /// after them, and a task that held them was cut up to them. An echo that
+    /// changed anything can hold the quote anywhere, so none of it is kept.
     #[test]
     fn the_quotes_own_closing_words_neither_leak_it_nor_cut_the_task() {
         let head = "StateEngine seat: Zoë (ag_1)\nUnread mail: 0 — ✉";
@@ -724,56 +698,44 @@ mod tests {
                 let note = state.divergence_note(&input);
                 (state.snapshot(&input), note.map(|note| note.text))
             };
+            let withheld = |echo: &str| {
+                let (kept, note) = snapshot(echo);
+                assert_eq!(kept, ECHO_WITHHELD, "{echo}");
+                // Exactly this: nothing of the echo, nor what resume reads as one.
+                let total = echo.len();
+                let said = format!("Agent echoed a modified prompt ({total} bytes); {kept}");
+                assert_eq!(note, Some(said));
+            };
             assert_eq!(snapshot(&input), (saved.clone(), None));
             for cut in (1..input.len()).filter(|at| input.is_char_boundary(*at)) {
                 let (kept, note) = snapshot(&input[..cut]);
                 assert!(saved.starts_with(&kept), "{cut}: {kept}");
                 assert!(kept.len() >= cut.min(head.len()), "{cut}: {kept}");
-                // Changed right there, wherever that is.
-                let (changed, changed_note) = snapshot(&format!("{}#", &input[..cut]));
-                for word in secret {
-                    for text in [&kept, &changed] {
-                        assert!(!text.contains(word), "{cut}: {text}");
-                    }
-                    for note in [&note, &changed_note] {
-                        assert!(note.as_ref().is_some_and(|it| !it.contains(word)), "{cut}");
-                    }
-                }
-            }
-            let line = format!("{} [expanded]", saved.replace('\n', "\\n"));
-            assert_eq!(snapshot(&format!("{input} [expanded]")).0, line);
-            if secret.is_empty() {
-                continue;
-            }
-            // Bug: an echo that did not hold the quote's opening words was
-            // kept whole, and one that held them further on up to there.
-            let opener = "Your previous conversation ended at ";
-            for changed in [
-                input.replacen(EARLIER, opener, 1),
-                input.replace(EARLIER, opener),
-                input.replacen("mail: 0", "mail: ０", 1),
-                format!("✓ {input}"),
-            ] {
-                let (kept, note) = snapshot(&changed);
                 let note = note.unwrap_or_default();
                 for word in secret {
                     assert!(
                         !kept.contains(word) && !note.contains(word),
-                        "{kept}\n{note}"
+                        "{cut}: {note}"
                     );
                 }
-                assert!(!kept.is_empty(), "a withheld echo is not a missing one");
-                assert!(kept == saved_head(head) || kept == ECHO_WITHHELD, "{kept}");
-                assert_eq!(kept == ECHO_WITHHELD, !note.contains(" preserved: "));
+                withheld(&format!("{}#", &input[..cut]));
             }
-            let (twice, _) = snapshot(&format!("{input}\n{input}"));
-            assert!(secret.iter().all(|word| !twice.contains(word)), "{twice}");
-            assert!(twice.starts_with(&saved.replace('\n', "\\n")), "{twice}");
+            let opener = "Your previous conversation ended at ";
+            let changed = input.replacen(EARLIER, opener, 1);
+            for echo in [
+                format!("{input} [expanded]"),
+                input.replace(EARLIER, opener),
+                input.replacen("mail: 0", "mail: ０", 1),
+                format!("✓ {input}"),
+                format!("{input}\n{input}"),
+                format!("{input}\n{changed}"),
+                format!("{changed}\n{input}"),
+                format!("{task}\n\n{quote}\n{head}"),
+                changed,
+            ] {
+                withheld(&echo);
+            }
         }
-    }
-
-    fn saved_head(head: &str) -> String {
-        head.replace('\n', "\\n")
     }
 
     #[test]
