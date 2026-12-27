@@ -73,11 +73,8 @@ impl LaunchCoordinator {
                     Read::Absent { .. } => Ok(false),
                     Read::Present { value } if tool.is_some()=>crate::harness::tool_capture::committed(
                         tool.as_ref().ok_or_else(||error("Codex tool acknowledgement","the actual native item"))?,value,&agent),
-                    Read::Present { value } => match value.body {
-                        EventBody::SessionTurn {provider: se_store::Provider::Codex, vendor_ref, role, text: StoredText::Present(text), ..}
-                            if record.as_ref().is_some_and(|record|vendor_ref == record.vendor && role == record.role && text == record.text.as_str()) => Ok(true),
-                        _ => Err(error("Codex capture acknowledgement", "the immutable item differs or was erased; preserve its original identity")),
-                    },
+                    Read::Present { value } if record.as_ref().is_some_and(|record| same_item(&value.body, record)) => Ok(true),
+                    Read::Present { .. } => Err(error("Codex capture acknowledgement", "the immutable item differs or was erased; preserve its original identity")),
                     Read::Unreadable { reason, .. } => Err(error("Codex committed item", reason)),
                     Read::Unknown { what } => Err(error("Codex committed item", what)),
                 }
@@ -94,6 +91,60 @@ impl LaunchCoordinator {
                 "a completed provider item is missing from the pinned rollout; retain the queue and committed cursor",
             ));
         }
+        Ok(())
+    }
+}
+
+/// Whether a saved turn is this completed item.
+fn same_item(saved: &EventBody<StoredText>, item: &crate::codex_capture::Completed) -> bool {
+    matches!(saved, EventBody::SessionTurn {
+        provider: se_store::Provider::Codex,
+        vendor_ref,
+        role,
+        text: StoredText::Present(text),
+        ..
+    } if *vendor_ref == item.vendor
+        && *role == item.role
+        && *text == se_core::ops::continuity::recorded_for(item.role, item.text.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug: a launch message is saved without the earlier conversation its
+    /// header quotes, and the live item Codex reports has it.
+    #[test]
+    fn a_completed_item_is_known_by_what_was_saved_of_it() -> Result<()> {
+        let sent = "StateEngine seat: lead (ag_1)\nYour earlier conversation stopped at noon. Last request: \"Buy zinc\" Call stateengine_resume if your task continues it.\n\nFix it";
+        let thread = se_types::ProviderSessionId::new("thread-1")?;
+        let item = |text: &str| {
+            let event = serde_json::json!({"method": "item/completed", "params": {
+                "threadId": "thread-1", "turnId": "turn-1", "item": {"id": "item-1",
+                "type": "userMessage", "content": [{"type": "text", "text": text}]}}});
+            crate::codex_capture::notification(&event, &thread)?
+                .ok_or_else(|| error("test", "no item"))
+        };
+        let live = item(sent)?;
+        let session = se_types::SessionId::from_parts(1_700_000_000_000, [2; 10])?;
+        let saved = EventBody::SessionTurn {
+            turn: crate::codex_capture::turn_id(&session, &live.vendor)?,
+            agent: se_types::AgentId::from_parts(1_700_000_000_000, [1; 10])?,
+            session,
+            provider: se_store::Provider::Codex,
+            vendor_ref: live.vendor.clone(),
+            role: se_store::Role::User,
+            text: StoredText::Present("StateEngine seat: lead (ag_1)\n\nFix it".into()),
+            evidence: se_store::SourceEvidence {
+                path: None,
+                incarnation: vec![1],
+                offset: 0,
+                length: 9,
+                sha256: Some([7; 32]),
+            },
+        };
+        assert!(same_item(&saved, &live));
+        assert!(!same_item(&saved, &item(&sent.replace("Fix", "Mix"))?));
         Ok(())
     }
 }

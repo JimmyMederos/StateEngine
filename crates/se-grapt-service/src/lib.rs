@@ -18,6 +18,7 @@ mod retirement;
 mod status;
 mod stop;
 
+pub use capture::MessageRead;
 pub use native::AuxiliaryLaunch;
 pub use port::{
     Capture, Client, HostPort, JournalIo, NoticeWork, PortFuture, Recovery, Wake, call_context,

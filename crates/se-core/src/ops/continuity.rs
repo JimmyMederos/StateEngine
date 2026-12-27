@@ -1,16 +1,25 @@
 //! One read-only continuity assembler for CLI/MCP resume and linked session
 //! context. Authority, clock and the finite store snapshot come from adapters.
+mod brief;
 mod commands;
 mod compact;
 mod conversation;
 mod cursor;
 pub mod handoff;
+pub use brief::brief;
+#[cfg(test)]
+pub(crate) use brief::tests::empty_resume;
+pub use conversation::{
+    EARLIER, EARLIER_END, Exchange, INSTRUCTIONS, SEAT_HEADER, UNTASKED, last_exchange, quoted_in,
+    recorded_for,
+};
 pub use cursor::resume_since;
 pub(crate) use cursor::validate_resume_since;
 pub use handoff::{HandoffExport, HandoffOutput};
 mod identity;
 pub(crate) mod packet;
 mod read;
+pub(crate) mod summary;
 pub mod types;
 use crate::commit::Cx;
 use se_store::Snapshot;

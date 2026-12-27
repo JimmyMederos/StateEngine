@@ -9,7 +9,7 @@ use se_core::{
 };
 use se_store::*;
 use se_types::{NativePath, ProviderSessionId, SessionId, Sha256};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{sync::mpsc, time::Instant};
 use support::session;
 use support::*;
@@ -65,6 +65,14 @@ fn seed_hook_source(
         )?,
         &*lease,
     )?;
+    let own = f.self_scope(&f.a).admission;
+    let note = EventBody::WorkingStateSet {
+        agent: f.a.clone(),
+        text: InputText::Inline("Parser half done".into()),
+        expected: Expected::Absent,
+    };
+    let request = Some(fixture::request("hook-note")?);
+    direct.append(f.batch(own, request, vec![note])?, &*lease)?;
     direct.close()?;
     drop(lease);
     Ok((
@@ -78,7 +86,7 @@ fn seed_hook_source(
     ))
 }
 
-fn hook_call(f: &Fixture, hook: &HookSource, case: &'static str) -> RoutedCall {
+fn hook_call(f: &Fixture, hook: &HookSource, case: &str, payload: Value) -> RoutedCall {
     let mut admission = f.self_scope(&f.a).admission;
     admission.session = Some(hook.session.clone());
     RoutedCall::Deferred {
@@ -102,7 +110,7 @@ fn hook_call(f: &Fixture, hook: &HookSource, case: &'static str) -> RoutedCall {
             },
             conversation: hook.conversation.clone(),
             claimed_transcript: hook.path.clone(),
-            payload: json!({}),
+            payload,
         })),
     }
 }
@@ -141,6 +149,22 @@ fn held_history(f: &Fixture, execution: &ExecutionContext, hook: &HookSource) ->
     Ok(())
 }
 
+/// Only a shortened or reopened conversation has lost something, and telling
+/// it writes nothing.
+async fn session_start_answers(f: &Fixture, hook: &HookSource, router: &HostedRouter) -> Check {
+    for (source, told) in [("startup", false), ("compact", true), ("resume", true)] {
+        let call = hook_call(f, hook, "session-start", json!({"source":source}));
+        let output = router.execute_call(call, &bound()?).await?.output;
+        let se_core::ops::AnyOutput::HookClaude(value) = output else {
+            return Err("wrong session-start output".into());
+        };
+        let text = value.value.stdout;
+        assert_eq!(text.contains("Parser half done"), told, "{source}: {text}");
+        assert_eq!(text.is_empty(), !told, "{source}: {text}");
+    }
+    Ok(())
+}
+
 async fn hook_consumer(
     f: &Fixture,
     hook: &HookSource,
@@ -149,7 +173,7 @@ async fn hook_consumer(
     release: &mpsc::Sender<()>,
     case: &'static str,
 ) -> Check {
-    let call = || hook_call(f, hook, case);
+    let call = || hook_call(f, hook, case, json!({}));
     let short = || hook_deadline(case);
     let started = Instant::now();
     let first = router.execute_call(call(), &short()?).await;
@@ -219,6 +243,9 @@ async fn hook_consumer(
     read.close()?;
     if case != "released" {
         release.send(())?;
+    }
+    if case == "session-start" {
+        Box::pin(session_start_answers(f, hook, router)).await?;
     }
     if case == "held" {
         let recovered = router.execute_call(call(), &bound()?).await?;

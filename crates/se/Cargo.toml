@@ -53,6 +53,10 @@ name = "codex_host_kill_survival"
 harness = false
 
 [[test]]
+name = "codex_quoted_launch_capture"
+harness = false
+
+[[test]]
 name = "codex_server_owner_ancestry"
 harness = false
 

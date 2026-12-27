@@ -93,16 +93,49 @@ fn atlas_disable_after_written_preserves_owner_removal_across_reenable() -> Chec
     let plan_off = plan_upgrade(&settings, &base_plan, &mut saved)?;
     assert!(matches!(plan_off, WritePlan::None));
     assert!(saved.upgrade.is_empty(), "retired discovery work");
+    let all = atlas_plan.entries.len();
     assert_eq!(
         saved.hooks.len(),
-        8,
+        all,
         "published Atlas hook stays in custody"
     );
 
     // Re-enabling Atlas must NOT re-append the hook the owner removed.
     let plan_back = plan_upgrade(&settings, &atlas_plan, &mut saved)?;
     assert!(matches!(plan_back, WritePlan::None));
-    assert_eq!(saved.hooks.len(), 8);
+    assert_eq!(saved.hooks.len(), all);
+    Ok(())
+}
+
+/// An adoption from before a required hook existed gains that hook once, and
+/// not again when its owner takes it out.
+#[test]
+fn an_earlier_adoption_gains_a_new_required_hook_once() -> Check {
+    gains_the_new_hook_once(Kind::Claude)?;
+    gains_the_new_hook_once(Kind::Codex)
+}
+
+fn gains_the_new_hook_once(kind: Kind) -> Check {
+    let dir = scratch(&format!("new-hook-{}", kind.name()))?;
+    let (home, exe) = (dir.0.join("home"), dir.0.join("se"));
+    let settings = dir.0.join(kind.settings());
+    let now = plan_for(kind, &exe, &home, &dir.0, true)?;
+    let mut then = plan_for(kind, &exe, &home, &dir.0, true)?;
+    let recall = |entry: &(String, serde_json::Value)| entry.1["matcher"] == "compact|resume";
+    then.entries.retain(|entry| !recall(entry));
+    let mut saved = seed_installed(&settings, &then)?;
+    let before = std::fs::read(&settings)?;
+    let WritePlan::Upgrade(planned) = plan_upgrade(&settings, &now, &mut saved)? else {
+        return Err("the new hook was not added".into());
+    };
+    assert_eq!(planned.entries.len(), 1);
+    assert!(planned.entries.iter().all(recall));
+    super::super::settings::commit(&settings, planned)?;
+    assert!(super::super::settings::missing(&settings, &now.required)?.is_empty());
+    saved.upgrade.clear();
+    std::fs::write(&settings, before)?;
+    let again = plan_upgrade(&settings, &now, &mut saved)?;
+    assert!(matches!(again, WritePlan::None));
     Ok(())
 }
 
@@ -120,7 +153,8 @@ fn interrupted_upgrade_unknown_outcome_preserves_custody_across_toggle() -> Chec
     let WritePlan::Upgrade(_) = plan_upgrade(&settings, &atlas_plan, &mut saved)? else {
         return Err("expected WritePlan::Upgrade".into());
     };
-    assert_eq!(saved.hooks.len(), 8);
+    let all = atlas_plan.entries.len();
+    assert_eq!(saved.hooks.len(), all);
 
     // Disabling Atlas retires pending upgrade work but preserves custody in
     // `saved.hooks` so a possibly-published hook removed by the owner is never
@@ -128,12 +162,12 @@ fn interrupted_upgrade_unknown_outcome_preserves_custody_across_toggle() -> Chec
     let plan_off = plan_upgrade(&settings, &base_plan, &mut saved)?;
     assert!(matches!(plan_off, WritePlan::None));
     assert!(saved.upgrade.is_empty());
-    assert_eq!(saved.hooks.len(), 8);
+    assert_eq!(saved.hooks.len(), all);
 
     // Re-enabling Atlas must NOT re-append the journaled hook.
     let plan_back = plan_upgrade(&settings, &atlas_plan, &mut saved)?;
     assert!(matches!(plan_back, WritePlan::None));
-    assert_eq!(saved.hooks.len(), 8);
+    assert_eq!(saved.hooks.len(), all);
     Ok(())
 }
 
@@ -152,7 +186,7 @@ fn readopt_from_different_executable_path_never_duplicates_hooks() -> Check {
         let old_plan = plan_for(kind, &old_exe, &home, &dir.0, true)?;
         let mut saved = seed_installed(&settings, &old_plan)?;
         let before_hooks = saved.hooks.len();
-        assert_eq!(before_hooks, 8);
+        assert_eq!(before_hooks, old_plan.entries.len());
 
         let new_plan = plan_for(kind, &new_exe, &home, &dir.0, true)?;
         let write_plan = plan_upgrade(&settings, &new_plan, &mut saved)?;

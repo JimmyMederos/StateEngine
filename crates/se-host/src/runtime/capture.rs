@@ -30,6 +30,7 @@ pub struct TranscriptBindings {
     pins: Arc<Mutex<Registry>>,
     retirements: Arc<tokio::sync::Mutex<()>>,
     observed_serial: Arc<Mutex<HashMap<SessionId, Weak<tokio::sync::Mutex<()>>>>>,
+    pub(crate) windows: super::adoption::windows::Windows,
 }
 #[derive(Default)]
 struct Registry {
@@ -55,6 +56,7 @@ impl TranscriptBindings {
             pins: Arc::new(Mutex::new(Registry::default())),
             retirements: Arc::default(),
             observed_serial: Arc::default(),
+            windows: Default::default(),
         }
     }
     pub(crate) fn identities(&self) -> Result<Vec<crate::SessionIdentity>> {

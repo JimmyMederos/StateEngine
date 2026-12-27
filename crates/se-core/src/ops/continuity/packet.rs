@@ -73,11 +73,12 @@ pub(super) fn resume<R: Snapshot>(
         content.command.clear();
         content.argv.clear();
     }
-    // The provider's own bookkeeping gives way first, so what the code index
-    // attaches after this finds room.
+    // The provider's own bookkeeping gives way first, then the length of its
+    // summary, so what the code index attaches after this finds room.
     while wire_bytes("se.resume/v1", &result)? + CODE_ROOM > input.byte_budget as usize
-        && drop_last_transcript_event(&mut result)
-    {}
+        && (drop_last_transcript_event(&mut result) || shorten_summary(&mut result, 128, 1024))
+    {
+    }
     let compact_recovery = input.byte_budget <= 4096;
     fit(
         &input,
@@ -139,7 +140,7 @@ fn initial(
         id: message.id.to_string(),
         why: "Unread message addressed to you; a context preview is not a committed read acknowledgment.".into(),
     }).collect();
-    Ok(ResumeOutput {
+    let mut result = ResumeOutput {
         schema_version: 1,
         resume_status: "ready".into(),
         summary: summary(identity, data, input.byte_budget),
@@ -161,6 +162,7 @@ fn initial(
         unread: data.unread.clone(),
         required_reads,
         recent_turns: data.turns.clone(),
+        provider_summary: data.summary.clone(),
         transcript: data.transcript.clone(),
         code_changes: None,
         code_status: None,
@@ -177,7 +179,11 @@ fn initial(
             )
             .collect(),
         cursor: data.cursor.clone(),
-    })
+    };
+    if let Some(summary) = &data.summary {
+        super::summary::note_cut(&mut result, summary, summary.shown());
+    }
+    Ok(result)
 }
 fn summary(identity: &Identity, data: &Gathered, byte_budget: u32) -> String {
     let count = data.seat.assignments.len();
@@ -316,7 +322,15 @@ fn fit<R: Snapshot, F: Fn(&ResumeOutput, &Gathered) -> Result<usize>>(
         if super::compact::recovery(result) {
             continue;
         }
+        let excess = needed - input.byte_budget as usize;
+        if shorten_summary(result, excess + 8, read::SUMMARY_MIN) {
+            continue;
+        }
         if halve_unread(result, identity, data, input, cx)? {
+            continue;
+        }
+        // The agent's own note outlasts it.
+        if super::summary::drop_from(result) {
             continue;
         }
         if clip_working_state(result, identity, input, needed)? {
@@ -359,6 +373,19 @@ fn drop_last_transcript_event(result: &mut ResumeOutput) -> bool {
         *count = count.saturating_add(1);
     }
     true
+}
+
+/// Cut `excess` bytes from the provider's summary, down to `least`.
+fn shorten_summary(result: &mut ResumeOutput, excess: usize, least: usize) -> bool {
+    let Some(mut summary) = result.provider_summary.take() else {
+        return false;
+    };
+    let shorter = summary.shrink(summary.shown().saturating_sub(excess).max(least));
+    if shorter {
+        super::summary::note_cut(result, &summary, summary.shown());
+    }
+    result.provider_summary = Some(summary);
+    shorter
 }
 
 fn halve_unread<R: Snapshot>(

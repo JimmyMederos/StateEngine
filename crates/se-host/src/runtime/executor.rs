@@ -14,7 +14,7 @@ use se_core::{
 };
 use se_store::{Admission, AtomicBatch, SqliteSnapshot};
 use se_types::{Read, Result, SeError};
-use std::future::Future;
+use std::{future::Future, pin::Pin};
 
 type Step = OpStep<AnyOutput, Then, CustodyPlan>;
 pub(super) struct Planned {
@@ -151,6 +151,24 @@ pub(crate) async fn run(
             _ => (),
         }
     }
+    run_saved(context, admitted, deadline).await
+}
+
+/// [`run`] on what this host has saved, without asking a remote for return
+/// mail first. Boxed here, so that its callers do not hold it on their stack.
+pub(super) fn run_saved(
+    context: ExecutionContext,
+    admitted: HostedCall,
+    deadline: Deadline,
+) -> Pin<Box<dyn Future<Output = Result<ExecutedCall>> + Send>> {
+    Box::pin(complete(context, admitted, deadline))
+}
+
+async fn complete(
+    context: ExecutionContext,
+    admitted: HostedCall,
+    deadline: Deadline,
+) -> Result<ExecutedCall> {
     if matches!(
         admitted.input.as_op(),
         Some(

@@ -128,6 +128,14 @@ pub fn hooks(executable: &Path, home: &Path, atlas: bool) -> Result<Vec<(String,
             "async": action != "end", "timeout": if action == "mail" { 2_000_000 } else if action == "end" { 2 } else { 30 }
         }]})));
     }
+    // What the conversation may have lost, where Codex shortened or reopened
+    // it. Codex waits for this one and adds what it prints.
+    let recall = |shell: String| format!("{shell} {}", super::RECALL);
+    entries.push(("SessionStart".into(), json!({"matcher":"compact|resume", "hooks":[{
+        "type":"command", "timeout":10,
+        "command":recall(format!("{} __se-codex-adopt {}", quoted(executable), quoted(home))),
+        "commandWindows":recall(format!("& {} '__se-codex-adopt' {}", windows_quoted(executable), windows_quoted(home))),
+    }]})));
     if atlas {
         entries.push(("PreToolUse".into(), json!({"matcher":se_core::ops::atlas_hook::HOOK_MATCHER, "hooks":[{
             "type":"command",

@@ -9,6 +9,7 @@ use crate::client::lease::Deadline;
 use se_core::ops::{
     agent_launch::LaunchPlan,
     assignment::{AssignmentState, classify_open_record},
+    continuity::{Exchange, last_exchange},
 };
 use se_mcp::prompt::{
     ManagedStartupHeader, StartupAssignmentScope, StartupAssignments, StartupCount, StartupNote,
@@ -27,6 +28,9 @@ const ASSIGNMENT_MAX_BYTES: NonZeroU32 = match NonZeroU32::new(192 * 1024) {
     None => NonZeroU32::MIN,
 };
 
+/// What each side of an earlier conversation's last exchange may take.
+const EXCHANGE_BYTES: usize = 300;
+
 impl super::LaunchCoordinator {
     /// The launch's first input: the live startup header, then its task.
     pub(super) async fn initial_input(
@@ -36,6 +40,8 @@ impl super::LaunchCoordinator {
         deadline: &Deadline,
     ) -> se_types::Result<se_types::Body> {
         let agent_id = plan.agent.id.clone();
+        // A launch that reopens the saved conversation still has it in view.
+        let anew = !matches!(plan.conversation, Read::Present { .. });
         let counts = match deadline.remaining() {
             Ok(remaining) => {
                 let timeout = remaining.min(Duration::from_secs(2));
@@ -45,7 +51,12 @@ impl super::LaunchCoordinator {
                 let seat_admission = self.session_admission(work);
                 self.store
                     .read(seat_admission, deadline, move |cx| {
-                        Ok(read_live_counts(cx.read, &agent_id, timeout))
+                        let mut counts = read_live_counts(cx.read, &agent_id, timeout);
+                        if anew {
+                            let last = last_exchange(&agent_id, EXCHANGE_BYTES, cx);
+                            counts.earlier = last.map_err(|error| classify_se_error(&error));
+                        }
+                        Ok(counts)
                     })
                     .await
             }
@@ -55,6 +66,7 @@ impl super::LaunchCoordinator {
             unread_mail,
             saved_note,
             assignments,
+            earlier,
         } = counts.unwrap_or_else(|err| LiveCounts::fault(classify_se_error(&err)));
         let header = ManagedStartupHeader {
             seat_name: plan.agent.name.clone(),
@@ -64,6 +76,7 @@ impl super::LaunchCoordinator {
             unread_mail,
             assignments,
             saved_note,
+            earlier,
             chief: plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome,
         };
         // A canonical agent ID is a safe, unambiguous mail selector even
@@ -108,6 +121,7 @@ struct LiveCounts {
     unread_mail: StartupCount,
     saved_note: StartupNote,
     assignments: StartupAssignments,
+    earlier: Result<Option<Exchange>, StartupReadFault>,
 }
 
 impl LiveCounts {
@@ -116,6 +130,7 @@ impl LiveCounts {
             unread_mail: StartupCount::Fault(fault),
             saved_note: StartupNote::Fault(fault),
             assignments: StartupAssignments::Fault(fault),
+            earlier: Err(fault),
         }
     }
 }
@@ -174,6 +189,7 @@ fn read_live_counts<R: Snapshot>(
         unread_mail,
         saved_note,
         assignments,
+        earlier: Ok(None),
     }
 }
 
