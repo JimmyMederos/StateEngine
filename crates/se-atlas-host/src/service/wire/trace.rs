@@ -108,6 +108,7 @@ pub(crate) fn trace(
     present(&index, value, query.budget)
 }
 
+/// Say in `index` what kept the trace from being whole, if anything did.
 fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) -> bool {
     let reads = found.reads;
     let own = &found.own;
@@ -136,6 +137,9 @@ fn note(index: &mut IndexSummary, found: &engine::Trace, pending: bool) -> bool 
     ) || said.open > 0
 }
 
+/// Keep the calls nearest the function asked about: at most `most`, and as
+/// many as `max_bytes` holds. Functions with nothing to list go before calls
+/// do, down to [`QUIET`] of them. Ways are never cut; they are few and short.
 fn fit(index: &IndexSummary, whole: &Trace, most: usize, max_bytes: usize) -> Trace {
     let tree = whole.ways.is_none();
     let mut kept = whole.calls.len().min(if tree { most } else { usize::MAX });
@@ -155,8 +159,11 @@ fn fit(index: &IndexSummary, whole: &Trace, most: usize, max_bytes: usize) -> Tr
     }
 }
 
+/// Functions with nothing to list that are still named when calls are cut.
 const QUIET: usize = 8;
 
+/// The first `kept` calls of `whole`, the functions they name and `quiet` of
+/// each end's that none does. One whose own calls went is not followed.
 fn keep(whole: &Trace, kept: usize, quiet: usize) -> Trace {
     let (calls, dropped) = whole.calls.split_at(kept.min(whole.calls.len()));
     let mut named: BTreeSet<u32> = calls.iter().flat_map(|call| [call.from, call.to]).collect();

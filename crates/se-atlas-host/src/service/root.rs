@@ -25,12 +25,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Which worktree to index and where its store lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootSpec {
     pub project: ProjectId,
     pub root: RootId,
+    /// The canonical physical source root the project registered.
     pub source: PathBuf,
+    /// A directory owned by this root alone; the store lives inside it.
     pub directory: PathBuf,
+    /// Set when `source` is a temporary agent's worktree; answers name it.
     pub worktree: Option<DescribedWorktree>,
 }
 
@@ -51,7 +55,10 @@ pub(crate) struct Dirty {
 
 impl Dirty {
     pub fn change(&self, path: &str) -> Option<Change> {
-        self.paths.iter().find(|d| d.path == path).map(|d| d.change)
+        self.paths
+            .iter()
+            .find(|dirty| dirty.path == path)
+            .map(|dirty| dirty.change)
     }
 
     pub fn is_pending(&self) -> bool {
@@ -60,10 +67,14 @@ impl Dirty {
 }
 
 pub(crate) enum Msg {
+    /// The watcher marked paths dirty.
     Wake,
+    /// Git moved `HEAD`.
     Head,
+    /// Git replaced its index.
     Tracked,
     Feed(Box<RecordFeed>, FeedReply),
+    /// A pooled reader or shared word cache transitioned from empty to populated.
     ReaderUsed,
     Stop,
 }
@@ -95,11 +106,14 @@ pub(crate) struct Shared {
 }
 
 const IDLE_READERS: usize = 2;
+/// How long an idle reader pool and shared `Words` cache stay warm before eviction.
 pub(crate) const IDLE_EVICT_AFTER: Duration = Duration::from_secs(60);
 /// Minimum interval between demand-triggered tracked/external-ignore checks.
 const TRACKED_REFRESH_MIN: Duration = Duration::from_millis(250);
 
 impl Shared {
+    /// Build the shared state and return its writer channel; [`Root::start`]
+    /// spawns the writer on it.
     pub(crate) fn new(spec: RootSpec) -> (Arc<Self>, mpsc::Receiver<Msg>) {
         let (sender, receiver) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -118,6 +132,8 @@ impl Shared {
         (shared, receiver)
     }
 
+    /// Wake the writer on query demand to check external ignore files and Git
+    /// tracked-file changes without polling on an idle timer.
     pub(crate) fn maybe_refresh_tracked(&self) {
         if self.stopping() {
             return;
@@ -166,6 +182,9 @@ impl Shared {
         self.snapshot().map(|(summary, _)| summary)
     }
 
+    /// The summary and the dirty paths it was computed from, taken under one
+    /// lock, so an answer never says `Current` while its overlay drops rows.
+    /// Purely in-memory: never runs SQLite or collapses reader errors to zero.
     pub fn snapshot(&self) -> Result<(IndexSummary, Dirty)> {
         self.published()
     }
@@ -196,9 +215,11 @@ impl Shared {
         Ok((summary, paths))
     }
 
+    /// A read-only connection to the current epoch, from the pool when one
+    /// is idle.
     pub fn reader(&self) -> Result<Reader> {
         let epoch = self.progress()?.epoch.clone();
-        let (cached, words, notify) = {
+        let words = {
             let mut pool = self.readers.lock().map_err(|_| poisoned("reader pool"))?;
             if pool.epoch != epoch {
                 *pool = ReaderPool {
@@ -206,75 +227,97 @@ impl Shared {
                     ..ReaderPool::default()
                 };
             }
-            let notify = pool.last_used.is_none();
-            pool.last_used = Some(Instant::now());
-            (pool.idle.pop(), pool.words.clone(), notify)
+            if let Some(reader) = pool.idle.pop() {
+                pool.last_used = Some(Instant::now());
+                return Ok(reader);
+            }
+            pool.words.clone()
         };
-        if notify {
-            self.send(Msg::ReaderUsed);
-        }
-        match cached {
-            Some(reader) => Ok(reader),
-            None => Reader::sharing(&self.db(), words).map_err(|error| index_error(&error)),
-        }
+        Reader::sharing(&self.db(), words).map_err(|error| index_error(&error))
     }
 
+    /// Run `read` on a pooled reader. A reader whose query failed is dropped,
+    /// never returned to the pool, so a broken connection is not reused.
     pub fn with_reader<T>(&self, read: impl FnOnce(&mut Reader) -> Result<T>) -> Result<T> {
         let mut reader = self.reader()?;
         let result = read(&mut reader);
         if result.is_ok() {
             self.give_back(reader);
+        } else {
+            self.note_words_warm();
         }
         result
     }
 
+    /// Return a healthy reader to the pool and wake the writer once when idle
+    /// eviction transitions from unarmed to armed.
     fn give_back(&self, reader: Reader) {
         let Ok(epoch) = self.progress().map(|p| p.epoch.clone()) else {
             return;
         };
-        let notify = if let Ok(mut pool) = self.readers.lock()
-            && pool.epoch == epoch
-        {
-            let was_idle = pool.last_used.is_none();
-            pool.last_used = Some(Instant::now());
+        let wake = {
+            let Ok(mut pool) = self.readers.lock() else {
+                return;
+            };
+            if pool.epoch != epoch {
+                return;
+            }
             if pool.idle.len() < IDLE_READERS {
                 pool.idle.push(reader);
             }
-            was_idle
-        } else {
-            false
+            pool.last_used.replace(Instant::now()).is_none()
         };
-        if notify {
+        if wake {
             self.send(Msg::ReaderUsed);
         }
     }
 
-    pub(crate) fn idle_evict_wait(&self, idle_after: Duration) -> Option<Duration> {
-        let pool = self.readers.lock().ok()?;
-        if pool.idle.is_empty() && pool.words.is_empty() {
-            return None;
+    /// Arm idle eviction if a failing read still populated the shared `Words` cache.
+    fn note_words_warm(&self) {
+        let wake = {
+            let Ok(mut pool) = self.readers.lock() else {
+                return;
+            };
+            if pool.words.is_empty() {
+                false
+            } else {
+                pool.last_used.replace(Instant::now()).is_none()
+            }
+        };
+        if wake {
+            self.send(Msg::ReaderUsed);
         }
-        Some(idle_after.saturating_sub(pool.last_used.map_or(idle_after, |at| at.elapsed())))
     }
 
-    pub(crate) fn evict_idle(&self, idle_after: Duration) -> bool {
+    /// Time until idle pooled readers and the shared `Words` cache should be
+    /// evicted, or `None` when idle eviction is unarmed (zero idle wakes).
+    pub(crate) fn idle_evict_wait(&self, after: Duration) -> Option<Duration> {
+        let pool = self.readers.lock().ok()?;
+        let last = pool.last_used?;
+        Some(after.saturating_sub(last.elapsed()))
+    }
+
+    /// Drop idle pooled readers and clear the shared `Words` cache once idle
+    /// for `after`. Returns `true` when any cached state was released.
+    pub(crate) fn evict_idle(&self, after: Duration) -> bool {
         let Ok(mut pool) = self.readers.lock() else {
             return false;
         };
-        if (pool.idle.is_empty() && pool.words.is_empty())
-            || pool.last_used.is_some_and(|at| at.elapsed() < idle_after)
-        {
-            if pool.idle.is_empty() && pool.words.is_empty() {
-                pool.last_used = None;
-            }
+        let Some(last) = pool.last_used else {
+            return false;
+        };
+        if last.elapsed() < after {
             return false;
         }
+        let dropped = !pool.idle.is_empty() || !pool.words.is_empty();
         pool.idle.clear();
         pool.words.evict();
         pool.last_used = None;
-        true
+        dropped
     }
 
+    /// Answer `question` with `read`. After a panic in it every lock, reader
+    /// and cache of this root works on.
     pub fn contained<T>(&self, question: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {
         let sound = !self.poisoned();
         se_atlas::contained::contained(question, read, |_| {
@@ -284,6 +327,8 @@ impl Shared {
         })
     }
 
+    /// Whether a lock a read takes is poisoned: by a panic of whoever writes
+    /// under it, as reads are contained and put right.
     fn poisoned(&self) -> bool {
         self.progress.is_poisoned()
             || self.dirty.is_poisoned()
@@ -291,6 +336,9 @@ impl Shared {
             || self.readers.is_poisoned()
     }
 
+    /// Put right what a read that panicked left behind. It changes nothing
+    /// under the first two locks; evidence of edits it may have half noted is
+    /// dropped, and so are the readers.
     fn recover(&self) {
         self.progress.clear_poison();
         self.dirty.clear_poison();
@@ -325,10 +373,12 @@ pub struct Root {
 }
 
 impl Root {
+    /// Start the writer thread. No disk work happens on the caller's thread.
     pub fn start(spec: RootSpec) -> Result<Arc<Self>> {
         Self::start_notifying(spec, || {})
     }
 
+    /// Notify the caller when initial preparation settles or a reconcile recovers.
     pub fn start_notifying(
         spec: RootSpec,
         changed: impl Fn() + Send + 'static,
@@ -360,6 +410,8 @@ impl Root {
         self.contained("the state of the index", || self.shared.summary())
     }
 
+    /// Answer `question` with `read`; a panic in it is this answer's error
+    /// alone.
     pub(crate) fn contained<T>(
         &self,
         question: &str,
@@ -368,10 +420,12 @@ impl Root {
         self.shared.contained(question, read)
     }
 
+    /// Whether the initial build or reconcile still owns the writer.
     pub fn is_preparing(&self) -> bool {
         !self.shared.prepared.load(Ordering::Acquire)
     }
 
+    /// Fold one committed record feed batch into the store, through the writer.
     pub fn apply_feed(&self, feed: RecordFeed, timeout: Duration) -> Result<FeedReceipt> {
         let (reply, answer) = mpsc::sync_channel(1);
         if !self.shared.send(Msg::Feed(Box::new(feed), reply)) {
@@ -387,16 +441,21 @@ impl Root {
         })?
     }
 
+    /// Stop the watcher and writer, waiting up to `timeout` for the writer.
     pub fn stop(&self, timeout: Duration) -> Result<()> {
         self.signal_stop();
         self.join(Instant::now() + timeout)
     }
 
+    /// Ask the writer to stop without waiting; every long loop it runs checks
+    /// this between files. Signal every root first, then [`Root::join`] each.
     pub fn signal_stop(&self) {
         self.shared.stopping.store(true, Ordering::Release);
         self.shared.send(Msg::Stop);
     }
 
+    /// Close a stopped root's idle store connections and its project folder, so
+    /// both folders can be deleted while something still holds this root.
     #[cfg(all(
         feature = "listener",
         any(target_os = "linux", target_os = "macos", windows)
@@ -409,6 +468,8 @@ impl Root {
             .map_err(|_| poisoned("reader pool"))
     }
 
+    /// Wait until `until` for a signalled writer. A writer still running at
+    /// the bound keeps its handle, so a later call can join it.
     pub fn join(&self, until: Instant) -> Result<()> {
         let mut slot = self.writer.lock().map_err(|_| poisoned("writer handle"))?;
         let Some(handle) = slot.as_ref() else {
@@ -438,8 +499,9 @@ pub(crate) fn stopped() -> se_types::SeError {
 
 #[cfg(test)]
 mod tests {
-    use super::{RootSpec, Shared};
+    use super::{Msg, RootSpec, Shared};
     use se_types::{ProjectId, code::RootId};
+    use std::time::Duration;
 
     #[test]
     fn a_read_that_panics_holding_the_locks_leaves_them_working()
@@ -477,7 +539,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("idx"))?;
         std::fs::create_dir_all(dir.join("src"))?;
-        let (shared, _rx) = Shared::new(RootSpec {
+        let (shared, rx) = Shared::new(RootSpec {
             worktree: None,
             project: ProjectId::from_parts(1_700_000_000_000, [7; 10])?,
             root: RootId::from_parts(1_700_000_000_000, [8; 10])?,
@@ -488,17 +550,37 @@ mod tests {
             &shared.db(),
             &Default::default(),
         )?);
-        let minute = std::time::Duration::from_secs(60);
+        let minute = Duration::from_secs(60);
         assert!(shared.idle_evict_wait(minute).is_none());
-        shared.with_reader(|r| {
-            r.shrink_memory()
-                .map_err(|e| crate::service::error::index_error(&e))
+        shared.with_reader(|reader| {
+            reader
+                .shrink_memory()
+                .map_err(|error| crate::service::error::index_error(&error))
         })?;
+        assert!(matches!(rx.try_recv(), Ok(Msg::ReaderUsed)));
         assert!(shared.idle_evict_wait(minute).is_some() && !shared.evict_idle(minute));
-        assert!(
-            shared.evict_idle(std::time::Duration::ZERO)
-                && shared.idle_evict_wait(minute).is_none()
-        );
+        assert!(shared.evict_idle(Duration::ZERO));
+        assert!(shared.idle_evict_wait(minute).is_none());
+        while rx.try_recv().is_ok() {}
+
+        // After an eviction, a single checkout+return must wake the writer and
+        // re-arm the idle timer once the reader is back in the pool.
+        shared.with_reader(|reader| {
+            reader
+                .shrink_memory()
+                .map_err(|error| crate::service::error::index_error(&error))
+        })?;
+        assert!(matches!(rx.try_recv(), Ok(Msg::ReaderUsed)));
+        assert!(shared.idle_evict_wait(minute).is_some());
+        // Steady-state queries while already armed must not spam ReaderUsed or starve ticks.
+        shared.with_reader(|reader| {
+            reader
+                .shrink_memory()
+                .map_err(|error| crate::service::error::index_error(&error))
+        })?;
+        assert!(rx.try_recv().is_err());
+        assert!(shared.evict_idle(Duration::ZERO));
+        assert!(shared.idle_evict_wait(minute).is_none());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

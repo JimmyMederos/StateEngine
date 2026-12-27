@@ -1,7 +1,17 @@
-//! Parallel cold builder: workers read through shared custody and extract;
-//! one writer commits in bounded batches while postings accumulate as compact
-//! varints and flush in sorted chunks at finish. Custody failure aborts and
-//! clears any partial build.
+//! The parallel cold builder. Workers read through the shared custody and
+//! extract; one writer commits in batches, so readers can query every
+//! committed one. Each batch touches most pages of the token indexes, so
+//! batches grow with the build instead of rewriting those pages again and
+//! again. Reading waits on
+//! the disk and extracting on the processor, so there are more workers than
+//! may extract at once. Each worker re-verifies its scan's custody after every claim, before handing the
+//! claim's files to the writer, so no batch publishes an unverified read; a
+//! custody failure stops the build and clears what it committed.
+//!
+//! Files are numbered by sorted path before reading, so import targets get
+//! ids at once. Postings accumulate in memory as compact varints and are
+//! written once, sorted, in chunked transactions when the build ends; until
+//! then readers find committed files through `file_tok` (see [`super::read`]).
 use super::{
     Store, history, schema, varint,
     write::{self, FileRecord},
@@ -18,7 +28,7 @@ use crate::index::{
     },
     walk::{self, WalkOptions},
 };
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::{
     collections::HashMap,
     io,
@@ -31,15 +41,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Files a worker claims at once.
 const CLAIM: usize = 16;
 const MAX_WORKERS: usize = 8;
+/// Workers per one that may extract: the others wait on the disk.
 const READERS_PER_WORKER: usize = 2;
 const FINISH_CHUNK: usize = 4_096;
+/// Words a batch holds in memory at most before it is written.
 const BATCH_WORDS: usize = 500_000;
+/// A list longer than this waits for room among the words not yet written,
+/// so many files of distinct words cannot fill the memory between them.
 const LONG_LIST: usize = 4_000;
 const WORDS_AT_ONCE: usize = 4 * BATCH_WORDS;
+/// Files above this size are read and outlined only while their sizes
+/// together stay within [`LARGE_AT_ONCE`], whatever the number of workers.
 const LARGE_FILE: u64 = 1 << 20;
 const LARGE_AT_ONCE: u64 = FULL_READ_LIMIT;
+/// Distinct words a build holds in memory, a little over a gigabyte of them.
+/// Past this a file keeps the words already listed and is marked truncated.
 const MAX_VOCABULARY: usize = 8_000_000;
 
 #[derive(Clone, Debug)]
@@ -194,7 +213,9 @@ fn clear_index(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Bounded shared allowance for concurrent large-file reads and extractions.
+/// A shared allowance workers wait on: bytes of large files held at once, so
+/// several side by side never add up to more than the largest alone, and
+/// files extracted at once.
 struct Room {
     size: u64,
     taken: Mutex<u64>,
@@ -212,6 +233,7 @@ impl Room {
         }
     }
 
+    /// Wait until `wanted` fits; more than the whole room counts as all of it.
     fn hold(&self, wanted: u64) -> Hold<'_> {
         let wanted = wanted.min(self.size);
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
@@ -262,6 +284,9 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// Read files up to the end of the claim or the first long word list,
+    /// then hand them over once the root is known to have stayed in place.
+    /// False when the build is over.
     fn read_some<'p>(
         &'a self,
         claim: &mut impl Iterator<Item = (&'p String, i64)>,
@@ -357,6 +382,9 @@ impl<'c> ColdWriter<'c> {
         }
     }
 
+    /// Drain the workers, committing bounded batches. A custody failure
+    /// reported by any worker stops at once, before another batch commits;
+    /// dropping the receiver stops the other workers.
     fn consume(&mut self, receiver: Receiver<Outcome<'_>>) -> Result<Option<io::Error>> {
         let mut batch = Vec::new();
         let mut rooms = Vec::new();
@@ -438,6 +466,8 @@ impl<'c> ColdWriter<'c> {
         Ok(())
     }
 
+    /// Publish postings, df, trigrams and covering tests in bounded
+    /// transactions, then retire the cold watermark.
     fn finish(&mut self, complete: bool, manifest_digest: &[u8; 32]) -> Result<()> {
         write_postings_chunked(self.conn, &mut self.vocab.postings)?;
         write_grams_chunked(self.conn, &self.vocab.ids)?;
@@ -455,15 +485,37 @@ impl<'c> ColdWriter<'c> {
                 "SELECT DISTINCT file, spelling, kind, reexport, reexport_names FROM imp
                  WHERE target_file IS NOT NULL AND target_file NOT IN (SELECT id FROM files)",
             )?
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?
             .collect::<rusqlite::Result<_>>()?;
         tx.execute(
             "DELETE FROM imp WHERE target_file IS NOT NULL AND target_file NOT IN (SELECT id FROM files)",
             [],
         )?;
-        write::restore_unresolved_imports(&tx, &dangling)?;
+        let mut has_remaining =
+            tx.prepare_cached("SELECT 1 FROM imp WHERE file=?1 AND spelling=?2 LIMIT 1")?;
+        let mut insert_null = tx.prepare_cached(
+            "INSERT INTO imp(file, spelling, target_file, kind, reexport, reexport_names)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+        )?;
+        for (file, spelling, kind, reexport, reexport_names) in dangling {
+            if has_remaining
+                .query_row(params![file, spelling], |_| Ok(()))
+                .optional()?
+                .is_none()
+            {
+                insert_null.execute(params![file, spelling, kind, reexport, reexport_names])?;
+            }
+        }
+        drop(has_remaining);
+        drop(insert_null);
         tx.execute(
             "UPDATE meta SET discovery_complete=?1, manifest_digest=?2 WHERE singleton=1",
             params![complete, &manifest_digest[..]],
@@ -511,6 +563,9 @@ fn write_record(
     write::replace_imports(tx, id, record)
 }
 
+/// The build's vocabulary. Ids are assigned as tokens are first seen; each
+/// batch inserts its new rows sorted by token, which keeps the token indexes
+/// densely packed.
 #[derive(Default)]
 struct Vocab {
     ids: HashMap<String, i64>,
@@ -520,6 +575,8 @@ struct Vocab {
 }
 
 impl Vocab {
+    /// The id of a word from a file's text, or `None` for a new one once the
+    /// vocabulary is as large as a build may hold.
     fn intern_listed(&mut self, token: &str) -> Option<i64> {
         if self.ids.len() >= MAX_VOCABULARY {
             return self.ids.get(token).copied();
@@ -579,13 +636,14 @@ fn write_postings_chunked(conn: &mut Connection, postings: &mut [Vec<u8>]) -> Re
 
 fn write_grams_chunked(conn: &mut Connection, vocab: &HashMap<String, i64>) -> Result<()> {
     let mut grams: HashMap<u32, Vec<i64>> = HashMap::new();
-    for (token, &id) in vocab.iter().filter(|(t, _)| tokens::is_gram_token(t)) {
+    for (token, id) in vocab.iter().filter(|(t, _)| tokens::is_gram_token(t)) {
         for gram in tokens::trigrams(token) {
-            grams.entry(gram).or_default().push(id);
+            grams.entry(gram).or_default().push(*id);
         }
     }
+    // Key order fills the WITHOUT ROWID pages densely.
     let mut grams: Vec<_> = grams.into_iter().collect();
-    grams.sort_unstable_by_key(|&(gram, _)| gram);
+    grams.sort_unstable_by_key(|(gram, _)| *gram);
     for chunk in grams.chunks_mut(FINISH_CHUNK) {
         let tx = conn.transaction()?;
         let mut ins = tx.prepare_cached("INSERT INTO gram(g, toks) VALUES (?1, ?2)")?;
@@ -601,6 +659,7 @@ fn write_grams_chunked(conn: &mut Connection, vocab: &HashMap<String, i64>) -> R
     Ok(())
 }
 
+/// The in-memory file graph of one cold build.
 struct MemoryGraph<'a> {
     files: HashMap<i64, &'a CoverFile>,
     paths: HashMap<&'a str, i64>,
@@ -609,16 +668,20 @@ struct MemoryGraph<'a> {
 impl<'a> MemoryGraph<'a> {
     fn new(files: &'a [CoverFile]) -> Self {
         Self {
-            files: files.iter().map(|f| (f.id, f)).collect(),
-            paths: files.iter().map(|f| (f.path.as_str(), f.id)).collect(),
+            files: files.iter().map(|file| (file.id, file)).collect(),
+            paths: files
+                .iter()
+                .map(|file| (file.path.as_str(), file.id))
+                .collect(),
         }
     }
 }
 
 impl CoverGraph for MemoryGraph<'_> {
     fn file(&self, id: i64) -> Result<Option<CoverFile>> {
-        Ok(self.files.get(&id).map(|f| (*f).clone()))
+        Ok(self.files.get(&id).map(|file| (*file).clone()))
     }
+
     fn id_of(&self, path: &str) -> Result<Option<i64>> {
         Ok(self.paths.get(path).copied())
     }

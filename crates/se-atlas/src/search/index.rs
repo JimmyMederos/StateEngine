@@ -62,21 +62,20 @@ pub(crate) struct Plan {
 impl Plan {
     fn of(query: &str, words: &[Word], literals: &[Literal]) -> Self {
         let word = (words.len() == 1 && literals.is_empty()).then(|| query.trim().to_owned());
-        let query_exact_word = word
-            .clone()
-            .filter(|w| w.bytes().any(|b| b.is_ascii_uppercase()));
-        let compact_q =
-            tokens::compact(&query.split_whitespace().collect::<String>()).to_lowercase();
         Self {
             terms: words.len() + literals.len(),
             words: words.len(),
-            query_compact: compact_q,
-            query_exact_word,
+            query_compact: tokens::compact(&query.split_whitespace().collect::<String>())
+                .to_lowercase(),
+            query_exact_word: word
+                .clone()
+                .filter(|word| word.bytes().any(|b| b.is_ascii_uppercase())),
             query_word: word,
             ..Self::default()
         }
     }
 
+    /// A regex, which matches as one term.
     pub fn regex(need: Need) -> Self {
         Self {
             terms: 1,
@@ -87,6 +86,8 @@ impl Plan {
         }
     }
 
+    /// A text query against a tree no index describes yet: its own spelling
+    /// is all there is.
     pub fn unindexed(query: &str, words: &[Word], literals: &[Literal]) -> Self {
         let mut plan = Self::of(query, words, literals);
         for (term, word) in words.iter().enumerate() {
@@ -122,18 +123,24 @@ impl Plan {
         Ok(plan)
     }
 
+    /// The same single word without its typo matches, when it has any. The
+    /// vocabulary offers those when it lacks the word itself, but the word may
+    /// still be inside longer names or in a file not indexed yet, and then it
+    /// is no typo.
     pub fn as_spelled(&self) -> Option<Self> {
         let typo = |hit: &TermHit| hit.evidence < MatchKind::Compact.evidence();
-        if self.terms != 1 || !self.patterns.iter().any(|p| typo(&p.hit)) {
+        if self.terms != 1 || !self.patterns.iter().any(|pattern| typo(&pattern.hit)) {
             return None;
         }
         let mut plan = self.clone();
-        plan.patterns.retain(|p| !typo(&p.hit));
-        plan.symbol_tokens.retain(|t| !typo(&t.hit));
+        plan.patterns.retain(|pattern| !typo(&pattern.hit));
+        plan.symbol_tokens.retain(|token| !typo(&token.hit));
         plan.needs = vec![plan.spellings(0)];
         Some(plan)
     }
 
+    /// The same single term, found in the middle of longer words too, for when
+    /// it stands nowhere as a word of its own.
     pub fn anywhere(&self, words: &[Word], literals: &[Literal]) -> Self {
         let mut plan = self.clone();
         let literal = literals.iter().map(|literal| literal.text.as_str());
@@ -150,9 +157,12 @@ impl Plan {
         plan
     }
 
+    /// Add the literals after the words, then what every term needs.
     fn finish(&mut self, literals: &[Literal], idf: impl Fn(usize) -> u16) {
-        let words: Vec<_> = (0..self.words).map(|t| self.spellings(t)).collect();
-        self.needs.extend(words);
+        for term in 0..self.words {
+            let need = self.spellings(term);
+            self.needs.push(need);
+        }
         for (offset, literal) in literals.iter().enumerate() {
             let term = self.words + offset;
             let hit = TermHit {
@@ -187,10 +197,7 @@ impl Plan {
             let hit = TermHit {
                 kind: found.kind,
                 evidence: found.evidence,
-                idf: idf(
-                    files,
-                    usize::try_from(snapshot.effective_df(found.id)?).unwrap_or(usize::MAX),
-                ),
+                idf: idf(files, effective_df(snapshot, found.id)?),
             };
             self.token(found.id, &found.text, covers, hit);
         }
@@ -239,13 +246,16 @@ impl Plan {
         Ok(())
     }
 
+    /// How many files index the rarest word of `literal`, for weighing it;
+    /// `None` when it has no word. A word no file indexes offers its close
+    /// spellings.
     fn rarest(&mut self, snapshot: &ReadSnapshot<'_>, literal: &Literal) -> Result<Option<usize>> {
         let mut pieces = Vec::new();
         literal.need.pieces(&mut pieces);
         let mut rarest: Option<usize> = None;
         for piece in pieces {
             let df = match snapshot.token_id(piece)? {
-                Some(id) => effective_df(snapshot, id)?,
+                Some(id) => usize::try_from(snapshot.effective_df(id)?).unwrap_or(usize::MAX),
                 None => 0,
             };
             if df == 0 {
@@ -348,6 +358,7 @@ impl Plan {
         }
     }
 
+    /// The hit a file's own path makes.
     pub fn path_hit(&self, file: i64, path: &str) -> Option<Candidate> {
         let mut candidate = Candidate::new(file, path, 0, HitField::Path, self.terms);
         self.match_text(path, &mut candidate);
@@ -357,6 +368,8 @@ impl Plan {
         self.satisfied(&candidate).then_some(candidate)
     }
 
+    /// The declarations a term names in the text of a file the index has not
+    /// caught up with.
     pub fn declarations(
         &self,
         literals: &[Literal],
@@ -365,12 +378,12 @@ impl Plan {
         source: &SourceFile,
     ) -> Vec<Candidate> {
         let symbols = extract::extract(path, &source.bytes, source.prefix_only).symbols;
-        let enclosing = |s: &extract::Symbol| {
-            let mut names: Vec<String> =
-                std::iter::successors(s.parent, |&at| symbols.get(at)?.parent)
-                    .take(MAX_ANCESTORS)
-                    .filter_map(|at| Some(symbols.get(at)?.name.clone()))
-                    .collect();
+        let enclosing = |symbol: &extract::Symbol| {
+            let outward = std::iter::successors(symbol.parent, |&at| symbols.get(at)?.parent);
+            let mut names: Vec<String> = outward
+                .take(MAX_ANCESTORS)
+                .filter_map(|at| Some(symbols.get(at)?.name.clone()))
+                .collect();
             names.reverse();
             names
         };
@@ -405,6 +418,11 @@ impl Plan {
     }
 }
 
+/// Evidence of a match that no index statistic weighs.
+fn effective_df(snapshot: &ReadSnapshot<'_>, id: i64) -> Result<usize> {
+    Ok(usize::try_from(snapshot.effective_df(id)?).unwrap_or(usize::MAX))
+}
+
 fn plain(kind: MatchKind) -> TermHit {
     TermHit {
         kind,
@@ -413,6 +431,7 @@ fn plain(kind: MatchKind) -> TermHit {
     }
 }
 
+/// Whether `text` holds `word` spelled just so, and not inside a longer name.
 fn holds_word(text: &str, word: &str) -> bool {
     let outside = |c: Option<char>| c.is_none_or(|c| c != '_' && !tokens::in_part(c));
     text.match_indices(word).any(|(at, found)| {
@@ -422,11 +441,11 @@ fn holds_word(text: &str, word: &str) -> bool {
 }
 
 fn comment(text: &str) -> bool {
-    let t = text.trim_start();
-    t == "*"
+    let text = text.trim_start();
+    text == "*"
         || ["//", "/*", "* ", "# ", "-- "]
             .iter()
-            .any(|m| t.starts_with(m))
+            .any(|mark| text.starts_with(mark))
 }
 
 fn file_count(conn: &Connection) -> Result<u64> {
@@ -434,8 +453,4 @@ fn file_count(conn: &Connection) -> Result<u64> {
         .prepare_cached("SELECT count(*) FROM files")?
         .query_row([], |row| row.get(0))?;
     Ok(count.max(0) as u64)
-}
-
-fn effective_df(snapshot: &ReadSnapshot<'_>, id: i64) -> Result<usize> {
-    Ok(usize::try_from(snapshot.effective_df(id)?).unwrap_or(usize::MAX))
 }

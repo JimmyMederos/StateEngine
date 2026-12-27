@@ -82,8 +82,10 @@ pub(crate) fn configure_writer(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// While a whole index is written, widen the log and page cache to 64 MiB;
-/// restore normal limits and shrink SQLite memory afterward.
+/// While a whole index is written, move the log into the database after 64 MiB
+/// instead of 2: each time waits for the disk twice, which on a busy one took
+/// most of a first build. Also widen SQLite's page cache to 64 MiB during the
+/// cold build and restore the normal 8 MiB limit plus `shrink_memory` afterward.
 pub(crate) fn rare_checkpoints(conn: &Connection, rare: bool) -> Result<()> {
     let (pages, cache_kib) = if rare {
         (32_768, -65_536)
@@ -98,6 +100,7 @@ pub(crate) fn rare_checkpoints(conn: &Connection, rare: bool) -> Result<()> {
     Ok(())
 }
 
+/// Ask SQLite to release as much cached page memory on `conn` as possible.
 pub(crate) fn shrink_memory(conn: &Connection) -> Result<()> {
     conn.execute_batch("PRAGMA shrink_memory;")?;
     Ok(())
@@ -143,11 +146,18 @@ pub(crate) fn verdict(conn: &Connection, identity: &StoreIdentity) -> Result<Ver
     if !has_meta {
         return Ok(Verdict::Rebuild(RebuildReason::Corrupt));
     }
-    let meta: Option<(String, String, String, i64)> = conn
+    let meta = conn
         .query_row(
             "SELECT project, root, physical_root, extractor_version FROM meta WHERE singleton=1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
         )
         .optional()?;
     let Some((project, root, physical_root, extractor)) = meta else {

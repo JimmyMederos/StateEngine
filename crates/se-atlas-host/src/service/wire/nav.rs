@@ -1,7 +1,10 @@
-//! `refs` and `impact` on the wire with dirty-file freshness overlay.
+//! `refs` and `impact` on the wire. A private path and an unindexed name are
+//! different answers. A file the watcher reported changed or removed is
+//! marked stale or left out, and an answer read while changes are pending
+//! is never complete: the index may not list what the edit added.
 use super::{
-    Examined, PageBuilder, PageFacts, answer, building, cursor, file_id, note_reasons, pointer,
-    present, records, size, unknown,
+    Examined, PageBuilder, PageFacts, answer, building, cursor, file_id, pointer, present, records,
+    size, unknown,
 };
 use crate::service::{
     dirty::Change,
@@ -57,6 +60,7 @@ pub(crate) fn target(target: &AtlasTarget) -> Result<Target> {
     })
 }
 
+/// A symbol name, only among one file's definitions when the file is given.
 fn in_file(path: Option<&RelativePath>, name: String) -> Target {
     match path {
         Some(path) => Target::InFile {
@@ -67,6 +71,7 @@ fn in_file(path: Option<&RelativePath>, name: String) -> Target {
     }
 }
 
+/// The answer for a target that resolved to nothing usable.
 pub(crate) fn unresolved<T, U>(
     index: &IndexSummary,
     found: Found<U>,
@@ -98,10 +103,13 @@ pub(crate) fn unresolved<T, U>(
     }
 }
 
+/// The refusal for a path Atlas never reads.
 pub(crate) fn refused(path: &str) -> String {
     format!("{path} is private; Atlas never opens it")
 }
 
+/// How a listed file stands against the dirty paths: `None` when it was
+/// removed and must not be listed.
 fn freshness(dirty: &Dirty, path: &str) -> Option<SnapshotFreshness> {
     match dirty.change(path) {
         None => Some(SnapshotFreshness::Current),
@@ -121,8 +129,8 @@ pub(crate) fn refs(
     };
     let (start, start_lines) = match &query.next {
         Some(next) => {
-            let (f, l) = position(next)?;
-            (Some(f), l)
+            let (file, lines) = position(next)?;
+            (Some(file), lines)
         }
         None => (None, 0),
     };
@@ -164,6 +172,7 @@ pub(crate) fn refs(
         examined: Examined::of(partial, deadline),
         bytes,
     };
+    // Sized with the widest cursor, so a page that gains one still fits.
     let widest = wrap_position(usize::MAX, usize::MAX)?;
     let mut builder =
         PageBuilder::<ReferenceHit, _>::start(facts(Some(widest), refs.deadline_reached, 0))?;
@@ -192,9 +201,11 @@ pub(crate) fn refs(
             }
         }
     }
+    // The listed line the page ends on once the item or byte limit cuts it.
     let cut = builder.last.filter(|_| builder.truncated);
     let next = match cut {
         Some((group, line)) => refs.resume_after(group, line),
+        // Omit a non-progressing cursor when the deadline hit before the first resumed file.
         None => refs
             .next_cursor
             .map(|file| (file, refs.next_lines))
@@ -208,6 +219,8 @@ pub(crate) fn refs(
     builder.finish(&index, facts(next, deadline, bytes))
 }
 
+/// How a group's lines are listed, or `None` when they are left out: a
+/// name-only match the query did not ask for, or a file since removed.
 fn listed(
     group: &RefGroup,
     dirty: &Dirty,
@@ -221,10 +234,14 @@ fn listed(
     Some((accuracy, freshness(dirty, &group.path)?))
 }
 
+/// A refs page cursor: the candidate file the next page starts at and the
+/// reference lines of that file already listed.
 fn wrap_position(file: usize, lines: usize) -> Result<AtlasCursor> {
     cursor::wrap('r', &format!("{file}.{lines}"))
 }
 
+/// The position a refs cursor names; a cursor without a line count starts
+/// at the beginning of its file.
 fn position(next: &AtlasCursor) -> Result<(usize, usize)> {
     let text = cursor::unwrap('r', next)?;
     let (file, lines) = text.split_once('.').unwrap_or((text.as_str(), "0"));
@@ -234,6 +251,8 @@ fn position(next: &AtlasCursor) -> Result<(usize, usize)> {
     }
 }
 
+/// What the walk behind one impact answer found, with the index and the
+/// pending changes as they stood when it began.
 pub(crate) struct ImpactWalk {
     index: IndexSummary,
     dirty: Dirty,
@@ -319,61 +338,70 @@ fn collect_impact_nodes(
 ) -> Result<(Vec<Dependent>, Vec<Dependent>, u64)> {
     let defining = found.files.first().map(|file| file.path.as_str());
     let mut dropped = 0u64;
-    let mut build = |path: &str,
-                     chain: &[String],
-                     def: Option<&str>,
-                     accuracy: Option<Accuracy>,
-                     relation|
-     -> Result<Option<Dependent>> {
-        let Some(fresh) = freshness(dirty, path) else {
-            dropped += 1;
-            return Ok(None);
-        };
-        let file_hops = match accuracy {
-            Some(acc) => hops_for(defining, dirty, path, chain, fresh, acc)?,
-            None => Vec::new(),
-        };
-        Ok(Some(Dependent {
-            pointer: pointer(path, None, None, fresh)?,
-            symbol: None,
-            hops: Vec::new(),
-            file_hops,
-            definition: definition(def)?,
-            relation,
-        }))
-    };
     let mut dependents = Vec::new();
     for caller in &found.callers.items {
-        let acc = match caller.via {
+        let accuracy = match caller.via {
             CallerVia::NameOnly if !include_name_only => continue,
             CallerVia::Possible | CallerVia::NameOnly => Accuracy::NameOnly,
             CallerVia::Imports | CallerVia::Dependent => Accuracy::ImportedFile,
         };
-        dependents.extend(build(
+        let Some(fresh) = freshness(dirty, &caller.path) else {
+            dropped += 1;
+            continue;
+        };
+        let hops = hops_for(
+            defining,
+            dirty,
             &caller.path,
             &caller.chain,
-            caller.definition.as_deref(),
-            Some(acc),
-            caller.relation,
-        )?);
+            fresh,
+            accuracy,
+        )?;
+        dependents.push(Dependent {
+            pointer: pointer(&caller.path, None, None, fresh)?,
+            symbol: None,
+            hops: Vec::new(),
+            file_hops: hops,
+            definition: definition(caller.definition.as_deref())?,
+            relation: caller.relation,
+        });
     }
     let mut tests = Vec::new();
     for test in &found.tests.items {
         if !test.reaches() && !include_name_only {
             continue;
         }
-        let acc = match test.how {
-            Some(CoverHow::Inline) => None,
-            None | Some(CoverHow::Name) => Some(Accuracy::NameOnly),
-            Some(CoverHow::Import | CoverHow::SamePackage) => Some(Accuracy::ImportedFile),
+        let Some(fresh) = freshness(dirty, &test.path) else {
+            dropped += 1;
+            continue;
         };
-        tests.extend(build(
-            &test.path,
-            &test.chain,
-            test.definition.as_deref(),
-            acc,
-            None,
-        )?);
+        let hops = match test.how {
+            Some(CoverHow::Inline) => Vec::new(),
+            None | Some(CoverHow::Name) => hops_for(
+                defining,
+                dirty,
+                &test.path,
+                &test.chain,
+                fresh,
+                Accuracy::NameOnly,
+            )?,
+            Some(CoverHow::Import | CoverHow::SamePackage) => hops_for(
+                defining,
+                dirty,
+                &test.path,
+                &test.chain,
+                fresh,
+                Accuracy::ImportedFile,
+            )?,
+        };
+        tests.push(Dependent {
+            pointer: pointer(&test.path, None, None, fresh)?,
+            symbol: None,
+            hops: Vec::new(),
+            file_hops: hops,
+            definition: definition(test.definition.as_deref())?,
+            relation: None,
+        });
     }
     Ok((dependents, tests, dropped))
 }
@@ -418,6 +446,7 @@ fn definition(path: Option<&str>) -> Result<Option<RelativePath>> {
     path.map(RelativePath::new).transpose()
 }
 
+/// Drop the last listed rows until the answer fits, counting each.
 fn fit_impact(index: &IndexSummary, value: &mut Impact, max_bytes: usize) {
     use se_atlas::render::{drop_impact_rows, fewest_dropped, impact_rows};
     let fits = |value: &Impact| size(&answer(index, Read::Present { value })) <= max_bytes;
@@ -438,40 +467,48 @@ fn note_impact_coverage(
     pending: bool,
     dropped: u64,
 ) {
-    note_reasons(
-        index,
-        &[
-            (found.deadline_reached, CoverageReason::TimeLimit),
-            (
-                found.incomplete.unreadable_source,
-                CoverageReason::ReadFailure,
-            ),
-            (
-                found.incomplete.partial_source,
-                CoverageReason::SourceBytesLimit,
-            ),
-            (found.incomplete.limit_reached, CoverageReason::ResultLimit),
-            (found.unfollowed.is_some(), CoverageReason::UnresolvedImport),
-            (pending || dropped > 0, CoverageReason::StaleSnapshot),
-        ],
-    );
+    if found.deadline_reached {
+        index.note(CoverageReason::TimeLimit);
+    }
+    if found.incomplete.unreadable_source {
+        index.note(CoverageReason::ReadFailure);
+    }
+    if found.incomplete.partial_source {
+        index.note(CoverageReason::SourceBytesLimit);
+    }
+    if found.incomplete.limit_reached {
+        index.note(CoverageReason::ResultLimit);
+    }
+    if found.unfollowed.is_some() {
+        index.note(CoverageReason::UnresolvedImport);
+    }
+    if pending || dropped > 0 {
+        index.note(CoverageReason::StaleSnapshot);
+    }
 }
 
 fn note_refs_coverage(index: &mut IndexSummary, refs: &se_atlas::query::refs::Refs, pending: bool) {
     index.coverage.type_read.clone_from(&refs.type_read);
     index.coverage.untied_lines = Some(refs.loose as u64).filter(|lines| *lines > 0);
     index.coverage.said_lines = refs.said;
-    note_reasons(
-        index,
-        &[
-            (refs.deadline_reached, CoverageReason::TimeLimit),
-            (refs.traversal_truncated, CoverageReason::ResultLimit),
-            (refs.files_read_failed > 0, CoverageReason::ReadFailure),
-            (refs.files_partly_read > 0, CoverageReason::SourceBytesLimit),
-            (refs.unfollowed.is_some(), CoverageReason::UnresolvedImport),
-            (pending, CoverageReason::StaleSnapshot),
-        ],
-    );
+    if refs.deadline_reached {
+        index.note(CoverageReason::TimeLimit);
+    }
+    if refs.traversal_truncated {
+        index.note(CoverageReason::ResultLimit);
+    }
+    if refs.files_read_failed > 0 {
+        index.note(CoverageReason::ReadFailure);
+    }
+    if refs.files_partly_read > 0 {
+        index.note(CoverageReason::SourceBytesLimit);
+    }
+    if refs.unfollowed.is_some() {
+        index.note(CoverageReason::UnresolvedImport);
+    }
+    if pending {
+        index.note(CoverageReason::StaleSnapshot);
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
-//! Proves scoped incremental relink matches a full cold build across Rust,
-//! Go, TypeScript, and Python, and verifies cold-build cache restoration,
-//! Words::evict(), ReadSnapshot cached state, and zero-alloc tokenization.
+//! Proves incremental relink matches a full cold build across Rust custom `[lib]`,
+//! Go package/fallback directories, TypeScript dotted names, Sass partials,
+//! create-remove-create cycles, and pure in-place edits; also verifies cold-build
+//! cache_size restoration, Words::evict() full hit equivalence, and tokenizer counts.
 use se_atlas::index::{
     custody::IndexSourceRoot,
     extract::{imports::Resolver, tokens},
@@ -15,6 +16,7 @@ use std::{
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
+type EdgeDump = (Vec<(String, String, Option<String>)>, Vec<(String, String)>);
 
 struct Scratch(PathBuf);
 
@@ -46,6 +48,15 @@ impl Scratch {
         fs::remove_file(self.0.join("src").join(rel))?;
         Ok(())
     }
+
+    fn assert_matches_cold(&self, tag: &str, root: &IndexSourceRoot, inc: &Store) -> TestResult {
+        let db_dir = self.0.join(tag);
+        fs::create_dir_all(&db_dir)?;
+        let (mut fresh, _) = Store::open(&db_dir.join("atlas.db"), &identity(&self.0.join("src")))?;
+        fresh.cold_build(root, &BuildOptions::default())?;
+        assert_eq!(dump_edges(inc)?, dump_edges(&fresh)?);
+        Ok(())
+    }
 }
 
 impl Drop for Scratch {
@@ -63,8 +74,6 @@ fn identity(src: &Path) -> StoreIdentity {
     }
 }
 
-type EdgeDump = (Vec<(String, String, Option<String>)>, Vec<(String, String)>);
-
 fn dump_edges(store: &Store) -> Result<EdgeDump, Box<dyn Error>> {
     let conn = store.connection();
     let mut imp: Vec<(String, String, Option<String>)> = conn
@@ -74,7 +83,7 @@ fn dump_edges(store: &Store) -> Result<EdgeDump, Box<dyn Error>> {
              LEFT JOIN files t ON t.id = i.target_file
              ORDER BY f.path, i.spelling, coalesce(t.path, '')",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     imp.sort();
     let mut covers: Vec<(String, String)> = conn
@@ -84,19 +93,18 @@ fn dump_edges(store: &Store) -> Result<EdgeDump, Box<dyn Error>> {
              JOIN files b ON b.id = c.target_file
              ORDER BY a.path, b.path",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     covers.sort();
     Ok((imp, covers))
 }
 
 #[test]
-fn scoped_relink_matches_cold_build_across_rust_go_ts_and_python() -> TestResult {
+fn relink_matches_cold_build_across_rust_go_ts_and_python() -> TestResult {
     let scratch = Scratch::new("relink-eq")?;
     let src = scratch.0.join("src");
     fs::create_dir_all(&src)?;
 
-    // Seed multi-language repo
     scratch.write("src/lib.rs", "mod foo;\nuse crate::foo::bar;\n")?;
     scratch.write("src/foo.rs", "pub fn bar() {}\n")?;
     scratch.write("go.mod", "module example.com/demo\n")?;
@@ -121,7 +129,7 @@ fn scoped_relink_matches_cold_build_across_rust_go_ts_and_python() -> TestResult
     // Verify cold_build restored normal writer cache_size (-8192), not 64 MiB (-65536).
     let cache_size: i64 = inc_store
         .connection()
-        .pragma_query_value(None, "cache_size", |r| r.get(0))?;
+        .pragma_query_value(None, "cache_size", |row| row.get(0))?;
     assert_eq!(cache_size, -8192);
 
     let mut resolver = Resolver::from_root(
@@ -153,13 +161,17 @@ fn scoped_relink_matches_cold_build_across_rust_go_ts_and_python() -> TestResult
         inc_store.index_path(&root, &mut resolver, p)?;
     }
     inc_store.relink(&resolver)?;
+    scratch.assert_matches_cold("fresh1", &root, &inc_store)?;
 
-    fs::create_dir_all(scratch.0.join("fresh1"))?;
-    let (mut fresh_store, _) = Store::open(&scratch.0.join("fresh1/atlas.db"), &identity(&src))?;
-    fresh_store.cold_build(&root, &BuildOptions::default())?;
-    assert_eq!(dump_edges(&inc_store)?, dump_edges(&fresh_store)?);
+    // 2. Pure in-place content edit (no create/remove) + atomic save + pure deletions
+    scratch.write(
+        "web/app.ts",
+        "import { x } from './helper';\nexport const z = x + 1;\n",
+    )?;
+    inc_store.index_path(&root, &mut resolver, "web/app.ts")?;
+    inc_store.relink(&resolver)?;
+    scratch.assert_matches_cold("fresh_inplace", &root, &inc_store)?;
 
-    // 2. Atomic save (remove + recreate same path) and pure deletion (remove web/helper.ts & pkg/a.go)
     inc_store.remove_file("src/foo/bar.rs")?;
     resolver.remove("src/foo/bar.rs");
     inc_store.index_path(&root, &mut resolver, "src/foo/bar.rs")?;
@@ -168,13 +180,81 @@ fn scoped_relink_matches_cold_build_across_rust_go_ts_and_python() -> TestResult
     inc_store.index_path(&root, &mut resolver, "web/helper.ts")?;
     inc_store.index_path(&root, &mut resolver, "pkg/a.go")?;
     inc_store.relink(&resolver)?;
-
-    fs::create_dir_all(scratch.0.join("fresh2"))?;
-    let (mut fresh_store2, _) = Store::open(&scratch.0.join("fresh2/atlas.db"), &identity(&src))?;
-    fresh_store2.cold_build(&root, &BuildOptions::default())?;
-    assert_eq!(dump_edges(&inc_store)?, dump_edges(&fresh_store2)?);
+    scratch.assert_matches_cold("fresh2", &root, &inc_store)?;
 
     verify_words_evict(&scratch.0.join("inc/atlas.db"), &root)
+}
+
+#[test]
+fn relink_matches_cold_build_for_custom_lib_dotted_ts_sass_and_create_remove_create() -> TestResult
+{
+    let scratch = Scratch::new("relink-edge-cases")?;
+    let src = scratch.0.join("src");
+    fs::create_dir_all(&src)?;
+
+    // Cargo custom [lib] path, Go fallback directory, TS dotted name, Sass partial
+    scratch.write(
+        "Cargo.toml",
+        "[package]\nname = \"custom_demo\"\nversion = \"0.1.0\"\n[lib]\npath = \"custom/entry.rs\"\n",
+    )?;
+    scratch.write("custom/entry.rs", "pub mod sub;\n")?;
+    scratch.write("src/bin/app.rs", "use custom_demo::sub;\n")?;
+    scratch.write("go.mod", "module example.com/fallback\n")?;
+    scratch.write(
+        "cmd/main.go",
+        "package main\nimport \"example.com/fallback/util\"\n",
+    )?;
+    scratch.write(
+        "web/index.ts",
+        "import { svc } from './user.service';\nexport { svc };\n",
+    )?;
+    scratch.write("web/user.service.js", "export const svc = 1;\n")?;
+    scratch.write("styles/app.scss", "@use 'button';\n")?;
+    scratch.write("styles/button.scss", ".btn { color: red; }\n")?;
+
+    let root = IndexSourceRoot::open(&src)?;
+    fs::create_dir_all(scratch.0.join("inc"))?;
+    let (mut inc_store, _) = Store::open(&scratch.0.join("inc/atlas.db"), &identity(&src))?;
+    inc_store.cold_build(&root, &BuildOptions::default())?;
+
+    let mut resolver = Resolver::from_root(
+        &root,
+        [
+            "Cargo.toml",
+            "custom/entry.rs",
+            "src/bin/app.rs",
+            "go.mod",
+            "cmd/main.go",
+            "web/index.ts",
+            "web/user.service.js",
+            "styles/app.scss",
+            "styles/button.scss",
+        ],
+    );
+
+    // Add Cargo custom lib submodule, Go fallback dir file, TS dotted shadowing file, Sass partial
+    scratch.write("custom/sub.rs", "pub fn sub() {}\n")?;
+    scratch.write("util/fallback.go", "package util\nfunc F() {}\n")?;
+    scratch.write("web/user.service.ts", "export const svc = 2;\n")?;
+    scratch.write("styles/_button.scss", ".btn { color: blue; }\n")?;
+    for p in [
+        "custom/sub.rs",
+        "util/fallback.go",
+        "web/user.service.ts",
+        "styles/_button.scss",
+    ] {
+        inc_store.index_path(&root, &mut resolver, p)?;
+    }
+    // Create-remove-create cycle of a brand-new file inside one batch before relink()
+    scratch.write("styles/extra.scss", ".x {}\n")?;
+    inc_store.index_path(&root, &mut resolver, "styles/extra.scss")?;
+    scratch.remove("styles/extra.scss")?;
+    inc_store.index_path(&root, &mut resolver, "styles/extra.scss")?;
+    scratch.write("styles/extra.scss", ".x { color: green; }\n")?;
+    inc_store.index_path(&root, &mut resolver, "styles/extra.scss")?;
+
+    inc_store.relink(&resolver)?;
+    scratch.assert_matches_cold("fresh_edge", &root, &inc_store)
 }
 
 fn verify_words_evict(db: &Path, root: &IndexSourceRoot) -> TestResult {
@@ -184,10 +264,12 @@ fn verify_words_evict(db: &Path, root: &IndexSourceRoot) -> TestResult {
     let req = se_atlas::search::SearchRequest::new("helpe");
     let before = se_atlas::search::search(&reader, root, &req)?;
     assert!(!words.is_empty());
+    assert!(!before.hits.is_empty());
     words.evict();
     assert!(words.is_empty());
     let after = se_atlas::search::search(&reader, root, &req)?;
     assert_eq!(before.matches, after.matches);
+    assert_eq!(before.hits, after.hits);
     Ok(())
 }
 

@@ -12,6 +12,7 @@ use se_atlas::{
     index::{
         custody::{GuardedRead, IndexSourceRoot},
         policy::file_denied,
+        store::Reader,
     },
     query::{
         SymbolRef,
@@ -28,22 +29,38 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How often a wait for the writer looks again.
 const SETTLE_POLL: Duration = Duration::from_millis(15);
+/// Aggregate byte cap across all live texts held for one diff settlement.
 pub(crate) const MAX_SETTLED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
+/// Settled live texts for a diff, along with whether any path was skipped due
+/// to deadline or the aggregate byte budget.
 pub(crate) struct SettledTexts {
     pub texts: Vec<Option<Vec<u8>>>,
     pub incomplete: bool,
 }
 
+/// How the index stands to one file as it is on disk now.
 enum Seen {
+    /// Its whole text, which the index describes.
     Known(Vec<u8>),
+    /// Another text, or a file that is gone.
     Behind,
+    /// Not in the index, though the file is there.
     Unlisted,
+    /// Nothing to wait for: gone from both, or never read whole.
     Never,
 }
 
 impl Shared {
+    /// The live text of each path, read whole through custody, once the index
+    /// describes exactly that text. `None` for one that is gone, not indexed,
+    /// cannot be read whole, or that the writer has not caught up with by
+    /// `deadline`.
+    ///
+    /// A disk may report an edit only after the question about it (macOS), so
+    /// what the index does not know as it is now is handed to the writer.
     pub(crate) fn settled_texts(&self, paths: &[&str], deadline: Instant) -> Result<SettledTexts> {
         self.settled_texts_capped(paths, deadline, MAX_SETTLED_TOTAL_BYTES)
     }
@@ -136,6 +153,7 @@ impl Shared {
 }
 
 impl Root {
+    /// Wait until no reported edit is unindexed, or `deadline`.
     pub(crate) fn settle(&self, deadline: Instant) -> Result<()> {
         while !self.shared.dirty()?.is_empty() && Instant::now() < deadline {
             std::thread::sleep(SETTLE_POLL);
@@ -143,30 +161,47 @@ impl Root {
         Ok(())
     }
 
+    /// What a diff did to the names its files declare, and whether some of
+    /// them were not compared.
     pub(crate) fn changed_names(
         &self,
         texts: &[Texts<'_>],
         outlines: &Outlines<'_>,
     ) -> Result<(Vec<NameDelta>, bool)> {
-        self.read_index(|r| changed_names(r, texts, outlines))
+        self.shared.with_reader(|reader| {
+            changed_names(reader, texts, outlines).map_err(|e| index_error(&e))
+        })
     }
 
+    /// What still says a name the diff took from its file, by `deadline`.
     pub(crate) fn leftovers(
         &self,
         delta: &NameDelta,
         old: &mut OldImports,
         deadline: Instant,
     ) -> Result<Leftovers> {
-        let Some(source) = self.shared.source() else {
-            return Ok(Leftovers::default());
-        };
-        self.read_index(|r| leftovers(r, &source, delta, old, deadline))
+        self.read_leftovers(|reader, source| leftovers(reader, source, delta, old, deadline))
     }
 
+    /// Which of `symbols` each block that reopens a type belongs to.
     pub(crate) fn block_homes(&self, symbols: &[SymbolRef], capped: bool) -> Result<Vec<Home>> {
-        self.read_index(|r| homes(r, symbols, capped))
+        self.shared
+            .with_reader(|reader| homes(reader, symbols, capped).map_err(|e| index_error(&e)))
     }
 
+    fn read_leftovers<T: Default>(
+        &self,
+        read: impl FnOnce(&Reader, &IndexSourceRoot) -> se_atlas::index::Result<T>,
+    ) -> Result<T> {
+        let Some(source) = self.shared.source() else {
+            // Nothing was read, which `complete` false says.
+            return Ok(T::default());
+        };
+        self.shared
+            .with_reader(|reader| read(reader, &source).map_err(|e| index_error(&e)))
+    }
+
+    /// The innermost function or type in `path` that holds `line`.
     pub(crate) fn enclosing(&self, path: &str, line: u32) -> Result<Option<String>> {
         self.shared.with_reader(|reader| {
             let snapshot = reader.snapshot().map_err(|e| index_error(&e))?;
@@ -174,22 +209,32 @@ impl Root {
         })
     }
 
+    /// Whether each path is excluded by Atlas's private-file policy or ignore rules.
     pub(crate) fn excludes_paths<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Vec<bool> {
         let source = self.shared.source();
         let mut ignores = Ignores::default();
         paths
             .into_iter()
-            .map(|p| file_denied(p) || source.as_deref().is_none_or(|s| ignores.ignored(s, p)))
+            .map(|path| {
+                file_denied(path)
+                    || source
+                        .as_deref()
+                        .is_none_or(|source| ignores.ignored(source, path))
+            })
             .collect()
     }
 
+    /// The files edited since `since` (Unix milliseconds), latest first, each
+    /// with its latest edit, at most `limit`.
     pub(crate) fn latest_edits(&self, since: i64, limit: usize) -> Result<Vec<LatestEdit>> {
         self.shared
-            .with_reader(|r| latest(r.connection(), since, limit).map_err(|e| sqlite(&e)))
+            .with_reader(|reader| latest(reader.connection(), since, limit).map_err(|e| sqlite(&e)))
     }
 
+    /// Files that recent commits changed together with `targets`.
     pub(crate) fn companions(&self, targets: &[&str]) -> Result<Companions> {
-        self.read_index(|r| companions(r, targets))
+        self.shared
+            .with_reader(|reader| companions(reader, targets).map_err(|e| index_error(&e)))
     }
 
     /// The newest witnessed edits of `paths` since `since` (Unix

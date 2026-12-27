@@ -15,6 +15,7 @@ use se_atlas::index::{
 };
 use std::time::{Duration, Instant};
 
+/// After these retries, a failed reconcile waits for new dirty work or the unwatched cadence.
 pub(super) const RECONCILE_RETRIES: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_millis(500),
@@ -27,6 +28,8 @@ pub(super) struct ReconcileFailure {
 }
 
 impl Engine<'_> {
+    /// Re-index what changed since the store was last written, and remove
+    /// what discovery no longer lists (deleted, newly ignored or denied).
     fn reconcile(&mut self, rules_changed: bool) -> se_atlas::index::Result<()> {
         if self.shared.stopping() {
             return Ok(());
@@ -67,15 +70,17 @@ impl Engine<'_> {
         let mut arm = |next: Duration| {
             wait = Some(wait.map_or(next, |current| current.min(next)));
         };
-        let unwatched = UNWATCHED_RECONCILE.saturating_sub(self.last_reconcile.elapsed());
         if let Some(failure) = &self.reconcile_failure {
             match failure.next {
                 Some((at, _)) => arm(at.saturating_duration_since(now)),
-                None if self.needs_watch() => arm(unwatched),
+                // Without a watch no dirty work can arrive: retry on the unwatched cadence.
+                None if self.needs_watch() => {
+                    arm(UNWATCHED_RECONCILE.saturating_sub(self.last_reconcile.elapsed()));
+                }
                 None => {}
             }
         } else {
-            if pending || self.history.is_due() {
+            if pending {
                 arm(DEBOUNCE);
             } else if let Ok(dirty) = self.shared.dirty()
                 && let Some(rest) = self.pace.next_wake(&dirty)
@@ -83,7 +88,7 @@ impl Engine<'_> {
                 arm(rest);
             }
             if self.needs_watch() {
-                arm(unwatched);
+                arm(UNWATCHED_RECONCILE.saturating_sub(self.last_reconcile.elapsed()));
             }
             if !self.failed.is_empty() || self.unnamed_failed > 0 {
                 arm(RETRY_FAILED.saturating_sub(self.last_retry.elapsed()));
@@ -92,8 +97,11 @@ impl Engine<'_> {
                 arm(at.saturating_duration_since(now));
             }
             if self.compact_pending {
-                let idle = se_atlas::index::store::CompactPolicy::default().idle_after;
-                arm(idle.saturating_sub(self.last_write.elapsed()));
+                let policy = se_atlas::index::store::CompactPolicy::default();
+                arm(policy.idle_after.saturating_sub(self.last_write.elapsed()));
+            }
+            if self.history.is_due() {
+                arm(DEBOUNCE);
             }
             if let Some(rest) = self
                 .shared
@@ -108,6 +116,8 @@ impl Engine<'_> {
         wait
     }
 
+    /// Try unreadable files again, so a transient lock (an antivirus scan,
+    /// a sharing violation) recovers to current without an edit.
     pub(super) fn retry(&mut self) {
         self.last_retry = Instant::now();
         if self.unnamed_failed > 0 {
@@ -130,8 +140,12 @@ impl Engine<'_> {
             if self.ignores.ignored(&self.source, path) {
                 self.forget(path);
             } else {
-                let (FailedOp::Forget | FailedOp::Index) = op;
-                self.index(path);
+                match op {
+                    // When the file changed is unknown, so nobody is named.
+                    FailedOp::Forget | FailedOp::Index => {
+                        self.index(path);
+                    }
+                }
             }
         }
         self.refresh();
@@ -143,17 +157,20 @@ impl Engine<'_> {
         }
     }
 
+    /// Commit every dirty path; reconcile first when changes were lost or an
+    /// ignore rule file changed.
     pub(super) fn flush(&mut self) {
         let Ok(dirty) = self.shared.dirty() else {
             return;
         };
         let revision = dirty.revision();
-        if let Some(f) = &self.reconcile_failure
-            && !f
+        if let Some(failure) = &self.reconcile_failure {
+            let due = failure
                 .next
-                .map_or(revision != f.revision, |(at, _)| Instant::now() >= at)
-        {
-            return;
+                .map_or(revision != failure.revision, |(at, _)| Instant::now() >= at);
+            if !due {
+                return;
+            }
         }
         if self.reconcile_failure.is_none() && !self.pace.due(&dirty) {
             return;
@@ -183,17 +200,16 @@ impl Engine<'_> {
                 dirty.end_reconcile(token);
             }
         }
-        let mut settled = 0;
+        let mut done = Vec::with_capacity(paths.len());
         for path in &paths {
             if self.shared.stopping() {
                 break;
             }
             self.commit(path);
-            settled += 1;
+            done.push(path);
         }
         if let Ok(mut dirty) = self.shared.dirty() {
-            paths[..settled]
-                .iter()
+            done.into_iter()
                 .for_each(|p| dirty.settle(&p.path, p.serial));
         }
         self.compact();
@@ -246,6 +262,8 @@ impl Engine<'_> {
         }
     }
 
+    /// Write one dirty path. A path the ignore rules exclude is removed, not
+    /// read; a removed name also drops every indexed file below it.
     pub(super) fn commit(&mut self, path: &DirtyPath) {
         if path.change == Change::Removed {
             match reconcile::under(&self.store, &path.path) {
@@ -272,11 +290,14 @@ impl Engine<'_> {
         if let Err(error) = authorship::settle(self.shared, self.store.connection(), path, recorded)
         {
             crate::service::report("An edit stays unattributed", &error);
-        } else {
-            self.sync_counts_changes();
         }
+        self.sync_counts_changes();
     }
 
+    /// Settle the links a batch left across files, then publish file counts
+    /// and the generation. A failed relink stays noted in the store and is
+    /// tried again on a backoff ([`Self::relink_due`]), never by a reconcile:
+    /// the walk would not clear it, so the writer would spin.
     pub(super) fn refresh(&mut self) {
         let unlinked = match self.store.relink(&self.resolver) {
             Ok(()) => {
@@ -303,12 +324,7 @@ impl Engine<'_> {
                 .saturating_add_signed(counted.delta);
             progress.batch_running = false;
             progress.counts.failed = self.failed.len() as u64 + self.unnamed_failed;
-            progress.named.failed = self
-                .failed
-                .keys()
-                .take(crate::service::settle::NAMED)
-                .cloned()
-                .collect();
+            progress.named.failed = self.failed.keys().take(NAMED).cloned().collect();
             match snapshot {
                 Ok(counts) => {
                     counts.apply(&mut progress);
@@ -342,10 +358,11 @@ pub(super) struct StoreCounts {
 
 impl StoreCounts {
     pub(super) fn apply(self, progress: &mut crate::service::settle::Progress) {
-        let c = &mut progress.counts;
-        (c.indexed, c.extract_failed, c.truncated_files) =
-            (self.indexed, self.extract_failed, self.truncated_files);
-        (c.resolved_references, c.name_only_references) = (self.resolved_refs, self.name_only_refs);
+        progress.counts.indexed = self.indexed;
+        progress.counts.extract_failed = self.extract_failed;
+        progress.counts.truncated_files = self.truncated_files;
+        progress.counts.resolved_references = self.resolved_refs;
+        progress.counts.name_only_references = self.name_only_refs;
         progress.named.extract_failed = self.extract_failed_names;
         progress.named.truncated = self.truncated_names;
         progress.generation = Some(self.generation);
@@ -356,6 +373,10 @@ impl StoreCounts {
     }
 }
 
+/// Reuse cached table counts when `conn.total_changes()` matches our tracked writes;
+/// otherwise rescan. Even on a cache hit, probe `files` (`LIMIT 1`) alongside `meta`
+/// so a damaged or missing `files` table fails closed as `Unreadable` rather than
+/// serving stale cached counts.
 pub(super) fn refresh_counts(
     cache: &mut Option<StoreCounts>,
     conn: &rusqlite::Connection,
@@ -377,6 +398,7 @@ pub(super) fn refresh_counts(
     Ok(fresh)
 }
 
+/// Read one file's contribution to `(flags, resolved_refs, name_only_refs)` for incremental cache updates.
 pub(super) fn file_contrib(
     conn: &rusqlite::Connection,
     path: &str,
@@ -387,17 +409,18 @@ pub(super) fn file_contrib(
             "SELECT coalesce(f.flags, 0), count(i.target_file), count(i.file) - count(i.target_file)
              FROM files f LEFT JOIN imp i ON i.file = f.id WHERE f.path=?1 GROUP BY f.id",
         )?
-        .query_row([path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row([path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
-    Ok(row.map(|(f, res, nom)| {
+    Ok(row.map(|(file_flags, resolved, name_only)| {
         (
-            u32::try_from(f).unwrap_or(0),
-            u64::try_from(res).unwrap_or(0),
-            u64::try_from(nom).unwrap_or(0),
+            u32::try_from(file_flags).unwrap_or(0),
+            u64::try_from(resolved).unwrap_or(0),
+            u64::try_from(name_only).unwrap_or(0),
         )
     }))
 }
 
+/// Incrementally adjust the cached counts after a single-file write; invalidates on flag transitions.
 pub(super) fn update_cached_file(
     cache: &mut Option<StoreCounts>,
     conn: &rusqlite::Connection,
@@ -407,16 +430,22 @@ pub(super) fn update_cached_file(
     let tracked = flags::EXTRACT_FAILED | flags::TRUNCATED;
     let ok = (|| -> Option<()> {
         let old = before?;
-        let (nf, nres, nnom) = file_contrib(conn, path).ok()??;
-        let c = cache.as_mut()?;
-        let (of, ores, onom) = old.unwrap_or((0, 0, 0));
-        if (of | nf) & tracked != 0 {
+        let (new_flags, new_resolved, new_name_only) = file_contrib(conn, path).ok()??;
+        let cached = cache.as_mut()?;
+        let (old_flags, old_resolved, old_name_only) = old.unwrap_or((0, 0, 0));
+        if (old_flags | new_flags) & tracked != 0 {
             return None;
         }
-        c.indexed += u64::from(old.is_none());
-        c.resolved_refs = c.resolved_refs.checked_sub(ores)?.checked_add(nres)?;
-        c.name_only_refs = c.name_only_refs.checked_sub(onom)?.checked_add(nnom)?;
-        c.total_changes = conn.total_changes();
+        cached.indexed += u64::from(old.is_none());
+        cached.resolved_refs = cached
+            .resolved_refs
+            .checked_sub(old_resolved)?
+            .checked_add(new_resolved)?;
+        cached.name_only_refs = cached
+            .name_only_refs
+            .checked_sub(old_name_only)?
+            .checked_add(new_name_only)?;
+        cached.total_changes = conn.total_changes();
         Some(())
     })();
     if ok.is_none() {
@@ -427,71 +456,71 @@ pub(super) fn update_cached_file(
 pub(super) fn read_store_counts(
     conn: &rusqlite::Connection,
 ) -> se_atlas::index::Result<StoreCounts> {
-    let to_u64 = |v: i64| u64::try_from(v).map_err(|_| IndexError::Corrupt("negative store count"));
-    let (idx, ef, tf): (i64, i64, i64) = conn
+    let to_u64 = |value: i64| -> se_atlas::index::Result<u64> {
+        u64::try_from(value).map_err(|_| IndexError::Corrupt("negative store count"))
+    };
+    let (indexed, extract_failed, truncated_files) = conn
         .prepare_cached(
             "SELECT count(*), coalesce(sum(CASE WHEN flags & ?1 != 0 THEN 1 ELSE 0 END), 0),
-                    coalesce(sum(CASE WHEN flags & ?2 != 0 THEN 1 ELSE 0 END), 0) FROM files",
+                    coalesce(sum(CASE WHEN flags & ?2 != 0 THEN 1 ELSE 0 END), 0)
+             FROM files",
         )?
         .query_row(
             [
                 i64::from(flags::EXTRACT_FAILED),
                 i64::from(flags::TRUNCATED),
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-    let (indexed, extract_failed, truncated_files) = (to_u64(idx)?, to_u64(ef)?, to_u64(tf)?);
-    let generation = to_u64(conn.query_row(
-        "SELECT generation FROM meta WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )?)?;
-    let (res, nom): (i64, i64) = conn
+    let (resolved_refs, name_only_refs) = conn
         .prepare_cached("SELECT count(target_file), count(*) - count(target_file) FROM imp")?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let generation = conn
+        .prepare_cached("SELECT generation FROM meta WHERE singleton=1")?
+        .query_row([], |row| row.get(0))?;
+    let (indexed, extract_failed, truncated_files) = (
+        to_u64(indexed)?,
+        to_u64(extract_failed)?,
+        to_u64(truncated_files)?,
+    );
     let named = |flag: u32| -> se_atlas::index::Result<Vec<(String, i64)>> {
-        let mut s = conn.prepare_cached(
+        let mut select = conn.prepare_cached(
             "SELECT path, coalesce(size, 0) FROM files WHERE flags & ?1 != 0 ORDER BY path LIMIT ?2",
         )?;
-        Ok(s.query_map([i64::from(flag), NAMED as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+        let rows = select.query_map([i64::from(flag), NAMED as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
-    let extract_failed_names = if extract_failed > 0 {
-        named(flags::EXTRACT_FAILED)?
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let truncated_names = if truncated_files > 0 {
-        named(flags::TRUNCATED)?
-            .into_iter()
-            .map(|(p, sz)| {
-                if u64::try_from(sz).is_ok_and(|s| s > FULL_READ_LIMIT) {
-                    format!(
-                        "{p} (only its first {} MiB are read)",
-                        FULL_READ_LIMIT >> 20
-                    )
-                } else {
-                    format!("{p} (more words, declarations or imports than are kept)")
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
+    let over = |(path, size): (String, i64)| {
+        let past_the_read = u64::try_from(size).is_ok_and(|size| size > FULL_READ_LIMIT);
+        let what = if past_the_read {
+            format!("only its first {} MiB are read", FULL_READ_LIMIT >> 20)
+        } else {
+            "more words, declarations or imports than are kept".to_owned()
+        };
+        format!("{path} ({what})")
     };
     Ok(StoreCounts {
-        extract_failed_names,
-        truncated_names,
+        extract_failed_names: if extract_failed > 0 {
+            named(flags::EXTRACT_FAILED)?
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        truncated_names: if truncated_files > 0 {
+            named(flags::TRUNCATED)?.into_iter().map(over).collect()
+        } else {
+            Vec::new()
+        },
         indexed,
-        generation,
+        generation: to_u64(generation)?,
         extract_failed,
         truncated_files,
-        resolved_refs: to_u64(res)?,
-        name_only_refs: to_u64(nom)?,
+        resolved_refs: to_u64(resolved_refs)?,
+        name_only_refs: to_u64(name_only_refs)?,
         total_changes: conn.total_changes(),
     })
 }

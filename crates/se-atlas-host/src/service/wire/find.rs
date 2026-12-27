@@ -1,4 +1,7 @@
-//! `find` on the wire: index search overlaid with live dirty files.
+//! `find`: one search over the index and the files, with every file that
+//! changed since it was indexed read as it is now, so an edited or new file
+//! ranks like any other and a stale line never shows. Close spellings offered
+//! when nothing matched are a labelled fallback, never ordinary hits.
 use super::{
     Examined, PageBuilder, PageFacts, answer, check_scope, cursor, file_id, kind, language_tags,
     page_of, pointer, present, size, span, unknown,
@@ -35,7 +38,9 @@ use se_types::{
 };
 use std::{borrow::Cow, collections::BTreeSet, time::Duration};
 
+/// Ranking version reported with every v5 hit.
 pub const RANK_VERSION: u32 = 6;
+/// Whole-response ceiling when bodies are included.
 const FULL_RESPONSE: usize = 12 * 1024;
 
 pub(crate) fn find(
@@ -77,12 +82,10 @@ pub(crate) fn find(
             return Err(SeError::new(missing));
         }
     }
-    let offset = query
-        .next
-        .as_ref()
-        .map(decode_cursor)
-        .transpose()?
-        .unwrap_or(0);
+    let offset = match &query.next {
+        Some(next) => decode_cursor(next)?,
+        None => 0,
+    };
     shared.with_reader(|reader| {
         let conn = reader.connection();
         let mut request = request(query, offset);
@@ -122,6 +125,9 @@ pub(crate) fn find(
     })
 }
 
+/// Whether there may be files the index misses that `dirty` does not name: too
+/// many changed, the watcher lost some, some could not be read when they were
+/// indexed, or the tree is still being compared with the index.
 fn unsettled(index: &IndexSummary, dirty: &Dirty) -> bool {
     dirty.overflowed
         || index.coverage.failed_files > 0
@@ -145,6 +151,7 @@ fn unsettled(index: &IndexSummary, dirty: &Dirty) -> bool {
         }
 }
 
+/// Hand files found changed to the writer.
 pub(crate) fn report<'p>(shared: &Shared, stale: impl Iterator<Item = &'p str>) {
     if let Ok(mut set) = shared.dirty() {
         for path in stale {
@@ -154,12 +161,17 @@ pub(crate) fn report<'p>(shared: &Shared, stale: impl Iterator<Item = &'p str>) 
     shared.send(Msg::Wake);
 }
 
+/// What one answer is made from: the search's connection and root, the index
+/// summary taken when the query began, and what was learned of the files.
 struct View<'a> {
     conn: &'a Connection,
     source: &'a IndexSourceRoot,
     index: &'a IndexSummary,
+    /// Files whose rows are known to describe them as they are now.
     verified: BTreeSet<&'a str>,
+    /// Files read instead of their index rows.
     changed: BTreeSet<&'a str>,
+    /// Files the index was found behind on without having been told.
     behind: usize,
 }
 
@@ -190,35 +202,37 @@ fn request(query: &FindQuery, offset: usize) -> SearchRequest {
         }
         _ => query.query.as_str().to_owned(),
     };
-    SearchRequest {
-        mode: if query.regex {
-            QueryMode::Regex
-        } else {
-            QueryMode::Text
-        },
-        kind: filter(query.kind),
-        ideas: match query.mode {
-            None => Ideas::Auto,
-            Some(SearchMode::Related) => Ideas::Only,
-            Some(
-                SearchMode::Exact | SearchMode::Literal | SearchMode::Phrase | SearchMode::Broad,
-            ) => Ideas::Off,
-        },
-        in_paths: query
-            .scope
-            .paths
-            .iter()
-            .map(|p| p.as_str().to_owned())
-            .collect(),
-        languages: language_tags(&query.scope.languages),
-        offset,
-        limit: usize::from(query.budget.max_results),
-        max_bytes: se_atlas::search::MAX_MAX_BYTES,
-        deadline: deadline(query.budget.work),
-        ..SearchRequest::new(text)
-    }
+    let mut request = SearchRequest::new(text);
+    request.mode = if query.regex {
+        QueryMode::Regex
+    } else {
+        QueryMode::Text
+    };
+    request.kind = filter(query.kind);
+    request.ideas = match query.mode {
+        None => Ideas::Auto,
+        Some(SearchMode::Related) => Ideas::Only,
+        Some(SearchMode::Exact | SearchMode::Literal | SearchMode::Phrase | SearchMode::Broad) => {
+            Ideas::Off
+        }
+    };
+    request.in_paths = query
+        .scope
+        .paths
+        .iter()
+        .map(|path| path.as_str().to_owned())
+        .collect();
+    request.languages = language_tags(&query.scope.languages);
+    request.offset = offset;
+    request.limit = usize::from(query.budget.max_results);
+    request.max_bytes = se_atlas::search::MAX_MAX_BYTES;
+    request.deadline = deadline(query.budget.work);
+    request
 }
 
+/// The usual work budget covers index lookups; a search also reads every file
+/// that may match, for which it gets its own. A caller that asked for less
+/// than usual is held to what it asked for.
 fn deadline(work: Duration) -> Duration {
     if work < ATLAS_SOFT_WORK {
         work
@@ -274,6 +288,7 @@ fn assemble(
     finish(view, &index, query, rest, &shape)
 }
 
+/// The answer read past what the index holds: it is updating, never current.
 fn updating(index: &mut IndexSummary, pending: usize) {
     let pending = pending.max(1) as u64;
     index.note(CoverageReason::StaleSnapshot);
@@ -290,15 +305,20 @@ fn updating(index: &mut IndexSummary, pending: usize) {
     }
 }
 
+/// How one page is cut and labelled.
 struct Shape {
+    /// Hits before the page.
     offset: usize,
     examined: Examined,
     stats: TextSearchStats,
+    /// Every hit there is to page through, as far as the search looked.
     total: usize,
+    /// There are more hits than those handed to the page.
     more: bool,
     guesses: bool,
 }
 
+/// Distinct files of the answer, in rank order, not read as they are already.
 fn answer_files(outcome: &SearchOutcome, changed: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for hit in &outcome.hits {
@@ -345,6 +365,8 @@ fn finish(
     if query.full {
         budget.max_bytes = budget.max_bytes.min(FULL_RESPONSE as u32);
     }
+    // Sized with the longest cursor, mode and omitted-body count, so a page
+    // that gains any of them still fits.
     let widest = encode_cursor(MAX_OFFSET)?;
     let mut empty = results(index, query, Vec::new(), Some(widest), 0, shape)?;
     empty.mode = SearchMode::Literal;
@@ -352,7 +374,8 @@ fn finish(
     count_left(&mut empty, rows.len());
     let base = size(&answer(index, Read::Present { value: empty }));
     let mut builder = PageBuilder::new(base, budget);
-    let (mut bodies_omitted, mut body_bytes) = (0u16, 0usize);
+    let mut bodies_omitted: u16 = 0;
+    let mut body_bytes = 0usize;
     let mut guesses = query.guesses.map_or(usize::MAX, usize::from);
     for (at, row) in rows.iter().enumerate() {
         let guess = row.match_kind == MatchKind::Idea;
@@ -364,7 +387,7 @@ fn finish(
         let escaped_body_len = hit
             .body
             .as_ref()
-            .map_or(0, |b| se_atlas::render::escape_body(&b.text).len());
+            .map_or(0, |body| se_atlas::render::escape_body(&body.text).len());
         let mut omitted_this = false;
         if hit.body.is_some() && body_bytes + escaped_body_len > FULL_RESPONSE / 2 {
             hit.body = None;
@@ -386,6 +409,7 @@ fn finish(
                 0
             },
         );
+        // The first hit must fit, or the page could never progress.
         if builder.items.is_empty()
             && builder.bytes + cost > budget.max_bytes as usize
             && hit.body.take().is_some()
@@ -417,6 +441,7 @@ fn finish(
     present(index, value, query.budget)
 }
 
+/// Add the rows this page left out to those the search itself did.
 fn count_left(results: &mut SearchResults, left: usize) {
     if let Some(stats) = &mut results.text {
         stats.omitted_matches += left as u64;
@@ -496,9 +521,11 @@ fn search_hit(view: &View<'_>, full: bool, hit: &Hit) -> Result<SearchHit> {
         (span.start.byte_column, span.end.byte_column) = (hit.column, hit.column);
     }
     let mode = mode_of(matched);
-    let body = (full && line > 0)
-        .then(|| body(view.source, path, line, hit.column))
-        .flatten();
+    let body = if full && line > 0 {
+        body(view.source, path, line, hit.column)
+    } else {
+        None
+    };
     Ok(SearchHit {
         target: HitTarget::Code(CodeHit {
             pointer,
@@ -507,8 +534,10 @@ fn search_hit(view: &View<'_>, full: bool, hit: &Hit) -> Result<SearchHit> {
             kind: hit.symbol_kind.map(kind),
             method: method(field, matched),
             accuracy: None,
+            // An edit not yet indexed may have moved the outline's lines.
             enclosing_name: match (indexed, field, matched) {
                 (true, HitField::Body, _) => enclosing_name(view.conn, path, line)?,
+                // Nobody asked for the name, so it has to say whose it is.
                 (true, _, MatchKind::Idea) => owner(view.conn, path, line)?,
                 _ => None,
             },
@@ -548,71 +577,79 @@ fn method(field: HitField, matched: MatchKind) -> FindMethod {
     }
 }
 
-fn query_opt<T>(
-    conn: &Connection,
-    sql: &str,
-    params: impl rusqlite::Params,
-    map: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-) -> Result<Option<T>> {
-    conn.prepare_cached(sql)
-        .and_then(|mut s| s.query_row(params, map).optional())
-        .map_err(|e| sqlite(&e))
-}
-
 fn indexed_hash(conn: &Connection, path: &str) -> Result<Option<[u8; 32]>> {
-    Ok(super::hash(query_opt(
-        conn,
-        "SELECT hash FROM files WHERE path=?1 AND hash IS NOT NULL",
-        [path],
-        |r| r.get(0),
-    )?))
+    let blob: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT hash FROM files WHERE path=?1 AND hash IS NOT NULL")
+        .and_then(|mut select| select.query_row([path], |row| row.get(0)).optional())
+        .map_err(|e| sqlite(&e))?;
+    Ok(super::hash(blob))
 }
 
 fn symbol_key(conn: &Connection, path: &str, line: u32) -> Result<Option<[u8; 32]>> {
-    let sql = "SELECT s.key FROM sym s JOIN files f ON f.id = s.file WHERE f.path=?1 AND s.line=?2 ORDER BY s.kind IN (21, 22), s.id LIMIT 1";
-    Ok(super::hash(query_opt(
-        conn,
-        sql,
-        rusqlite::params![path, line],
-        |r| r.get(0),
-    )?))
+    let blob: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT s.key FROM sym s JOIN files f ON f.id = s.file
+             WHERE f.path=?1 AND s.line=?2 ORDER BY s.kind IN (21, 22), s.id LIMIT 1",
+        )
+        .and_then(|mut select| {
+            select
+                .query_row(rusqlite::params![path, line], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|e| sqlite(&e))?;
+    Ok(super::hash(blob))
 }
 
+/// The innermost function or type whose body holds `line`, not a field or
+/// enum value, and not one the line itself declares.
 pub(crate) fn enclosing_name(conn: &Connection, path: &str, line: u32) -> Result<Option<String>> {
-    let sql =
-        "SELECT v.tok, s.sig FROM sym s JOIN files f ON f.id = s.file JOIN vocab v ON v.id = s.name
+    let members = [V5Kind::Variant.code(), V5Kind::Field.code()];
+    conn.prepare_cached(
+        "SELECT v.tok, s.sig FROM sym s JOIN files f ON f.id = s.file
+         JOIN vocab v ON v.id = s.name
          WHERE f.path=?1 AND s.line<?2 AND s.end_line>=?2 AND s.kind NOT IN (?3, ?4)
-         ORDER BY s.end_line - s.line, s.id DESC LIMIT 1";
-    let p = rusqlite::params![path, line, V5Kind::Variant.code(), V5Kind::Field.code()];
-    query_opt(conn, sql, p, |r| {
-        Ok(display_name(
-            r.get::<_, Option<String>>(1)?.as_deref(),
-            &r.get::<_, String>(0)?,
-        ))
-    })
-}
-
-fn owner(conn: &Connection, path: &str, line: u32) -> Result<Option<String>> {
-    let sql = "SELECT owner.kind, v.tok, owner.sig FROM sym s JOIN files f ON f.id = s.file
-         JOIN sym owner ON owner.id = s.parent JOIN vocab v ON v.id = owner.name
-         WHERE f.path=?1 AND s.line=?2 ORDER BY s.id LIMIT 1";
-    let row = query_opt(conn, sql, rusqlite::params![path, line], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-        ))
-    })?;
-    Ok(
-        row.and_then(|(kind, lower, sig)| match V5Kind::from_code(kind) {
-            Some(V5Kind::Module | V5Kind::Namespace) | None => None,
-            Some(V5Kind::Impl) if sig.as_deref().is_some_and(|s| s.starts_with("impl")) => sig,
-            Some(_) => Some(display_name(sig.as_deref(), &lower)),
-        }),
+         ORDER BY s.end_line - s.line, s.id DESC LIMIT 1",
     )
+    .and_then(|mut select| {
+        let row = rusqlite::params![path, line, members[0], members[1]];
+        let name = |row: &rusqlite::Row<'_>| {
+            let (lower, sig): (String, Option<String>) = (row.get(0)?, row.get(1)?);
+            Ok(display_name(sig.as_deref(), &lower))
+        };
+        select.query_row(row, name).optional()
+    })
+    .map_err(|e| sqlite(&e))
 }
 
+/// The type or `impl` block a definition belongs to, as declared.
+fn owner(conn: &Connection, path: &str, line: u32) -> Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT owner.kind, v.tok, owner.sig FROM sym s JOIN files f ON f.id = s.file
+         JOIN sym owner ON owner.id = s.parent JOIN vocab v ON v.id = owner.name
+         WHERE f.path=?1 AND s.line=?2 ORDER BY s.id LIMIT 1",
+    )
+    .and_then(|mut select| {
+        let named = |row: &rusqlite::Row<'_>| {
+            let (kind, lower, sig): (i64, String, Option<String>) =
+                (row.get(0)?, row.get(1)?, row.get(2)?);
+            let whole = sig.as_deref().and_then(|sig| sig.strip_prefix("impl"));
+            Ok(match V5Kind::from_code(kind) {
+                Some(V5Kind::Module | V5Kind::Namespace) | None => None,
+                Some(V5Kind::Impl) if whole.is_some() => sig,
+                Some(_) => Some(display_name(sig.as_deref(), &lower)),
+            })
+        };
+        select
+            .query_row(rusqlite::params![path, line], named)
+            .optional()
+    })
+    .map(Option::flatten)
+    .map_err(|e| sqlite(&e))
+}
+
+/// Up to two lines either side of a hit, read live through custody.
 fn body(source: &IndexSourceRoot, path: &str, line: u32, column: u32) -> Option<HitBody> {
+    /// Bytes past which a line shows only the part around its match.
     const LONG_LINE: usize = 2_000;
     let Ok(GuardedRead::Source(file)) = source.read_guarded_file(path) else {
         return None;

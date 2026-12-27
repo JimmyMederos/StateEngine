@@ -1,4 +1,7 @@
-//! Compare discovered files' size and mtime through custody against the store.
+//! Find what changed while nothing was watching: compare each discovered
+//! file's size and modification time, read through custody without reading
+//! its bytes, against what the store last indexed. New, changed and vanished
+//! paths come back; the writer re-indexes only those.
 use se_atlas::index::{
     IndexError, Result,
     custody::{GuardedOpen, IndexSourceRoot},
@@ -11,37 +14,53 @@ use std::{
     thread,
 };
 
+/// The size and time read back for a link, which the store keeps without
+/// either: only its name counts.
 pub(crate) const LINK_FACTS: (i64, i64) = (-1, -1);
 const MAX_STAT_WORKERS: usize = 8;
 const STAT_CHUNK: usize = 64;
 
+/// What a stat walk found against the store.
 #[derive(Debug, Default)]
 pub(crate) struct Delta {
+    /// New or changed discovered files to read again, sorted.
     pub changed: Vec<String>,
+    /// Indexed files discovery no longer lists (deleted, ignored or denied),
+    /// to remove rather than read again, sorted.
     pub gone: Vec<String>,
+    /// Discovered files whose stats could not be read (a sharing violation,
+    /// no permission); each is retried later, and the root is partial.
     pub failed: Vec<String>,
 }
 
+/// Compare discovered files with what the store last indexed. One file that
+/// cannot be examined is recorded, never fatal to the whole root.
 pub(crate) fn changed(
     store: &Store,
     source: &IndexSourceRoot,
     discovered: &Discovery,
 ) -> Result<Delta> {
-    let mut indexed: HashMap<String, (i64, i64)> = store
-        .connection()
-        .prepare_cached("SELECT path, coalesce(size, -1), coalesce(mtime_ns, -1) FROM files")?
-        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-        .collect::<rusqlite::Result<_>>()?;
+    let mut indexed: HashMap<String, (i64, i64)> = HashMap::new();
+    {
+        let mut select = store
+            .connection()
+            .prepare_cached("SELECT path, coalesce(size, -1), coalesce(mtime_ns, -1) FROM files")?;
+        let rows = select.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
+        for row in rows {
+            let (path, facts) = row?;
+            indexed.insert(path, facts);
+        }
+    }
     let mut out = Delta::default();
     for path in &discovered.links {
         if indexed.remove(path) != Some(LINK_FACTS) {
             out.changed.push(path.clone());
         }
     }
-    let work: Vec<_> = discovered
+    let work: Vec<(&str, Option<(i64, i64)>)> = discovered
         .files
         .iter()
-        .map(|p| (p.as_str(), indexed.remove(p)))
+        .map(|path| (path.as_str(), indexed.remove(path)))
         .collect();
     stat_all(source, &work, &mut out)?;
     out.changed.sort_unstable();
@@ -51,6 +70,7 @@ pub(crate) fn changed(
     Ok(out)
 }
 
+/// Stat discovered files in bounded parallel chunks while preserving root custody checks.
 fn stat_all(
     source: &IndexSourceRoot,
     work: &[(&str, Option<(i64, i64)>)],
@@ -67,25 +87,27 @@ fn stat_all(
     if workers <= 1 {
         return work
             .chunks(STAT_CHUNK)
-            .try_for_each(|c| stat_chunk(source, c, &mut out.changed, &mut out.failed));
+            .try_for_each(|chunk| stat_chunk(source, chunk, &mut out.changed, &mut out.failed));
     }
-    let (next, aborted) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
     let parts = thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| scope.spawn(|| run_worker(source, work, &next, &aborted)))
             .collect();
         handles
             .into_iter()
-            .map(|h| {
-                h.join()
+            .map(|handle| {
+                handle
+                    .join()
                     .unwrap_or_else(|_| Err(IndexError::Io(std::io::Error::other("stat panic"))))
             })
             .collect::<Vec<_>>()
     });
     for part in parts {
-        let (chg, fail) = part?;
-        out.changed.extend(chg);
-        out.failed.extend(fail);
+        let (changed, failed) = part?;
+        out.changed.extend(changed);
+        out.failed.extend(failed);
     }
     Ok(())
 }
@@ -96,19 +118,20 @@ fn run_worker(
     next: &AtomicUsize,
     aborted: &AtomicBool,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let (mut chg, mut fail) = (Vec::new(), Vec::new());
+    let mut changed = Vec::new();
+    let mut failed = Vec::new();
     while !aborted.load(Ordering::Acquire) {
         let start = next.fetch_add(STAT_CHUNK, Ordering::Relaxed);
         if start >= work.len() {
             break;
         }
         let end = (start + STAT_CHUNK).min(work.len());
-        if let Err(err) = stat_chunk(source, &work[start..end], &mut chg, &mut fail) {
+        if let Err(error) = stat_chunk(source, &work[start..end], &mut changed, &mut failed) {
             aborted.store(true, Ordering::Release);
-            return Err(err);
+            return Err(error);
         }
     }
-    Ok((chg, fail))
+    Ok((changed, failed))
 }
 
 fn stat_chunk(
@@ -123,7 +146,7 @@ fn stat_chunk(
         reads
             .open(path)
             .map_err(IndexError::from)
-            .and_then(|o| open_facts(source, path, o))
+            .and_then(|opened| open_facts(source, path, opened))
             .is_ok_and(|facts| {
                 if known.is_none() || facts != known {
                     local.push(path.to_owned());
@@ -141,6 +164,7 @@ fn stat_chunk(
             Ok(facts) if known.is_some() && facts == known => {}
             Ok(_) => changed.push(path.to_owned()),
             Err(_) => {
+                // A replaced root is not one unreadable file.
                 source.check()?;
                 failed.push(path.to_owned());
             }
@@ -149,15 +173,19 @@ fn stat_chunk(
     Ok(())
 }
 
+/// Indexed files below `directory`. A watcher that cannot tell a removed
+/// directory from a removed file reports the name alone; its files go too.
 pub(crate) fn under(store: &Store, directory: &str) -> Result<Vec<String>> {
-    let mut sel = store
+    // '0' sorts right after '/', so this range is exactly `directory/...`.
+    let mut select = store
         .connection()
         .prepare_cached("SELECT path FROM files WHERE path > ?1 || '/' AND path < ?1 || '0'")?;
-    Ok(sel
-        .query_map([directory], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
+    let rows = select.query_map([directory], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Size and modification time as the store records them, `None` when the
+/// name no longer denotes a readable regular file or a link.
 pub(crate) fn stat(source: &IndexSourceRoot, path: &str) -> Result<Option<(i64, i64)>> {
     open_facts(source, path, source.open_guarded_file(path)?)
 }
@@ -169,10 +197,10 @@ fn open_facts(
 ) -> Result<Option<(i64, i64)>> {
     Ok(match opened {
         GuardedOpen::File(file) => {
-            let rev = file.opened_revision();
+            let revision = file.opened_revision();
             Some((
-                i64::try_from(rev.size).unwrap_or(i64::MAX),
-                i64::try_from(rev.mtime_unix_nanos).unwrap_or(i64::MAX),
+                i64::try_from(revision.size).unwrap_or(i64::MAX),
+                i64::try_from(revision.mtime_unix_nanos).unwrap_or(i64::MAX),
             ))
         }
         GuardedOpen::Refused if source.is_link(path)? => Some(LINK_FACTS),

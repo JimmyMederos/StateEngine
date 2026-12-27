@@ -1,4 +1,8 @@
-//! Single-writer Atlas index engine: cold build, debounced dirty commits, relink, compaction, and idle eviction.
+//! The single writer of one root. It opens the store, arms the watcher,
+//! builds or reconciles, then commits watcher batches: changes are coalesced
+//! for [`DEBOUNCE`] after the last event (at most [`MAX_DEBOUNCE`] after the
+//! first) and written path by path, with lazy delta compaction when due.
+//! Every long loop checks for a stop between files, so shutdown is prompt.
 mod batch;
 mod git;
 mod pace;
@@ -29,10 +33,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Quiet time that ends a burst.
 pub const DEBOUNCE: Duration = Duration::from_millis(75);
+/// The longest a burst is held before it is written anyway.
 pub const MAX_DEBOUNCE: Duration = Duration::from_millis(500);
+/// How often a writer without a working watch re-arms and reconciles.
 const UNWATCHED_RECONCILE: Duration = Duration::from_secs(30);
+/// How often files that could not be read are tried again.
 const RETRY_FAILED: Duration = Duration::from_secs(10);
+/// The longest a failed relink waits before its next attempt.
 const RELINK_RETRY_MAX: Duration = Duration::from_secs(600);
 
 type Outcome<T> = std::result::Result<T, String>;
@@ -66,6 +75,7 @@ fn set_phase(shared: &Shared, phase: Phase) {
     }
 }
 
+/// End a build or reconcile: the root is ready unless it failed meanwhile.
 fn settle_phase(shared: &Shared) {
     if let Ok(mut progress) = shared.progress()
         && !matches!(progress.phase, Phase::Failed(_) | Phase::Stopped)
@@ -74,6 +84,7 @@ fn settle_phase(shared: &Shared) {
     }
 }
 
+/// A writer that failed to open still answers feed requests, with a refusal.
 fn refuse_feeds(receiver: &Receiver<Msg>) {
     while let Ok(msg) = receiver.recv() {
         match msg {
@@ -118,15 +129,19 @@ struct Engine<'a> {
     pub(super) counts_cache: Option<batch::StoreCounts>,
 }
 
+/// Whether a failed path must be re-indexed or evicted on retry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FailedOp {
     Index,
     Forget,
 }
 
+/// A listing and per-path discovery changes awaiting [`Engine::refresh`].
 #[derive(Default)]
 pub(super) struct Counted {
+    /// The latest listing of the whole tree.
     pub(super) listing: Option<Listing>,
+    /// Files single-path writes found (+) or lost (-) since that listing.
     pub(super) delta: i64,
 }
 
@@ -178,6 +193,7 @@ impl<'a> Engine<'a> {
         Ok(engine)
     }
 
+    /// The store epoch as the wire names it, stable for the store's life.
     fn publish_epoch(&mut self) -> se_atlas::index::Result<()> {
         let created: i64 = self.store.connection().query_row(
             "SELECT epoch FROM meta WHERE singleton=1",
@@ -302,6 +318,7 @@ impl<'a> Engine<'a> {
         Ok(d)
     }
 
+    /// Retire a watcher whose thread failed after arming; the backoff holds the re-arm off.
     fn watch_due(&mut self) -> bool {
         if self.watcher.is_some() && self.needs_watch() {
             if let Some(watcher) = self.watcher.take() {
@@ -321,6 +338,8 @@ impl<'a> Engine<'a> {
             .is_ok_and(|p| !matches!(p.watch, Watch::Armed { .. }))
     }
 
+    /// Rebuild the store. Files the build could not read are counted, and a
+    /// reconcile soon after names each one; the build never recurses into it.
     fn cold(&mut self, discovery: Option<walk::Discovery>) -> se_atlas::index::Result<()> {
         if self.shared.stopping() {
             return Ok(());
@@ -379,13 +398,15 @@ impl<'a> Engine<'a> {
         ))
     }
 
+    /// Index one path, retrying once a file that changed while it was read.
+    /// Returns the generation that recorded a change to its content.
     fn index(&mut self, path: &str) -> Option<i64> {
         self.last_write = Instant::now();
         self.compact_pending = true;
         let before = self
             .counts_cache
             .as_ref()
-            .filter(|c| c.total_changes == self.store.connection().total_changes())
+            .filter(|cached| cached.total_changes == self.store.connection().total_changes())
             .and_then(|_| batch::file_contrib(self.store.connection(), path).ok());
         let outcome = (0..2).find_map(|_| self.write(path).ok());
         let took = self.last_write.elapsed();
@@ -427,6 +448,7 @@ impl<'a> Engine<'a> {
         None
     }
 
+    /// Read one path into the store; a link is listed by its own name.
     fn write(&mut self, path: &str) -> se_atlas::index::Result<PathOutcome> {
         if self.source.is_link(path)? {
             self.store
@@ -438,6 +460,7 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Drop one path's rows; it is no longer discovered.
     fn forget(&mut self, path: &str) {
         self.last_write = Instant::now();
         self.compact_pending = true;
@@ -485,6 +508,7 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Absorb a burst. True when a stop arrived.
     fn debounce(&mut self, receiver: &Receiver<Msg>) -> bool {
         let started = Instant::now();
         loop {
@@ -558,6 +582,8 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Hold a listing for the next [`Self::refresh`]; it replaces any
+    /// per-path count changes made before it.
     fn record_discovery(&mut self, found: Listing) {
         self.counted = Counted {
             listing: Some(found),
@@ -565,10 +591,13 @@ impl<'a> Engine<'a> {
         };
     }
 
+    /// A file a single-path write found or lost since the last listing.
     fn discovered_by(&mut self, delta: i64) {
         self.counted.delta += delta;
     }
 
+    /// Double the wait after each failed relink, from [`RETRY_FAILED`] up
+    /// to [`RELINK_RETRY_MAX`].
     pub(super) fn seed_relink_retry(&mut self) {
         let n = self.relink_retry.map_or(0, |(_, n)| n).saturating_add(1);
         let delay = RETRY_FAILED

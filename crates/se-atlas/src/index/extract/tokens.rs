@@ -7,9 +7,15 @@
 //! CSS.
 use std::collections::HashMap;
 
+/// Longer words (joined hashes, base64) are stored as overlapping pieces, so
+/// any run of up to this many bytes inside one still lies whole in a stored
+/// token.
 pub const MAX_TOKEN_BYTES: usize = 128;
+/// Pieces of long words one file may add: half a megabyte of them.
 const MAX_LONG_PIECES: usize = 4_096;
+/// Identifier tokens up to this length enter the trigram index.
 pub const MAX_GRAM_TOKEN: usize = 48;
+/// Tokens up to this length are listed in `short` instead of `gram`.
 pub const MAX_SHORT_TOKEN: usize = 2;
 
 /// Add every token of `text` with its count to `counts`.
@@ -20,7 +26,9 @@ pub fn tokenize(text: &str, counts: &mut HashMap<String, u32>) {
 /// What a word list had no room for. Neither set means every word is in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Missed {
+    /// Distinct words past the cap; the text after the first is not listed.
     pub distinct: bool,
+    /// Long words past [`MAX_LONG_PIECES`].
     pub long: bool,
 }
 
@@ -32,7 +40,9 @@ pub(crate) fn tokenize_bounded(
     max_unique: usize,
     dashed: bool,
 ) -> Missed {
-    let (mut missed, mut long_pieces, mut i) = (Missed::default(), 0, 0);
+    let mut missed = Missed::default();
+    let mut long_pieces = 0;
+    let mut i = 0;
     let mut scratch = (String::new(), String::new());
     while i < text.len() {
         let Some(width) = word_width(text, i) else {
@@ -52,6 +62,8 @@ pub(crate) fn tokenize_bounded(
     missed
 }
 
+/// Store a long word as pieces of twice [`MAX_TOKEN_BYTES`], each starting
+/// half a piece after the last. True when a distinct-token cap stopped it.
 fn add_long(
     raw: &str,
     counts: &mut HashMap<String, u32>,
@@ -62,6 +74,7 @@ fn add_long(
     let word = raw.to_lowercase();
     for start in (0..word.len()).step_by(MAX_TOKEN_BYTES) {
         if start > 0 && start + MAX_TOKEN_BYTES >= word.len() {
+            // The piece before already reaches the end.
             break;
         }
         if *pieces >= MAX_LONG_PIECES {
@@ -93,7 +106,8 @@ pub fn compact(token: &str) -> String {
         .collect()
 }
 
-/// Whether a token belongs in the trigram index (excludes digit-only tokens).
+/// Whether a token belongs in the trigram index.
+/// Digit-only tokens are left out: a typo match on a number is noise.
 pub fn is_gram_token(token: &str) -> bool {
     (3..=MAX_GRAM_TOKEN).contains(&token.len())
         && token.bytes().any(|b| b.is_ascii_lowercase())
@@ -121,6 +135,7 @@ pub fn split_parts(token: &str) -> Vec<&str> {
     parts
 }
 
+/// Visit each word part of `token` without allocating a scratch vector; stops early when `visit` returns true.
 fn for_each_part<'a>(token: &'a str, mut visit: impl FnMut(&'a str) -> bool) -> bool {
     for piece in token.split(|c: char| !in_part(c)) {
         let mut chars = piece.char_indices().peekable();
@@ -153,21 +168,27 @@ pub fn boundary(previous: char, current: char, next: Option<char>) -> bool {
     camel || acronym_end || digit
 }
 
+/// Count a token and its identifier parts. A whole token over the byte cap is
+/// left to [`add_long`]; its parts that fit are counted here all the same.
+/// Lowercase `text` into `buf` without allocating for ASCII strings; falls back to
+/// Unicode `to_lowercase` when non-ASCII characters are present.
 fn to_lower_into<'a>(text: &'a str, buf: &'a mut String) -> &'a str {
-    if text
-        .bytes()
-        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
-    {
-        return text;
-    }
-    buf.clear();
     if text.is_ascii() {
+        if !text.bytes().any(|b| b.is_ascii_uppercase()) {
+            return text;
+        }
+        buf.clear();
         buf.push_str(text);
         buf.make_ascii_lowercase();
-    } else {
-        buf.push_str(&text.to_lowercase());
+        return buf.as_str();
     }
-    buf
+    buf.clear();
+    for ch in text.chars() {
+        for lower in ch.to_lowercase() {
+            buf.push(lower);
+        }
+    }
+    buf.as_str()
 }
 
 fn add_token(
@@ -178,6 +199,7 @@ fn add_token(
     (whole_buf, part_buf): &mut (String, String),
 ) -> bool {
     let whole = (raw.len() <= MAX_TOKEN_BYTES).then(|| to_lower_into(raw, whole_buf));
+    // A long hex run is a hash or id: its digit/letter splits are noise.
     let hex = raw.len() >= 16 && raw.bytes().all(|b| b.is_ascii_hexdigit());
     if !hex
         && for_each_part(raw, |part| {
@@ -197,6 +219,9 @@ fn add_token(
     whole.is_some_and(|whole| bump(counts, whole, max_unique))
 }
 
+/// The names inside a joined word that [`split_parts`] does not already give
+/// whole: `bar_baz` in `foo::bar_baz`, `headerLen` in `n-headerLen`, `pair1`
+/// in the Rust field `pair1.0` and `build_dir` in `$build_dir`.
 fn for_each_joined_name<'a, F: FnMut(&'a str) -> bool>(
     raw: &'a str,
     dashed: bool,
@@ -206,15 +231,18 @@ fn for_each_joined_name<'a, F: FnMut(&'a str) -> bool>(
         return false;
     }
     let apart = |name: &str, within: &str| {
+        // `6423c9` in the outline of an icon is no name.
         name.starts_with(|c: char| !c.is_ascii_digit())
             && name.len() < within.len()
             && !for_each_part(name, |part| part.len() == name.len())
     };
-    let visit_piece = |name: &'a str, path: &str, v: &mut F| {
-        apart(name, path) && v(name) || name.split('$').any(|bare| apart(bare, name) && v(bare))
+    let visit_piece = |name: &'a str, path: &str, visit: &mut F| {
+        apart(name, path) && visit(name)
+            || name.split('$').any(|bare| apart(bare, name) && visit(bare))
     };
     raw.split("::").any(|path| {
         apart(path, raw) && visit(path)
+            // A name does not go on into the next one's `$`.
             || if dashed {
                 path.split("-$")
                     .any(|name| visit_piece(name, path, &mut visit))
@@ -246,14 +274,22 @@ fn word_width(text: &str, i: usize) -> Option<usize> {
     is_name_char(c).then(|| c.len_utf8())
 }
 
+/// Whether `c` belongs to a word.
 pub(crate) fn is_name_char(c: char) -> bool {
     matches!(c, '_' | '$') || in_part(c)
 }
 
+/// Whether `c` belongs to a part of a word: a letter, a digit or a mark that
+/// rides on the letter before it, as in Hindi or a decomposed `e\u{301}`.
+/// A query is cut by the same rule, or it would look for words no file has.
 pub(crate) fn in_part(c: char) -> bool {
     c.is_alphanumeric() || !c.is_ascii() && regex_syntax::try_is_word_character(c).unwrap_or(false)
 }
 
+/// Extend a token over word characters and over the joiners that keep a
+/// name whole: a single `-` (`app-server`), `::` (`crate::cache`), and `.`
+/// between digits (`1.2.3`). Dotted member chains such as `self.conn.run`
+/// stay separate tokens; phrase search confirms them from their parts.
 fn token_end(text: &str, mut i: usize) -> usize {
     let bytes = text.as_bytes();
     loop {
