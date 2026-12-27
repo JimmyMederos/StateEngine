@@ -3,7 +3,7 @@
 use crate::BlockingPool;
 use crate::{BlockingClass, client::lease::Deadline};
 use se_core::{admission::read_scope, commit::Cx, dispatch::Kernel, store_error::store_error};
-use se_store::{Admission, AtomicBatch, CommitReceipt, Snapshot, SqliteSnapshot, WriterClient};
+use se_store::{Admission, AtomicBatch, CommitReceipt, SqliteSnapshot};
 use se_types::{Generation, Read, Result};
 use std::sync::Arc;
 
@@ -46,29 +46,26 @@ impl Store {
         self.pool
             .run(BlockingClass::Foreground, deadline, move || {
                 let phase = reads.read_phase().map_err(|e| store_error(&e))?;
-                let owner = phase.runtime_owner().map_err(|e| store_error(&e));
-                let owner = match owner {
-                    Ok(Read::Present { value }) if value.generation == generation => Ok(()),
-                    Ok(_) => Err(se_core::scope::unreadable(
-                        "process generation",
-                        "owner generation differs or is unavailable",
-                    )),
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = owner {
-                    return crate::runtime::executor::close_read(Err(e), phase.close());
-                }
-                let mut read = if matches!(admission.actor, se_store::Actor::Remote(_)) {
+                let (phase, ()) = super::executor::check_phase(phase, |phase| {
+                    match phase.runtime_owner().map_err(|e| store_error(&e))? {
+                        Read::Present { value } if value.generation == generation => Ok(()),
+                        _ => Err(se_core::scope::unreadable(
+                            "process generation",
+                            "owner generation differs or is unavailable",
+                        )),
+                    }
+                })?;
+                let opened = if matches!(admission.actor, se_store::Actor::Remote(_)) {
                     phase.into_remote_launch_snapshot(admission.clone())
                 } else {
                     phase.into_snapshot(read_scope(&admission))
-                }
-                .map_err(|e| store_error(&e))?;
-                let result = work(&mut Cx {
-                    read: &mut read,
-                    admission: &admission,
-                });
-                crate::runtime::executor::close_read(result, read.close())
+                };
+                super::with_open_snapshot(opened, |read| {
+                    work(&mut Cx {
+                        read,
+                        admission: &admission,
+                    })
+                })
             })
             .await
     }
@@ -100,7 +97,8 @@ impl Store {
                 "the original boundary permit must accompany a remote launch or delegation",
             ));
         }
-        self.submit_lifecycle(batch, deadline, None).await
+        self.submit_lifecycle_fenced(batch, deadline, None, None)
+            .await
     }
     pub async fn commit_if_needed(
         &self,
@@ -130,7 +128,7 @@ impl Store {
             && matches!(batch.admission.actor, se_store::Actor::Remote(_))
         {
             return self
-                .submit_lifecycle(batch, deadline, Some(permit.clone()))
+                .submit_lifecycle_fenced(batch, deadline, Some(permit.clone()), None)
                 .await;
         }
         #[cfg(not(feature = "remote"))]
@@ -187,26 +185,11 @@ impl Store {
         })
         .await
     }
-    async fn submit_lifecycle(
-        &self,
-        batch: AtomicBatch,
-        deadline: &Deadline,
-        #[cfg(feature = "remote")] permit: Option<
-            std::sync::Arc<crate::remote::auth::AdmissionPermit>,
-        >,
-        #[cfg(not(feature = "remote"))] permit: Option<()>,
-    ) -> Result<CommitReceipt> {
-        self.submit_lifecycle_fenced(batch, deadline, permit, None)
-            .await
-    }
     async fn submit_lifecycle_fenced(
         &self,
         batch: AtomicBatch,
         deadline: &Deadline,
-        #[cfg(feature = "remote")] permit: Option<
-            std::sync::Arc<crate::remote::auth::AdmissionPermit>,
-        >,
-        #[cfg(not(feature = "remote"))] _permit: Option<()>,
+        permit: StopFence,
         policy_fence: Option<LaunchPolicyFence>,
     ) -> Result<CommitReceipt> {
         let request = batch.request.as_ref().ok_or_else(|| {
@@ -215,46 +198,11 @@ impl Store {
                 "a retained phase request key is required",
             )
         })?;
-        let identity = crate::runtime::WriteIdentity {
-            operation: request.intent.operation,
-            natural_key: None,
-            key: Some(request.key.clone()),
-            natural_events: Vec::new(),
-        };
-        #[cfg(feature = "remote")]
-        if let Some(permit) = permit {
-            let fault = self.fault.clone();
-            let submitted = identity.clone();
-            return self
-                .submit_with(
-                    batch,
-                    identity,
-                    deadline,
-                    policy_fence,
-                    move |writer, batch| {
-                        permit.submit_ref(writer, batch, |error| {
-                            fault.observe_writer(error);
-                            submitted.store_error(error)
-                        })
-                    },
-                )
-                .await;
-        }
-        let fault = self.fault.clone();
-        let submitted = identity.clone();
-        self.submit_with(
-            batch,
-            identity,
-            deadline,
-            policy_fence,
-            move |writer, batch| {
-                writer.submit(batch).map_err(|error| {
-                    fault.observe_writer(&error);
-                    submitted.store_error(&error)
-                })
-            },
-        )
-        .await
+        let identity =
+            super::WriteIdentity::request(request.intent.operation, Some(request.key.clone()));
+        self.writer_env()
+            .lifecycle(batch, identity, deadline, permit, policy_fence)
+            .await
     }
     /// Capture uses the store's immutable session/provider/native-turn identity,
     /// with the original event IDs retained across an uncertain submission.
@@ -277,19 +225,16 @@ impl Store {
                 ));
             }
         };
-        let identity = crate::runtime::WriteIdentity {
-            operation: "hook.claude",
-            natural_key: Some(format!(
+        let identity = super::WriteIdentity::for_batch(
+            &batch,
+            "hook.claude",
+            Some(format!(
                 "session={session}, provider={provider:?}, turn={vendor_ref}"
             )),
-            key: None,
-            natural_events: batch
-                .events
-                .iter()
-                .map(|event| event.header.event.clone())
-                .collect(),
-        };
-        self.submit(batch, identity, deadline).await
+        );
+        self.writer_env()
+            .lifecycle(batch, identity, deadline, None, None)
+            .await
     }
     /// Submit a batch via the shared retained submission path, separating
     /// durable commit from any secondary observer warning.
@@ -299,126 +244,17 @@ impl Store {
         identity: crate::runtime::WriteIdentity,
         deadline: &Deadline,
     ) -> Result<super::submit::RetainedCommit> {
-        super::submit::enqueue_and_await_retained(
-            super::submit::WriterEnv {
-                blocking: &self.pool,
-                writer: self.writer.clone(),
-                record_feed: self.record_feed.clone(),
-                pending: self.pending.clone(),
-                mail_waits: Arc::clone(&self.mail_waits),
-                fault: self.fault.clone(),
-                custody: None,
-            },
-            batch,
-            &identity,
-            deadline,
-        )
-        .await
+        self.writer_env().retained(batch, &identity, deadline).await
     }
-    async fn submit(
-        &self,
-        batch: AtomicBatch,
-        identity: crate::runtime::WriteIdentity,
-        deadline: &Deadline,
-    ) -> Result<CommitReceipt> {
-        let fault = self.fault.clone();
-        let submitted = identity.clone();
-        self.submit_with(batch, identity, deadline, None, move |writer, batch| {
-            writer.submit(batch).map_err(|error| {
-                fault.observe_writer(&error);
-                submitted.store_error(&error)
-            })
-        })
-        .await
-    }
-    async fn submit_with(
-        &self,
-        batch: AtomicBatch,
-        identity: crate::runtime::WriteIdentity,
-        deadline: &Deadline,
-        policy_fence: Option<LaunchPolicyFence>,
-        enqueue: impl FnOnce(
-            &se_store::SqliteClient,
-            AtomicBatch,
-        ) -> Result<<se_store::SqliteClient as WriterClient>::Completion>
-        + Send
-        + 'static,
-    ) -> Result<CommitReceipt> {
-        let submitted = identity.clone();
-        let recipients = crate::runtime::mail::recipients(&batch);
-        let revocations = crate::runtime::mail::revocations(&batch);
-        let writer = self.writer.clone();
-        let pending = self.pending.clone();
-        let mail_waits = self.mail_waits.clone();
-        let runtime = self.pool.handle();
-        let record_feed = self.record_feed.clone();
-        let fault = self.fault.clone();
-        let completion = self
-            .pool
-            .run_owned(deadline, move || {
-                let record_write = record_feed.before_scoped_write(&batch.admission.scope)?;
-                pending.register(&submitted)?;
-                mail_waits.fence_remote(&revocations)?;
-                let enqueued = match policy_fence {
-                    Some(fence) => fence.live.with_fresh_read_lock(
-                        &fence.state_dir,
-                        fence.custody.as_deref(),
-                        &fence.fallback,
-                        |cfg| {
-                            (fence.verify)(cfg)?;
-                            enqueue(&writer, batch)
-                        },
-                    ),
-                    None => enqueue(&writer, batch),
-                };
-                match enqueued {
-                    Ok(completion) => Ok(super::submit::CommitObserver {
-                        completion,
-                        record_write,
-                        fault,
-                        pending,
-                        submitted,
-                        mail_waits,
-                        revocations,
-                        recipients,
-                        custody: None,
-                        ephemeral_ttl: None,
-                        witness: None,
-                    }
-                    .spawn(&runtime)),
-                    Err(error) => {
-                        pending.failed_attempt(&submitted)?;
-                        Err(error)
-                    }
-                }
-            })
-            .await?;
-        // The retained supervisor awaits an accepted transaction even beyond
-        // the client's clock. The independent observer also survives a panic
-        // or dropped supervisor and keeps uncertain outcomes in PendingWrites.
-        let (receipt, settled) = completion
-            .await
-            .map_err(|cause| identity.wait_error(error("lifecycle completion observer", cause)))?;
-        match receipt {
-            Ok(receipt) => {
-                settled.map_err(|cause| {
-                    crate::runtime::CommittedWrite {
-                        operation: identity.operation.into(),
-                        key: identity.key.clone(),
-                        natural_events: identity.natural_events.clone(),
-                        committed_events: receipt.events.clone(),
-                    }
-                    .response_error(cause)
-                })?;
-                Ok(receipt)
-            }
-            Err(error) => {
-                let error = identity.store_error(&error);
-                Err(match settled {
-                    Ok(()) => error,
-                    Err(cause) => error.with_cause(cause),
-                })
-            }
+    fn writer_env(&self) -> super::submit::WriterEnv<'_> {
+        super::submit::WriterEnv {
+            blocking: &self.pool,
+            writer: self.writer.clone(),
+            record_feed: self.record_feed.clone(),
+            pending: self.pending.clone(),
+            mail_waits: Arc::clone(&self.mail_waits),
+            fault: self.fault.clone(),
+            custody: None,
         }
     }
 }

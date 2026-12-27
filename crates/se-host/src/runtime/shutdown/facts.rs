@@ -1,7 +1,7 @@
 //! Bounded protected readbacks for shutdown, separate from transport and lease facts.
 use super::*;
 use se_core::{scope, store_error::store_error};
-use se_store::{Actor, Admission, EventBody, ReadScope, ReadStore, Scope, Snapshot, Visibility};
+use se_store::{Actor, EventBody, ReadStore, Scope, Snapshot};
 
 pub(super) struct Before {
     pub resumes: Vec<RuntimeStopResume>,
@@ -52,18 +52,12 @@ fn read_before(
             ));
         };
         bound.remaining()?;
-        let mut read = reader
-            .snapshot(ReadScope {
-                admission: Admission {
-                    scope: Scope::Project(process.project.clone()),
-                    actor: Actor::Human(owner.clone()),
-                    session: None,
-                    generation,
-                },
-                visibility: Visibility::Owner,
-            })
-            .map_err(|e| store_error(&e))?;
-        let result = (|| {
+        let scope = crate::runtime::owner_read_scope(
+            &owner,
+            Scope::Project(process.project.clone()),
+            generation,
+        );
+        crate::runtime::with_open_snapshot(reader.snapshot(scope), |read| {
             let saved = scope::require_present(
                 read.session(session.clone()).map_err(|e| store_error(&e))?,
                 "shutdown original conversation",
@@ -118,8 +112,7 @@ fn read_before(
                 ),
             });
             Ok(())
-        })();
-        super::super::executor::close_read(result, read.close())?;
+        })?;
     }
     Ok(Before {
         resumes,

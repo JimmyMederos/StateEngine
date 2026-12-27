@@ -6,25 +6,25 @@ use se_proc::{CheckpointKind, CheckpointSource, ProcessRuntime, RecoveryOutcome}
 
 impl<H: HostPort> Coordinator<'_, H> {
     pub async fn recover_grapt_services(&self, deadline: &Deadline) -> Result<Vec<String>> {
-        let home = self.0.home().to_path_buf();
+        let home = self.home.to_path_buf();
         let custody_deadline = deadline.clone();
         let inventory =
             match self
-                .0
+                .host
                 .run_blocking(deadline, move || inventory::<H>(&home, &custody_deadline))
                 .await
             {
                 Ok(inventory) => inventory,
                 Err(failure) => {
                     let reason = failure.to_string();
-                    *self.0.services().1.lock().map_err(|_| {
+                    *self.services.1.lock().map_err(|_| {
                         error("Grapt custody inventory", "poisoned inventory state")
                     })? = Some(reason.clone());
                     return Ok(vec![reason]);
                 }
             };
         let mut retained = Vec::new();
-        let mut services = self.0.services().0.lock().await;
+        let mut services = self.services.0.lock().await;
         for (path, journal, digest) in inventory {
             let key = (journal.project.clone(), journal.agent.clone());
             if services.contains_key(&key) {
@@ -77,15 +77,13 @@ impl<H: HostPort> Coordinator<'_, H> {
         let Some(checkpoint) = checkpoint else {
             return Ok(());
         };
-        let native = self.0.native().clone();
         let source = match &checkpoint.checkpoint {
             CheckpointKind::Exit { source, .. } => recovery_source(source),
             _ => custody::source(&checkpoint)?,
         };
-        let generation = self.0.epoch().generation;
+        let generation = self.epoch.generation;
         let outcome = self
-            .0
-            .run_blocking(deadline, move || {
+            .run_native(deadline, move |native| {
                 let plan = native
                     .plan_recovery(source)
                     .map_err(|e| error("Grapt native recovery plan", e))?;
@@ -104,7 +102,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                     ));
                 }
                 service.checkpoint(auxiliary, CheckpointKind::Process(*record))?;
-                service.persist(self.0, deadline).await?;
+                service.persist(self.host, deadline).await?;
             }
             RecoveryOutcome::PendingScope {
                 process,
@@ -112,7 +110,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             } => {
                 *service.owner_mut(auxiliary) = Some(Arc::new(process));
                 service.checkpoint(auxiliary, CheckpointKind::Scope(*checkpoint))?;
-                service.persist(self.0, deadline).await?;
+                service.persist(self.host, deadline).await?;
             }
             RecoveryOutcome::Exited(witness) => {
                 // Recovery proves present absence, but cannot recover an
@@ -141,7 +139,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                         witness: *witness,
                     },
                 )?;
-                service.persist(self.0, deadline).await?;
+                service.persist(self.host, deadline).await?;
             }
             RecoveryOutcome::Unproved { error: failure, .. } => {
                 return Err(error("Grapt native recovery unproved", failure));
@@ -172,7 +170,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         }
         let path = profile.to_path_buf();
         let ready = self
-            .0
+            .host
             .run_blocking(deadline, move || prepare::ready(&path))
             .await?
             .ok_or_else(|| {
@@ -201,7 +199,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             .ok_or_else(|| error("Grapt service recovery", "readiness endpoint absent"))?
             .to_owned();
         service.journal.endpoint = Some(endpoint.clone());
-        service.persist(self.0, deadline).await?;
+        service.persist(self.host, deadline).await?;
         Ok(endpoint)
     }
     async fn recover_grapt_service(
@@ -212,7 +210,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         if service.journal.retired && service.journal.restart.is_some() {
             return Ok(());
         }
-        self.0.restore_restart_state(service, deadline).await?;
+        self.host.restore_restart_state(service, deadline).await?;
         for auxiliary in Auxiliary::ALL {
             if auxiliary == Auxiliary::Service && service.restart.is_some() {
                 continue;
@@ -247,7 +245,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             .resolve_recovered_endpoint(service, &profile, deadline)
             .await?;
         let control = Arc::new(
-            self.0
+            self.host
                 .run_blocking(deadline, move || Control::open(&profile, &endpoint))
                 .await?,
         );
@@ -288,33 +286,28 @@ impl<H: HostPort> Coordinator<'_, H> {
         service.control = Some(control);
         Ok(())
     }
-    pub async fn restore_grapt_work(
-        &self,
-        work: &mut impl GraptWork,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        if self.observe_grapt_service_loss(work, deadline).await? {
+    pub async fn restore_grapt_work(&self, work: Recovery<'_>, deadline: &Deadline) -> Result<()> {
+        let client = work.client;
+        if self
+            .observe_grapt_service_loss(client, work.lost, deadline)
+            .await?
+        {
             return Ok(());
         }
-        let slot = self
-            .0
-            .services()
-            .get(work.project_id(), work.agent_id(), deadline)
-            .await?
-            .ok_or_else(|| {
-                error(
-                    "Grapt client recovery",
-                    "original private service journal absent",
-                )
-            })?;
+        let slot = self.slot(client, deadline).await?.ok_or_else(|| {
+            error(
+                "Grapt client recovery",
+                "original private service journal absent",
+            )
+        })?;
         let mut service = lock_service(&slot, deadline).await?;
-        self.0.adopt_restart(&mut service, deadline).await?;
+        self.host.adopt_restart(&mut service, deadline).await?;
         if let Some(failure) = &service.failure {
             return Err(error("Grapt client recovery", failure));
         }
-        if service.journal.session != *work.session()
-            || (work.activated()
-                && !matches!(&work.conversation(), se_types::Read::Present {value} if value.as_str()==service.journal.vendor_session))
+        if service.journal.session != *client.session
+            || (work.activated
+                && !matches!(&*work.conversation, se_types::Read::Present {value} if value.as_str()==service.journal.vendor_session))
         {
             return Err(error(
                 "Grapt client recovery",
@@ -333,32 +326,31 @@ impl<H: HostPort> Coordinator<'_, H> {
         current
             .binding(&service.journal.vendor_session, deadline)
             .await?;
-        verify_recovered_acceptance(&control, &current, &service, work.activated(), deadline)
-            .await?;
-        if !work.activated() {
-            work.set_conversation(se_types::Read::Present {
+        verify_recovered_acceptance(&control, &current, &service, work.activated, deadline).await?;
+        if !work.activated {
+            *work.conversation = se_types::Read::Present {
                 value: se_types::ProviderSessionId::new(service.journal.vendor_session.clone())?,
-            });
+            };
         }
-        *work.grapt_mut() = Some(Prepared {
+        *work.prepared = Some(Prepared {
             control,
             service: identity,
             live: service.live.clone(),
             profile: service.journal.profile.clone(),
-            process: self.0.native_instance(
+            process: self.host.native_instance(
                 &record.root,
                 record.argv_sha256,
-                &self.0.epoch().owner.fields().boot,
+                &self.epoch.owner.fields().boot,
             )?,
             session: service.journal.vendor_session.clone(),
             initial_input: service.journal.initial_input.clone(),
         });
-        work.set_capture_source(Some(se_core::ops::process_commit::session_credential_id(
-            work.session(),
+        *work.source = Some(se_core::ops::process_commit::session_credential_id(
+            client.session,
             "capture-source",
-        )?));
-        if let Some(prepared) = work.grapt().cloned() {
-            *work.binding_mut() = Some(self.0.grapt_harness().recover(prepared));
+        )?);
+        if let Some(prepared) = work.prepared.clone() {
+            *work.binding = Some(self.grapt_harness.recover(prepared));
         }
         Ok(())
     }
@@ -425,7 +417,7 @@ pub(crate) fn recovery_source(source: &CheckpointSource) -> se_proc::RecoverySou
         CheckpointSource::Process(v) => se_proc::RecoverySource::Record(Box::new(v.clone())),
     }
 }
-pub(crate) fn inventory<H: HostPort>(
+pub(crate) fn inventory<H: JournalIo>(
     home: &std::path::Path,
     deadline: &Deadline,
 ) -> Result<Vec<(PathBuf, Journal, [u8; 32])>> {
@@ -447,7 +439,7 @@ pub(crate) enum Artifacts {
 }
 
 /// Every published journal under `home`, each fully validated.
-pub(crate) fn journals<H: HostPort>(
+pub(crate) fn journals<H: JournalIo>(
     home: &std::path::Path,
     deadline: &Deadline,
     artifacts: Artifacts,

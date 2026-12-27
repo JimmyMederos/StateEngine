@@ -19,18 +19,15 @@ struct CaptureTarget<'a> {
 }
 
 impl<H: HostPort> Coordinator<'_, H> {
-    pub async fn capture_grapt(
-        &self,
-        work: &mut impl GraptWork,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        if !work.capture_enabled() || !work.activated() {
-            return Ok(());
+    pub async fn capture_grapt(&self, work: Capture<'_>, deadline: &Deadline) -> Result<()> {
+        let client = work.client;
+        if self
+            .observe_grapt_service_loss(client, work.lost, deadline)
+            .await?
+        {
+            return Err(self.grapt_loss_error(client));
         }
-        if self.observe_grapt_service_loss(work, deadline).await? {
-            return Err(self.grapt_loss_error(work));
-        }
-        let managed = work.grapt().cloned().ok_or_else(|| {
+        let managed = work.prepared.cloned().ok_or_else(|| {
             error(
                 "Grapt capture",
                 "original authenticated service binding absent",
@@ -41,23 +38,22 @@ impl<H: HostPort> Coordinator<'_, H> {
         let qualified = managed.current()?;
         qualified.binding(&managed.session, deadline).await?;
         let source = work
-            .capture_source()
+            .source
             .ok_or_else(|| error("Grapt capture", "original capture source absent"))?;
         let admission = se_store::Admission {
-            scope: se_store::Scope::Project(work.project_id().clone()),
-            actor: se_store::Actor::Agent(work.agent_id().clone()),
-            session: Some(work.session().clone()),
-            generation: self.0.generation().get(),
+            scope: se_store::Scope::Project(client.project.clone()),
+            actor: se_store::Actor::Agent(client.agent.clone()),
+            session: Some(client.session.clone()),
+            generation: self.generation.get(),
         };
-        let retired =
-            work.process_retired() || work.native_already_reconciled() || work.session_retired();
-        let session = work.session().clone();
+        let retired = work.recovery_owner.is_some();
+        let session = client.session.clone();
         let target = CaptureTarget {
             admission: &admission,
             source,
             session: &session,
             managed: &managed,
-            recovery_owner: retired.then(|| work.owner().clone()),
+            recovery_owner: work.recovery_owner.cloned(),
         };
         let mut cursor = None;
         let mut cursors = std::collections::BTreeSet::new();
@@ -105,19 +101,50 @@ impl<H: HostPort> Coordinator<'_, H> {
                     .commit_grapt_message(&target, offset, message, deadline)
                     .await?
                 {
-                    work.set_last_capture(Some(event));
+                    *work.last = Some(event);
                 }
                 offset = end;
             }
             let Some(next) = next_page_cursor(&page, &mut cursors)? else {
                 qualified.binding(&managed.session, deadline).await?;
-                self.0
-                    .verify_captured_end(admission.clone(), source, offset, deadline)
+                self.verify_captured_end(admission.clone(), source, offset, deadline)
                     .await?;
                 return Ok(());
             };
             cursor = Some(next);
         }
+    }
+    /// A complete canonical read must cover the durable capture cursor.
+    async fn verify_captured_end(
+        &self,
+        admission: se_store::Admission,
+        source: se_store::RecordId,
+        end: u64,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        self.host
+            .store_read(admission, deadline, move |cx| {
+                let source = se_core::scope::require_present(
+                    cx.read
+                        .capture_source(source)
+                        .map_err(|e| store_error(&e))?,
+                    "captured prefix",
+                    "Preserve the original source and cursor.",
+                )?;
+                let saved = match &source.current.body {
+                    EventBody::CaptureSource { .. } => 0,
+                    EventBody::CaptureProgress { new_offset, .. } => *new_offset,
+                    _ => return Err(error("captured prefix", "cursor unavailable")),
+                };
+                if saved != end {
+                    return Err(error(
+                        "captured prefix",
+                        "canonical history ended before covering the saved cursor",
+                    ));
+                }
+                Ok(())
+            })
+            .await
     }
     async fn commit_grapt_message(
         &self,
@@ -140,7 +167,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         let expected = target.managed.clone();
         let recovery_owner = target.recovery_owner.clone();
         let source = target.source;
-        self.0
+        self.host
             .commit_step(
                 target.admission.clone(),
                 deadline,

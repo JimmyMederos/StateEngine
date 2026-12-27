@@ -1,7 +1,7 @@
 //! Narrow host port trait and shared runtime helpers for Grapt services.
-use crate::{Prepared, Service, Services};
-use se_harness::{Deadline, ProviderIoPlatform, SessionIdentity, grapt_process::GraptHarness};
-use se_proc::{ExitNotice, ExitSink, NativeProcessRuntime};
+use crate::{Prepared, Service};
+use se_harness::{Deadline, SessionIdentity};
+use se_proc::{ExitNotice, ExitSink};
 use se_store::{Admission, CommitReceipt, SqliteSnapshot};
 use se_types::{Read, Result};
 use std::{
@@ -15,28 +15,24 @@ use std::{
 
 pub type PortFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
-/// Host-supplied runtime, store, and rebind capabilities required by Grapt service management.
-pub trait HostPort: Send + Sync {
-    fn services(&self) -> &Services;
-    fn native(&self) -> &Arc<NativeProcessRuntime>;
-    fn io(&self) -> &Arc<dyn ProviderIoPlatform>;
-    fn grapt_harness(&self) -> &Arc<GraptHarness>;
-    fn owner(&self) -> &se_proc::ProcessIdentity;
-    fn host_id(&self) -> se_proc::HostInstanceId;
-    fn home(&self) -> &Path;
-    fn epoch(&self) -> &se_types::HostEpoch;
-    fn generation(&self) -> se_types::Generation;
-    fn configuration(&self) -> &se_config::config_policy::ConfigFile;
-    fn configuration_file(&self) -> Option<&Path>;
-    fn http_port(&self) -> u16;
-    fn maximum_sessions(&self) -> u32;
-    fn runtime_handle(&self) -> tokio::runtime::Handle;
-
+/// Journal retries only need bounded I/O and the native acquisition policy.
+pub trait JournalIo: Send + Sync {
     fn run_blocking<'a, T: Send + 'static>(
         &'a self,
         deadline: &'a Deadline,
         op: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> PortFuture<'a, T>;
+
+    fn open_owned_file(
+        path: &Path,
+        subject: &str,
+        deadline: &Deadline,
+    ) -> Result<Option<se_proc::OwnedFile>>;
+}
+
+/// Host-supplied runtime, store, and rebind capabilities required by Grapt service management.
+pub trait HostPort: JournalIo {
+    fn runtime_handle(&self) -> tokio::runtime::Handle;
 
     fn store_read<'a, T: Send + 'static>(
         &'a self,
@@ -105,14 +101,6 @@ pub trait HostPort: Send + Sync {
         deadline: &'a Deadline,
     ) -> PortFuture<'a, ()>;
 
-    fn verify_captured_end<'a>(
-        &'a self,
-        admission: Admission,
-        source: se_store::RecordId,
-        end: u64,
-        deadline: &'a Deadline,
-    ) -> PortFuture<'a, ()>;
-
     fn native_instance(
         &self,
         root: &se_proc::ProcessIdentity,
@@ -121,49 +109,42 @@ pub trait HostPort: Send + Sync {
     ) -> Result<se_types::ProcessInstance>;
 
     fn allocate_facts() -> Result<se_core::dispatch::CallFacts>;
-
-    fn open_owned_file(
-        path: &Path,
-        subject: &str,
-        deadline: &Deadline,
-    ) -> Result<Option<se_proc::OwnedFile>>;
 }
 
-/// Host-owned lifecycle work state accessed by Grapt service operations.
-pub trait GraptWork: Send {
-    fn project_id(&self) -> &se_types::ProjectId;
-    fn agent_id(&self) -> &se_types::AgentId;
-    fn owner(&self) -> &se_types::HumanId;
-    fn session(&self) -> &se_types::SessionId;
-    fn lifecycle(&self) -> &se_types::LifecycleId;
-    fn provider(&self) -> se_store::Provider;
-    fn capture_enabled(&self) -> bool;
-    fn conversation(&self) -> &se_types::Read<se_types::ProviderSessionId>;
-    fn set_conversation(&mut self, conversation: se_types::Read<se_types::ProviderSessionId>);
-    fn cleanup_admission(&self) -> &Admission;
-    fn grapt(&self) -> Option<&Prepared>;
-    fn grapt_mut(&mut self) -> &mut Option<Prepared>;
-    fn binding_mut(&mut self) -> &mut Option<se_harness::HarnessBinding>;
-    fn grapt_service_lost(&self) -> bool;
-    fn set_grapt_service_lost(&mut self, lost: bool);
-    fn capture_source(&self) -> Option<se_store::RecordId>;
-    fn set_capture_source(&mut self, source: Option<se_store::RecordId>);
-    fn set_last_capture(&mut self, event: Option<se_types::EventId>);
-    fn capture_failure(&self) -> Option<&se_types::ErrorBody>;
-    fn set_capture_failure(&mut self, failure: Option<se_types::ErrorBody>);
-    fn capture_flushed(&self) -> bool;
-    fn set_capture_flushed(&mut self, flushed: bool);
-    fn set_model(&mut self, model: Option<String>);
-    fn process_retired(&self) -> bool;
-    fn native_already_reconciled(&self) -> bool;
-    fn session_retired(&self) -> bool;
-    fn credentials_revoked(&self) -> bool;
-    fn active(&self) -> bool;
-    fn activated(&self) -> bool;
-    fn stop_key(&self) -> Option<&se_types::IdempotencyKey>;
-    fn mail_in_flight(&self) -> bool;
-    fn nudge_grapt_completion(&self);
-    fn report_mail_diagnostic(&self, failure: &se_types::SeError);
+/// Borrow only the service's coordinates. Host lifecycle state stays with the supervisor.
+#[derive(Clone, Copy)]
+pub struct Client<'a> {
+    pub project: &'a se_types::ProjectId,
+    pub agent: &'a se_types::AgentId,
+    pub session: &'a se_types::SessionId,
+}
+
+#[derive(Clone, Copy)]
+pub struct NoticeWork<'a> {
+    pub client: Client<'a>,
+    pub prepared: Option<&'a Prepared>,
+    pub admission: &'a Admission,
+    pub in_flight: bool,
+}
+
+/// Recovery updates each field as its proof arrives, even if a later step fails.
+pub struct Recovery<'a> {
+    pub client: Client<'a>,
+    pub activated: bool,
+    pub conversation: &'a mut Read<se_types::ProviderSessionId>,
+    pub prepared: &'a mut Option<Prepared>,
+    pub binding: &'a mut Option<se_harness::HarnessBinding>,
+    pub source: &'a mut Option<se_store::RecordId>,
+    pub lost: &'a mut bool,
+}
+
+pub struct Capture<'a> {
+    pub client: Client<'a>,
+    pub prepared: Option<&'a Prepared>,
+    pub recovery_owner: Option<&'a se_types::HumanId>,
+    pub source: Option<se_store::RecordId>,
+    pub last: &'a mut Option<se_types::EventId>,
+    pub lost: &'a mut bool,
 }
 
 pub(crate) fn error(subject: &str, cause: impl std::fmt::Debug) -> se_types::SeError {

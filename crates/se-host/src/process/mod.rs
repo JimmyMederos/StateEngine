@@ -216,7 +216,7 @@ impl LaunchCoordinator {
             coordinator.subscribe_activity(),
         )?;
         let inventory = host_runtime.take_retained_custody();
-        let service_failures = coordinator.recover_grapt_services(deadline).await?;
+        let service_failures = coordinator.grapt().recover_grapt_services(deadline).await?;
         let mut report = coordinator.reconcile(inventory, deadline).await?;
         report.unproved.extend(service_failures);
         if let Err(failure) = coordinator.adopt_recorded_codex_server(deadline).await {

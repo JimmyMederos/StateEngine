@@ -271,17 +271,13 @@ impl AdmissionContext {
     /// a project, so no project scope may hide it from the Owner. This
     /// consumes the admission's pin.
     pub(super) fn coordination_home(&self, pin: &mut AdmissionPin) -> Result<Option<ProjectId>> {
-        let admission = se_store::Admission {
-            scope: se_store::Scope::Registry,
-            actor: Actor::Human(self.owner.clone()),
-            session: None,
-            generation: self.generation.get(),
-        };
-        let mut snap = (pin.take().ok_or_else(consumed)?)
-            .into_snapshot(se_core::admission::read_scope(&admission))
-            .map_err(|e| store_error(&e))?;
-        let read = snap.coordination().map_err(|e| store_error(&e));
-        snap.close().map_err(|e| store_error(&e))?;
+        let scope =
+            crate::runtime::owner_read_scope(&self.owner, Scope::Registry, self.generation.get());
+        // This inventory gives a failed close precedence over a failed lookup.
+        let read =
+            crate::runtime::with_snapshot(pin.take().ok_or_else(consumed)?, scope, |snap| {
+                Ok(snap.coordination().map_err(|e| store_error(&e)))
+            })?;
         match read? {
             se_types::Read::Present { value } => Ok(value.home.map(|home| home.project)),
             // No home yet, or a store too old to hold one.

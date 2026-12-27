@@ -80,10 +80,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             }) => {
                 if resume_ready {
                     let command = se_core::ops::AgentCommand::launch_in_home(
-                        &row.id,
-                        self.0.home(),
-                        &project,
-                        false,
+                        &row.id, self.home, &project, false,
                     );
                     row.resume.ready = command.is_some();
                     row.resume.mode = "resume".into();
@@ -192,7 +189,7 @@ impl<H: HostPort> Coordinator<'_, H> {
     ) -> Result<ServiceCustodySnapshot> {
         let services = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline.at()),
-            self.0.services().0.lock(),
+            self.services.0.lock(),
         )
         .await
         .map_err(|_| error("Grapt runtime observation", "service registry is busy"))?;
@@ -219,7 +216,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         if service.journal.lost && service.restart.is_none() {
             let next = se_core::ops::AgentCommand::launch_in_home(
                 &row.id,
-                self.0.home(),
+                self.home,
                 &service.journal.project,
                 true,
             )
@@ -259,7 +256,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         })
     }
     fn grapt_stream(&self, project: &se_types::ProjectId, row: &AgentRow) -> Result<Read<String>> {
-        self.0.observe_client_stream(project, &row.id)
+        self.host.observe_client_stream(project, &row.id)
     }
 }
 

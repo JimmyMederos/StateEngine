@@ -307,11 +307,7 @@ fn session_state(context: &ExecutionContext, record: &Record) -> Result<SessionS
         session: Some(record.session.clone()),
         generation: context.generation.get(),
     };
-    let mut read =
-        super::super::executor::checked_pooled_phase(&context.reads, context.generation)?
-            .into_snapshot(se_core::admission::read_scope(&admission))
-            .map_err(se)?;
-    let result = (|| {
+    context.read_snapshot(&admission, |read| {
         let session = require_present(
             read.session(record.session.clone()).map_err(se)?,
             "capture recovery session",
@@ -337,6 +333,5 @@ fn session_state(context: &ExecutionContext, record: &Record) -> Result<SessionS
                 "an activated or terminal session",
             )),
         }
-    })();
-    super::super::executor::close_read(result, read.close())
+    })
 }

@@ -280,7 +280,7 @@ impl LaunchCoordinator {
         )
         .await?;
         let images = if plan.profile.provider == se_store::Provider::Grapt {
-            Some(self.preflight_grapt(plan, deadline).await?)
+            Some(self.grapt().preflight_grapt(plan, deadline).await?)
         } else {
             None
         };

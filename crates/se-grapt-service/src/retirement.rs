@@ -26,7 +26,7 @@ impl<H: HostPort> Coordinator<'_, H> {
     ) -> Result<()> {
         let profile = service.journal.profile.to_local()?;
         let bytes = self
-            .0
+            .host
             .run_blocking(deadline, move || registration(&profile))
             .await?
             .ok_or_else(|| {
@@ -48,7 +48,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             ));
         }
         service.journal.registration = Some(bytes);
-        service.persist(self.0, deadline).await
+        service.persist(self.host, deadline).await
     }
     async fn open_retirement_images(
         &self,
@@ -81,7 +81,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 "original server digest is unavailable",
             )
         })?;
-        self.0
+        self.host
             .run_blocking(deadline, move || {
                 let cli = se_harness::grapt_process::Images::cli_for_server(&server)?;
                 let mut images = se_harness::grapt_process::Images::open(&cli)?;
@@ -102,10 +102,10 @@ impl<H: HostPort> Coordinator<'_, H> {
         original: &[u8],
         deadline: &Deadline,
     ) -> Result<(PathBuf, se_types::Secret)> {
-        let directory = self.0.home().join("secode-retirements");
+        let directory = self.home.join("secode-retirements");
         let bytes = original.to_vec();
         let credential_profile = profile.to_path_buf();
-        self.0
+        self.host
             .run_blocking(deadline, move || {
                 let files = se_proc::NativeStateFiles::create(&directory)
                     .map_err(|e| error("Grapt retirement record", e))?;
@@ -172,11 +172,9 @@ impl<H: HostPort> Coordinator<'_, H> {
             .clone()
             .ok_or_else(|| error("Grapt retirement helper", "native reference absent"))?;
         loop {
-            let native = self.0.native().clone();
             let process = owner.clone();
             let observed = self
-                .0
-                .run_blocking(deadline, move || {
+                .run_native(deadline, move |native| {
                     native
                         .witness_exit(&process)
                         .map_err(|e| error("Grapt retirement helper", e))
@@ -215,12 +213,16 @@ impl<H: HostPort> Coordinator<'_, H> {
     ) -> Result<()> {
         let profile = service.journal.profile.to_local()?;
         let check = profile.clone();
-        if self.0.run_blocking(deadline, move || empty(&check)).await? {
+        if self
+            .host
+            .run_blocking(deadline, move || empty(&check))
+            .await?
+        {
             return Ok(());
         }
         let check = profile.clone();
         let original = self
-            .0
+            .host
             .run_blocking(deadline, move || registration(&check))
             .await?
             .ok_or_else(|| {
@@ -244,7 +246,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             // response. An earlier native helper must first be proved closed.
             service.journal.retirement = None;
             service.retirement_output = None;
-            service.persist(self.0, deadline).await?;
+            service.persist(self.host, deadline).await?;
         }
         let (expected, credential) = self
             .stage_retirement_inputs(&profile, &original, deadline)
@@ -281,7 +283,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         self.wait_retirement_helper(service, deadline).await?;
         verify_retirement_report(service, &original)?;
         if !self
-            .0
+            .host
             .run_blocking(deadline, move || empty(&profile))
             .await?
         {
@@ -290,7 +292,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 "registration or ready custody remains after helper exit",
             ));
         }
-        self.0
+        self.host
             .run_blocking(deadline, move || {
                 let mut images = images;
                 images.validate()

@@ -12,7 +12,7 @@ use se_core::{
     ports::{CustodyPlan, Then},
     store_error::store_error,
 };
-use se_store::{Admission, AtomicBatch, Snapshot, SqliteSnapshot};
+use se_store::{Admission, AtomicBatch, SqliteSnapshot};
 use se_types::{Read, Result, SeError};
 use std::future::Future;
 
@@ -367,30 +367,12 @@ async fn finish_commit(
         operation,
         natural_key,
     } = fields;
-    let identity = WriteIdentity {
-        operation,
-        natural_key,
-        key: batch.request.as_ref().map(|request| request.key.clone()),
-        natural_events: if batch.request.is_none() {
-            batch
-                .events
-                .iter()
-                .map(|event| event.header.event.clone())
-                .collect()
-        } else {
-            Vec::new()
-        },
-    };
+    let identity = WriteIdentity::for_batch(&batch, operation, natural_key);
     let (mut receipt, submission, completion_wait_us) =
         super::submit::measured(&context, batch, &identity, &deadline).await?;
     host_phases.submission = Some(submission);
     host_phases.completion_wait_us = Some(completion_wait_us);
-    let committed = CommittedWrite {
-        operation: identity.operation.into(),
-        key: identity.key.clone(),
-        natural_events: identity.natural_events.clone(),
-        committed_events: receipt.events.clone(),
-    };
+    let committed = identity.committed(receipt.events.clone());
     let write_timings = receipt.write_timings.take();
     let finish_deadline = deadline.clone();
     let pool = context.blocking.clone();
@@ -398,18 +380,16 @@ async fn finish_commit(
     let (mut output, continuation) = timings::blocking(&pool, Mode::Finite, &deadline, move || {
         finish_deadline.remaining()?;
         let phase = checked_pooled_phase(&context.reads, generation)?;
-        let mut read = phase
-            .into_snapshot(read_scope(&admission))
-            .map_err(|error| store_error(&error))?;
-        let result = kernel.committed(
-            then,
-            receipt,
-            &mut Cx {
-                read: &mut read,
-                admission: &admission,
-            },
-        );
-        close_read(result, read.close())
+        with_snapshot(phase, read_scope(&admission), |read| {
+            kernel.committed(
+                then,
+                receipt,
+                &mut Cx {
+                    read,
+                    admission: &admission,
+                },
+            )
+        })
     })
     .await
     .map_err(|error| committed.response_error(error))?;
@@ -567,15 +547,12 @@ pub(super) fn plan(
         terminal,
         selections,
     } = call;
-    let mut read = phase
-        .into_snapshot(read_scope(&admission))
-        .map_err(|error| store_error(&error))?;
-    let plan_arm = || {
+    let (step, observations) = with_snapshot(phase, read_scope(&admission), |read| {
         let mut cx = Cx {
-            read: &mut read,
+            read,
             admission: &admission,
         };
-        match input {
+        let step = match input {
             HostedInput::Operation(operation) => plan_operation(
                 *operation,
                 selections,
@@ -586,19 +563,15 @@ pub(super) fn plan(
                 &admission,
             ),
             HostedInput::Capture(capture) => plan_capture(capture, selections, &mut cx),
-        }
-    };
-    let result = plan_arm();
-    let result = result.and_then(|step| {
+        }?;
         let observations = match &step {
             OpStep::Complete(output) => {
-                se_harness::observation::output::prepare(&admission.scope, output, &mut read)?
+                se_harness::observation::output::prepare(&admission.scope, output, read)?
             }
             _ => Vec::new(),
         };
         Ok((step, observations))
-    });
-    let (step, observations) = close_read(result, read.close())?;
+    })?;
     Ok(Planned {
         step,
         observations,
@@ -698,13 +671,54 @@ fn plan_capture(
         },
     )
 }
-pub(crate) fn close_read<T>(result: Result<T>, closed: se_store::StoreResult<()>) -> Result<T> {
-    match (result, closed) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(error)) => Err(store_error(&error)),
-        (Err(original), Err(error)) => Err(original.with_cause(error)),
+pub(crate) use super::close_read;
+
+/// The caller may transfer the same pin to a snapshot only after a successful check.
+pub(crate) fn check_phase<T>(
+    mut phase: se_store::ReadPhase,
+    check: impl FnOnce(&mut se_store::ReadPhase) -> Result<T>,
+) -> Result<(se_store::ReadPhase, T)> {
+    match check(&mut phase) {
+        Ok(value) => Ok((phase, value)),
+        Err(error) => close_read(Err(error), phase.close()),
     }
 }
+
+pub(crate) fn with_phase<T>(
+    mut phase: se_store::ReadPhase,
+    read: impl FnOnce(&mut se_store::ReadPhase) -> Result<T>,
+) -> Result<T> {
+    close_read(read(&mut phase), phase.close())
+}
+
+impl AdmissionContext {
+    pub(crate) fn admission_phase(&self) -> Result<se_store::ReadPhase> {
+        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        check_phase(phase, |pin| self.check_generation(pin)).map(|(pin, ())| pin)
+    }
+
+    pub(crate) fn with_read_phase<T>(
+        &self,
+        read: impl FnOnce(&mut se_store::ReadPhase) -> Result<T>,
+    ) -> Result<T> {
+        with_phase(self.admission_phase()?, read)
+    }
+}
+
+impl ExecutionContext {
+    pub(crate) fn read_snapshot<T>(
+        &self,
+        admission: &Admission,
+        read: impl FnOnce(&mut SqliteSnapshot) -> Result<T>,
+    ) -> Result<T> {
+        super::with_snapshot(
+            checked_pooled_phase(&self.reads, self.generation)?,
+            read_scope(admission),
+            read,
+        )
+    }
+}
+
 #[cfg(feature = "listener")]
 pub(crate) fn check_generation(
     reader: &se_store::SqliteReader,
@@ -732,30 +746,29 @@ fn generation_phase(
     phase: se_store::ReadPhase,
     expected: se_types::Generation,
 ) -> Result<se_store::ReadPhase> {
-    let result = phase
-        .runtime_owner()
-        .map_err(|error| store_error(&error))
-        .and_then(|owner| match owner {
-            Read::Present { value } if value.generation == expected => Ok(()),
-            Read::Present { .. } => Err(SeError::invalid(
-                "execution generation",
-                "the same committed runtime owner generation",
-            )),
-            Read::Absent { checked } => Err(se_core::scope::unreadable(
-                "execution generation",
-                &format!("runtime owner absent: {checked}"),
-            )),
-            Read::Unreadable { source, reason, .. } => {
-                Err(se_core::scope::unreadable(&source, &reason))
-            }
-            Read::Unknown { what } => {
-                Err(se_core::scope::unreadable("execution generation", &what))
-            }
-        });
-    match result {
-        Ok(()) => Ok(phase),
-        Err(error) => close_read(Err(error), phase.close()),
-    }
+    check_phase(phase, |phase| {
+        phase
+            .runtime_owner()
+            .map_err(|error| store_error(&error))
+            .and_then(|owner| match owner {
+                Read::Present { value } if value.generation == expected => Ok(()),
+                Read::Present { .. } => Err(SeError::invalid(
+                    "execution generation",
+                    "the same committed runtime owner generation",
+                )),
+                Read::Absent { checked } => Err(se_core::scope::unreadable(
+                    "execution generation",
+                    &format!("runtime owner absent: {checked}"),
+                )),
+                Read::Unreadable { source, reason, .. } => {
+                    Err(se_core::scope::unreadable(&source, &reason))
+                }
+                Read::Unknown { what } => {
+                    Err(se_core::scope::unreadable("execution generation", &what))
+                }
+            })
+    })
+    .map(|(phase, ())| phase)
 }
 
 #[cfg(test)]

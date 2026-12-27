@@ -41,12 +41,10 @@ impl HostedRouter {
     }
     async fn adoption_commit(&self, batch: Option<AtomicBatch>, deadline: &Deadline) -> Result<()> {
         if let Some(batch) = batch {
-            let identity = failure::WriteIdentity {
-                operation: "session.observe",
-                natural_key: None,
-                key: batch.request.as_ref().map(|r| r.key.clone()),
-                natural_events: vec![],
-            };
+            let identity = failure::WriteIdentity::request(
+                "session.observe",
+                batch.request.as_ref().map(|r| r.key.clone()),
+            );
             submit::submit(&self.execution, batch, &identity, deadline).await?;
         }
         Ok(())

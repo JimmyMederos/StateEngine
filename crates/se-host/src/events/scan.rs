@@ -90,9 +90,7 @@ pub(crate) async fn resolve_start_cursor(
         .execution
         .blocking
         .run_owned(&deadline, move || {
-            let phase = context.reads.read_phase().map_err(|e| store_error(&e))?;
-            let res = (|| {
-                context.check_generation(&phase)?;
+            context.with_read_phase(|_| {
                 let info = reader.info().map_err(|e| store_error(&e))?;
                 let head_seq = info.head.as_ref().map_or(0, StorePosition::sequence);
                 let resume = after
@@ -112,8 +110,7 @@ pub(crate) async fn resolve_start_cursor(
                     live_expired: live_head.is_some() && resume.is_some_and(|r| r.live_expired),
                     info,
                 })
-            })();
-            crate::runtime::executor::close_read(res, phase.close())
+            })
         })
         .await
 }
@@ -141,9 +138,7 @@ pub(crate) async fn verify_live_authority(
         .execution
         .blocking
         .run_owned(&deadline, move || {
-            let phase = context.reads.read_phase().map_err(|e| store_error(&e))?;
-            let res = (|| {
-                context.check_generation(&phase)?;
+            context.with_read_phase(|phase| {
                 if purpose == crate::external::EXTERNAL_SESSION_CAPABILITY {
                     let peer = external_peer.as_ref().ok_or_else(|| {
                         se_types::SeError::invalid(
@@ -152,13 +147,12 @@ pub(crate) async fn verify_live_authority(
                         )
                     })?;
                     context
-                        .external_session_for_peer(&phase, peer, &secret)
+                        .external_session_for_peer(phase, peer, &secret)
                         .map(drop)
                 } else {
-                    context.verify_session(&phase, &secret).map(drop)
+                    context.verify_session(phase, &secret).map(drop)
                 }
-            })();
-            crate::runtime::executor::close_read(res, phase.close())
+            })
         })
         .await
 }
@@ -188,9 +182,9 @@ fn scan_events_blocking(
     max_items: usize,
 ) -> Result<ScanOutcome> {
     let phase = context.reads.read_phase().map_err(|e| store_error(&e))?;
-    if let Err(err) = verify_scan_phase(context, &sub.principal, &phase) {
-        return crate::runtime::executor::close_read(Err(err), phase.close());
-    }
+    let (phase, ()) = crate::runtime::executor::check_phase(phase, |phase| {
+        verify_scan_phase(context, &sub.principal, phase)
+    })?;
     let kinds = project::event_kinds(sub.kinds());
     let (info, projects) = resolve_pinned_inventory(context, phase, sub, !kinds.is_empty())?;
     let at = |seq| Position { seq, ..after };
@@ -336,22 +330,11 @@ fn read_changes(
     upper_seq: u64,
 ) -> Result<SourceScan> {
     let context = window.context;
-    let owner = ReadScope {
-        admission: Admission {
-            scope: Scope::Registry,
-            actor: Actor::Human(context.owner.clone()),
-            session: None,
-            generation: context.generation.get(),
-        },
-        visibility: Visibility::Owner,
-    };
-    let mut snap = context
-        .reads
-        .read_phase()
-        .and_then(|phase| phase.into_snapshot(owner))
-        .map_err(|e| store_error(&e))?;
-    let read = snap
-        .changes(se_store::ChangesQuery {
+    let owner =
+        crate::runtime::owner_read_scope(&context.owner, Scope::Registry, context.generation.get());
+    let phase = context.reads.read_phase().map_err(|e| store_error(&e))?;
+    let read = crate::runtime::with_snapshot(phase, owner, |snap| {
+        snap.changes(se_store::ChangesQuery {
             project: window.sub.project_filter.as_ref(),
             kinds,
             after: after_seq,
@@ -359,8 +342,8 @@ fn read_changes(
             limit: SCAN_LIMIT,
             timeout: Duration::from_secs(SCAN_DEADLINE_SECS),
         })
-        .map_err(|e| store_error(&e));
-    let read = crate::runtime::executor::close_read(read, snap.close())?;
+        .map_err(|e| store_error(&e))
+    })?;
     let session = session_scope(&window.sub.principal);
     let subjects = changes::Subjects {
         project: window.sub.project_filter.as_ref(),
@@ -432,6 +415,38 @@ fn verify_scan_phase(
     Ok(())
 }
 
+/// A session's inventory is bound to its admitted project, regardless of the
+/// filter. A subsequent page names the project selected from that inventory.
+fn subscriber_scope(
+    sub: &AdmittedSubscribe,
+    generation: u64,
+    page: Option<&ProjectId>,
+) -> ReadScope {
+    match &sub.principal {
+        SubscribePrincipal::Owner { human } => crate::runtime::owner_read_scope(
+            human,
+            page.or(sub.project_filter.as_ref())
+                .cloned()
+                .map_or(Scope::Registry, Scope::Project),
+            generation,
+        ),
+        SubscribePrincipal::Session {
+            project,
+            agent,
+            session,
+            ..
+        } => ReadScope {
+            admission: Admission {
+                scope: Scope::Project(page.unwrap_or(project).clone()),
+                actor: Actor::Agent(agent.clone()),
+                session: Some(session.clone()),
+                generation,
+            },
+            visibility: Visibility::SelfOnly(agent.clone()),
+        },
+    }
+}
+
 /// Capture `StoreInfo` (the common upper watermark) and the scoped project list
 /// from the SAME pinned SQLite snapshot so newly registered projects or commits
 /// can never fall behind `upper_seq` while missing from the inventory. The list
@@ -442,53 +457,17 @@ fn resolve_pinned_inventory(
     sub: &AdmittedSubscribe,
     needs_projects: bool,
 ) -> Result<(StoreInfo, Vec<ProjectId>)> {
-    let scope = match (&sub.principal, sub.project_filter.as_ref()) {
-        (SubscribePrincipal::Owner { human }, Some(project)) => ReadScope {
-            admission: Admission {
-                scope: Scope::Project(project.clone()),
-                actor: Actor::Human(human.clone()),
-                session: None,
-                generation: context.generation.get(),
-            },
-            visibility: Visibility::Owner,
-        },
-        (SubscribePrincipal::Owner { human }, None) => ReadScope {
-            admission: Admission {
-                scope: Scope::Registry,
-                actor: Actor::Human(human.clone()),
-                session: None,
-                generation: context.generation.get(),
-            },
-            visibility: Visibility::Owner,
-        },
-        (
-            SubscribePrincipal::Session {
-                project,
-                agent,
-                session,
-                ..
-            },
-            _,
-        ) => ReadScope {
-            admission: Admission {
-                scope: Scope::Project(project.clone()),
-                actor: Actor::Agent(agent.clone()),
-                session: Some(session.clone()),
-                generation: context.generation.get(),
-            },
-            visibility: Visibility::SelfOnly(agent.clone()),
-        },
-    };
-    let mut snap = phase.into_snapshot(scope).map_err(|e| store_error(&e))?;
-    let info = snap.info();
-    let list = match (&sub.principal, sub.project_filter.as_ref()) {
-        _ if !needs_projects => Ok(Vec::new()),
-        (_, Some(project)) => Ok(vec![project.clone()]),
-        (SubscribePrincipal::Session { project, .. }, None) => Ok(vec![project.clone()]),
-        (SubscribePrincipal::Owner { .. }, None) => enumerate_all_projects(&mut snap),
-    };
-    let projects = crate::runtime::executor::close_read(list, snap.close())?;
-    Ok((info, projects))
+    let scope = subscriber_scope(sub, context.generation.get(), None);
+    crate::runtime::with_snapshot(phase, scope, |snap| {
+        let info = snap.info();
+        let list = match (&sub.principal, sub.project_filter.as_ref()) {
+            _ if !needs_projects => Ok(Vec::new()),
+            (_, Some(project)) => Ok(vec![project.clone()]),
+            (SubscribePrincipal::Session { project, .. }, None) => Ok(vec![project.clone()]),
+            (SubscribePrincipal::Owner { .. }, None) => enumerate_all_projects(snap),
+        }?;
+        Ok((info, list))
+    })
 }
 
 fn enumerate_all_projects(snap: &mut se_store::SqliteSnapshot) -> Result<Vec<ProjectId>> {
@@ -534,46 +513,29 @@ fn read_project_events(
         .read_phase()
         .map_err(|e| store_error(&e))?;
     let session_scope = session_scope(&window.sub.principal);
-    let read_scope = match &window.sub.principal {
-        SubscribePrincipal::Owner { human } => ReadScope {
-            admission: Admission {
-                scope: Scope::Project(project_id.clone()),
-                actor: Actor::Human(human.clone()),
-                session: None,
-                generation: window.context.generation.get(),
-            },
-            visibility: Visibility::Owner,
-        },
-        SubscribePrincipal::Session { agent, session, .. } => ReadScope {
-            admission: Admission {
-                scope: Scope::Project(project_id.clone()),
-                actor: Actor::Agent(agent.clone()),
-                session: Some(session.clone()),
-                generation: window.context.generation.get(),
-            },
-            visibility: Visibility::SelfOnly(agent.clone()),
-        },
-    };
-    let mut snap = p_phase
-        .into_snapshot(read_scope)
-        .map_err(|e| store_error(&e))?;
-    let query = HistoryQuery {
-        agent: window.sub.agent_filter.clone(),
-        session: None,
-        kinds: window.kinds.to_vec(),
-        families: Vec::new(),
-        transcript: TranscriptFilter::All,
-        since: window.since.cloned(),
-        direction: HistoryDirection::OldestFirst,
-    };
-    let budget = se_store::read_budget(
-        None,
-        SCAN_LIMIT,
-        SCAN_BYTES,
-        Duration::from_secs(SCAN_DEADLINE_SECS),
+    let read_scope = subscriber_scope(
+        window.sub,
+        window.context.generation.get(),
+        Some(project_id),
     );
-    let page = snap.history(query, budget).map_err(|e| store_error(&e));
-    let page = crate::runtime::executor::close_read(page, snap.close())?;
+    let page = crate::runtime::with_snapshot(p_phase, read_scope, |snap| {
+        let query = HistoryQuery {
+            agent: window.sub.agent_filter.clone(),
+            session: None,
+            kinds: window.kinds.to_vec(),
+            families: Vec::new(),
+            transcript: TranscriptFilter::All,
+            since: window.since.cloned(),
+            direction: HistoryDirection::OldestFirst,
+        };
+        let budget = se_store::read_budget(
+            None,
+            SCAN_LIMIT,
+            SCAN_BYTES,
+            Duration::from_secs(SCAN_DEADLINE_SECS),
+        );
+        snap.history(query, budget).map_err(|e| store_error(&e))
+    })?;
     let mut out = Vec::new();
     let mut last_seq = None;
     let mut saw_newer = false;
