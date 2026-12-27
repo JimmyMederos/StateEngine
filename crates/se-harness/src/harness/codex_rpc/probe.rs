@@ -47,7 +47,10 @@ async fn output(stream: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
 /// the probe. Timeout/error kills only this direct child and awaits its exit
 /// before any retry or refusal returns.
 pub async fn probe(command: &Path, budget: Duration) -> Result<ProviderVersion> {
-    probe_with_limits(command, budget, MAX_ATTEMPT_BUDGET).await
+    // Standalone checks retain their two short attempts. Launch qualification
+    // can spend its larger budget on a cold image without losing the retry.
+    let attempt = (budget / 2).clamp(MAX_ATTEMPT_BUDGET, DEFAULT_BUDGET);
+    probe_with_limits(command, budget, attempt).await
 }
 
 async fn probe_with_limits(

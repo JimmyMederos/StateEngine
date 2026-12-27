@@ -304,7 +304,7 @@ async fn connection_loop(
         else {
             return Ok(ConnectionEnd::Cancelled);
         };
-        let Some((mut exchange, deadline)) = next else {
+        let Some((mut exchange, deadline, mut reply_deadline)) = next else {
             return Ok(ConnectionEnd::Closed);
         };
         use super::route::RouteChoice;
@@ -350,7 +350,6 @@ async fn connection_loop(
             super::mail_follow::serve(router, exchange, input, selections, shutdown).await?;
             return Ok(ConnectionEnd::Closed);
         }
-        let mut reply_deadline = deadline.clone();
         let output = match call {
             Ok(call) if ends_with_its_caller(&call) => {
                 // Unlike writes, a watch owns no commit. Retire its in-flight

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::client::{
     endpoint::{RuntimeStopReply, RuntimeStopRequest},
-    lease::Deadline,
+    lease::{self, Deadline},
 };
 use crate::{
     AuthorizedConnection, HandshakeInput, IpcConnection, IpcRequest, IpcResponse, IpcResult,
@@ -212,13 +212,25 @@ impl HostedRouter {
         &self,
         mut connection: HostedConnection,
         idle: &Deadline,
-    ) -> Result<Option<(AdmittedExchange, Deadline)>> {
+    ) -> Result<Option<(AdmittedExchange, Deadline, Deadline)>> {
         self.check_open()?;
         let Some((wire, deadline)) = connection.connection.read_after_idle(idle).await? else {
             return Ok(None);
         };
+        // Classify only complete frames. Give a launch its own bounded reply
+        // window so an expired execution clock can still report the outcome.
+        let (deadline, reply) = if lease::launch_request(&wire.request) {
+            let launch = Deadline::new(lease::LAUNCH_TIMEOUT, deadline.cancelled())?;
+            let reply = Deadline::new(
+                lease::LAUNCH_TIMEOUT + lease::WRITE_TIMEOUT,
+                deadline.cancelled(),
+            )?;
+            (launch, reply)
+        } else {
+            (deadline.clone(), deadline)
+        };
         let exchange = self.admit_request(connection, wire, &deadline).await?;
-        Ok(exchange.map(|exchange| (exchange, deadline)))
+        Ok(exchange.map(|exchange| (exchange, deadline, reply)))
     }
     async fn admit_request(
         &self,

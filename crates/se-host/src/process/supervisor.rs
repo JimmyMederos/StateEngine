@@ -473,10 +473,16 @@ impl LaunchCoordinator {
             }
             match timeout_at(Instant::from_std(waiter.at()), ready.changed()).await {
                 Ok(changed) => changed.map_err(|e| error("launch supervisor result", e))?,
-                Err(_) if attended => {
-                    // Completion can race the waiter; never hide an already known failure.
+                Err(_) => {
+                    // Completion can race either waiter. Prefer the witnessed outcome.
                     if let Some(reply) = ready_reply(&ready) {
                         return reply;
+                    }
+                    if !attended {
+                        return Err(unreadable(
+                            "launch request wait",
+                            "the agent may still be starting or running. Retry the original request with the same key",
+                        ));
                     }
                     deadline.remaining()?;
                     job.wake.require_startup()?;
@@ -500,12 +506,6 @@ impl LaunchCoordinator {
                         &self.options.home,
                         launch.takeover.clone(),
                     ))));
-                }
-                Err(_) => {
-                    return Err(unreadable(
-                        "launch request wait",
-                        "the supervisor retains the original request; retry with the same key",
-                    ));
                 }
             }
         }

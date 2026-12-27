@@ -124,18 +124,18 @@ impl McpBackend for HttpBackend<'_> {
         if self.session_proof.is_some() || self.malformed_proof {
             self.active_principal(Arc::clone(&capability)).await?;
         }
-        if let se_core::ops::AnyOp::MessageWait(ref input) = operation {
-            let wait_deadline = crate::runtime::serve::long_poll_options(Duration::from_secs(
+        use crate::client::lease;
+        let deadline = if let se_core::ops::AnyOp::MessageWait(ref input) = operation {
+            crate::runtime::serve::long_poll_options(Duration::from_secs(
                 input.bounded_timeout_seconds().saturating_add(10),
-            ))?;
-            return self
-                .router
-                .mcp_call(capability, operation, &wait_deadline)
-                .await
-                .map(|output| output.value);
-        }
+            ))?
+        } else if lease::is_launch(operation.meta().name) {
+            Deadline::new(lease::LAUNCH_TIMEOUT, self.deadline.cancelled())?
+        } else {
+            self.deadline.clone()
+        };
         self.router
-            .mcp_call(capability, operation, self.deadline)
+            .mcp_call(capability, operation, &deadline)
             .await
             .map(|output| output.value)
     }

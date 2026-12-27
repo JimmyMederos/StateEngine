@@ -276,7 +276,7 @@ impl LaunchCoordinator {
             Err(cleanup_err) => Err(error(
                 "delegate.start",
                 format!(
-                    "launch failed ({}); cleanup of temporary agent {agent} also failed ({}) and it remains active until TTL",
+                    "launch was not confirmed ({}). Cleanup of temporary agent {agent} could not be verified ({}). Check `se agent list --include-temp` and retry only with the original key",
                     launch_err.body, cleanup_err.body
                 ),
             )
@@ -310,15 +310,15 @@ impl LaunchCoordinator {
                 Ok((command, qualification))
             })
             .await?;
-        harness
-            .probe_direct(
+        self.preflight
+            .readiness(harness.probe_direct(
                 crate::ProbeRequest {
                     kind: harness.kind(),
                     command: command.executable,
                 },
                 qualification,
                 super::launch_util::call(self.store.generation, &qualify_deadline)?,
-            )
+            ))
             .await?;
         Ok(())
     }

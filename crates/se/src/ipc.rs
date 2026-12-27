@@ -8,7 +8,7 @@ use se_host::{
     EndpointRecord, IpcEnvelope, IpcRequest, OperationOutput,
     client::{
         BlockingIpcClient, ClientOptions,
-        lease::{ClientCredential, Deadline, ExchangeProgress},
+        lease::{self, ClientCredential, Deadline, ExchangeProgress},
         presence::OwnerPresence,
         wire::DEFAULT_REPLY_BYTES,
     },
@@ -148,9 +148,21 @@ fn request_key(request: &IpcRequest) -> Option<(String, se_types::IdempotencyKey
 fn clone_secret(secret: &se_types::Secret) -> Result<se_types::Secret> {
     se_types::Secret::new(secret.expose().to_vec())
 }
+
+pub(crate) fn mcp_timeout(op: &AnyOp) -> std::time::Duration {
+    if let AnyOp::MessageWait(input) = op {
+        std::time::Duration::from_secs(input.bounded_timeout_seconds().saturating_add(10))
+    } else if lease::is_launch(op.meta().name) {
+        lease::CLIENT_LAUNCH_TIMEOUT
+    } else {
+        lease::CALL_TIMEOUT
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ExchangeBudget {
     Call,
+    Launch,
     LongPoll,
     Watch,
     Erasure,
@@ -162,6 +174,8 @@ impl ExchangeBudget {
             Self::Watch
         } else if matches!(op, AnyOp::MessageWait(_)) {
             Self::LongPoll
+        } else if lease::is_launch(op.meta().name) {
+            Self::Launch
         } else if matches!(op, AnyOp::StoreForget(_)) {
             Self::Erasure
         } else {
@@ -175,6 +189,7 @@ impl ExchangeBudget {
         };
         match self {
             Self::Call => requested.min(CALL_TIMEOUT),
+            Self::Launch => requested.min(lease::CLIENT_LAUNCH_TIMEOUT),
             Self::LongPoll => requested.min(LONG_POLL_TIMEOUT),
             // The host reserves reply time in its call deadline. Allow the
             // client extra time for authentication and transport.
@@ -194,7 +209,7 @@ impl ExchangeBudget {
             Self::LongPoll | Self::Watch => {
                 connection.exchange_long_poll_with_progress(call, options, progress)
             }
-            Self::Call => connection.exchange_with_progress(call, options, progress),
+            Self::Call | Self::Launch => connection.exchange_with_progress(call, options, progress),
             Self::Erasure => connection.exchange_erasure_with_progress(call, options, progress),
         }
     }
@@ -555,6 +570,36 @@ impl SessionForwarder {
         )?;
         decode(output, &expected).map_err(|error| uncertain(keyed.as_ref(), error))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn launch_transport_covers_authentication_and_preserves_the_recovery_key()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use se_types::{ErrorCommitted, RenderCx};
+    use serde_json::json;
+    let input = json!({"task": "check startup", "idempotency_key": "original-launch"});
+    for op in [
+        AnyOp::DelegateStart(serde_json::from_value(input.clone())?),
+        AnyOp::AgentLaunch(serde_json::from_value(input)?),
+    ] {
+        let budget = ExchangeBudget::for_operation(&op);
+        let after_hello = budget.timeout(mcp_timeout(&op)) - lease::COLD_HELLO_BUDGET;
+        assert!(after_hello > lease::LAUNCH_TIMEOUT + lease::WRITE_TIMEOUT);
+        assert_eq!(budget.timeout(lease::HELLO_TIMEOUT), lease::HELLO_TIMEOUT);
+        let call = operation(op, &CliSelections::default(), se_types::Generation::new(1)?)?;
+        let keyed = request_key(&call.request);
+        let error = uncertain(keyed.as_ref(), SeError::invalid("read header", "a reply"));
+        let Detail::CommitOutcomeUnknown(detail) = error.body.detail() else {
+            return Err("lost launch outcome".into());
+        };
+        assert_eq!(error.committed(), ErrorCommitted::Unknown);
+        assert_eq!(detail.key.as_deref(), Some("original-launch"));
+        let remedy = error.body.remedy(&RenderCx::default())?;
+        assert!(remedy.text.contains("idempotency_key"));
+        assert!(remedy.text.contains("may already be starting"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -16,6 +16,22 @@ pub use se_harness::{
     LIFECYCLE_TIMEOUT, LONG_POLL_TIMEOUT, PEER_PROOF_TIMEOUT, WRITE_TIMEOUT,
 };
 
+/// Admission, qualification, launch and retained cleanup share this clock.
+/// Leave a minute for a cold image before the supervisor's cleanup reserve.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(70);
+/// Client discovery/hello, request write and reply must fit outside host execution.
+pub const CLIENT_LAUNCH_TIMEOUT: Duration = LAUNCH_TIMEOUT
+    .saturating_add(COLD_HELLO_BUDGET)
+    .saturating_add(WRITE_TIMEOUT.saturating_mul(2));
+
+pub fn is_launch(name: &str) -> bool {
+    name == se_core::ops::AgentLaunch::META.name || name == se_core::ops::DelegateStart::META.name
+}
+
+pub(crate) fn launch_request(request: &crate::IpcRequest) -> bool {
+    matches!(request, crate::IpcRequest::Operation(op) if is_launch(&op.name))
+}
+
 #[cfg(unix)]
 type NativeStream = se_proc::native_ipc::NativeUnixStream;
 #[cfg(windows)]
@@ -552,7 +568,14 @@ impl BlockingConnection {
         options: &ClientOptions,
         progress: &mut ExchangeProgress,
     ) -> Result<crate::OperationOutput> {
-        let deadline = Deadline::from_options(options)?;
+        let deadline = if launch_request(&call.request) {
+            Deadline::new(
+                options.timeout.min(CLIENT_LAUNCH_TIMEOUT),
+                options.cancelled.clone(),
+            )?
+        } else {
+            Deadline::from_options(options)?
+        };
         self.exchange_with_deadline(call, options, deadline, progress)
     }
     #[cfg(feature = "remote")]

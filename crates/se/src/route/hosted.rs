@@ -9,7 +9,7 @@ use se_core::{
 };
 use se_host::client::{
     ClientOptions,
-    lease::{ClientCredential, Deadline},
+    lease::{self, ClientCredential, Deadline},
 };
 use se_types::{Read, Result, SeError};
 use std::sync::Arc;
@@ -45,11 +45,13 @@ fn forward_once<R: se_store::ReadStore>(
         running_endpoint(files, operation.meta().name)?
     };
     // Bootstrap has its own se-up budget before any operation is submitted.
-    // The ensuing call still gets the ordinary bounded IPC budget; a slow
+    // The ensuing call still gets its bounded IPC budget; a slow
     // but successful bootstrap must not leave just milliseconds for custody.
     // Forgetting rewrites the store and replaces its backups, which grows with its size.
     let bound = if matches!(operation, AnyOp::StoreForget(_)) {
         se_host::lifecycle_bound::erasure_deadline(&cx.home)?
+    } else if lease::is_launch(operation.meta().name) {
+        Deadline::new(lease::CLIENT_LAUNCH_TIMEOUT, options.cancelled)?
     } else if automatic {
         Deadline::from_options(&options)?
     } else {

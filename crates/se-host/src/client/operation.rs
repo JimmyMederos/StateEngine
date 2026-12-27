@@ -79,6 +79,9 @@ pub fn uncertain(keyed: Option<&(String, se_types::IdempotencyKey)>, error: SeEr
                 error.body.message(),
                 remedy.text
             );
+            if super::lease::is_launch(operation) {
+                remedy.text.push_str(" The agent may already be starting or running. Keep the original key to avoid a second launch.");
+            }
             unknown.body = unknown.body.with_remedy(remedy);
             if operation.starts_with("remote.") || operation == "remote authority control" {
                 unknown.body = unknown.body.with_retry(se_types::Retry::AfterReread);

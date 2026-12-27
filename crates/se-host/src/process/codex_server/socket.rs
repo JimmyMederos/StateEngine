@@ -381,7 +381,67 @@ pub(super) fn verify_peer_identity(
     }
 }
 
+/// A server can exit without ever publishing its socket. Subscribe first,
+/// then recheck native custody after each nudge, including an exit that
+/// happened before the subscription. The coordinator keeps the owner.
+async fn server_exit(
+    coordinator: &super::LaunchCoordinator,
+    owner: std::sync::Arc<se_proc::OwnedProcess>,
+    deadline: &Deadline,
+) -> Result<()> {
+    use se_proc::{ProcessRuntime, StopObservation};
+    let wake = std::sync::Arc::new(super::events::Wake::default());
+    let (native, process, sink) = (coordinator.native.clone(), owner.clone(), wake.clone());
+    let _watch = coordinator
+        .on_pool(deadline, move || {
+            native
+                .watch_exit(&process, sink)
+                .map_err(|e| super::error("Codex server exit subscription", e))
+        })
+        .await?;
+    loop {
+        let changed = wake.event.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let (native, process) = (coordinator.native.clone(), owner.clone());
+        let observed = coordinator
+            .on_pool(deadline, move || {
+                native
+                    .witness_exit(&process)
+                    .map_err(|e| super::error("Codex server exit", e))
+            })
+            .await?;
+        if matches!(observed, StopObservation::Complete(_)) {
+            return Err(crate::codex_rpc::incompatible(
+                "the Codex app-server exited before opening its control socket",
+                "Check that the configured Codex app-server can start, then retry.",
+            ));
+        }
+        changed.await;
+    }
+}
+
 pub(super) async fn wait_served(
+    coordinator: &super::LaunchCoordinator,
+    owner: std::sync::Arc<se_proc::OwnedProcess>,
+    login: &Path,
+    control: &Path,
+    expected: &se_proc::ProcessIdentity,
+    require_verified: bool,
+    deadline: &Deadline,
+) -> Result<()> {
+    coordinator
+        .preflight
+        .readiness(async {
+            tokio::select! {
+                exit = server_exit(coordinator, owner, deadline) => exit,
+                ready = wait_socket(login, control, expected, require_verified, deadline) => ready,
+            }
+        })
+        .await
+}
+
+async fn wait_socket(
     login: &Path,
     control: &Path,
     expected: &se_proc::ProcessIdentity,

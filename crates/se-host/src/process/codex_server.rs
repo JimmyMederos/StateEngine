@@ -222,9 +222,17 @@ impl LaunchCoordinator {
                     }
                     Ok(false) => {
                         self.set_codex_login(requester, login, Some(verified.clone()))?;
-                        slot.insert(login.to_owned(), (owner, verified.clone()));
-                        wait_served(login, probe_control, &verified, require_verified, deadline)
-                            .await?;
+                        slot.insert(login.to_owned(), (owner.clone(), verified.clone()));
+                        wait_served(
+                            self,
+                            owner,
+                            login,
+                            probe_control,
+                            &verified,
+                            require_verified,
+                            deadline,
+                        )
+                        .await?;
                         return Ok(Some(ReadyServer {
                             control: probe_control.to_owned(),
                             verified: require_verified.then_some(verified),
@@ -261,7 +269,7 @@ impl LaunchCoordinator {
         let path = self.codex_record(&login);
         let mut slot =
             crate::runtime::pool::within(deadline, self.codex_server.slot.lock()).await?;
-        let deadline = &Deadline::idle()?.stage(READY)?;
+        let deadline = &deadline.stage(READY)?;
         let initial = self.read_codex_record(&path, deadline).await?;
         let probe_control = resolve_control_socket(
             &self.options.home,
@@ -295,8 +303,17 @@ impl LaunchCoordinator {
             .start_codex_server(&login, &control, &path, launch, deadline)
             .await?;
         self.set_codex_login(requester, &login, Some(verified.clone()))?;
-        slot.insert(login.clone(), (owner, verified.clone()));
-        wait_served(&login, &control, &verified, require_verified, deadline).await?;
+        slot.insert(login.clone(), (owner.clone(), verified.clone()));
+        wait_served(
+            self,
+            owner,
+            &login,
+            &control,
+            &verified,
+            require_verified,
+            deadline,
+        )
+        .await?;
         Ok(ReadyServer {
             control,
             verified: require_verified.then_some(verified),

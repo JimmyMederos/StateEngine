@@ -155,6 +155,8 @@ pub struct LaunchCoordinator {
     atlas: Arc<crate::atlas_runtime::read_port::AtlasOwnerPort>,
     proofs: PreparedRequestProofs,
     stopping: std::sync::atomic::AtomicBool,
+    /// Interrupt only pre-reservation probes and shared-server readiness.
+    preflight: events::Wake,
     orphans: std::sync::Mutex<std::collections::BTreeSet<se_types::LifecycleId>>,
     ephemeral_ttl: Arc<ephemeral::TtlTimer>,
     delegate_create_lock: tokio::sync::Mutex<()>,
@@ -325,6 +327,7 @@ impl LaunchCoordinator {
             controls: requests::Controls::default(),
             operations: live_work::Operations::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            preflight: events::Wake::default(),
             orphans: std::sync::Mutex::default(),
             ephemeral_ttl: Arc::new(ephemeral::TtlTimer::new()),
             delegate_create_lock: tokio::sync::Mutex::new(()),
