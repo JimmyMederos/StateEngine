@@ -6,7 +6,7 @@
   "crates": {
     "se-host": 79944,
     "se-core": 39108,
-    "se-store": 36745,
+    "se-store": 36744,
     "se": 31243,
     "se-harness": 43501,
     "se-native-proc": 18295,
@@ -40,7 +40,7 @@
     "crates/se-harness/src/harness": 16215,
     "crates/se-state-files/src/state_files": 10139,
     "crates/se-native-proc/src/platform": 7326,
-    "crates/se-store/src/read": 6737,
+    "crates/se-store/src/read": 6736,
     "crates/se-store/src/apply": 4982,
     "crates/se-state-files/src/state_files/effects": 5394,
     "crates/se-host/src/runtime/embedded": 4906,

@@ -153,7 +153,6 @@ impl SqliteSnapshot {
             until,
         )?;
         let first = first.first().map_or(latest_seq, |row| row.1);
-        let value = self.record(first)?;
-        Ok(Read::Present { value })
+        self.record(first).map(|value| Read::Present { value })
     }
 }
