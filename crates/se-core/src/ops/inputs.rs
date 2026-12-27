@@ -330,6 +330,10 @@ fn page_limit() -> u16 {
 pub struct RuntimeUp {
     #[serde(default)]
     pub foreground: bool,
+    /// Refuse with `needs-migration`, before any file changes, when starting
+    /// this build's host would upgrade the store's schema.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_migrate: bool,
     pub idempotency_key: IdempotencyKey,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

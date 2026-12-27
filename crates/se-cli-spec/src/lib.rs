@@ -6,7 +6,7 @@ mod meta;
 mod transport;
 
 pub use cli::{
-    CommonArgs, cli_command, from_matches, from_matches_with_key, output_global_args,
+    CommonArgs, HomeAccess, cli_command, from_matches, from_matches_with_key, output_global_args,
     parse_remote_target, selected_meta, spell_out_question,
 };
 pub use meta::metadata_output;

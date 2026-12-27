@@ -136,7 +136,7 @@ pub(super) struct RouteContext<'a> {
     pub(super) observation_deadline: std::time::Instant,
 }
 
-type OpenedStore = (
+pub(super) type OpenedStore = (
     Files,
     se_store::SqliteReader,
     se_store::ReadPhase,
@@ -148,6 +148,9 @@ fn open_store_for_op(
     op: &AnyOp,
     allow_immutable: bool,
 ) -> Result<ControlFlow<AnyOutput, OpenedStore>> {
+    if cx.read_only() {
+        return super::inspection::open_status(cx);
+    }
     let timestamp = se_core::ops::receipt::timestamp(now_us()?)?;
     if matches!(op, AnyOp::ProjectStatus(_)) {
         if allow_immutable {
@@ -279,8 +282,10 @@ fn dispatch_opened(
     };
     if matches!(op, AnyOp::ProjectStatus(_)) {
         let held = stopped_lock.is_some();
+        let recorded = snapshot.info().schema_version;
         let result = super::status_dispatch::dispatch(ctx, &op, snapshot, owner, held);
-        let sidecars_clean = !held || SqliteFactory::sidecars_absent(&cx.home);
+        // A read-only inspection already chose an open that suits the sidecars.
+        let sidecars_clean = !held || cx.read_only() || SqliteFactory::sidecars_absent(&cx.home);
         // Release the immutable reader and exclusive stopped-home lock as soon
         // as SQLite reads finish so deferred Git observation never holds
         // `runtime.lock`.
@@ -291,6 +296,9 @@ fn dispatch_opened(
         let mut output = result?;
         if held {
             super::status::complete_deferred_git(cx, &files, &mut output, None);
+        }
+        if cx.read_only() {
+            super::inspection::describe(cx, &mut output, recorded);
         }
         return Ok(ControlFlow::Break(output));
     }

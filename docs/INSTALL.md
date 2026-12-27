@@ -217,6 +217,20 @@ configuration and repository files. A live runtime or changed or foreign
 installation files cause a refusal with its reason; resolve it before retrying.
 After a successful installation, run `se --home HOME up` for each home.
 
+The first `se up` of a newer release may upgrade a home's store. It saves a verified
+backup in `HOME/backups` first, but older releases cannot open the upgraded store. When
+several releases share one home, look before you upgrade:
+
+```sh
+se --home HOME --read-only status --all
+se --home HOME up --no-migrate
+```
+
+The first command shows the store's schema version and the one this release uses, and
+changes no file in the home, even when a newer release wrote it. The second starts the
+host only if the store needs no upgrade; otherwise it changes nothing and names both
+versions and the backup location.
+
 Older binaries refuse data written with a newer unsupported schema. If trying an
 older release leaves it unable to start or uninstall, run the current installer
 again with the same installation data home; recovery does not require the older

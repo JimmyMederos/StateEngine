@@ -36,6 +36,7 @@ mod hosted;
 pub mod identity;
 #[path = "route/init.rs"]
 mod init;
+pub(crate) mod inspection;
 pub(crate) mod mail_follow;
 #[path = "route/owner.rs"]
 pub mod owner;

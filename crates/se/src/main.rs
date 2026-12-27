@@ -26,7 +26,7 @@ mod repository;
 mod route;
 mod runtime;
 
-use se_cli_spec::CommonArgs;
+use se_cli_spec::{CommonArgs, HomeAccess};
 use se_core::ops::{AnyOp, AnyOutput, HookEvent};
 use se_types::{RenderCx, SeError};
 use std::{
@@ -297,13 +297,14 @@ fn bootstrap_context(
     stderr: &mut impl Write,
 ) -> Result<bootstrap::Bootstrap, io::Result<u8>> {
     match bootstrap::check_session_route(operation).and_then(|()| {
-        bootstrap::Bootstrap::resolve(
-            common.home,
-            common.project,
-            common.no_color,
-            common.json,
-            operation,
-        )
+        let (home, project) = (common.home, common.project);
+        let (no_color, json) = (common.no_color, common.json);
+        if common.home_access == HomeAccess::ReadOnly {
+            return bootstrap::Bootstrap::resolve_read_only(home, project, no_color, json);
+        }
+        let context = bootstrap::Bootstrap::resolve(home, project, no_color, json, operation)?;
+        route::inspection::check_start(operation, &context.home)?;
+        Ok(context)
     }) {
         Ok(context) => Ok(context),
         Err(error) => Err(refuse(

@@ -5,7 +5,9 @@ use se_core::{
     store_error::store_error,
 };
 use se_host::client::lease::Deadline;
-use se_store::{ReadPhase, SqliteFactory, SqliteReader, StoreFactory, StoreOptions, StoreResult};
+use se_store::{
+    ReadPhase, SqliteFactory, SqliteReader, StoreFactory, StoreOptions, StoreResult, UntouchedStore,
+};
 use se_types::{Read, Result};
 use std::{path::Path, time::Duration};
 #[path = "setup/recovery.rs"]
@@ -133,6 +135,31 @@ pub(super) fn inspect_status_short(home: &Path, generated_at: String) -> Result<
                 },
                 Read::Unknown { what } => Read::Unknown { what },
             })
+        },
+        |files| recovery::missing_database(files, false, false),
+        Files::open_retained,
+        None,
+    )
+}
+pub(super) type UntouchedHome = Setup<(Files, (UntouchedStore, Option<std::fs::File>))>;
+/// One read of `home` that creates and writes no file in it. The exclusive lock
+/// on `runtime.lock` is returned when this read depends on the home being idle
+/// and got it; a live host's store is read beside it without any lock.
+pub(super) fn inspect_untouched(home: &Path, generated_at: String) -> Result<UntouchedHome> {
+    inspect_with_files(
+        home,
+        generated_at,
+        |files, options| {
+            let lock = if SqliteFactory::untouched_read_needs_idle(home)? {
+                super::files::DirectLease::try_exclusive_lock_if_present(
+                    files,
+                    &home.join("runtime.lock"),
+                )
+            } else {
+                None
+            };
+            let opened = SqliteFactory::open_untouched(options, lock.is_some())?;
+            Ok(opened.map(|store| (store, lock)))
         },
         |files| recovery::missing_database(files, false, false),
         Files::open_retained,

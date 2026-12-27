@@ -15,7 +15,10 @@ pub use atlas::spell_out_question;
 mod config;
 mod decode;
 mod help;
+mod read_only;
+mod runtime;
 pub use decode::{from_matches, from_matches_with_key};
+pub use read_only::HomeAccess;
 
 #[derive(Clone, Debug, Default)]
 pub struct CommonArgs {
@@ -24,6 +27,7 @@ pub struct CommonArgs {
     pub json: bool,
     pub quiet: bool,
     pub no_color: bool,
+    pub home_access: HomeAccess,
     pub key: Option<IdempotencyKey>,
     pub selections: CliSelections,
 }
@@ -82,6 +86,7 @@ impl CommonArgs {
             json: flag(m, "json"),
             quiet: flag(m, "quiet"),
             no_color: flag(m, "no_color"),
+            home_access: read_only::requested(name, m)?,
             key: text(m, "key").map(IdempotencyKey::new).transpose()?,
             selections,
         })
@@ -223,6 +228,7 @@ pub fn cli_command() -> Command {
                 .global(true),
         )
         .args(output_global_args())
+        .arg(read_only::argument())
         .arg(
             value("key")
                 .help("Request key: reuse it to repeat the same change; use a new key for a different change")
@@ -674,18 +680,7 @@ fn input_command_continuity(name: &str, c: Command) -> Command {
                 value("agent")
                     .help("Saved agent name or ID whose working state the owner replaces"),
             ),
-        "runtime.up" => c.arg(
-            toggle("foreground").help("Run the runtime in this terminal instead of detaching"),
-        ),
-        "runtime.down" => c
-            .arg(
-                value("expected-generation")
-                    .value_parser(clap::value_parser!(u64))
-                    .help("Stop only the host with this generation, as se status reports it"),
-            )
-            .arg(toggle("if-idle").help(
-                "Refuse, naming each one, while an agent, external seat or pending claim is live",
-            )),
+        "runtime.up" | "runtime.down" => runtime::command(name, c),
         "installation.uninstall" => c.arg(toggle("yes").help(
             "Confirm unattended removal; OS ownership and agent ancestry checks still apply",
         )),

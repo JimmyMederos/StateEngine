@@ -1,5 +1,7 @@
 use crate::sql::{error::*, identity, *};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, functions::FunctionFlags};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, config::DbConfig, functions::FunctionFlags,
+};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -44,13 +46,36 @@ pub fn connect_immutable_checked(
     timeout: Duration,
     check: impl FnOnce(&Connection) -> StoreResult<()>,
 ) -> StoreResult<Connection> {
+    connect_uri_checked(path, timeout, se_proc::sqlite_checkpoint_uri, check)
+}
+/// Open a store whose `-wal` and `-shm` both exist, reading through them
+/// without writing either. With no live owner SQLite rebuilds the index in its
+/// own memory. Callers must verify that both files exist: SQLite would create
+/// a missing `-wal` even for this read-only connection.
+pub fn connect_existing_index_checked(
+    path: &Path,
+    timeout: Duration,
+    check: impl FnOnce(&Connection) -> StoreResult<()>,
+) -> StoreResult<Connection> {
+    let c = connect_uri_checked(path, timeout, se_proc::sqlite_existing_index_uri, check)?;
+    // Closing the last connection must not checkpoint or remove the log.
+    c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(|error| sqlite_context(error, path, StoreIoStage::Open))?;
+    Ok(c)
+}
+fn connect_uri_checked(
+    path: &Path,
+    timeout: Duration,
+    uri: fn(&Path) -> std::io::Result<String>,
+    check: impl FnOnce(&Connection) -> StoreResult<()>,
+) -> StoreResult<Connection> {
     let c = open_with_name(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW
             | OpenFlags::SQLITE_OPEN_URI,
-        |resolved| se_proc::sqlite_checkpoint_uri(&resolved).map(PathBuf::from),
+        |resolved| uri(&resolved).map(PathBuf::from),
     )?;
     check(&c)?;
     configure(&c, path, false, timeout)?;
@@ -203,10 +228,9 @@ pub fn set_temp_store(c: &Connection, path: &Path, memory: bool) -> StoreResult<
     })();
     result.map_err(|error| context(error, path, StoreIoStage::PragmaReadback))
 }
-/// Store header without the head scan: schema gate, id, incarnation and
-/// state. The background checkpoint task validates its lease through this
-/// instead of paying for the latest event position on every tick.
-pub fn header(c: &Connection) -> StoreResult<(u32, StoreId, u64, StoreState)> {
+/// The schema version this StateEngine store records, whether or not this
+/// build can read that schema.
+pub fn recorded_schema(c: &Connection) -> StoreResult<u32> {
     let app: u32 = c
         .query_row("PRAGMA application_id", [], |r| {
             crate::sql::sql_value::value(r, 0)
@@ -218,11 +242,16 @@ pub fn header(c: &Connection) -> StoreResult<(u32, StoreId, u64, StoreState)> {
             "state.db application_id differs",
         ));
     }
-    let version: u32 = c
-        .query_row("PRAGMA user_version", [], |r| {
-            crate::sql::sql_value::value(r, 0)
-        })
-        .map_err(sql)?;
+    c.query_row("PRAGMA user_version", [], |r| {
+        crate::sql::sql_value::value(r, 0)
+    })
+    .map_err(sql)
+}
+/// Store header without the head scan: schema gate, id, incarnation and
+/// state. The background checkpoint task validates its lease through this
+/// instead of paying for the latest event position on every tick.
+pub fn header(c: &Connection) -> StoreResult<(u32, StoreId, u64, StoreState)> {
+    let version = recorded_schema(c)?;
     if !(MIN_SCHEMA..=SCHEMA).contains(&version) {
         return Err(fail(
             if version > SCHEMA {

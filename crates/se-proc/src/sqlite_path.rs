@@ -31,6 +31,17 @@ pub fn sqlite_path(path: &Path) -> PathBuf {
 
 /// URI encoding for SQLite's read-only immutable open of a checkpointed store.
 pub fn sqlite_checkpoint_uri(path: &Path) -> std::io::Result<String> {
+    read_only_uri(path, "immutable=1")
+}
+
+/// URI encoding for a read-only open that also opens the existing `-shm` index
+/// read-only: SQLite then neither creates that index nor writes a lock mark or
+/// a recovered index into it.
+pub fn sqlite_existing_index_uri(path: &Path) -> std::io::Result<String> {
+    read_only_uri(path, "readonly_shm=1")
+}
+
+fn read_only_uri(path: &Path, option: &str) -> std::io::Result<String> {
     use std::{fmt::Write, io};
     let path = path.to_str().ok_or_else(|| {
         io::Error::new(
@@ -42,7 +53,8 @@ pub fn sqlite_checkpoint_uri(path: &Path) -> std::io::Result<String> {
     for byte in path.bytes() {
         write!(uri, "%{byte:02x}").map_err(io::Error::other)?;
     }
-    uri.push_str("?mode=ro&immutable=1");
+    uri.push_str("?mode=ro&");
+    uri.push_str(option);
     Ok(uri)
 }
 

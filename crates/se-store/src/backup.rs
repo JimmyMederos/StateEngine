@@ -689,6 +689,21 @@ fn listed_generations(
     }
     Ok((Some(index.store), index.generations))
 }
+/// The newest indexed generation whose file is present. No digest is checked.
+pub(crate) fn newest_recorded(home: &Path) -> StoreResult<Option<std::path::PathBuf>> {
+    let unreadable = |e: se_proc::StateFileError| fail(StoreErrorCode::Unreadable, e.to_string());
+    let root = home.join("backups");
+    let files = se_proc::NativeStateFiles::open(home).map_err(unreadable)?;
+    let (_, entries) = listed_generations(&files, &root)?;
+    let Some(newest) = entries.iter().max_by_key(|e| (e.incarnation, e.through)) else {
+        return Ok(None);
+    };
+    let path = newest.generation(&root)?.path;
+    match files.inspect_metadata(&path).map_err(unreadable)? {
+        Some(_) => Ok(Some(path)),
+        None => Err(backup_err("the newest recorded backup file is absent")),
+    }
+}
 /// Every indexed automatic generation, each checked against its recorded size
 /// and digest; one that fails is reported unreadable, never dropped. It reads
 /// native files only, so it still answers when the live store is unreadable.

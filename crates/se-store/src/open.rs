@@ -1,9 +1,12 @@
 mod create;
 mod existing;
+mod untouched;
 use crate::{connection, error::*, read::SqliteSnapshot, transaction::Engine, *};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use se_types::{Page, Read};
 use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
+use untouched::{Access, ReadMode};
+pub use untouched::{SchemaFit, StoreSchema, UntouchedStore};
 pub struct SqliteFactory;
 #[derive(Clone)]
 pub struct SqliteReader {
@@ -11,7 +14,7 @@ pub struct SqliteReader {
     identity: Option<se_proc::NativeFileIdentity>,
     pub(crate) timeout: Duration,
     pub(crate) slots: crate::read_slots::ReadSlots,
-    pub(crate) immutable: bool,
+    mode: ReadMode,
 }
 pub struct SqliteDirect {
     pub(crate) reader: SqliteReader,
@@ -57,7 +60,7 @@ impl SqliteReader {
             identity: None,
             timeout: o.busy_timeout,
             slots,
-            immutable: false,
+            mode: ReadMode::Ordinary,
         })
     }
     /// The options this reader was opened with.
@@ -80,20 +83,16 @@ impl SqliteReader {
         self.connect_bound(true)
     }
     pub(crate) fn connect_bound(&self, check_path: bool) -> StoreResult<Connection> {
-        let use_immutable = self.immutable
-            && self.path.to_str().is_some()
-            && self
-                .path
-                .parent()
-                .is_some_and(SqliteFactory::sidecars_absent);
-        if use_immutable {
-            connection::connect_immutable_checked(&self.path, self.timeout, |db| {
-                self.validate_connection(db, check_path)
-            })
-        } else {
-            connection::connect_checked(&self.path, false, self.timeout, |db| {
-                self.validate_connection(db, check_path)
-            })
+        let check = |db: &Connection| self.validate_connection(db, check_path);
+        // Decided again for every connection: a sidecar can appear between two.
+        match self.mode.access(&self.path)? {
+            Access::Ordinary => connection::connect_checked(&self.path, false, self.timeout, check),
+            Access::Immutable => {
+                connection::connect_immutable_checked(&self.path, self.timeout, check)
+            }
+            Access::ExistingIndex => {
+                connection::connect_existing_index_checked(&self.path, self.timeout, check)
+            }
         }
     }
     pub(crate) fn bind_identity(&mut self) -> StoreResult<()> {

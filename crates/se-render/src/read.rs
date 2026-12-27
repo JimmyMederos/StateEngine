@@ -74,6 +74,11 @@ fn header_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     if let Some(reason) = &value.setup.reason {
         writeln!(out, "Setup: {reason}")?;
     }
+    if let (Some(recorded), Some(supported)) =
+        (value.schema_version, value.supported_schema_version)
+    {
+        writeln!(out, "Store schema: {recorded} (this se uses {supported})")?;
+    }
     Ok(())
 }
 fn project_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
