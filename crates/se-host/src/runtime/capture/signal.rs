@@ -1,8 +1,7 @@
 //! Native hooks do not repeat a successful availability exit. Retain a bounded
 //! retry here, and publish terminal capture failures through the existing writer.
 use super::*;
-use se_core::{admission::read_scope, commit::Cx, dispatch::Kernel, store_error::store_error};
-use se_store::Snapshot;
+use se_core::{commit::Cx, dispatch::Kernel};
 use std::time::Duration;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -127,34 +126,24 @@ impl Capturing<'_> {
             .blocking
             .run_owned(&diagnostic, move || {
                 bound.remaining()?;
-                let phase = super::super::executor::checked_pooled_phase(
-                    &context.reads,
-                    context.generation,
-                )?;
-                let mut read = phase
-                    .into_snapshot(read_scope(&admission))
-                    .map_err(|error| store_error(&error))?;
-                let result = (|| {
+                context.read_snapshot(&admission, |read| {
                     let kernel = Kernel::new(super::super::start::allocate_facts()?)?;
                     se_core::ops::process_commit::capture_failure(
                         &kernel,
                         session,
                         failure,
                         &mut Cx {
-                            read: &mut read,
+                            read,
                             admission: &admission,
                         },
                     )
-                })();
-                super::super::executor::close_read(result, read.close())
+                })
             })
             .await?;
-        let identity = super::super::failure::WriteIdentity {
-            operation: "agent.launch",
-            natural_key: None,
-            key: batch.request.as_ref().map(|request| request.key.clone()),
-            natural_events: Vec::new(),
-        };
+        let identity = super::super::failure::WriteIdentity::request(
+            "agent.launch",
+            batch.request.as_ref().map(|request| request.key.clone()),
+        );
         let receipt = super::super::submit::measured(self.execution, batch, &identity, &diagnostic)
             .await?
             .0;

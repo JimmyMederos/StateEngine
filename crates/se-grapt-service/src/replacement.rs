@@ -8,16 +8,13 @@ use sha2::{Digest, Sha256};
 impl<H: HostPort> Coordinator<'_, H> {
     pub async fn grapt_client_closed(
         &self,
-        work: &impl GraptWork,
+        client: Client<'_>,
+        lifecycle: &se_types::LifecycleId,
+        capture_complete: bool,
         witness: &se_proc::StopWitness,
         deadline: &Deadline,
     ) -> Result<()> {
-        let Some(slot) = self
-            .0
-            .services()
-            .get(work.project_id(), work.agent_id(), deadline)
-            .await?
-        else {
+        let Some(slot) = self.slot(client, deadline).await? else {
             return if matches!(witness.root, se_proc::RootWitness::NoChildCreated) {
                 Ok(())
             } else {
@@ -28,10 +25,10 @@ impl<H: HostPort> Coordinator<'_, H> {
             };
         };
         let mut service = lock_service(&slot, deadline).await?;
-        if witness.lifecycle != *work.lifecycle() {
+        if witness.lifecycle != *lifecycle {
             return Err(error("Grapt client closure", "original lifecycle differs"));
         }
-        if service.journal.session != *work.session() {
+        if service.journal.session != *client.session {
             // A rejected replacement can fail before acquiring the service
             // journal. Its proved no-child reservation has no provider input
             // to settle and cannot overwrite its predecessor's closure.
@@ -43,21 +40,20 @@ impl<H: HostPort> Coordinator<'_, H> {
         }
         service.journal.client_closed = Some(custody::ClientClosed {
             witness: witness.clone(),
-            capture_complete: work.capture_failure().is_none()
-                && (work.capture_flushed() || !work.capture_enabled() || !work.activated()),
+            capture_complete,
         });
-        service.persist(self.0, deadline).await
+        service.persist(self.host, deadline).await
     }
 
     async fn verify_predecessor_terminal(
         &self,
         service: &Service,
-        work: &impl GraptWork,
+        admission: &se_store::Admission,
         lost: bool,
         deadline: &Deadline,
     ) -> Result<()> {
         let old = service.journal.session.clone();
-        self.0.store_read(work.cleanup_admission().clone(), deadline, move |cx| {
+        self.host.store_read(admission.clone(), deadline, move |cx| {
             let session = se_core::scope::require_present(cx.read.session(old.clone()).map_err(|e| se_core::store_error::store_error(&e))?, "Grapt predecessor", "Reconcile the original session before replacement.")?;
             if !matches!(&session.current.body, EventBody::SessionEnded {session,..} | EventBody::SessionRevoked {session,..} if session==&old) {
                 return Err(error("Grapt session replacement", "original engine session is not terminal"));
@@ -129,7 +125,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         // start from the qualified service without rewriting its history.
         let profile = service.journal.profile.to_local()?;
         let registration = self
-            .0
+            .host
             .run_blocking(deadline, move || retirement::registration(&profile))
             .await?
             .ok_or_else(|| {
@@ -148,7 +144,7 @@ impl<H: HostPort> Coordinator<'_, H> {
     pub(crate) async fn replace_grapt_session(
         &self,
         service: &mut Service,
-        work: &impl GraptWork,
+        admission: &se_store::Admission,
         request: &se_harness::HarnessRequest,
         deadline: &Deadline,
     ) -> Result<()> {
@@ -200,7 +196,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 "original unpublished client scope cannot establish absence of an uncertain input",
             ));
         }
-        self.verify_predecessor_terminal(service, work, lost, deadline)
+        self.verify_predecessor_terminal(service, admission, lost, deadline)
             .await?;
         let no_service_or_input = service.journal.initial_offered == InitialInputIntent::Unrecorded
             && !service.journal.session_create_attempted;
@@ -220,7 +216,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 .await?;
         }
         reset_journal_for_replacement(service, request)?;
-        service.persist(self.0, deadline).await
+        service.persist(self.host, deadline).await
     }
 }
 

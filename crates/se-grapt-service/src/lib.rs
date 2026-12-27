@@ -20,8 +20,8 @@ mod stop;
 
 pub use native::AuxiliaryLaunch;
 pub use port::{
-    GraptWork, HostPort, PortFuture, Wake, call_context, prepare_error, retain_recovery_artifact,
-    wait_wake,
+    Capture, Client, HostPort, JournalIo, NoticeWork, PortFuture, Recovery, Wake, call_context,
+    prepare_error, retain_recovery_artifact, wait_wake,
 };
 pub use prepare::ready;
 pub use se_harness::grapt_process::Managed as Prepared;
@@ -36,8 +36,31 @@ use se_proc::NativeProcessRuntime;
 use se_types::{NativePath, Result};
 use std::{path::PathBuf, sync::Arc};
 
-/// Zero-cost coordinator handle executing Grapt service operations against a `HostPort`.
-pub struct Coordinator<'a, H: HostPort>(pub &'a H);
+/// Borrow the host resources directly. Only effects requiring host code
+/// cross the port, so no service operation owns the supervisor.
+pub struct Coordinator<'a, H: HostPort> {
+    pub host: &'a H,
+    pub services: &'a Services,
+    pub native: &'a Arc<NativeProcessRuntime>,
+    pub io: &'a Arc<dyn ProviderIoPlatform>,
+    pub grapt_harness: &'a Arc<se_harness::grapt_process::GraptHarness>,
+    pub owner: &'a se_proc::ProcessIdentity,
+    pub host_id: se_proc::HostInstanceId,
+    pub home: &'a std::path::Path,
+    pub epoch: &'a se_types::HostEpoch,
+    pub generation: se_types::Generation,
+    pub configuration: &'a se_config::config_policy::ConfigFile,
+    pub http_port: u16,
+    pub maximum_sessions: u32,
+}
+
+impl<H: HostPort> Coordinator<'_, H> {
+    async fn slot(&self, client: Client<'_>, deadline: &Deadline) -> Result<Option<ServiceSlot>> {
+        self.services
+            .get(client.project, client.agent, deadline)
+            .await
+    }
+}
 
 pub type ServiceSlot = Arc<tokio::sync::Mutex<Service>>;
 
@@ -66,22 +89,19 @@ pub struct PendingRestart {
 }
 
 pub struct RestartControl {
-    pub(crate) control: Arc<se_harness::grapt_process::Control>,
+    pending: PendingRestart,
     pub(crate) reply_sent: bool,
     pub(crate) mail_notified: bool,
-    pub(crate) identity: se_store::CredentialRestart,
     pub(crate) adopted: bool,
-    pub(crate) session_hash: [u8; 32],
-    pub(crate) restart_key: String,
 }
 
 impl RestartControl {
     pub fn control(&self) -> &Arc<se_harness::grapt_process::Control> {
-        &self.control
+        &self.pending.control
     }
 
     pub fn identity(&self) -> &se_store::CredentialRestart {
-        &self.identity
+        &self.pending.identity
     }
 
     pub fn adopted(&self) -> bool {
@@ -93,11 +113,11 @@ impl RestartControl {
     }
 
     pub fn session_hash(&self) -> [u8; 32] {
-        self.session_hash
+        self.pending.session_hash
     }
 
     pub fn restart_key(&self) -> &str {
-        &self.restart_key
+        &self.pending.key
     }
 }
 
@@ -194,7 +214,7 @@ impl Service {
         self.journal.retired = false;
     }
 
-    async fn begin_restart_journal<H: HostPort>(
+    async fn begin_restart_journal<H: JournalIo>(
         &mut self,
         host: &H,
         restart_key: &str,
@@ -215,7 +235,7 @@ impl Service {
     /// Record a newly accepted restart challenge, invalidating the prior live
     /// binding and persisting the superseded restart key before arming the
     /// replacement control.
-    pub async fn register_restart<H: HostPort>(
+    pub async fn register_restart<H: JournalIo>(
         &mut self,
         host: &H,
         pending: PendingRestart,
@@ -224,30 +244,21 @@ impl Service {
         let same_restart = self
             .restart
             .as_ref()
-            .is_some_and(|old| old.restart_key == pending.key);
+            .is_some_and(|old| old.restart_key() == pending.key);
         if !same_restart {
             self.live.invalidate()?;
         }
         self.begin_restart_journal(host, &pending.key, deadline)
             .await?;
         if !same_restart {
-            self.restart = Some(RestartControl {
-                control: pending.control,
-                reply_sent: false,
-                mail_notified: false,
-                identity: pending.identity,
-                adopted: false,
-                session_hash: pending.session_hash,
-                restart_key: pending.key,
-            });
-            self.capability_check_at = None;
+            self.install_restart(pending, false);
         }
         Ok(())
     }
 
     /// Reconstruct pending restart challenge state from committed credential
     /// heads after a host restart.
-    pub async fn restore_restart<H: HostPort>(
+    pub async fn restore_restart<H: JournalIo>(
         &mut self,
         host: &H,
         pending: PendingRestart,
@@ -256,22 +267,24 @@ impl Service {
         self.begin_restart_journal(host, &pending.key, deadline)
             .await?;
         self.live.invalidate()?;
+        let sent = self.journal.restart.as_ref().is_some_and(|r| r.reply_sent);
+        self.install_restart(pending, sent);
+        Ok(())
+    }
+
+    fn install_restart(&mut self, pending: PendingRestart, reply_sent: bool) {
         self.restart = Some(RestartControl {
-            control: pending.control,
-            reply_sent: self.journal.restart.as_ref().is_some_and(|r| r.reply_sent),
+            pending,
+            reply_sent,
             mail_notified: false,
-            identity: pending.identity,
             adopted: false,
-            session_hash: pending.session_hash,
-            restart_key: pending.key,
         });
         self.capability_check_at = None;
-        Ok(())
     }
 
     /// Mark the matching restart's rebind reply as durably sent and clear any
     /// cached capability check timer.
-    pub async fn mark_restart_reply_sent<H: HostPort>(
+    pub async fn mark_restart_reply_sent<H: JournalIo>(
         &mut self,
         host: &H,
         restart_key: &str,
@@ -281,7 +294,7 @@ impl Service {
         if self
             .restart
             .as_ref()
-            .is_some_and(|restart| restart.restart_key == restart_key)
+            .is_some_and(|restart| restart.restart_key() == restart_key)
         {
             if let Some(restart) = self.journal.restart.as_mut()
                 && !restart.reply_sent
@@ -319,7 +332,7 @@ impl Service {
     }
 
     /// Persist the in-flight or discovered restart notice effect before settling it.
-    pub async fn record_restart_effect<H: HostPort>(
+    pub async fn record_restart_effect<H: JournalIo>(
         &mut self,
         host: &H,
         effect: se_store::RecordId,
@@ -335,7 +348,7 @@ impl Service {
 
     /// Clear any pending pre-restart notice, persist `restart_settled`, and
     /// mark unread mail notification armed for the adopted restart.
-    pub async fn settle_restart_mail<H: HostPort>(
+    pub async fn settle_restart_mail<H: JournalIo>(
         &mut self,
         host: &H,
         deadline: &Deadline,
@@ -369,7 +382,7 @@ impl Service {
                     self.restart
                         .as_ref()
                         .filter(|restart| restart.adopted)
-                        .map(|restart| restart.control.clone())
+                        .map(|restart| restart.control().clone())
                 })
                 .ok_or_else(|| error("Grapt current binding", "authenticated control is absent"))?,
             self.journal
@@ -379,7 +392,7 @@ impl Service {
         )
     }
 
-    pub async fn persist<H: HostPort>(&mut self, host: &H, deadline: &Deadline) -> Result<()> {
+    pub async fn persist<H: JournalIo>(&mut self, host: &H, deadline: &Deadline) -> Result<()> {
         // Reconcile the exact previous bytes before later cleanup changes the
         // journal. Publication may have succeeded while its readback failed.
         self.persist_pending(host, deadline).await?;
@@ -390,7 +403,7 @@ impl Service {
         self.persist_pending(host, deadline).await
     }
 
-    pub async fn persist_pending<H: HostPort>(
+    pub async fn persist_pending<H: JournalIo>(
         &mut self,
         host: &H,
         deadline: &Deadline,
@@ -453,7 +466,7 @@ impl Service {
 
 /// Direct down/uninstall must recover auxiliary custody even if no client
 /// process remains in the ordinary session inventory.
-pub fn grapt_recovery_required<H: HostPort>(
+pub fn grapt_recovery_required<H: JournalIo>(
     home: &std::path::Path,
     deadline: &Deadline,
 ) -> Result<bool> {
@@ -467,7 +480,7 @@ pub fn grapt_recovery_required<H: HostPort>(
 /// published journal is validated as strictly as for recovery, and an
 /// unreadable one or an unrecognized entry refuses; recovery-only siblings
 /// and service slots are left to recovery.
-pub fn owner_checkpoints<H: HostPort>(
+pub fn owner_checkpoints<H: JournalIo>(
     home: &std::path::Path,
     deadline: &Deadline,
 ) -> Result<Vec<se_proc::Checkpoint>> {
@@ -482,7 +495,7 @@ pub fn owner_checkpoints<H: HostPort>(
 /// retained sibling is read, and a private service slot with no published
 /// journal refuses as unproved custody. For a caller that must prove no
 /// helper can still run, such as removal with no store.
-pub fn recovery_checkpoints<H: HostPort>(
+pub fn recovery_checkpoints<H: JournalIo>(
     home: &std::path::Path,
     deadline: &Deadline,
 ) -> Result<Vec<se_proc::Checkpoint>> {
@@ -522,8 +535,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         deadline: &Deadline,
     ) -> Result<()> {
         let slot = self
-            .0
-            .services()
+            .services
             .get(&identity.project, &identity.agent, deadline)
             .await?
             .ok_or_else(|| error("Grapt input intent", "original service absent"))?;
@@ -537,7 +549,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             ));
         }
         service.journal.initial_offered = InitialInputIntent::Recorded;
-        service.persist(self.0, deadline).await
+        service.persist(self.host, deadline).await
     }
 
     pub async fn preflight_grapt(
@@ -561,8 +573,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             ));
         }
         let git_write = self
-            .0
-            .configuration()
+            .configuration
             .profiles
             .get(&plan.profile.named_profile)
             .is_some_and(|profile| profile.git_write);
@@ -575,8 +586,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             ));
         }
         if let Some(failure) = self
-            .0
-            .services()
+            .services
             .1
             .lock()
             .map_err(|_| error("Grapt custody inventory", "poisoned inventory state"))?
@@ -584,16 +594,15 @@ impl<H: HostPort> Coordinator<'_, H> {
         {
             return Err(error("Grapt custody inventory", failure));
         }
-        let executable = self.0.resolve_grapt_provider(deadline).await?;
+        let executable = self.host.resolve_grapt_provider(deadline).await?;
         let images = self
-            .0
-            .grapt_harness()
+            .grapt_harness
             .probe_images(
                 ProbeRequest {
                     kind: HarnessKind::Grapt,
                     command: executable,
                 },
-                port::call_context(self.0.generation(), deadline)?,
+                port::call_context(self.generation, deadline)?,
             )
             .await?;
         if matches!(
@@ -603,7 +612,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         {
             let selected = images.pins().clone();
             let server = self
-                .0
+                .host
                 .run_blocking(deadline, move || {
                     selected
                         .lock()

@@ -3,11 +3,11 @@ use super::*;
 use se_proc::{CheckpointKind, ProcessRuntime, RecoveryOutcome, StopObservation};
 
 impl<H: HostPort> Coordinator<'_, H> {
-    pub fn grapt_loss_error(&self, work: &impl GraptWork) -> se_types::SeError {
+    pub(crate) fn grapt_loss_error(&self, client: Client<'_>) -> se_types::SeError {
         let next = se_core::ops::AgentCommand::launch_in_home(
-            work.agent_id(),
-            self.0.home(),
-            work.project_id(),
+            client.agent,
+            self.home,
+            client.project,
             true,
         )
         .map(|command| command.command)
@@ -25,24 +25,20 @@ impl<H: HostPort> Coordinator<'_, H> {
         failure
     }
 
-    pub async fn observe_grapt_service_loss(
+    pub(crate) async fn observe_grapt_service_loss(
         &self,
-        work: &mut impl GraptWork,
+        client: Client<'_>,
+        lost: &mut bool,
         deadline: &Deadline,
     ) -> Result<bool> {
-        let Some(slot) = self
-            .0
-            .services()
-            .get(work.project_id(), work.agent_id(), deadline)
-            .await?
-        else {
+        let Some(slot) = self.slot(client, deadline).await? else {
             return Ok(false);
         };
         let mut service = lock_service(&slot, deadline).await?;
         if service.restart.is_some() {
             return Ok(false);
         }
-        if service.journal.session != *work.session()
+        if service.journal.session != *client.session
             || service
                 .journal
                 .client_closed
@@ -52,10 +48,8 @@ impl<H: HostPort> Coordinator<'_, H> {
             return Ok(false);
         }
         if let Some(owner) = service.process.clone() {
-            let native = self.0.native().clone();
             let observed = self
-                .0
-                .run_blocking(deadline, move || {
+                .run_native(deadline, move |native| {
                     native
                         .witness_exit(&owner)
                         .map_err(|e| error("Grapt lost service exit", e))
@@ -82,11 +76,9 @@ impl<H: HostPort> Coordinator<'_, H> {
                 return Ok(false);
             };
             let source = recovery::recovery_source(source);
-            let native = self.0.native().clone();
-            let generation = self.0.epoch().generation;
+            let generation = self.epoch.generation;
             let observed = self
-                .0
-                .run_blocking(deadline, move || {
+                .run_native(deadline, move |native| {
                     let plan = native
                         .plan_recovery(source)
                         .map_err(|e| error("Grapt lost service recovery plan", e))?;
@@ -117,8 +109,8 @@ impl<H: HostPort> Coordinator<'_, H> {
         service.journal.lost = true;
         service.failure = None;
         service.control = None;
-        service.persist(self.0, deadline).await?;
-        work.set_grapt_service_lost(true);
+        service.persist(self.host, deadline).await?;
+        *lost = true;
         Ok(true)
     }
 
@@ -153,6 +145,6 @@ impl<H: HostPort> Coordinator<'_, H> {
         }
         self.retire_grapt_registration(service, deadline).await?;
         service.journal.retired = true;
-        service.persist(self.0, deadline).await
+        service.persist(self.host, deadline).await
     }
 }

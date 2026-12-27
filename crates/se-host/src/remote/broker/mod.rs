@@ -63,16 +63,24 @@ impl RemoteBroker {
         }
     }
     #[cfg(feature = "remote")]
+    fn courier(
+        self: &Arc<Self>,
+        context: &crate::runtime::ExecutionContext,
+    ) -> Arc<HostReturnMail> {
+        Arc::new(HostReturnMail {
+            broker: self.clone(),
+            context: context.clone(),
+            deadline: None,
+        })
+    }
+
+    #[cfg(feature = "remote")]
     pub(crate) async fn start_mail(
         self: &Arc<Self>,
         context: &crate::runtime::ExecutionContext,
         source: VerifiedSourceSession,
     ) -> Result<Option<se_types::ErrorBody>> {
-        let host: Arc<dyn se_remote_host::ReturnMailHost> = Arc::new(HostReturnMail {
-            broker: self.clone(),
-            context: context.clone(),
-            deadline: None,
-        });
+        let host = self.courier(context);
         self.mailbox.start_mail(&host, source).await
     }
     #[cfg(feature = "remote")]
@@ -89,11 +97,7 @@ impl RemoteBroker {
             context: context.clone(),
             deadline: Some(deadline.clone()),
         };
-        let courier_host: Arc<dyn se_remote_host::ReturnMailHost> = Arc::new(HostReturnMail {
-            broker: self.clone(),
-            context: context.clone(),
-            deadline: None,
-        });
+        let courier_host = self.courier(context);
         self.mailbox
             .prepare_contact(&request_host, &courier_host, source, input, terminal)
             .await
@@ -123,11 +127,7 @@ impl RemoteBroker {
         alias: &str,
         delegated: &RemoteDelegateBody,
     ) -> Result<()> {
-        let host: Arc<dyn se_remote_host::ReturnMailHost> = Arc::new(HostReturnMail {
-            broker: self.clone(),
-            context: context.clone(),
-            deadline: None,
-        });
+        let host = self.courier(context);
         let courier = self
             .mailbox
             .remember_helper(&host, source, alias, delegated)
@@ -196,44 +196,29 @@ impl se_remote_host::ReturnMailHost for HostReturnMail {
                 .await
         })
     }
-    fn read_owned(
+    fn read<T: Send + 'static>(
         &self,
-        work: se_remote_host::ReturnMailReadJob,
-    ) -> RemoteFuture<'_, Box<dyn std::any::Any + Send>> {
+        mode: se_remote_host::MailRead,
+        work: impl FnOnce(&se_store::ReadPhase) -> se_store::StoreResult<T> + Send + 'static,
+    ) -> RemoteFuture<'_, T> {
         Box::pin(async move {
             let reads = self.context.reads.clone();
             let generation = self.context.generation;
-            self.context
-                .blocking
-                .run_owned(&crate::remote::remote_deadline()?, move || {
-                    let phase = crate::runtime::executor::checked_pooled_phase(&reads, generation)?;
-                    let result = work(&phase).map_err(|e| se_core::store_error::store_error(&e));
-                    crate::runtime::executor::close_read(result, phase.close())
+            let read = move || {
+                use crate::runtime::executor::{checked_pooled_phase, with_phase};
+                with_phase(checked_pooled_phase(&reads, generation)?, |phase| {
+                    work(phase).map_err(|e| se_core::store_error::store_error(&e))
                 })
-                .await
-        })
-    }
-    fn read_background(
-        &self,
-        work: se_remote_host::ReturnMailReadJob,
-    ) -> RemoteFuture<'_, Box<dyn std::any::Any + Send>> {
-        Box::pin(async move {
-            let reads = self.context.reads.clone();
-            let generation = self.context.generation;
-            self.context
-                .blocking
-                .run(
-                    crate::runtime::BlockingClass::Background,
-                    &crate::remote::remote_deadline()?,
-                    move || {
-                        let phase =
-                            crate::runtime::executor::checked_pooled_phase(&reads, generation)?;
-                        let result =
-                            work(&phase).map_err(|e| se_core::store_error::store_error(&e));
-                        crate::runtime::executor::close_read(result, phase.close())
-                    },
-                )
-                .await
+            };
+            let pool = &self.context.blocking;
+            let deadline = crate::remote::remote_deadline()?;
+            match mode {
+                se_remote_host::MailRead::Owned => pool.run_owned(&deadline, read).await,
+                se_remote_host::MailRead::Background => {
+                    pool.run(crate::BlockingClass::Background, &deadline, read)
+                        .await
+                }
+            }
         })
     }
     fn submit_batch(
@@ -243,12 +228,7 @@ impl se_remote_host::ReturnMailHost for HostReturnMail {
         key: se_types::IdempotencyKey,
     ) -> RemoteFuture<'_, se_store::CommitReceipt> {
         Box::pin(async move {
-            let identity = crate::runtime::WriteIdentity {
-                operation,
-                key: Some(key),
-                natural_key: None,
-                natural_events: Vec::new(),
-            };
+            let identity = crate::runtime::WriteIdentity::request(operation, Some(key));
             crate::runtime::submit::submit(
                 &self.context,
                 batch,

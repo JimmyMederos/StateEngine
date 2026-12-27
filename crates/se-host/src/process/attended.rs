@@ -26,7 +26,7 @@ impl LaunchCoordinator {
             .pool
             .run_owned(deadline, move || {
                 let phase = reader.read_phase().map_err(store_error)?;
-                let result = (|| {
+                crate::runtime::executor::with_phase(phase, |phase| {
                     let owner = se_core::scope::require_present(
                         phase.runtime_owner().map_err(store_error)?,
                         "window setup owner",
@@ -49,8 +49,7 @@ impl LaunchCoordinator {
                         ));
                     }
                     Ok(credential.activation_deadline_us)
-                })();
-                crate::runtime::executor::close_read(result, phase.close())
+                })
             })
             .await
     }

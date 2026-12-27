@@ -3,17 +3,15 @@
 use super::*;
 impl AdmissionContext {
     fn codex_discovery(&self, bearer: &se_types::Secret, pin: &se_types::Secret) -> Result<()> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let result = (|| {
-            self.check_generation(&phase)?;
+        self.with_read_phase(|phase| {
             let http = self.credential_in(
-                &phase,
+                phase,
                 bearer,
                 crate::MCP_BEARER_PURPOSE,
                 Pending::ValidateOnly,
             )?;
             let session =
-                self.credential_in(&phase, pin, SESSION_CAPABILITY, Pending::ValidateOnly)?;
+                self.credential_in(phase, pin, SESSION_CAPABILITY, Pending::ValidateOnly)?;
             if http.scope != session.scope
                 || http.actor != session.actor
                 || http.session != session.session
@@ -46,12 +44,11 @@ impl AdmissionContext {
             }
             for (record, hash, purpose) in records {
                 if record.state == se_store::CredentialState::Prepared {
-                    self.observe_prepared(&phase, &record, hash, purpose)?;
+                    self.observe_prepared(phase, &record, hash, purpose)?;
                 }
             }
             Ok(())
-        })();
-        super::super::executor::close_read(result, phase.close())
+        })
     }
 }
 impl HostedRouter {

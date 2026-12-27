@@ -35,7 +35,9 @@ impl LaunchCoordinator {
         }
         // Preserve the attempted offer before an authenticated read can fail.
         if work.grapt.is_some() {
-            self.reconcile_grapt_notice(work, deadline).await?;
+            self.grapt()
+                .reconcile_grapt_notice(work.notice_work(), deadline)
+                .await?;
         }
         self.reconcile_captured_mail(work, target, deadline).await
     }
@@ -127,7 +129,9 @@ impl LaunchCoordinator {
             && work.grapt.is_some()
             && let Some(notice) = captured_notice
         {
-            self.retire_grapt_notice(work, &notice, deadline).await?;
+            self.grapt()
+                .retire_grapt_notice(work.notice_work(), &notice, deadline)
+                .await?;
         }
         Ok(())
     }
@@ -306,7 +310,8 @@ impl LaunchCoordinator {
             .await?
         {
             if work.grapt.is_some() {
-                self.retire_settled_grapt_notice(work, &notice, deadline)
+                self.grapt()
+                    .retire_settled_grapt_notice(work.notice_work(), &notice, deadline)
                     .await?;
             }
             work.mail.flight = None;

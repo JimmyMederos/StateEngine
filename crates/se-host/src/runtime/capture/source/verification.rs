@@ -9,15 +9,10 @@ pub(in crate::runtime::capture) fn unresolved_at_eof(
 ) -> Result<Option<(u64, se_types::EventId)>> {
     deadline.remaining()?;
     check_scope(admission, &source.binding)?;
-    let mut read =
-        super::super::super::executor::checked_pooled_phase(&context.reads, context.generation)?
-            .into_snapshot(read_scope(admission))
-            .map_err(|error| store_error(&error))?;
-    let outcome = read.capture_outcome(source.source, None);
-    let outcome = super::super::super::executor::close_read(
-        outcome.map_err(|error| store_error(&error)),
-        read.close(),
-    )?;
+    let outcome = context.read_snapshot(admission, |read| {
+        read.capture_outcome(source.source, None)
+            .map_err(|error| store_error(&error))
+    })?;
     let failure = match outcome {
         Read::Present { value } if matches!(value.body, EventBody::CaptureFailed { .. }) => {
             value.header.event

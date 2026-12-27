@@ -235,7 +235,7 @@ impl Pass {
     /// The next page of each catalog, taking turns so that none starves another.
     async fn jobs(
         &mut self,
-        host: &dyn ReturnMailHost,
+        host: &impl ReturnMailHost,
         source: RemoteAgentAddress,
     ) -> Result<Vec<Job>> {
         let places = (
@@ -285,7 +285,7 @@ impl CourierPool {
         key: String,
         job: Job,
         mailboxes: Arc<Mailboxes>,
-        host: Arc<dyn ReturnMailHost>,
+        host: Arc<impl ReturnMailHost>,
         source: VerifiedSourceSession,
     ) {
         self.in_flight.insert(key.clone());
@@ -324,7 +324,7 @@ impl CourierPool {
 impl Mailboxes {
     pub(super) async fn courier(
         self: Arc<Self>,
-        host: Arc<dyn ReturnMailHost>,
+        host: Arc<impl ReturnMailHost>,
         source: VerifiedSourceSession,
         name: String,
         status: Arc<Mutex<Option<se_types::ErrorBody>>>,

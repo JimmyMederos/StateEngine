@@ -61,25 +61,23 @@ impl<H: HostPort> Coordinator<'_, H> {
                 "original native owner absent",
             )
         })?;
-        let native = self.0.native().clone();
         let before = owner.clone();
-        self.0
-            .run_blocking(deadline, move || {
-                let found = native
-                    .observe(&before)
-                    .map_err(|e| error("Grapt readiness birth", e))?;
-                if !matches!(found.root, se_proc::ProcessObservation::Live(_)) {
-                    return Err(error(
-                        "Grapt readiness birth",
-                        "original service is not live",
-                    ));
-                }
-                Ok(())
-            })
-            .await?;
+        self.run_native(deadline, move |native| {
+            let found = native
+                .observe(&before)
+                .map_err(|e| error("Grapt readiness birth", e))?;
+            if !matches!(found.root, se_proc::ProcessObservation::Live(_)) {
+                return Err(error(
+                    "Grapt readiness birth",
+                    "original service is not live",
+                ));
+            }
+            Ok(())
+        })
+        .await?;
         let pinned = images.clone();
         let cli = self
-            .0
+            .host
             .run_blocking(deadline, move || {
                 let mut images = pinned
                     .lock()
@@ -121,25 +119,23 @@ impl<H: HostPort> Coordinator<'_, H> {
                 "public readiness does not match the retained service birth and endpoint",
             ));
         }
-        let native = self.0.native().clone();
-        self.0
-            .run_blocking(deadline, move || {
-                images
-                    .lock()
-                    .map_err(|_| error("Grapt readiness images", "poisoned custody"))?
-                    .validate()?;
-                let found = native
-                    .observe(&owner)
-                    .map_err(|e| error("Grapt readiness birth", e))?;
-                if !matches!(found.root, se_proc::ProcessObservation::Live(_)) {
-                    return Err(error(
-                        "Grapt readiness birth",
-                        "original service exited during authenticated readiness",
-                    ));
-                }
-                Ok(())
-            })
-            .await?;
+        self.run_native(deadline, move |native| {
+            images
+                .lock()
+                .map_err(|_| error("Grapt readiness images", "poisoned custody"))?
+                .validate()?;
+            let found = native
+                .observe(&owner)
+                .map_err(|e| error("Grapt readiness birth", e))?;
+            if !matches!(found.root, se_proc::ProcessObservation::Live(_)) {
+                return Err(error(
+                    "Grapt readiness birth",
+                    "original service exited during authenticated readiness",
+                ));
+            }
+            Ok(())
+        })
+        .await?;
         Ok(Registration(status))
     }
 }

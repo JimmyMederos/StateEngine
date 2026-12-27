@@ -14,16 +14,14 @@ impl<H: HostPort> Coordinator<'_, H> {
     /// disposition is durable; never turn queue admission into a read receipt.
     pub async fn reconcile_recovered_grapt_notice(
         &self,
-        work: &impl GraptWork,
+        work: NoticeWork<'_>,
         deadline: &Deadline,
     ) -> Result<()> {
-        if work.grapt().is_none() || work.mail_in_flight() {
+        if work.prepared.is_none() || work.in_flight {
             return Ok(());
         }
         let slot = self
-            .0
-            .services()
-            .get(work.project_id(), work.agent_id(), deadline)
+            .slot(work.client, deadline)
             .await?
             .ok_or_else(|| error("Grapt recovered notice", "original private service absent"))?;
         let notice = lock_service(&slot, deadline).await?.journal.notice.clone();
@@ -32,8 +30,8 @@ impl<H: HostPort> Coordinator<'_, H> {
         };
         self.reconcile_grapt_notice(work, deadline).await?;
         let ids = notice.messages.clone();
-        let agent = work.agent_id().clone();
-        let resolved = self.0.store_read(work.cleanup_admission().clone(), deadline, move |cx| {
+        let agent = work.client.agent.clone();
+        let resolved = self.host.store_read(work.admission.clone(), deadline, move |cx| {
             use se_store::Snapshot;
             for id in ids {
                 let message = se_core::scope::require_present(cx.read.message(id.parse()?).map_err(|e| se_core::store_error::store_error(&e))?, "Grapt original notice message", "Retain the original coordinates and restore access to this recipient's messages.")?;
@@ -58,16 +56,16 @@ impl<H: HostPort> Coordinator<'_, H> {
             ));
         }
         service.journal.notice = None;
-        service.persist(self.0, deadline).await
+        service.persist(self.host, deadline).await
     }
     pub async fn offer_grapt_notice(
         &self,
-        work: &impl GraptWork,
+        work: NoticeWork<'_>,
         reservation: &se_core::ops::mail::Reservation,
         deadline: &Deadline,
     ) -> Result<String> {
         let managed = work
-            .grapt()
+            .prepared
             .cloned()
             .ok_or_else(|| error("Grapt native notice", "original service binding absent"))?;
         let key = input(&reservation.notice_id);
@@ -77,9 +75,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         let slot = self
-            .0
-            .services()
-            .get(work.project_id(), work.agent_id(), deadline)
+            .slot(work.client, deadline)
             .await?
             .ok_or_else(|| error("Grapt notice custody", "private service absent"))?;
         let mut service = lock_service(&slot, deadline).await?;
@@ -103,7 +99,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 messages,
             };
             service.journal.notice = Some(notice.clone());
-            service.persist(self.0, deadline).await?;
+            service.persist(self.host, deadline).await?;
             (notice, true)
         };
         drop(service);
@@ -135,16 +131,14 @@ impl<H: HostPort> Coordinator<'_, H> {
     }
     pub async fn reconcile_grapt_notice(
         &self,
-        work: &impl GraptWork,
+        work: NoticeWork<'_>,
         deadline: &Deadline,
     ) -> Result<()> {
-        let Some(managed) = work.grapt() else {
+        let Some(managed) = work.prepared else {
             return Ok(());
         };
         let slot = self
-            .0
-            .services()
-            .get(work.project_id(), work.agent_id(), deadline)
+            .slot(work.client, deadline)
             .await?
             .ok_or_else(|| error("Grapt notice readback", "original service absent"))?;
         let notice = lock_service(&slot, deadline).await?.journal.notice.clone();
@@ -170,19 +164,14 @@ impl<H: HostPort> Coordinator<'_, H> {
     }
     pub async fn retire_grapt_notice(
         &self,
-        work: &impl GraptWork,
+        work: NoticeWork<'_>,
         notice: &se_types::NoticeId,
         deadline: &Deadline,
     ) -> Result<()> {
-        if work.grapt().is_none() || work.mail_in_flight() {
+        if work.prepared.is_none() || work.in_flight {
             return Ok(());
         }
-        let slot = self
-            .0
-            .services()
-            .get(work.project_id(), work.agent_id(), deadline)
-            .await?
-            .ok_or_else(|| error("Grapt notice retirement", "original service absent"))?;
+        let slot = self.notice_slot(work.client, deadline).await?;
         let mut service = lock_service(&slot, deadline).await?;
         if !service
             .journal
@@ -196,28 +185,29 @@ impl<H: HostPort> Coordinator<'_, H> {
             ));
         }
         service.journal.notice = None;
-        service.persist(self.0, deadline).await
+        service.persist(self.host, deadline).await
     }
+    async fn notice_slot(&self, client: Client<'_>, deadline: &Deadline) -> Result<ServiceSlot> {
+        self.slot(client, deadline)
+            .await?
+            .ok_or_else(|| error("Grapt notice retirement", "original service absent"))
+    }
+
     /// Persist journal retirement for an already-settled notice effect while
     /// the host still retains `work.mail.flight` for retryability.
     pub async fn retire_settled_grapt_notice(
         &self,
-        work: &impl GraptWork,
+        work: NoticeWork<'_>,
         notice: &se_types::NoticeId,
         deadline: &Deadline,
     ) -> Result<()> {
-        if work.grapt().is_none() {
+        if work.prepared.is_none() {
             return Ok(());
         }
-        let slot = self
-            .0
-            .services()
-            .get(work.project_id(), work.agent_id(), deadline)
-            .await?
-            .ok_or_else(|| error("Grapt notice retirement", "original service absent"))?;
+        let slot = self.notice_slot(work.client, deadline).await?;
         let mut service = lock_service(&slot, deadline).await?;
         service
-            .retire_settled_notice(self.0, notice, deadline)
+            .retire_settled_notice(self.host, notice, deadline)
             .await
     }
 }
@@ -227,7 +217,7 @@ impl Service {
     /// retained service. If a prior retirement cleared the in-memory notice
     /// before failing publication, a retry still reconciles and persists the
     /// retired journal state before returning `Ok`.
-    pub async fn retire_settled_notice<H: HostPort>(
+    pub async fn retire_settled_notice<H: JournalIo>(
         &mut self,
         host: &H,
         notice: &se_types::NoticeId,

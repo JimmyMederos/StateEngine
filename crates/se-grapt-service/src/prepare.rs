@@ -20,17 +20,19 @@ impl<H: HostPort> Coordinator<'_, H> {
         deadline: &Deadline,
     ) -> Result<se_proc::NativeExecutableInvocation> {
         let selected = images.clone();
-        self.run_blocking(deadline, move || {
-            selected
-                .lock()
-                .map_err(|_| error(context, "poisoned custody"))?
-                .server_invocation()
-        })
-        .await
+        self.host
+            .run_blocking(deadline, move || {
+                selected
+                    .lock()
+                    .map_err(|_| error(context, "poisoned custody"))?
+                    .server_invocation()
+            })
+            .await
     }
     pub async fn prepare_grapt(
         &self,
-        work: &mut impl GraptWork,
+        admission: &se_store::Admission,
+        model: &mut Option<String>,
         request: &se_harness::HarnessRequest,
         images: &ImagePair,
         deadline: &Deadline,
@@ -43,15 +45,16 @@ impl<H: HostPort> Coordinator<'_, H> {
             return Err(error("Grapt retained service", failure));
         }
         if service.journal.session != request.identity.session {
-            self.replace_grapt_session(&mut service, work, request, deadline)
+            self.replace_grapt_session(&mut service, admission, request, deadline)
                 .await?;
         }
-        service.persist(self.0, deadline).await?;
+        service.persist(self.host, deadline).await?;
         let profile = service.journal.profile.to_local()?;
         let resume_supported = images.resume_supported();
         let images = images.pins().clone();
         let checked_images = images.clone();
         let image_info = self
+            .host
             .run_blocking(deadline, move || {
                 let mut images = checked_images
                     .lock()
@@ -85,10 +88,10 @@ impl<H: HostPort> Coordinator<'_, H> {
             .await?;
         // The input lookup is authenticated and carries the service's full
         // incarnation even before the original input has been offered.
-        work.set_model(Some(
+        *model = Some(
             self.provision_grapt(&mut service, request, &registration, deadline)
                 .await?,
-        ));
+        );
         let identity = self
             .confirm_grapt_identity(&mut service, &control, &registration, deadline)
             .await?;
@@ -97,15 +100,14 @@ impl<H: HostPort> Coordinator<'_, H> {
             service: identity,
             live: service.live.clone(),
             profile: service.journal.profile.clone(),
-            process: self.0.native_instance(
+            process: self.host.native_instance(
                 &service_record.root,
                 service_record.argv_sha256,
-                &self.0.epoch().owner.fields().boot,
+                &self.epoch.owner.fields().boot,
             )?,
             session: service.journal.vendor_session.clone(),
             initial_input: service.journal.initial_input.clone(),
         };
-        *work.grapt_mut() = Some(prepared.clone());
         Ok(prepared)
     }
     async fn acquire_grapt_slot(
@@ -119,7 +121,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         );
         let mut services = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline.at()),
-            self.0.services().0.lock(),
+            self.services.0.lock(),
         )
         .await
         .map_err(|_| {
@@ -142,18 +144,19 @@ impl<H: HostPort> Coordinator<'_, H> {
                 })
             })
             .count()
-            >= self.0.maximum_sessions() as usize
+            >= self.maximum_sessions as usize
         {
             return Err(error(
                 "Grapt service budget",
                 "stop a retained private service before creating another",
             ));
         }
-        let path = Journal::path(self.0.home(), &key.0, &key.1);
-        let profile = Journal::profile(self.0.home(), &key.0, &key.1);
+        let path = Journal::path(self.home, &key.0, &key.1);
+        let profile = Journal::profile(self.home, &key.0, &key.1);
         let read_path = path.clone();
         let custody_deadline = deadline.clone();
         if self
+            .host
             .run_blocking(deadline, move || {
                 Journal::read::<H>(&read_path, &custody_deadline)
             })
@@ -188,7 +191,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 "--service".into(),
                 profile.as_os_str().to_owned(),
             ];
-            if let Some(seed) = &self.0.configuration().providers.grapt.seed_profile {
+            if let Some(seed) = &self.configuration.providers.grapt.seed_profile {
                 arguments.extend(["--from".into(), seed.into()]);
             }
             self.start_grapt_auxiliary(
@@ -284,7 +287,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         }
         if service.journal.service.is_none() {
             service.register_image(image_info.server_sha256, image_info.resume_supported);
-            service.persist(self.0, deadline).await?;
+            service.persist(self.host, deadline).await?;
             let arguments = vec![
                 "serve-service".into(),
                 "--service".into(),
@@ -331,7 +334,10 @@ impl<H: HostPort> Coordinator<'_, H> {
         }
         let control = loop {
             let path = profile.to_path_buf();
-            let ready = self.run_blocking(deadline, move || ready(&path)).await?;
+            let ready = self
+                .host
+                .run_blocking(deadline, move || ready(&path))
+                .await?;
             let owner = service
                 .process
                 .clone()
@@ -363,7 +369,8 @@ impl<H: HostPort> Coordinator<'_, H> {
                 let path = profile.to_path_buf();
                 let origin = endpoint.clone();
                 let control = Arc::new(
-                    self.run_blocking(deadline, move || Control::open(&path, &origin))
+                    self.host
+                        .run_blocking(deadline, move || Control::open(&path, &origin))
                         .await?,
                 );
                 let health = control.read(&["api", "health"], deadline).await?;
@@ -371,7 +378,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                     return Err(error("Grapt authenticated health", "empty health response"));
                 }
                 service.journal.endpoint = Some(endpoint);
-                service.persist(self.0, deadline).await?;
+                service.persist(self.host, deadline).await?;
                 break control;
             }
             native::sleep_poll_interval(deadline).await?;
@@ -404,7 +411,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         identity.validate()?;
         registration.require_same(&identity)?;
         record_grapt_identity(service, identity.clone())?;
-        service.persist(self.0, deadline).await?;
+        service.persist(self.host, deadline).await?;
         Ok(identity)
     }
 }

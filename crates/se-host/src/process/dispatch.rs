@@ -117,7 +117,7 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         deadline: &'a Deadline,
     ) -> HostFuture<'a, AnyOutput> {
         Box::pin(async move {
-            let output = self.observe_grapt_output(output, deadline).await?;
+            let output = self.grapt().observe_grapt_output(output, deadline).await?;
             let output = self.observe_acp_output(output)?;
             let output = self.observe_approvals_output(output)?;
             self.observe_provider_output(output)

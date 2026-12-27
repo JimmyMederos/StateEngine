@@ -11,6 +11,42 @@ pub(crate) struct WriteIdentity {
     pub(crate) natural_events: Vec<se_types::EventId>,
 }
 impl WriteIdentity {
+    pub(crate) fn request(operation: &'static str, key: Option<se_types::IdempotencyKey>) -> Self {
+        Self {
+            operation,
+            key,
+            natural_key: None,
+            natural_events: Vec::new(),
+        }
+    }
+
+    /// Only unkeyed operations use their proposed events for reconciliation.
+    pub(crate) fn for_batch(
+        batch: &se_store::AtomicBatch,
+        operation: &'static str,
+        natural_key: Option<String>,
+    ) -> Self {
+        let mut identity = Self::request(operation, batch.request.as_ref().map(|r| r.key.clone()));
+        identity.natural_key = natural_key;
+        if batch.request.is_none() {
+            identity.natural_events = batch
+                .events
+                .iter()
+                .map(|e| e.header.event.clone())
+                .collect();
+        }
+        identity
+    }
+
+    pub(crate) fn committed(&self, committed_events: Vec<se_types::EventId>) -> CommittedWrite {
+        CommittedWrite {
+            operation: self.operation.into(),
+            key: self.key.clone(),
+            natural_events: self.natural_events.clone(),
+            committed_events,
+        }
+    }
+
     fn same_request(&self, other: &Self) -> bool {
         self.operation == other.operation
             && match (&self.natural_key, &other.natural_key) {

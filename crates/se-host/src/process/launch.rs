@@ -365,11 +365,8 @@ impl LaunchCoordinator {
             .prepare(&request, call(self.store.generation, deadline)?)
             .await?;
         if let Some(images) = scope.grapt {
-            let prepared = self
-                .prepare_grapt(work, &request, &images, deadline)
+            self.register_grapt(work, &plan.session, &request, &images, deadline)
                 .await?;
-            self.grapt.register(&plan.session, prepared, &images)?;
-            self.grapt_input_intent(&request.identity, deadline).await?;
         }
         self.require_calling_seat(&plan.agent.id, &work.admission, deadline)
             .await?;

@@ -1,17 +1,15 @@
 //! Retrying a settled Grapt notice retirement after a pre-publication write
 //! failure must persist and witness the retired journal before returning Ok.
 use se_grapt_service::{
-    HostPort, PortFuture, Service, Services,
+    JournalIo, PortFuture, Service,
     custody::{InitialInputIntent, Journal, Notice, ResumeSupport},
     mail,
 };
 use se_harness::{
-    Deadline, ProviderIoPlatform, SessionIdentity,
-    grapt_process::{GraptHarness, NoticeBinding, NoticeStatus, ServiceIdentity},
+    Deadline,
+    grapt_process::{NoticeBinding, NoticeStatus, ServiceIdentity},
 };
-use se_proc::NativeProcessRuntime;
-use se_store::{Admission, CommitReceipt, SqliteSnapshot};
-use se_types::{AgentId, NativePath, NoticeId, ProjectId, Read, Result, SessionId, Sha256};
+use se_types::{AgentId, NativePath, NoticeId, ProjectId, Result, SessionId, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -25,143 +23,13 @@ static FAIL_OPEN: AtomicBool = AtomicBool::new(false);
 
 struct TestHost;
 
-impl HostPort for TestHost {
-    fn services(&self) -> &Services {
-        unimplemented!()
-    }
-    fn native(&self) -> &Arc<NativeProcessRuntime> {
-        unimplemented!()
-    }
-    fn io(&self) -> &Arc<dyn ProviderIoPlatform> {
-        unimplemented!()
-    }
-    fn grapt_harness(&self) -> &Arc<GraptHarness> {
-        unimplemented!()
-    }
-    fn owner(&self) -> &se_proc::ProcessIdentity {
-        unimplemented!()
-    }
-    fn host_id(&self) -> se_proc::HostInstanceId {
-        unimplemented!()
-    }
-    fn home(&self) -> &Path {
-        unimplemented!()
-    }
-    fn epoch(&self) -> &se_types::HostEpoch {
-        unimplemented!()
-    }
-    fn generation(&self) -> se_types::Generation {
-        unimplemented!()
-    }
-    fn configuration(&self) -> &se_config::config_policy::ConfigFile {
-        unimplemented!()
-    }
-    fn configuration_file(&self) -> Option<&Path> {
-        unimplemented!()
-    }
-    fn http_port(&self) -> u16 {
-        unimplemented!()
-    }
-    fn maximum_sessions(&self) -> u32 {
-        unimplemented!()
-    }
-    fn runtime_handle(&self) -> tokio::runtime::Handle {
-        unimplemented!()
-    }
+impl JournalIo for TestHost {
     fn run_blocking<'a, T: Send + 'static>(
         &'a self,
         _deadline: &'a Deadline,
         op: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> PortFuture<'a, T> {
         Box::pin(async move { op() })
-    }
-    fn store_read<'a, T: Send + 'static>(
-        &'a self,
-        _admission: Admission,
-        _deadline: &'a Deadline,
-        _op: impl FnOnce(&mut se_core::commit::Cx<'_, SqliteSnapshot>) -> Result<T> + Send + 'static,
-    ) -> PortFuture<'a, T> {
-        unimplemented!()
-    }
-    fn commit_step<'a, O: Send + 'static, T: Send + 'static>(
-        &'a self,
-        _admission: Admission,
-        _deadline: &'a Deadline,
-        _plan: impl FnOnce(
-            &se_core::dispatch::Kernel,
-            &mut se_core::commit::Cx<'_, SqliteSnapshot>,
-        ) -> Result<se_core::commit::OpStep<O, T>>
-        + Send
-        + 'static,
-        _finish: impl FnOnce(
-            &se_core::dispatch::Kernel,
-            &mut se_core::commit::Cx<'_, SqliteSnapshot>,
-            T,
-            CommitReceipt,
-        ) -> Result<O>
-        + Send
-        + 'static,
-    ) -> PortFuture<'a, O> {
-        unimplemented!()
-    }
-    fn resolve_grapt_provider<'a>(&'a self, _deadline: &'a Deadline) -> PortFuture<'a, PathBuf> {
-        unimplemented!()
-    }
-    fn saved_session_capability<'a>(
-        &'a self,
-        _profile: PathBuf,
-        _policy_hash: Option<Sha256>,
-        _expected: SessionIdentity,
-        _deadline: &'a Deadline,
-    ) -> PortFuture<'a, se_types::Secret> {
-        unimplemented!()
-    }
-    fn is_job_unsettled(&self, _project: &ProjectId, _agent: &AgentId) -> Result<bool> {
-        unimplemented!()
-    }
-    fn mark_job_mail_pending(&self, _project: &ProjectId, _agent: &AgentId) -> Result<()> {
-        unimplemented!()
-    }
-    fn observe_client_stream(
-        &self,
-        _project: &ProjectId,
-        _agent: &AgentId,
-    ) -> Result<Read<String>> {
-        unimplemented!()
-    }
-    fn adopt_restart<'a>(
-        &'a self,
-        _service: &'a mut Service,
-        _deadline: &'a Deadline,
-    ) -> PortFuture<'a, ()> {
-        unimplemented!()
-    }
-    fn restore_restart_state<'a>(
-        &'a self,
-        _service: &'a mut Service,
-        _deadline: &'a Deadline,
-    ) -> PortFuture<'a, ()> {
-        unimplemented!()
-    }
-    fn verify_captured_end<'a>(
-        &'a self,
-        _admission: Admission,
-        _source: se_store::RecordId,
-        _end: u64,
-        _deadline: &'a Deadline,
-    ) -> PortFuture<'a, ()> {
-        unimplemented!()
-    }
-    fn native_instance(
-        &self,
-        _root: &se_proc::ProcessIdentity,
-        _argv: [u8; 32],
-        _boot: &se_types::BootId,
-    ) -> Result<se_types::ProcessInstance> {
-        unimplemented!()
-    }
-    fn allocate_facts() -> Result<se_core::dispatch::CallFacts> {
-        unimplemented!()
     }
     fn open_owned_file(
         path: &Path,

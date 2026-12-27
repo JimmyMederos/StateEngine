@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 impl Mailboxes {
     pub async fn prepare_contact(
         self: &Arc<Self>,
-        host: &dyn ReturnMailHost,
-        courier_host: &Arc<dyn ReturnMailHost>,
+        host: &impl ReturnMailHost,
+        courier_host: &Arc<impl ReturnMailHost>,
         source: &VerifiedSourceSession,
         input: &mut RemoteSendCall,
         terminal: &HumanTerminal,
@@ -55,7 +55,7 @@ impl Mailboxes {
 
     pub(super) async fn persist_pending(
         &self,
-        host: &dyn ReturnMailHost,
+        host: &impl ReturnMailHost,
         source: &VerifiedSourceSession,
         record: PendingContact,
     ) -> Result<()> {
@@ -81,7 +81,7 @@ impl Mailboxes {
 
     pub async fn remember_send(
         self: &Arc<Self>,
-        host: &dyn ReturnMailHost,
+        host: &impl ReturnMailHost,
         source: &VerifiedSourceSession,
         input: &RemoteSendCall,
         result: &RemoteSendBody,
@@ -106,7 +106,7 @@ impl Mailboxes {
 
     pub(super) async fn record_contact(
         &self,
-        host: &dyn ReturnMailHost,
+        host: &impl ReturnMailHost,
         source: &VerifiedSourceSession,
         pending: PendingContact,
         original: se_types::MessageId,

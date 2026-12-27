@@ -30,20 +30,13 @@ pub(crate) async fn sleep_poll_interval(deadline: &Deadline) -> Result<()> {
 }
 
 impl<H: HostPort> Coordinator<'_, H> {
-    pub(crate) async fn run_blocking<T: Send + 'static>(
-        &self,
-        deadline: &Deadline,
-        op: impl FnOnce() -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.0.run_blocking(deadline, op).await
-    }
     pub(crate) async fn run_native<T: Send + 'static>(
         &self,
         deadline: &Deadline,
         op: impl FnOnce(&NativeProcessRuntime) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let native = self.0.native().clone();
-        self.run_blocking(deadline, move || op(&native)).await
+        let native = self.native.clone();
+        self.host.run_blocking(deadline, move || op(&native)).await
     }
     pub(crate) async fn observe_grapt_birth(
         &self,
@@ -51,15 +44,16 @@ impl<H: HostPort> Coordinator<'_, H> {
         deadline: &Deadline,
     ) -> Result<u32> {
         if let Some(restart) = &service.restart {
-            let expected = restart.identity.clone();
-            if expected.boot != self.0.epoch().owner.fields().boot {
+            let expected = restart.identity().clone();
+            if expected.boot != self.epoch.owner.fields().boot {
                 return Err(error(
                     "Grapt restarted service",
                     "the replacement belongs to an earlier system boot",
                 ));
             }
-            let machine = self.0.owner().machine.clone();
+            let machine = self.owner.machine.clone();
             return self
+                .host
                 .run_blocking(deadline, move || {
                     let pid = se_proc::ProcessId(expected.pid.get());
                     let observed = se_proc::read_process(machine, pid)
@@ -164,7 +158,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         let spec = se_proc::LaunchSpec {
             executable_custody: Some(executable),
             lifecycle: reservation.lifecycle.clone(),
-            generation: self.0.epoch().generation,
+            generation: self.epoch.generation,
             executable: image_path,
             arguments,
             cwd,
@@ -191,7 +185,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             .await?;
         *service.owner_mut(auxiliary) = Some(Arc::new(prepared.process));
         service.checkpoint(auxiliary, CheckpointKind::Scope(prepared.checkpoint))?;
-        service.persist(self.0, deadline).await?;
+        service.persist(self.host, deadline).await?;
         let prepared = self
             .bind_grapt_auxiliary_stdio(service, auxiliary, prepared.prepared, input, deadline)
             .await?;
@@ -231,9 +225,9 @@ impl<H: HostPort> Coordinator<'_, H> {
         let reservation = se_proc::LaunchReservation {
             format_version: 1,
             lifecycle,
-            host: self.0.host_id(),
-            owner: self.0.owner().clone(),
-            generation: self.0.epoch().generation,
+            host: self.host_id,
+            owner: self.owner.clone(),
+            generation: self.epoch.generation,
             scope_nonce: nonce,
             parent: if cfg!(windows) {
                 se_proc::ReservationParent::Windows
@@ -245,7 +239,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             created_at_unix_ns: created_at.as_nanos(),
         };
         service.checkpoint(auxiliary, CheckpointKind::Reservation(reservation.clone()))?;
-        service.persist(self.0, deadline).await?;
+        service.persist(self.host, deadline).await?;
         Ok(reservation)
     }
     async fn grapt_auxiliary_environment(
@@ -263,12 +257,13 @@ impl<H: HostPort> Coordinator<'_, H> {
             .to_local()?
             .with_extension("scratch");
         let private_scratch = scratch.clone();
-        self.run_blocking(deadline, move || {
-            se_proc::NativeStateFiles::create(&private_scratch)
-                .map(|_| ())
-                .map_err(|e| error("Grapt private temporary directory", e))
-        })
-        .await?;
+        self.host
+            .run_blocking(deadline, move || {
+                se_proc::NativeStateFiles::create(&private_scratch)
+                    .map(|_| ())
+                    .map_err(|e| error("Grapt private temporary directory", e))
+            })
+            .await?;
         environment.retain(|(key, _)| {
             !key.to_str().is_some_and(|key| {
                 ["TMPDIR", "TMP", "TEMP"]
@@ -304,14 +299,15 @@ impl<H: HostPort> Coordinator<'_, H> {
             .owner(auxiliary)
             .clone()
             .ok_or_else(|| error("Grapt auxiliary streams", "native reference absent"))?;
-        let io = self.0.io().clone();
+        let io = self.io.clone();
         let identity = se_harness::SessionIdentity {
             project: service.journal.project.clone(),
             agent: service.journal.agent.clone(),
             session: service.journal.session.clone(),
         };
-        let runtime = self.0.runtime_handle();
+        let runtime = self.host.runtime_handle();
         let streams = self
+            .host
             .run_blocking(deadline, move || {
                 let _entered = runtime.enter();
                 io.open(&owner, &identity)
@@ -326,10 +322,10 @@ impl<H: HostPort> Coordinator<'_, H> {
             })
             .await?;
         let output = diagnostic::Output::new(
-            self.0.io().clone(),
+            self.io.clone(),
             streams.host,
-            self.0.generation(),
-            self.0.home().join("secode-diagnostics").join(format!(
+            self.generation,
+            self.home.join("secode-diagnostics").join(format!(
                 "{}.json",
                 service.journal.checkpoint_lifecycle(auxiliary)?
             )),
@@ -362,7 +358,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             match progress {
                 LaunchProgress::AwaitingExecCommit(root) => {
                     service.checkpoint(auxiliary, CheckpointKind::Root(*root))?;
-                    service.persist(self.0, deadline).await?;
+                    service.persist(self.host, deadline).await?;
                     ticket = self
                         .run_native(deadline, move |native| {
                             native
@@ -375,7 +371,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 LaunchProgress::Started(success) => {
                     service
                         .checkpoint(auxiliary, CheckpointKind::Process(success.record.clone()))?;
-                    service.persist(self.0, deadline).await?;
+                    service.persist(self.host, deadline).await?;
                     return Ok(success.record);
                 }
                 LaunchProgress::Failed(failure) => {
@@ -411,7 +407,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 .await?;
             return Ok(*witness);
         }
-        let generation = self.0.epoch().generation;
+        let generation = self.epoch.generation;
         let at = deadline.at();
         let mut attempt = self
             .run_native(deadline, move |native| {
@@ -494,7 +490,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 witness: witness.clone(),
             },
         )?;
-        service.persist(self.0, deadline).await?;
+        service.persist(self.host, deadline).await?;
         let owner = service
             .owner(auxiliary)
             .clone()
@@ -519,7 +515,8 @@ impl<H: HostPort> Coordinator<'_, H> {
         if let Some(output) = output {
             output.close(deadline).await?;
             let save_deadline = deadline.clone();
-            self.run_blocking(deadline, move || output.save::<H>(&save_deadline))
+            self.host
+                .run_blocking(deadline, move || output.save::<H>(&save_deadline))
                 .await?;
         }
         Ok(())

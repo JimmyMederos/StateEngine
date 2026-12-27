@@ -8,13 +8,11 @@ pub(crate) mod workdir;
 use crate::client::lease::Deadline;
 use crate::runtime::{ExecutedCall, ExecutionContext, HostedCall, HostedInput};
 use se_core::{
-    admission::read_scope,
     chief::{inbox, rollup},
     commit::Cx,
     ops::{AnyOp, inputs::Validate},
-    store_error::store_error,
 };
-use se_store::{Admission, Snapshot, SqliteSnapshot};
+use se_store::{Admission, SqliteSnapshot};
 use se_types::Result;
 
 /// Run one of the Chief of Staff's operations the host routes itself.
@@ -135,13 +133,5 @@ fn read<T>(
     admission: &Admission,
     work: impl FnOnce(&mut Cx<'_, SqliteSnapshot>) -> Result<T>,
 ) -> Result<T> {
-    let phase = crate::runtime::executor::checked_pooled_phase(&context.reads, context.generation)?;
-    let mut snapshot = phase
-        .into_snapshot(read_scope(admission))
-        .map_err(|e| store_error(&e))?;
-    let result = work(&mut Cx {
-        read: &mut snapshot,
-        admission,
-    });
-    crate::runtime::executor::close_read(result, snapshot.close())
+    context.read_snapshot(admission, |read| work(&mut Cx { read, admission }))
 }

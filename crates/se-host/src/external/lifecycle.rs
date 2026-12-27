@@ -6,7 +6,6 @@ use crate::{
     client::lease::Deadline,
     runtime::{WriteIdentity, start::now_unix_micros, submit},
 };
-use se_core::store_error::store_error;
 use se_types::{AgentId, HumanId, ProjectId, Result, SeError, Secret, SessionId};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -63,10 +62,7 @@ async fn ensure_agent_clear_locked(
         .execution
         .blocking
         .run_owned(deadline, move || {
-            let phase = context.reads.read_phase().map_err(|e| store_error(&e))?;
-            if let Err(error) = context.check_generation(&phase) {
-                return crate::runtime::executor::close_read(Err(error), phase.close());
-            }
+            let phase = context.admission_phase()?;
             commit::inspect_live_seat(
                 phase,
                 &context.state_directory,
@@ -243,12 +239,7 @@ pub(crate) async fn approve_claim(
     )
     .await?;
 
-    let identity = WriteIdentity {
-        operation: "external.approve",
-        key: Some(key),
-        natural_key: None,
-        natural_events: Vec::new(),
-    };
+    let identity = WriteIdentity::request("external.approve", Some(key));
     let (retired_tx, retired_rx) = tokio::sync::watch::channel(false);
     let active = ActiveLease {
         project_id: consumed.project_id.clone(),
@@ -445,10 +436,7 @@ async fn resolve_agent_id_for_revoke(
         .execution
         .blocking
         .run_owned(deadline, move || {
-            let phase = context.reads.read_phase().map_err(|e| store_error(&e))?;
-            if let Err(error) = context.check_generation(&phase) {
-                return crate::runtime::executor::close_read(Err(error), phase.close());
-            }
+            let phase = context.admission_phase()?;
             let (agent_id, _, _) = resolve_external_agent(
                 phase,
                 &project,
