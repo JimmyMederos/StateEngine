@@ -82,6 +82,42 @@ fn assistant(blocks: Vec<Value>) -> Value {
     json!({"type":"assistant","uuid":"assistant-native","sessionId":"tools-native",
         "cwd":"/native/work","message":{"role":"assistant","content":blocks}})
 }
+
+#[test]
+fn tool_source_suffix_changes_the_call_fingerprint() -> Check {
+    use crate::harness::tool_capture::claude::Tracker;
+
+    let mut tracker = Tracker::default();
+    let mut line = LineBuffer::default();
+    let prefix = "A".repeat(96 * 1024);
+    let mut intact = true;
+    for (suffix, expected) in [
+        ("AAAA", UnknownReason::Pending),
+        ("BBBB", UnknownReason::ConflictingEvidence),
+    ] {
+        // Keep type before data, as written on the wire.
+        let raw = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"same","name":"Bash","input":{{"command":"pwd"}},"source":{{"type":"base64","data":"{prefix}{suffix}"}}}}]}}}}"#
+        ) + "\n";
+        for byte in raw.bytes() {
+            assert_eq!(line.push(byte, "test")?, byte == b'\n');
+        }
+        intact &= line.bytes() == raw.as_bytes();
+        let facts = tools::observe(&mut tracker, line.bytes())?;
+        assert_eq!(facts.len(), 1);
+        let Outcome::Unknown(reason) = facts[0].outcome else {
+            return Err("unexpected call outcome".into());
+        };
+        assert_eq!(reason, expected);
+        line.clear();
+    }
+    assert!(
+        intact,
+        "ordinary tool records must reach the tracker unchanged"
+    );
+    Ok(())
+}
+
 #[test]
 fn tool_only_progress_keeps_exact_ranges_and_cold_call_result_identity() -> Check {
     let rows = [

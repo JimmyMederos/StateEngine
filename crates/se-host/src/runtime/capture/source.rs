@@ -10,7 +10,7 @@ pub(super) mod queue;
 mod scan;
 mod tools;
 mod verification;
-use line_buffer::{LINE, LineBuffer};
+use line_buffer::{LINE, LineBuffer, never_written};
 pub(super) use verification::unresolved_at_eof;
 const CHUNK: usize = 256 * 1024;
 struct Cursor {

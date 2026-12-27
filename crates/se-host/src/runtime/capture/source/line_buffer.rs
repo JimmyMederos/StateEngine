@@ -13,6 +13,14 @@ const MEDIA_DATA_KEEP: usize = 64 * 1024;
 /// `"data"` appears before `"type": "base64"`.
 const MEDIA_UNCONFIRMED_START: usize = LINE - 256 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
+/// The kind of a logged request. It repeats the images of its message.
+const REQUEST: &str = "api-request-blob";
+
+/// Whether a line is only the zero bytes a power cut leaves where a record
+/// was never written. There is nothing in it to read, now or later.
+pub(super) fn never_written(line: &[u8]) -> bool {
+    line.iter().all(|byte| matches!(byte, 0 | b'\n'))
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum KeyTag {
@@ -39,6 +47,8 @@ enum PendingKey {
 enum TypeTag {
     None,
     User,
+    /// The request a message went out with, which Claude logs beside it.
+    Request,
     ToolResult,
     Media,
     Base64,
@@ -126,6 +136,7 @@ enum ScanMode {
 pub(super) struct LineBuffer {
     buf: Vec<u8>,
     raw_len: usize,
+    retained: usize,
     str_buf: Vec<u8>,
     stack: Vec<Frame>,
     depth_overflow: usize,
@@ -138,6 +149,7 @@ impl LineBuffer {
     pub(super) fn clear(&mut self) {
         self.buf.clear();
         self.raw_len = 0;
+        self.retained = 0;
         self.str_buf.clear();
         self.stack.clear();
         self.depth_overflow = 0;
@@ -154,7 +166,11 @@ impl LineBuffer {
         self.raw_len
     }
 
+    /// The line read, blank where it was never written.
     pub(super) fn bytes(&self) -> &[u8] {
+        if never_written(&self.buf) {
+            return &[];
+        }
         &self.buf
     }
 
@@ -168,6 +184,31 @@ impl LineBuffer {
         if self.raw_len > MEDIA_LINE_MAX {
             return Err(SeError::too_large(label, MEDIA_LINE_MAX, self.raw_len));
         }
+        // A source.data field can belong to a tool call. Preserve the entire
+        // record for fingerprinting until we know it exceeds the ordinary limit.
+        if self.raw_len <= LINE {
+            self.buf.push(byte);
+            return Ok(byte == b'\n');
+        }
+        if self.raw_len == LINE + 1 {
+            // Replay the prefix once, compacting in place. The write cursor can
+            // only trail the reader or catch up to it, even for a held escape.
+            for index in 0..self.buf.len() {
+                self.scan(self.buf[index], label)?;
+            }
+        }
+        self.scan(byte, label)?;
+        if byte != b'\n' {
+            return Ok(false);
+        }
+        self.buf.truncate(self.retained);
+        if self.invalid_elision || !self.stripped_media || !has_claude_base64_media(&self.buf) {
+            return Err(SeError::too_large(label, LINE, self.raw_len));
+        }
+        Ok(true)
+    }
+
+    fn scan(&mut self, byte: u8, label: &str) -> Result<()> {
         match self.mode {
             ScanMode::InDataValue(state) => self.push_in_data_value(byte, label, state)?,
             ScanMode::InKey { escaped, overflow } => {
@@ -189,15 +230,7 @@ impl LineBuffer {
             }
             ScanMode::Outside => self.push_outside(byte, label)?,
         }
-        if byte != b'\n' {
-            return Ok(false);
-        }
-        if self.invalid_elision
-            || (self.raw_len > LINE && !(self.stripped_media && has_claude_base64_media(&self.buf)))
-        {
-            return Err(SeError::too_large(label, LINE, self.raw_len));
-        }
-        Ok(true)
+        Ok(())
     }
 
     fn is_claude_media_source_path(&self) -> bool {
@@ -357,6 +390,7 @@ impl LineBuffer {
                 } else {
                     match self.str_buf.as_slice() {
                         b"user" => TypeTag::User,
+                        kind if kind == REQUEST.as_bytes() => TypeTag::Request,
                         b"tool_result" => TypeTag::ToolResult,
                         b"image" | b"document" => TypeTag::Media,
                         b"base64" => TypeTag::Base64,
@@ -419,7 +453,7 @@ impl LineBuffer {
         if byte == b'\\' {
             let elide_pair = state.base64
                 && ((confirmed && state.len + 2 > MEDIA_DATA_KEEP)
-                    || (!confirmed && self.buf.len() + 2 > MEDIA_UNCONFIRMED_START));
+                    || (!confirmed && self.retained + 2 > MEDIA_UNCONFIRMED_START));
             if !elide_pair {
                 self.push_buf(b'\\', label)?;
             }
@@ -437,7 +471,7 @@ impl LineBuffer {
             byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_');
         if state.base64 && is_b64 {
             let elide_now = (confirmed && state.len > MEDIA_DATA_KEEP)
-                || (!confirmed && self.buf.len() >= MEDIA_UNCONFIRMED_START);
+                || (!confirmed && self.retained >= MEDIA_UNCONFIRMED_START);
             if elide_now {
                 state.field_elided = true;
                 self.stripped_media = true;
@@ -630,7 +664,7 @@ impl LineBuffer {
                 (3, ElidedChild::Source) => closed.kind == TypeTag::Media,
                 (3, ElidedChild::MediaBlock) => closed.kind == TypeTag::ToolResult,
                 (1, _) => closed.key == KeyTag::Message && closed.kind != TypeTag::Tainted,
-                (0, _) => closed.kind == TypeTag::User,
+                (0, _) => matches!(closed.kind, TypeTag::User | TypeTag::Request),
                 _ => false,
             };
             if !valid {
@@ -642,10 +676,11 @@ impl LineBuffer {
     }
 
     fn push_buf(&mut self, byte: u8, label: &str) -> Result<()> {
-        self.buf.push(byte);
-        if self.buf.len() > LINE {
+        let Some(slot) = self.buf.get_mut(self.retained) else {
             return Err(SeError::too_large(label, LINE, self.raw_len));
-        }
+        };
+        *slot = byte;
+        self.retained += 1;
         Ok(())
     }
 }
@@ -665,7 +700,8 @@ fn has_claude_base64_media(buf: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(buf) else {
         return false;
     };
-    if value.get("type").and_then(serde_json::Value::as_str) != Some("user") {
+    let kind = value.get("type").and_then(serde_json::Value::as_str);
+    if !matches!(kind, Some("user" | REQUEST)) {
         return false;
     }
     let Some(blocks) = value

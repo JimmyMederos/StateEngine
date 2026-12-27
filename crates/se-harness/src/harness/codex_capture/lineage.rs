@@ -111,7 +111,7 @@ impl Lineage {
 /// whichever thread wrote it.
 fn inert(kind: Option<&str>, payload: &Value) -> bool {
     match kind {
-        Some("response_item" | "turn_context" | "world_state" | "token_usage_record") => true,
+        Some(kind) if super::INERT.contains(&kind) => true,
         Some("event_msg") => payload
             .get("type")
             .and_then(Value::as_str)

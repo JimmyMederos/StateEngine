@@ -506,6 +506,10 @@ mod tests {
         assert!(screenshot_line.len() > LINE);
         let mut raw = Vec::with_capacity(screenshot_line.len() + followup_line.len());
         raw.extend_from_slice(screenshot_line.as_bytes());
+        // What a power cut leaves of a record it kept from being written.
+        raw.extend_from_slice(&[0; 2817]);
+        raw.push(b'\n');
+        assert!(!never_written(b"\0{}\n"), "a damaged record is refused");
         raw.extend_from_slice(followup_line.as_bytes());
         std::fs::write(&path, &raw)?;
 
@@ -557,7 +561,7 @@ mod tests {
         assert_eq!(followup.request.new_offset, raw.len() as u64);
         assert_eq!(followup.request.text.as_str(), "Screenshot inspected.");
         assert_eq!(followup.request.vendor_turn, "u-next");
-        let follow_sha: [u8; 32] = Sha256::digest(followup_line.as_bytes()).into();
+        let follow_sha: [u8; 32] = Sha256::digest(&raw[screenshot_line.len()..]).into();
         assert_eq!(followup.request.evidence.sha256, Some(follow_sha));
 
         source.tools.clear();
@@ -741,5 +745,50 @@ mod tests {
             rejected,
             "escaped duplicate key in source object must disable media elision"
         );
+    }
+
+    /// Claude also logs the request a screenshot went out with. That line is
+    /// no user record, and refusing it stops the capture for good.
+    #[test]
+    fn a_logged_request_with_a_screenshot_never_stops_the_capture()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // In the order Claude writes the fields, which decides what is cut.
+        let line = |kind: &str, image: usize| {
+            let image = "A".repeat(image);
+            format!(
+                r#"{{"type":"{kind}","sessionId":"shot-unit","message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{image}"}}}},{{"type":"text","text":"look"}}]}}}}"#
+            ) + "\n"
+        };
+        let exact = LINE - line("api-request-blob", 0).len();
+        let mut buf = LineBuffer::default();
+        for (kind, image) in [
+            ("api-request-blob", 96 * 1024),
+            ("a-later-kind", 96 * 1024),
+            ("user", 96 * 1024),
+            ("api-request-blob", exact),
+            ("api-request-blob", exact + 1),
+            ("api-request-blob", LINE + 1),
+        ] {
+            buf.clear();
+            let raw = line(kind, image);
+            let mut done = false;
+            for byte in raw.bytes() {
+                done = buf.push(byte, "test")?;
+            }
+            assert!(done, "{kind}");
+            assert_eq!(buf.raw_len(), raw.len());
+            if raw.len() <= LINE {
+                assert!(
+                    buf.bytes() == raw.as_bytes(),
+                    "{kind} changed within the limit"
+                );
+            } else {
+                assert!(buf.bytes().len() < LINE);
+            }
+            let kept: serde_json::Value = serde_json::from_slice(buf.bytes())?;
+            assert_eq!(kept["type"], kind);
+            assert_eq!(kept["message"]["content"][1]["text"], "look");
+        }
+        Ok(())
     }
 }
