@@ -135,13 +135,13 @@ fn fixture_device(
     })
 }
 
-fn dummy_admission() -> Admission {
-    Admission {
+fn dummy_admission() -> Result<Admission, Box<dyn std::error::Error>> {
+    Ok(Admission {
         scope: Scope::Registry,
-        actor: Actor::Human(se_types::HumanId::from_bytes([1; 16])),
+        actor: Actor::Human(se_types::HumanId::from_bytes([1; 16])?),
         session: None,
         generation: 1,
-    }
+    })
 }
 
 #[tokio::test]
@@ -176,7 +176,7 @@ async fn seed_connection_reuses_verified_client_and_reconnects_after_disconnect(
     broker.seed_connection(&device, seeded).await?;
 
     // Immediate post-add resolve + connection reuses the seeded client: zero connector.connect() calls.
-    let admission = dummy_admission();
+    let admission = dummy_admission()?;
     let binding = broker
         .resolve(
             "box",
