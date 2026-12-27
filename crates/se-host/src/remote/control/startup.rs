@@ -4,7 +4,7 @@ use se_core::scope;
 use se_types::{IdempotencyKey, Secret};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{io::Read as _, path::Path};
 
 const FILE: &str = "remote-security.json";
 const MAX_BYTES: usize = 4096;

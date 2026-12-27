@@ -135,7 +135,7 @@ fn fixture_device(
     })
 }
 
-fn dummy_admission() -> Result<Admission, Box<dyn std::error::Error>> {
+fn dummy_admission() -> Result<Admission> {
     Ok(Admission {
         scope: Scope::Registry,
         actor: Actor::Human(se_types::HumanId::from_bytes([1; 16])?),
