@@ -299,7 +299,7 @@ impl LaunchCoordinator {
         let Some(witness) = work.custody.witness().cloned() else {
             return Ok(false);
         };
-        if !work.custody.released {
+        if !work.custody.released() {
             if work.custody.reconciled() {
                 self.capture.wait_until_open(deadline).await?;
             }
@@ -448,19 +448,19 @@ impl LaunchCoordinator {
             job.control_state(deadline).await?
         };
         let work = locked.control()?;
-        if work.meta.lifecycle != expected || work.custody.ownership_release.is_some() {
+        if work.meta.lifecycle != expected || work.custody.marker().is_some() {
             return Err(error(
                 "takeover selection",
                 "the selected lifecycle changed or its native ownership was released",
             ));
         }
         if stop
-            && !work.custody.released
+            && !work.custody.released()
             && let Some(witness) = work.custody.reconciled_witness().cloned()
         {
             self.finish(work, witness, deadline).await?;
         }
-        if work.custody.released && work.custody.witness().is_some() {
+        if work.custody.released() && work.custody.witness().is_some() {
             let mut report = empty_report(
                 work.meta.session.clone(),
                 "the original retained native scope".into(),

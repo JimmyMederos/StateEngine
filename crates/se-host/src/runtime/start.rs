@@ -78,15 +78,10 @@ pub struct HostedRuntime {
     pub(crate) configuration: Option<se_config::config_policy::ConfigFile>,
     pub(crate) configuration_file: Option<PathBuf>,
     pub(crate) prepared_requests: Arc<std::sync::OnceLock<crate::PreparedRequestProofs>>,
-    pub(crate) writer: Option<se_store::SqliteWriter>,
-    pub(crate) drain: Option<std::pin::Pin<Box<super::drain::WriterDrain>>>,
-    pub(crate) drained: Option<se_store::SqliteHost>,
-    pub(crate) flush: Option<se_store::FlushReport>,
-    pub(crate) storage_report: Option<StorageDrainReport>,
+    pub(super) lifecycle: super::drain::Lifecycle,
     pub(crate) shutdown_deadline: Option<Deadline>,
     pub(crate) lease: Arc<HostLease>,
     pub(crate) epoch: HostEpoch,
-    pub(crate) phase: crate::HostPhase,
     pub(crate) connection_failures: Option<u64>,
     pub(crate) last_connection_error: Option<se_types::ErrorBody>,
     pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
@@ -105,7 +100,7 @@ pub struct HostedRuntime {
     pub(crate) http: Option<crate::HttpListener>,
     /// Native custody the store recorded before this generation took ownership,
     /// handed once to the coordinator's reconciliation.
-    pub(crate) retained_custody: Option<Vec<se_store::OwnerGuardProcess>>,
+    pub(crate) retained_custody: Vec<se_store::OwnerGuardProcess>,
     /// An embedder's in-process stop request, consumed by serve.
     pub(crate) local_stop: Option<tokio::sync::watch::Receiver<super::serve::LocalRequest>>,
     /// Started on demand rather than by an explicit `se up`.
@@ -121,7 +116,7 @@ impl HostedRuntime {
         &mut self,
         paths: se_proc::native_ipc::UnixSocketPaths,
     ) -> Result<()> {
-        if self.phase != crate::HostPhase::Prepared {
+        if self.phase() != crate::HostPhase::Prepared {
             return Err(SeError::invalid(
                 "runtime socket paths",
                 "explicit paths before listener publication",
@@ -146,7 +141,7 @@ impl HostedRuntime {
             .await
     }
     pub fn configure(&mut self, configuration: se_config::config_policy::ConfigFile) -> Result<()> {
-        if self.phase != crate::HostPhase::Prepared {
+        if self.phase() != crate::HostPhase::Prepared {
             return Err(SeError::invalid(
                 "host configuration",
                 "resolved configuration before listener publication",
@@ -188,9 +183,6 @@ impl HostedRuntime {
     }
     pub fn epoch(&self) -> &HostEpoch {
         &self.epoch
-    }
-    pub fn phase(&self) -> crate::HostPhase {
-        self.phase
     }
     /// The loopback MCP port, once serve has bound it; None before that.
     pub fn http_port(&self) -> Option<u16> {
@@ -476,15 +468,10 @@ fn launch(options: HostStart, blocking: BlockingPool, owned: Owned) -> Result<Ho
         configuration: None,
         configuration_file: None,
         prepared_requests: Arc::default(),
-        writer: Some(writer),
-        drain: None,
-        drained: None,
-        flush: None,
-        storage_report: None,
+        lifecycle: super::drain::Lifecycle::Prepared(Box::new(writer)),
         shutdown_deadline: None,
         lease: owned.lease,
         epoch: options.epoch,
-        phase: crate::HostPhase::Prepared,
         connection_failures: Some(0),
         last_connection_error: None,
         fenced: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -498,7 +485,7 @@ fn launch(options: HostStart, blocking: BlockingPool, owned: Owned) -> Result<Ho
         image_sha256: owned.image_sha256,
         http_port: Arc::default(),
         http: None,
-        retained_custody: Some(owned.retained_custody),
+        retained_custody: owned.retained_custody,
         local_stop: None,
         auto_start: false,
         activity: None,

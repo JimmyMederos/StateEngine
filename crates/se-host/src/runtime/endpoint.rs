@@ -131,7 +131,7 @@ impl HostedRuntime {
                 ));
             }
             let listener = self.publish_listener(runtime, deadline).await?;
-            self.phase = crate::HostPhase::Activating;
+            self.lifecycle.advance(super::drain::Lifecycle::Activating);
             Ok(listener)
         }
         .await;
@@ -222,7 +222,7 @@ impl HostedRuntime {
         Ok(listener)
     }
     fn activate_listener(&mut self) {
-        self.phase = crate::HostPhase::Ready;
+        self.lifecycle.advance(super::drain::Lifecycle::Ready);
         self.fenced
             .store(false, std::sync::atomic::Ordering::Release);
         self.capture_fenced
@@ -233,7 +233,7 @@ impl HostedRuntime {
         runtime: tokio::runtime::Handle,
         deadline: &crate::client::lease::Deadline,
     ) -> Result<HostedListener> {
-        if self.phase != crate::HostPhase::Prepared {
+        if self.phase() != crate::HostPhase::Prepared {
             return Err(SeError::invalid(
                 "host listener",
                 "one prepared runtime before publication",
@@ -245,11 +245,7 @@ impl HostedRuntime {
         self.bind_loopback()?;
         // Readiness only after reconciliation: recorded custody that no
         // coordinator took for reconciliation still refuses publication.
-        if self
-            .retained_custody
-            .as_ref()
-            .is_some_and(|processes| !processes.is_empty())
-        {
+        if !self.retained_custody.is_empty() {
             return Err(se_core::scope::unreadable(
                 "cold host activation",
                 "recorded unresolved native custody requires the coordinator's reconciliation before readiness",
@@ -407,7 +403,7 @@ impl HostedRuntime {
         if let Some(port) = self.http_port.get() {
             return Ok(*port);
         }
-        if self.phase != crate::HostPhase::Prepared {
+        if self.phase() != crate::HostPhase::Prepared {
             return Err(SeError::invalid(
                 "loopback HTTP listener",
                 "a prepared runtime before listener publication",
@@ -428,6 +424,6 @@ impl HostedRuntime {
     /// The native custody recorded before this generation, once: the
     /// coordinator reconciles it before the listener publishes readiness.
     pub fn take_retained_custody(&mut self) -> Vec<se_store::OwnerGuardProcess> {
-        self.retained_custody.take().unwrap_or_default()
+        std::mem::take(&mut self.retained_custody)
     }
 }

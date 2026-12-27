@@ -41,7 +41,7 @@ impl LaunchCoordinator {
         let mut work = self
             .assemble_recovered_work(&row, admission, released, deadline)
             .await?;
-        if work.custody.released {
+        if work.custody.released() {
             let job = self.retain_recovered(work)?;
             {
                 let _locked = job.lock().await;
@@ -58,7 +58,7 @@ impl LaunchCoordinator {
         let outcome = self.observe_recovery(checkpoint, &row, deadline).await?;
         self.apply_recovery_outcome(&mut work, outcome, deadline)
             .await;
-        let complete = work.custody.released;
+        let complete = work.custody.released();
         let job = self.retain_recovered(work)?;
         if complete {
             let _locked = job.lock().await;
@@ -109,11 +109,10 @@ impl LaunchCoordinator {
             .recovery_metadata(row, admission.clone(), deadline)
             .await?;
         let mut work = Work::recovered(meta, admission);
-        work.session.phase = phase;
+        work.session = phase;
         work.retirement.session_retired = retired;
         if let Some(release) = released {
-            work.custody.ownership_release = Some(release);
-            work.custody.released = true;
+            work.custody.release = owned::Release::Restored(Box::new(release));
         }
         Ok(work)
     }
@@ -136,7 +135,7 @@ impl LaunchCoordinator {
                 // Contradicting a terminal record grants no new stop mutation.
                 // Keep native custody for outside diagnosis, never signal it.
                 work.process = Some(Arc::new(process));
-                work.record = Some(*record);
+                work.execution = owned::Execution::Recorded(*record);
                 work.cleanup.failure = Some(error("cold exit contradiction", "the exact original process is live despite its recorded exit; owner diagnosis is required").body);
             }
             se_proc::RecoveryOutcome::Unproved { error: reason, .. } => {

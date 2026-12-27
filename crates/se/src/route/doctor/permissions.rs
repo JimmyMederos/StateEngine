@@ -251,25 +251,12 @@ fn tighten(
     }
     let before = current.pin.snapshot().clone();
     let path = current.pin.path().to_owned();
-    let protection = match &before.protection {
-        se_proc::PermissionProtection::UnixMode { mode, group } => PermissionProtection::Unix {
-            mode: *mode,
-            group: *group,
-        },
+    use se_proc::PermissionProtection as Native;
+    let protection = match before.protection.clone() {
+        Native::UnixMode { mode, group } => PermissionProtection::Unix { mode, group },
         #[cfg(target_os = "macos")]
-        se_proc::PermissionProtection::MacOsAcl { mode, group, acl } => {
-            PermissionProtection::Macos {
-                mode: *mode,
-                group: *group,
-                acl: acl.clone(),
-            }
-        }
-        se_proc::PermissionProtection::WindowsDacl { sddl, control } => {
-            PermissionProtection::Windows {
-                sddl: sddl.clone(),
-                control: *control,
-            }
-        }
+        Native::MacOsAcl { mode, group, acl } => PermissionProtection::Macos { mode, group, acl },
+        Native::WindowsDacl { sddl, control } => PermissionProtection::Windows { sddl, control },
     };
     let plan = RepairPlan::TightenPermissions(PermissionRepairPlan {
         check_id: id.into(),
@@ -280,9 +267,11 @@ fn tighten(
             protection,
         },
         expected_after: PermissionAfter {
-            same_native_object: true,
-            same_owner: true,
-            owner_only: true,
+            ownership: OwnershipAfter {
+                same_native_object: true,
+                same_owner: true,
+                owner_only: true,
+            },
             retain_existing_owner_execute: before.kind == PermissionKind::File,
             contents_unchanged: true,
             descendants_unchanged: true,

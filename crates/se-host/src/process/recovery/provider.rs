@@ -8,7 +8,7 @@ impl LaunchCoordinator {
         job: &Job,
         deadline: &Deadline,
     ) -> bool {
-        work.launch.recover_provider = false;
+        work.launch = owned::Launch::Recovered;
         let restore_window = std::time::Duration::from_millis(self.options.restore_deadline_ms);
         let recovered = match deadline.stage(restore_window) {
             Ok(bound) => self.restore_provider(work, &bound).await,
@@ -18,7 +18,7 @@ impl LaunchCoordinator {
             if work.meta.provider == se_store::Provider::Grapt
                 && self.restart_waiting(work, deadline).await
             {
-                work.launch.recover_provider = true;
+                work.launch = owned::Launch::RecoverProvider;
                 work.cleanup.failure = Some(error.body);
                 return true;
             }

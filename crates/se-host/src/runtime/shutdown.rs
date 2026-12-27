@@ -314,9 +314,11 @@ impl HostServeExit {
         }
         let writer_joined = match storage {
             Read::Present { value } => value.writer_joined,
-            _ => self.runtime.flush.is_some(),
+            Read::Unknown { .. } | Read::Absent { .. } | Read::Unreadable { .. } => {
+                self.runtime.lifecycle.flush().is_some()
+            }
         };
-        if let Some(flush) = &self.runtime.flush {
+        if let Some(flush) = self.runtime.lifecycle.flush() {
             for identity in &flush.indeterminate {
                 unresolved.pending.push(format!(
                     "Indeterminate original write identity: {identity:?}"
@@ -369,8 +371,8 @@ impl HostServeExit {
         if agents_stopped
             && self
                 .runtime
-                .flush
-                .as_ref()
+                .lifecycle
+                .flush()
                 .is_some_and(|value| value.pending_requests == 0 && value.indeterminate.is_empty())
         {
             achieved.extend([

@@ -1,6 +1,5 @@
 //! Typed, reviewable expectations printed before one selected repair effect.
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use super::{Deserialize, JsonSchema, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "effect", rename_all = "kebab-case")]
@@ -30,14 +29,15 @@ pub enum PermissionProtection {
     Windows { sddl: String, control: u16 },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "pre-existing at guardrail establishment; delete this expect when the lint is fixed"
-)]
-pub struct PermissionAfter {
+pub struct OwnershipAfter {
     pub same_native_object: bool,
     pub same_owner: bool,
     pub owner_only: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PermissionAfter {
+    #[serde(flatten)]
+    pub ownership: OwnershipAfter,
     pub retain_existing_owner_execute: bool,
     pub contents_unchanged: bool,
     pub descendants_unchanged: bool,
