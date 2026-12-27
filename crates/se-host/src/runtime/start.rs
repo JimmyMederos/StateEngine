@@ -39,13 +39,15 @@ pub struct HostStart {
     pub kind: crate::HostKind,
     pub writer: se_store::WriterOptions,
     pub limits: crate::HostLimits,
+    /// Whether this start may upgrade an older store.
+    pub migration: se_store::MigrationPolicy,
 }
 /// Exclusive OS lock retained by every writer reference. There is no destructor
 /// that removes lock files, unlinks another endpoint, or changes file protection.
 pub struct HostLease {
     pub(crate) files: Files,
     identity: se_store::LeaseIdentity,
-    _lock: File,
+    _lock: Arc<File>,
 }
 impl HostLease {
     pub(crate) fn store_id(&self) -> Option<String> {
@@ -206,6 +208,22 @@ fn present<T>(read: Read<T>, subject: &str) -> Result<T> {
         Read::Unknown { what } => Err(se_core::scope::unreadable(subject, &what)),
     }
 }
+/// Under the exclusive runtime lock, refuse a store this start may not upgrade.
+fn check_schema(
+    migration: se_store::MigrationPolicy,
+    store: &se_store::StoreOptions,
+    lock: &Arc<File>,
+) -> Result<()> {
+    match migration {
+        se_store::MigrationPolicy::Upgrade => Ok(()),
+        se_store::MigrationPolicy::Refuse => se_store::SqliteFactory::require_no_migration(
+            store,
+            se_store::IdleHome::new(lock.clone()),
+        )
+        .map_err(|e| store_error(&e)),
+    }
+}
+
 fn prepare(
     options: HostStart,
     blocking: BlockingPool,
@@ -221,10 +239,13 @@ fn prepare(
         "runtime lock",
     )?;
     acquire_runtime_lease(&lock, &options.state_directory, &deadline)?;
+    let lock = Arc::new(lock);
     let store_options = se_store::StoreOptions {
         state_directory: options.state_directory.clone(),
         busy_timeout: HOST_STORE_BUSY_TIMEOUT,
     };
+    // Before any reader below, which may create SQLite's sidecar files.
+    check_schema(options.migration, &store_options, &lock)?;
     // The legacy one-core split can run foreground and maintenance together.
     // Every other configuration shares its finite-work budget with these reads.
     let reader_capacity = options
@@ -271,8 +292,12 @@ fn prepare(
     peer.verify_instance(&options.epoch.owner, peer.image_sha256())
         .map_err(crate::client::lease::native_error)?;
     let mut host = present(
-        se_store::SqliteFactory::open_host_writer(&store_options, lease.as_ref())
-            .map_err(|e| store_error(&e))?,
+        se_store::SqliteFactory::open_host_writer(
+            &store_options,
+            lease.as_ref(),
+            options.migration,
+        )
+        .map_err(|e| store_error(&e))?,
         "host store",
     )?;
     let facts = allocate_facts()?;

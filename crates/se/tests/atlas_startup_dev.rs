@@ -37,6 +37,7 @@ fn start(f: &Fixture) -> Result<HostStart, Box<dyn std::error::Error>> {
     let peer = se_proc::native_ipc::observe_ipc_self()?;
     Ok(HostStart {
         state_directory: f.options.state_directory.clone(),
+        migration: Default::default(),
         epoch: HostEpoch {
             owner: ProcessInstance::from_observation(ProcessFields {
                 machine,

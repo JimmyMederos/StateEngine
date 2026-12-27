@@ -10,6 +10,11 @@ pub fn store_error(error: &StoreError) -> SeError {
     {
         return principal_name_conflict(error, project, name, existing);
     }
+    if let se_store::StoreDetail::LeftBehind { directory, first } = &error.detail {
+        let mut without = error.clone();
+        without.detail = first.as_ref().clone();
+        return left_behind(store_error(&without), directory);
+    }
     let ctx = Fallback {
         subject: format!("store {:?}", error.code),
         reason: error.cause.clone(),
@@ -26,6 +31,21 @@ pub fn store_error(error: &StoreError) -> SeError {
         mapped.body = mapped.body.with_retry(error.retry.clone());
     }
     mapped
+}
+
+/// Keep the error's own remedy and add what to do about the copy.
+fn left_behind(mut error: SeError, directory: &std::path::Path) -> SeError {
+    let delete = format!(
+        "Also delete {}: it is a private copy of the store that could not be removed.",
+        directory.display()
+    );
+    let text = match error.body.remedy(&se_types::RenderCx::default()) {
+        Ok(remedy) => format!("{}. {delete}", remedy.text.trim_end_matches('.')),
+        Err(_) => delete,
+    };
+    let command = error.body.recovery_command().cloned();
+    error.body = error.body.with_remedy(se_types::Remedy { text, command });
+    error
 }
 
 fn principal_name_conflict(
@@ -212,6 +232,19 @@ fn migration_required_detail(error: &StoreError, ctx: Fallback) -> Detail {
                 to: u64::from(*minimum),
             })
         }
+        se_store::StoreDetail::NeedsMigration {
+            database,
+            found,
+            expected,
+            backups,
+            newest_backup,
+        } => Detail::NeedsMigration(details::NeedsMigration {
+            path: database.display().to_string(),
+            schema_version: *found,
+            expected_schema_version: *expected,
+            backup_directory: backups.display().to_string(),
+            existing_backup: newest_backup.clone(),
+        }),
         _ => conflict(ctx),
     }
 }
@@ -383,6 +416,55 @@ mod tests {
             panic!("expected StoreBusy, got {:?}", mapped.body.detail())
         };
         detail.waited_ms
+    }
+    #[test]
+    fn a_copy_left_behind_is_named_beside_the_refusals_own_remedy() -> se_types::Result<()> {
+        let needs = StoreDetail::NeedsMigration {
+            database: "/home/state.db".into(),
+            found: 4,
+            expected: 5,
+            backups: "/home/backups".into(),
+            newest_backup: se_types::Read::Absent {
+                checked: "no backup".into(),
+            },
+        };
+        let too_new = StoreDetail::Version {
+            application_id: 1,
+            found: 9,
+            minimum: 1,
+            maximum: 5,
+        };
+        let cx = se_types::RenderCx::default();
+        for (code, first, public) in [
+            (C::MigrationRequired, needs, se_types::Code::NeedsMigration),
+            (C::TooNew, too_new, se_types::Code::StoreTooNew),
+            (
+                C::VersionUnsupported,
+                StoreDetail::None,
+                se_types::Code::StateConflict,
+            ),
+        ] {
+            let mut error = busy(first.clone());
+            error.code = code;
+            let ordinary = store_error(&error);
+            let own = ordinary.body.remedy(&cx)?.text;
+            // Nothing left behind: exactly the remedy the refusal always had.
+            assert_eq!(
+                own,
+                ordinary.code().remedy(ordinary.body.detail(), &cx)?.text
+            );
+            error.detail = StoreDetail::LeftBehind {
+                directory: "/tmp/copy".into(),
+                first: Box::new(first),
+            };
+            let mapped = store_error(&error);
+            assert_eq!(mapped.code(), public);
+            assert_eq!(mapped.body.detail(), ordinary.body.detail());
+            let text = mapped.body.remedy(&cx)?.text;
+            assert!(text.starts_with(own.trim_end_matches('.')), "{text}");
+            assert!(text.contains("delete /tmp/copy"), "{text}");
+        }
+        Ok(())
     }
     #[test]
     fn a_consumed_busy_wait_reports_the_configured_bound() {

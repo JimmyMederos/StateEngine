@@ -49,13 +49,14 @@ impl SqliteReader {
         slot: crate::read_slots::ReadSlot,
         db: Connection,
     ) -> StoreResult<ReadPhase> {
-        connection::begin_snapshot(&db, &self.path)?;
-        let info = connection::info_at(&db, &self.path)?;
+        let path = self.store_path();
+        connection::begin_snapshot(&db, path)?;
+        let info = connection::info_at(&db, path)?;
         self.validate_identity()?;
         Ok(ReadPhase {
             db,
             info,
-            path: self.path.clone(),
+            path: path.to_owned(),
             slot,
             local: PhantomData,
             recycle: None,

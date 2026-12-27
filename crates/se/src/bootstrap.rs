@@ -1,5 +1,6 @@
 //! Ambient inputs are collected only after metadata and syntax have completed.
 //! This module does not open a store, create directories or establish authority.
+use se_cli_spec::HomeAccess;
 use se_types::{Detail, Result, SeError, Secret, details};
 use std::{
     ffi::OsString,
@@ -31,6 +32,9 @@ pub struct Bootstrap {
     pub log: Option<String>,
     pub no_color: bool,
     pub json: bool,
+    pub home_access: HomeAccess,
+    /// Why a read-only inspection fell back to built-in configuration.
+    pub(crate) config_fault: Option<se_types::ErrorBody>,
     pub(crate) retry_invocation: Option<crate::route::startup_retry::Invocation>,
     pub legacy_environment_present: bool,
     pub(crate) watch: crate::ipc::watch::WatchConnection,
@@ -51,6 +55,22 @@ pub(crate) fn check_session_route(operation: &se_core::ops::AnyOp) -> Result<()>
     Ok(())
 }
 
+/// How a command treats the selected configuration file.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ConfigRead {
+    /// Run on built-in defaults without opening it.
+    Skip,
+    /// Refuse the command when it cannot be used.
+    Require,
+    /// Name the fault and continue on built-in defaults.
+    Report,
+}
+impl ConfigRead {
+    fn unless(skip: bool) -> Self {
+        if skip { Self::Skip } else { Self::Require }
+    }
+}
+
 impl Bootstrap {
     /// A session handle is opaque here. Only the native admission adapter may
     /// verify it; its presence must never fall through to owner authentication.
@@ -66,14 +86,30 @@ impl Bootstrap {
             project,
             no_color,
             json,
-            matches!(
+            ConfigRead::unless(matches!(
                 operation,
                 se_core::ops::AnyOp::DoctorInspect(_)
                     | se_core::ops::AnyOp::DoctorRepair(_)
                     | se_core::ops::AnyOp::DiagnosticBundle(_)
-            ),
+            )),
             matches!(operation, se_core::ops::AnyOp::DiagnosticBundle(_)),
         )
+    }
+    /// For `--read-only`. A home used by a newer release may hold settings this
+    /// one cannot parse, which must not hide the store's own facts.
+    pub(crate) fn resolve_read_only(
+        home: Option<PathBuf>,
+        project: Option<String>,
+        no_color: bool,
+        json: bool,
+    ) -> Result<Self> {
+        let mut context =
+            Self::resolve_mode(home, project, no_color, json, ConfigRead::Report, false)?;
+        context.home_access = HomeAccess::ReadOnly;
+        Ok(context)
+    }
+    pub(crate) fn read_only(&self) -> bool {
+        self.home_access == HomeAccess::ReadOnly
     }
     pub(crate) fn resolve_owner(
         home: Option<PathBuf>,
@@ -86,7 +122,7 @@ impl Bootstrap {
                 details::OwnerRequired { op: op.into() },
             )));
         }
-        Self::resolve_mode(home, None, no_color, json, false, false)
+        Self::resolve_mode(home, None, no_color, json, ConfigRead::Require, false)
     }
     pub(crate) fn resolve_either(
         home: Option<PathBuf>,
@@ -94,7 +130,7 @@ impl Bootstrap {
         no_color: bool,
         json: bool,
     ) -> Result<Self> {
-        Self::resolve_mode(home, project, no_color, json, false, false)
+        Self::resolve_mode(home, project, no_color, json, ConfigRead::Require, false)
     }
     #[cfg(feature = "remote")]
     pub(crate) fn resolve_remote_owner(
@@ -109,7 +145,7 @@ impl Bootstrap {
         project: Option<String>,
         no_color: bool,
         json: bool,
-        recovery: bool,
+        config_read: ConfigRead,
         diagnostic_export: bool,
     ) -> Result<Self> {
         let home = state_home(home)?;
@@ -118,17 +154,18 @@ impl Bootstrap {
         if !diagnostic_export {
             check_home_directory(&home)?;
         }
-        let config = if recovery {
-            // Doctor uses explicit named repairs, not runtime configuration.
-            // In particular, root recovery must not read config through the
-            // loose directory before its metadata-only tightening.
-            crate::config::Loaded {
-                value: se_config::config_policy::ConfigFile::default(),
-                origin: crate::config::Origin::BuiltIn,
-            }
-        } else {
-            let (path, explicit) = configuration_path(&home)?;
-            crate::config::load::<se_config::config_policy::ConfigFile>(&path, explicit)?
+        // Doctor uses explicit named repairs, not runtime configuration.
+        // In particular, root recovery must not read config through the
+        // loose directory before its metadata-only tightening.
+        let (config, config_fault) = match config_read {
+            ConfigRead::Skip => (built_in_config(), None),
+            ConfigRead::Require => (selected_config(&home)?, None),
+            ConfigRead::Report => match selected_config(&home)
+                .and_then(|config| config.value.validate().map(|()| config))
+            {
+                Ok(config) => (config, None),
+                Err(error) => (built_in_config(), Some(error.into_body())),
+            },
         };
         let session = session_input(&home)?;
         let project = match project {
@@ -160,6 +197,8 @@ impl Bootstrap {
             no_color: no_color
                 || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
             json,
+            home_access: HomeAccess::ReadWrite,
+            config_fault,
             retry_invocation: None,
             watch: Default::default(),
             // Inspect names only. Legacy values never participate in resolution.
@@ -169,6 +208,20 @@ impl Bootstrap {
             }),
         })
     }
+}
+
+type LoadedConfig = crate::config::Loaded<se_config::config_policy::ConfigFile>;
+
+fn built_in_config() -> LoadedConfig {
+    crate::config::Loaded {
+        value: se_config::config_policy::ConfigFile::default(),
+        origin: crate::config::Origin::BuiltIn,
+    }
+}
+
+fn selected_config(home: &Path) -> Result<LoadedConfig> {
+    let (path, explicit) = configuration_path(home)?;
+    crate::config::load(&path, explicit)
 }
 
 /// Diagnose a file-valued home before its config.toml produces a misleading

@@ -1,9 +1,13 @@
+mod copy;
 mod create;
 mod existing;
+mod untouched;
 use crate::{connection, error::*, read::SqliteSnapshot, transaction::Engine, *};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use se_types::{Page, Read};
 use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
+use untouched::ReadMode;
+pub use untouched::{IdleHome, MigrationPolicy, SchemaFit, StoreSchema, UntouchedStore};
 pub struct SqliteFactory;
 #[derive(Clone)]
 pub struct SqliteReader {
@@ -11,7 +15,7 @@ pub struct SqliteReader {
     identity: Option<se_proc::NativeFileIdentity>,
     pub(crate) timeout: Duration,
     pub(crate) slots: crate::read_slots::ReadSlots,
-    pub(crate) immutable: bool,
+    mode: ReadMode,
 }
 pub struct SqliteDirect {
     pub(crate) reader: SqliteReader,
@@ -57,7 +61,7 @@ impl SqliteReader {
             identity: None,
             timeout: o.busy_timeout,
             slots,
-            immutable: false,
+            mode: ReadMode::Ordinary,
         })
     }
     /// The options this reader was opened with.
@@ -80,20 +84,22 @@ impl SqliteReader {
         self.connect_bound(true)
     }
     pub(crate) fn connect_bound(&self, check_path: bool) -> StoreResult<Connection> {
-        let use_immutable = self.immutable
-            && self.path.to_str().is_some()
-            && self
-                .path
-                .parent()
-                .is_some_and(SqliteFactory::sidecars_absent);
-        if use_immutable {
-            connection::connect_immutable_checked(&self.path, self.timeout, |db| {
-                self.validate_connection(db, check_path)
-            })
+        let check = |db: &Connection| self.validate_connection(db, check_path);
+        let db = if self.mode.immutable(&self.path) {
+            connection::connect_immutable_checked(&self.path, self.timeout, check)?
         } else {
-            connection::connect_checked(&self.path, false, self.timeout, |db| {
-                self.validate_connection(db, check_path)
-            })
+            connection::connect_checked(&self.path, false, self.timeout, check)?
+        };
+        if self.mode.untouched() {
+            connection::set_temp_store(&db, &self.path, true)?;
+        }
+        Ok(db)
+    }
+    /// The home's `state.db`, also while this reader opens a private copy of it.
+    pub(crate) fn store_path(&self) -> &std::path::Path {
+        match &self.mode {
+            ReadMode::Copied(copy) => copy.source(),
+            ReadMode::Ordinary | ReadMode::Stopped | ReadMode::Idle { .. } => &self.path,
         }
     }
     pub(crate) fn bind_identity(&mut self) -> StoreResult<()> {
@@ -182,14 +188,27 @@ impl SqliteFactory {
         })?;
         Ok((db, info))
     }
+    /// Read the schema again under the writer's own lease, through SQLite: a
+    /// plain file handle here could cancel the locks of this process's readers.
+    fn refuse_migration(reader: &SqliteReader) -> StoreResult<()> {
+        let mut reader = reader.clone();
+        reader.mode = ReadMode::Stopped;
+        let info = reader.info()?;
+        untouched::needs_migration(&reader.options()?.state_directory, &info).map_or(Ok(()), Err)
+    }
     /// Open this home's host writer. No user configuration surface grows.
     #[doc(hidden)]
     pub fn open_host_writer(
         o: &StoreOptions,
         lease: &dyn RuntimeLease,
+        migration: MigrationPolicy,
     ) -> StoreResult<Read<SqliteHost>> {
         match Self::existing_protected(o, lease)? {
             Read::Present { value: reader } => {
+                match migration {
+                    MigrationPolicy::Upgrade => {}
+                    MigrationPolicy::Refuse => Self::refuse_migration(&reader)?,
+                }
                 let (db, info) = Self::open_verified_writer(&reader, o.busy_timeout)?;
                 let identity = crate::open::validate_lease(&info, lease, LeaseMode::Host)?;
                 crate::erasure::permit::install(&db)?;
@@ -284,7 +303,7 @@ impl StoreFactory for SqliteFactory {
         }
     }
     fn open_host(o: &StoreOptions, lease: &dyn RuntimeLease) -> StoreResult<Read<Self::Host>> {
-        Self::open_host_writer(o, lease)
+        Self::open_host_writer(o, lease, MigrationPolicy::Upgrade)
     }
     fn create_direct(
         o: &StoreOptions,

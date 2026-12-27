@@ -117,6 +117,20 @@ pub enum StoreDetail {
         minimum: u32,
         maximum: u32,
     },
+    /// The store's schema is older and its opener may not upgrade it.
+    NeedsMigration {
+        database: std::path::PathBuf,
+        found: u32,
+        expected: u32,
+        backups: std::path::PathBuf,
+        newest_backup: se_types::Read<String>,
+    },
+    /// Beside the error itself, a private copy of the store stayed in this
+    /// folder. `first` is the detail the error has without it.
+    LeftBehind {
+        directory: std::path::PathBuf,
+        first: Box<StoreDetail>,
+    },
     Request {
         scope: Scope,
         actor: Actor,

@@ -70,6 +70,9 @@ pub fn missing(home: String, generated_at: String, checked: String) -> StatusOut
         scope: "home".into(),
         generated_at,
         version: env!("CARGO_PKG_VERSION").into(),
+        schema_version: None,
+        supported_schema_version: None,
+        schema_compatibility: None,
         setup: SetupView {
             state: SetupState::NotSetUp,
             home,

@@ -64,13 +64,11 @@ impl SqliteFactory {
     pub fn open_immutable_reader_with_phase(
         o: &StoreOptions,
     ) -> StoreResult<Read<(SqliteReader, ReadPhase)>> {
-        let immutable = Self::sidecars_absent(&o.state_directory)
-            && o.state_directory.join("state.db").to_str().is_some();
         Self::existing_finish_mode(
             o,
             crate::read_slots::ReadSlots::default(),
             false,
-            immutable,
+            ReadMode::Stopped,
             |r, db| {
                 let slot = r.slots.acquire()?;
                 let phase = r.read_phase_on(slot, db)?;
@@ -96,7 +94,7 @@ impl SqliteFactory {
             },
         )
     }
-    fn existing_reader(
+    pub(super) fn existing_reader(
         o: &StoreOptions,
         slots: crate::read_slots::ReadSlots,
     ) -> StoreResult<Read<SqliteReader>> {
@@ -174,17 +172,17 @@ impl SqliteFactory {
         check_path: bool,
         finish: impl FnOnce(SqliteReader, Connection) -> StoreResult<T>,
     ) -> StoreResult<Read<T>> {
-        Self::existing_finish_mode(o, slots, check_path, false, finish)
+        Self::existing_finish_mode(o, slots, check_path, ReadMode::Ordinary, finish)
     }
-    fn existing_finish_mode<T>(
+    pub(super) fn existing_finish_mode<T>(
         o: &StoreOptions,
         slots: crate::read_slots::ReadSlots,
         check_path: bool,
-        immutable: bool,
+        mode: ReadMode,
         finish: impl FnOnce(SqliteReader, Connection) -> StoreResult<T>,
     ) -> StoreResult<Read<T>> {
         try_map_present(Self::existing_reader(o, slots)?, |mut r| {
-            r.immutable = immutable;
+            r.mode = mode;
             let db = r.connect_bound(check_path)?;
             finish(r, db).map(|value| Read::Present { value })
         })
@@ -201,7 +199,7 @@ impl SqliteFactory {
         try_map_present(meta, |_| Self::existing_reader(o, Default::default()))
     }
 }
-fn try_map_present<A, B>(
+pub(super) fn try_map_present<A, B>(
     read: Read<A>,
     f: impl FnOnce(A) -> StoreResult<Read<B>>,
 ) -> StoreResult<Read<B>> {

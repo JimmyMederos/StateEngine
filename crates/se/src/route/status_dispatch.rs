@@ -239,7 +239,9 @@ pub(super) fn dispatch(
     // build stays authoritative, so status is still honest when the daemon
     // is absent or stale; only the wall time changes, from the sum of the
     // two to the longer of them.
-    let ask_daemon = !stopped_lock_held && uses_host_observation(cx, files, &mut snapshot, caller);
+    let ask_daemon = !stopped_lock_held
+        && !cx.read_only()
+        && uses_host_observation(cx, files, &mut snapshot, caller);
     // The request owns everything it needs, so it runs on an unscoped thread
     // and this frame never waits for it unless the answer is used below. A
     // local error, a removed project or `--all` therefore returns at once

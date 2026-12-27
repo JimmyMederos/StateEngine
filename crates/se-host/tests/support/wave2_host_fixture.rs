@@ -110,6 +110,7 @@ pub fn host_epoch() -> Result<HostEpoch, Box<dyn std::error::Error>> {
 pub fn start(f: &Fixture) -> Result<HostStart, Box<dyn std::error::Error>> {
     Ok(HostStart {
         state_directory: f.options.state_directory.clone(),
+        migration: Default::default(),
         epoch: host_epoch()?,
         kind: se_host::HostKind::Standalone,
         writer: WriterOptions {
