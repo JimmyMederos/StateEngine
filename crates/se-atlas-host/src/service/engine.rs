@@ -12,7 +12,7 @@ use crate::service::{
     ignores::Ignores,
     records,
     root::{FeedReceipt, Msg, Shared},
-    settle::{Listing, NAMED, Phase, Watch},
+    settle::{Listing, Phase, Watch},
     watch::Watcher,
 };
 use batch::ReconcileFailure;
@@ -92,7 +92,7 @@ fn refuse_feeds(receiver: &Receiver<Msg>) {
             Msg::Feed(_, reply) => {
                 let _ = reply.send(Err(crate::service::root::stopped()));
             }
-            Msg::Wake | Msg::Head | Msg::Tracked => {}
+            Msg::Wake | Msg::Head | Msg::Tracked | Msg::ReaderUsed => {}
         }
     }
 }
@@ -120,12 +120,13 @@ struct Engine<'a> {
     watch_backoff: Option<(Instant, u32)>,
     reconcile_failure: Option<ReconcileFailure>,
     /// When a failed relink is next tried, and how many attempts failed.
-    relink_retry: Option<(Instant, u32)>,
+    pub(super) relink_retry: Option<(Instant, u32)>,
     jobs: u64,
     rebuild: bool,
     /// File counts written since readers last saw them, published with
     /// `indexed` so a batch never shows `indexed > discovered` midway.
-    counted: Counted,
+    pub(super) counted: Counted,
+    pub(super) counts_cache: Option<batch::StoreCounts>,
 }
 
 /// Whether a failed path must be re-indexed or evicted on retry.
@@ -137,11 +138,11 @@ pub(super) enum FailedOp {
 
 /// A listing and per-path discovery changes awaiting [`Engine::refresh`].
 #[derive(Default)]
-struct Counted {
+pub(super) struct Counted {
     /// The latest listing of the whole tree.
-    listing: Option<Listing>,
+    pub(super) listing: Option<Listing>,
     /// Files single-path writes found (+) or lost (-) since that listing.
-    delta: i64,
+    pub(super) delta: i64,
 }
 
 impl<'a> Engine<'a> {
@@ -186,6 +187,7 @@ impl<'a> Engine<'a> {
             jobs: 0,
             rebuild: rebuild.is_some(),
             counted: Counted::default(),
+            counts_cache: None,
         };
         engine.publish_epoch().map_err(|e| e.to_string())?;
         Ok(engine)
@@ -373,6 +375,7 @@ impl<'a> Engine<'a> {
                 .checked_sub(RETRY_FAILED)
                 .unwrap_or(self.last_retry);
         }
+        self.counts_cache = None;
         self.record_discovery(listing);
         self.last_write = Instant::now();
         self.compact_pending = true;
@@ -400,6 +403,11 @@ impl<'a> Engine<'a> {
     fn index(&mut self, path: &str) -> Option<i64> {
         self.last_write = Instant::now();
         self.compact_pending = true;
+        let before = self
+            .counts_cache
+            .as_ref()
+            .filter(|cached| cached.total_changes == self.store.connection().total_changes())
+            .and_then(|_| batch::file_contrib(self.store.connection(), path).ok());
         let outcome = (0..2).find_map(|_| self.write(path).ok());
         let took = self.last_write.elapsed();
         if took >= pace::SLOW
@@ -412,16 +420,26 @@ impl<'a> Engine<'a> {
             return match outcome {
                 PathOutcome::Indexed(report) => {
                     self.discovered_by(i64::from(report.created));
+                    batch::update_cached_file(
+                        &mut self.counts_cache,
+                        self.store.connection(),
+                        before,
+                        path,
+                    );
                     report.generation
                 }
                 PathOutcome::Denied { removed }
                 | PathOutcome::Refused { removed }
                 | PathOutcome::Absent { removed } => {
+                    if removed {
+                        self.counts_cache = None;
+                    }
                     self.discovered_by(-i64::from(removed));
                     None
                 }
             };
         }
+        self.counts_cache = None;
         if self.source.check().is_err() {
             let msg = "the project folder was moved, replaced or removed".into();
             set_phase(self.shared, Phase::Failed(msg));
@@ -446,6 +464,7 @@ impl<'a> Engine<'a> {
     fn forget(&mut self, path: &str) {
         self.last_write = Instant::now();
         self.compact_pending = true;
+        self.counts_cache = None;
         self.resolver.remove(path);
         match self.store.remove_file(path) {
             Err(_) => {
@@ -474,6 +493,7 @@ impl<'a> Engine<'a> {
                 Ok(Msg::Wake) => self.flush(),
                 Ok(Msg::Head) => self.record_head(),
                 Ok(Msg::Tracked) => self.notice_tracked(),
+                Ok(Msg::ReaderUsed) => {}
                 Ok(Msg::Feed(feed, reply)) => {
                     let _ = reply.send(self.feed(&feed));
                 }
@@ -500,6 +520,7 @@ impl<'a> Engine<'a> {
                 Ok(Msg::Wake) => {}
                 Ok(Msg::Head) => self.record_head(),
                 Ok(Msg::Tracked) => self.notice_tracked(),
+                Ok(Msg::ReaderUsed) => {}
                 Ok(Msg::Feed(feed, reply)) => {
                     let _ = reply.send(self.feed(&feed));
                 }
@@ -532,8 +553,15 @@ impl<'a> Engine<'a> {
             self.flush();
         } else if self.history.is_due() {
             self.read_history();
+            self.sync_counts_changes();
         } else {
             self.compact();
+            if self
+                .shared
+                .evict_idle(crate::service::root::IDLE_EVICT_AFTER)
+            {
+                let _ = self.store.shrink_memory();
+            }
         }
     }
 
@@ -545,8 +573,11 @@ impl<'a> Engine<'a> {
         let idle = self.last_write.elapsed();
         if self.store.compaction_due(&policy, idle).unwrap_or(false) {
             let _ = self.store.compact_deltas(&policy, false);
+            self.sync_counts_changes();
+            let _ = self.store.shrink_memory();
             self.compact_pending = false;
         } else if idle >= policy.idle_after {
+            let _ = self.store.shrink_memory();
             self.compact_pending = false;
         }
     }
@@ -565,57 +596,9 @@ impl<'a> Engine<'a> {
         self.counted.delta += delta;
     }
 
-    /// Settle the links a batch left across files, then publish file counts
-    /// and the generation. A failed relink stays noted in the store and is
-    /// tried again on a backoff ([`Self::relink_due`]), never by a reconcile:
-    /// the walk would not clear it, so the writer would spin.
-    fn refresh(&mut self) {
-        let unlinked = match self.store.relink(&self.resolver) {
-            Ok(()) => {
-                self.relink_retry = None;
-                None
-            }
-            Err(error) => {
-                self.seed_relink_retry();
-                Some(error.to_string())
-            }
-        };
-        let snapshot = batch::read_store_counts(self.store.connection());
-        let counted = std::mem::take(&mut self.counted);
-        let mut count_error = None;
-        if let Ok(mut progress) = self.shared.progress() {
-            // Discovery and the index count change under one lock, so a
-            // reader sees both before or both after this batch.
-            if let Some(found) = counted.listing {
-                progress.listed(found);
-            }
-            progress.counts.discovered = progress
-                .counts
-                .discovered
-                .saturating_add_signed(counted.delta);
-            progress.batch_running = false;
-            progress.counts.failed = self.failed.len() as u64 + self.unnamed_failed;
-            progress.named.failed = self.failed.keys().take(NAMED).cloned().collect();
-            match snapshot {
-                Ok(counts) => {
-                    counts.apply(&mut progress);
-                    progress.unlinked = unlinked;
-                }
-                Err(error) => {
-                    progress.unlinked = unlinked.or_else(|| Some(error.to_string()));
-                    count_error = Some(error);
-                }
-            }
-        }
-        if let Some(error) = count_error {
-            let revision = self.shared.dirty().map_or(0, |dirty| dirty.revision());
-            self.pause_reconcile(revision, error);
-        }
-    }
-
     /// Double the wait after each failed relink, from [`RETRY_FAILED`] up
     /// to [`RELINK_RETRY_MAX`].
-    fn seed_relink_retry(&mut self) {
+    pub(super) fn seed_relink_retry(&mut self) {
         let n = self.relink_retry.map_or(0, |(_, n)| n).saturating_add(1);
         let delay = RETRY_FAILED
             .saturating_mul(1 << n.saturating_sub(1).min(6))
@@ -632,7 +615,15 @@ impl<'a> Engine<'a> {
         if let Phase::Failed(reason) = &self.shared.progress()?.phase {
             return Err(crate::service::error::unavailable(reason));
         }
-        records::apply(self.store.connection(), self.shared, feed)
+        let receipt = records::apply(self.store.connection(), self.shared, feed);
+        self.sync_counts_changes();
+        receipt
+    }
+
+    pub(super) fn sync_counts_changes(&mut self) {
+        if let Some(cache) = self.counts_cache.as_mut() {
+            cache.sync(self.store.connection());
+        }
     }
 }
 
@@ -649,9 +640,9 @@ mod tests {
     use se_types::{ProjectId, code::RootId};
     use std::path::PathBuf;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -659,7 +650,9 @@ mod tests {
         }
     }
 
-    fn fresh_root(label: &str) -> Result<(Arc<Shared>, Scratch), Box<dyn std::error::Error>> {
+    pub(super) fn fresh_root(
+        label: &str,
+    ) -> Result<(Arc<Shared>, Scratch), Box<dyn std::error::Error>> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
             "se-atlas-service-{label}-{}-{}",
@@ -682,7 +675,7 @@ mod tests {
         Ok((shared, scratch))
     }
 
-    fn file_count(store: &Store, path: &str) -> rusqlite::Result<i64> {
+    pub(super) fn file_count(store: &Store, path: &str) -> rusqlite::Result<i64> {
         store.connection().query_row(
             "SELECT count(*) FROM files WHERE path = ?1",
             [path],

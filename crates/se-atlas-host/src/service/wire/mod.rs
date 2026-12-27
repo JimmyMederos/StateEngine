@@ -15,8 +15,9 @@ use se_types::{
     Cursor, Omission, OmissionReason, Page, Read, Result, SeError, Sequence, Source, StopReason,
     Window, WindowFields,
     code::{
-        Answer, AtlasCursor, CodePointer, ContentHash, FileId, IndexState, IndexSummary, Language,
-        Position, QueryBudget, RelativePath, SearchScope, SnapshotFreshness, Span,
+        Answer, AtlasCursor, CodePointer, ContentHash, CoverageReason, FileId, IndexState,
+        IndexSummary, Language, Position, QueryBudget, RelativePath, SearchScope,
+        SnapshotFreshness, Span,
     },
 };
 use std::num::{NonZeroU32, NonZeroU64};
@@ -32,6 +33,14 @@ pub(crate) fn answer<T>(index: &IndexSummary, data: Read<T>) -> Answer<Read<T>> 
 
 pub(crate) fn unknown<T>(index: &IndexSummary, what: &str) -> Answer<Read<T>> {
     answer(index, Read::Unknown { what: what.into() })
+}
+
+pub(crate) fn present<T: serde::Serialize>(
+    index: &IndexSummary,
+    value: T,
+    budget: QueryBudget,
+) -> Result<Answer<Read<T>>> {
+    checked(answer(index, Read::Present { value }), budget)
 }
 
 pub(crate) fn file_id(path: &str) -> FileId {
@@ -292,15 +301,6 @@ pub(crate) fn page_of<T>(
     Page::new(items, window, next.as_ref().map(wire).transpose()?)
 }
 
-/// Bytes of the answer for `facts`' page before any item is listed. The
-/// page's cursor is taken as given, so pass the widest one it may carry;
-/// each listed item then costs its own bytes plus one separator.
-pub(crate) fn envelope<T: serde::Serialize>(facts: PageFacts<'_>) -> Result<usize> {
-    let index = facts.index;
-    let value = page(Vec::<T>::new(), facts)?;
-    Ok(size(&answer(index, Read::Present { value })))
-}
-
 /// Refuse an answer past its byte budget instead of truncating it silently.
 pub(crate) fn checked<T: serde::Serialize>(value: T, budget: QueryBudget) -> Result<T> {
     let bytes = size(&value);
@@ -308,4 +308,129 @@ pub(crate) fn checked<T: serde::Serialize>(value: T, budget: QueryBudget) -> Res
         return Err(records::over_budget(bytes, budget.max_bytes));
     }
     Ok(value)
+}
+
+/// Shared cursor, item-limit, and byte-budget accumulator for wire pages.
+pub(crate) struct PageBuilder<T, K = ()> {
+    pub(crate) items: Vec<T>,
+    pub(crate) bytes: usize,
+    budget: QueryBudget,
+    pub(crate) last: Option<K>,
+    pub(crate) truncated: bool,
+}
+
+impl<T, K> PageBuilder<T, K> {
+    pub(crate) fn new(bytes: usize, budget: QueryBudget) -> Self {
+        Self {
+            items: Vec::new(),
+            bytes,
+            budget,
+            last: None,
+            truncated: false,
+        }
+    }
+
+    /// Start a page sized with `facts`' envelope before any item is listed.
+    /// Pass the widest cursor the page may carry; each listed item then costs
+    /// its own bytes plus one separator.
+    pub(crate) fn start(facts: PageFacts<'_>) -> Result<Self>
+    where
+        T: serde::Serialize,
+    {
+        let (index, budget) = (facts.index, facts.budget);
+        let value = page(Vec::<T>::new(), facts)?;
+        Ok(Self::new(
+            size(&answer(index, Read::Present { value })),
+            budget,
+        ))
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.items.len() >= usize::from(self.budget.max_results)
+    }
+
+    pub(crate) fn try_push(&mut self, item: T, key: K) -> Result<bool>
+    where
+        T: serde::Serialize,
+    {
+        let cost = size(&item) + 1;
+        self.try_push_cost(item, cost, key)
+    }
+
+    pub(crate) fn try_push_cost(&mut self, item: T, cost: usize, key: K) -> Result<bool> {
+        let next = self.bytes.saturating_add(cost);
+        let max_bytes = self.budget.max_bytes as usize;
+        if self.items.is_empty() && next > max_bytes {
+            return Err(records::over_budget(next, self.budget.max_bytes));
+        }
+        if self.is_full() || next > max_bytes {
+            self.truncated = true;
+            return Ok(false);
+        }
+        self.bytes = next;
+        self.items.push(item);
+        self.last = Some(key);
+        Ok(true)
+    }
+
+    pub(crate) fn finish(
+        self,
+        index: &IndexSummary,
+        facts: PageFacts<'_>,
+    ) -> Result<Answer<Read<Page<T>>>>
+    where
+        T: serde::Serialize,
+    {
+        present(index, page(self.items, facts)?, self.budget)
+    }
+}
+
+pub(crate) fn note_reasons(index: &mut IndexSummary, reasons: &[(bool, CoverageReason)]) -> bool {
+    let mut any = false;
+    for &(met, reason) in reasons {
+        if met {
+            index.note(reason);
+            any = true;
+        }
+    }
+    any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_builder_enforces_limits_and_cursor() -> Result<()> {
+        let dur = std::time::Duration::from_secs(1);
+        let mut pb = PageBuilder::new(
+            10,
+            QueryBudget {
+                max_results: 2,
+                max_bytes: 20,
+                work: dur,
+            },
+        );
+        assert!(
+            pb.try_push("aa", 1usize)?
+                && pb.try_push("bb", 2usize)?
+                && !pb.try_push("cc", 3usize)?
+        );
+        assert!(pb.truncated && pb.last == Some(2) && pb.items == vec!["aa", "bb"]);
+
+        let tight = QueryBudget {
+            max_results: 5,
+            max_bytes: 16,
+            work: dur,
+        };
+        let mut pb2 = PageBuilder::new(10, tight);
+        assert!(pb2.try_push("a", 10usize)? && !pb2.try_push("long_item", 20usize)?);
+        assert!(pb2.truncated && pb2.last == Some(10) && pb2.items.len() == 1);
+        assert!(
+            PageBuilder::<&str, usize>::new(10, tight)
+                .try_push("too_large_for_first", 1)
+                .is_err()
+        );
+        Ok(())
+    }
 }

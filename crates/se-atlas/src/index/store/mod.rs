@@ -106,6 +106,10 @@ impl Store {
         &mut self.conn
     }
 
+    pub fn shrink_memory(&self) -> Result<()> {
+        schema::shrink_memory(&self.conn)
+    }
+
     /// Record that the working tree was observed at commit `oid` (20 or 32
     /// raw bytes), so `changes` can answer "since this commit".
     pub fn record_commit(&mut self, oid: &[u8]) -> Result<i64> {

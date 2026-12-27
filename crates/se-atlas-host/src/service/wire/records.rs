@@ -3,7 +3,9 @@
 //! pages and counts are cut after that check, so an answer never reveals
 //! that a record the viewer may not see exists. An authority that cannot
 //! answer is an error, never an empty result.
-use super::{Examined, PageFacts, answer, checked, cursor, find::RANK_VERSION, page, size};
+use super::{
+    Examined, PageBuilder, PageFacts, answer, cursor, find::RANK_VERSION, page, present, size,
+};
 use crate::service::{
     error::{index_error, sqlite},
     read::RecordCheck,
@@ -151,18 +153,14 @@ pub(crate) fn find(
         Some(next) => key(next)?,
         None => (i64::MAX, i64::MAX),
     };
-    let limit = usize::from(query.budget.max_results);
-    let max_bytes = query.budget.max_bytes as usize;
     // Sized with the longest cursor, partial omission, and TimeLimit coverage
     // reason, so adding any of them still fits the byte budget.
     let widest = key_cursor((i64::MAX, i64::MAX))?;
     let mut sized_index = index.clone();
     sized_index.note(CoverageReason::TimeLimit);
     let empty = results(&sized_index, query, Vec::new(), Some(widest), true, 0)?;
-    let mut bytes = size(&answer(&sized_index, Read::Present { value: empty }));
-    let mut items = Vec::new();
-    let mut last = None;
-    let mut more = false;
+    let base = size(&answer(&sized_index, Read::Present { value: empty }));
+    let mut builder = PageBuilder::new(base, query.budget);
     let mut timed_out = false;
     shared.with_reader(|reader| {
         let snapshot = reader.snapshot().map_err(|e| index_error(&e))?;
@@ -188,18 +186,9 @@ pub(crate) fn find(
                 let Some(value) = authorize(records, &pointer, Some(&query.query))? else {
                     continue;
                 };
-                let hit = record_hit(value);
-                let cost = size(&hit) + 1;
-                if items.is_empty() && bytes + cost > max_bytes {
-                    return Err(over_budget(bytes + cost, query.budget.max_bytes));
-                }
-                if items.len() >= limit || bytes + cost > max_bytes {
-                    more = true;
+                if !builder.try_push(record_hit(value), at)? {
                     return Ok(());
                 }
-                bytes += cost;
-                items.push(hit);
-                last = Some(at);
             }
             if exhausted {
                 return Ok(());
@@ -210,12 +199,20 @@ pub(crate) fn find(
     if timed_out {
         summary.note(CoverageReason::TimeLimit);
     }
-    let next = last
-        .filter(|_| more || timed_out)
+    let next = builder
+        .last
+        .filter(|_| builder.truncated || timed_out)
         .map(key_cursor)
         .transpose()?;
-    let value = results(&summary, query, items, next, timed_out, bytes)?;
-    checked(answer(&summary, Read::Present { value }), query.budget)
+    let value = results(
+        &summary,
+        query,
+        builder.items,
+        next,
+        timed_out,
+        builder.bytes,
+    )?;
+    present(&summary, value, query.budget)
 }
 
 /// A record page cursor: the `(occurred_unix_ms, id)` of the last listed

@@ -3,9 +3,9 @@
 //! old name removed while the new file already sits there, so only custody
 //! decides whether the file is gone, private or present.
 use super::{
-    answer, checked, kind, language,
+    answer, kind, language,
     nav::{refused, unresolved},
-    pointer, records, size, span, unknown,
+    pointer, present, records, size, span, unknown,
 };
 use crate::service::{
     error::{index_error, sqlite},
@@ -74,17 +74,8 @@ pub(crate) fn outline(
     let linked = records::linked(shared, records, &[("file", file_key(path).to_vec())])?;
     value.records = linked.hits;
     // Symbols go first; linked records only once no symbol is left.
-    while size(&answer(
-        index,
-        Read::Present {
-            value: value.clone(),
-        },
-    )) > query.budget.max_bytes as usize
-        && (value.symbols.pop().is_some() || value.records.pop().is_some())
-    {
-        value.complete = false;
-    }
-    checked(answer(index, Read::Present { value }), query.budget)
+    fit_outline(index, &mut value, query.budget.max_bytes as usize);
+    present(index, value, query.budget)
 }
 
 fn indexed(conn: &Connection, outline: &se_atlas::query::outline::Outline) -> Result<Outline> {
@@ -269,4 +260,44 @@ fn live(shared: &Shared, path: &str, limit: usize) -> Result<Live> {
         records: Vec::new(),
         next: None,
     })))
+}
+
+/// Fit an outline inside `max_bytes` in O(N) time without cloning.
+/// Symbols are dropped from the tail first; linked records only once no symbol remains.
+pub(crate) fn fit_outline(index: &IndexSummary, value: &mut Outline, max_bytes: usize) {
+    if size(&answer(index, Read::Present { value: &*value })) <= max_bytes
+        || (value.symbols.is_empty() && value.records.is_empty())
+    {
+        return;
+    }
+    value.complete = false;
+    let (all_symbols, all_records) = (
+        std::mem::take(&mut value.symbols),
+        std::mem::take(&mut value.records),
+    );
+    let total_records = all_records.len();
+    let mut bytes = size(&answer(index, Read::Present { value: &*value }));
+    fit_prefix(all_records, &mut value.records, &mut bytes, max_bytes);
+    if value.records.len() == total_records {
+        fit_prefix(all_symbols, &mut value.symbols, &mut bytes, max_bytes);
+    }
+    while size(&answer(index, Read::Present { value: &*value })) > max_bytes
+        && (value.symbols.pop().is_some() || value.records.pop().is_some())
+    {}
+}
+
+fn fit_prefix<T: serde::Serialize>(
+    items: Vec<T>,
+    out: &mut Vec<T>,
+    bytes: &mut usize,
+    max_bytes: usize,
+) {
+    for item in items {
+        let cost = usize::from(!out.is_empty()) + size(&item);
+        if *bytes + cost > max_bytes {
+            break;
+        }
+        *bytes += cost;
+        out.push(item);
+    }
 }
