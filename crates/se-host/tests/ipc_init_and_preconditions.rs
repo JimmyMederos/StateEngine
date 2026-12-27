@@ -77,6 +77,33 @@ fn owner_presence_with_tty(
     }))?)
 }
 
+#[test]
+fn owner_console_and_mail_selectors_keep_their_strict_wire_shape() -> Check {
+    use se_core::ops::CliSelections;
+    use serde_json::{from_value, json, to_value};
+    let mut presence = to_value(owner_presence_with_tty(true)?)?;
+    presence["stdout_console"] = json!(false);
+    assert_eq!(
+        to_value(from_value::<OwnerPresence>(presence.clone())?)?,
+        presence
+    );
+    presence["console"] = json!(true);
+    assert!(from_value::<OwnerPresence>(presence).is_err());
+    let mut mail = json!({"mail_list": true, "mail_follow": true});
+    let selected = from_value::<CliSelections>(mail.clone())?;
+    selected.validate()?;
+    assert_eq!(to_value(selected)?["mail_follow"], true);
+    mail["mail_list"] = json!(false);
+    assert!(
+        from_value::<CliSelections>(mail.clone())?
+            .validate()
+            .is_err()
+    );
+    mail["mail"] = json!({});
+    assert!(from_value::<CliSelections>(mail).is_err());
+    Ok(())
+}
+
 fn owner_presence() -> Result<OwnerPresence, Box<dyn std::error::Error>> {
     owner_presence_with_tty(true)
 }

@@ -143,8 +143,7 @@ impl LaunchCoordinator {
             Err(error) => Some(error),
         };
         work.process = Some(process);
-        work.record = Some((*recovered.record).clone());
-        work.launch.exec_observed = true;
+        work.execution = owned::Execution::Observed((*recovered.record).clone());
         let (root, at) = (recovered.record.root.clone(), deadline.at());
         match self
             .on_pool(deadline, move || super::launch_util::view(&root, at))
@@ -187,7 +186,9 @@ impl LaunchCoordinator {
         )
         .await?;
         let serving = work.session.active() && !work.retirement.session_retired;
-        work.launch.recover_provider = failure.is_none() && serving && !stopping;
+        if failure.is_none() && serving && !stopping {
+            work.launch = owned::Launch::RecoverProvider;
+        }
         let job = self.retain_recovered(work)?;
         if failure.is_none() {
             self.spawn_monitor(&job, "recovered monitor")?;
@@ -288,7 +289,7 @@ impl LaunchCoordinator {
         {
             Ok((meta, phase, retired)) => {
                 let mut work = Work::recovered(meta, admission.clone());
-                work.session.phase = phase;
+                work.session = phase;
                 work.retirement.session_retired = retired;
                 work
             }

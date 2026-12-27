@@ -60,7 +60,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         let binding = bound(work.binding.as_ref().ok_or_else(|| {
-            let reason = if work.custody.releasing || work.custody.released {
+            let reason = if work.custody.releasing() || work.custody.released() {
                 "ownership released without an exit witness; live protocol source unavailable"
             } else if work.custody.witness().is_none() {
                 "the host restarted while the provider was still running; live protocol source unavailable without an exit witness"
@@ -72,29 +72,29 @@ impl LaunchCoordinator {
         .clone();
         // A released scope's survivors may hold its output open forever, so its
         // interrupted prompt is captured now or never.
-        let released = work.custody.releasing && binding.session.observe()?.active_input.is_some();
+        let interrupted =
+            work.custody.releasing() && binding.session.observe()?.active_input.is_some();
         let final_capture = work.retirement.process_retired
             || work.custody.reconciled()
             || work.retirement.session_retired
-            || released;
+            || interrupted;
         if final_capture {
             self.drain_final_acp(work, &binding, deadline).await?;
         } else {
-            let _ = binding.session.flush_autonomous()?;
+            binding.session.flush_autonomous()?;
         }
         let ended = match work.custody.witness() {
             Some(_) => "The native provider exited",
             None => "The owner released this session, whose native provider may still be running,",
         };
         let observation = binding.session.observe()?;
-        let conv = observation
-            .conversation
-            .ok_or_else(|| error("ACP capture", "conversation absent"))?;
+        let Some(conv) = observation.conversation else {
+            return Err(error("ACP capture", "conversation absent"));
+        };
         let conversation = se_types::ProviderSessionId::new(conv)?;
-        let source = work
-            .capture
-            .source
-            .ok_or_else(|| error("ACP capture", "original source absent"))?;
+        let Some(source) = work.capture.source else {
+            return Err(error("ACP capture", "original source absent"));
+        };
         let incarnation = binding.source()?;
         let admission = self.session_admission(work);
         let mut incomplete = false;
@@ -200,7 +200,7 @@ impl LaunchCoordinator {
     ) -> Result<()> {
         let call = || super::super::launch_util::call(self.store.generation, deadline);
         if work.custody.witness().is_none() {
-            if !work.custody.releasing {
+            if !work.custody.releasing() {
                 return Err(error(
                     "ACP final capture",
                     "original native exit witness is absent",

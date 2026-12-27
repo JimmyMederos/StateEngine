@@ -18,6 +18,7 @@ impl LaunchCoordinator {
         let cx = call(self.store.generation, deadline)?;
         let timing = work
             .launch
+            .startup()?
             .startup_timing
             .get_or_insert_with(|| Timing::new(&request.resume));
         let outcome = self
@@ -36,9 +37,7 @@ impl LaunchCoordinator {
             .clone()
             .ok_or_else(|| error("Codex window", "native scope is absent"))?;
         let (root, digest) = self
-            .store
-            .pool
-            .run_owned(deadline, move || {
+            .on_pool(deadline, move || {
                 native
                     .prepare_window_exec(&process, arguments)
                     .map_err(|e| error("console argument staging", e))
@@ -64,14 +63,12 @@ impl LaunchCoordinator {
             .process
             .clone()
             .ok_or_else(|| error("Codex window", "native scope is absent"))?;
-        self.store
-            .pool
-            .run_owned(deadline, move || {
-                native
-                    .authorize_window_exec(&process)
-                    .map_err(|e| error("console exec authorization", e))
-            })
-            .await?;
+        self.on_pool(deadline, move || {
+            native
+                .authorize_window_exec(&process)
+                .map_err(|e| error("console exec authorization", e))
+        })
+        .await?;
         Ok(outcome.witness)
     }
 }

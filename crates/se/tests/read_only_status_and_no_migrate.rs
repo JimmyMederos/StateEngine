@@ -563,15 +563,16 @@ fn read_only_status_as_the_chief_of_staff_leaves_the_home_untouched() -> Check {
 #[test]
 fn read_only_refuses_remote_owner_commands_before_a_host_starts() -> Check {
     let fx = Fixture::stopped("remote")?;
+    let grant = se_types::RemoteGrantId::from_parts(1_700_000_000_000, [9; 10])?.to_string();
     let commands: [&[&str]; 9] = [
         &["remote", "disable"],
         &["remote", "add", "--name", "peer", "example.invalid"],
-        &["remote", "disconnect", "peer"],
-        &["remote", "forget", "peer"],
-        &["remote", "revoke", "peer"],
-        &["remote", "approvals"],
-        &["remote", "approve", "one"],
-        &["remote", "deny", "one"],
+        &["remote", "disconnect", "--name", "peer"],
+        &["remote", "forget", "--name", "peer"],
+        &["remote", "revoke", "--grant", &grant, "--revision", "1"],
+        &["remote", "approvals", "--host", "peer"],
+        &["remote", "approve", "--host", "peer", "one"],
+        &["remote", "deny", "--host", "peer", "one"],
         &["remote", "permissions", "--name", "peer"],
     ];
     for command in commands {

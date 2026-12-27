@@ -114,7 +114,7 @@ impl LaunchCoordinator {
         observation_failed: &mut bool,
     ) -> Pass {
         let mut locked = job.lock().await;
-        let Some(state) = locked.active().filter(|w| !w.custody.released) else {
+        let Some(state) = locked.active().filter(|w| !w.custody.released()) else {
             return Pass::Done;
         };
         let mut deadline = match Deadline::idle() {
@@ -133,10 +133,12 @@ impl LaunchCoordinator {
         if let Some(pass) = self.cleanup_unstarted(job, state, &deadline).await {
             return pass;
         }
-        if state.launch.recover_provider && !self.recover_control(state, job, &deadline).await {
+        if matches!(state.launch, owned::Launch::RecoverProvider)
+            && !self.recover_control(state, job, &deadline).await
+        {
             return Pass::Done;
         }
-        if state.launch.recover_provider {
+        if matches!(state.launch, owned::Launch::RecoverProvider) {
             return Pass::RetrySoon;
         }
         let capability_retry_at = self.maintain_grapt_capability(state, &deadline).await;
@@ -147,7 +149,7 @@ impl LaunchCoordinator {
         // agent before another window starts; accepted work is joined.
         drop(locked);
         let mut locked = job.lock().await;
-        let Some(state) = locked.active().filter(|w| !w.custody.released) else {
+        let Some(state) = locked.active().filter(|w| !w.custody.released()) else {
             return Pass::Done;
         };
         let result = self.exit_observation(state, &deadline).await;

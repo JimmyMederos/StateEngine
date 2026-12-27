@@ -84,7 +84,7 @@ pub fn run(
     context.selections = selections;
     context.retry_invocation = Some(retry_invocation);
     warn_legacy_environment(&context, &operation, json, &mut stderr)?;
-    if context.selections.mail_follow {
+    if context.selections.mail.follow {
         return route::mail_follow::run(&context, operation, &mut stdout, &mut stderr);
     }
     if operation.is_client() {

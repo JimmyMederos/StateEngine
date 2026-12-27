@@ -22,36 +22,34 @@ impl LaunchCoordinator {
         let session = work.meta.session.clone();
         let reader = self.store.reader.clone();
         let generation = self.store.generation;
-        self.store
-            .pool
-            .run_owned(deadline, move || {
-                let phase = reader.read_phase().map_err(store_error)?;
-                crate::runtime::executor::with_phase(phase, |phase| {
-                    let owner = se_core::scope::require_present(
-                        phase.runtime_owner().map_err(store_error)?,
-                        "window setup owner",
-                        "Reconnect to the current runtime.",
-                    )?;
-                    if owner.generation != generation {
-                        return Err(error("window setup owner", "runtime generation changed"));
-                    }
-                    let credential = se_core::scope::require_present(
-                        phase.credential(hash).map_err(store_error)?,
+        self.on_pool(deadline, move || {
+            let phase = reader.read_phase().map_err(store_error)?;
+            crate::runtime::executor::with_phase(phase, |phase| {
+                let owner = se_core::scope::require_present(
+                    phase.runtime_owner().map_err(store_error)?,
+                    "window setup owner",
+                    "Reconnect to the current runtime.",
+                )?;
+                if owner.generation != generation {
+                    return Err(error("window setup owner", "runtime generation changed"));
+                }
+                let credential = se_core::scope::require_present(
+                    phase.credential(hash).map_err(store_error)?,
+                    "window setup credential",
+                    "Relaunch this agent from the owner terminal.",
+                )?;
+                if credential.session != session
+                    || credential.state != se_store::CredentialState::Prepared
+                {
+                    return Err(error(
                         "window setup credential",
-                        "Relaunch this agent from the owner terminal.",
-                    )?;
-                    if credential.session != session
-                        || credential.state != se_store::CredentialState::Prepared
-                    {
-                        return Err(error(
-                            "window setup credential",
-                            "the original prepared session is required",
-                        ));
-                    }
-                    Ok(credential.activation_deadline_us)
-                })
+                        "the original prepared session is required",
+                    ));
+                }
+                Ok(credential.activation_deadline_us)
             })
-            .await
+        })
+        .await
     }
 
     /// None means the original credential preparation expired, not readiness.
@@ -74,9 +72,7 @@ impl LaunchCoordinator {
             let check = Deadline::idle()?.stage(Duration::from_secs(2))?;
             let observed_until = check.at();
             let observed = self
-                .store
-                .pool
-                .run_owned(&check, move || {
+                .on_pool(&check, move || {
                     native
                         .observe_until(&process, observed_until)
                         .map_err(|e| error("window setup process", e))
@@ -105,10 +101,10 @@ impl LaunchCoordinator {
 
     /// Expiration disconnects StateEngine, not the person's native window.
     pub(super) async fn retain_expired_window(&self, work: &mut Work) -> Result<bool> {
-        let Some(at) = work.session.setup_deadline else {
+        let SessionPhase::AwaitingSetup(at) = work.session else {
             return Ok(false);
         };
-        if work.session.activated() || crate::runtime::start::now_unix_micros()? < at {
+        if crate::runtime::start::now_unix_micros()? < at {
             return Ok(false);
         }
         let Some(process) = work.process.clone() else {
@@ -117,9 +113,7 @@ impl LaunchCoordinator {
         let native = self.native.clone();
         let deadline = Deadline::idle()?.next_call()?;
         let observed = self
-            .store
-            .pool
-            .run_owned(&deadline, move || {
+            .on_pool(&deadline, move || {
                 native
                     .observe(&process)
                     .map_err(|e| error("expired window process", e))
@@ -130,13 +124,11 @@ impl LaunchCoordinator {
         }
         let bells = self.store.mail_waits.bells.clone();
         let session = work.meta.session.clone();
-        self.store
-            .pool
-            .run_owned(&deadline, move || bells.expire_setup(&session))
+        self.on_pool(&deadline, move || bells.expire_setup(&session))
             .await?;
         self.retire_session(work, ATTENDED_SETUP_EXPIRED, &deadline)
             .await?;
-        work.session.phase = SessionPhase::SetupExpired;
+        work.session = SessionPhase::SetupExpired;
         Ok(true)
     }
 

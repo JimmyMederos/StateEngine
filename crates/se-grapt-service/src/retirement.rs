@@ -168,7 +168,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         deadline: &Deadline,
     ) -> Result<()> {
         let owner = service
-            .retirement
+            .owner(Auxiliary::Retirement)
             .clone()
             .ok_or_else(|| error("Grapt retirement helper", "native reference absent"))?;
         loop {
@@ -245,7 +245,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             // The public operation permits an exact-byte retry after a lost
             // response. An earlier native helper must first be proved closed.
             service.journal.retirement = None;
-            service.retirement_output = None;
+            *service.output_mut(Auxiliary::Retirement) = None;
             service.persist(self.host, deadline).await?;
         }
         let (expected, credential) = self
@@ -303,7 +303,7 @@ impl<H: HostPort> Coordinator<'_, H> {
 }
 fn verify_retirement_report(service: &Service, original: &[u8]) -> Result<()> {
     let report = service
-        .retirement_output
+        .output(Auxiliary::Retirement)
         .as_ref()
         .ok_or_else(|| error("Grapt retirement response", "original diagnostic absent"))?
         .response()?;

@@ -47,7 +47,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         {
             return Ok(false);
         }
-        if let Some(owner) = service.process.clone() {
+        if let Some(owner) = service.process().cloned() {
             let observed = self
                 .run_native(deadline, move |native| {
                     native
@@ -91,7 +91,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 RecoveryOutcome::Exited(witness) if witness.scope_exit.exit_basis.is_some() => {}
                 RecoveryOutcome::Recovered { process, .. }
                 | RecoveryOutcome::PendingScope { process, .. } => {
-                    service.process = Some(Arc::new(process));
+                    *service.owner_mut(Auxiliary::Service) = Some(Arc::new(process));
                     return Err(error(
                         "Grapt lost service",
                         "the terminal service checkpoint has a live or unproved native scope; retain original custody",

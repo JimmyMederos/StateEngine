@@ -1,6 +1,6 @@
 //! Bounded retained jobs keyed by the admitted original request. A cancelled
 //! connection drops only its waiter; the job keeps process and commit custody.
-use super::owned::{JobState, Locked, StateLock, Work};
+use super::owned::{JobState, Locked, PendingLaunch, StateLock, Work};
 use super::*;
 use crate::client::lease::Deadline;
 use se_core::ops::{
@@ -50,11 +50,6 @@ pub(super) struct LaunchHandoff {
 pub(super) struct Jobs(pub Mutex<BTreeMap<String, Arc<Job>>>);
 type Reply = Option<std::result::Result<LaunchResult, ErrorBody>>;
 
-struct PendingLaunch {
-    plan: Arc<LaunchPlan>,
-    takeover: Option<se_core::ops::agent_launch::TakeoverReport>,
-}
-
 pub(super) struct Job {
     intent: [u8; 32],
     pub target: (se_types::ProjectId, se_types::AgentId),
@@ -66,7 +61,7 @@ pub(super) struct Job {
     pub codex_login: Mutex<Option<CodexBinding>>,
     pub recovered_exited: bool,
     /// Immutable metadata shared with Work; pending replies never wait on its lock.
-    pending: Mutex<Option<Box<PendingLaunch>>>,
+    pending: Mutex<Option<Arc<PendingLaunch>>>,
     pub state: Arc<AsyncMutex<JobState>>,
     pub ready: watch::Sender<Reply>,
     pub settled: AtomicBool,
@@ -87,7 +82,7 @@ impl Job {
         Self {
             intent,
             recovered_exited: work.custody.reconciled(),
-            fault: Mutex::new(work.launch.recover_provider.then(|| {
+            fault: Mutex::new(matches!(work.launch, owned::Launch::RecoverProvider).then(|| {
                 format!(
                     "Restoring {:?} provider control for agent {} ({}) in its original session {}",
                     work.meta.provider, work.meta.agent.name, work.meta.agent.id, work.meta.session
@@ -98,12 +93,10 @@ impl Job {
             lifecycle: work.meta.lifecycle.clone(),
             provider: work.meta.provider,
             codex_login: Mutex::new(codex_login),
-            pending: Mutex::new(work.launch.plan.as_ref().map(|plan| {
-                Box::new(PendingLaunch {
-                    plan: plan.clone(),
-                    takeover: work.launch.takeover.clone(),
-                })
-            })),
+            pending: Mutex::new(match &work.launch {
+                owned::Launch::Fresh(start) => Some(start.request.clone()),
+                owned::Launch::Recovered | owned::Launch::RecoverProvider => None,
+            }),
             wake: work.wake.clone(),
             state: Arc::new(AsyncMutex::new(JobState::Active(Box::new(work)))),
             ready: watch::channel(None).0,
@@ -269,8 +262,15 @@ impl LaunchCoordinator {
                 "resolve retained active/cleanup jobs before launching more agents",
             ));
         }
-        let mut work = Work::new(Arc::new(plan), admission);
-        work.launch.takeover = takeover;
+        let work = Work::new(
+            PendingLaunch {
+                plan: Arc::new(plan),
+                takeover,
+            },
+            admission,
+        );
+        #[cfg(feature = "remote")]
+        let mut work = work;
         #[cfg(feature = "remote")]
         {
             work.remote_permit = permit;
@@ -326,7 +326,10 @@ impl LaunchCoordinator {
                 // Drop any still-held pre-C1 launch guard unconditionally on
                 // every failure or panic path before cleanup/caching.
                 drop(launch_guard);
-                let mut timing = state.launch.startup_timing.take();
+                let mut timing = match &mut state.launch {
+                    owned::Launch::Fresh(start) => start.startup_timing.take(),
+                    owned::Launch::Recovered | owned::Launch::RecoverProvider => None,
+                };
                 match started {
                     Ok(output) => {
                         owned.ready.send_replace(Some(Ok(output)));
@@ -548,15 +551,11 @@ mod tests {
             assert!(job.state.try_lock().is_err());
             let original = SeError::invalid("fixture launch", "refused before reservation");
             let reason = original.body.message();
-            let weak = Arc::downgrade(
-                startup
-                    .active()
-                    .ok_or("closed startup")?
-                    .launch
-                    .plan
-                    .as_ref()
-                    .ok_or("missing plan")?,
-            );
+            let owned::Launch::Fresh(start) = &startup.active().ok_or("closed startup")?.launch
+            else {
+                return Err("missing plan".into());
+            };
+            let weak = Arc::downgrade(&start.request.plan);
             assert!(weak.upgrade().is_some());
             let locked = Locked {
                 job: &job,
@@ -633,10 +632,10 @@ mod tests {
                 reason: UncontainedReason::NoDelegation,
             },
         });
-        work.custody.released = true;
+        work.custody.release = owned::Release::Released;
         work.retirement.session_retired = true;
         work.retirement.process_retired = true;
-        work.session.phase = owned::SessionPhase::Inactive;
+        work.session = owned::SessionPhase::Inactive;
         work.meta.capture = true;
         work.meta.provider = se_store::Provider::Acp;
         work.capture

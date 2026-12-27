@@ -76,10 +76,27 @@ impl Auxiliary {
     const ALL: [Self; 3] = [Self::Bootstrap, Self::Service, Self::Retirement];
 }
 
-#[derive(Clone)]
-struct PendingSave {
-    journal: Journal,
-    expected: Option<[u8; 32]>,
+#[derive(Default)]
+struct AuxiliarySlot {
+    owner: Option<Arc<se_proc::OwnedProcess>>,
+    // A released helper's diagnostics remain available for its receipt.
+    output: Option<Arc<diagnostic::Output>>,
+}
+
+enum Publication {
+    Current(Option<[u8; 32]>),
+    Pending {
+        journal: Arc<Journal>,
+        expected: Option<[u8; 32]>,
+    },
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RestartPhase {
+    AwaitingReply,
+    Replied,
+    Adopted,
+    MailNotified,
 }
 
 pub struct PendingRestart {
@@ -91,9 +108,7 @@ pub struct PendingRestart {
 
 pub struct RestartControl {
     pending: PendingRestart,
-    pub(crate) reply_sent: bool,
-    pub(crate) mail_notified: bool,
-    pub(crate) adopted: bool,
+    phase: RestartPhase,
 }
 
 impl RestartControl {
@@ -106,11 +121,14 @@ impl RestartControl {
     }
 
     pub fn adopted(&self) -> bool {
-        self.adopted
+        matches!(
+            self.phase,
+            RestartPhase::Adopted | RestartPhase::MailNotified
+        )
     }
 
     pub fn reply_sent(&self) -> bool {
-        self.reply_sent
+        self.phase != RestartPhase::AwaitingReply
     }
 
     pub fn session_hash(&self) -> [u8; 32] {
@@ -126,15 +144,9 @@ pub struct Service {
     pub(crate) restart: Option<RestartControl>,
     pub(crate) journal: Journal,
     path: PathBuf,
-    digest: Option<[u8; 32]>,
-    pending_save: Option<PendingSave>,
+    publication: Publication,
     wake: Arc<Wake>,
-    bootstrap: Option<Arc<se_proc::OwnedProcess>>,
-    pub(crate) process: Option<Arc<se_proc::OwnedProcess>>,
-    retirement: Option<Arc<se_proc::OwnedProcess>>,
-    bootstrap_output: Option<Arc<diagnostic::Output>>,
-    service_output: Option<Arc<diagnostic::Output>>,
-    retirement_output: Option<Arc<diagnostic::Output>>,
+    auxiliaries: [AuxiliarySlot; Auxiliary::ALL.len()],
     pub(crate) control: Option<Arc<se_harness::grapt_process::Control>>,
     pub(crate) failure: Option<String>,
     capability_failure: Option<String>,
@@ -180,15 +192,9 @@ impl Service {
             restart: None,
             journal,
             path,
-            digest: None,
-            pending_save: None,
+            publication: Publication::Current(None),
             wake: Arc::new(Wake::default()),
-            bootstrap: None,
-            process: None,
-            retirement: None,
-            bootstrap_output: None,
-            service_output: None,
-            retirement_output: None,
+            auxiliaries: Default::default(),
             control: None,
             failure: None,
             capability_failure: None,
@@ -206,7 +212,7 @@ impl Service {
     }
 
     pub fn process(&self) -> Option<&Arc<se_proc::OwnedProcess>> {
-        self.process.as_ref()
+        self.owner(Auxiliary::Service).as_ref()
     }
 
     pub fn register_image(&mut self, digest: se_types::Sha256, resume_supported: bool) {
@@ -242,10 +248,8 @@ impl Service {
         pending: PendingRestart,
         deadline: &Deadline,
     ) -> Result<()> {
-        let same_restart = self
-            .restart
-            .as_ref()
-            .is_some_and(|old| old.restart_key() == pending.key);
+        let same_restart =
+            self.restart().map(RestartControl::restart_key) == Some(pending.key.as_str());
         if !same_restart {
             self.live.invalidate()?;
         }
@@ -276,9 +280,11 @@ impl Service {
     fn install_restart(&mut self, pending: PendingRestart, reply_sent: bool) {
         self.restart = Some(RestartControl {
             pending,
-            reply_sent,
-            mail_notified: false,
-            adopted: false,
+            phase: if reply_sent {
+                RestartPhase::Replied
+            } else {
+                RestartPhase::AwaitingReply
+            },
         });
         self.capability_check_at = None;
     }
@@ -291,23 +297,22 @@ impl Service {
         restart_key: &str,
         deadline: &Deadline,
     ) -> Result<()> {
-        let mut saved = Ok(());
-        if self
-            .restart
-            .as_ref()
-            .is_some_and(|restart| restart.restart_key() == restart_key)
-        {
-            if let Some(restart) = self.journal.restart.as_mut()
-                && !restart.reply_sent
-            {
-                restart.reply_sent = true;
-                saved = self.persist(host, deadline).await;
-            }
-            if let Some(restart) = self.restart.as_mut() {
-                restart.reply_sent = true;
-            }
-            self.capability_check_at = None;
+        if self.restart().map(RestartControl::restart_key) != Some(restart_key) {
+            return Ok(());
         }
+        let mut saved = Ok(());
+        if let Some(restart) = self.journal.restart.as_mut()
+            && !restart.reply_sent
+        {
+            restart.reply_sent = true;
+            saved = self.persist(host, deadline).await;
+        }
+        if let Some(restart) = self.restart.as_mut()
+            && !restart.reply_sent()
+        {
+            restart.phase = RestartPhase::Replied;
+        }
+        self.capability_check_at = None;
         saved
     }
 
@@ -318,9 +323,15 @@ impl Service {
         control: Arc<se_harness::grapt_process::Control>,
         binding: se_harness::grapt_process::NoticeBinding,
     ) -> Result<()> {
+        let Some(restart) = self.restart.as_mut().filter(|r| r.reply_sent()) else {
+            return Err(error(
+                "Grapt restart custody",
+                "the restart reply has not been delivered",
+            ));
+        };
         self.live.publish_restart(control, binding)?;
-        if let Some(restart) = self.restart.as_mut() {
-            restart.adopted = true;
+        if restart.phase == RestartPhase::Replied {
+            restart.phase = RestartPhase::Adopted;
         }
         Ok(())
     }
@@ -357,9 +368,7 @@ impl Service {
         self.active_restart_mut()?.settled = true;
         self.journal.notice = None;
         self.persist(host, deadline).await?;
-        if let Some(restart) = self.restart.as_mut() {
-            restart.mail_notified = true;
-        }
+        self.mark_restart_mail_notified();
         Ok(())
     }
 
@@ -367,24 +376,24 @@ impl Service {
     /// returning `true` only on the first transition.
     pub fn mark_restart_mail_notified(&mut self) -> bool {
         if let Some(restart) = self.restart.as_mut()
-            && !restart.mail_notified
+            && restart.phase == RestartPhase::Adopted
         {
-            restart.mail_notified = true;
+            restart.phase = RestartPhase::MailNotified;
             return true;
         }
         false
     }
 
     pub fn current(&self) -> Result<se_harness::grapt_process::QualifiedControl> {
+        let replacement = self
+            .restart()
+            .filter(|r| r.adopted())
+            .map(RestartControl::control);
         self.live.resolve(
             self.control
-                .clone()
-                .or_else(|| {
-                    self.restart
-                        .as_ref()
-                        .filter(|restart| restart.adopted)
-                        .map(|restart| restart.control().clone())
-                })
+                .as_ref()
+                .or(replacement)
+                .cloned()
                 .ok_or_else(|| error("Grapt current binding", "authenticated control is absent"))?,
             self.journal
                 .identity
@@ -396,11 +405,11 @@ impl Service {
     pub async fn persist<H: JournalIo>(&mut self, host: &H, deadline: &Deadline) -> Result<()> {
         // Reconcile the exact previous bytes before later cleanup changes the
         // journal. Publication may have succeeded while its readback failed.
-        self.persist_pending(host, deadline).await?;
-        self.pending_save = Some(PendingSave {
-            journal: self.journal.clone(),
-            expected: self.digest,
-        });
+        let expected = self.finish_publication(host, deadline).await?;
+        self.publication = Publication::Pending {
+            journal: Arc::new(self.journal.clone()),
+            expected,
+        };
         self.persist_pending(host, deadline).await
     }
 
@@ -409,21 +418,27 @@ impl Service {
         host: &H,
         deadline: &Deadline,
     ) -> Result<()> {
-        let Some(pending) = self.pending_save.clone() else {
-            return Ok(());
+        self.finish_publication(host, deadline).await.map(drop)
+    }
+
+    async fn finish_publication<H: JournalIo>(
+        &mut self,
+        host: &H,
+        deadline: &Deadline,
+    ) -> Result<Option<[u8; 32]>> {
+        let (journal, expected) = match &self.publication {
+            Publication::Current(digest) => return Ok(*digest),
+            Publication::Pending { journal, expected } => (journal.clone(), *expected),
         };
         let path = self.path.clone();
         let custody_deadline = deadline.clone();
-        self.digest = Some(
-            host.run_blocking(deadline, move || {
-                pending
-                    .journal
-                    .save::<H>(&path, pending.expected, &custody_deadline)
+        let digest = host
+            .run_blocking(deadline, move || {
+                journal.save::<H>(&path, expected, &custody_deadline)
             })
-            .await?,
-        );
-        self.pending_save = None;
-        Ok(())
+            .await?;
+        self.publication = Publication::Current(Some(digest));
+        Ok(Some(digest))
     }
 
     fn checkpoint(&mut self, auxiliary: Auxiliary, kind: se_proc::CheckpointKind) -> Result<()> {
@@ -433,35 +448,19 @@ impl Service {
     }
 
     fn owner(&self, auxiliary: Auxiliary) -> &Option<Arc<se_proc::OwnedProcess>> {
-        match auxiliary {
-            Auxiliary::Bootstrap => &self.bootstrap,
-            Auxiliary::Service => &self.process,
-            Auxiliary::Retirement => &self.retirement,
-        }
+        &self.auxiliaries[auxiliary as usize].owner
     }
 
     fn owner_mut(&mut self, auxiliary: Auxiliary) -> &mut Option<Arc<se_proc::OwnedProcess>> {
-        match auxiliary {
-            Auxiliary::Bootstrap => &mut self.bootstrap,
-            Auxiliary::Service => &mut self.process,
-            Auxiliary::Retirement => &mut self.retirement,
-        }
+        &mut self.auxiliaries[auxiliary as usize].owner
     }
 
     fn output(&self, auxiliary: Auxiliary) -> &Option<Arc<diagnostic::Output>> {
-        match auxiliary {
-            Auxiliary::Bootstrap => &self.bootstrap_output,
-            Auxiliary::Service => &self.service_output,
-            Auxiliary::Retirement => &self.retirement_output,
-        }
+        &self.auxiliaries[auxiliary as usize].output
     }
 
     fn output_mut(&mut self, auxiliary: Auxiliary) -> &mut Option<Arc<diagnostic::Output>> {
-        match auxiliary {
-            Auxiliary::Bootstrap => &mut self.bootstrap_output,
-            Auxiliary::Service => &mut self.service_output,
-            Auxiliary::Retirement => &mut self.retirement_output,
-        }
+        &mut self.auxiliaries[auxiliary as usize].output
     }
 }
 

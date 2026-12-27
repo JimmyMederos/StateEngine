@@ -104,7 +104,7 @@ impl NativeStdio {
         let mut state = self.lock();
         if state.released
             || state.abandoned
-            || (state.bound && state.binding_state() == StdioBinding::Draining)
+            || matches!(&state.attachment, Attachment::Rebinding(old) if old.draining())
         {
             return Err(transition("port cannot bind while released or draining"));
         }
@@ -114,12 +114,11 @@ impl NativeStdio {
             .checked_add(1)
             .ok_or_else(|| capacity("stream binding identifiers", u64::MAX))?;
         state.binding.disable();
-        state.old_binding = Some(state.binding.clone());
+        state.attachment = Attachment::Rebinding(state.binding.clone());
         state.binding = binding::Binding::new(config);
         state.identity = config.identity.clone();
         state.limits = config.limits;
         state.binding_serial = next;
-        state.bound = true;
         state.binding_notice = true;
         drop(state);
         self.nudge();
@@ -132,8 +131,7 @@ impl NativeStdio {
             .checked_add(1)
             .ok_or_else(|| capacity("stream binding identifiers", u64::MAX))?;
         state.binding.disable();
-        state.old_binding = Some(state.binding.clone());
-        state.bound = false;
+        state.attachment = Attachment::Fenced(state.binding.clone());
         state.binding_serial = next;
         state.identity.generation = generation;
         Ok(())
@@ -161,7 +159,7 @@ impl CompletionTarget for NativeStdio {
             if state.binding_state() != StdioBinding::Ready {
                 return;
             }
-            state.old_binding = None;
+            state.attachment = Attachment::Ready;
             let mut notices = std::mem::take(&mut state.notices)
                 .into_iter()
                 .map(|id| StdioNoticeKind::Operation(StdioOperationId(id)))

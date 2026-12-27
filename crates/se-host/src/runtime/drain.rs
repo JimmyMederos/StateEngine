@@ -3,10 +3,47 @@
 use super::*;
 use crate::client::lease::Deadline;
 use se_core::store_error::store_error;
-use se_store::{HostStore, WriterOwner};
+use se_store::{FlushReport, HostStore, SqliteHost, SqliteWriter, WriterOwner};
 use se_types::{Read, Result};
 
-pub(crate) type WriterDrain = <se_store::SqliteWriter as WriterOwner>::Drain;
+type Writer = Box<SqliteWriter>;
+pub(super) enum Lifecycle {
+    Prepared(Writer),
+    Activating(Writer),
+    Ready(Writer),
+    Fenced(Writer),
+    Joining(std::pin::Pin<Box<<SqliteWriter as WriterOwner>::Drain>>),
+    Joined {
+        host: Option<Box<SqliteHost>>,
+        flush: Box<FlushReport>,
+    },
+    Drained(Box<StorageDrainReport>),
+    Poisoned(Option<Box<FlushReport>>),
+}
+
+impl Lifecycle {
+    pub(super) fn advance(&mut self, next: impl FnOnce(Writer) -> Self) {
+        use Lifecycle::*;
+        *self = match std::mem::replace(self, Poisoned(None)) {
+            Prepared(writer) | Activating(writer) | Ready(writer) | Fenced(writer) => next(writer),
+            stage @ (Joining(_) | Joined { .. } | Drained(_) | Poisoned(_)) => stage,
+        };
+    }
+
+    pub(super) fn flush(&self) -> Option<&FlushReport> {
+        use Lifecycle::*;
+        match self {
+            Joined { flush, .. } => Some(flush),
+            Poisoned(flush) => flush.as_deref(),
+            Drained(report) => match &report.flush {
+                Read::Present { value } => Some(value),
+                Read::Unknown { .. } | Read::Unreadable { .. } | Read::Absent { .. } => None,
+            },
+            Prepared(_) | Activating(_) | Ready(_) | Fenced(_) | Joining(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StorageDrainReport {
     pub writer_joined: bool,
@@ -16,14 +53,27 @@ pub struct StorageDrainReport {
     pub pending: Vec<String>,
 }
 impl HostedRuntime {
+    pub fn phase(&self) -> crate::HostPhase {
+        use crate::HostPhase;
+        use Lifecycle::*;
+        match self.lifecycle {
+            Prepared(_) => HostPhase::Prepared,
+            Activating(_) => HostPhase::Activating,
+            Ready(_) => HostPhase::Ready,
+            Fenced(_) | Joining(_) | Joined { .. } => HostPhase::Draining,
+            Drained(_) => HostPhase::Drained,
+            Poisoned(_) => HostPhase::Poisoned,
+        }
+    }
+
     /// Call after fencing admission and joining accepted operation tasks. A
     /// timed-out join remains owned here and can be polled with a later bound.
     /// This method never claims agent/capture/debt closure or releases the lease.
     pub async fn drain_storage(&mut self, deadline: &Deadline) -> Result<StorageDrainReport> {
-        if let Some(report) = &self.storage_report {
-            return Ok(report.clone());
+        if let Lifecycle::Drained(report) = &self.lifecycle {
+            return Ok((**report).clone());
         }
-        if self.phase == crate::HostPhase::Poisoned {
+        if let Lifecycle::Poisoned(_) = self.lifecycle {
             return Err(se_core::scope::unreadable(
                 "host storage drain",
                 "a prior join/close failed; retain the exclusive lease and its original failure",
@@ -31,25 +81,20 @@ impl HostedRuntime {
         }
         self.begin_drain(deadline).await?;
         self.join_writer(deadline).await?;
-        if self
-            .flush
-            .as_ref()
-            .is_some_and(|flush| flush.pending_requests == 0 && flush.indeterminate.is_empty())
-        {
-            self.execution.pending_writes.clear()?;
-        }
-        let mut report = self.assemble_drain_report();
-        if let Some(flush) = &self.flush
-            && (flush.pending_requests != 0 || !flush.indeterminate.is_empty())
-        {
+        let Lifecycle::Joined { flush, .. } = &self.lifecycle else {
+            return Err(se_core::scope::unreadable(
+                "host storage drain",
+                "writer join has not returned its report",
+            ));
+        };
+        let mut report = Self::assemble_drain_report(flush);
+        if flush.pending_requests != 0 || !flush.indeterminate.is_empty() {
             report.pending.push(format!("Writer join reports {} pending requests and indeterminate original identities {:?}; resolve them before resource closure.", flush.pending_requests, flush.indeterminate));
             return Ok(report);
         }
+        self.execution.pending_writes.clear()?;
         self.checkpoint_and_clean_close(deadline, &mut report)
             .await?;
-        if self.phase == crate::HostPhase::Drained {
-            self.storage_report = Some(report.clone());
-        }
         Ok(report)
     }
     async fn begin_drain(&mut self, deadline: &Deadline) -> Result<()> {
@@ -57,7 +102,7 @@ impl HostedRuntime {
             .store(true, std::sync::atomic::Ordering::Release);
         self.capture_fenced
             .store(true, std::sync::atomic::Ordering::Release);
-        self.phase = crate::HostPhase::Draining;
+        self.lifecycle.advance(Lifecycle::Fenced);
         // Clean-close backup uses the SqliteHost's own two-slot reader budget,
         // rather than the runtime's configurable reader. Drain foreground work
         // before reaching that independent maintenance context.
@@ -73,36 +118,28 @@ impl HostedRuntime {
     }
     async fn join_writer(&mut self, deadline: &Deadline) -> Result<()> {
         let drain_budget = deadline.remaining()?;
-        if self.drain.is_none()
-            && let Some(writer) = self.writer.take()
-        {
-            self.drain = Some(Box::pin(writer.drain(drain_budget)));
-        }
-        if let Some(wait) = self.drain.as_mut() {
-            let result = super::pool::within(deadline, wait.as_mut()).await?;
-            self.drain = None;
-            match result {
-                Ok(drained) => {
-                    self.drained = Some(drained.host);
-                    self.flush = Some(drained.report);
-                }
+        self.lifecycle
+            .advance(|writer| Lifecycle::Joining(Box::pin(writer.drain(drain_budget))));
+        if let Lifecycle::Joining(wait) = &mut self.lifecycle {
+            self.lifecycle = match super::pool::within(deadline, wait.as_mut()).await? {
+                Ok(drained) => Lifecycle::Joined {
+                    host: Some(Box::new(drained.host)),
+                    flush: Box::new(drained.report),
+                },
                 Err(error) => {
-                    self.phase = crate::HostPhase::Poisoned;
+                    self.lifecycle = Lifecycle::Poisoned(None);
                     return Err(store_error(&error));
                 }
-            }
+            };
         }
         Ok(())
     }
-    fn assemble_drain_report(&self) -> StorageDrainReport {
+    fn assemble_drain_report(flush: &FlushReport) -> StorageDrainReport {
         let mut report = StorageDrainReport {
-            writer_joined: self.flush.is_some(),
-            flush: self.flush.clone().map_or_else(
-                || Read::Unknown {
-                    what: "writer join has not returned its report".into(),
-                },
-                |value| Read::Present { value },
-            ),
+            writer_joined: true,
+            flush: Read::Present {
+                value: flush.clone(),
+            },
             checkpoint: Read::Unknown {
                 what: "checkpoint has not run".into(),
             },
@@ -111,15 +148,13 @@ impl HostedRuntime {
             },
             pending: vec![],
         };
-        if let Some(flush) = &self.flush {
-            if let Some(error) = &flush.maintenance_error {
-                report.pending.push(format!(
-                    "Background store maintenance failed: {}. Next: {}",
-                    error.cause, error.remedy.text
-                ));
-            } else if flush.maintenance_failed {
-                report.pending.push("Background store maintenance failed, but its recorded cause is unavailable. Preserve the data home and restart the runtime process to recreate the maintenance task; for an embedded runtime, restart its owning application.".into());
-            }
+        if let Some(error) = &flush.maintenance_error {
+            report.pending.push(format!(
+                "Background store maintenance failed: {}. Next: {}",
+                error.cause, error.remedy.text
+            ));
+        } else if flush.maintenance_failed {
+            report.pending.push("Background store maintenance failed, but its recorded cause is unavailable. Preserve the data home and restart the runtime process to recreate the maintenance task; for an embedded runtime, restart its owning application.".into());
         }
         report
     }
@@ -130,7 +165,12 @@ impl HostedRuntime {
     ) -> Result<()> {
         let close_permit = self.execution.blocking.admit_owned(deadline).await?;
         let remaining = deadline.remaining()?;
-        if let Some(mut host) = self.drained.take() {
+        if let Lifecycle::Joined {
+            host: retained,
+            flush,
+        } = &mut self.lifecycle
+            && let Some(mut host) = retained.take()
+        {
             let lease = std::sync::Arc::clone(&self.lease);
             let (checkpoint, backup) = self
                 .execution
@@ -145,7 +185,7 @@ impl HostedRuntime {
                 })
                 .await
                 .map(|(checkpoint, backup, host)| {
-                    self.drained = host;
+                    *retained = host;
                     (checkpoint, backup)
                 })?;
             report.checkpoint = match checkpoint {
@@ -160,12 +200,9 @@ impl HostedRuntime {
                 }
             };
             report.backup = match backup {
-                Some(Ok(value)) => {
-                    self.phase = crate::HostPhase::Drained;
-                    Read::Present { value }
-                }
+                Some(Ok(value)) => Read::Present { value },
                 Some(Err(error)) => {
-                    self.phase = crate::HostPhase::Poisoned;
+                    self.lifecycle = Lifecycle::Poisoned(Some(flush.clone()));
                     report.pending.push(error.to_string());
                     Read::Unreadable {
                         source: "shutdown backup".into(),
@@ -180,6 +217,9 @@ impl HostedRuntime {
                     }
                 }
             };
+            if matches!(report.backup, Read::Present { .. }) {
+                self.lifecycle = Lifecycle::Drained(Box::new(report.clone()));
+            }
         }
         Ok(())
     }

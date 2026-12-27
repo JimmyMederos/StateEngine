@@ -72,9 +72,9 @@ impl CommonArgs {
             }
             "project.remove" => selections.control_all = flag(m, "all"),
             "message.list" => {
-                selections.mail_to = text(m, "to");
-                selections.mail_list = true;
-                selections.mail_follow = flag(m, "follow");
+                selections.mail.to = text(m, "to");
+                selections.mail.list = true;
+                selections.mail.follow = flag(m, "follow");
             }
             _ => {}
         }

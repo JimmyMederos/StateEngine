@@ -7,14 +7,8 @@
   "crates/se-atlas-host/src/service/watch.rs": {
    "dead_code": 3
   },
-  "crates/se-core/src/ops/cli_selections.rs": {
-   "struct_excessive_bools": 1
-  },
   "crates/se-core/src/ops/config_listing.rs": {
    "expect_used": 1
-  },
-  "crates/se-core/src/ops/doctor/plan.rs": {
-   "struct_excessive_bools": 1
   },
   "crates/se-harness/src/harness/codex_rpc/windows_sandbox.rs": {
    "dead_code": 7
@@ -22,17 +16,8 @@
   "crates/se-harness/src/harness/grapt/fixture.rs": {
    "unwrap_used": 1
   },
-  "crates/se-host/src/client/presence.rs": {
-   "struct_excessive_bools": 1
-  },
   "crates/se-host/src/process/window.rs": {
    "dead_code": 2
-  },
-  "crates/se-native-proc/src/owner_probe/mod.rs": {
-   "struct_excessive_bools": 1
-  },
-  "crates/se-native-proc/src/platform/windows/stdio/state.rs": {
-   "struct_excessive_bools": 1
   },
   "crates/se-remote-host/src/native_image/prepare.rs": {
    "expect_used": 1
