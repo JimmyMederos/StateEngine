@@ -6,7 +6,7 @@ use se_remote_host::native_image::test_support::{
     publish_windows, reuse_or_describe, starts_with_marker,
 };
 use se_remote_host::ssh::{FileStamp, PreparedImage, RemotePlatform};
-use se_remote_host::ssh_transport::SshOutcome;
+use se_remote_host::ssh_transport::{SshFailure, SshOutcome};
 use se_types::Sha256;
 
 type Check = Result<(), Box<dyn std::error::Error>>;
@@ -164,6 +164,27 @@ async fn discover_platform_minimizes_probes_and_fails_closed_on_spoofed_output()
     })
     .await?;
     assert_eq!((nu, n), (RemotePlatform::DarwinArm64, 3));
+
+    // Transport/auth/host-key failure (exit 255) short-circuits on probe 1.
+    let mut n = 0usize;
+    let refused = discover_platform_with("downbox", |_| {
+        n += 1;
+        async {
+            Ok(SshOutcome {
+                success: false,
+                exit_code: Some(255),
+                stdout: zeroize::Zeroizing::new(Vec::new()),
+                stderr_tail: "ssh: connect to host downbox port 22: Connection refused".into(),
+                ssh_failure: Some(SshFailure::ConnectionRefused),
+            })
+        }
+    })
+    .await;
+    assert!(refused.is_err());
+    assert_eq!(
+        n, 1,
+        "classified SSH transport failure must short-circuit on probe 1"
+    );
 
     // Adversarial/spoofed outputs fail closed.
     for spoof in [

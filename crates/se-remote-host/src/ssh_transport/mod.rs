@@ -25,7 +25,8 @@ mod sftp;
 mod transfer;
 #[cfg(all(test, windows))]
 mod windows_stdout_eof;
-pub(crate) use classify::{SshFailure, classified_unavailable, classify_ssh_failure};
+pub use classify::SshFailure;
+pub(crate) use classify::{classified_unavailable, classify_ssh_failure};
 pub use diagnostics::Diagnostics;
 use diagnostics::{StderrSummary, read_errors};
 pub use transfer::upload;
@@ -81,7 +82,7 @@ pub struct SshOutcome {
     pub exit_code: Option<i32>,
     pub stdout: zeroize::Zeroizing<Vec<u8>>,
     pub stderr_tail: String,
-    pub(crate) ssh_failure: Option<SshFailure>,
+    pub ssh_failure: Option<SshFailure>,
 }
 
 /// What the deadline refusal can still know once the readers are dropped:

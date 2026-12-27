@@ -4,7 +4,6 @@ use super::*;
 const MAX_PENDING_REVOKES: usize = 128;
 use se_types::IdempotencyKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const MAX_BYTES: usize = 65536;

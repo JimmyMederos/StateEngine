@@ -1,5 +1,6 @@
 //! Protected pre-listen binding; a restored SQLite copy cannot revive devices.
 use super::*;
+use se_core::scope;
 use se_types::{IdempotencyKey, Secret};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

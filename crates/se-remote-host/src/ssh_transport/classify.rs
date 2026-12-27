@@ -6,7 +6,7 @@ use se_types::{Detail, SeError, details};
 /// from OpenSSH exit status 255 and client-shaped lines so remote command stderr
 /// is never misattributed to the host being powered off.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SshFailure {
+pub enum SshFailure {
     Unreachable(Option<&'static str>),
     ConnectionRefused,
     HostnameUnresolved,
