@@ -257,9 +257,43 @@ fn an_unsafe_log_is_refused_and_never_retried() -> Check {
 fn a_store_with_an_unfinished_journal_is_not_copied() -> Check {
     let home = Home::new()?;
     fs::write(home.0.join(JOURNAL), b"unfinished")?;
-    let refused = PrivateCopy::take(&home.0)
-        .err()
-        .ok_or("the changing store was copied")?;
+    let copy = PrivateCopy::create(&home.0)?;
+    let filled = copy.fill(
+        &home.0,
+        &mut Allowance::new(LARGEST, Duration::from_secs(30)),
+    );
+    let copied = fs::read_dir(copy.directory())?.count();
+    copy.remove()?;
+    let refused = filled.err().ok_or("the changing store was copied")?;
     assert_eq!(refused.code, StoreErrorCode::Busy, "{refused:?}");
+    assert_eq!(copied, 0, "refused only after copying");
+    Ok(())
+}
+
+#[test]
+fn only_the_file_itself_can_vanish() -> Check {
+    let home = Home::new()?;
+    let (absent, present) = (home.0.join(LOG), home.0.join(DATABASE));
+    let about = |code, path: &Path| StateFileError {
+        code,
+        operation: "a failed check",
+        path: path.to_owned(),
+        source: None,
+    };
+    use StateFileErrorCode::{LocationUnsafe, SourceChanged, Unreadable, Unsupported};
+    for (code, path, expected) in [
+        (LocationUnsafe, &absent, true),
+        (Unreadable, &absent, true),
+        // A replaced home is never a moving store, whatever is missing in it.
+        (SourceChanged, &absent, false),
+        (Unsupported, &absent, false),
+        (LocationUnsafe, &home.0, false),
+        (Unreadable, &home.0, false),
+    ] {
+        let error = about(code, path);
+        assert_eq!(vanished(&error, &absent), expected, "{error}");
+    }
+    // Still there, so still unsafe.
+    assert!(!vanished(&about(LocationUnsafe, &present), &present));
     Ok(())
 }

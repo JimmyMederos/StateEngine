@@ -9,7 +9,7 @@ use se_store::{
     IdleHome, ReadPhase, SqliteFactory, SqliteReader, StoreFactory, StoreOptions, StoreResult,
     UntouchedStore,
 };
-use se_types::{Read, Result};
+use se_types::{Read, RenderCx, Result, SeError};
 use std::{path::Path, time::Duration};
 #[path = "setup/recovery.rs"]
 mod recovery;
@@ -17,8 +17,11 @@ mod recovery;
 mod space;
 pub(super) use recovery::{quarantine, require_no_prior_store_metadata};
 
-/// CLI presentation adds literal home-bound commands without changing the cause.
-pub fn with_recovery_remedy(mut error: se_types::SeError, home: &Path) -> se_types::SeError {
+/// CLI presentation adds literal home-bound commands without changing the cause
+/// or losing what the remedy already added to the error's own, such as a private
+/// copy to delete.
+pub fn with_recovery_remedy(mut error: SeError, home: &Path) -> SeError {
+    let added = added_remedy(&error);
     error = space::diagnose(error, home);
     if error.code() == se_types::Code::StoreCorrupt
         && let Ok(text) = recovery::corrupt_remedy(home)
@@ -28,7 +31,27 @@ pub fn with_recovery_remedy(mut error: se_types::SeError, home: &Path) -> se_typ
             command: None,
         });
     }
+    if let Some(added) = added
+        && let Ok(mut remedy) = error.body.remedy(&RenderCx::default())
+        && !remedy.text.contains(&added)
+    {
+        // On its own line: the text above may end in a command to run.
+        remedy.text = format!("{}\n{added}", remedy.text);
+        error.body = error.body.with_remedy(remedy);
+    }
     error
+}
+
+/// What an error's remedy says after the text its code always has.
+fn added_remedy(error: &SeError) -> Option<String> {
+    let cx = RenderCx::default();
+    let own = error.code().remedy(error.body.detail(), &cx).ok()?.text;
+    let shown = error.body.remedy(&cx).ok()?.text;
+    let added = shown
+        .strip_prefix(own.trim_end_matches('.'))?
+        .trim_start_matches('.')
+        .trim_start();
+    (!added.is_empty()).then(|| added.to_owned())
 }
 
 pub enum Setup<T = SqliteReader> {
@@ -349,4 +372,50 @@ pub fn required(cx: &crate::bootstrap::Bootstrap) -> se_types::SeError {
         reason: "not initialized for the selected state home".into(),
         next_step,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use se_store::{StoreDetail, StoreError, StoreErrorCode};
+
+    fn corrupt(detail: StoreDetail) -> SeError {
+        store_error(&StoreError {
+            code: StoreErrorCode::Corrupt,
+            cause: "the database image is malformed".into(),
+            detail,
+            remedy: se_types::Remedy {
+                text: "Preserve the database.".into(),
+                command: None,
+            },
+            retry: se_types::Retry::Never,
+        })
+    }
+
+    #[test]
+    fn a_corrupt_stores_recovery_steps_keep_the_copy_to_delete() -> Result<()> {
+        let shown = |error: SeError| -> Result<String> {
+            Ok(error.body.remedy(&RenderCx::default())?.text)
+        };
+        let home = std::env::temp_dir().join("se-no-such-home");
+        let left = StoreDetail::LeftBehind {
+            directory: "/tmp/copy".into(),
+            first: Box::new(StoreDetail::None),
+        };
+        // Named by the store's own error, and by a read that failed for another
+        // reason and then could not remove its copy.
+        let own = corrupt(left.clone());
+        let beside = super::super::inspection::leaving(corrupt(StoreDetail::None), corrupt(left));
+        for error in [own, beside] {
+            let text = shown(with_recovery_remedy(error, &home))?;
+            assert!(text.contains("BEGIN SE RESTORE COMMANDS"), "{text}");
+            assert!(text.contains("delete /tmp/copy"), "{text}");
+        }
+        // With nothing left behind the steps stand alone, as before.
+        let plain = shown(with_recovery_remedy(corrupt(StoreDetail::None), &home))?;
+        assert!(plain.contains("BEGIN SE RESTORE COMMANDS"), "{plain}");
+        assert!(!plain.contains("private copy"), "{plain}");
+        assert_eq!(added_remedy(&corrupt(StoreDetail::None)), None);
+        Ok(())
+    }
 }

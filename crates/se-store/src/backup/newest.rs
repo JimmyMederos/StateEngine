@@ -36,8 +36,14 @@ mod tests {
 
     impl Drop for Home {
         fn drop(&mut self) {
-            if let Err(error) = std::fs::remove_dir_all(&self.0) {
-                eprintln!("test home cleanup failed: {error}");
+            let removed = std::fs::remove_dir_all(&self.0);
+            if std::thread::panicking() {
+                eprintln!("test home cleanup while panicking: {removed:?}");
+            } else {
+                assert!(
+                    removed.is_ok(),
+                    "a handle to the home stays open: {removed:?}"
+                );
             }
         }
     }

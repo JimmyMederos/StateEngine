@@ -1,6 +1,6 @@
 //! A private, consistent copy of a store that another process may be changing.
 use super::*;
-use se_proc::{NativeFileIdentity, NativeStateFiles};
+use se_proc::{NativeFileIdentity, NativeStateFiles, StateFileError, StateFileErrorCode};
 use std::{
     fs::{self, File},
     io::{Read as _, Seek as _, Write as _},
@@ -173,10 +173,11 @@ impl PrivateCopy {
             // the writer keeps the file open.
             let journal = || untouched::sidecar_bytes(home, JOURNAL);
             let stamp = Stamp::settled(&database).map_err(|e| io(e, &path, StoreIoStage::Open))?;
-            let before = journal()?;
+            if journal()? != 0 {
+                return Err(moving(home));
+            }
             self.write(DATABASE, &mut database, allowance)?;
-            before == 0
-                && log_generation(&files, home)?.is_none()
+            log_generation(&files, home)?.is_none()
                 && self.matches(DATABASE, &mut database, allowance)?
                 && Stamp::of(&database).map_err(|e| io(e, &path, StoreIoStage::Open))? == stamp
                 && journal()? == 0
@@ -359,11 +360,7 @@ fn open_source(files: &NativeStateFiles, home: &Path, name: &str) -> StoreResult
 fn open_present(files: &NativeStateFiles, home: &Path, name: &str) -> StoreResult<Option<File>> {
     let path = home.join(name);
     files.readback(&path).map_err(|error| {
-        let gone = || {
-            fs::symlink_metadata(&path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        };
-        if error.is_unlinked() || gone() {
+        if vanished(&error, &path) {
             moving(home)
         } else {
             unreadable(error)
@@ -371,7 +368,23 @@ fn open_present(files: &NativeStateFiles, home: &Path, name: &str) -> StoreResul
     })
 }
 
-fn unreadable(error: se_proc::StateFileError) -> Box<StoreError> {
+/// Whether `path` itself was removed while it was being opened. Nothing said
+/// about the home around it, or about a replaced one, ever counts.
+fn vanished(error: &StateFileError, path: &Path) -> bool {
+    match error.code {
+        StateFileErrorCode::LocationUnsafe | StateFileErrorCode::Unreadable => {
+            error.path == path
+                && (error.is_unlinked()
+                    || fs::symlink_metadata(path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+        }
+        StateFileErrorCode::AlreadyExists
+        | StateFileErrorCode::SourceChanged
+        | StateFileErrorCode::Unsupported => false,
+    }
+}
+
+fn unreadable(error: StateFileError) -> Box<StoreError> {
     fail(StoreErrorCode::Unreadable, error.to_string())
 }
 
