@@ -12,12 +12,7 @@ impl AdmissionContext {
         peer: &PeerProof,
         secret: &se_types::Secret,
     ) -> Result<se_store::CredentialRecord> {
-        let mut phase = self
-            .reads
-            .read_phase()
-            .map_err(|error| store_error(&error))?;
-        let result = (|| {
-            self.check_generation(&phase)?;
+        self.with_read_phase(|phase| {
             let local = se_proc::native_ipc::observe_ipc_self().map_err(|error| {
                 se_core::scope::unreadable("native host identity", &error.to_string())
             })?;
@@ -75,8 +70,7 @@ impl AdmissionContext {
             })?;
             verify_renewal_trees(observation.agent_trees(), &decoded, &inventory, &credential)?;
             Ok(credential)
-        })();
-        crate::runtime::executor::close_read(result, phase.close())
+        })
     }
 }
 

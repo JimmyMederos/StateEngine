@@ -4,6 +4,7 @@
 //! started, directly or through agents, never receives them. Reads block:
 //! async callers run them on the blocking pool.
 mod lineage;
+use crate::runtime::close_read;
 
 use se_config::config_policy::{ConfigFile, ProjectEntry};
 use se_core::project_row::ProjectRow;
@@ -90,20 +91,9 @@ pub fn on_pin(
         return close_read(Ok(None), phase.close());
     };
     let owner = owner_scope(&project, owner, seat.generation);
-    let mut read = phase
-        .into_snapshot(se_core::admission::read_scope(&owner))
-        .map_err(|e| se_core::store_error::store_error(&e))?;
-    let source = resolve(configuration, &mut read, &project, origin);
-    close_read(source, se_store::Snapshot::close(read))
-}
-
-/// A read's result once its pin closed; a failed close adds to its own error.
-fn close_read<T>(result: Result<T>, closed: se_store::StoreResult<()>) -> Result<T> {
-    match (result, closed) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(error)) => Err(se_core::store_error::store_error(&error)),
-        (Err(original), Err(error)) => Err(original.with_cause(error)),
-    }
+    crate::runtime::with_snapshot(phase, se_core::admission::read_scope(&owner), |read| {
+        resolve(configuration, read, &project, origin)
+    })
 }
 
 /// The Owner reading one project.

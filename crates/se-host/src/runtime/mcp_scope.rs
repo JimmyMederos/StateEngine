@@ -2,8 +2,8 @@
 //! Chief of Staff's coordination home has no repository, so neither Atlas nor
 //! project instructions apply to it.
 use super::{AdmissionContext, admission::Pending, executor::close_read};
-use se_core::{project_row::ProjectRow, store_error::store_error};
-use se_store::{Actor, Admission, Scope, Snapshot};
+use se_core::project_row::ProjectRow;
+use se_store::{Actor, Admission, Scope};
 use se_types::{ProjectId, Result};
 
 impl AdmissionContext {
@@ -17,12 +17,10 @@ impl AdmissionContext {
             Scope::Project(project) => project,
             Scope::Registry => return close_read(Ok(None), phase.close()),
         };
-        let mut read = phase
-            .into_snapshot(se_core::admission::read_scope(&admission))
-            .map_err(|e| store_error(&e))?;
-        let bound = se_core::project_row::current(&mut read, project.clone(), "MCP bound project")
-            .map(|row| Some((project, row)));
-        close_read(bound, read.close())
+        super::with_snapshot(phase, se_core::admission::read_scope(&admission), |read| {
+            se_core::project_row::current(read, project.clone(), "MCP bound project")
+                .map(|row| Some((project, row)))
+        })
     }
 
     /// The bound agent's saved role, resolved on the bearer's own admission
@@ -32,11 +30,9 @@ impl AdmissionContext {
         let Actor::Agent(agent) = seat.actor.clone() else {
             return close_read(Ok(None), phase.close());
         };
-        let mut read = phase
-            .into_snapshot(se_core::admission::read_scope(&seat))
-            .map_err(|e| store_error(&e))?;
-        let role = se_core::ops::agent::read_agent_role(&mut read, agent);
-        close_read(role, read.close())
+        super::with_snapshot(phase, se_core::admission::read_scope(&seat), |read| {
+            se_core::ops::agent::read_agent_role(read, agent)
+        })
     }
 
     /// The Owner's private instructions for the bearer's repository project,
@@ -54,13 +50,8 @@ impl AdmissionContext {
     /// The bearer's admission and its pin. Discovery may run before
     /// activation, as in `check_session`.
     fn mcp_admission(&self, secret: &se_types::Secret) -> Result<(se_store::ReadPhase, Admission)> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let admitted = self.check_generation(&phase).and_then(|()| {
-            self.credential_in(&phase, secret, crate::MCP_BEARER_PURPOSE, Pending::Discover)
-        });
-        match admitted {
-            Ok(admission) => Ok((phase, admission)),
-            Err(error) => close_read(Err(error), phase.close()),
-        }
+        super::executor::check_phase(self.admission_phase()?, |phase| {
+            self.credential_in(phase, secret, crate::MCP_BEARER_PURPOSE, Pending::Discover)
+        })
     }
 }

@@ -443,8 +443,9 @@ async fn admit_source(
             .blocking
             .run_owned(deadline, move || {
                 let phase = super::executor::checked_pooled_phase(&reads, generation)?;
-                let result = validate_source(&phase, &expected, credential, hash);
-                super::executor::close_read(result, phase.close())
+                super::executor::with_phase(phase, |phase| {
+                    validate_source(phase, &expected, credential, hash)
+                })
             })
             .await?;
         Ok(Some(source))

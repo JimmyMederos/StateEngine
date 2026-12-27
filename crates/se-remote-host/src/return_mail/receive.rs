@@ -3,7 +3,7 @@ use super::*;
 use se_store::{EventBody, InputText, remote::ReturnAttribution};
 
 pub(super) async fn page(
-    host: &dyn ReturnMailHost,
+    host: &impl ReturnMailHost,
     source: &VerifiedSourceSession,
     contact: &MailContact,
     device: &MachineSession,

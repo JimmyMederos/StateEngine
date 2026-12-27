@@ -8,7 +8,7 @@ use crate::{
     runtime::{ExecutionContext, start::now_unix_micros},
 };
 use se_core::store_error::store_error;
-use se_store::{Actor, Admission, EventBody, RecordId, Revision, Scope, Snapshot};
+use se_store::{EventBody, RecordId, Revision, Snapshot};
 use se_types::{AgentId, HumanId, ProjectId, Read, Result, SeError, SessionId};
 use tokio::sync::watch;
 
@@ -183,28 +183,9 @@ async fn revoke_expired_lease_on_store(
         .pool
         .run_owned(deadline, move || {
             let phase = reads.read_phase().map_err(|e| store_error(&e))?;
-            let admission = Admission {
-                scope: Scope::Project(project),
-                actor: Actor::Human(owner_cloned),
-                session: None,
-                generation: generation.get(),
-            };
-            let mut snap = phase
-                .into_snapshot(se_core::admission::read_scope(&admission))
-                .map_err(|e| store_error(&e))?;
-            let res = match snap.session(target_session).map_err(|e| store_error(&e)) {
-                Ok(Read::Present { value })
-                    if matches!(
-                        value.current.body,
-                        EventBody::SessionPrepared { .. } | EventBody::SessionActivated { .. }
-                    ) =>
-                {
-                    Ok(Some(value.revision))
-                }
-                Ok(_) => Ok(None),
-                Err(e) => Err(e),
-            };
-            crate::runtime::executor::close_read(res, snap.close())
+            commit::with_owner_snapshot(phase, &project, &owner_cloned, generation.get(), |snap| {
+                active_revision(snap, target_session)
+            })
         })
         .await?;
     if let Some(session_rev) = rev_info {
@@ -449,6 +430,20 @@ pub(crate) async fn fenced_disconnect_locked_with_retry(
     }))
 }
 
+fn active_revision(
+    snap: &mut se_store::SqliteSnapshot,
+    session: SessionId,
+) -> Result<Option<Revision>> {
+    let Read::Present { value } = snap.session(session).map_err(|e| store_error(&e))? else {
+        return Ok(None);
+    };
+    Ok(matches!(
+        value.current.body,
+        EventBody::SessionPrepared { .. } | EventBody::SessionActivated { .. }
+    )
+    .then_some(value.revision))
+}
+
 async fn read_live_session_rev_on_execution(
     execution: &ExecutionContext,
     owner: &HumanId,
@@ -465,44 +460,12 @@ async fn read_live_session_rev_on_execution(
     execution
         .blocking
         .run_owned(deadline, move || {
-            let phase = reads.read_phase().map_err(|e| store_error(&e))?;
-            let current_owner = phase.runtime_owner().map_err(|e| store_error(&e))?;
-            if !matches!(
-                current_owner,
-                Read::Present { value } if value.generation == generation
-            ) {
-                return crate::runtime::executor::close_read(
-                    Err(se_core::scope::unreadable(
-                        "external disconnect generation",
-                        "host generation changed",
-                    )),
-                    phase.close(),
-                );
-            }
-            let admission = Admission {
-                scope: Scope::Project(project),
-                actor: Actor::Human(owner),
-                session: None,
-                generation: generation.get(),
-            };
-            let mut snap = phase
-                .into_snapshot(se_core::admission::read_scope(&admission))
-                .map_err(|e| store_error(&e))?;
-            let res = (|| {
-                let Read::Present { value: session_rec } =
-                    snap.session(target_session).map_err(|e| store_error(&e))?
-                else {
-                    return Ok(None);
-                };
-                if !matches!(
-                    session_rec.current.body,
-                    EventBody::SessionPrepared { .. } | EventBody::SessionActivated { .. }
-                ) {
-                    return Ok(None);
-                }
-                Ok(Some((session_rec.revision, credential_id, commit::rev(2))))
-            })();
-            crate::runtime::executor::close_read(res, snap.close())
+            let phase =
+                commit::external_phase(&reads, generation, "external disconnect generation")?;
+            commit::with_owner_snapshot(phase, &project, &owner, generation.get(), |snap| {
+                Ok(active_revision(snap, target_session)?
+                    .map(|rev| (rev, credential_id, commit::rev(2))))
+            })
         })
         .await
 }

@@ -3,7 +3,7 @@
 use super::*;
 use crate::runtime::{
     admission::{Pending, RELAUNCH},
-    executor::close_read,
+    executor::check_phase,
     start::owner_budget,
 };
 use se_store::RuntimeLease;
@@ -16,10 +16,8 @@ impl AdmissionContext {
         secret: &se_types::Secret,
         expected: &crate::SessionIdentity,
     ) -> Result<()> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let admitted = match (|| -> Result<Admission> {
-            self.check_generation(&phase)?;
-            let admitted = self.session(&phase, secret)?;
+        let (phase, admitted) = check_phase(self.admission_phase()?, |phase| {
+            let admitted = self.session(phase, secret)?;
             if admitted.scope != Scope::Project(expected.project.clone())
                 || admitted.actor != Actor::Agent(expected.agent.clone())
                 || admitted.session.as_ref() != Some(&expected.session)
@@ -34,14 +32,8 @@ impl AdmissionContext {
                 )));
             }
             Ok(admitted)
-        })() {
-            Ok(admitted) => admitted,
-            Err(error) => return close_read(Err(error), phase.close()),
-        };
-        let mut read = phase
-            .into_snapshot(se_core::admission::read_scope(&admitted))
-            .map_err(|error| store_error(&error))?;
-        let result = (|| {
+        })?;
+        crate::runtime::with_snapshot(phase, se_core::admission::read_scope(&admitted), |read| {
             let current = se_core::scope::require_present(
                 read.session(expected.session.clone())
                     .map_err(|error| store_error(&error))?,
@@ -61,8 +53,7 @@ impl AdmissionContext {
                 )));
             }
             Ok(())
-        })();
-        close_read(result, read.close())
+        })
     }
     /// The one admission of a managed session (`SE_SESSION`) a native IPC
     /// caller presents: connection handshakes, per-call overrides, event

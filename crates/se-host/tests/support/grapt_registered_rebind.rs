@@ -258,6 +258,7 @@ async fn register_fixture(
         hardening: se_proc::OptionalHardening::Off,
     };
     coordinator
+        .grapt()
         .start_grapt_auxiliary(
             &mut service,
             AuxiliaryLaunch {

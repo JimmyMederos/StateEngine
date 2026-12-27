@@ -44,7 +44,7 @@ impl Mailboxes {
     /// why the courier could not start; the agent's next call starts it again.
     pub async fn remember_helper(
         self: &Arc<Self>,
-        host: &Arc<dyn ReturnMailHost>,
+        host: &Arc<impl ReturnMailHost>,
         source: &VerifiedSourceSession,
         alias: &str,
         delegated: &RemoteDelegateBody,
@@ -92,7 +92,7 @@ impl Mailboxes {
 
     pub(super) async fn follow_helper(
         &self,
-        host: &dyn ReturnMailHost,
+        host: &impl ReturnMailHost,
         source: &VerifiedSourceSession,
         helper: &RemoteHelper,
     ) -> Result<Progress> {
@@ -129,7 +129,7 @@ impl Mailboxes {
 }
 
 async fn ask(
-    host: &dyn ReturnMailHost,
+    host: &impl ReturnMailHost,
     source: &VerifiedSourceSession,
     helper: &RemoteHelper,
 ) -> Result<Answer> {
@@ -167,7 +167,7 @@ async fn ask(
 
 /// One commit tells the sender and ends the wait. It is written as the host's
 /// own automated notice, as a local helper's ending is.
-async fn tell(host: &dyn ReturnMailHost, helper: &RemoteHelper, ending: &Ending) -> Result<()> {
+async fn tell(host: &impl ReturnMailHost, helper: &RemoteHelper, ending: &Ending) -> Result<()> {
     let (key, intent) = identity("remote-helper-complete", helper)?;
     let now = session::now()?;
     let message = se_types::MessageId::from_parts(

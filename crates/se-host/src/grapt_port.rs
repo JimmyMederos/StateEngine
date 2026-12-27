@@ -12,62 +12,50 @@ use crate::client::lease::Deadline;
 #[cfg(all(test, feature = "listener", any(target_os = "linux", windows)))]
 use se_grapt_service::{Auxiliary, AuxiliaryLaunch, custody::Journal};
 use se_grapt_service::{
-    Coordinator, GraptWork, HostPort, PendingRestart, PortFuture, Service, ServiceSlot,
+    Client, Coordinator, HostPort, JournalIo, PendingRestart, PortFuture, Service, ServiceSlot,
     lock_service,
 };
 pub(in crate::process) use se_grapt_service::{Prepared, RestartControl, Services, custody, mail};
 use se_types::Result;
 use std::path::{Path, PathBuf};
 
-impl HostPort for LaunchCoordinator {
-    fn services(&self) -> &Services {
-        &self.grapt_services
-    }
-    fn native(&self) -> &Arc<NativeProcessRuntime> {
-        &self.native
-    }
-    fn io(&self) -> &Arc<dyn ProviderIoPlatform> {
-        &self.io
-    }
-    fn grapt_harness(&self) -> &Arc<crate::harness::grapt_process::GraptHarness> {
-        &self.grapt
-    }
-    fn owner(&self) -> &se_proc::ProcessIdentity {
-        &self.owner
-    }
-    fn host_id(&self) -> se_proc::HostInstanceId {
-        self.host
-    }
-    fn home(&self) -> &Path {
-        &self.options.home
-    }
-    fn epoch(&self) -> &se_types::HostEpoch {
-        &self.options.epoch
-    }
-    fn generation(&self) -> se_types::Generation {
-        self.store.generation
-    }
-    fn configuration(&self) -> &se_config::config_policy::ConfigFile {
-        &self.options.configuration
-    }
-    fn configuration_file(&self) -> Option<&Path> {
-        self.configuration_file.as_deref()
-    }
-    fn http_port(&self) -> u16 {
-        self.options.http_port
-    }
-    fn maximum_sessions(&self) -> u32 {
-        self.options.maximum_sessions
-    }
-    fn runtime_handle(&self) -> tokio::runtime::Handle {
-        self.store.pool.handle()
-    }
+impl JournalIo for LaunchCoordinator {
     fn run_blocking<'a, T: Send + 'static>(
         &'a self,
         deadline: &'a Deadline,
         op: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> PortFuture<'a, T> {
-        Box::pin(async move { self.store.pool.run_owned(deadline, op).await })
+        Box::pin(self.store.pool.run_owned(deadline, op))
+    }
+    fn open_owned_file(
+        path: &Path,
+        subject: &str,
+        deadline: &Deadline,
+    ) -> Result<Option<se_proc::OwnedFile>> {
+        use crate::state_files::{Acquisition, AcquisitionRetry};
+        let mut retry = AcquisitionRetry::new(deadline.at());
+        deadline.remaining()?;
+        loop {
+            match retry
+                .acquire(|| se_proc::OwnedFile::open(path))
+                .map_err(|failure| failure.into_public(|native| error(subject, native)))?
+            {
+                Acquisition::Ready(file) => {
+                    deadline.remaining()?;
+                    return Ok(file);
+                }
+                Acquisition::Wait(delay) => {
+                    deadline.remaining()?;
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+}
+
+impl HostPort for LaunchCoordinator {
+    fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.store.pool.handle()
     }
     fn store_read<'a, T: Send + 'static>(
         &'a self,
@@ -77,7 +65,7 @@ impl HostPort for LaunchCoordinator {
         + Send
         + 'static,
     ) -> PortFuture<'a, T> {
-        Box::pin(async move { self.store.read(admission, deadline, op).await })
+        Box::pin(self.store.read(admission, deadline, op))
     }
     fn commit_step<'a, O: Send + 'static, T: Send + 'static>(
         &'a self,
@@ -98,9 +86,13 @@ impl HostPort for LaunchCoordinator {
         + Send
         + 'static,
     ) -> PortFuture<'a, O> {
-        Box::pin(async move {
-            super::mail::commit::step(&self.store, admission, deadline, plan, finish).await
-        })
+        Box::pin(super::mail::commit::step(
+            &self.store,
+            admission,
+            deadline,
+            plan,
+            finish,
+        ))
     }
     fn resolve_grapt_provider<'a>(&'a self, deadline: &'a Deadline) -> PortFuture<'a, PathBuf> {
         Box::pin(async move {
@@ -221,27 +213,16 @@ impl HostPort for LaunchCoordinator {
         service: &'a mut Service,
         deadline: &'a Deadline,
     ) -> PortFuture<'a, ()> {
-        Box::pin(async move { LaunchCoordinator::adopt_restart(self, service, deadline).await })
+        Box::pin(LaunchCoordinator::adopt_restart(self, service, deadline))
     }
     fn restore_restart_state<'a>(
         &'a self,
         service: &'a mut Service,
         deadline: &'a Deadline,
     ) -> PortFuture<'a, ()> {
-        Box::pin(
-            async move { LaunchCoordinator::restore_restart_state(self, service, deadline).await },
-        )
-    }
-    fn verify_captured_end<'a>(
-        &'a self,
-        admission: se_store::Admission,
-        source: se_store::RecordId,
-        end: u64,
-        deadline: &'a Deadline,
-    ) -> PortFuture<'a, ()> {
-        Box::pin(async move {
-            LaunchCoordinator::verify_captured_end(self, admission, source, end, deadline).await
-        })
+        Box::pin(LaunchCoordinator::restore_restart_state(
+            self, service, deadline,
+        ))
     }
     fn native_instance(
         &self,
@@ -255,130 +236,42 @@ impl HostPort for LaunchCoordinator {
     fn allocate_facts() -> Result<se_core::dispatch::CallFacts> {
         crate::runtime::start::allocate_facts()
     }
+}
 
-    fn open_owned_file(
-        path: &Path,
-        subject: &str,
-        deadline: &Deadline,
-    ) -> Result<Option<se_proc::OwnedFile>> {
-        use crate::state_files::{Acquisition, AcquisitionRetry};
-        let mut retry = AcquisitionRetry::new(deadline.at());
-        deadline.remaining()?;
-        loop {
-            match retry
-                .acquire(|| se_proc::OwnedFile::open(path))
-                .map_err(|failure| failure.into_public(|native| error(subject, native)))?
-            {
-                Acquisition::Ready(file) => {
-                    deadline.remaining()?;
-                    return Ok(file);
-                }
-                Acquisition::Wait(delay) => {
-                    deadline.remaining()?;
-                    std::thread::sleep(delay);
-                }
-            }
+impl owned::LifecycleMetadata {
+    pub(super) fn client(&self) -> Client<'_> {
+        Client {
+            project: &self.project.id,
+            agent: &self.agent.id,
+            session: &self.session,
         }
     }
 }
 
-impl GraptWork for owned::Work {
-    fn project_id(&self) -> &se_types::ProjectId {
-        &self.meta.project.id
-    }
-    fn agent_id(&self) -> &se_types::AgentId {
-        &self.meta.agent.id
-    }
-    fn owner(&self) -> &se_types::HumanId {
-        &self.meta.owner
-    }
-    fn session(&self) -> &se_types::SessionId {
-        &self.meta.session
-    }
-    fn lifecycle(&self) -> &se_types::LifecycleId {
-        &self.meta.lifecycle
-    }
-    fn provider(&self) -> se_store::Provider {
-        self.meta.provider
-    }
-    fn capture_enabled(&self) -> bool {
-        self.meta.capture
-    }
-    fn conversation(&self) -> &se_types::Read<se_types::ProviderSessionId> {
-        &self.meta.conversation
-    }
-    fn set_conversation(&mut self, conversation: se_types::Read<se_types::ProviderSessionId>) {
-        self.meta.conversation = conversation;
-    }
-    fn cleanup_admission(&self) -> &se_store::Admission {
-        &self.cleanup_admission
-    }
-    fn grapt(&self) -> Option<&Prepared> {
-        self.grapt.as_ref()
-    }
-    fn grapt_mut(&mut self) -> &mut Option<Prepared> {
-        &mut self.grapt
-    }
-    fn binding_mut(&mut self) -> &mut Option<crate::HarnessBinding> {
-        &mut self.binding
-    }
-    fn grapt_service_lost(&self) -> bool {
-        self.capture.service_lost
-    }
-    fn set_grapt_service_lost(&mut self, lost: bool) {
-        self.capture.service_lost = lost;
-    }
-    fn capture_source(&self) -> Option<se_store::RecordId> {
-        self.capture.source
-    }
-    fn set_capture_source(&mut self, source: Option<se_store::RecordId>) {
-        self.capture.source = source;
-    }
-    fn set_last_capture(&mut self, event: Option<se_types::EventId>) {
-        self.capture.last_event = event;
-    }
-    fn capture_failure(&self) -> Option<&se_types::ErrorBody> {
-        self.capture.failure()
-    }
-    fn set_capture_failure(&mut self, failure: Option<se_types::ErrorBody>) {
-        match failure {
-            Some(error) => self.capture.set_failure(error, false),
-            None => self.capture.clear_failure(),
+impl owned::Work {
+    pub(super) fn notice_work(&self) -> se_grapt_service::NoticeWork<'_> {
+        se_grapt_service::NoticeWork {
+            client: self.meta.client(),
+            prepared: self.grapt.as_ref(),
+            admission: &self.cleanup_admission,
+            in_flight: self.mail.flight.is_some(),
         }
     }
-    fn capture_flushed(&self) -> bool {
-        self.capture.flushed()
+
+    pub(super) fn grapt_capture(&mut self) -> se_grapt_service::Capture<'_> {
+        let retired = self.retirement.process_retired
+            || self.custody.reconciled()
+            || self.retirement.session_retired;
+        se_grapt_service::Capture {
+            client: self.meta.client(),
+            prepared: self.grapt.as_ref(),
+            recovery_owner: retired.then_some(&self.meta.owner),
+            source: self.capture.source,
+            last: &mut self.capture.last_event,
+            lost: &mut self.capture.service_lost,
+        }
     }
-    fn set_capture_flushed(&mut self, flushed: bool) {
-        self.capture.set_flushed(flushed);
-    }
-    fn set_model(&mut self, model: Option<String>) {
-        self.meta.model = model;
-    }
-    fn process_retired(&self) -> bool {
-        self.retirement.process_retired
-    }
-    fn native_already_reconciled(&self) -> bool {
-        self.custody.reconciled()
-    }
-    fn session_retired(&self) -> bool {
-        self.retirement.session_retired
-    }
-    fn credentials_revoked(&self) -> bool {
-        self.retirement.credentials_revoked
-    }
-    fn active(&self) -> bool {
-        self.session.active()
-    }
-    fn activated(&self) -> bool {
-        self.session.activated()
-    }
-    fn stop_key(&self) -> Option<&se_types::IdempotencyKey> {
-        self.custody.key.as_ref()
-    }
-    fn mail_in_flight(&self) -> bool {
-        self.mail.flight.is_some()
-    }
+
     fn nudge_grapt_completion(&self) {
         if let Some(binding) = self
             .binding
@@ -389,181 +282,139 @@ impl GraptWork for owned::Work {
             binding.completion.nudge();
         }
     }
-    fn report_mail_diagnostic(&self, failure: &se_types::SeError) {
-        crate::process::mail::diagnostic::report(self, failure);
-    }
 }
 
 impl LaunchCoordinator {
-    /// Direct down/uninstall must recover auxiliary custody even if no client
-    /// process remains in the ordinary session inventory.
+    pub(super) fn grapt(&self) -> Coordinator<'_, Self> {
+        Coordinator {
+            host: self,
+            services: &self.grapt_services,
+            native: &self.native,
+            io: &self.io,
+            grapt_harness: &self.grapt,
+            owner: &self.owner,
+            host_id: self.host,
+            home: &self.options.home,
+            epoch: &self.options.epoch,
+            generation: self.store.generation,
+            configuration: &self.options.configuration,
+            http_port: self.options.http_port,
+            maximum_sessions: self.options.maximum_sessions,
+        }
+    }
+
     pub fn grapt_recovery_required(home: &Path, deadline: &Deadline) -> Result<bool> {
-        se_grapt_service::grapt_recovery_required::<LaunchCoordinator>(home, deadline)
+        se_grapt_service::grapt_recovery_required::<Self>(home, deadline)
     }
-    pub(in crate::process) async fn grapt_input_intent(
-        &self,
-        identity: &crate::SessionIdentity,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        Coordinator(self)
-            .grapt_input_intent(identity, deadline)
-            .await
-    }
-    pub(in crate::process) async fn preflight_grapt(
-        &self,
-        plan: &se_core::ops::agent_launch::LaunchPlan,
-        deadline: &Deadline,
-    ) -> Result<crate::harness::grapt_process::ImagePair> {
-        Coordinator(self).preflight_grapt(plan, deadline).await
-    }
-    pub(in crate::process) async fn prepare_grapt(
+
+    /// Retain the prepared service before registration can fail, and journal
+    /// the input intent only once the harness owns the binding.
+    pub(super) async fn register_grapt(
         &self,
         work: &mut owned::Work,
+        session: &se_types::SessionId,
         request: &crate::HarnessRequest,
         images: &crate::harness::grapt_process::ImagePair,
         deadline: &Deadline,
-    ) -> Result<Prepared> {
-        Coordinator(self)
-            .prepare_grapt(work, request, images, deadline)
+    ) -> Result<()> {
+        let prepared = self
+            .grapt()
+            .prepare_grapt(
+                &work.cleanup_admission,
+                &mut work.meta.model,
+                request,
+                images,
+                deadline,
+            )
+            .await?;
+        work.grapt = Some(prepared.clone());
+        self.grapt.register(session, prepared, images)?;
+        self.grapt()
+            .grapt_input_intent(&request.identity, deadline)
             .await
     }
-    pub(in crate::process) async fn recover_grapt_services(
-        &self,
-        deadline: &Deadline,
-    ) -> Result<Vec<String>> {
-        Coordinator(self).recover_grapt_services(deadline).await
-    }
-    pub(in crate::process) async fn restore_grapt_work(
+
+    pub(super) async fn restore_grapt_work(
         &self,
         work: &mut owned::Work,
         deadline: &Deadline,
     ) -> Result<()> {
-        Coordinator(self).restore_grapt_work(work, deadline).await
+        let meta = &mut work.meta;
+        let recovery = se_grapt_service::Recovery {
+            client: Client {
+                project: &meta.project.id,
+                agent: &meta.agent.id,
+                session: &meta.session,
+            },
+            activated: work.session.activated(),
+            conversation: &mut meta.conversation,
+            prepared: &mut work.grapt,
+            binding: &mut work.binding,
+            source: &mut work.capture.source,
+            lost: &mut work.capture.service_lost,
+        };
+        self.grapt().restore_grapt_work(recovery, deadline).await
     }
-    pub(in crate::process) async fn capture_grapt(
-        &self,
-        work: &mut owned::Work,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        Coordinator(self).capture_grapt(work, deadline).await
-    }
-    pub(in crate::process) async fn deny_grapt_approvals(
-        &self,
-        work: &owned::Work,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        Coordinator(self).deny_grapt_approvals(work, deadline).await
-    }
-    pub(in crate::process) async fn settle_grapt(
-        &self,
-        work: &mut owned::Work,
-        witness: &se_proc::StopWitness,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        Coordinator(self)
-            .settle_grapt(work, witness, deadline)
-            .await
-    }
-    pub(in crate::process) async fn shutdown_grapt(
-        &self,
-        deadline: &Deadline,
-    ) -> Result<Vec<String>> {
-        Coordinator(self).shutdown_grapt(deadline).await
-    }
-    pub(in crate::process) async fn grapt_client_closed(
-        &self,
-        work: &mut owned::Work,
-        witness: &se_proc::StopWitness,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        Coordinator(self)
-            .grapt_client_closed(work, witness, deadline)
-            .await
-    }
-    #[cfg(all(test, feature = "listener", any(target_os = "linux", windows)))]
-    pub(in crate::process) async fn start_grapt_auxiliary(
-        &self,
-        service: &mut Service,
-        launch: AuxiliaryLaunch,
-        deadline: &Deadline,
-    ) -> Result<se_proc::ProcessRecord> {
-        Coordinator(self)
-            .start_grapt_auxiliary(service, launch, deadline)
-            .await
-    }
-    pub(in crate::process) async fn require_grapt_capability_settled(
-        &self,
-        work: &owned::Work,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        Coordinator(self)
-            .require_grapt_capability_settled(work, deadline)
-            .await
-    }
-    pub(in crate::process) async fn maintain_grapt_capability(
+
+    pub(super) async fn maintain_grapt_capability(
         &self,
         work: &owned::Work,
         deadline: &Deadline,
     ) -> Option<tokio::time::Instant> {
-        Coordinator(self)
-            .maintain_grapt_capability(work, deadline)
+        if work.grapt.is_none()
+            || !work.session.active()
+            || !work.session.activated()
+            || work.retirement.credentials_revoked
+            || work.retirement.session_retired
+            || work.custody.key.is_some()
+        {
+            return None;
+        }
+        self.grapt()
+            .maintain_grapt_capability(
+                work.meta.client(),
+                || work.nudge_grapt_completion(),
+                |failure| super::mail::diagnostic::report(work, failure),
+                deadline,
+            )
             .await
     }
-    pub(in crate::process) async fn reconcile_recovered_grapt_notice(
+
+    pub(super) async fn settle_grapt(
         &self,
-        work: &owned::Work,
+        work: &mut owned::Work,
+        witness: &se_proc::StopWitness,
         deadline: &Deadline,
     ) -> Result<()> {
-        Coordinator(self)
-            .reconcile_recovered_grapt_notice(work, deadline)
+        let settled = work.retirement.session_retired && work.capture.flushed();
+        self.grapt()
+            .settle_grapt(
+                work.meta.client(),
+                work.grapt.as_ref(),
+                &mut work.capture.service_lost,
+                settled,
+                witness,
+                deadline,
+            )
             .await
     }
-    pub(in crate::process) async fn offer_grapt_notice(
+
+    pub(super) async fn grapt_client_closed(
         &self,
         work: &owned::Work,
-        reservation: &se_core::ops::mail::Reservation,
-        deadline: &Deadline,
-    ) -> Result<String> {
-        Coordinator(self)
-            .offer_grapt_notice(work, reservation, deadline)
-            .await
-    }
-    pub(in crate::process) async fn reconcile_grapt_notice(
-        &self,
-        work: &owned::Work,
+        witness: &se_proc::StopWitness,
         deadline: &Deadline,
     ) -> Result<()> {
-        Coordinator(self)
-            .reconcile_grapt_notice(work, deadline)
-            .await
-    }
-    pub(in crate::process) async fn retire_grapt_notice(
-        &self,
-        work: &owned::Work,
-        notice: &se_types::NoticeId,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        Coordinator(self)
-            .retire_grapt_notice(work, notice, deadline)
-            .await
-    }
-    pub(in crate::process) async fn retire_settled_grapt_notice(
-        &self,
-        work: &owned::Work,
-        notice: &se_types::NoticeId,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        Coordinator(self)
-            .retire_settled_grapt_notice(work, notice, deadline)
-            .await
-    }
-    pub(in crate::process) async fn observe_grapt_output(
-        &self,
-        output: se_core::ops::AnyOutput,
-        deadline: &Deadline,
-    ) -> Result<se_core::ops::AnyOutput> {
-        Coordinator(self)
-            .observe_grapt_output(output, deadline)
+        let complete = work.capture.failure().is_none()
+            && (work.capture.flushed() || !work.meta.capture || !work.session.activated());
+        self.grapt()
+            .grapt_client_closed(
+                work.meta.client(),
+                &work.meta.lifecycle,
+                complete,
+                witness,
+                deadline,
+            )
             .await
     }
 }

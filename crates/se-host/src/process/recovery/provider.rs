@@ -213,7 +213,7 @@ impl LaunchCoordinator {
                     ));
                 }
                 let phase = reader.read_phase().map_err(store_error)?;
-                let result = (|| {
+                crate::runtime::executor::with_phase(phase, |phase| {
                     let credential = se_core::scope::require_present(
                         phase.credential(actual).map_err(store_error)?,
                         "provider recovery credential",
@@ -232,8 +232,7 @@ impl LaunchCoordinator {
                         ));
                     }
                     Ok(())
-                })();
-                crate::runtime::executor::close_read(result, phase.close())
+                })
             })
             .await
     }

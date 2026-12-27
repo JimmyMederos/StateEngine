@@ -9,13 +9,11 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 impl<H: HostPort> Coordinator<'_, H> {
     pub async fn require_grapt_capability_settled(
         &self,
-        work: &impl GraptWork,
+        client: Client<'_>,
         deadline: &Deadline,
     ) -> Result<()> {
         let slot = self
-            .0
-            .services()
-            .get(work.project_id(), work.agent_id(), deadline)
+            .slot(client, deadline)
             .await?
             .ok_or_else(|| repair_error("original service custody is absent"))?;
         let service = lock_service(&slot, deadline).await?;
@@ -43,31 +41,19 @@ impl<H: HostPort> Coordinator<'_, H> {
 
     pub async fn maintain_grapt_capability(
         &self,
-        work: &impl GraptWork,
+        client: Client<'_>,
+        nudge: impl FnOnce(),
+        report: impl FnOnce(&se_types::SeError),
         deadline: &Deadline,
     ) -> Option<tokio::time::Instant> {
-        if work.grapt().is_none()
-            || !work.active()
-            || !work.activated()
-            || work.credentials_revoked()
-            || work.session_retired()
-            || work.stop_key().is_some()
-        {
-            return None;
-        }
         let next = tokio::time::Instant::now() + CHECK_INTERVAL;
         let observed: Result<Option<tokio::time::Instant>> = async {
             let bound = deadline.stage(Duration::from_secs(2))?;
-            let Some(slot) = self
-                .0
-                .services()
-                .get(work.project_id(), work.agent_id(), &bound)
-                .await?
-            else {
+            let Some(slot) = self.slot(client, &bound).await? else {
                 return Ok(None);
             };
             let mut service = lock_service(&slot, &bound).await?;
-            if service.journal.session != *work.session() || service.journal.retired {
+            if service.journal.session != *client.session || service.journal.retired {
                 return Ok(None);
             }
             if let Some(scheduled) = service.capability_check_at
@@ -81,13 +67,13 @@ impl<H: HostPort> Coordinator<'_, H> {
                 .as_ref()
                 .is_some_and(|restart| !restart.adopted);
             let result = if service.restart.is_some() {
-                self.0.adopt_restart(&mut service, &bound).await
+                self.host.adopt_restart(&mut service, &bound).await
             } else {
                 self.repair_grapt_capability(&mut service, &bound).await
             };
             if result.is_ok() && restart_pending {
-                self.0
-                    .mark_job_mail_pending(work.project_id(), work.agent_id())?;
+                self.host
+                    .mark_job_mail_pending(client.project, client.agent)?;
             }
             if result.is_ok()
                 && service
@@ -97,7 +83,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                     .and_then(CapabilityRepair::owned_binding)
                     .is_some()
             {
-                work.nudge_grapt_completion();
+                nudge();
             }
             service.capability_failure = result.err().map(|failure| failure.to_string());
             let next = tokio::time::Instant::now() + CHECK_INTERVAL;
@@ -108,7 +94,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         match observed {
             Ok(next) => next,
             Err(failure) => {
-                work.report_mail_diagnostic(&failure);
+                report(&failure);
                 Some(next)
             }
         }
@@ -149,7 +135,7 @@ impl<H: HostPort> Coordinator<'_, H> {
     ) -> Result<(Vec<u8>, Control, NoticeBinding)> {
         let profile = service.journal.profile.to_local()?;
         let (registration, control) = self
-            .0
+            .host
             .run_blocking(deadline, move || {
                 let registration = retirement::registration(&profile)?.ok_or_else(|| {
                     repair_error("service registration is absent; capability state is unknown")
@@ -211,7 +197,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         deadline: &Deadline,
     ) -> Result<()> {
         service.journal.capability_repair = Some(repair.clone());
-        service.persist(self.0, deadline).await?;
+        service.persist(self.host, deadline).await?;
         let control = Arc::new(control);
         if repair.owned_binding().is_some() {
             service.live.publish(control.clone(), &repair)?;
@@ -238,14 +224,14 @@ impl<H: HostPort> Coordinator<'_, H> {
             session: service.journal.session.clone(),
         };
         let credential = self
-            .0
+            .host
             .saved_session_capability(profile, policy_hash, expected, deadline)
             .await?;
         let mut attempted = repair.clone();
         attempted.put_attempted = true;
         service.live.invalidate()?;
         service.journal.capability_repair = Some(attempted.clone());
-        if let Err(failure) = service.persist(self.0, deadline).await {
+        if let Err(failure) = service.persist(self.host, deadline).await {
             // No PUT was polled. Keep that fact in memory while pending_save
             // reconciles any publication whose readback failed. A new host
             // only sees the durable attempted marker and must remain cautious.

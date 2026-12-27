@@ -140,27 +140,27 @@ async fn read_unread(
             if let Err(error) = check_gen {
                 return crate::runtime::executor::close_read(Err(error), phase.close());
             }
-            let mut snapshot = phase
-                .into_snapshot(se_core::admission::read_scope(&admission))
-                .map_err(|e| store_error(&e))?;
-            let result = (|| {
-                let current = se_core::scope::require_present(
-                    snapshot.session(session).map_err(|e| store_error(&e))?,
-                    "session",
-                    "Relaunch the agent if this session ended.",
-                )?;
-                if !matches!(current.current.body, EventBody::SessionActivated { .. }) {
-                    return Err(SeError::new(se_types::Detail::CapabilityInvalid(
-                        se_types::details::CapabilityInvalid {
-                            subject: "presented".into(),
-                            reason: "launched session is no longer active".into(),
-                            next_step: "Relaunch the agent with `se launch AGENT`.".into(),
-                        },
-                    )));
-                }
-                crate::runtime::admission::http::read_inbox(&mut snapshot, &agent, after.as_ref())
-            })();
-            crate::runtime::executor::close_read(result, snapshot.close())
+            crate::runtime::with_snapshot(
+                phase,
+                se_core::admission::read_scope(&admission),
+                |snapshot| {
+                    let current = se_core::scope::require_present(
+                        snapshot.session(session).map_err(|e| store_error(&e))?,
+                        "session",
+                        "Relaunch the agent if this session ended.",
+                    )?;
+                    if !matches!(current.current.body, EventBody::SessionActivated { .. }) {
+                        return Err(SeError::new(se_types::Detail::CapabilityInvalid(
+                            se_types::details::CapabilityInvalid {
+                                subject: "presented".into(),
+                                reason: "launched session is no longer active".into(),
+                                next_step: "Relaunch the agent with `se launch AGENT`.".into(),
+                            },
+                        )));
+                    }
+                    crate::runtime::admission::http::read_inbox(snapshot, &agent, after.as_ref())
+                },
+            )
         })
         .await
 }

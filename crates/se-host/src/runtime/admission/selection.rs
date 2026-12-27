@@ -33,25 +33,22 @@ impl AdmissionContext {
         let Some(selections) = selections else {
             return Ok(phase);
         };
-        if let Some(project) = &selections.project {
-            match (&admission.actor, &admission.scope) {
-                (Actor::Agent(_), Scope::Project(bound)) if bound != project => {
-                    return super::super::executor::close_read(
-                        Err(SeError::invalid(
+        let (phase, seat) = crate::runtime::executor::check_phase(phase, |_| {
+            if let Some(project) = &selections.project {
+                match (&admission.actor, &admission.scope) {
+                    (Actor::Agent(_), Scope::Project(bound)) if bound != project => {
+                        return Err(SeError::invalid(
                             "CLI project selection",
                             "the authenticated session's exact project",
-                        )),
-                        phase.close(),
-                    );
+                        ));
+                    }
+                    (Actor::Human(_), _) => admission.scope = Scope::Project(project.clone()),
+                    (Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => (),
                 }
-                (Actor::Human(_), _) => admission.scope = Scope::Project(project.clone()),
-                (Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => (),
             }
-        }
-        let Some(seat) = &selections.act_as else {
-            return Ok(phase);
-        };
-        let checked = (|| {
+            let Some(seat) = &selections.act_as else {
+                return Ok(None);
+            };
             let op = format!("{} --as", meta.name);
             if !matches!(admission.actor, Actor::Human(_)) {
                 return Err(SeError::new(se_types::Detail::OwnerRequired(
@@ -61,22 +58,22 @@ impl AdmissionContext {
             OwnerPresence::require_owner_cli(presence, peer, &op)?;
             se_core::external_seat::check_operation(meta.name)?;
             match &admission.scope {
-                Scope::Project(project) => Ok(project.clone()),
+                Scope::Project(project) => Ok(Some((seat, project.clone()))),
                 Scope::Registry => Err(SeError::new(se_types::Detail::ProjectRequired(
                     se_types::details::ProjectRequired { choices: vec![] },
                 ))),
             }
-        })();
-        let project = match checked {
-            Ok(project) => project,
-            Err(error) => return super::super::executor::close_read(Err(error), phase.close()),
+        })?;
+        let Some((seat, project)) = seat else {
+            return Ok(phase);
         };
         let (phase, resolved) = phase
             .with_snapshot(se_core::admission::read_scope(admission), |snapshot| {
                 se_core::external_seat::resolve(snapshot, seat, true)
             })
             .map_err(|error| store_error(&error))?;
-        let narrowed = resolved.and_then(|(agent, _, _)| {
+        let (phase, narrowed) = crate::runtime::executor::check_phase(phase, |_| {
+            let (agent, _, _) = resolved?;
             let session = if se_core::external_seat::admits_without_session(meta.name) {
                 None
             } else {
@@ -86,14 +83,9 @@ impl AdmissionContext {
                     .map(|lease| lease.session_id)
             };
             se_core::external_seat::narrow(meta, admission, agent, session)
-        });
-        match narrowed {
-            Ok(narrowed) => {
-                *admission = narrowed;
-                Ok(phase)
-            }
-            Err(error) => super::super::executor::close_read(Err(error), phase.close()),
-        }
+        })?;
+        *admission = narrowed;
+        Ok(phase)
     }
 }
 

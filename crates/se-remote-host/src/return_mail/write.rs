@@ -4,7 +4,7 @@ use se_store::{AtomicBatch, EventBody, EventHeader, IntentDigest, NewEvent, Requ
 use sha2::{Digest, Sha256};
 
 pub(super) async fn commit(
-    host: &dyn ReturnMailHost,
+    host: &impl ReturnMailHost,
     admission: Admission,
     key: IdempotencyKey,
     operation: &'static str,
