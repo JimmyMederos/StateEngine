@@ -445,49 +445,56 @@ fn save_grapt(
     Ok(true)
 }
 
-/// Bug: a new conversation's first message quoted the last one, was saved as a
-/// turn with the quote, and gave it back after the owner forgot the original.
-#[cfg(feature = "listener")]
-#[test]
-fn a_forgotten_request_does_not_live_on_in_the_next_launch() -> Check {
-    use se_mcp::prompt::{
-        ManagedStartupHeader, StartupCount, StartupNote, StartupReadFault,
-        initial_input_with_header,
-    };
-    const SECRET: &str = "the zinc heron flies at noon";
-    let mut h = Harness::new()?;
-    let open = |h: &mut Harness, ends: &SessionId| {
-        let (session, source) = (capture::session()?, capture::record()?);
-        let mut prepared = capture::prepared(&h.f, &session, &h.f.a);
-        if let EventBody::SessionPrepared {
-            provider,
-            native_ref,
-            ..
-        } = &mut prepared
-        {
-            (*provider, *native_ref) = (Provider::Grapt, session.to_string());
-        }
-        let ended = EventBody::SessionEnded {
-            session: ends.clone(),
+/// End the session `ends` and open a new one for the same agent.
+fn open_next(
+    f: &Fixture,
+    direct: &mut SqliteDirect,
+    lease: &Lease,
+    ends: Option<&SessionId>,
+    backend: Provider,
+) -> Result<(SessionId, RecordId), Box<dyn std::error::Error>> {
+    let (session, source) = (capture::session()?, capture::record()?);
+    let mut prepared = capture::prepared(f, &session, &f.a);
+    if let EventBody::SessionPrepared {
+        provider,
+        native_ref,
+        ..
+    } = &mut prepared
+    {
+        (*provider, *native_ref) = (backend, session.to_string());
+    }
+    let mut bodies = Vec::new();
+    if let Some(ended) = ends {
+        bodies.push(EventBody::SessionEnded {
+            session: ended.clone(),
             expected: revision(2)?,
             reason: InputText::Inline("done".into()),
             final_turn: None,
             final_cursor: None,
-        };
-        let opened = capture::source(source, &session, b"first", Expected::Absent);
-        let bodies = vec![ended, prepared, capture::activated(&session)?, opened];
-        let key = fixture::request(&format!("open-{session}"))?;
-        let batch = h.f.batch(h.f.owner_project(), Some(key), bodies)?;
-        h.direct.append(batch, &*h.lease)?;
-        Ok::<_, Box<dyn std::error::Error>>((session, source))
-    };
-    let first = h.a.clone();
-    let (told, source) = open(&mut h, &first)?;
-    let row = serde_json::json!({"type":"user", "id":"m-1", "text":SECRET});
-    assert!(save_grapt(&mut h, &told, source, &row)?);
+        });
+    }
+    bodies.extend([
+        prepared,
+        capture::activated(&session)?,
+        capture::source(source, &session, b"first", Expected::Absent),
+    ]);
+    let key = fixture::request(&format!("open-{session}"))?;
+    direct.append(f.batch(f.owner_project(), Some(key), bodies)?, lease)?;
+    Ok((session, source))
+}
 
-    let (fresh, source) = open(&mut h, &told)?;
-    let scope = h.agent_scope(&h.f.a, &fresh);
+/// The first message of a launch into a new conversation of agent `a`.
+#[cfg(feature = "listener")]
+fn first_message(
+    h: &Harness,
+    session: &SessionId,
+    task: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use se_mcp::prompt::{
+        ManagedStartupHeader, StartupAssignments, StartupCount, StartupNote, StartupReadFault,
+        initial_input_with_header,
+    };
+    let scope = h.agent_scope(&h.f.a, session);
     let mut read = h.direct.snapshot(scope.clone())?;
     let cx = &mut Cx {
         read: &mut read,
@@ -501,27 +508,21 @@ fn a_forgotten_request_does_not_live_on_in_the_next_launch() -> Check {
         project_name: "Project".into(),
         project_id: h.f.project.clone(),
         unread_mail: StartupCount::Exact(0),
-        assignments: se_mcp::prompt::StartupAssignments::Fault(StartupReadFault::Absent),
+        assignments: StartupAssignments::Fault(StartupReadFault::Absent),
         saved_note: StartupNote::None,
         earlier: Ok(earlier),
         chief: false,
     };
-    let sent = initial_input_with_header(&header, Some("Paint the shed"))?;
-    assert!(sent.as_str().contains(SECRET), "the agent is told");
-    let row = serde_json::json!({"type":"user", "id":"m-2", "text":sent.as_str()});
-    assert!(save_grapt(&mut h, &fresh, source, &row)?);
-    assert!(!save_grapt(&mut h, &fresh, source, &row)?, "read again");
+    let sent = initial_input_with_header(&header, Some(task))?;
+    Ok(sent.as_str().to_owned())
+}
 
-    let mut read = h.direct.snapshot(h.f.scoped(Visibility::Owner))?;
-    let turns = read.turns(h.f.a.clone(), budget(100, 200_000, None)?)?;
-    let holding = turns.items().iter().filter(|turn| {
-        matches!(&turn.body, EventBody::SessionTurn { text: StoredText::Present(text), .. }
-            if text.contains(SECRET))
-    });
-    let events: Vec<_> = holding.map(|turn| turn.header.event.clone()).collect();
-    assert_eq!(events.len(), 1, "only the request itself holds it");
-    read.close()?;
-
+/// The handoff of agent `a` once its owner has forgotten `event`.
+#[cfg(feature = "listener")]
+fn handoff_without(
+    h: Harness,
+    event: se_types::EventId,
+) -> Result<String, Box<dyn std::error::Error>> {
     let Harness {
         f, direct, lease, ..
     } = h;
@@ -533,9 +534,8 @@ fn a_forgotten_request_does_not_live_on_in_the_next_launch() -> Check {
     let expected = Revision {
         value: std::num::NonZeroU64::MIN,
     };
-    let event = events.into_iter().next().ok_or("no event")?;
-    let plan =
-        SqliteFactory::erasure_plan(&f.options, vec![EraseTarget { event, expected }], &*lease)?;
+    let targets = vec![EraseTarget { event, expected }];
+    let plan = SqliteFactory::erasure_plan(&f.options, targets, &*lease)?;
     let approval = ErasureApproval {
         erasure: plan.id,
         owner: f.owner.clone(),
@@ -547,14 +547,95 @@ fn a_forgotten_request_does_not_live_on_in_the_next_launch() -> Check {
     host.erase(plan, approval, &*lease)?;
     let scope = f.scoped(Visibility::Owner);
     let admission = scope.admission.clone();
-    let mut read = host.snapshot(scope)?;
     let cx = &mut Cx {
-        read: &mut read,
+        read: &mut host.snapshot(scope)?,
         admission: &admission,
     };
-    let text = export(request(Some(&f.a), 16384, None), cx)?.text;
+    Ok(export(request(Some(&f.a), 16384, None), cx)?.text)
+}
+
+/// Bug: a new conversation's first message quoted the last one, was saved as a
+/// turn with the quote, and gave it back after the owner forgot the original.
+#[cfg(feature = "listener")]
+#[test]
+fn a_forgotten_request_does_not_live_on_in_the_next_launch() -> Check {
+    const SECRET: &str = "the zinc heron flies at noon";
+    let mut h = Harness::new()?;
+    let first = h.a.clone();
+    let grapt = Provider::Grapt;
+    let (told, source) = open_next(&h.f, &mut h.direct, &h.lease, Some(&first), grapt)?;
+    let row = serde_json::json!({"type":"user", "id":"m-1", "text":SECRET});
+    assert!(save_grapt(&mut h, &told, source, &row)?);
+
+    let (fresh, source) = open_next(&h.f, &mut h.direct, &h.lease, Some(&told), grapt)?;
+    let sent = first_message(&h, &fresh, "Paint the shed")?;
+    assert!(sent.contains(SECRET), "the agent is told");
+    let row = serde_json::json!({"type":"user", "id":"m-2", "text":sent});
+    assert!(save_grapt(&mut h, &fresh, source, &row)?);
+    assert!(!save_grapt(&mut h, &fresh, source, &row)?, "read again");
+
+    let mut read = h.direct.snapshot(h.f.scoped(Visibility::Owner))?;
+    let turns = read.turns(h.f.a.clone(), budget(100, 200_000, None)?)?;
+    let holding = turns.items().iter().filter(|turn| {
+        matches!(&turn.body, EventBody::SessionTurn { text: StoredText::Present(text), .. }
+            if text.contains(SECRET))
+    });
+    let mut events: Vec<_> = holding.map(|turn| turn.header.event.clone()).collect();
+    assert_eq!(events.len(), 1, "only the request itself holds it");
+    read.close()?;
+
+    let text = handoff_without(h, events.remove(0))?;
     assert!(text.contains("Paint the shed"), "{text}");
     assert!(!text.contains(SECRET), "{text}");
+    Ok(())
+}
+
+/// Save a conversation called `name` that was compacted at byte 180.
+fn save_compacted(
+    f: &Fixture,
+    direct: &mut SqliteDirect,
+    lease: &Lease,
+    (session, source): &(SessionId, RecordId),
+    backend: Provider,
+    name: &str,
+) -> Check {
+    let mut record = se_core::ops::transcript::Record::new("compact_boundary", None);
+    (record.position.offset, record.position.length) = (180, 10);
+    let marker = record.body()?.as_str().to_owned();
+    let summary = format!(
+        "This session is being continued from a previous conversation that ran out of context.\n\n7. Pending Tasks:\n   - Ship the {name} parser"
+    );
+    let place = format!("se.notice.v1/compact/180/compact_boundary/{name}");
+    // Only a provider that keeps no transcript file may leave the path out.
+    let path = f.home.join(format!("{name}.jsonl"));
+    let path = (backend != Provider::Grapt).then(|| se_types::NativePath::from_local(path));
+    let path = path.transpose()?;
+    let rows = [
+        (0, 180, format!("opened-{name}"), Role::User, "Begin".into()),
+        (180, 10, place, Role::System, marker),
+        (190, 10, format!("summed-{name}"), Role::User, summary),
+    ];
+    for ((offset, length, vendor, said, words), at) in rows.into_iter().zip(1..) {
+        let mut batch = capture::capture(f, session, *source, b"first", offset, at, &vendor)?;
+        for event in &mut batch.events {
+            match &mut event.body {
+                EventBody::SessionTurn {
+                    provider,
+                    role,
+                    text,
+                    evidence,
+                    ..
+                } => {
+                    (*provider, *role) = (backend, said);
+                    *text = InputText::Inline(words.clone());
+                    (evidence.length, evidence.path) = (length, path.clone());
+                }
+                EventBody::CaptureProgress { new_offset, .. } => *new_offset = offset + length,
+                _ => return Err("the fixture captured something else".into()),
+            }
+        }
+        direct.append(batch, lease)?;
+    }
     Ok(())
 }
 
@@ -562,13 +643,13 @@ fn a_forgotten_request_does_not_live_on_in_the_next_launch() -> Check {
 /// conversation cut at the same place gave its own marker and summary.
 #[test]
 fn the_newest_conversation_keeps_its_own_compaction_at_a_shared_offset() -> Check {
-    for with_path in [true, false] {
+    for backend in [Provider::Claude, Provider::Grapt] {
         let f = Fixture::new()?;
         let (mut direct, lease) = f.direct()?;
         let profile = EventBody::ProfileSaved {
             agent: f.a.clone(),
             profile: Profile {
-                provider: Provider::Claude,
+                provider: backend,
                 named_profile: "default".into(),
                 permission: PermissionProfile::WorkspaceWrite,
                 provider_settings: Default::default(),
@@ -580,94 +661,24 @@ fn the_newest_conversation_keeps_its_own_compaction_at_a_shared_offset() -> Chec
             expected: Expected::Absent,
         };
         let key = fixture::request("profile")?;
-        direct.append(
-            f.batch(f.owner_project(), Some(key), vec![profile])?,
-            &*lease,
-        )?;
-        let mut last = None;
-        for name in ["older", "newer"] {
-            let (session, source) = (capture::session()?, capture::record()?);
-            let mut bodies = vec![
-                capture::prepared(&f, &session, &f.a),
-                capture::activated(&session)?,
-                capture::source(source, &session, b"first", Expected::Absent),
-            ];
-            if let Some(ended) = last.replace(session.clone()) {
-                bodies.insert(
-                    0,
-                    EventBody::SessionEnded {
-                        session: ended,
-                        expected: revision(2)?,
-                        reason: InputText::Inline("done".into()),
-                        final_turn: None,
-                        final_cursor: None,
-                    },
-                );
-            }
-            let key = fixture::request(&format!("open-{name}"))?;
-            direct.append(f.batch(f.owner_project(), Some(key), bodies)?, &*lease)?;
-            let marker = {
-                let mut record = se_core::ops::transcript::Record::new("compact_boundary", None);
-                (record.position.offset, record.position.length) = (180, 10);
-                record.body()?.as_str().to_owned()
-            };
-            let summary = format!(
-                "This session is being continued from a previous conversation that ran out of context.\n\n7. Pending Tasks:\n   - Ship the {name} parser"
-            );
-            // Both start with a turn that ends where the compaction is.
-            let place = format!("se.notice.v1/compact/180/compact_boundary/{name}");
-            let rows = [
-                (0, 180, "opened".to_owned(), Role::User, "Begin".to_owned()),
-                (180, 10, place, Role::System, marker),
-                (190, 10, "summed".to_owned(), Role::User, summary),
-            ];
-            for ((offset, length, vendor, said, words), at) in rows.into_iter().zip(1..) {
-                let vendor = if said == Role::System {
-                    vendor
-                } else {
-                    format!("{vendor}-{name}")
-                };
-                let mut batch =
-                    capture::capture(&f, &session, source, b"first", offset, at, &vendor)?;
-                for event in &mut batch.events {
-                    match &mut event.body {
-                        EventBody::SessionTurn {
-                            role,
-                            text,
-                            evidence,
-                            ..
-                        } => {
-                            (*role, *text) = (said, InputText::Inline(words.clone()));
-                            evidence.length = length;
-                            let path = f.home.join(format!("{name}.jsonl"));
-                            let path = se_types::NativePath::from_local(path)?;
-                            evidence.path = with_path.then_some(path);
-                        }
-                        EventBody::CaptureProgress { new_offset, .. } => {
-                            *new_offset = offset + length
-                        }
-                        _ => return Err("the fixture captured something else".into()),
-                    }
-                }
-                direct.append(batch, &*lease)?;
-            }
-        }
+        let profile = f.batch(f.owner_project(), Some(key), vec![profile])?;
+        direct.append(profile, &*lease)?;
+        let older = open_next(&f, &mut direct, &lease, None, backend)?;
+        save_compacted(&f, &mut direct, &lease, &older, backend, "older")?;
+        let newer = open_next(&f, &mut direct, &lease, Some(&older.0), backend)?;
+        save_compacted(&f, &mut direct, &lease, &newer, backend, "newer")?;
+
         let scope = f.scoped(Visibility::Owner);
         let admission = scope.admission.clone();
-        let mut read = direct.snapshot(scope)?;
         let cx = &mut Cx {
-            read: &mut read,
+            read: &mut direct.snapshot(scope)?,
             admission: &admission,
         };
         let text = export(request(Some(&f.a), 16384, None), cx)?.text;
-        let (_, told) = text
-            .split_once("## The Provider's Last Summary")
-            .ok_or("no summary")?;
+        let told = text.split_once("## The Provider's Last Summary");
+        let (_, told) = told.ok_or("no summary")?;
         let told = told.split("## Recent Turns").next().unwrap_or_default();
-        assert!(
-            told.contains("Ship the newer parser"),
-            "{with_path}: {text}"
-        );
+        assert!(told.contains("Ship the newer parser"), "{text}");
         let input = serde_json::from_value(serde_json::json!({}))?;
         let input = se_core::ops::continuity::Resume {
             preview_agent: Some(f.a.clone()),
@@ -676,7 +687,7 @@ fn the_newest_conversation_keeps_its_own_compaction_at_a_shared_offset() -> Chec
         let at = se_types::UnixMicros::new(1_800_000_000_000_000)?;
         let resumed = se_core::ops::continuity::resume(input, at, cx)?;
         let marker = present(resumed.transcript.last_compaction)?;
-        assert_eq!(Some(marker.session_id), last, "{with_path}");
+        assert_eq!(marker.session_id, newer.0);
         let summary = resumed.provider_summary.ok_or("no summary")?;
         assert!(summary.preview.contains("newer"), "{}", summary.preview);
     }
