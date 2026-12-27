@@ -591,13 +591,7 @@ impl LaunchCoordinator {
             if let Some(retirement_reason) = live_reason
                 && !self.stopping.load(std::sync::atomic::Ordering::Acquire)
             {
-                let capture = if !work.meta.capture {
-                    se_core::ops::delegate::CaptureOutcome::Disabled
-                } else if work.capture.failure().is_some() || work.capture.service_lost {
-                    se_core::ops::delegate::CaptureOutcome::Incomplete
-                } else {
-                    se_core::ops::delegate::CaptureOutcome::Verified
-                };
+                let capture = work.notice_capture();
                 self.finalize_one_shot_completion(
                     work,
                     outcome,

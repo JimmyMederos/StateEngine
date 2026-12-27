@@ -1,12 +1,12 @@
 //! Name uniqueness, terminal retirement, and retired-target guards inside the writer transaction.
 use super::{ApplyAuthority, Control, Ctx, invalid_transition, reference_missing, scope_mismatch};
-use crate::{codec, connection, error::*, identity, *};
+use crate::{codec, error::*, identity, *};
 use rusqlite::{Connection, OptionalExtension};
 
 pub(crate) const RETIRED_REFUSAL: &str = "This temporary agent is retired; export its history with se handoff export --from <agent> and create a new agent with se agent add.";
 
-pub(super) fn require_ephemeral_schema(c: &Connection) -> StoreResult<()> {
-    if connection::info(c)?.schema_version < 17 {
+pub(super) fn require_ephemeral_schema(info: &StoreInfo) -> StoreResult<()> {
+    if info.schema_version < 17 {
         return Err(fail(
             StoreErrorCode::MigrationFailed,
             "ephemeral agent lifecycle requires schema 17; start se up for the verified migration",
@@ -36,15 +36,7 @@ pub(super) fn apply(
             agent,
             final_session,
             ..
-        } => retire(
-            x.c,
-            x.header,
-            x.s,
-            x.project()?,
-            &agent,
-            final_session.as_ref(),
-            x.seq,
-        ),
+        } => retire(x, &agent, final_session.as_ref()),
         ProfileSaved { agent, profile, .. } => save_profile(x, &agent, &profile, authority),
         GrantRecorded {
             principal,
@@ -76,7 +68,7 @@ pub(super) fn register(
         return Err(invalid("principal registration dispatch"));
     };
     if let Some(spec) = &ephemeral {
-        require_ephemeral_schema(c)?;
+        require_ephemeral_schema(x.info)?;
         if !matches!(kind, PrincipalKind::Agent) || x.pk.is_none() {
             return Err(invalid("ephemeral registration requires a project agent"));
         }
@@ -136,6 +128,7 @@ pub(super) fn register(
         let creator = created_by.as_ref().map(|a| x.actor(a)).transpose()?;
         insert_project_principal(
             c,
+            x.info,
             ProjectPrincipal {
                 project: x.project()?,
                 key: &a,
@@ -220,6 +213,7 @@ pub(super) struct ProjectPrincipal<'a> {
 
 pub(super) fn insert_project_principal(
     c: &Connection,
+    info: &StoreInfo,
     row: ProjectPrincipal<'_>,
 ) -> StoreResult<()> {
     let kind_wire = if matches!(row.kind, PrincipalKind::Agent) {
@@ -227,7 +221,7 @@ pub(super) fn insert_project_principal(
     } else {
         "human"
     };
-    if connection::info(c)?.schema_version >= 17 {
+    if info.schema_version >= 17 {
         let (one_shot, ttl): (i64, Option<i64>) = match row.ephemeral {
             Some(spec) => (i64::from(spec.one_shot), Some(i64::from(spec.ttl_seconds))),
             None => (0, None),
@@ -273,10 +267,11 @@ pub(super) fn insert_project_principal(
 
 pub(super) fn refuse_retired(
     c: &Connection,
+    info: &StoreInfo,
     project: &[u8],
     principal_key: &[u8],
 ) -> StoreResult<()> {
-    if connection::info(c)?.schema_version < 17 {
+    if info.schema_version < 17 {
         return Ok(());
     }
     let retired: Option<Option<i64>> = c
@@ -316,16 +311,13 @@ fn refuse_live_work(c: &Connection, project: &[u8], target: &[u8]) -> StoreResul
     Ok(())
 }
 
-pub(super) fn retire(
-    c: &Connection,
-    header: &EventHeader,
-    scope: &[u8],
-    project: &[u8],
+fn retire(
+    x: &Ctx<'_>,
     agent: &se_types::AgentId,
     final_session: Option<&se_types::SessionId>,
-    seq: i64,
 ) -> StoreResult<()> {
-    require_ephemeral_schema(c)?;
+    let (c, header, scope, project, seq) = (x.c, x.header, x.s, x.project()?, x.seq);
+    require_ephemeral_schema(x.info)?;
     let target = identity::key(c, "agent", agent.as_str(), scope, false)?;
     let row: Option<(Vec<u8>, Option<i64>, bool)> = c
         .query_row(
@@ -422,7 +414,7 @@ pub(super) fn rename(x: &Ctx<'_>, principal: &Actor, name: &str) -> StoreResult<
     name_available(x.c, &x.header.scope, principal, name)?;
     let actor = x.actor(principal)?;
     if x.header.door != Door::Import {
-        refuse_retired(x.c, x.project()?, &actor)?;
+        refuse_retired(x.c, x.info, x.project()?, &actor)?;
     }
     x.c.execute(
         "UPDATE principals SET display_name=?,revision=?,last_seq=? WHERE project_id=? AND principal_id=?",
@@ -449,7 +441,7 @@ pub(super) fn update_role(
     let actor = x.actor(principal)?;
     let project = x.project()?;
     if x.header.door != Door::Import {
-        refuse_retired(x.c, project, &actor)?;
+        refuse_retired(x.c, x.info, project, &actor)?;
     }
     let current_name: Option<String> = x
         .c
@@ -495,7 +487,7 @@ pub(super) fn save_profile(
     }
     let a = identity::key(x.c, "agent", agent.as_str(), x.s, true)?;
     if x.header.door != Door::Import {
-        refuse_retired(x.c, x.project()?, &a)?;
+        refuse_retired(x.c, x.info, x.project()?, &a)?;
     }
     if x.header.door != Door::Import && !x.owner()? {
         let creator = match &x.header.actor {

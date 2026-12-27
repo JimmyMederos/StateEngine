@@ -17,8 +17,8 @@ pub(super) struct Staging {
     pub directory: DirectoryCustody,
     _pin: File,
 }
+use crate::state_files::effects::DirectoryRemoval;
 use se_native_path::windows::allocation::Allocation;
-use se_state_files::state_files::effects::DirectoryRemoval;
 
 pub(super) fn elevated() -> Result<bool> {
     let mut raw = ptr::null_mut();
@@ -129,8 +129,8 @@ pub(super) fn verify_high(file: &File, directory: bool) -> Result<()> {
         })?;
     // SAFETY: `ace.sid()` is a whole SID proved to lie inside the borrowed
     // mandatory-label ACE retained in the descriptor buffer.
-    let sid = unsafe { se_native_ipc::windows_process::sid_text(ace.sid()) }
-        .map_err(|e| error(e.operation, e.source))?;
+    let sid = unsafe { se_native_path::windows::sid::text(ace.sid()) }
+        .map_err(|e| error("encode native SID", e))?;
     if sid != "S-1-16-12288" || ace.mask() & 1 == 0 {
         return Err(refuse(
             "verify mandatory uninstall label",
@@ -141,9 +141,9 @@ pub(super) fn verify_high(file: &File, directory: bool) -> Result<()> {
 }
 impl Staging {
     pub fn create(parent: &NativeStateFiles) -> Result<Self> {
-        // SAFETY: immutable native current-process pseudo handle for token query.
-        let sid = unsafe { se_native_ipc::windows_process::process_sid(GetCurrentProcess()) }
-            .map_err(|e| error(e.operation, e.source))?;
+        let sid = se_native_path::windows::sid::ProcessUser::current()
+            .map_err(|e| error(e.operation, e.source))?
+            .text();
         let sddl = format!("O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})S:(ML;OICI;NW;;;HI)");
         Self::create_with(parent, &sddl, |created| verify_high(created, true))
     }
@@ -171,7 +171,7 @@ impl Staging {
         // SAFETY: the native API returned a unique LocalFree allocation.
         let descriptor = unsafe { Allocation::from_raw(raw) };
         let mut nonce = [0; 16];
-        se_state_files::fill_entropy(&mut nonce)
+        crate::fill_entropy(&mut nonce)
             .map_err(|e| error("create High uninstall staging", io::Error::other(e)))?;
         let leaf = format!(".se-uninstall-{}", se_types::hex_lower(&nonce));
         let path = parent.root().join(&leaf);
@@ -222,16 +222,15 @@ fn retire_created(
     created: &File,
     path: &Path,
 ) -> UninstallNativeError {
-    let failure = match se_state_files::state_files::windows::effects::dispose_created_directory(
-        created, path,
-    ) {
-        Ok(DirectoryRemoval::Removed | DirectoryRemoval::AlreadyAbsent) => return cause,
-        Ok(DirectoryRemoval::NotEmpty) => refuse(
-            "retire created High uninstall staging directory",
-            "directory is not empty; preserved",
-        ),
-        Err(failure) => custody(failure),
-    };
+    let failure =
+        match crate::state_files::windows::effects::dispose_created_directory(created, path) {
+            Ok(DirectoryRemoval::Removed | DirectoryRemoval::AlreadyAbsent) => return cause,
+            Ok(DirectoryRemoval::NotEmpty) => refuse(
+                "retire created High uninstall staging directory",
+                "directory is not empty; preserved",
+            ),
+            Err(failure) => custody(failure),
+        };
     let mut cause = pending(cause, path);
     cause.cleanup_failures.push(failure);
     cause
@@ -263,7 +262,7 @@ fn create_retained(
     let access = GENERIC_READ | READ_CONTROL | SYNCHRONIZE;
     // SAFETY: `descriptor` is the security descriptor converted by the caller.
     let created = unsafe {
-        se_state_files::state_files::windows::effects::create_directory_at(
+        crate::state_files::windows::effects::create_directory_at(
             &parent,
             std::ffi::OsStr::new(leaf),
             path,
@@ -274,7 +273,7 @@ fn create_retained(
     created.map_err(|failure| {
         // Creation was not confirmed with held custody, so the name may
         // exist; it is reported pending and never retired.
-        let unheld = failure.code == se_state_files::StateFileErrorCode::SourceChanged;
+        let unheld = failure.code == crate::StateFileErrorCode::SourceChanged;
         let cause = custody(failure);
         if unheld { pending(cause, path) } else { cause }
     })

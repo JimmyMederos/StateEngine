@@ -2,6 +2,8 @@
 //! JSONL (`pi --mode rpc`) protocol connections. Keeps 24-hour zero-wake read
 //! timeout retry, ordered writes, uncertain-write preservation, stderr capture,
 //! and clean shutdown in one place.
+pub(crate) mod rpc;
+
 use crate::{
     CallContext, ProviderIoPlatform, ProviderStream, ProviderTransport, StreamRead,
     acp::OfferFailure, harness::failure_class::FailureCategory,

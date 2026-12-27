@@ -1,19 +1,17 @@
-//! `unsafe` is quarantined to eight FFI crates. The workspace forbids
+//! `unsafe` is quarantined to six FFI crates. The workspace forbids
 //! `unsafe_code`; only the crates named here keep their own lint table, allow
 //! it, and deny undocumented unsafe blocks. Every other workspace member
-//! inherits the workspace lints unchanged, so a ninth crate cannot opt out by
+//! inherits the workspace lints unchanged, so a seventh crate cannot opt out by
 //! editing its manifest, and a quarantined crate cannot drop the documentation
 //! rule or the panic lints the rest of the workspace inherits.
 use super::*;
 
-const QUARANTINED: [&str; 8] = [
-    "se-local-socket",
+const QUARANTINED: [&str; 6] = [
     "se-native-ipc",
     "se-native-path",
     "se-native-proc",
     "se-source-watch",
     "se-state-files",
-    "se-uninstall",
     "se-windows-ipc-client",
 ];
 /// Lints a quarantined crate restates at `deny`, since it does not inherit them.
@@ -101,7 +99,7 @@ fn parse(path: &Path) -> Result<toml::Value, Box<dyn Error>> {
 }
 
 #[test]
-fn only_the_eight_quarantined_crates_allow_unsafe_code() -> Result<(), Box<dyn Error>> {
+fn only_the_six_quarantined_crates_allow_unsafe_code() -> Result<(), Box<dyn Error>> {
     let root_dir = workspace_root();
     let root = parse(&root_dir.join("Cargo.toml"))?;
     let listed = root
@@ -131,7 +129,7 @@ fn only_the_eight_quarantined_crates_allow_unsafe_code() -> Result<(), Box<dyn E
 }
 
 #[test]
-fn a_ninth_crate_or_a_weakened_quarantine_is_refused() -> Result<(), Box<dyn Error>> {
+fn a_seventh_crate_or_a_weakened_quarantine_is_refused() -> Result<(), Box<dyn Error>> {
     let root: toml::Value = toml::from_str("[workspace.lints.rust]\nunsafe_code = \"forbid\"\n")?;
     let inherited: toml::Value = toml::from_str("[lints]\nworkspace = true\n")?;
     let quarantined: toml::Value = toml::from_str(
@@ -144,10 +142,10 @@ fn a_ninth_crate_or_a_weakened_quarantine_is_refused() -> Result<(), Box<dyn Err
     members.insert("se-demo".into(), inherited.clone());
     assert!(workspace_problems(&root, &members).is_empty());
 
-    // A ninth crate with its own unsafe allowance.
-    let mut ninth = members.clone();
-    ninth.insert("se-demo".into(), quarantined.clone());
-    let refused = workspace_problems(&root, &ninth);
+    // A seventh crate with its own unsafe allowance.
+    let mut seventh = members.clone();
+    seventh.insert("se-demo".into(), quarantined.clone());
+    let refused = workspace_problems(&root, &seventh);
     assert_eq!(refused.len(), 1);
     assert!(refused[0].starts_with("se-demo: must inherit"));
 
@@ -170,7 +168,7 @@ fn a_ninth_crate_or_a_weakened_quarantine_is_refused() -> Result<(), Box<dyn Err
     let permissive: toml::Value =
         toml::from_str("[workspace.lints.rust]\nunsafe_code = \"deny\"\n")?;
     let mut gone = members.clone();
-    gone.remove("se-uninstall");
+    gone.remove("se-source-watch");
     let refused = workspace_problems(&permissive, &gone);
     assert_eq!(refused.len(), 2);
     Ok(())

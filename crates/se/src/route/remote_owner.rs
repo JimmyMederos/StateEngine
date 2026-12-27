@@ -138,20 +138,16 @@ fn restore_image_caches(
     endpoint: &se_host::EndpointRecord,
     bound: &Deadline,
 ) -> Result<()> {
-    use se_proc::native_ipc::{restore_image_cache, restore_remote_image_cache};
-    let native = bound.native_bound();
-    for (restore, subject) in [
-        (
-            restore_image_cache as fn(_, _, _) -> _,
-            "protected executable cache",
-        ),
-        (
-            restore_remote_image_cache,
-            "protected remote executable cache",
-        ),
-    ] {
-        restore(&cx.home, endpoint.image_sha256, &native)
-            .map_err(|error| scope::unreadable(subject, &error.to_string()).with_cause(error))?;
-    }
+    crate::ipc::restore_host_image(&cx.home, endpoint, bound).map_err(|error| {
+        scope::unreadable("protected executable cache", &error.to_string()).with_cause(error)
+    })?;
+    se_proc::native_ipc::restore_remote_image_cache(
+        &cx.home,
+        endpoint.image_sha256,
+        &bound.native_bound(),
+    )
+    .map_err(|error| {
+        scope::unreadable("protected remote executable cache", &error.to_string()).with_cause(error)
+    })?;
     Ok(())
 }

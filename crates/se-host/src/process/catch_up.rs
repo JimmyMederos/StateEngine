@@ -17,12 +17,15 @@ impl LaunchCoordinator {
         let mut first_failure = None;
         for job in jobs {
             deadline.remaining()?;
-            let mut work = crate::runtime::pool::within(deadline, job.state.lock()).await?;
-            let observed = self.exit_observation(&work, deadline).await;
+            let mut locked = crate::runtime::pool::within(deadline, job.lock()).await?;
+            let Some(work) = locked.active() else {
+                continue;
+            };
+            let observed = self.exit_observation(work, deadline).await;
             match observed {
                 Ok(se_proc::StopObservation::Complete(witness)) => {
                     work.admission = work.cleanup_admission.clone();
-                    match self.finish(&mut work, *witness, deadline).await {
+                    match self.finish(work, *witness, deadline).await {
                         Ok(()) => {
                             self.settle(&job);
                         }
@@ -33,9 +36,7 @@ impl LaunchCoordinator {
                     }
                 }
                 Ok(_) => {
-                    if let Err(error) = self
-                        .capture_progress_using(&mut work, deadline, &capture)
-                        .await
+                    if let Err(error) = self.capture_progress_using(work, deadline, &capture).await
                     {
                         first_failure.get_or_insert(error);
                     }

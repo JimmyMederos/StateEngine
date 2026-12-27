@@ -43,7 +43,10 @@ impl LaunchCoordinator {
             .await?;
         if work.custody.released {
             let job = self.retain_recovered(work)?;
-            self.settle(&job);
+            {
+                let _locked = job.lock().await;
+                self.settle(&job);
+            }
             return Ok(Some(job));
         }
         self.restore_capture_status(&mut work, deadline).await?;
@@ -58,6 +61,7 @@ impl LaunchCoordinator {
         let complete = work.custody.released;
         let job = self.retain_recovered(work)?;
         if complete {
+            let _locked = job.lock().await;
             self.settle(&job);
         }
         Ok(Some(job))

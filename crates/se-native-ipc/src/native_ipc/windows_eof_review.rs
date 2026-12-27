@@ -13,13 +13,13 @@ fn pair() -> IpcNativeResult<(NativePipeStream, OwnedHandle)> {
     let name = std::ffi::OsString::from(format!(r"\\.\pipe\se-eof-review-{suffix}"));
     let reservation = NativePipeReservation::create(&name)?;
     Ok((
-        NativePipeStream {
-            handle: reservation._server,
-            bound: IpcIoBound {
+        NativePipeStream::new(
+            reservation._server,
+            IpcIoBound {
                 deadline: Instant::now() + Duration::from_secs(10),
                 cancelled: Arc::new(AtomicBool::new(false)),
             },
-        },
+        )?,
         reservation._client,
     ))
 }
@@ -48,8 +48,9 @@ fn peer_close_after_observed_pending_read_is_eof() -> Check {
     let (server, peer) = pair()?;
     let event = event()?;
     // SAFETY: zero initializes OVERLAPPED; event/buffer stay live through wait.
-    let mut operation: OVERLAPPED = unsafe { zeroed() };
-    operation.hEvent = event.as_raw_handle();
+    let mut record: OVERLAPPED = unsafe { zeroed() };
+    record.hEvent = event.as_raw_handle();
+    let operation = ptr::from_mut(&mut record);
     let mut bytes = [0u8; 1];
     // SAFETY: retained connected handle, writable buffer and OVERLAPPED. Once
     // pending is witnessed, production wait drains it before any allocation drops.
@@ -59,19 +60,21 @@ fn peer_close_after_observed_pending_read_is_eof() -> Check {
             bytes.as_mut_ptr(),
             1,
             ptr::null_mut(),
-            &mut operation,
+            operation,
         )
     })?;
     drop(peer);
-    assert_eq!(
+    // SAFETY: the pending read started above on this handle with this event.
+    let result = unsafe {
         wait(
             server.handle.as_raw_handle(),
-            &mut operation,
+            operation,
+            event.as_raw_handle(),
             true,
-            &server.bound
-        )?,
-        0
-    );
+            &server.bound,
+        )
+    };
+    assert_eq!(result?, 0);
     Ok(())
 }
 
@@ -100,8 +103,9 @@ fn peer_close_after_observed_pending_write_still_fails() -> Check {
     let (server, peer) = pair()?;
     let event = event()?;
     // SAFETY: zero initializes OVERLAPPED; event/buffer stay live through wait.
-    let mut operation: OVERLAPPED = unsafe { zeroed() };
-    operation.hEvent = event.as_raw_handle();
+    let mut record: OVERLAPPED = unsafe { zeroed() };
+    record.hEvent = event.as_raw_handle();
+    let operation = ptr::from_mut(&mut record);
     // Larger than the private pipe's 64 KiB outbound buffer, with no peer read.
     let bytes = vec![b'x'; 128 * 1024];
     // SAFETY: retained connected handle and readable buffer/OVERLAPPED remain
@@ -112,16 +116,20 @@ fn peer_close_after_observed_pending_write_still_fails() -> Check {
             bytes.as_ptr(),
             bytes.len() as u32,
             ptr::null_mut(),
-            &mut operation,
+            operation,
         )
     })?;
     drop(peer);
-    let result = wait(
-        server.handle.as_raw_handle(),
-        &mut operation,
-        false,
-        &server.bound,
-    );
+    // SAFETY: the pending write started above on this handle with this event.
+    let result = unsafe {
+        wait(
+            server.handle.as_raw_handle(),
+            operation,
+            event.as_raw_handle(),
+            false,
+            &server.bound,
+        )
+    };
     assert!(
         result.is_err(),
         "pending closed-peer write became success: {result:?}"

@@ -7,12 +7,10 @@ use std::{io, path::Path};
 mod bridge;
 pub mod forward;
 pub mod identity;
-#[cfg(windows)]
-mod ready;
 
 #[cfg(unix)]
 pub type Stream = tokio::net::UnixStream;
-/// tokio has no Windows AF_UNIX stream, so a nonblocking socket is bridged.
+/// tokio has no Windows AF_UNIX stream, so a blocking socket is bridged.
 #[cfg(windows)]
 pub use bridge::Bridge as Stream;
 
@@ -61,14 +59,16 @@ pub async fn probe_peer_identity(path: &Path) -> io::Result<Option<Option<PeerPr
     };
     #[cfg(windows)]
     let attempt: io::Result<Option<PeerProcess>> = {
-        use std::os::windows::io::AsRawSocket;
+        use std::os::windows::io::AsSocket;
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
             uds_windows::UnixStream::connect(path).map(|stream| {
-                ready::peer_identity(stream.as_raw_socket()).map(|(pid, birth)| PeerProcess {
-                    pid,
-                    birth: Some(birth),
-                })
+                se_proc::native_ipc::local_socket::peer_identity(stream.as_socket()).map(
+                    |(pid, birth)| PeerProcess {
+                        pid,
+                        birth: Some(birth),
+                    },
+                )
             })
         })
         .await

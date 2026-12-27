@@ -9,8 +9,9 @@ impl RegistryState {
         project: &ProjectId,
         agent: &AgentId,
     ) -> Arc<tokio::sync::Mutex<()>> {
-        let key = (project.clone(), agent.clone());
-        Arc::clone(self.agent_locks.entry(key).or_default())
+        let locks = &mut self.agent_locks;
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(locks.entry((project.clone(), agent.clone())).or_default())
     }
 
     pub(super) fn require_open(&self) -> Result<()> {
@@ -50,8 +51,7 @@ impl RegistryState {
         let held = self
             .agent_locks
             .iter()
-            .filter(|(_, lock)| lock.try_lock().is_err())
-            .map(|(key, _)| key.clone());
+            .filter_map(|(key, lock)| lock.try_lock().err().map(|_| key.clone()));
         let revoking = self
             .pending_revocations
             .values()

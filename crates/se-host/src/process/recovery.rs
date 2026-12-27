@@ -13,8 +13,6 @@ use se_core::scope::{require_present, unreadable};
 use se_proc::{CheckpointKind, ProcessRuntime, RecoveryOutcome};
 use se_store::{Actor, Admission, EventBody, OwnerGuardProcess, ProcessState, Scope, Snapshot};
 use se_types::{Read, Result};
-use std::sync::{Mutex, atomic::AtomicBool};
-use tokio::sync::{Mutex as AsyncMutex, watch};
 
 #[derive(Default)]
 pub struct Reconciliation {
@@ -30,13 +28,19 @@ struct RecoveredProcess {
 }
 
 impl LaunchCoordinator {
-    pub(super) async fn restore_cleanup(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
+    /// Restore cleanup custody and report whether the manifest recorded
+    /// an initial task for a staying helper.
+    pub(super) async fn restore_cleanup(
+        &self,
+        work: &mut Work,
+        deadline: &Deadline,
+    ) -> Result<bool> {
         let home = self.options.home.clone();
         let meta = work.meta.clone();
         let reader = self.store.reader.clone();
         let generation = self.store.generation;
-        let (pin, files) = self.store.pool.run_owned(deadline, move || {
-            if let Some(restored) = files::restore(&home,&meta)? { return Ok((Some(restored.pin),restored.files)); }
+        let (pin, files, initial_task) = self.store.pool.run_owned(deadline, move || {
+            if let Some(restored) = files::restore(&home,&meta)? { return Ok((Some(restored.pin),restored.files,restored.initial_task)); }
             // C1 can precede publication of the cleanup manifest. Only the
             // exact protected pin may have been published in that interval.
             let directory=files::directory(&home,&meta.session)?;
@@ -50,11 +54,11 @@ impl LaunchCoordinator {
                         return Err(error("launch cleanup inventory", "unmanifested files remain; preserve them for owner reconciliation"));
                     }
                 },
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok((None,Vec::new())),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok((None,Vec::new(),false)),
                 Err(e) => return Err(error("launch cleanup inventory",e)),
             }
             let state=se_proc::NativeStateFiles::open(&home).map_err(|e|error("retained pin state",e))?;
-            if state.readback(&directory.join("pin")).map_err(|e|error("retained pin presence",e))?.is_none() { return Ok((None,Vec::new())); }
+            if state.readback(&directory.join("pin")).map_err(|e|error("retained pin presence",e))?.is_none() { return Ok((None,Vec::new(),false)); }
             let secret=se_proc::read_session_pin(&state,meta.session.as_str()).map_err(|e|error("retained launch pin",e))?;
             use sha2::{Digest,Sha256};
             let digest=Sha256::digest(secret.expose()).into();
@@ -64,7 +68,7 @@ impl LaunchCoordinator {
                 if owner.generation!=generation { return Err(error("pin recovery generation","owner changed")); }
                 let credential=se_core::scope::require_present(phase.credential(digest).map_err(|e|se_core::store_error::store_error(&e))?,"retained session pin","Keep its exact committed credential hash.")?;
                 if credential.session!=meta.session || credential.agent!=meta.agent.id || credential.project!=meta.project.id || credential.purpose!="session" { return Err(error("retained pin credential","identity differs")); }
-                Ok((Some(digest),Vec::new()))
+                Ok((Some(digest),Vec::new(),false))
             })();
             crate::runtime::executor::close_read(result,phase.close())
         }).await?;
@@ -72,16 +76,20 @@ impl LaunchCoordinator {
         work.cleanup.pin_file_hash = pin;
         work.cleanup.files = files;
         work.cleanup.known = true;
-        Ok(())
+        Ok(initial_task)
     }
     fn spawn_monitor(self: &Arc<Self>, job: &Arc<Job>, subject: &'static str) -> Result<()> {
-        let (coordinator, owned) = (self.clone(), job.clone());
-        let task = self.store.pool.handle().spawn(async move {
-            coordinator.monitor_protected(owned).await;
-        });
-        *job.task
+        let mut slot = job
+            .task
             .lock()
-            .map_err(|_| error(subject, "poisoned task slot"))? = Some(task);
+            .map_err(|_| error(subject, "poisoned task slot"))?;
+        if job.settled.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let (coordinator, owned) = (self.clone(), job.clone());
+        *slot = Some(self.store.pool.handle().spawn(async move {
+            coordinator.monitor_protected(owned).await;
+        }));
         Ok(())
     }
     fn record_exited_debt(
@@ -196,12 +204,20 @@ impl LaunchCoordinator {
         }
         Ok(())
     }
-    async fn restore_work_state(&self, work: &mut Work, deadline: &Deadline) {
+    async fn restore_work_state(
+        &self,
+        work: &mut Work,
+        previous: &se_store::ProjectionRecord,
+        state: ProcessState,
+        deadline: &Deadline,
+    ) {
         if let Err(error) = self.restore_capture_status(work, deadline).await {
             work.capture.set_failure(error.body, false);
         }
-        if let Err(error) = self.restore_cleanup(work, deadline).await {
-            work.cleanup.failure = Some(error.body);
+        match self.restore_cleanup(work, deadline).await {
+            Ok(true) => work.restore_initial_task(previous, state),
+            Ok(false) => {}
+            Err(error) => work.cleanup.failure = Some(error.body),
         }
         if work.meta.provider == se_store::Provider::Grapt
             && let Err(error) = self.restore_grapt_work(work, deadline).await
@@ -294,7 +310,8 @@ impl LaunchCoordinator {
                 return Ok(());
             }
         };
-        self.restore_work_state(&mut work, deadline).await;
+        self.restore_work_state(&mut work, &previous, retained.state, deadline)
+            .await;
         let mut reason = match outcome {
             Ok(RecoveryOutcome::Recovered { process, record }) => {
                 let recovered = RecoveredProcess {
@@ -429,7 +446,6 @@ impl LaunchCoordinator {
     }
     pub(super) fn retain_recovered(&self, work: Work) -> Result<Arc<Job>> {
         let key = format!("recovered/{}", work.meta.lifecycle);
-        let wake = work.wake.clone();
         let codex_login = if work.meta.provider == se_store::Provider::Codex {
             match self.codex.agent_login(&work.meta.session) {
                 Ok(se_types::Read::Present { value }) => Some(super::supervisor::CodexBinding {
@@ -442,32 +458,7 @@ impl LaunchCoordinator {
         } else {
             None
         };
-        let job = Arc::new(Job {
-            recovered_exited: work.custody.reconciled(),
-            fault: std::sync::Mutex::new(work.launch.recover_provider.then(|| {
-                format!(
-                    "Restoring {:?} provider control for agent {} ({}) in its original session {}",
-                    work.meta.provider, work.meta.agent.name, work.meta.agent.id, work.meta.session
-                )
-            })),
-            intent: [0; 32],
-            target: (work.meta.project.id.clone(), work.meta.agent.id.clone()),
-            session: work.meta.session.clone(),
-            lifecycle: work.meta.lifecycle.clone(),
-            provider: work.meta.provider,
-            codex_login: Mutex::new(codex_login),
-            plan: None,
-            takeover: None,
-            state: AsyncMutex::new(work),
-            ready: watch::channel(None).0,
-            settled: AtomicBool::new(false),
-            mail_pending: AtomicBool::new(true),
-            mail_reoffer: AtomicBool::new(false),
-            chief_reoffer: Mutex::new(None),
-            capture_pending: AtomicBool::new(false),
-            wake,
-            task: Mutex::new(None),
-        });
+        let job = Arc::new(Job::new(work, [0; 32], codex_login));
         let mut jobs = self
             .jobs
             .0

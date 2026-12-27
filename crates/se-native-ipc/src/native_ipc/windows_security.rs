@@ -6,7 +6,6 @@ use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr};
 use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, *},
-    System::Threading::*,
 };
 
 /// # Safety
@@ -15,11 +14,8 @@ unsafe fn sid_text(sid: PSID) -> IpcNativeResult<String> {
     // SAFETY: this function's safety contract guarantees `sid`'s precondition.
     unsafe { crate::windows_process::sid_text(sid) }.map_err(|e| error(e.operation, e.source))
 }
-pub(super) fn current_sid() -> IpcNativeResult<String> {
-    // SAFETY: GetCurrentProcess returns the documented borrowed pseudo handle, not an owned allocation.
-    let process = unsafe { GetCurrentProcess() };
-    // SAFETY: the current-process pseudo handle is the documented query-capable handle.
-    unsafe { process_sid(process) }
+pub(super) fn current_sid() -> IpcNativeResult<&'static str> {
+    crate::windows_process::current_sid().map_err(|e| error(e.operation, e.source))
 }
 /// # Safety
 /// `process` must be a valid query-capable process handle (or the current-process pseudo

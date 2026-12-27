@@ -220,7 +220,7 @@ fn owner_proof_fields_and_one_use_challenge_are_bound() -> Check {
 fn fixed_stop_control_refuses_operations_and_wrong_reply_identity() -> Check {
     let home = Home::new()?;
     let endpoint = home.record()?;
-    let request = endpoint::RuntimeStopRequest {
+    let mut request = endpoint::RuntimeStopRequest {
         expected_epoch: endpoint.epoch.clone(),
         generation: endpoint.generation,
         key: se_types::IdempotencyKey::new("original-stop-key")?,
@@ -232,6 +232,12 @@ fn fixed_stop_control_refuses_operations_and_wrong_reply_identity() -> Check {
     let encoded = endpoint::encode_stop(&request)?;
     let decoded = endpoint::decode_stop(&payload(&encoded)?)?;
     assert_eq!(decoded.key, request.key);
+    let json: serde_json::Value = serde_json::from_slice(&payload(&encoded)?)?;
+    assert_eq!(json["protocol"], "se.runtime.stop/v1");
+    assert!(json.get("if_idle").is_none() && !decoded.if_idle);
+    request.if_idle = true;
+    let conditional = payload(&endpoint::encode_stop(&request)?)?;
+    assert!(endpoint::decode_stop(&conditional)?.if_idle);
     assert!(wire::decode_call(&payload(&encoded)?).is_err());
     assert!(endpoint::decode_stop(&payload(&wire::encode_call(&call()?)?)?).is_err());
     let mut reply = endpoint::RuntimeStopReply {
@@ -252,6 +258,21 @@ fn fixed_stop_control_refuses_operations_and_wrong_reply_identity() -> Check {
         )
         .is_ok()
     );
+    let bytes = payload(&endpoint::encode_stop_reply(&reply, 4096)?)?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(json["outcome"]["state"], "facts");
+    assert_eq!(json["outcome"]["pending"][0], "writer not joined");
+    request.expected_epoch.generation = se_types::HostGeneration::new(8)?;
+    assert!(endpoint::decode_stop_reply(&bytes, &request, 4096).is_err());
+    request.expected_epoch = reply.epoch.clone();
+    request.generation = Generation::new(12)?;
+    assert!(endpoint::decode_stop_reply(&bytes, &request, 4096).is_err());
+    request.generation = reply.generation;
+    reply.outcome = endpoint::RuntimeStopOutcome::Refused { error: refusal()? };
+    let bytes = payload(&endpoint::encode_stop_reply(&reply, 4096)?)?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(json["outcome"]["state"], "refused");
+    assert!(json["outcome"]["error"].is_object());
     reply.key = se_types::IdempotencyKey::new("different")?;
     assert!(
         endpoint::decode_stop_reply(
@@ -359,5 +380,44 @@ fn uncertain_keyless_and_legacy_error_envelope_preserve_unknown_committed() -> C
     assert_eq!(CLIENT_PEER_PROOF_TIMEOUT, Duration::from_secs(25));
     assert_eq!(COLD_HELLO_BUDGET, Duration::from_secs(35));
     assert!(CLIENT_PEER_PROOF_TIMEOUT > PEER_PROOF_TIMEOUT);
+    Ok(())
+}
+
+#[test]
+fn framed_pages_and_errors_preserve_exact_json_and_limits() -> Check {
+    let mut reply = response()?;
+    let window = serde_json::json!({"from":null,"to":null,"limit":10,"complete":true,
+        "omitted":{"count":0,"reason":null}});
+    let IpcResult::Output(output) = &mut reply.result else {
+        return Err("expected output".into());
+    };
+    output.window = Some(serde_json::from_value(window.clone())?);
+    output.value = serde_json::json!({"window":window,"items":["escaped\n".repeat(2048)]});
+    for state in ["output", "error"] {
+        if state == "error" {
+            reply.result = IpcResult::Error(refusal()?);
+        }
+        let frame = wire::encode_response(&reply, wire::MAX_FRAME_BYTES)?;
+        let body = payload(&frame)?;
+        let len = body.len();
+        let decoded = wire::decode_response(
+            &body,
+            reply.version,
+            reply.generation,
+            reply.request_id,
+            len,
+        )?;
+        assert_eq!(
+            wire::encode_response(&decoded, len)?.as_bytes(),
+            frame.as_bytes()
+        );
+        assert!(wire::encode_response(&reply, len - 1).is_err());
+        let json: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(json["result"]["state"], state);
+        if state == "output" {
+            assert_eq!(json["result"]["value"]["window"], window);
+            assert_eq!(json["result"]["value"]["value"]["window"], window);
+        }
+    }
     Ok(())
 }

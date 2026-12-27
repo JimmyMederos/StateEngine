@@ -121,9 +121,9 @@ impl LaunchCoordinator {
             )
             .await?;
             let result = async {
-                let mut work = tokio::time::timeout_at(
+                let mut locked = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline.at()),
-                    job.state.lock(),
+                    job.lock(),
                 )
                 .await
                 .map_err(|_| {
@@ -133,23 +133,25 @@ impl LaunchCoordinator {
                         "Wait a few seconds, then retry the same se down; the launch stays retained until then.",
                     )
                 })?;
+                let Some(work) = locked.active() else { return Ok(false); };
                 if !work.custody.released {
                     work.admission = work.cleanup_admission.clone();
                     if !work.session.active() {
-                        self.cleanup_failed(&mut work, deadline).await?;
+                        self.cleanup_failed(work, deadline).await?;
                     } else {
-                        let witness = self.stop_native(&mut work, deadline).await?;
-                        self.finish(&mut work, witness, deadline).await?;
+                        let witness = self.stop_native(work, deadline).await?;
+                        self.finish(work, witness, deadline).await?;
                     }
                 }
                 work.wake.event.notify_waiters();
                 work.wake.event.notify_one();
-                Ok::<(), se_types::SeError>(())
+                self.settle(job);
+                Ok::<bool, se_types::SeError>(true)
             }
             .await;
             match result {
-                Ok(()) => {
-                    self.settle(job);
+                Ok(false) => (),
+                Ok(true) => {
                     report.stopped = report.stopped.saturating_add(1);
                 }
                 Err(error) => {

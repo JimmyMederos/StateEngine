@@ -131,7 +131,10 @@ impl HostedRouter {
         pending: PendingIpcHandshake,
         deadline: &Deadline,
     ) -> Result<AcceptedPeer> {
-        self.check_open()?;
+        if let Err(error) = self.check_open() {
+            pending.refuse(envelope(&error)?).await?;
+            return Err(error);
+        }
         if matches!(pending.input(), HandshakeInput::Rebind(_)) {
             let context = self.context.clone();
             let bound = deadline.clone();
@@ -193,30 +196,7 @@ impl HostedRouter {
                 }
             }
         }
-        let (pending, grant) = self.greet(pending, deadline).await?;
-        let grant = match grant {
-            Ok(grant) => grant,
-            Err(error) => {
-                pending.refuse(envelope(&error)?).await?;
-                return Err(error);
-            }
-        };
-        self.check_open()?;
-        if matches!(pending.input(), HandshakeInput::Stop(_)) {
-            return Ok(AcceptedPeer::Stop(Box::new(AuthorizedStop { pending })));
-        }
-        let connection = pending
-            .finish_with_guest(
-                AuthorizedConnection { _private: () },
-                self.response_bytes,
-                grant.connection_ticket(),
-                self.store_id.as_deref(),
-            )
-            .await?;
-        Ok(AcceptedPeer::Operation(Box::new(HostedConnection {
-            connection,
-            grant,
-        })))
+        self.accept_greeting(pending, deadline).await
     }
     pub async fn read_call(
         &self,
@@ -369,25 +349,15 @@ impl AdmittedExchange {
             Ok(value) => value.into(),
             Err(error) => IpcResult::Error(envelope(&error)?),
         };
-        let mut response = IpcResponse {
+        let response = IpcResponse {
             version: se_types::API_VERSION,
             request_id: self.request_id,
             generation: self.connection.connection.negotiated().generation,
             result,
         };
-        if let Err(error) = crate::client::wire::encode_response(
-            &response,
-            self.connection
-                .connection
-                .negotiated()
-                .maximum_reply_bytes
-                .get() as usize,
-        ) {
-            response.result = IpcResult::Error(envelope(&error)?);
-        }
         self.connection
             .connection
-            .reply(&response, deadline)
+            .reply_or_error(response, deadline, true, |error| envelope(&error))
             .await?;
         Ok(self.connection)
     }
@@ -489,21 +459,18 @@ impl AdmittedExchange {
             (Ok(result), None) => result,
             (Err(error), None) => IpcResult::Error(envelope(&response_error(error))?),
         };
-        let mut response = IpcResponse {
+        let response = IpcResponse {
             version: se_types::API_VERSION,
             request_id: self.request_id,
             generation: connection.connection.negotiated().generation,
             result,
         };
-        // Encode/validate before consuming the channel. A known commit whose
-        // output exceeds its negotiated budget still receives a typed key error.
-        if let Err(error) = crate::client::wire::encode_response(
-            &response,
-            connection.connection.negotiated().maximum_reply_bytes.get() as usize,
-        ) {
-            response.result = IpcResult::Error(envelope(&response_error(error))?);
-        }
-        connection.connection.reply(&response, deadline).await?;
+        connection
+            .connection
+            .reply_or_error(response, deadline, true, |error| {
+                envelope(&response_error(error))
+            })
+            .await?;
         Ok(connection)
     }
 }
@@ -717,13 +684,19 @@ pub(crate) fn encode_executed(completed: ExecutedCall) -> Result<OperationOutput
     }
     .with_capture_commits(completed.capture_commits)?
     .with_host_phases(completed.host_phases);
+    encode_output(output)
+}
+
+// The canonical value fixes nested field order on the wire. Deserialize the
+// public window directly from that value without cloning its object tree.
+pub(super) fn encode_output(output: se_core::ops::AnyOutput) -> Result<OperationOutput> {
+    use serde::Deserialize;
     let schema = output.family().schema();
     let value = serde_json::to_value(output)
         .map_err(|e| se_core::scope::unreadable("core output encoding", &e.to_string()))?;
     let window = value
         .get("window")
-        .cloned()
-        .map(serde_json::from_value)
+        .map(se_types::Window::deserialize)
         .transpose()
         .map_err(|_| SeError::invalid("core output window", "the canonical complete Window"))?;
     Ok(OperationOutput {
@@ -733,7 +706,19 @@ pub(crate) fn encode_executed(completed: ExecutedCall) -> Result<OperationOutput
     })
 }
 pub(super) fn envelope(error: &SeError) -> Result<ErrorEnvelope> {
-    ErrorEnvelope::new(error.body.clone(), &RenderCx::default())
+    // The store cause is local. Preserve its reread instruction across IPC
+    // without making clients interpret a rendered diagnostic.
+    let mut body = error.body.clone();
+    if matches!(body.detail(), se_types::Detail::SourceUnreadable(_))
+        && error
+            .cause
+            .as_deref()
+            .and_then(|e| e.downcast_ref::<se_store::StoreError>())
+            .is_some_and(|e| e.code == se_store::StoreErrorCode::SourceChanged)
+    {
+        body = body.with_retry(se_types::Retry::AfterReread);
+    }
+    ErrorEnvelope::new(body, &RenderCx::default())
 }
 impl HostedRouter {
     /// Loopback MCP: admit on the blocking pool exactly as IPC does, then run

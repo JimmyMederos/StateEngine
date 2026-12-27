@@ -55,7 +55,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             );
             let key = se_types::hex_lower(&hash);
             qualified.binding(&managed.session, deadline).await?;
-            qualified.control.request(reqwest::Method::POST,
+            qualified.control.request(http::Method::POST,
                 &["api", "session", &managed.session, "permission", id, "reply"],
                 Some(&json!({"reply":"reject", "requestID":format!("req-{key}"), "nonce":format!("nonce-{key}"), "message":"The saved headless profile does not permit interactive approval."})), deadline,
             ).await?;

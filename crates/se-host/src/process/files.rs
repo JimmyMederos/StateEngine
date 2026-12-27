@@ -4,7 +4,7 @@ use super::*;
 use crate::ConfigPlan;
 use se_proc::NativeStateFiles;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::Write;
 
 pub(super) use se_grapt_service::retain_recovery_artifact;
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -15,6 +15,10 @@ struct Manifest {
     agent: se_types::AgentId,
     session: se_types::SessionId,
     lifecycle: se_types::LifecycleId,
+    // Only a task-presence marker. The recipient comes exclusively from
+    // the original process registration in the store.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    initial_task: bool,
     pin_sha256: se_types::Sha256,
     files: Vec<(NativePath, se_types::Sha256)>,
 }
@@ -58,6 +62,9 @@ pub(super) fn manifest(
         agent: plan.agent.id.clone(),
         session: plan.session.clone(),
         lifecycle: plan.lifecycle.clone(),
+        initial_task: !plan.ephemeral_one_shot
+            && plan.input.task.is_some()
+            && plan.delegation() != se_core::ops::agent_launch::LaunchDelegation::None,
         pin_sha256: se_types::Sha256::from_bytes(pin),
         files,
     };
@@ -85,6 +92,7 @@ pub(super) fn temporary_directory(
     ))
 }
 pub(super) struct RestoredFiles {
+    pub initial_task: bool,
     pub pin: [u8; 32],
     pub files: Vec<(PathBuf, [u8; 32])>,
 }
@@ -133,6 +141,7 @@ pub(super) fn restore(
     }
     files.push((path, Sha256::digest(bytes).into()));
     Ok(Some(RestoredFiles {
+        initial_task: manifest.initial_task,
         pin: *manifest.pin_sha256.as_bytes(),
         files,
     }))
@@ -206,17 +215,13 @@ pub(super) fn publish(
         files
             .publish_no_replace(&staged.path, &path)
             .map_err(|e| error("launch configuration publication", e))?;
-        let mut reopened = files
+        let reopened = files
             .readback(&path)
             .map_err(|e| error("launch configuration readback", e))?
             .ok_or_else(|| {
                 se_core::scope::unreadable("launch configuration", "published file is absent")
             })?;
-        // Capacity past the take bound: no regrowth strands an unzeroized copy.
-        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(65538));
-        std::io::Read::by_ref(&mut reopened)
-            .take(65537)
-            .read_to_end(&mut bytes)
+        let bytes = crate::state_files::read_protected(reopened, 65536)
             .map_err(|e| error("launch configuration readback", e))?;
         if bytes.as_slice() != item.contents.expose() {
             return Err(se_core::scope::unreadable(

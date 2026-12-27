@@ -3,7 +3,6 @@
 use se_config::config_policy::ConfigFile;
 use se_core::{
     ops::{AnyOp, IdentityWhoami, ProjectStatus},
-    project_row::ProjectRow,
     scope,
     store_error::store_error,
 };
@@ -13,7 +12,6 @@ use se_host::{
 };
 use se_types::{AgentId, ProjectId, Result, Secret};
 use sha2::{Digest, Sha256};
-use std::path::Path;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
 
 pub struct Backend {
@@ -157,23 +155,32 @@ impl Backend {
         if self.client.is_some() {
             return Ok(());
         }
-        let autostart = std::env::var_os("SE_SESSION").is_some();
-        let (endpoint, mut options, _) =
-            discover_endpoint(self.home.clone(), autostart.then_some(operation), started)?;
         let cold = !self.warmed;
-        let attempt = if cold {
-            crate::ipc::SessionForwarder::connect_cold(&endpoint, secret, &options)
-        } else {
-            crate::ipc::SessionForwarder::connect(&endpoint, secret, &options)
-        };
-        let connected = match attempt {
-            Err(error) if expired_session(&error) && autostart => {
-                options.timeout = crate::route::execute::options().timeout;
-                charge_elapsed(&mut options, started)?;
-                crate::ipc::SessionForwarder::connect_renewed(&endpoint, secret, &options, cold)?
+        let connected = super::connect::session(|limit| {
+            let autostart = std::env::var_os("SE_SESSION").is_some();
+            let (endpoint, mut options, _) = discover_endpoint(
+                self.home.clone(),
+                autostart.then_some(operation),
+                started,
+                limit,
+            )?;
+            let attempt = if cold {
+                crate::ipc::SessionForwarder::connect_cold(&endpoint, secret, &options)
+            } else {
+                crate::ipc::SessionForwarder::connect(&endpoint, secret, &options)
+            };
+            match attempt {
+                Err(error) if expired_session(&error) && autostart => {
+                    options.timeout = crate::route::execute::options().timeout;
+                    charge_elapsed(&mut options, started)?;
+                    if let Some(limit) = limit {
+                        options.timeout = options.timeout.min(limit.remaining()?);
+                    }
+                    crate::ipc::SessionForwarder::connect_renewed(&endpoint, secret, &options, cold)
+                }
+                other => other,
             }
-            other => other?,
-        };
+        })?;
         self.client = Some(connected);
         self.warmed = true;
         Ok(())
@@ -226,7 +233,7 @@ impl Backend {
             Err(error) if expired_session(&error) && std::env::var_os("SE_SESSION").is_some() => {
                 self.client = None;
                 let (endpoint, mut options, _) =
-                    discover_endpoint(self.home.clone(), None, started)?;
+                    discover_endpoint(self.home.clone(), None, started, None)?;
                 let mut client = crate::ipc::SessionForwarder::connect_renewed(
                     &endpoint, secret, &options, false,
                 )?;
@@ -284,16 +291,14 @@ impl Backend {
             return Ok(());
         }
         let op = AnyOp::ProjectStatus(ProjectStatus::default());
-        let (endpoint, options, cwd) = discover_endpoint(self.home.clone(), Some(&op), started)?;
-        let cwd = se_types::NativePath::from_local(
-            cwd.ok_or_else(|| invalid_capability("missing working directory"))?,
-        )?;
-        self.client = Some(crate::ipc::SessionForwarder::connect_guest(
-            &endpoint,
-            cwd,
-            &options,
-            !self.warmed,
-        )?);
+        self.client = Some(super::connect::session(|limit| {
+            let (endpoint, options, cwd) =
+                discover_endpoint(self.home.clone(), Some(&op), started, limit)?;
+            let cwd = se_types::NativePath::from_local(
+                cwd.ok_or_else(|| invalid_capability("missing working directory"))?,
+            )?;
+            crate::ipc::SessionForwarder::connect_guest(&endpoint, cwd, &options, !self.warmed)
+        })?);
         self.warmed = true;
         Ok(())
     }
@@ -302,9 +307,13 @@ fn discover_endpoint(
     home: Option<PathBuf>,
     autostart: Option<&AnyOp>,
     started: Instant,
+    limit: Option<&Deadline>,
 ) -> Result<(se_host::EndpointRecord, ClientOptions, Option<PathBuf>)> {
     let mut options = crate::route::execute::options();
     charge_elapsed(&mut options, started)?;
+    if let Some(limit) = limit {
+        options.timeout = options.timeout.min(limit.remaining()?);
+    }
     let bound = Deadline::from_options(&options)?;
     let (home, endpoint, cwd) = if let Some(operation) = autostart {
         let cx = crate::bootstrap::Bootstrap::resolve(home, None, false, true, operation)?;
@@ -325,11 +334,10 @@ fn discover_endpoint(
         )?;
         (home, endpoint, None)
     };
-    se_proc::native_ipc::restore_image_cache(&home, endpoint.image_sha256, &bound.native_bound())
+    crate::ipc::restore_host_image(&home, &endpoint, &bound)
         .map_err(|error| scope::unreadable("protected executable cache", &error.to_string()))?;
-    options.timeout = crate::route::execute::options().timeout;
+    options.timeout = bound.remaining()?;
     options.expected_generation = Some(endpoint.generation);
-    charge_elapsed(&mut options, started)?;
     Ok((endpoint, options, cwd))
 }
 fn expired_session(error: &se_types::SeError) -> bool {
@@ -395,43 +403,37 @@ impl se_host::McpBackend for Backend {
     fn configured_atlas(&mut self) -> Option<Result<bool>> {
         Some(configured_atlas(self.home.clone()))
     }
-    /// Atlas guidance needs the configured setting and, for a launched seat,
-    /// a pin bound to a repository project: the coordination home never has
-    /// Atlas. Read locally, never connecting to, renewing or starting a host;
-    /// an unreadable scope omits the guidance.
-    async fn initialize_atlas(&mut self, _capability: Option<Arc<Secret>>) -> bool {
-        let configured = configured_atlas(self.home.clone()).unwrap_or(false);
-        if std::env::var_os("SE_SESSION").is_none() {
-            return configured;
-        }
-        configured
-            && launched(self.home.clone(), crate::route::admit::seat_project)
-                .is_ok_and(|(_, row)| !matches!(row, ProjectRow::CoordinationHome { .. }))
-    }
-    /// A launched seat's saved role, read locally like its Atlas guidance.
-    async fn initialize_agent_role(
-        &mut self,
-        _capability: Option<Arc<Secret>>,
-    ) -> Result<Option<String>> {
-        if std::env::var_os("SE_SESSION").is_none() {
-            return Ok(None);
-        }
-        launched(self.home.clone(), crate::route::admit::seat_role)
-    }
-    /// A launched seat's project instructions, read locally like its Atlas
-    /// guidance; a guest without a session, or a remote peer's seat, has none.
-    async fn initialize_project_instructions(
-        &mut self,
-        _capability: Option<Arc<Secret>>,
-    ) -> Result<Option<String>> {
-        if std::env::var_os("SE_SESSION").is_none() {
-            return Ok(None);
-        }
-        let configuration = configuration(self.home.clone())?;
-        let source = |home: &Path, secret: &Secret| {
-            crate::route::admit::seat_instructions(home, secret, &configuration)
+    fn local_initialization(&mut self) -> Option<se_mcp::Initialization> {
+        std::env::var_os("SE_SESSION")?;
+        let op = AnyOp::ProjectStatus(ProjectStatus::default());
+        let cx = crate::bootstrap::Bootstrap::resolve(self.home.clone(), None, false, true, &op);
+        // An unreadable configuration does not prevent loading a saved role.
+        let session = || {
+            let home = crate::bootstrap::state_home(self.home.clone())?;
+            let secret = crate::bootstrap::session_input(&home)?;
+            Ok((home, secret))
         };
-        launched(self.home.clone(), source)?.map_or(Ok(None), |source| source.read())
+        let (pin, config) = match cx {
+            Ok(cx) => (Ok((cx.home, cx.session)), Ok(cx.config.value)),
+            Err(error) => (session(), Err(error)),
+        };
+        let facts = pin.and_then(|(home, secret)| {
+            let secret = secret
+                .ok_or_else(|| invalid_capability("the launched session handle disappeared"))?;
+            crate::route::admit::seat_initialization(&home, &secret, config.as_ref().ok())
+        });
+        let mut init = facts.unwrap_or_else(|error| se_mcp::Initialization {
+            atlas: false,
+            role: Err(error.body.clone().into()),
+            project: match &config {
+                Ok(config) if config.projects.is_empty() => Ok(None),
+                _ => Err(error),
+            },
+        });
+        if let Err(error) = config {
+            init.project = Err(error);
+        }
+        Some(init)
     }
     async fn check_session(&mut self, capability: Arc<Secret>) -> Result<()> {
         Backend::check_session(self, &capability)
@@ -466,14 +468,6 @@ pub(super) fn configuration(home: Option<PathBuf>) -> Result<ConfigFile> {
 /// before a session is authenticated.
 pub(super) fn configured_atlas(home: Option<PathBuf>) -> Result<bool> {
     configuration(home).map(|configuration| configuration.atlas.enabled)
-}
-
-/// One local read of the launched seat's pin, without a host.
-fn launched<T>(home: Option<PathBuf>, read: impl FnOnce(&Path, &Secret) -> Result<T>) -> Result<T> {
-    let home = crate::bootstrap::state_home(home)?;
-    let secret = crate::bootstrap::session_input(&home)?
-        .ok_or_else(|| invalid_capability("the launched session handle disappeared"))?;
-    read(&home, &secret)
 }
 
 /// Whether authenticated status reports an Atlas controller tools can use. A

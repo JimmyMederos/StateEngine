@@ -20,3 +20,20 @@ fn acp_allows_reasoning_effort_and_rejects_codex_only_fields() {
     };
     assert!(bad_ctx.validate(Provider::Acp).is_err());
 }
+
+#[test]
+fn claude_leaves_label_support_to_the_provider() {
+    let accepts = |label: &str| {
+        ProviderSettings {
+            reasoning_effort: Some(label.into()),
+            ..Default::default()
+        }
+        .validate(Provider::Claude)
+        .is_ok()
+    };
+    assert!(accepts("xhigh"));
+    assert!(accepts(&"é".repeat(32)));
+    for invalid in ["", "\n", "hi\u{85}", &"é".repeat(33)] {
+        assert!(!accepts(invalid));
+    }
+}

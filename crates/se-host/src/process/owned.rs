@@ -267,6 +267,8 @@ pub(super) struct Cleanup {
 }
 
 pub(super) struct Work {
+    /// Present until a direct reply or the host notice settles this task.
+    pub initial_task_requester: Option<se_types::AgentId>,
     pub one_shot_exit: OneShotExit,
     /// The temporary agent's worktree as its committed completion reported it.
     pub worktree: Option<se_core::ops::delegate::DelegateWorktreeReport>,
@@ -296,6 +298,17 @@ pub(super) struct Work {
     pub wake: Arc<events::Wake>,
 }
 impl Work {
+    pub(super) fn notice_capture(&self) -> se_core::ops::delegate::CaptureOutcome {
+        use se_core::ops::delegate::CaptureOutcome;
+        if !self.meta.capture {
+            CaptureOutcome::Disabled
+        } else if self.capture.failure().is_some() || self.capture.service_lost {
+            CaptureOutcome::Incomplete
+        } else {
+            CaptureOutcome::Verified
+        }
+    }
+
     pub(super) fn session_identity(&self) -> crate::SessionIdentity {
         crate::SessionIdentity {
             project: self.meta.project.id.clone(),
@@ -305,16 +318,46 @@ impl Work {
     }
     pub fn new(plan: Arc<LaunchPlan>, admission: Admission) -> Self {
         let mut work = Self::recovered(LifecycleMetadata::from_launch(&plan), admission);
+        if !plan.ephemeral_one_shot
+            && plan.input.task.is_some()
+            && let se_store::Actor::Agent(requester) = &work.admission.actor
+        {
+            work.initial_task_requester = Some(requester.clone());
+        }
         work.launch.plan = Some(plan);
         work.launch.commit = Commit::Pending;
         work.cleanup.known = true;
         work
     }
+    /// Restore a notification obligation, never the original actor's authority.
+    /// Only StopRequested proves a deliberate stop. A failed provider
+    /// reconnect also records StopUnproved while the helper is still live.
+    pub(super) fn restore_initial_task(
+        &mut self,
+        process: &se_store::ProjectionRecord,
+        state: se_store::ProcessState,
+    ) {
+        use se_store::{Actor, EventBody, ProcessState};
+        let original = process.original.as_deref().unwrap_or(&process.current);
+        if !self.meta.ephemeral_one_shot
+            && self.session.activated()
+            && state != ProcessState::StopRequested
+            && let EventBody::ProcessRegistered { identity, .. } = &original.body
+            && identity.record == self.meta.lifecycle
+            && identity.session.as_ref() == Some(&self.meta.session)
+            && identity.principal == Actor::Agent(self.meta.agent.id.clone())
+            && let Actor::Agent(requester) = &original.header.actor
+        {
+            self.initial_task_requester = Some(requester.clone());
+        }
+    }
+
     pub fn recovered(meta: LifecycleMetadata, admission: Admission) -> Self {
         let mut cleanup_admission = admission.clone();
         cleanup_admission.actor = se_store::Actor::Human(meta.owner.clone());
         cleanup_admission.session = None;
         Self {
+            initial_task_requester: None,
             one_shot_exit: OneShotExit::Natural,
             worktree: None,
             meta,
@@ -343,6 +386,109 @@ impl Work {
             remote_live: None,
             mail: super::mail::State::default(),
             wake: Arc::new(events::Wake::default()),
+        }
+    }
+}
+
+/// A completed job keeps its reply and join handle. Only a control
+/// request needs to reconstruct the original stop and capture context.
+pub(super) enum JobState {
+    Active(Box<Work>),
+    Settled(Box<StopFacts>),
+}
+pub(super) struct StopFacts {
+    meta: LifecycleMetadata,
+    admission: Admission,
+    custody: Custody,
+    retirement: Retirement,
+    session: Session,
+    capture: Capture,
+    process: Option<se_core::ops::ProcessView>,
+    grapt: Option<Box<super::grapt::Prepared>>,
+}
+
+impl JobState {
+    pub fn active(&self) -> Option<&Work> {
+        match self {
+            Self::Active(work) => Some(work),
+            Self::Settled(_) => None,
+        }
+    }
+
+    pub fn capture_owed(&self) -> bool {
+        match self {
+            Self::Active(w) => w.meta.capture && w.session.activated() && !w.capture.flushed(),
+            Self::Settled(s) => s.meta.capture && s.session.activated() && !s.capture.flushed(),
+        }
+    }
+}
+
+pub(super) type StateLock = tokio::sync::OwnedMutexGuard<JobState>;
+pub(super) struct Locked<'a> {
+    pub job: &'a supervisor::Job,
+    pub state: StateLock,
+}
+impl Locked<'_> {
+    pub fn active(&mut self) -> Option<&mut Work> {
+        match &mut *self.state {
+            JobState::Active(work) => Some(work),
+            JobState::Settled(_) => None,
+        }
+    }
+
+    pub fn control(&mut self) -> se_types::Result<&mut Work> {
+        if let JobState::Settled(facts) = &mut *self.state {
+            let mut work = Work::recovered(facts.meta.clone(), facts.admission.clone());
+            work.custody = std::mem::take(&mut facts.custody);
+            work.retirement = std::mem::take(&mut facts.retirement);
+            work.session = std::mem::take(&mut facts.session);
+            work.capture = std::mem::take(&mut facts.capture);
+            work.grapt = facts.grapt.take().map(|managed| *managed);
+            work.process_view = facts.process.take().or_else(|| {
+                self.job
+                    .ready
+                    .borrow()
+                    .as_ref()?
+                    .as_ref()
+                    .ok()
+                    .map(|r| r.process.clone())
+            });
+            *self.state = JobState::Active(Box::new(work));
+        }
+        self.active()
+            .ok_or_else(|| error("job control", "missing stop facts"))
+    }
+}
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        if self.job.settled.load(std::sync::atomic::Ordering::Acquire)
+            && let JobState::Active(work) = &mut *self.state
+        {
+            // Release the work even on cancellation of a stop retry. An
+            // incomplete capture still needs its source and exit witness.
+            work.custody.exit_watch = None;
+            work.custody.fence = None;
+            work.capture.transcript = None;
+            let replayed = matches!(&*self.job.ready.borrow(), Some(Ok(_)));
+            let owed = work.meta.capture && work.session.activated() && !work.capture.flushed();
+            *self.state = JobState::Settled(Box::new(StopFacts {
+                meta: work.meta.clone(),
+                admission: work.cleanup_admission.clone(),
+                custody: std::mem::take(&mut work.custody),
+                retirement: std::mem::take(&mut work.retirement),
+                session: std::mem::take(&mut work.session),
+                capture: std::mem::take(&mut work.capture),
+                process: if replayed {
+                    None
+                } else {
+                    work.process_view.take()
+                },
+                grapt: if owed {
+                    work.grapt.take().map(Box::new)
+                } else {
+                    None
+                },
+            }));
         }
     }
 }

@@ -1,6 +1,8 @@
+//! Windows uninstall carrier and protected helper-cleanup custody.
+//!
 //! Core admits the finite uninstall plan; the native carrier receives only
 //! inherited exact objects and output data.
-use se_state_files::NativeStateFiles;
+use crate::NativeStateFiles;
 use std::{
     fs::File,
     io::{self, Read, Seek, Write},
@@ -33,7 +35,7 @@ pub struct UninstallNativeError {
     /// Carrier diagnostic text captured after preparation failed, if any.
     pub diagnostic: Option<String>,
 }
-se_state_files::native_error::native_error!(UninstallNativeError, |error, out| {
+crate::native_error::native_error!(UninstallNativeError, |error, out| {
     write!(out, "{}: {}", error.operation, error.source)?;
     if let Some(diagnostic) = &error.diagnostic {
         write!(out, "; {diagnostic}")?;
@@ -59,7 +61,7 @@ fn error(operation: &'static str, source: io::Error) -> UninstallNativeError {
 fn refuse(operation: &'static str, reason: &'static str) -> UninstallNativeError {
     error(operation, io::Error::other(reason))
 }
-fn custody(e: se_state_files::StateFileError) -> UninstallNativeError {
+fn custody(e: crate::StateFileError) -> UninstallNativeError {
     error("protect uninstall handoff files", io::Error::other(e))
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

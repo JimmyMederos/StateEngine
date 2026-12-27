@@ -235,7 +235,7 @@ impl Snapshot for SqliteSnapshot {
         budget: ReadBudget,
     ) -> StoreResult<Page<MessageRecord>> {
         self.require_local_port()?;
-        self.read_messages(query, budget)
+        self.read_messages_with_delivery(query, budget, false, false, 0)
     }
     fn message_count(&mut self, query: MessageQuery) -> StoreResult<u64> {
         self.require_local_port()?;

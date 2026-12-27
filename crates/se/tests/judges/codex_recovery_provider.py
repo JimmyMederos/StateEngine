@@ -153,7 +153,9 @@ def connection(stream, number, codex_home, saved):
                 else:
                     sandbox = {'type':'dangerFullAccess'}
                 result = {'thread':{'id':thread, 'path':str(rollout)},
-                          'approvalPolicy':params['approvalPolicy'], 'sandbox':sandbox, 'cwd':params['cwd']}
+                          'approvalPolicy':params['approvalPolicy'],
+                          'approvalsReviewer':params['approvalsReviewer'],
+                          'sandbox':sandbox, 'cwd':params['cwd']}
                 session = config.get('shell_environment_policy.set.SE_SESSION', os.environ.get('SE_SESSION'))
                 with saved['lock']:
                     saved['threads'][thread] = (result, session)
