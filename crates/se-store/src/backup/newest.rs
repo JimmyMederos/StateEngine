@@ -31,6 +31,17 @@ mod tests {
 
     type Check = Result<(), Box<dyn std::error::Error>>;
 
+    /// Removed with its owner, once every handle to it is closed.
+    struct Home(std::path::PathBuf);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("test home cleanup failed: {error}");
+            }
+        }
+    }
+
     fn entry(store: &StoreId, serial: u8, through: u64) -> StoreResult<Entry> {
         let id = RecordId::from_parts(1_700_000_000_000 + u64::from(serial), [serial; 10])?;
         Ok(Entry {
@@ -51,10 +62,12 @@ mod tests {
     fn the_last_published_of_two_equal_positions_is_the_newest() -> Check {
         let mut random = [0; 16];
         se_proc::fill_entropy(&mut random)?;
-        let home = std::env::temp_dir().join(format!("se-newest-{}", se_types::hex_lower(&random)));
+        let name = format!("se-newest-{}", se_types::hex_lower(&random));
+        let owner = Home(std::env::temp_dir().join(name));
+        let home = &owner.0;
         let root = home.join("backups");
-        let files = se_proc::NativeStateFiles::create(&home)?;
-        files.prepare_directory(&root)?;
+        // Windows keeps a folder while a handle to it is open.
+        se_proc::NativeStateFiles::create(home)?.prepare_directory(&root)?;
         let store = StoreId::from_parts(1_700_000_000_000, [7; 10])?;
         // Neither the time in the name nor the position tells these two apart.
         for (first, second, newest) in [
@@ -77,12 +90,11 @@ mod tests {
             };
             write_private(&root.join(INDEX), &serde_json::to_vec(&index)?)?;
             let expected = root.join(entry(&store, newest, 7)?.file);
-            assert_eq!(newest_existing(&home, &store)?, Some(expected.clone()));
+            assert_eq!(newest_existing(home, &store)?, Some(expected.clone()));
             std::fs::remove_file(&expected)?;
-            let other = newest_existing(&home, &store)?.ok_or("the other backup is hidden")?;
+            let other = newest_existing(home, &store)?.ok_or("the other backup is hidden")?;
             assert_ne!(other, expected);
         }
-        std::fs::remove_dir_all(&home)?;
         Ok(())
     }
 

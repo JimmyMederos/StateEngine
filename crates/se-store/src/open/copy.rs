@@ -13,6 +13,7 @@ mod tests;
 
 const DATABASE: &str = "state.db";
 const LOG: &str = "state.db-wal";
+const JOURNAL: &str = "state.db-journal";
 /// A log no longer than its own header holds no change.
 const LOG_HEADER: usize = 32;
 const CHUNK: usize = 256 * 1024;
@@ -20,8 +21,6 @@ const CHUNK: usize = 256 * 1024;
 const LARGEST: u64 = 1024 * 1024 * 1024;
 /// How long one copy may take, beside the time its size allows it.
 const COPY_WAIT: Duration = Duration::from_secs(5);
-/// How often a file that failed its checks is looked at again.
-const LOOKS: usize = 3;
 /// File systems stamp a write with a clock that ticks at least this often.
 const CLOCK_TICK: Duration = Duration::from_millis(20);
 
@@ -119,10 +118,7 @@ impl PrivateCopy {
         let directory = std::mem::take(&mut self.directory);
         fs::remove_dir_all(&directory).map_err(|error| {
             let mut error = io(error, &directory, StoreIoStage::Stage);
-            error.remedy.text = format!(
-                "Delete {}: it is a private copy of the store that this command no longer needs. The state home was not changed.",
-                directory.display()
-            );
+            leave_behind(&mut error, directory);
             error
         })
     }
@@ -166,20 +162,29 @@ impl PrivateCopy {
             self.write(LOG, &mut open_source(&files, home, LOG)?, allowance)?;
             true
         } else {
-            // Without a log no checkpoint is under way, so the file is complete
-            // now. The copy is that file only if nothing wrote to it since. A
-            // second reading alone cannot tell: writes that go back and forth
-            // between two states can show both readings the same mixture.
+            // Without a log no checkpoint is under way, and without a journal
+            // no change that would need one, so the file is complete now. The
+            // copy is that file only if nothing wrote to it since. Reading it
+            // twice is no proof: writes that go back and forth between two
+            // states can show both readings the same mixture. Nor is SQLite's
+            // change counter in the header: in WAL mode it moves only when
+            // page 1 does, not with every commit. The stamp is: a checkpoint
+            // writes this file, and that moves its time at once, even while
+            // the writer keeps the file open.
+            let journal = || untouched::sidecar_bytes(home, JOURNAL);
             let stamp = Stamp::settled(&database).map_err(|e| io(e, &path, StoreIoStage::Open))?;
+            let before = journal()?;
             self.write(DATABASE, &mut database, allowance)?;
-            log_generation(&files, home)?.is_none()
+            before == 0
+                && log_generation(&files, home)?.is_none()
                 && self.matches(DATABASE, &mut database, allowance)?
                 && Stamp::of(&database).map_err(|e| io(e, &path, StoreIoStage::Open))? == stamp
+                && journal()? == 0
         };
         if !settled || log_generation(&files, home)? != generation || named()? != identity {
             return Err(moving(home));
         }
-        Ok(())
+        allowance.spend(0)
     }
 
     fn write(&self, name: &str, source: &mut File, allowance: &mut Allowance) -> StoreResult<()> {
@@ -198,7 +203,7 @@ impl PrivateCopy {
             allowance.spend(chunk.len())?;
             target.write_all(&chunk).map_err(failed)?;
         }
-        Ok(())
+        allowance.spend(0)
     }
 
     fn matches(
@@ -275,8 +280,18 @@ pub(super) fn ended<T>(read: StoreResult<T>, removed: StoreResult<()>) -> StoreR
         return Err(left);
     }
     error.cause.push_str(&format!("; {}", left.cause));
-    error.remedy.text = format!("{} {}", error.remedy.text, left.remedy.text);
+    if let StoreDetail::LeftBehind { directory, .. } = left.detail {
+        leave_behind(&mut error, directory);
+    }
     Err(error)
+}
+
+fn leave_behind(error: &mut StoreError, directory: PathBuf) {
+    let first = std::mem::replace(&mut error.detail, StoreDetail::None);
+    error.detail = StoreDetail::LeftBehind {
+        directory,
+        first: Box::new(first),
+    };
 }
 
 impl Drop for PrivateCopy {
@@ -338,32 +353,22 @@ fn open_source(files: &NativeStateFiles, home: &Path, name: &str) -> StoreResult
     open_present(files, home, name)?.ok_or_else(|| moving(home))
 }
 
-/// Open one of the home's own files, or nothing when it is absent.
+/// Open one of the home's own files, or nothing when it is absent. SQLite may
+/// remove its log between the opening and the checks of what was opened. Only
+/// that means the store is moving; a file that is there and unsafe is refused.
 fn open_present(files: &NativeStateFiles, home: &Path, name: &str) -> StoreResult<Option<File>> {
     let path = home.join(name);
-    steady(home, &path, || files.readback(&path))
-}
-
-/// SQLite removes and creates its log at any moment, so the checks of a file's
-/// ownership can meet one that has just lost its name. Such a file is gone or
-/// passes when looked at again; one that is really unsafe fails every time.
-fn steady<T>(
-    home: &Path,
-    path: &Path,
-    read: impl Fn() -> std::result::Result<Option<T>, se_proc::StateFileError>,
-) -> StoreResult<Option<T>> {
-    let error = match read() {
-        Ok(found) => return Ok(found),
-        Err(error) => error,
-    };
-    for _ in 0..LOOKS {
-        let gone = fs::symlink_metadata(path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        if gone || read().is_ok() {
-            return Err(moving(home));
+    files.readback(&path).map_err(|error| {
+        let gone = || {
+            fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        if error.is_unlinked() || gone() {
+            moving(home)
+        } else {
+            unreadable(error)
         }
-    }
-    Err(unreadable(error))
+    })
 }
 
 fn unreadable(error: se_proc::StateFileError) -> Box<StoreError> {

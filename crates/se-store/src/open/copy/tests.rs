@@ -192,8 +192,13 @@ fn a_copy_that_will_not_go_is_named_beside_the_first_error() -> Check {
         fs::remove_dir_all(&directory)?;
         let error = error.err().ok_or("the leftover copy was not reported")?;
         assert!(error.cause.contains("the first error"), "{error:?}");
-        let named = directory.display().to_string();
-        assert!(error.remedy.text.contains(&named), "{error:?}");
+        let StoreDetail::LeftBehind {
+            directory: named, ..
+        } = &error.detail
+        else {
+            return Err(format!("the folder is not named: {error:?}").into());
+        };
+        assert_eq!(*named, directory);
         // Busy is retried, which would forget the folder.
         assert_ne!(error.code, StoreErrorCode::Busy);
     }
@@ -202,33 +207,59 @@ fn a_copy_that_will_not_go_is_named_beside_the_first_error() -> Check {
 
 #[cfg(unix)]
 #[test]
-fn a_log_that_vanishes_is_retried_and_an_unsafe_one_is_refused() -> Check {
-    use std::{cell::Cell, os::unix::fs::PermissionsExt};
+fn a_log_removed_while_it_is_opened_is_never_called_unsafe() -> Check {
+    use std::os::unix::fs::OpenOptionsExt;
     let home = Home::new()?;
     let files = NativeStateFiles::open(&home.0)?;
-    let (database, log) = (home.0.join(DATABASE), home.0.join(LOG));
-    fs::write(&log, [7; 4 * LOG_HEADER])?;
-    fs::set_permissions(&log, fs::Permissions::from_mode(0o644))?;
-    assert!(files.readback(&log).is_err());
+    let log = home.0.join(LOG);
+    let stop = AtomicBool::new(false);
+    let (writer, read) = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| -> std::io::Result<()> {
+            while !stop.load(Ordering::Relaxed) {
+                let mut options = File::options();
+                options.write(true).create_new(true).mode(0o600);
+                options.open(&log)?.write_all(&[7; 2 * LOG_HEADER])?;
+                fs::remove_file(&log)?;
+            }
+            Ok(())
+        });
+        let until = Instant::now() + Duration::from_secs(1);
+        let mut read = Ok(());
+        while read.is_ok() && Instant::now() < until {
+            read = match log_generation(&files, &home.0) {
+                Err(error) if error.code != StoreErrorCode::Busy => Err(error),
+                Ok(_) | Err(_) => Ok(()),
+            };
+        }
+        stop.store(true, Ordering::Relaxed);
+        (writer.join(), read)
+    });
+    writer.map_err(|_| "the writer panicked")??;
+    Ok(read?)
+}
 
-    // Unsafe every time it is looked at.
+#[cfg(unix)]
+#[test]
+fn an_unsafe_log_is_refused_and_never_retried() -> Check {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new()?;
+    let log = home.0.join(LOG);
+    fs::write(&log, [7; 2 * LOG_HEADER])?;
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o644))?;
     let refused = PrivateCopy::take(&home.0)
         .err()
         .ok_or("the unsafe log was read")?;
     assert_eq!(refused.code, StoreErrorCode::Unreadable, "{refused:?}");
+    Ok(())
+}
 
-    // Failed its checks once, and a sound file has taken the name since.
-    let looks = Cell::new(0);
-    let replaced = steady(&home.0, &database, || {
-        looks.set(looks.get() + 1);
-        files.readback(if looks.get() == 1 { &log } else { &database })
-    });
-    let replaced = replaced.err().ok_or("a replaced file was read")?;
-    assert_eq!(replaced.code, StoreErrorCode::Busy, "{replaced:?}");
-
-    // Failed its checks because its name was already gone.
-    let gone = steady(&home.0, &home.0.join("gone"), || files.readback(&log));
-    let gone = gone.err().ok_or("a vanished file was read")?;
-    assert_eq!(gone.code, StoreErrorCode::Busy, "{gone:?}");
+#[test]
+fn a_store_with_an_unfinished_journal_is_not_copied() -> Check {
+    let home = Home::new()?;
+    fs::write(home.0.join(JOURNAL), b"unfinished")?;
+    let refused = PrivateCopy::take(&home.0)
+        .err()
+        .ok_or("the changing store was copied")?;
+    assert_eq!(refused.code, StoreErrorCode::Busy, "{refused:?}");
     Ok(())
 }

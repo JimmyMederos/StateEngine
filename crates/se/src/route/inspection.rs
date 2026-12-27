@@ -98,14 +98,30 @@ impl Inspection {
     }
 }
 
-/// `error`, also telling its reader about the private copy that stays behind.
-fn leaving(mut error: SeError, left: SeError) -> SeError {
-    let cx = RenderCx::default();
-    if let (Ok(mut remedy), Ok(also)) = (error.body.remedy(&cx), left.body.remedy(&cx)) {
-        remedy.text = format!("{}. {}", remedy.text.trim_end_matches('.'), also.text);
+/// `error`, also telling its reader what else went wrong, such as a private copy
+/// that stays behind. A cause alone is never shown, so the remedy says it too.
+pub(super) fn leaving(mut error: SeError, left: SeError) -> SeError {
+    if let Ok(mut remedy) = error.body.remedy(&RenderCx::default()) {
+        remedy.text = format!(
+            "{}. Also: {}",
+            remedy.text.trim_end_matches('.'),
+            told(&left)
+        );
         error.body = error.body.with_remedy(remedy);
     }
-    error.with_cause(left)
+    if error.cause.is_none() {
+        return error.with_cause(left);
+    }
+    error
+}
+
+/// What went wrong and what to do about it.
+fn told(error: &SeError) -> String {
+    let message = error.body.message();
+    match error.body.remedy(&RenderCx::default()) {
+        Ok(remedy) => format!("{message}. {}", remedy.text),
+        Err(_) => message,
+    }
 }
 
 /// Add what only a read-only inspection reports to an ordinary status.
@@ -118,7 +134,7 @@ fn describe(cx: &Bootstrap, output: &mut AnyOutput, schema: StoreSchema, retired
         status.value.pending.push(PendingFact {
             what: "private copy".into(),
             since: None,
-            detail: error.body.message(),
+            detail: told(&error),
         });
     }
     report_schema(cx, &mut status.value, Some(schema));

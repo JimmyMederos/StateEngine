@@ -125,6 +125,12 @@ pub enum StoreDetail {
         backups: std::path::PathBuf,
         newest_backup: se_types::Read<String>,
     },
+    /// Beside the error itself, a private copy of the store stayed in this
+    /// folder. `first` is the detail the error has without it.
+    LeftBehind {
+        directory: std::path::PathBuf,
+        first: Box<StoreDetail>,
+    },
     Request {
         scope: Scope,
         actor: Actor,

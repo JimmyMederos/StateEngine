@@ -62,7 +62,8 @@ pub fn up(
             Err(refusal) if matches!(refusal.code(), Code::NeedsMigration | Code::StoreTooNew) => {
                 refusal.with_cause(error)
             }
-            Ok(()) | Err(_) => error,
+            Err(other) => super::inspection::leaving(error, other),
+            Ok(()) => error,
         }
     })?;
     #[cfg(feature = "remote")]

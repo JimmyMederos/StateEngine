@@ -127,6 +127,9 @@ fn metadata(file: &File, path: &Path, directory: bool, check_security: bool) -> 
             path,
         ));
     }
+    if !directory && info.nNumberOfLinks == 0 {
+        return Err(unlinked("state file was removed", path));
+    }
     if !directory && info.nNumberOfLinks != 1 {
         return Err(unsafe_path("state file has external hard links", path));
     }
