@@ -34,7 +34,8 @@ pub fn start(
     machine: MachineId,
     bound: &se_host::client::lease::Deadline,
 ) -> std::result::Result<StartedHost, Box<StartupFailure>> {
-    start_with_origin(home, configuration, machine, StartupOrigin::Explicit, bound)
+    let origin = StartupOrigin::Explicit(MigrationPolicy::Upgrade);
+    start_with_origin(home, configuration, machine, origin, bound)
 }
 /// Automatic callers select the same native handshake and custody protocol;
 /// only the empty-host residency policy differs after authenticated readiness.

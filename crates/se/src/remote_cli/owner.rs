@@ -3,7 +3,7 @@ use super::{OwnerCommands, Presentation, grammar, init, pair, permissions, progr
 use clap::ArgMatches;
 use se_core::ops::{AnyOp, AnyOutput, HelpOutput, Validate};
 use se_host::remote::OwnerInput;
-use se_types::{Result, SeError, terminal};
+use se_types::{Detail, Result, SeError, details, terminal};
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -96,6 +96,15 @@ fn run<H: OwnerCommands + Presentation + 'static>(
     // Saved bindings from earlier releases omit the flag, but this private
     // pipe always owes the source a structured native refusal.
     let json = m.get_flag("json") || name == "__authorize";
+    if m.get_flag("read-only") && !m.get_flag("help") {
+        let error = SeError::new(Detail::UsageUnknownFlag(details::UsageUnknownFlag {
+            flag: "--read-only".into(),
+            command: format!("se remote {name}"),
+            reason: se_cli_spec::NOT_READ_ONLY.into(),
+        }));
+        let cx = se_types::RenderCx::default();
+        return host.write_error(&error, &cx, json, &mut stdout, &mut stderr);
+    }
     if name == "permissions" && !m.get_flag("help") {
         return permissions::command(m, json, &mut stdout, &mut stderr, host);
     }

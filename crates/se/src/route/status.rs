@@ -340,14 +340,22 @@ fn git_observation(
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (project, watched);
     #[cfg(any(windows, target_os = "macos"))]
-    let observed = super::git_state::observe_cached_watched(
-        std::path::Path::new(root),
-        files,
-        &cx.home,
-        watched_git,
-    );
+    let observe = || {
+        super::git_state::observe_cached_watched(
+            std::path::Path::new(root),
+            files,
+            &cx.home,
+            watched_git,
+        )
+    };
     #[cfg(not(any(windows, target_os = "macos")))]
-    let observed = super::git_state::observe_cached(std::path::Path::new(root), files, &cx.home);
+    let observe = || super::git_state::observe_cached(std::path::Path::new(root), files, &cx.home);
+    // The cached observation may save a commit count in the home.
+    let observed = if cx.read_only() {
+        super::git_state::observe(std::path::Path::new(root))
+    } else {
+        observe()
+    };
     match observed {
         Ok(observed) => {
             if let Some(view) = &observed

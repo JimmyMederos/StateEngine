@@ -11,7 +11,7 @@ use se_host::client::{
     BlockingIpcClient,
     lease::{Deadline, StopRequest},
 };
-use se_types::{Result, SeError};
+use se_types::{Code, Result, SeError};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::num::NonZeroU32;
 #[path = "runtime/already_down.rs"]
@@ -32,7 +32,7 @@ pub fn up(
     cx: &Bootstrap,
     files: &Files,
     caller: &Caller,
-    _input: RuntimeUp,
+    input: RuntimeUp,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<AnyOutput> {
     if caller.owner.is_none() {
@@ -47,7 +47,25 @@ pub fn up(
         endpoint_recovery,
         process,
         started,
-    } = rendezvous(cx, files, &mut options, &bound, diagnostic)?;
+    } = rendezvous(
+        cx,
+        files,
+        &mut options,
+        &bound,
+        input.migration(),
+        diagnostic,
+    )
+    .map_err(|error| {
+        // A detached host reports its refusal as text. If the store's schema
+        // is why, answer with the typed refusal the check before it gives.
+        match super::inspection::check_start(&input, &cx.home) {
+            Err(refusal) if matches!(refusal.code(), Code::NeedsMigration | Code::StoreTooNew) => {
+                refusal.with_cause(error)
+            }
+            Err(other) => super::inspection::leaving(error, other),
+            Ok(()) => error,
+        }
+    })?;
     #[cfg(feature = "remote")]
     if let Some(notice) = se_host::remote::startup_notice(files, &cx.home)? {
         diagnostic(&notice).map_err(|error| {
@@ -84,6 +102,7 @@ fn rendezvous(
     files: &Files,
     options: &mut se_host::client::ClientOptions,
     bound: &Deadline,
+    migration: se_store::MigrationPolicy,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<Rendezvoused> {
     let mut recovery = None;
@@ -95,7 +114,7 @@ fn rendezvous(
             files,
             bound,
             diagnostic,
-            crate::runtime::host::StartupOrigin::Explicit,
+            crate::runtime::host::StartupOrigin::Explicit(migration),
             &mut recovery,
         )?;
         started |= host.started;
@@ -130,6 +149,7 @@ fn rendezvous(
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub fn foreground(
     cx: &Bootstrap,
+    migration: se_store::MigrationPolicy,
     ready: &mut (dyn FnMut(AnyOutput) -> Result<()> + Send),
 ) -> Result<u8> {
     let setup = super::setup::inspect_phase(&cx.home, None)?;
@@ -171,7 +191,8 @@ pub fn foreground(
     };
     drop(reader);
     drop(files);
-    crate::runtime::host::foreground(cx.home.clone(), configuration, machine, &mut |listener| {
+    let home = cx.home.clone();
+    crate::runtime::host::foreground(home, configuration, machine, migration, &mut |listener| {
         let endpoint = listener.endpoint();
         let bound = Deadline::from_options(&execute::options())?;
         ready(
@@ -264,7 +285,9 @@ pub fn down<R: se_store::ReadStore>(
                             use std::io::Write;
                             writeln!(std::io::stderr().lock(), "{message}")
                         },
-                        crate::runtime::host::StartupOrigin::Explicit,
+                        crate::runtime::host::StartupOrigin::Explicit(
+                            se_store::MigrationPolicy::Upgrade,
+                        ),
                         &mut None,
                     )?
                     .endpoint;

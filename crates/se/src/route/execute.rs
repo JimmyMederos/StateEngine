@@ -136,11 +136,11 @@ pub(super) struct RouteContext<'a> {
     pub(super) observation_deadline: std::time::Instant,
 }
 
-type OpenedStore = (
+pub(super) type OpenedStore = (
     Files,
     se_store::SqliteReader,
     se_store::ReadPhase,
-    Option<std::fs::File>,
+    Option<se_store::IdleHome>,
 );
 
 fn open_store_for_op(
@@ -148,6 +148,9 @@ fn open_store_for_op(
     op: &AnyOp,
     allow_immutable: bool,
 ) -> Result<ControlFlow<AnyOutput, OpenedStore>> {
+    if cx.read_only() {
+        return super::inspection::open_status(cx);
+    }
     let timestamp = se_core::ops::receipt::timestamp(now_us()?)?;
     if matches!(op, AnyOp::ProjectStatus(_)) {
         if allow_immutable {
@@ -201,14 +204,16 @@ fn dispatch_with_cold_recovery(
             ControlFlow::Break(output) => return Ok(output),
             ControlFlow::Continue(opened) => opened,
         };
-        match dispatch_opened(
+        let inspection = super::inspection::Inspection::begin(cx, &opened);
+        let dispatched = dispatch_opened(
             cx,
             op,
             opened,
             observation_deadline,
             recover_cold,
             diagnostic,
-        )? {
+        );
+        match inspection.end(cx, dispatched)? {
             ControlFlow::Break(output) => return Ok(output),
             ControlFlow::Continue(retry_op) => {
                 op = retry_op;
@@ -216,6 +221,33 @@ fn dispatch_with_cold_recovery(
             }
         }
     }
+}
+
+/// Settle the project and exact targets this operation acts on, and narrow the
+/// caller's read to them.
+fn select_targets(
+    cx: &Bootstrap,
+    reader: &se_store::SqliteReader,
+    snapshot: &mut se_store::SqliteSnapshot,
+    caller: &mut admit::Caller,
+    op: &mut AnyOp,
+) -> Result<se_core::ops::CliSelections> {
+    super::watch_targets::prepare(op, &caller.admission, snapshot)?;
+    let mut selections = cx.selections.clone();
+    super::chief::select_scope(cx, reader, snapshot, caller, &mut selections, op)?;
+    if let se_store::Scope::Project(project) = &caller.admission.scope {
+        snapshot
+            .select_project(project.clone())
+            .map_err(|e| store_error(&e))?;
+    }
+    // The native watch route admits the machine owner and checks ownership
+    // of the exact targets resolved here.
+    if let AnyOp::ClientWatch(input) = op {
+        super::watch_targets::resolve(input, &caller.admission, snapshot)?;
+    } else if let se_store::Scope::Project(project) = &caller.admission.scope {
+        selections.project = Some(project.clone());
+    }
+    Ok(selections)
 }
 
 fn dispatch_opened(
@@ -258,21 +290,7 @@ fn dispatch_opened(
     let mut snapshot = phase
         .into_snapshot(se_core::admission::read_scope(&caller.admission))
         .map_err(|e| store_error(&e))?;
-    super::watch_targets::prepare(&mut op, &caller.admission, &mut snapshot)?;
-    let mut selections = cx.selections.clone();
-    super::chief::select_scope(cx, &mut snapshot, &mut caller, &mut selections, &mut op)?;
-    if let se_store::Scope::Project(project) = &caller.admission.scope {
-        snapshot
-            .select_project(project.clone())
-            .map_err(|e| store_error(&e))?;
-    }
-    // The native watch route admits the machine owner and checks ownership
-    // of the exact targets resolved here.
-    if let AnyOp::ClientWatch(input) = &mut op {
-        super::watch_targets::resolve(input, &caller.admission, &mut snapshot)?;
-    } else if let se_store::Scope::Project(project) = &caller.admission.scope {
-        selections.project = Some(project.clone());
-    }
+    let selections = select_targets(cx, &reader, &mut snapshot, &mut caller, &mut op)?;
     let seat_without_session = cx
         .selections
         .act_as
@@ -292,7 +310,8 @@ fn dispatch_opened(
     if matches!(op, AnyOp::ProjectStatus(_)) {
         let held = stopped_lock.is_some();
         let result = super::status_dispatch::dispatch(ctx, &op, snapshot, owner, held);
-        let sidecars_clean = !held || SqliteFactory::sidecars_absent(&cx.home);
+        // A read-only inspection already chose an open that suits the sidecars.
+        let sidecars_clean = !held || cx.read_only() || SqliteFactory::sidecars_absent(&cx.home);
         // Release the immutable reader and exclusive stopped-home lock as soon
         // as SQLite reads finish so deferred Git observation never holds
         // `runtime.lock`.

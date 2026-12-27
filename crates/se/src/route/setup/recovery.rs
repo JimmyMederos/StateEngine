@@ -229,6 +229,13 @@ pub(super) fn corrupt_remedy(root: &Path) -> Result<String> {
     remedy(root, true)
 }
 
+/// Whether `text` already is a [`corrupt_remedy`]. Two of them for one home
+/// differ in the time they name, so they are told by what they all share.
+pub(super) fn is_corrupt_remedy(text: &str) -> bool {
+    text.contains("BEGIN SE RESTORE COMMAND")
+        || text.starts_with(se_core::ops::AgentCommand::HOME_UNAVAILABLE)
+}
+
 /// With a verified automatic backup the remedy is `se restore`, which keeps the
 /// damaged files itself. Otherwise the reason it is not offered, so the manual
 /// path below can say why it is the step.

@@ -330,6 +330,10 @@ fn page_limit() -> u16 {
 pub struct RuntimeUp {
     #[serde(default)]
     pub foreground: bool,
+    /// Refuse with `needs-migration`, before any file changes, when starting
+    /// this build's host would upgrade the store's schema.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_migrate: bool,
     pub idempotency_key: IdempotencyKey,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -344,6 +348,15 @@ pub struct RuntimeDown {
     /// external seat or pending claim is live in the host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub if_idle: bool,
+}
+impl RuntimeUp {
+    pub fn migration(&self) -> se_store::MigrationPolicy {
+        if self.no_migrate {
+            se_store::MigrationPolicy::Refuse
+        } else {
+            se_store::MigrationPolicy::Upgrade
+        }
+    }
 }
 impl RuntimeDown {
     /// Stop whatever host runs, and everything in it.

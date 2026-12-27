@@ -266,6 +266,13 @@ pub fn mcp_options(args: &[OsString]) -> Option<se_types::Result<McpOptions>> {
                 "MCP session identity and request keys come from each protocol call",
             ));
         }
+        if m.get_flag("read-only") {
+            return Err(ops::unknown_flag(
+                "--read-only",
+                "se mcp",
+                "only se status inspects a home read-only",
+            ));
+        }
         if m.get_flag("json") || m.get_flag("quiet") {
             return Err(SeError::invalid(
                 "MCP output flags",

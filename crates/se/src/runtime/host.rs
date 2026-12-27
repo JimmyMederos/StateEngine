@@ -27,6 +27,8 @@ pub(crate) mod startup_log;
 pub(crate) use child::foreground;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use launch::{StartedHost, StartupFailure, start, start_with_origin};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use se_store::MigrationPolicy;
 
 use se_types::{Result, SeError};
 use std::ffi::OsString;
@@ -41,15 +43,31 @@ fn report(line: std::fmt::Arguments<'_>) {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StartupOrigin {
-    Explicit,
+    Explicit(MigrationPolicy),
     Automatic,
 }
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl StartupOrigin {
     fn frame(self) -> &'static str {
         match self {
-            Self::Explicit => "explicit",
+            Self::Explicit(MigrationPolicy::Upgrade) => "explicit",
+            Self::Explicit(MigrationPolicy::Refuse) => "explicit-no-migrate",
             Self::Automatic => "automatic",
+        }
+    }
+    fn from_frame(frame: &std::ffi::OsStr) -> Option<Self> {
+        [
+            Self::Explicit(MigrationPolicy::Upgrade),
+            Self::Explicit(MigrationPolicy::Refuse),
+            Self::Automatic,
+        ]
+        .into_iter()
+        .find(|origin| frame == origin.frame())
+    }
+    fn migration(self) -> MigrationPolicy {
+        match self {
+            Self::Explicit(migration) => migration,
+            Self::Automatic => MigrationPolicy::Upgrade,
         }
     }
 }

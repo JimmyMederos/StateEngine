@@ -203,10 +203,9 @@ pub fn set_temp_store(c: &Connection, path: &Path, memory: bool) -> StoreResult<
     })();
     result.map_err(|error| context(error, path, StoreIoStage::PragmaReadback))
 }
-/// Store header without the head scan: schema gate, id, incarnation and
-/// state. The background checkpoint task validates its lease through this
-/// instead of paying for the latest event position on every tick.
-pub fn header(c: &Connection) -> StoreResult<(u32, StoreId, u64, StoreState)> {
+/// The schema version this StateEngine store records, whether or not this
+/// build can read that schema.
+pub fn recorded_schema(c: &Connection) -> StoreResult<u32> {
     let app: u32 = c
         .query_row("PRAGMA application_id", [], |r| {
             crate::sql::sql_value::value(r, 0)
@@ -218,11 +217,16 @@ pub fn header(c: &Connection) -> StoreResult<(u32, StoreId, u64, StoreState)> {
             "state.db application_id differs",
         ));
     }
-    let version: u32 = c
-        .query_row("PRAGMA user_version", [], |r| {
-            crate::sql::sql_value::value(r, 0)
-        })
-        .map_err(sql)?;
+    c.query_row("PRAGMA user_version", [], |r| {
+        crate::sql::sql_value::value(r, 0)
+    })
+    .map_err(sql)
+}
+/// Store header without the head scan: schema gate, id, incarnation and
+/// state. The background checkpoint task validates its lease through this
+/// instead of paying for the latest event position on every tick.
+pub fn header(c: &Connection) -> StoreResult<(u32, StoreId, u64, StoreState)> {
+    let version = recorded_schema(c)?;
     if !(MIN_SCHEMA..=SCHEMA).contains(&version) {
         return Err(fail(
             if version > SCHEMA {

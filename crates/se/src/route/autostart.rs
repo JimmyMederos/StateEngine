@@ -345,12 +345,15 @@ fn endpoint_start(
     bound: &Deadline,
 ) -> std::result::Result<crate::runtime::host::StartedHost, Box<StartupFailure>> {
     match origin {
-        StartupOrigin::Explicit => crate::runtime::host::start(home, configuration, machine, bound),
-        StartupOrigin::Automatic => {
+        StartupOrigin::Explicit(se_store::MigrationPolicy::Upgrade) => {
+            crate::runtime::host::start(home, configuration, machine, bound)
+        }
+        StartupOrigin::Explicit(se_store::MigrationPolicy::Refuse) | StartupOrigin::Automatic => {
             crate::runtime::host::start_with_origin(home, configuration, machine, origin, bound)
         }
     }
 }
+
 fn report_started(
     started: &crate::runtime::host::StartedHost,
     home: &std::path::Path,
@@ -367,7 +370,7 @@ fn report_started(
                 .with_cause(error)
         })?;
     }
-    if matches!(origin, StartupOrigin::Explicit) {
+    if matches!(origin, StartupOrigin::Explicit(_)) {
         super::process::from_identity(&started.ready.identity, bound)?;
     }
     if matches!(origin, StartupOrigin::Automatic)
@@ -383,7 +386,7 @@ fn report_started(
                 .with_cause(error)
         })?;
     }
-    if matches!(origin, StartupOrigin::Explicit)
+    if matches!(origin, StartupOrigin::Explicit(_))
         && !matches!(started.detachment_record, Read::Present { .. })
     {
         let reason = match &started.detachment_record {

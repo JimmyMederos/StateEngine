@@ -61,12 +61,12 @@ fn metadata(file: &File, path: &Path, directory: bool) -> Result<std::fs::Metada
     if !directory && !meta.is_file() {
         observed.push("not a regular file".to_owned());
     }
+    let required = "require owner-only native regular file/directory";
+    if !directory && meta.nlink() == 0 && observed.len() == 1 {
+        return Err(unlinked(required, path));
+    }
     if !observed.is_empty() {
-        return Err(unsafe_path_observed(
-            "require owner-only native regular file/directory",
-            path,
-            observed.join("; "),
-        ));
+        return Err(unsafe_path_observed(required, path, observed.join("; ")));
     }
     #[cfg(target_os = "macos")]
     acl::verify(file, meta.uid(), path)?;
@@ -689,4 +689,44 @@ impl Directory {
 /// Shared with the native creator; callers retain the directory being checked.
 pub(super) fn validate_ancestor(file: &File, path: &Path) -> Result<()> {
     ancestors::validate(file, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn only_a_sound_file_without_a_name_counts_as_unlinked() -> std::result::Result<(), io::Error> {
+        let name = |label: &str| {
+            std::env::temp_dir().join(format!("se-unlinked-{label}-{}", std::process::id()))
+        };
+        let (path, other) = (name("file"), name("other"));
+        let refused = |file: &File| {
+            metadata(file, &path, false)
+                .err()
+                .ok_or_else(|| io::Error::other("the file was accepted"))
+        };
+        for (mode, named, unlinked) in [
+            (0o600, false, true),
+            (0o644, false, false),
+            (0o600, true, false),
+        ] {
+            let file = File::create(&path)?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            if named {
+                fs::hard_link(&path, &other)?;
+                assert!(!refused(&file)?.is_unlinked());
+                fs::remove_file(&other)?;
+            }
+            fs::remove_file(&path)?;
+            let error = refused(&file)?;
+            assert_eq!(error.is_unlinked(), unlinked || named, "{error}");
+            assert!(
+                error.to_string().contains("0 hard links on one name"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
 }

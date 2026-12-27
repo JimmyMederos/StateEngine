@@ -1,6 +1,8 @@
 //! Public native host migration consumer; no private migration implementation.
 #[path = "../../se-store/tests/support/historical_schema.rs"]
 mod historical_schema;
+#[path = "support/home_snapshot.rs"]
+mod home_snapshot;
 #[path = "../../se-host/tests/support/wave2_host_fixture.rs"]
 mod support;
 use se_host::{HostedRuntime, initialize_host_process};
@@ -291,5 +293,92 @@ fn channel_schema_upgrade_preserves_schema_five_mail_and_original_backup() -> Ch
     );
     assert!(mail.read.is_none());
     snapshot.close()?;
+    Ok(())
+}
+
+/// Start a real host that may not migrate; the refusal must leave no backup, no
+/// upgrade and no other change in the home, SQLite's own files included.
+fn refused_start(f: &Fixture) -> Result<se_types::SeError, Box<dyn std::error::Error>> {
+    let initialized = initialize_host_process()?;
+    let home = &f.options.state_directory;
+    let before = home_snapshot::snapshot(home)?;
+    let mut options = start(f)?;
+    options.migration = MigrationPolicy::Refuse;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()?;
+    let refused = rt.block_on(async {
+        HostedRuntime::prepare(initialized, options, rt.handle().clone(), &bound()?)
+            .await
+            .err()
+            .ok_or("the host prepared a store it may not open")
+            .map_err(Box::<dyn std::error::Error>::from)
+    })?;
+    assert_eq!(home_snapshot::snapshot(home)?, before);
+    Ok(refused)
+}
+
+#[test]
+fn a_host_that_may_not_migrate_refuses_before_any_backup_or_write() -> Check {
+    let f = Fixture::new()?;
+    schema_four(&f)?;
+    let refused = refused_start(&f)?;
+    let se_types::Detail::NeedsMigration(detail) = refused.body.detail() else {
+        return Err(format!("wrong refusal: {refused}").into());
+    };
+    assert_eq!(detail.schema_version, 4);
+    Ok(())
+}
+
+fn record_schema(f: &Fixture, version: u32) -> Check {
+    seed(f)?;
+    let db = rusqlite::Connection::open(f.options.state_directory.join("state.db"))?;
+    db.pragma_update(None, "user_version", version)?;
+    db.close().map_err(|(_, error)| error)?;
+    Ok(())
+}
+
+#[test]
+fn a_host_that_may_not_migrate_refuses_a_newer_store_untouched() -> Check {
+    let f = Fixture::new()?;
+    record_schema(&f, StoreSchema::SUPPORTED + 1)?;
+    let refused = refused_start(&f)?;
+    let se_types::Detail::StoreTooNew(detail) = refused.body.detail() else {
+        return Err(format!("wrong refusal: {refused}").into());
+    };
+    assert_eq!(detail.store_version, u64::from(StoreSchema::SUPPORTED) + 1);
+    assert_eq!(detail.supported, u64::from(StoreSchema::SUPPORTED));
+    Ok(())
+}
+
+#[test]
+fn a_host_that_may_not_migrate_refuses_an_unsupported_store_untouched() -> Check {
+    let f = Fixture::new()?;
+    record_schema(&f, 0)?;
+    let refused = refused_start(&f)?;
+    assert!(refused.to_string().contains("schema 0"), "{refused}");
+    Ok(())
+}
+
+/// The last check before the writable open, for a store that changed after
+/// every earlier one.
+#[test]
+fn the_host_writer_refuses_an_older_store_it_may_not_migrate() -> Check {
+    let f = Fixture::new()?;
+    schema_four(&f)?;
+    let home = &f.options.state_directory;
+    let before = home_snapshot::snapshot(home)?;
+    let lease = Lease::acquire(home, LeaseMode::Host, Some(f.store.clone()))?;
+    let refused =
+        SqliteFactory::open_host_writer(&f.options, lease.as_ref(), MigrationPolicy::Refuse)
+            .err()
+            .ok_or("the writer opened a store it may not upgrade")?;
+    assert_eq!(refused.code, StoreErrorCode::MigrationRequired);
+    assert!(
+        matches!(refused.detail, StoreDetail::NeedsMigration { found: 4, .. }),
+        "{refused:?}"
+    );
+    assert_eq!(home_snapshot::snapshot(home)?, before);
     Ok(())
 }

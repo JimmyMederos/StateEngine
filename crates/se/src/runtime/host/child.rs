@@ -78,15 +78,8 @@ fn receive_inner(guard: &mut Option<se_proc::RuntimeBootstrap>) -> Result<u8> {
     if tag != "host" {
         return Err(invalid("the private host frame discriminator"));
     }
-    let auto_start = if origin == "automatic" {
-        true
-    } else if origin == "explicit" {
-        false
-    } else {
-        return Err(invalid(
-            "an explicit or automatic authenticated startup origin",
-        ));
-    };
+    let origin = StartupOrigin::from_frame(origin)
+        .ok_or_else(|| invalid("an explicit or automatic authenticated startup origin"))?;
     let home = PathBuf::from(home);
     let configuration = PathBuf::from(configuration);
     if !home.is_absolute() || !configuration.is_absolute() {
@@ -111,7 +104,7 @@ fn receive_inner(guard: &mut Option<se_proc::RuntimeBootstrap>) -> Result<u8> {
             configuration,
             machine: persisted,
             generation,
-            auto_start,
+            origin,
             #[cfg(unix)]
             socket_paths: se_proc::native_ipc::UnixSocketPaths {
                 runtime_directory: (!runtime_directory.is_empty())
@@ -131,6 +124,7 @@ pub(crate) fn foreground(
     home: PathBuf,
     configuration: PathBuf,
     machine: se_types::MachineId,
+    migration: se_store::MigrationPolicy,
     ready: &mut (dyn FnMut(&se_host::HostedListener) -> Result<()> + Send),
 ) -> Result<u8> {
     let mut bytes = [0; 8];
@@ -144,7 +138,7 @@ pub(crate) fn foreground(
             configuration,
             machine,
             generation,
-            auto_start: false,
+            origin: StartupOrigin::Explicit(migration),
             #[cfg(unix)]
             socket_paths: crate::config::unix_socket_paths()?,
             instance: None,
@@ -160,7 +154,7 @@ struct ServeRequest {
     configuration: PathBuf,
     machine: se_types::MachineId,
     generation: HostGeneration,
-    auto_start: bool,
+    origin: StartupOrigin,
     #[cfg(unix)]
     socket_paths: se_proc::native_ipc::UnixSocketPaths,
     instance: Option<se_proc::HostInstanceId>,
@@ -178,7 +172,7 @@ fn serve(
         configuration,
         machine,
         generation,
-        auto_start,
+        origin,
         #[cfg(unix)]
         socket_paths,
         instance,
@@ -203,7 +197,7 @@ fn serve(
         note(&mut phases, "Host state preparation started");
         let mut host = se_host::HostedRuntime::prepare(
             initialized,
-            host_start(home, epoch, maximum_sessions, blocking_jobs)?,
+            host_start(home, epoch, maximum_sessions, blocking_jobs, origin.migration())?,
             engine.handle().clone(),
             &bound,
         )
@@ -218,7 +212,7 @@ fn serve(
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         host.install_native_atlas()?;
-        host.configure_auto_start(auto_start)?;
+        host.configure_auto_start(origin == StartupOrigin::Automatic)?;
         #[cfg(unix)]
         host.configure_unix_socket_paths(socket_paths)?;
         let (_coordinator, reconciliation) = se_host::LaunchCoordinator::install(
@@ -388,10 +382,12 @@ fn host_start(
     epoch: HostEpoch,
     maximum_sessions: NonZeroU32,
     blocking_jobs: NonZeroU32,
+    migration: se_store::MigrationPolicy,
 ) -> Result<se_host::HostStart> {
     Ok(se_host::HostStart {
         state_directory: home,
         epoch,
+        migration,
         kind: se_host::HostKind::Standalone,
         writer: se_store::WriterOptions {
             maximum_requests: NonZeroU16::new(16)

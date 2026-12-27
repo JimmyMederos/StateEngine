@@ -125,6 +125,20 @@ pub struct ChiefStatusSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<se_types::ErrorBody>,
 }
+/// What this build can do with the schema a store records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SchemaCompatibility {
+    Current,
+    /// Readable now; `se up` of this build would upgrade it.
+    MigrationRequired,
+    /// Written by a newer build, so nothing but the version was read.
+    Newer,
+    /// Older than anything this build can read or upgrade.
+    Unsupported,
+    /// The home has no store, so there is no `schema_version`.
+    Absent,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct StatusOutput {
     /// In-process intent retained across the host's planning boundary.
@@ -134,6 +148,15 @@ pub struct StatusOutput {
     pub scope: String,
     pub generated_at: String,
     pub version: String,
+    /// The schema version the store records. Like the next two fields, only a
+    /// `--read-only` status reports it; omitted when the home has no store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    /// The schema version this build writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_compatibility: Option<SchemaCompatibility>,
     pub setup: SetupView,
     pub runtime: RuntimeView,
     pub project: Read<ProjectView>,
