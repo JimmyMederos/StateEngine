@@ -229,13 +229,13 @@ impl Journal {
     ) -> PathBuf {
         se_harness::grapt_process::private_profile(home, project, agent)
     }
-    pub fn read<H: crate::HostPort>(
+    pub fn read<H: crate::JournalIo>(
         path: &std::path::Path,
         deadline: &Deadline,
     ) -> Result<Option<Self>> {
         Ok(Self::read_with_digest::<H>(path, deadline)?.map(|(value, _)| value))
     }
-    pub fn read_with_digest<H: crate::HostPort>(
+    pub fn read_with_digest<H: crate::JournalIo>(
         path: &std::path::Path,
         deadline: &Deadline,
     ) -> Result<Option<(Self, [u8; 32])>> {
@@ -265,7 +265,7 @@ impl Journal {
         }
         Ok(Some((value, Sha256::digest(&bytes).into())))
     }
-    pub fn save<H: crate::HostPort>(
+    pub fn save<H: crate::JournalIo>(
         &self,
         path: &std::path::Path,
         expected: Option<[u8; 32]>,

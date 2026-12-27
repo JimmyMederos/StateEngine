@@ -33,9 +33,7 @@ pub(super) async fn read<T: Send + 'static>(
                 ));
             }
             let phase = executor::checked_phase(&reader, generation)?;
-            let mut snapshot = phase.into_snapshot(scope).map_err(|e| store_error(&e))?;
-            let result = work(&mut snapshot);
-            executor::close_read(result, snapshot.close())
+            crate::runtime::with_snapshot(phase, scope, work)
         })
         .await
 }
@@ -47,24 +45,11 @@ pub(super) async fn write(
     deadline: &Deadline,
 ) -> Result<CommitReceipt> {
     router.check_open()?;
-    let identity = WriteIdentity {
+    let identity = WriteIdentity::for_batch(
+        &batch,
         operation,
-        natural_key: if batch.request.is_none() {
-            Some(operation.into())
-        } else {
-            None
-        },
-        key: batch.request.as_ref().map(|r| r.key.clone()),
-        natural_events: if batch.request.is_none() {
-            batch
-                .events
-                .iter()
-                .map(|e| e.header.event.clone())
-                .collect()
-        } else {
-            Vec::new()
-        },
-    };
+        batch.request.is_none().then(|| operation.into()),
+    );
     submit::submit(&router.execution, batch, &identity, deadline).await
 }
 

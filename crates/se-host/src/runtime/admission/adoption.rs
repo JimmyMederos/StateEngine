@@ -83,9 +83,7 @@ impl AdmissionContext {
         override_authority: Option<&PresentedAuthority>,
         grant: &ConnectionGrant,
     ) -> Result<()> {
-        let mut phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let result = (|| {
-            self.check_generation(&phase)?;
+        self.with_read_phase(|phase| {
             if override_authority.is_some()
                 || !matches!(connection, PresentedAuthority::OwnerProof { .. })
             {
@@ -103,9 +101,8 @@ impl AdmissionContext {
                     "the same current protected machine credential",
                 ));
             }
-            self.owner_peer(&mut phase, peer, OwnerInventoryMode::Strict)?;
+            self.owner_peer(phase, peer, OwnerInventoryMode::Strict)?;
             Ok(())
-        })();
-        super::super::executor::close_read(result, phase.close())
+        })
     }
 }

@@ -1,13 +1,12 @@
 //! Live project registration through a running host's authoritative writer.
 //! Shares setup policy with direct CLI setup via `se_core::ops::project`.
 use super::{
-    CommittedWrite, ExecutionContext, executor, failure::WriteIdentity, start::allocate_facts,
-    submit,
+    CommittedWrite, ExecutionContext, failure::WriteIdentity, start::allocate_facts, submit,
 };
 use crate::client::lease::Deadline;
 use se_config::config_policy::ConfigFile;
 use se_core::{
-    admission::{HumanTerminal, read_scope},
+    admission::HumanTerminal,
     commit::{Cx, OpStep},
     dispatch::Kernel,
     ops::{
@@ -23,23 +22,6 @@ use se_types::{
 };
 use std::path::PathBuf;
 
-fn write_identity(batch: &se_store::AtomicBatch, operation: &'static str) -> WriteIdentity {
-    WriteIdentity {
-        operation,
-        natural_key: None,
-        key: batch.request.as_ref().map(|r| r.key.clone()),
-        natural_events: if batch.request.is_none() {
-            batch
-                .events
-                .iter()
-                .map(|e| e.header.event.clone())
-                .collect()
-        } else {
-            Vec::new()
-        },
-    }
-}
-
 async fn with_snapshot<T, F>(
     context: &ExecutionContext,
     admission: &Admission,
@@ -48,17 +30,17 @@ async fn with_snapshot<T, F>(
 ) -> Result<T>
 where
     T: Send + 'static,
-    F: FnOnce(&mut se_store::SqliteSnapshot, &Admission) -> Result<T> + Send + 'static,
+    F: FnOnce(&mut Cx<'_, se_store::SqliteSnapshot>) -> Result<T> + Send + 'static,
 {
     let admission = admission.clone();
     context
         .run_foreground(deadline, move |ctx| {
-            let phase = executor::checked_pooled_phase(&ctx.reads, ctx.generation)?;
-            let mut snap = phase
-                .into_snapshot(read_scope(&admission))
-                .map_err(|e| store_error(&e))?;
-            let result = work(&mut snap, &admission);
-            executor::close_read(result, snap.close())
+            ctx.read_snapshot(&admission, |snap| {
+                work(&mut Cx {
+                    read: snap,
+                    admission: &admission,
+                })
+            })
         })
         .await
 }
@@ -78,51 +60,27 @@ async fn run_kernel_op(
     progress: &mut InitProgress,
 ) -> Result<AnyOutput> {
     let terminal = env.terminal.clone();
-    let planned = with_snapshot(
-        env.context,
-        env.admission,
-        env.deadline,
-        move |snap, admission| {
-            let plan_kernel = Kernel::new(allocate_facts()?)?.with_configuration(config)?;
-            match plan_kernel.plan(
-                op,
-                &mut Cx {
-                    read: snap,
-                    admission,
-                },
-                &terminal,
-            )? {
-                OpStep::Complete(output) => Ok(Ok(output)),
-                OpStep::Commit { batch, then } => Ok(Err((batch, then, plan_kernel))),
-                _ => Err(scope::unreadable(
-                    op_name,
-                    "setup operation did not return a commit plan",
-                )),
-            }
-        },
-    )
+    let planned = with_snapshot(env.context, env.admission, env.deadline, move |cx| {
+        let plan_kernel = Kernel::new(allocate_facts()?)?.with_configuration(config)?;
+        match plan_kernel.plan(op, cx, &terminal)? {
+            OpStep::Complete(output) => Ok(Ok(output)),
+            OpStep::Commit { batch, then } => Ok(Err((batch, then, plan_kernel))),
+            _ => Err(scope::unreadable(
+                op_name,
+                "setup operation did not return a commit plan",
+            )),
+        }
+    })
     .await?;
     match planned {
         Ok(output) => Ok(output),
         Err((batch, then, plan_kernel)) => {
-            let identity = write_identity(&batch, op_name);
+            let identity = WriteIdentity::for_batch(&batch, op_name, None);
             let receipt = submit::submit(env.context, batch, &identity, env.deadline).await?;
             progress.events.extend(receipt.events.iter().cloned());
-            with_snapshot(
-                env.context,
-                env.admission,
-                env.deadline,
-                move |snap, admission| {
-                    plan_kernel.committed(
-                        then,
-                        receipt,
-                        &mut Cx {
-                            read: snap,
-                            admission,
-                        },
-                    )
-                },
-            )
+            with_snapshot(env.context, env.admission, env.deadline, move |cx| {
+                plan_kernel.committed(then, receipt, cx)
+            })
             .await
         }
     }
@@ -221,9 +179,9 @@ async fn ensure_project(
 ) -> Result<(ProjectId, bool)> {
     let (reg_input, reg_name, reg_root) = (input.clone(), project_name.to_owned(), root.clone());
     let planned =
-        with_snapshot(context, admission, deadline, move |snap, admission| {
+        with_snapshot(context, admission, deadline, move |cx| {
             if let Some(existing) =
-                project::find_registered_project(snap, &reg_input, &reg_name, &reg_root)?
+                project::find_registered_project(cx.read, &reg_input, &reg_name, &reg_root)?
             {
                 return Ok(Ok(existing));
             }
@@ -243,10 +201,7 @@ async fn ensure_project(
                     path: reg_root,
                     canonical_key,
                 }],
-                &mut Cx {
-                    read: snap,
-                    admission,
-                },
+                cx,
             )?;
             Ok(Err(batch))
         })
@@ -254,18 +209,12 @@ async fn ensure_project(
     match planned {
         Ok(existing) => Ok((existing, false)),
         Err(batch) => {
-            let identity = write_identity(&batch, "project.init");
+            let identity = WriteIdentity::for_batch(&batch, "project.init", None);
             let receipt = submit::submit(context, batch, &identity, deadline).await?;
             let committed_new = receipt.state == CommitState::Committed;
             progress.events.extend(receipt.events.iter().cloned());
-            let id = with_snapshot(context, admission, deadline, move |snap, admission| {
-                project::committed_registration(
-                    &receipt,
-                    &mut Cx {
-                        read: snap,
-                        admission,
-                    },
-                )
+            let id = with_snapshot(context, admission, deadline, move |cx| {
+                project::committed_registration(&receipt, cx)
             })
             .await?;
             if committed_new {
@@ -285,37 +234,26 @@ async fn ensure_project_owner(
     progress: &mut InitProgress,
 ) -> Result<()> {
     let owner_key = project::phase_key(&input.idempotency_key, &format!("project-owner-{id}"))?;
-    let maybe_batch = with_snapshot(
-        context,
-        project_admission,
-        deadline,
-        move |snap, admission| {
-            match snap
-                .principal(admission.actor.clone())
-                .map_err(|e| store_error(&e))?
-            {
-                Read::Present { .. } => return Ok(None),
-                Read::Absent { .. } => {}
-                Read::Unreadable { source, reason, .. } => {
-                    return Err(scope::unreadable(&source, &reason));
-                }
-                Read::Unknown { what } => return Err(scope::unreadable("setup principal", &what)),
+    let maybe_batch = with_snapshot(context, project_admission, deadline, move |cx| {
+        match cx
+            .read
+            .principal(cx.admission.actor.clone())
+            .map_err(|e| store_error(&e))?
+        {
+            Read::Present { .. } => return Ok(None),
+            Read::Absent { .. } => {}
+            Read::Unreadable { source, reason, .. } => {
+                return Err(scope::unreadable(&source, &reason));
             }
-            let plan_kernel = Kernel::new(allocate_facts()?)?;
-            let batch = project::owner(
-                &plan_kernel,
-                owner_key,
-                &mut Cx {
-                    read: snap,
-                    admission,
-                },
-            )?;
-            Ok(Some(batch))
-        },
-    )
+            Read::Unknown { what } => return Err(scope::unreadable("setup principal", &what)),
+        }
+        let plan_kernel = Kernel::new(allocate_facts()?)?;
+        let batch = project::owner(&plan_kernel, owner_key, cx)?;
+        Ok(Some(batch))
+    })
     .await?;
     if let Some(batch) = maybe_batch {
-        let identity = write_identity(&batch, "project.init.owner");
+        let identity = WriteIdentity::for_batch(&batch, "project.init.owner", None);
         let receipt = submit::submit(context, batch, &identity, deadline).await?;
         progress.events.extend(receipt.events.iter().cloned());
         progress.changed.push("registered the project owner".into());
@@ -330,11 +268,10 @@ async fn ensure_initial_agent(
     progress: &mut InitProgress,
 ) -> Result<(AgentId, bool)> {
     let name = input.agent.clone();
-    if let Some(existing) =
-        with_snapshot(env.context, env.admission, env.deadline, move |snap, _| {
-            project::find_saved_agent(snap, &name)
-        })
-        .await?
+    if let Some(existing) = with_snapshot(env.context, env.admission, env.deadline, move |cx| {
+        project::find_saved_agent(cx.read, &name)
+    })
+    .await?
     {
         return Ok((existing, false));
     }
@@ -369,22 +306,11 @@ async fn read_final_state(
     deadline: &Deadline,
 ) -> Result<(se_store::ProjectionRecord, String, se_core::ops::AgentRow)> {
     let (read_id, read_agent) = (id.clone(), agent_id.clone());
-    with_snapshot(
-        context,
-        project_admission,
-        deadline,
-        move |snap, admission| {
-            let (metadata, project_name) = project::read_project_metadata(snap, &read_id)?;
-            let row = project::read_saved_agent(
-                &mut Cx {
-                    read: snap,
-                    admission,
-                },
-                &read_agent,
-            )?;
-            Ok((metadata, project_name, row))
-        },
-    )
+    with_snapshot(context, project_admission, deadline, move |cx| {
+        let (metadata, project_name) = project::read_project_metadata(cx.read, &read_id)?;
+        let row = project::read_saved_agent(cx, &read_agent)?;
+        Ok((metadata, project_name, row))
+    })
     .await
 }
 
@@ -466,8 +392,8 @@ async fn verify_existing_agent_before_config(
         target.project_name.to_owned(),
         target.root.clone(),
     );
-    let existing_project = with_snapshot(context, admission, deadline, move |snap, _| {
-        project::find_registered_project(snap, &reg_input, &reg_name, &reg_root)
+    let existing_project = with_snapshot(context, admission, deadline, move |cx| {
+        project::find_registered_project(cx.read, &reg_input, &reg_name, &reg_root)
     })
     .await?;
     let Some(project_id) = existing_project else {
@@ -480,27 +406,16 @@ async fn verify_existing_agent_before_config(
         generation: admission.generation,
     };
     let agent_name = target.input.agent.clone();
-    let existing_agent = with_snapshot(context, &project_admission, deadline, move |snap, _| {
-        project::find_saved_agent(snap, &agent_name)
+    let existing_agent = with_snapshot(context, &project_admission, deadline, move |cx| {
+        project::find_saved_agent(cx.read, &agent_name)
     })
     .await?;
     let Some(agent_id) = existing_agent else {
         return Ok(());
     };
-    let row = with_snapshot(
-        context,
-        &project_admission,
-        deadline,
-        move |snap, admission| {
-            project::read_saved_agent(
-                &mut Cx {
-                    read: snap,
-                    admission,
-                },
-                &agent_id,
-            )
-        },
-    )
+    let row = with_snapshot(context, &project_admission, deadline, move |cx| {
+        project::read_saved_agent(cx, &agent_id)
+    })
     .await?;
     project::verify_saved_agent(&row, target.input)
 }
@@ -578,22 +493,9 @@ async fn sync_initial_agent_profile(
         configuration.clone(),
         target_profile.to_owned(),
     );
-    let needs_sync = with_snapshot(
-        env.context,
-        env.admission,
-        env.deadline,
-        move |snap, admission| {
-            project::agent_profile_needs_sync(
-                &mut Cx {
-                    read: snap,
-                    admission,
-                },
-                &config_check,
-                &row_check,
-                &check_profile,
-            )
-        },
-    )
+    let needs_sync = with_snapshot(env.context, env.admission, env.deadline, move |cx| {
+        project::agent_profile_needs_sync(cx, &config_check, &row_check, &check_profile)
+    })
     .await?;
     if !needs_sync {
         return Ok((row, false));
@@ -616,20 +518,9 @@ async fn sync_initial_agent_profile(
         }
     }
     let agent_id = row.id.clone();
-    let updated = with_snapshot(
-        env.context,
-        env.admission,
-        env.deadline,
-        move |snap, admission| {
-            project::read_saved_agent(
-                &mut Cx {
-                    read: snap,
-                    admission,
-                },
-                &agent_id,
-            )
-        },
-    )
+    let updated = with_snapshot(env.context, env.admission, env.deadline, move |cx| {
+        project::read_saved_agent(cx, &agent_id)
+    })
     .await?;
     Ok((updated, true))
 }
@@ -657,22 +548,9 @@ async fn sync_and_warn_preset(
     }
     if let Some(preset) = input.preset {
         let (updated, config_for_warn) = (row.id.clone(), configuration.clone());
-        if let Some(warning) = with_snapshot(
-            env.context,
-            env.admission,
-            env.deadline,
-            move |snap, admission| {
-                project::other_agent_profile_warning(
-                    &mut Cx {
-                        read: snap,
-                        admission,
-                    },
-                    &config_for_warn,
-                    &updated,
-                    preset,
-                )
-            },
-        )
+        if let Some(warning) = with_snapshot(env.context, env.admission, env.deadline, move |cx| {
+            project::other_agent_profile_warning(cx, &config_for_warn, &updated, preset)
+        })
         .await?
         {
             progress.changed.push(warning);

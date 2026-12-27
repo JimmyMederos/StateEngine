@@ -60,8 +60,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             permission["websearch"] = json!("deny");
         }
         let git_write = self
-            .0
-            .configuration()
+            .configuration
             .profiles
             .get(&request.profile.named_profile)
             .is_some_and(|profile| profile.git_write);
@@ -71,7 +70,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             "sandbox": {"enabled":!matches!(request.policy.writes, se_proc::WritePolicy::NamedUnrestricted { .. }), "network":request.policy.network == se_proc::NetworkPolicy::Allow, "writable_roots":roots},
             "permission":permission,
             "mcp":{"stateengine":{
-                "type":"remote", "url":format!("http://127.0.0.1:{}/mcp", self.0.http_port()),
+                "type":"remote", "url":format!("http://127.0.0.1:{}/mcp", self.http_port),
                 "headers":{"Authorization":format!("Bearer {}",secret(&request.mcp_bearer)?),"X-StateEngine-Session-Proof":secret(&request.launch_credential)?},
                 // The bound document reader requires identity coordinates for
                 // both transports; remote MCP does not inherit this map.
@@ -109,58 +108,61 @@ impl<H: HostPort> Coordinator<'_, H> {
             ));
         }
         service.journal.policy_sha256 = Some(se_types::Sha256::from_bytes(hash));
-        service.persist(self.0, deadline).await?;
+        service.persist(self.host, deadline).await?;
         let previous = service
             .journal
             .previous_policy_sha256
             .map(|hash| *hash.as_bytes());
         let profile = service.journal.profile.to_local()?;
         let bytes = built.bytes.clone();
-        self.run_blocking(deadline, move || {
-            let files = se_proc::NativeProfileFiles::open(&profile)
-                .map_err(|e| error("Grapt policy custody", e))?;
-            let path = profile.join("host-policy.json");
-            if let Some(observed) = files
-                .sha256(&path)
-                .map_err(|e| error("Grapt policy acquisition", e))?
-            {
-                if observed != hash {
-                    if previous != Some(observed) {
-                        return Err(error(
-                            "Grapt policy readback",
-                            "protected policy changed; no overwrite",
-                        ));
+        self.host
+            .run_blocking(deadline, move || {
+                let files = se_proc::NativeProfileFiles::open(&profile)
+                    .map_err(|e| error("Grapt policy custody", e))?;
+                let path = profile.join("host-policy.json");
+                if let Some(observed) = files
+                    .sha256(&path)
+                    .map_err(|e| error("Grapt policy acquisition", e))?
+                {
+                    if observed != hash {
+                        if previous != Some(observed) {
+                            return Err(error(
+                                "Grapt policy readback",
+                                "protected policy changed; no overwrite",
+                            ));
+                        }
+                        files
+                            .replace(&path, observed, &bytes)
+                            .map_err(|e| error("Grapt settled policy replacement", e))?;
                     }
+                } else {
+                    let mut staged = files
+                        .create_staging(&profile)
+                        .map_err(|e| error("Grapt policy staging", e))?;
+                    // Publication flushes the staged data before moving its name.
+                    staged
+                        .file
+                        .write_all(&bytes)
+                        .map_err(|e| error("Grapt policy write", e))?;
+                    drop(staged.file);
                     files
-                        .replace(&path, observed, &bytes)
-                        .map_err(|e| error("Grapt settled policy replacement", e))?;
+                        .publish_no_replace(&staged.path, &path)
+                        .map_err(|e| error("Grapt policy publication", e))?;
                 }
-            } else {
-                let mut staged = files
-                    .create_staging(&profile)
-                    .map_err(|e| error("Grapt policy staging", e))?;
-                // Publication flushes the staged data before moving its name.
-                staged
-                    .file
-                    .write_all(&bytes)
-                    .map_err(|e| error("Grapt policy write", e))?;
-                drop(staged.file);
-                files
-                    .publish_no_replace(&staged.path, &path)
-                    .map_err(|e| error("Grapt policy publication", e))?;
-            }
-            let observed = files
-                .sha256(&path)
-                .map_err(|e| error("Grapt policy readback", e))?
-                .ok_or_else(|| error("Grapt policy readback", "policy absent after publication"))?;
-            if observed != hash {
-                return Err(error("Grapt policy readback", "published policy differs"));
-            }
-            Ok(())
-        })
-        .await?;
+                let observed = files
+                    .sha256(&path)
+                    .map_err(|e| error("Grapt policy readback", e))?
+                    .ok_or_else(|| {
+                        error("Grapt policy readback", "policy absent after publication")
+                    })?;
+                if observed != hash {
+                    return Err(error("Grapt policy readback", "published policy differs"));
+                }
+                Ok(())
+            })
+            .await?;
         service.journal.previous_policy_sha256 = None;
-        service.persist(self.0, deadline).await
+        service.persist(self.host, deadline).await
     }
     async fn verify_grapt_git_sandbox(
         &self,
@@ -180,6 +182,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             expected.extend(roots.iter().cloned());
         }
         let expected = self
+            .host
             .run_blocking(deadline, move || {
                 let mut roots = expected
                     .into_iter()
@@ -220,7 +223,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         let binding = control.binding(&session, deadline).await?;
         registration.require_same(&binding.service)?;
         prepare::record_grapt_identity(service, binding.service)?;
-        service.persist(self.0, deadline).await?;
+        service.persist(self.host, deadline).await?;
         let actual_model = verify_grapt_model(&saved, request.profile.model.as_deref())?;
         self.apply_grapt_session_policy(service, &control, request, &session, deadline)
             .await?;
@@ -238,7 +241,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             && matches!(request.resume, se_types::Read::Absent { .. })
         {
             service.journal.session_create_attempted = true;
-            service.persist(self.0, deadline).await?;
+            service.persist(self.host, deadline).await?;
             let directory = request.cwd.to_local()?;
             let directory = directory
                 .to_str()
@@ -271,6 +274,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             .map(PathBuf::from)
             .ok_or_else(|| error("Grapt saved workspace", "directory absent"))?;
         let same_directory = self
+            .host
             .run_blocking(deadline, move || {
                 let expected = directory
                     .canonicalize()
@@ -358,7 +362,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         service.live = Default::default();
         service.capability_failure = None;
         service.capability_check_at = None;
-        service.persist(self.0, deadline).await
+        service.persist(self.host, deadline).await
     }
 }
 fn verify_grapt_model(saved: &Value, requested: Option<&str>) -> Result<String> {

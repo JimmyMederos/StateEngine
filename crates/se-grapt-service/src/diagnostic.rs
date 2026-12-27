@@ -162,7 +162,7 @@ impl Output {
             .close(&self.transport, self.context(deadline.remaining()?))
             .await
     }
-    pub fn save<H: crate::HostPort>(&self, deadline: &Deadline) -> Result<()> {
+    pub fn save<H: crate::JournalIo>(&self, deadline: &Deadline) -> Result<()> {
         deadline.remaining()?;
         let diagnostics = self
             .diagnostics

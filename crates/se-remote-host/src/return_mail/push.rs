@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) async fn page(
     mailboxes: &Mailboxes,
-    host: &dyn ReturnMailHost,
+    host: &impl ReturnMailHost,
     source: &VerifiedSourceSession,
     route: &Route,
     device: &MachineSession,

@@ -7,10 +7,10 @@ use sha2::{Digest, Sha256};
 impl<H: HostPort> Coordinator<'_, H> {
     pub async fn deny_grapt_approvals(
         &self,
-        work: &impl GraptWork,
+        prepared: Option<&Prepared>,
         deadline: &Deadline,
     ) -> Result<()> {
-        let Some(managed) = work.grapt() else {
+        let Some(managed) = prepared else {
             return Ok(());
         };
         let qualified = managed.current()?;

@@ -43,7 +43,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 .server_sha256
                 .ok_or_else(|| error("Grapt resume image", "original image digest absent"))?;
             let server = self
-                .0
+                .host
                 .run_blocking(deadline, move || {
                     let cli = se_harness::grapt_process::Images::cli_for_server(&server)?;
                     let mut images = se_harness::grapt_process::Images::open(&cli)?;
@@ -66,7 +66,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 binding: current.clone(),
                 completed: false,
             });
-            service.persist(self.0, deadline).await?;
+            service.persist(self.host, deadline).await?;
             (current, true)
         };
         let write_error = if offered {
@@ -90,6 +90,6 @@ impl<H: HostPort> Coordinator<'_, H> {
             .as_mut()
             .ok_or_else(|| error("Grapt resume", "original release intent is unavailable"))?;
         release.completed = true;
-        service.persist(self.0, deadline).await
+        service.persist(self.host, deadline).await
     }
 }

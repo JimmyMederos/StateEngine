@@ -1,6 +1,7 @@
 //! HTTP-only, finite reads under the same current credential/generation checks
 //! as MCP. No transaction or machine credential leaves this blocking job.
 use super::*;
+use crate::runtime::{executor::check_phase, with_snapshot};
 use se_store::{
     Snapshot,
     mail::{MailSnapshot, MailThrough},
@@ -20,9 +21,7 @@ impl AdmissionContext {
         external_peer: Option<&external::ExternalPeerIdentity>,
         after: Option<&se_types::Cursor>,
     ) -> Result<crate::http::mail::Page> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let admitted = (|| {
-            self.check_generation(&phase)?;
+        let (phase, (admission, credential)) = check_phase(self.admission_phase()?, |phase| {
             let admission = if purpose == crate::external::EXTERNAL_SESSION_CAPABILITY {
                 let peer = external_peer.ok_or_else(|| {
                     SeError::invalid(
@@ -30,9 +29,9 @@ impl AdmissionContext {
                         "native peer identity proof for external session mail wait",
                     )
                 })?;
-                self.external_session_for_peer(&phase, peer, secret)?
+                self.external_session_for_peer(phase, peer, secret)?
             } else {
-                self.credential(&phase, secret, purpose)?
+                self.credential(phase, secret, purpose)?
             };
             let hash: [u8; 32] = Hasher::digest(secret.expose()).into();
             let credential = se_core::scope::require_present(
@@ -41,11 +40,7 @@ impl AdmissionContext {
                 "Use the active session capability.",
             )?;
             Ok((admission, credential.credential))
-        })();
-        let (admission, credential) = match admitted {
-            Ok(admission) => admission,
-            Err(error) => return super::super::executor::close_read(Err(error), phase.close()),
-        };
+        })?;
         read_mail_page(phase, admission, credential, after)
     }
 
@@ -57,21 +52,16 @@ impl AdmissionContext {
         agent: &se_types::AgentId,
         after: Option<&se_types::Cursor>,
     ) -> Result<Inbox> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        if let Err(error) = self.check_generation(&phase) {
-            return super::super::executor::close_read(Err(error), phase.close());
-        }
+        let phase = self.admission_phase()?;
         let admission = Admission {
             scope: Scope::Project(project.clone()),
             actor: Actor::Agent(agent.clone()),
             session: None,
             generation: self.generation.get(),
         };
-        let mut read = phase
-            .into_snapshot(se_core::admission::read_scope(&admission))
-            .map_err(|e| store_error(&e))?;
-        let result = read_inbox(&mut read, agent, after);
-        super::super::executor::close_read(result, read.close())
+        with_snapshot(phase, se_core::admission::read_scope(&admission), |read| {
+            read_inbox(read, agent, after)
+        })
     }
 
     pub(crate) fn mail_page_for_active_external(
@@ -89,10 +79,8 @@ impl AdmissionContext {
             session: Some(session.clone()),
             generation: self.generation.get(),
         };
-        if let Err(error) = self.check_generation(&phase) {
-            return super::super::executor::close_read(Err(error), phase.close());
-        }
-        let checked = (|| {
+        let (phase, ()) = check_phase(phase, |phase| {
+            self.check_generation(phase)?;
             let rec = se_core::scope::require_present(
                 phase
                     .agent_session(project, agent, session)
@@ -110,10 +98,7 @@ impl AdmissionContext {
                 ));
             }
             Ok(())
-        })();
-        if let Err(error) = checked {
-            return super::super::executor::close_read(Err(error), phase.close());
-        }
+        })?;
         read_mail_page(phase, admission, credential, after)
     }
 }
@@ -124,24 +109,21 @@ fn read_mail_page(
     credential: se_store::RecordId,
     after: Option<&se_types::Cursor>,
 ) -> Result<crate::http::mail::Page> {
-    let Actor::Agent(agent) = &admission.actor else {
-        return super::super::executor::close_read(
-            Err(SeError::invalid(
+    let (phase, (agent, project)) = check_phase(phase, |_| {
+        let Actor::Agent(agent) = &admission.actor else {
+            return Err(SeError::invalid(
                 "mail authority",
                 "an active recipient session",
-            )),
-            phase.close(),
-        );
-    };
-    let Scope::Project(project) = &admission.scope else {
-        return super::super::executor::close_read(
-            Err(SeError::invalid(
+            ));
+        };
+        let Scope::Project(project) = &admission.scope else {
+            return Err(SeError::invalid(
                 "mail authority",
                 "one bound recipient project",
-            )),
-            phase.close(),
-        );
-    };
+            ));
+        };
+        Ok((agent, project))
+    })?;
     let recipient = super::super::mail::MailRecipient {
         project: project.clone(),
         agent: agent.clone(),
@@ -150,19 +132,17 @@ fn read_mail_page(
         .session
         .clone()
         .ok_or_else(|| SeError::invalid("mail session", "present"))?;
-    let mut read = phase
-        .into_snapshot(se_core::admission::read_scope(&admission))
-        .map_err(|e| store_error(&e))?;
-    let result = read_inbox(&mut read, agent, after).map(|inbox| crate::http::mail::Page {
-        session,
-        recipient,
-        credential,
-        ids: inbox.ids,
-        cursor: inbox.cursor,
-        complete: inbox.complete,
-        sent_after: inbox.sent_after,
-    });
-    super::super::executor::close_read(result, read.close())
+    with_snapshot(phase, se_core::admission::read_scope(&admission), |read| {
+        read_inbox(read, agent, after).map(|inbox| crate::http::mail::Page {
+            session,
+            recipient,
+            credential,
+            ids: inbox.ids,
+            cursor: inbox.cursor,
+            complete: inbox.complete,
+            sent_after: inbox.sent_after,
+        })
+    })
 }
 
 /// One bounded page of a recipient's unread mail IDs and its checked cursor.
@@ -264,9 +244,7 @@ impl AdmissionContext {
         image: se_types::Sha256,
     ) -> Result<serde_json::Value> {
         use hmac::{Hmac, KeyInit, Mac};
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let result = (|| {
-            self.check_generation(&phase)?;
+        self.with_read_phase(|phase| {
             let owner = se_core::scope::require_present(
                 phase.runtime_owner().map_err(|e| store_error(&e))?,
                 "HTTP proof owner",
@@ -284,8 +262,7 @@ impl AdmissionContext {
             Ok(
                 serde_json::json!({ "challenge": payload, "mac": se_types::hex_lower(&mac.finalize().into_bytes()) }),
             )
-        })();
-        super::super::executor::close_read(result, phase.close())
+        })
     }
 }
 

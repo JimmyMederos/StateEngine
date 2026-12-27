@@ -53,12 +53,7 @@ impl Service {
                 }
             })
             .await?;
-        let identity = crate::runtime::WriteIdentity {
-            operation,
-            natural_key: None,
-            key: Some(key.clone()),
-            natural_events: vec![],
-        };
+        let identity = crate::runtime::WriteIdentity::request(operation, Some(key.clone()));
         let deadline =
             crate::client::lease::Deadline::from_options(&crate::client::ClientOptions {
                 timeout: Duration::from_secs(30),
@@ -75,12 +70,7 @@ impl Service {
             permit,
         )
         .await?;
-        let known = crate::runtime::CommittedWrite {
-            operation: operation.into(),
-            key: Some(key.clone()),
-            natural_events: vec![],
-            committed_events: receipt.events.clone(),
-        };
+        let known = identity.committed(receipt.events.clone());
         let store = self.store.clone();
         let service = self.clone();
         let binding = SendReceiptBinding {

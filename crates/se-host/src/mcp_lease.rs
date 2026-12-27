@@ -57,12 +57,7 @@ impl AdmissionContext {
         peer: &PeerProof,
         cwd: &se_types::NativePath,
     ) -> Result<ConnectionGrant> {
-        let phase = self
-            .reads
-            .read_phase()
-            .map_err(|error| store_error(&error))?;
-        let checked = self.check_generation(&phase);
-        crate::runtime::executor::close_read(checked, phase.close())?;
+        self.with_read_phase(|_| Ok(()))?;
         let local = se_proc::native_ipc::observe_ipc_self().map_err(|error| {
             se_core::scope::unreadable("native host identity", &error.to_string())
         })?;
@@ -114,24 +109,11 @@ impl AdmissionContext {
     }
 
     pub(crate) fn guest_project(&self, cwd: &std::path::Path) -> Result<se_types::ProjectId> {
-        let phase = self
-            .reads
-            .read_phase()
-            .map_err(|error| store_error(&error))?;
-        if let Err(error) = self.check_generation(&phase) {
-            return crate::runtime::executor::close_read(Err(error), phase.close());
-        }
-        let admission = Admission {
-            scope: Scope::Registry,
-            actor: Actor::Human(self.owner.clone()),
-            session: None,
-            generation: self.generation.get(),
-        };
-        let mut snapshot = phase
-            .into_snapshot(se_core::admission::read_scope(&admission))
-            .map_err(|error| store_error(&error))?;
-        let linked = se_repository::linked(cwd);
-        let result = (|| {
+        let phase = self.admission_phase()?;
+        let scope =
+            crate::runtime::owner_read_scope(&self.owner, Scope::Registry, self.generation.get());
+        crate::runtime::with_snapshot(phase, scope, |snapshot| {
+            let linked = se_repository::linked(cwd);
             let mut after = None;
             let mut candidates = Vec::new();
             for _ in 0..64 {
@@ -164,7 +146,9 @@ impl AdmissionContext {
                     for root in roots {
                         let root = match std::fs::canonicalize(root.path.to_local()?) {
                             Ok(root) => root,
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                continue;
+                            }
                             Err(error) => {
                                 return Err(se_core::scope::unreadable(
                                     "registered project root",
@@ -202,9 +186,7 @@ impl AdmissionContext {
                 "project selection",
                 "registered project inventory is incomplete",
             ))
-        })();
-        let closed = snapshot.close();
-        crate::runtime::executor::close_read(result, closed)
+        })
     }
 
     pub(crate) fn lease_caller(

@@ -25,18 +25,9 @@ pub(crate) fn resolve_external_agent(
     selector: &str,
     require_external: bool,
 ) -> Result<(AgentId, String, se_store::Provider)> {
-    let admission = Admission {
-        scope: Scope::Project(project.clone()),
-        actor: Actor::Human(owner.clone()),
-        session: None,
-        generation,
-    };
-    let mut snapshot = phase
-        .into_snapshot(se_core::admission::read_scope(&admission))
-        .map_err(|e| store_error(&e))?;
-    let result = se_core::external_seat::resolve(&mut snapshot, selector, require_external);
-    let closed = snapshot.close();
-    crate::runtime::executor::close_read(result, closed)
+    with_owner_snapshot(phase, project, owner, generation, |snapshot| {
+        se_core::external_seat::resolve(snapshot, selector, require_external)
+    })
 }
 
 pub(crate) struct ActiveExternalSession {
@@ -83,8 +74,7 @@ pub(crate) fn inspect_live_seat(
     generation: u64,
     agent_id: &AgentId,
 ) -> Result<LiveSeatCheck> {
-    let mut snap = owner_snapshot(phase, project, owner, generation)?;
-    let res = (|| {
+    with_owner_snapshot(phase, project, owner, generation, |snap| {
         let target = se_core::scope::require_present(
             snap.control_target(agent_id.clone())
                 .map_err(|e| store_error(&e))?,
@@ -121,7 +111,7 @@ pub(crate) fn inspect_live_seat(
                 let revoke = AgentCommand::external_revoke(
                     agent_id,
                     home,
-                    (!chief_home(&mut snap, project)?).then_some(project),
+                    (!chief_home(snap, project)?).then_some(project),
                 );
                 return Ok(LiveSeatCheck::LiveConflict(conflict(
                     "an external seat for this agent is live; revoke it first with",
@@ -130,7 +120,7 @@ pub(crate) fn inspect_live_seat(
             }
             // The coordination home is never a --project choice, so the
             // Chief of Staff stops through its own command.
-            let stop = if chief_home(&mut snap, project)? {
+            let stop = if chief_home(snap, project)? {
                 AgentCommand::chief("stop", home, None)
             } else {
                 AgentCommand::stop_in_home(agent_id, home, project)
@@ -141,8 +131,7 @@ pub(crate) fn inspect_live_seat(
             )));
         }
         Ok(LiveSeatCheck::Clear)
-    })();
-    crate::runtime::executor::close_read(res, snap.close())
+    })
 }
 
 pub(crate) async fn build_approve_batch(
@@ -162,10 +151,7 @@ pub(crate) async fn build_approve_batch(
         .execution
         .blocking
         .run_owned(deadline, move || {
-            let phase = context.reads.read_phase().map_err(|e| store_error(&e))?;
-            if let Err(error) = context.check_generation(&phase) {
-                return crate::runtime::executor::close_read(Err(error), phase.close());
-            }
+            let phase = context.admission_phase()?;
             let (_, _, provider) = lifecycle::resolve_external_agent(
                 phase,
                 &project_id,
@@ -181,53 +167,53 @@ pub(crate) async fn build_approve_batch(
                 session: None,
                 generation: context.generation.get(),
             };
-            let snap = info_phase
-                .into_snapshot(se_core::admission::read_scope(&admission))
-                .map_err(|e| store_error(&e))?;
-            let info = snap.info();
-            let res = (|| {
-                let session_id = allocate_session_id(now_us)?;
-                let credential_id = external_credential_id(&session_id)?;
-                let key = IdempotencyKey::new(format!("external-approve-{claim_id}"))?;
-                let intent = serde_json::json!({
-                    "claim_id": claim_id,
-                    "agent": agent_id,
-                    "session": session_id,
-                    "lease_generation": lease_generation,
-                });
-                let intent_bytes = serde_json::to_vec(&intent)
-                    .map_err(|_| SeError::invalid("external approve intent", "valid JSON"))?;
-                let events = approve_events(&SeatApproval {
-                    admission: &admission,
-                    origin: &info.id,
-                    session_id: &session_id,
-                    credential_id,
-                    agent_id: &agent_id,
-                    provider,
-                    claim_id: &claim_id,
-                    lease_generation,
-                    secret_sha256,
-                    now_us,
-                    expires_at_us,
-                })?;
-                let batch = AtomicBatch {
-                    expected_incarnation: info.incarnation,
-                    admission,
-                    request: Some(RequestIdentity {
-                        key: key.clone(),
-                        intent: se_store::IntentDigest {
-                            operation: "external.approve",
-                            codec_version: 1,
-                            sha256: Sha256::digest(&intent_bytes).into(),
-                        },
-                    }),
-                    import_checkpoint: None,
-                    delegated: None,
-                    events,
-                };
-                Ok((batch, session_id, credential_id, key))
-            })();
-            crate::runtime::executor::close_read(res, snap.close())
+            crate::runtime::with_snapshot(
+                info_phase,
+                se_core::admission::read_scope(&admission),
+                |snap| {
+                    let info = snap.info();
+                    let session_id = allocate_session_id(now_us)?;
+                    let credential_id = external_credential_id(&session_id)?;
+                    let key = IdempotencyKey::new(format!("external-approve-{claim_id}"))?;
+                    let intent = serde_json::json!({
+                        "claim_id": claim_id,
+                        "agent": agent_id,
+                        "session": session_id,
+                        "lease_generation": lease_generation,
+                    });
+                    let intent_bytes = serde_json::to_vec(&intent)
+                        .map_err(|_| SeError::invalid("external approve intent", "valid JSON"))?;
+                    let events = approve_events(&SeatApproval {
+                        admission: &admission,
+                        origin: &info.id,
+                        session_id: &session_id,
+                        credential_id,
+                        agent_id: &agent_id,
+                        provider,
+                        claim_id: &claim_id,
+                        lease_generation,
+                        secret_sha256,
+                        now_us,
+                        expires_at_us,
+                    })?;
+                    let batch = AtomicBatch {
+                        expected_incarnation: info.incarnation,
+                        admission,
+                        request: Some(RequestIdentity {
+                            key: key.clone(),
+                            intent: se_store::IntentDigest {
+                                operation: "external.approve",
+                                codec_version: 1,
+                                sha256: Sha256::digest(&intent_bytes).into(),
+                            },
+                        }),
+                        import_checkpoint: None,
+                        delegated: None,
+                        events,
+                    };
+                    Ok((batch, session_id, credential_id, key))
+                },
+            )
         })
         .await
 }
@@ -382,12 +368,7 @@ pub(crate) fn fresh_revoke_identity(session_id: &SessionId) -> Result<WriteIdent
         session_id,
         se_types::hex_lower(&nonce[..8])
     ))?;
-    Ok(WriteIdentity {
-        operation: "external.revoke",
-        key: Some(key),
-        natural_key: None,
-        natural_events: Vec::new(),
-    })
+    Ok(WriteIdentity::request("external.revoke", Some(key)))
 }
 
 /// One durable external-seat revocation: the seat and credential being
@@ -423,34 +404,41 @@ pub(crate) async fn commit_revocation(
     commit_revocation_on_execution(&router.execution, &router.context.owner, revocation).await
 }
 
+pub(super) fn external_phase(
+    reads: &se_store::ReadPhasePool,
+    generation: se_types::Generation,
+    subject: &str,
+) -> Result<se_store::ReadPhase> {
+    let phase = reads.read_phase().map_err(|e| store_error(&e))?;
+    let current_owner = phase.runtime_owner().map_err(|e| store_error(&e))?;
+    if matches!(current_owner, se_types::Read::Present { value } if value.generation == generation)
+    {
+        Ok(phase)
+    } else {
+        crate::runtime::close_read(
+            Err(se_core::scope::unreadable(
+                subject,
+                "host generation changed",
+            )),
+            phase.close(),
+        )
+    }
+}
+
 fn build_revocation_batch(
     reads: &se_store::ReadPhasePool,
     generation: se_types::Generation,
     write: RevocationWrite,
 ) -> Result<AtomicBatch> {
-    let phase = reads.read_phase().map_err(|e| store_error(&e))?;
-    let current_owner = phase.runtime_owner().map_err(|e| store_error(&e))?;
-    if !matches!(current_owner, se_types::Read::Present { value } if value.generation == generation)
-    {
-        return crate::runtime::executor::close_read(
-            Err(se_core::scope::unreadable(
-                "external revoke generation",
-                "host generation changed",
-            )),
-            phase.close(),
-        );
-    }
+    let phase = external_phase(reads, generation, "external revoke generation")?;
     let admission = Admission {
         scope: Scope::Project(write.project),
         actor: Actor::Human(write.owner),
         session: None,
         generation: generation.get(),
     };
-    let snap = phase
-        .into_snapshot(se_core::admission::read_scope(&admission))
-        .map_err(|e| store_error(&e))?;
-    let info = snap.info();
-    let res = (|| {
+    crate::runtime::with_snapshot(phase, se_core::admission::read_scope(&admission), |snap| {
+        let info = snap.info();
         let request = revoke_request_identity(&write.session_id, write.key)?;
         let mut events = Vec::new();
         if let Some((cred_id, cred_rev)) = write.cred {
@@ -483,8 +471,7 @@ fn build_revocation_batch(
             delegated: None,
             events,
         })
-    })();
-    crate::runtime::executor::close_read(res, snap.close())
+    })
 }
 
 pub(crate) async fn commit_revocation_on_store(
@@ -581,21 +568,16 @@ pub(crate) async fn active_external_session_on_store(
 }
 
 /// One project's records as its Owner reads them.
-fn owner_snapshot(
+pub(super) fn with_owner_snapshot<T>(
     phase: se_store::ReadPhase,
     project: &ProjectId,
     owner: &se_types::HumanId,
     generation: u64,
-) -> Result<se_store::SqliteSnapshot> {
-    let admission = Admission {
-        scope: Scope::Project(project.clone()),
-        actor: Actor::Human(owner.clone()),
-        session: None,
-        generation,
-    };
-    phase
-        .into_snapshot(se_core::admission::read_scope(&admission))
-        .map_err(|e| store_error(&e))
+    read: impl FnOnce(&mut se_store::SqliteSnapshot) -> Result<T>,
+) -> Result<T> {
+    let scope =
+        crate::runtime::owner_read_scope(owner, Scope::Project(project.clone()), generation);
+    crate::runtime::with_snapshot(phase, scope, read)
 }
 
 /// One owned read of the project's records as its Owner.
@@ -612,9 +594,9 @@ async fn owner_read<T: Send + 'static>(
         .pool
         .run_owned(deadline, move || {
             let phase = reads.read_phase().map_err(|e| store_error(&e))?;
-            let mut snap = owner_snapshot(phase, &project, &owner, generation)?;
-            let found = read(&mut snap).map_err(|e| store_error(&e));
-            crate::runtime::executor::close_read(found, snap.close())
+            with_owner_snapshot(phase, &project, &owner, generation, |snap| {
+                read(snap).map_err(|e| store_error(&e))
+            })
         })
         .await
 }
