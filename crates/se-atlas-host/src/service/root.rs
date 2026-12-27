@@ -60,6 +60,10 @@ impl Dirty {
             .find(|dirty| dirty.path == path)
             .map(|dirty| dirty.change)
     }
+
+    pub fn is_pending(&self) -> bool {
+        !self.paths.is_empty() || self.overflowed
+    }
 }
 
 pub(crate) enum Msg {
@@ -70,6 +74,8 @@ pub(crate) enum Msg {
     /// Git replaced its index.
     Tracked,
     Feed(Box<RecordFeed>, FeedReply),
+    /// A pooled reader or shared word cache transitioned from empty to populated.
+    ReaderUsed,
     Stop,
 }
 
@@ -80,6 +86,7 @@ pub(crate) struct ReaderPool {
     idle: Vec<Reader>,
     /// What every reader of this epoch searches words in.
     words: Arc<Words>,
+    last_used: Option<Instant>,
 }
 
 pub(crate) struct Shared {
@@ -99,6 +106,8 @@ pub(crate) struct Shared {
 }
 
 const IDLE_READERS: usize = 2;
+/// How long an idle reader pool and shared `Words` cache stay warm before eviction.
+pub(crate) const IDLE_EVICT_AFTER: Duration = Duration::from_secs(60);
 /// Minimum interval between demand-triggered tracked/external-ignore checks.
 const TRACKED_REFRESH_MIN: Duration = Duration::from_millis(250);
 
@@ -219,6 +228,7 @@ impl Shared {
                 };
             }
             if let Some(reader) = pool.idle.pop() {
+                pool.last_used = Some(Instant::now());
                 return Ok(reader);
             }
             pool.words.clone()
@@ -233,20 +243,77 @@ impl Shared {
         let result = read(&mut reader);
         if result.is_ok() {
             self.give_back(reader);
+        } else {
+            self.note_words_warm();
         }
         result
     }
 
+    /// Return a healthy reader to the pool and wake the writer once when idle
+    /// eviction transitions from unarmed to armed.
     fn give_back(&self, reader: Reader) {
         let Ok(epoch) = self.progress().map(|p| p.epoch.clone()) else {
             return;
         };
-        if let Ok(mut pool) = self.readers.lock()
-            && pool.epoch == epoch
-            && pool.idle.len() < IDLE_READERS
-        {
-            pool.idle.push(reader);
+        let wake = {
+            let Ok(mut pool) = self.readers.lock() else {
+                return;
+            };
+            if pool.epoch != epoch {
+                return;
+            }
+            if pool.idle.len() < IDLE_READERS {
+                pool.idle.push(reader);
+            }
+            pool.last_used.replace(Instant::now()).is_none()
+        };
+        if wake {
+            self.send(Msg::ReaderUsed);
         }
+    }
+
+    /// Arm idle eviction if a failing read still populated the shared `Words` cache.
+    fn note_words_warm(&self) {
+        let wake = {
+            let Ok(mut pool) = self.readers.lock() else {
+                return;
+            };
+            if pool.words.is_empty() {
+                false
+            } else {
+                pool.last_used.replace(Instant::now()).is_none()
+            }
+        };
+        if wake {
+            self.send(Msg::ReaderUsed);
+        }
+    }
+
+    /// Time until idle pooled readers and the shared `Words` cache should be
+    /// evicted, or `None` when idle eviction is unarmed (zero idle wakes).
+    pub(crate) fn idle_evict_wait(&self, after: Duration) -> Option<Duration> {
+        let pool = self.readers.lock().ok()?;
+        let last = pool.last_used?;
+        Some(after.saturating_sub(last.elapsed()))
+    }
+
+    /// Drop idle pooled readers and clear the shared `Words` cache once idle
+    /// for `after`. Returns `true` when any cached state was released.
+    pub(crate) fn evict_idle(&self, after: Duration) -> bool {
+        let Ok(mut pool) = self.readers.lock() else {
+            return false;
+        };
+        let Some(last) = pool.last_used else {
+            return false;
+        };
+        if last.elapsed() < after {
+            return false;
+        }
+        let dropped = !pool.idle.is_empty() || !pool.words.is_empty();
+        pool.idle.clear();
+        pool.words.evict();
+        pool.last_used = None;
+        dropped
     }
 
     /// Answer `question` with `read`. After a panic in it every lock, reader
@@ -432,8 +499,9 @@ pub(crate) fn stopped() -> se_types::SeError {
 
 #[cfg(test)]
 mod tests {
-    use super::{RootSpec, Shared};
+    use super::{Msg, RootSpec, Shared};
     use se_types::{ProjectId, code::RootId};
+    use std::time::Duration;
 
     #[test]
     fn a_read_that_panics_holding_the_locks_leaves_them_working()
@@ -461,6 +529,59 @@ mod tests {
             drop(shared.witnesses()?);
         }
         std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn idle_eviction_drops_pooled_readers_and_words_cache() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = std::env::temp_dir().join(format!("se-atlas-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("idx"))?;
+        std::fs::create_dir_all(dir.join("src"))?;
+        let (shared, rx) = Shared::new(RootSpec {
+            worktree: None,
+            project: ProjectId::from_parts(1_700_000_000_000, [7; 10])?,
+            root: RootId::from_parts(1_700_000_000_000, [8; 10])?,
+            source: dir.join("src"),
+            directory: dir.join("idx"),
+        });
+        drop(se_atlas::index::store::Store::open(
+            &shared.db(),
+            &Default::default(),
+        )?);
+        let minute = Duration::from_secs(60);
+        assert!(shared.idle_evict_wait(minute).is_none());
+        shared.with_reader(|reader| {
+            reader
+                .shrink_memory()
+                .map_err(|error| crate::service::error::index_error(&error))
+        })?;
+        assert!(matches!(rx.try_recv(), Ok(Msg::ReaderUsed)));
+        assert!(shared.idle_evict_wait(minute).is_some() && !shared.evict_idle(minute));
+        assert!(shared.evict_idle(Duration::ZERO));
+        assert!(shared.idle_evict_wait(minute).is_none());
+        while rx.try_recv().is_ok() {}
+
+        // After an eviction, a single checkout+return must wake the writer and
+        // re-arm the idle timer once the reader is back in the pool.
+        shared.with_reader(|reader| {
+            reader
+                .shrink_memory()
+                .map_err(|error| crate::service::error::index_error(&error))
+        })?;
+        assert!(matches!(rx.try_recv(), Ok(Msg::ReaderUsed)));
+        assert!(shared.idle_evict_wait(minute).is_some());
+        // Steady-state queries while already armed must not spam ReaderUsed or starve ticks.
+        shared.with_reader(|reader| {
+            reader
+                .shrink_memory()
+                .map_err(|error| crate::service::error::index_error(&error))
+        })?;
+        assert!(rx.try_recv().is_err());
+        assert!(shared.evict_idle(Duration::ZERO));
+        assert!(shared.idle_evict_wait(minute).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

@@ -4,8 +4,7 @@
 //! Building an offer never advances anything: core commits the cursor only
 //! when the consumer acknowledges delivery.
 use super::{
-    Examined, PageFacts, answer, check_scope, checked, cursor, envelope, find::admits, page,
-    pointer, records, size, unknown,
+    Examined, PageBuilder, PageFacts, check_scope, cursor, find::admits, pointer, unknown,
 };
 use crate::service::{
     authorship,
@@ -105,31 +104,20 @@ pub(crate) fn changes(
     };
     // Sized with the widest cursor, so a page that gains one still fits.
     let widest = se_atlas::query::changes::resume_after(&since, i64::MAX, i64::MAX, i64::MAX);
-    let mut bytes = envelope::<CodeChange>(facts(Some(cursor::wrap('c', &widest)?), 0))?;
-    let max_bytes = query.budget.max_bytes as usize;
+    let mut builder =
+        PageBuilder::<CodeChange, _>::start(facts(Some(cursor::wrap('c', &widest)?), 0))?;
     let at = Generation(u64::try_from(found.through_generation).unwrap_or(0));
-    let mut items = Vec::new();
-    // The listed change the page ends on once the item or byte limit cuts it.
-    let mut cut = None;
-    let mut last = None;
     let redact_author = matches!(viewer, AtlasPrincipal::Remote(_));
     for entry in &found.entries {
         let Some(change) = change(entry, at, redact_author)? else {
             continue;
         };
-        let cost = size(&change) + 1;
-        if items.is_empty() && bytes + cost > max_bytes {
-            return Err(records::over_budget(bytes + cost, query.budget.max_bytes));
-        }
-        if items.len() >= usize::from(query.budget.max_results) || bytes + cost > max_bytes {
-            cut = last;
+        if !builder.try_push(change, entry)? {
             break;
         }
-        bytes += cost;
-        items.push(change);
-        last = Some(entry);
     }
-    let next = match cut {
+    // The listed change the page ends on once the item or byte limit cuts it.
+    let next = match builder.last.filter(|_| builder.truncated) {
         Some(entry) => Some(se_atlas::query::changes::resume_after(
             &since,
             found.through_generation,
@@ -139,8 +127,8 @@ pub(crate) fn changes(
         None => found.next_cursor.clone(),
     };
     let next = next.map(|next| cursor::wrap('c', &next)).transpose()?;
-    let value = page(items, facts(next, bytes))?;
-    checked(answer(&index, Read::Present { value }), query.budget)
+    let bytes = builder.bytes;
+    builder.finish(&index, facts(next, bytes))
 }
 
 /// One page from the store, with the start it was read from: a cursor for
