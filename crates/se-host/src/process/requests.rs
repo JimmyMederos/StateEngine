@@ -212,23 +212,53 @@ impl LaunchCoordinator {
                 .map_err(|_| SeError::invalid("process request task", "a retained task slot"))? =
                 Some(task);
         }
-        let mut ready = control.ready.subscribe();
-        loop {
-            if let Some(result) = ready.borrow().clone() {
-                return result.map_err(|body| SeError { body, cause: None });
-            }
-            // Every attempt publishes before it ends, even on panic or abort.
-            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.at()), ready.changed())
+        self.wait_retained(&control.ready, deadline).await?.ok_or_else(|| {
+            super::settling(
+                "process request wait",
+                "the request is still running under its original deadline",
+                "Wait a few seconds, then retry the same command with its original request key to read its result.",
+            )
+        })
+    }
+
+    /// The connection owns only the reply wait. Shutdown joins the retained
+    /// job or control separately, under the drain deadline. Prefer a published
+    /// result even when publication races shutdown or the caller's timeout.
+    pub(super) async fn wait_retained<T: Clone>(
+        &self,
+        sender: &watch::Sender<Option<std::result::Result<T, ErrorBody>>>,
+        deadline: &Deadline,
+    ) -> Result<Option<T>> {
+        let mut ready = sender.subscribe();
+        let wait = self.preflight.readiness(async {
+            ready
+                .wait_for(Option::is_some)
                 .await
-                .map_err(|_| {
-                    super::settling(
-                        "process request wait",
-                        "the request is still running under its original deadline",
-                        "Wait a few seconds, then retry the same command with its original request key to read its result.",
+                .map(|result| result.clone())
+                .map_err(|e| error("retained request result", e))
+        });
+        let reply = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline.at()),
+            wait,
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply,
+            Err(_) => sender.borrow().clone(),
+            Ok(Err(failure)) => {
+                match sender.borrow().clone() {
+                    Some(reply) => Some(reply),
+                    None => return Err(super::settling(
+                        "retained request",
+                        "the host stopped waiting before the request reported its outcome",
+                        "Check status after shutdown and retry only with the original request key.",
                     )
-                })?
-                .map_err(|e| error("process request supervisor", e))?;
-        }
+                    .with_committed(se_types::ErrorCommitted::Unknown)
+                    .with_cause(failure)),
+                }
+            }
+        };
+        reply.transpose().map_err(SeError::from)
     }
 }
 /// One attempt's right to publish its result. An attempt that ends without
@@ -256,4 +286,53 @@ impl Drop for Attempt {
             .body)));
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn shutdown_releases_the_caller_but_joins_the_retained_control()
+-> crate::runtime::test_support::Check {
+    use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
+    use std::time::Duration;
+    let f = super::live_work::tests::rooted_agent()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let host = prepared_host(&f, &rt).await?;
+        let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+        let deadline = bound()?;
+        let release = Arc::new(tokio::sync::Barrier::new(2));
+        let hold = release.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = finished.clone();
+        {
+            let request =
+                coordinator.supervise_control("retained".into(), [0; 32], &deadline, move |_| {
+                    let (hold, done) = (hold.clone(), done.clone());
+                    async move {
+                        hold.wait().await;
+                        done.store(true, Ordering::Release);
+                        Err(error("test control", "finished"))
+                    }
+                });
+            tokio::pin!(request);
+            tokio::select! { biased;
+                _ = &mut request => return Err("control was not retained".into()),
+                () = std::future::ready(()) => {}
+            }
+            coordinator.stop_startups(&deadline).await?;
+            let refusal = tokio::time::timeout(Duration::from_secs(1), request)
+                .await?
+                .err()
+                .ok_or("unfinished control reported success")?;
+            assert_eq!(refusal.committed(), se_types::ErrorCommitted::Unknown);
+            assert!(!finished.load(Ordering::Acquire));
+        }
+        tokio::time::timeout(Duration::from_secs(1), release.wait()).await?;
+        assert!(coordinator.shutdown(&deadline).await?.complete);
+        assert!(finished.load(Ordering::Acquire));
+        drop(coordinator);
+        release_host(&f, host).await
+    })
 }

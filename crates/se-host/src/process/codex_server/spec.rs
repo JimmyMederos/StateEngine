@@ -6,6 +6,18 @@ use std::{
     sync::Arc,
 };
 
+/// Only a witnessed exit is equivalent to a server dying during the socket
+/// wait. The original root record remains available to idle and shutdown cleanup.
+pub(super) fn launch_error(cause: se_proc::ProcError) -> se_types::SeError {
+    if matches!(
+        cause.detail.as_ref(),
+        se_proc::ProcErrorDetail::ExitedBeforeImage { .. }
+    ) {
+        return super::socket::exited_before_socket();
+    }
+    super::error("Codex shared server launch", cause)
+}
+
 /// Allocate a fresh native launch reservation for the shared Codex server.
 pub(super) fn codex_reservation(
     host: se_proc::HostInstanceId,

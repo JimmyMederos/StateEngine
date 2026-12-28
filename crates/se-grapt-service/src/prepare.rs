@@ -37,8 +37,14 @@ impl<H: HostPort> Coordinator<'_, H> {
         images: &ImagePair,
         deadline: &Deadline,
     ) -> Result<Prepared> {
-        let slot = self.acquire_grapt_slot(request, deadline).await?;
-        let mut service = lock_service(&slot, deadline).await?;
+        let slot = self
+            .launch_shutdown
+            .readiness(self.acquire_grapt_slot(request, deadline))
+            .await?;
+        let mut service = self
+            .launch_shutdown
+            .readiness(lock_service(&slot, deadline))
+            .await?;
         if let Some(failure) = &service.failure
             && !service.journal.retired
         {
@@ -66,10 +72,12 @@ impl<H: HostPort> Coordinator<'_, H> {
                 })
             })
             .await?;
+        self.launch_shutdown.require_startup()?;
         self.ensure_grapt_bootstrap(&mut service, request, &profile, &images, deadline)
             .await?;
         self.configure_grapt(&mut service, request, &images, deadline)
             .await?;
+        self.launch_shutdown.require_startup()?;
         let service_record = self
             .ensure_grapt_service_process(
                 &mut service,
@@ -83,7 +91,10 @@ impl<H: HostPort> Coordinator<'_, H> {
         let control = self
             .connect_grapt_control(&mut service, &profile, &service_record, deadline)
             .await?;
-        let registration = self.grapt_readiness(&service, images, deadline).await?;
+        let registration = self
+            .launch_shutdown
+            .readiness(self.grapt_readiness(&service, images, deadline))
+            .await?;
         self.remember_grapt_registration(&mut service, &registration, deadline)
             .await?;
         // The input lookup is authenticated and carries the service's full
@@ -230,6 +241,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         deadline: &Deadline,
     ) -> Result<()> {
         loop {
+            self.launch_shutdown.require_startup()?;
             let owner = service
                 .owner(Auxiliary::Bootstrap)
                 .clone()
@@ -263,7 +275,9 @@ impl<H: HostPort> Coordinator<'_, H> {
             // A native exit nudge can precede the final scope/wait-status
             // observation. Recheck within the original deadline even when
             // there is no second notification for the completed child.
-            native::sleep_poll_interval(deadline).await?;
+            self.launch_shutdown
+                .readiness(native::sleep_poll_interval(deadline))
+                .await?;
         }
     }
     async fn ensure_grapt_service_process(
@@ -331,6 +345,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             return Ok(control.clone());
         }
         let control = loop {
+            self.launch_shutdown.require_startup()?;
             let path = profile.to_path_buf();
             let ready = self
                 .host
@@ -371,7 +386,10 @@ impl<H: HostPort> Coordinator<'_, H> {
                         .run_blocking(deadline, move || Control::open(&path, &origin))
                         .await?,
                 );
-                let health = control.read(&["api", "health"], deadline).await?;
+                let health = self
+                    .launch_shutdown
+                    .readiness(control.read(&["api", "health"], deadline))
+                    .await?;
                 if health.is_null() {
                     return Err(error("Grapt authenticated health", "empty health response"));
                 }
@@ -379,7 +397,9 @@ impl<H: HostPort> Coordinator<'_, H> {
                 service.persist(self.host, deadline).await?;
                 break control;
             }
-            native::sleep_poll_interval(deadline).await?;
+            self.launch_shutdown
+                .readiness(native::sleep_poll_interval(deadline))
+                .await?;
         };
         service.control = Some(control.clone());
         Ok(control)

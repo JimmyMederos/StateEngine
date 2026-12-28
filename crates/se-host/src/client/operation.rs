@@ -79,6 +79,9 @@ pub fn uncertain(keyed: Option<&(String, se_types::IdempotencyKey)>, error: SeEr
                 error.body.message(),
                 remedy.text
             );
+            if super::lease::is_launch(operation) {
+                remedy.text.push_str(" The agent may already be starting or running. Keep the original key to avoid a second launch.");
+            }
             unknown.body = unknown.body.with_remedy(remedy);
             if operation.starts_with("remote.") || operation == "remote authority control" {
                 unknown.body = unknown.body.with_retry(se_types::Retry::AfterReread);
@@ -97,4 +100,32 @@ pub fn uncertain(keyed: Option<&(String, se_types::IdempotencyKey)>, error: SeEr
 
 fn invalid(expected: &str) -> SeError {
     SeError::invalid("CLI IPC", expected)
+}
+
+#[cfg(test)]
+#[test]
+fn typed_and_wire_launch_budgets_agree() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use se_core::ops::{
+        CATALOGUE,
+        client::{CallBudget, LAUNCH_NAMES},
+    };
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    let mut typed = BTreeSet::new();
+    for name in LAUNCH_NAMES {
+        let op: AnyOp = serde_json::from_value(json!({
+            "op": name,
+            "input": {"task": "start", "idempotency_key": "launch-budget"},
+        }))?;
+        assert_eq!(op.call_budget(), CallBudget::Launch, "{name}");
+        assert!(typed.insert(op.meta().name), "duplicate operation {name}");
+    }
+    let wire: BTreeSet<_> = CATALOGUE
+        .iter()
+        .map(|op| op.name)
+        .filter(|name| super::lease::is_launch(name))
+        .collect();
+    assert_eq!(typed, wire);
+    Ok(())
 }

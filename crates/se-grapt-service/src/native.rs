@@ -377,7 +377,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 LaunchProgress::Failed(failure) => {
                     return Err(error("Grapt auxiliary launch", failure.error));
                 }
-                LaunchProgress::Pending => port::wait_wake(&service.wake, deadline).await?,
+                LaunchProgress::Pending => service.wake.wait_launch(&ticket, deadline).await?,
             }
         }
     }

@@ -54,6 +54,11 @@ pub enum ProcErrorDetail {
         field: String,
         reason: String,
     },
+    /// The authorized child exited before a final executable identity was
+    /// available. The root checkpoint still owns cleanup of its scope.
+    ExitedBeforeImage {
+        pid: ProcessId,
+    },
     Executable {
         #[serde(with = "crate::checkpoint::native_path")]
         program: PathBuf,

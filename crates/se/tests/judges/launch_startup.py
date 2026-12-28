@@ -113,11 +113,17 @@ def run(binary, root, mode, control):
             assert stopped['complete'] and stopped['witness']['state'] == 'witnessed', stopped
         if control in ('stop', 'down'):
             assert time.monotonic() - control_started < 20, 'control waited for the whole readiness budget'
-        output, error = launch.communicate(timeout=35)
+        output, error = launch.communicate(timeout=75 if control == 'timeout' else 35)
         (f.root / 'launch.stdout').write_bytes(output)
         (f.root / 'launch.stderr').write_bytes(error)
         assert launch.returncode != 0 and b'commit-outcome-unknown' not in output + error, (output, error)
-        assert time.monotonic() - started < 30, 'startup cleanup escaped the original call budget'
+        elapsed = time.monotonic() - started
+        if control == 'timeout':
+            # The live but silent provider gets cold-start time. Cleanup and
+            # the refusal must still fit inside the host's launch clock.
+            assert 45 < elapsed < 70, ('unexpected launch timeout', elapsed)
+        else:
+            assert elapsed < 30, 'interrupted startup cleanup waited for the launch timeout'
         assert all(exited(identity) for identity in identities), identities
         print(f'ok - {mode}/{control}: readiness failure remains recoverable and native exit is witnessed', flush=True)
         if control != 'down':

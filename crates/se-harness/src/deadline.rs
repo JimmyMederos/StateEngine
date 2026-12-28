@@ -26,6 +26,17 @@ pub const CLIENT_PEER_PROOF_TIMEOUT: Duration = Duration::from_secs(25);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded cold-handshake warm-up budget for a freshly started client door
+/// connecting to a contended host. Ordinary refusal paths still use HELLO_TIMEOUT.
+pub const COLD_HELLO_BUDGET: Duration = Duration::from_secs(35);
+/// Admission, qualification, launch and retained cleanup share this clock.
+/// Leave a minute for a cold image before the supervisor's cleanup reserve.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(70);
+/// Client discovery/hello, request write and reply must fit outside host execution.
+pub const CLIENT_LAUNCH_TIMEOUT: Duration = LAUNCH_TIMEOUT
+    .saturating_add(COLD_HELLO_BUDGET)
+    .saturating_add(WRITE_TIMEOUT.saturating_mul(2));
+
 /// Bounded ceiling for dedicated long-poll IPC waits (`ClaimWait` / `MailWait`):
 /// 300s claim/wait TTL plus 10s transport headroom. Ordinary RPCs still clamp to `CALL_TIMEOUT`.
 pub const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(310);
@@ -43,6 +54,9 @@ pub struct Deadline {
 impl Deadline {
     pub fn from_options(options: &ClientOptions) -> Result<Self> {
         Self::from_options_capped(options, CALL_TIMEOUT)
+    }
+    pub fn from_launch_options(options: &ClientOptions) -> Result<Self> {
+        Self::from_options_capped(options, CLIENT_LAUNCH_TIMEOUT)
     }
     /// Bounded deadline for long-poll waits (`ClaimWait` and `MailWait` only),
     /// capped at `LONG_POLL_TIMEOUT` rather than the 30s ordinary RPC `CALL_TIMEOUT`.
@@ -184,7 +198,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn from_options_clamps_to_call_timeout_while_long_poll_allows_310s() -> Result<()> {
+    fn from_options_clamps_to_call_timeout_while_long_poll_allows_310s()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let opts = ClientOptions {
             expected_generation: None,
             timeout: Duration::from_secs(310),
@@ -212,6 +227,15 @@ mod tests {
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         assert!(Deadline::from_long_poll_options(&zero).is_err());
+        let error = Deadline::from_launch_options(&zero)
+            .err()
+            .ok_or("zero launch timeout accepted")?;
+        assert_eq!(error.code(), se_types::Code::UsageInvalidValue);
+        assert_eq!(error.committed(), se_types::ErrorCommitted::No);
+        assert_eq!(
+            Deadline::from_launch_options(&oversized)?.budget(),
+            CLIENT_LAUNCH_TIMEOUT
+        );
         Ok(())
     }
 
