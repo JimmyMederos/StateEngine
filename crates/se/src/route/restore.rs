@@ -144,6 +144,54 @@ fn sorted(mut owners: Vec<HumanId>) -> Vec<HumanId> {
     owners.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     owners
 }
+struct RestoreReady {
+    files: Files,
+    live: Option<Live>,
+    live_owners: Option<Vec<HumanId>>,
+    request: RequestIdentity,
+    backup: Option<BackupGeneration>,
+}
+enum RestorePrep {
+    Replayed(Box<RestoreResult>),
+    Ready(Box<RestoreReady>),
+}
+fn prepare_restore(
+    cx: &Bootstrap,
+    input: &StoreRestore,
+    options: &StoreOptions,
+    diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<RestorePrep> {
+    let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
+    let live = observe_live(&cx.home, &files, diagnostic)?;
+    let observed = match &live {
+        Some(live) => owner::from_inventory(&live.inventory)?,
+        // Without a readable store, the provider custody kept beside it is
+        // still read; the terminal, session and provider checks below apply.
+        None => owner::without_store(&cx.home)?,
+    };
+    // Only a confirmed restore needs the terminal; its preview changes nothing.
+    observed.authorize(
+        "store.restore",
+        observed.os_owner(),
+        cx.session.is_some(),
+        input.yes,
+    )?;
+    let request = request(input)?;
+    let live_owners = live
+        .as_ref()
+        .map(|live| sorted(live.inventory.owners.clone()))
+        .filter(|owners| !owners.is_empty());
+    if let Some(replayed) = replayed(input, options, &request, live_owners.as_deref())? {
+        return Ok(RestorePrep::Replayed(Box::new(replayed)));
+    }
+    Ok(RestorePrep::Ready(Box::new(RestoreReady {
+        files,
+        live,
+        live_owners,
+        request,
+        backup: newest(options)?,
+    })))
+}
 fn run(
     cx: &Bootstrap,
     input: &StoreRestore,
@@ -153,49 +201,7 @@ fn run(
         state_directory: cx.home.clone(),
         busy_timeout: Duration::from_secs(5),
     };
-    struct RestoreReady {
-        files: Files,
-        live: Option<Live>,
-        live_owners: Option<Vec<HumanId>>,
-        request: RequestIdentity,
-        backup: Option<BackupGeneration>,
-    }
-    enum RestorePrep {
-        Replayed(Box<RestoreResult>),
-        Ready(Box<RestoreReady>),
-    }
-    let prepared = setup::uncommitted((|| {
-        let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
-        let live = observe_live(&cx.home, &files, diagnostic)?;
-        let observed = match &live {
-            Some(live) => owner::from_inventory(&live.inventory)?,
-            // Without a readable store, the provider custody kept beside it is
-            // still read; the terminal, session and provider checks below apply.
-            None => owner::without_store(&cx.home)?,
-        };
-        // Only a confirmed restore needs the terminal; its preview changes nothing.
-        observed.authorize(
-            "store.restore",
-            observed.os_owner(),
-            cx.session.is_some(),
-            input.yes,
-        )?;
-        let request = request(input)?;
-        let live_owners = live
-            .as_ref()
-            .map(|live| sorted(live.inventory.owners.clone()))
-            .filter(|owners| !owners.is_empty());
-        if let Some(replayed) = replayed(input, &options, &request, live_owners.as_deref())? {
-            return Ok(RestorePrep::Replayed(Box::new(replayed)));
-        }
-        Ok(RestorePrep::Ready(Box::new(RestoreReady {
-            files,
-            live,
-            live_owners,
-            request,
-            backup: newest(&options)?,
-        })))
-    })())?;
+    let prepared = setup::uncommitted(prepare_restore(cx, input, &options, diagnostic))?;
     let RestoreReady {
         files,
         live,
