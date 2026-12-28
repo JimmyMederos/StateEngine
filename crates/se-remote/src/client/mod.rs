@@ -188,6 +188,7 @@ impl Client {
         parse(reply).ok_or_else(on_mismatch)
     }
 }
+// Once enqueue succeeds, a missing response is UNKNOWN, never failed or accepted.
 macro_rules! mutation_rpc {
     ($fn:ident: $req:ty => $res:ty, $rv:ident/$pv:ident, $op:literal) => {
         fn $fn(&self, call: RemoteCallContext, req: $req) -> RemoteFuture<'_, $res> {

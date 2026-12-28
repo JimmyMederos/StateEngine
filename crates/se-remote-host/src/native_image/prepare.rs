@@ -167,6 +167,8 @@ async fn publish_image(destination: &str, image: &Image, upload: &str) -> Result
     }
     if image.windows() {
         let text = String::from_utf8_lossy(detail);
+        // Only a destination collision can be resolved by verifying the incumbent;
+        // move-failed means the upload could not be moved into place.
         if windows_publish_path(&text, "move-failed").is_some() {
             return Err(windows_publish_refusal(&text, &image.remote()));
         }
@@ -417,20 +419,25 @@ mod tests {
 
     #[test]
     fn prepare_scripts_create_explicitly_and_name_refusals() {
-        let unix = staging::prepare(".stateengine-runtime/abc", false, false);
+        let unix = staging::prepare_unix(".stateengine-runtime/abc", false);
         assert!(unix.contains("mkdir -m 700") && !unix.contains("umask 077 && mkdir"));
+        // The mode confirm compares the stat string, never an octal
+        // literal in test(): 0700 parses as decimal 700 in sh and bash,
+        // which would chmod an already-correct directory.
         assert!(unix.contains("test \"$cm\" != 700") && !unix.contains("-ne 0700"));
         assert!(
             unix.contains("image-cache-refused:create-failed:")
                 && unix.contains("image-cache-refused:group-or-other-writable:")
         );
-        let apple = staging::prepare(".stateengine-runtime/abc", false, true);
+        let apple = staging::prepare_unix(".stateengine-runtime/abc", true);
         assert!(
             apple.contains("mkdir -m 700")
                 && apple.contains("stat -f")
                 && apple.contains("test \"$cm\" != 700")
         );
-        let windows = staging::prepare_windows(".stateengine-runtime/abc");
+        // Unbraced $name before a colon is a drive-qualified reference in
+        // PowerShell; the emitted script must stay in the braced form.
+        let windows = staging::prepare_windows_body(".stateengine-runtime/abc");
         assert!(
             windows.contains("image-cache-refused:")
                 && windows.contains("${reason}:${p}")
@@ -441,11 +448,8 @@ mod tests {
 
     #[cfg(unix)]
     fn run_prepare(home: &std::path::Path) -> std::process::Output {
-        let script = staging::prepare(
-            ".stateengine-runtime/deadbeef",
-            false,
-            cfg!(target_os = "macos"),
-        );
+        let script =
+            staging::prepare_unix(".stateengine-runtime/deadbeef", cfg!(target_os = "macos"));
         std::process::Command::new("bash")
             .arg("-c")
             .arg(format!("cd {} && {}", home.display(), script))
@@ -459,12 +463,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("se-381-prepare-{}", std::process::id()));
         let home = root.join("home");
         std::fs::create_dir_all(&home).expect("test home");
+        // The script checks the home directory itself; 755 passes the mode
+        // gate regardless of this process's ambient umask.
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).expect("home mode");
-        let script = staging::prepare(
-            ".stateengine-runtime/deadbeef",
-            false,
-            cfg!(target_os = "macos"),
-        );
+        let script =
+            staging::prepare_unix(".stateengine-runtime/deadbeef", cfg!(target_os = "macos"));
         let output = std::process::Command::new("bash")
             .arg("-c")
             .arg(format!("cd {} && umask 002 && {}", home.display(), script))
@@ -493,6 +496,7 @@ mod tests {
         let home = root.join("home");
         std::fs::create_dir_all(home.join(".stateengine-runtime")).expect("precreate");
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).expect("home mode");
+        // Mode 775: what an ambient umask 002 leaves behind.
         std::fs::set_permissions(
             home.join(".stateengine-runtime"),
             std::fs::Permissions::from_mode(0o775),
@@ -512,17 +516,24 @@ mod tests {
 
     #[test]
     fn staged_upload_and_windows_staging_get_explicit_modes() {
-        let publish = staging::publish("u.upload", ".stateengine-runtime/abc", false);
+        // publish still fixes the staged file before the atomic link.
+        let publish = staging::publish_unix("u.upload", ".stateengine-runtime/abc");
         assert!(
             publish.contains("chmod 700 u.upload")
                 && publish.contains("link u.upload .stateengine-runtime/abc")
         );
+        // Publication must act on the exact destination path. A bare `ln` links
+        // INSIDE an incumbent directory and succeeds; `ln -T` is GNU-only, so a
+        // per-platform split leaves a check-then-link race. `link(1)` calls link(2)
+        // on the exact path on both platforms and refuses any incumbent atomically.
         assert!(
             !publish.contains("ln ")
                 && !publish.contains("test -e")
                 && publish.contains("image-publish-refused:link-failed")
         );
-        let windows = staging::prepare_windows(".stateengine-runtime/abc");
+        // Windows: the staged file and product-created directories carry an
+        // explicit trusted-principal ACL instead of an inherited one.
+        let windows = staging::prepare_windows_body(".stateengine-runtime/abc");
         for needle in [
             "SetAccessRuleProtection",
             "ContainerInherit,ObjectInherit",
@@ -545,7 +556,11 @@ mod tests {
             .and_then(|(_, w)| w.strip_suffix('\''))
             .ok_or("encoded publication script missing")?;
         let bundle = String::from_utf8(STANDARD.decode(encoded)?)?;
+        // The upload is hash-verified once; a winning link takes the identity
+        // check; only a losing publisher re-hashes the incumbent.
         assert_eq!(bundle.matches("sha256sum").count(), 2, "bundle:\n{bundle}");
+        // link(1) acts on the exact destination and refuses any incumbent
+        // atomically; the refusal names the destination before exiting.
         assert!(bundle.contains("if (chmod 700 u.upload && link u.upload .stateengine-runtime/abc || { printf \"image-publish-refused:link-failed:%s\\n\" .stateengine-runtime/abc; exit 1; }); then"));
         assert!(
             bundle.contains("else\n(test ! -L .stateengine-runtime/abc")

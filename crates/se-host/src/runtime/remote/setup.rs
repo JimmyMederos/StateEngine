@@ -36,18 +36,37 @@ pub(super) async fn ensure(
         context.blocking.clone(),
         context.mail_waits.forwards(),
     ));
+    install_protected(context, host, records, connector).map(|_| ())
+}
+
+pub(crate) fn install_protected(
+    context: &ExecutionContext,
+    host: RemoteHostId,
+    records: Arc<ProtectedBindings>,
+    connector: Arc<ClientConnector>,
+) -> Result<Arc<RemoteBroker>> {
+    if let Some(current) = context.mail_waits.remote() {
+        return if current.source_host() == host {
+            Ok(current.clone())
+        } else {
+            Err(SeError::invalid(
+                "remote broker",
+                "a broker matching the host's protected identity",
+            ))
+        };
+    }
     let broker = Arc::new(RemoteBroker::from_protected(
         host,
         connector,
         records,
         context.blocking.clone(),
     ));
-    match context.mail_waits.install_remote(broker) {
-        Ok(()) => Ok(()),
+    match context.mail_waits.install_remote(broker.clone()) {
+        Ok(()) => Ok(broker),
         // Concurrent first calls may install the same protected identity. Never
         // accept an unrelated explicit broker or an identity rotated mid-load.
         Err(error) => match context.mail_waits.remote() {
-            Some(current) if current.source_host() == host => Ok(()),
+            Some(current) if current.source_host() == host => Ok(current.clone()),
             _ => Err(error),
         },
     }

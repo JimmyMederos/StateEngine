@@ -107,12 +107,12 @@ async fn reuse_or_describe_skips_rehash_and_detects_mutation() -> Check {
         }),
     };
     std::fs::write(&path, b"stateengine-fixture-binary-payload-mutated")?;
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        reuse_or_describe("nonexistent.invalid", &path, Some(&stale))
-            .await
-            .is_err()
-    );
+    // Keep the mutated file on disk so reuse must be invalidated by FileStamp, not ENOENT.
+    let res_mutated = reuse_or_describe("nonexistent.invalid", &path, Some(&prepared)).await;
+    let res_stale = reuse_or_describe("nonexistent.invalid", &path, Some(&stale)).await;
+    std::fs::remove_file(&path)?;
+    assert!(res_mutated.is_err());
+    assert!(res_stale.is_err());
     Ok(())
 }
 
@@ -167,7 +167,55 @@ async fn discover_platform_minimizes_probes_and_fails_closed_on_spoofed_output()
     .await?;
     assert_eq!((nu, n), (RemotePlatform::DarwinArm64, 3));
 
-    // Transport/auth/host-key failure (exit 255) short-circuits on probe 1.
+    // Adversarial/spoofed outputs fail closed.
+    for spoof in [
+        &b"Linux x86_64\n$(id)\n"[..],
+        b"\x1b[31mLinux x86_64\n",
+        b"X64\r\nextra\r\n",
+        b"\xff\xfe",
+    ] {
+        let res = discover_platform_with(
+            "evil",
+            |_| async move { Ok(make(true, Some(0), spoof, "")) },
+        )
+        .await;
+        assert!(res.is_err(), "spoofed output must fail closed: {spoof:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn discover_platform_short_circuits_only_on_classified_stderr() -> Check {
+    // Silent exit 255 (empty stderr -> Unreachable(None)) must NOT short-circuit on probe 1;
+    // a reachable Windows shell returning silent 255 still succeeds on probe 2.
+    let mut n = 0usize;
+    let silent_win = discover_platform_with("winbox-255", |_| {
+        n += 1;
+        let step = n;
+        async move {
+            if step == 1 {
+                Ok(SshOutcome {
+                    success: false,
+                    exit_code: Some(255),
+                    stdout: zeroize::Zeroizing::new(Vec::new()),
+                    stderr_tail: String::new(),
+                    ssh_failure: Some(SshFailure::Unreachable(None)),
+                })
+            } else {
+                Ok(SshOutcome {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: zeroize::Zeroizing::new(b"X64\r\n".to_vec()),
+                    stderr_tail: String::new(),
+                    ssh_failure: None,
+                })
+            }
+        }
+    })
+    .await?;
+    assert_eq!((silent_win, n), (RemotePlatform::WindowsX64, 2));
+
+    // Stderr-classified transport/auth/host-key failure (exit 255) short-circuits on probe 1.
     let mut n = 0usize;
     let refused = discover_platform_with("downbox", |_| {
         n += 1;
@@ -187,21 +235,6 @@ async fn discover_platform_minimizes_probes_and_fails_closed_on_spoofed_output()
         n, 1,
         "classified SSH transport failure must short-circuit on probe 1"
     );
-
-    // Adversarial/spoofed outputs fail closed.
-    for spoof in [
-        &b"Linux x86_64\n$(id)\n"[..],
-        b"\x1b[31mLinux x86_64\n",
-        b"X64\r\nextra\r\n",
-        b"\xff\xfe",
-    ] {
-        let res = discover_platform_with(
-            "evil",
-            |_| async move { Ok(make(true, Some(0), spoof, "")) },
-        )
-        .await;
-        assert!(res.is_err(), "spoofed output must fail closed: {spoof:?}");
-    }
     Ok(())
 }
 
@@ -361,6 +394,6 @@ fn unix_fused_cached_and_publish_execute_against_real_sh_and_fail_closed() -> Ch
             .contains("image-cache-refused:group-or-other-writable:")
     );
 
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root)?;
     Ok(())
 }

@@ -57,7 +57,7 @@ fn read_journal(
         MAX_BYTES,
         "unresolved remote revocations",
         "Restore protected custody; do not discard an unresolved revoke intent.",
-        invalid,
+        |_| invalid(),
     )?
     else {
         return Ok(None);

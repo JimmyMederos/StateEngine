@@ -121,8 +121,6 @@ pub(crate) fn classify_ssh_failure(exit_code: Option<i32>, stderr: &str) -> Opti
     (!saw_non_empty).then_some(SshFailure::Unreachable(None))
 }
 
-/// Format a privacy-preserving refusal for a classified OpenSSH failure on
-/// authorization, bootstrap, or SFTP paths (never echoes raw stderr).
 impl SshFailure {
     pub(crate) fn reason_clause(self) -> &'static str {
         match self {
@@ -137,6 +135,8 @@ impl SshFailure {
     }
 }
 
+/// Format a privacy-preserving refusal for a classified OpenSSH failure on
+/// authorization, bootstrap, or SFTP paths (never echoes raw stderr).
 pub(crate) fn classified_unavailable(
     action: &str,
     suffix: &str,
@@ -149,7 +149,7 @@ pub(crate) fn classified_unavailable(
         ""
     };
     let cause = match failure {
-        SshFailure::Unreachable(Some(detail)) => format!(" ({detail})"),
+        SshFailure::Unreachable(Some(detail)) => format!(" (SSH reported: {detail})"),
         _ => String::new(),
     };
     let reason = format!(
@@ -185,15 +185,6 @@ pub(super) fn hostname_resolution_error(destination: &str) -> SeError {
 }
 
 pub(super) fn forward_ssh_error(destination: &str, failure: SshFailure) -> SeError {
-    if failure == SshFailure::HostnameUnresolved {
-        return hostname_resolution_error(destination);
-    }
-    let reason = match failure {
-        SshFailure::Unreachable(Some(cause)) => {
-            format!("{} (SSH reported: {cause})", failure.reason_clause())
-        }
-        _ => failure.reason_clause().into(),
-    };
     let next_step = match failure {
         SshFailure::Unreachable(_) => format!(
             "Check that the remote machine is powered on and reachable on the network, then verify the SSH destination with `ssh {destination} true` before retrying."
@@ -208,6 +199,12 @@ pub(super) fn forward_ssh_error(destination: &str, failure: SshFailure) -> SeErr
             "Check ~/.ssh/known_hosts and verify the host fingerprint for {destination} before retrying."
         ),
         SshFailure::HostnameUnresolved => return hostname_resolution_error(destination),
+    };
+    let reason = match failure {
+        SshFailure::Unreachable(Some(cause)) => {
+            format!("{} (SSH reported: {cause})", failure.reason_clause())
+        }
+        _ => failure.reason_clause().into(),
     };
     SeError::new(Detail::ListenerUnavailable(details::ListenerUnavailable {
         subject: format!("SSH destination {destination}"),

@@ -231,6 +231,16 @@ fn unsupported_os(uname: &str) -> SeError {
     ))
 }
 
+fn stderr_classified_ssh_failure(
+    failure: Option<crate::ssh_transport::SshFailure>,
+) -> Option<crate::ssh_transport::SshFailure> {
+    // Only short-circuit when OpenSSH emitted a recognized transport, auth, or
+    // host-key failure line. A bare exit 255 with empty stderr can come from a
+    // reachable remote shell and must still run the fallback probes.
+    failure.filter(|f| !matches!(f, crate::ssh_transport::SshFailure::Unreachable(None)))
+}
+
+/// Probe fixed Unix `uname -sm` and Windows architecture commands without mutating the remote host.
 pub async fn discover_platform_with<F, Fut>(
     destination: &str,
     mut run_probe: F,
@@ -240,12 +250,12 @@ where
     Fut: std::future::Future<Output = Result<crate::ssh_transport::SshOutcome>>,
 {
     let mut first = run_probe("uname -sm".into()).await?;
-    if first.ssh_failure.is_some() {
+    if let Some(failure) = stderr_classified_ssh_failure(first.ssh_failure) {
         return Err(discovery_failure(
             destination,
             first.exit_code,
             &first.stderr_tail,
-            first.ssh_failure,
+            Some(failure),
         ));
     }
     let first_text = String::from_utf8(std::mem::take(&mut *first.stdout))
@@ -256,16 +266,20 @@ where
     {
         return Ok(platform);
     }
+    // A failed uname exit, or a compatibility responder that names no
+    // supported Unix target (Git for Windows' uname answers
+    // "MSYS_NT-10.0-26100 x86_64"), is verified through the Windows
+    // architecture probe before it is rejected.
     let win = run_probe(staging::powershell(
         "[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()",
     ))
     .await?;
-    if win.ssh_failure.is_some() {
+    if let Some(failure) = stderr_classified_ssh_failure(win.ssh_failure) {
         return Err(discovery_failure(
             destination,
             win.exit_code,
             &win.stderr_tail,
-            win.ssh_failure,
+            Some(failure),
         ));
     }
     if win.success {
@@ -282,8 +296,12 @@ where
         }
     }
     if first.success {
+        // uname identified a system that is neither a supported Unix
+        // target nor a Windows x64 host; reject it by name.
         return Err(unsupported_os(uname));
     }
+    // A login shell whose built-in `uname` rejects `-sm` fails the bare
+    // probe; POSIX sh runs the system `uname` instead.
     let retry = run_probe(staging::sh("uname -sm")).await?;
     if retry.success {
         let retry_text = String::from_utf8(retry.stdout.to_vec())
@@ -291,6 +309,8 @@ where
         let retry_uname = retry_text.trim();
         return parse_unix_uname(retry_uname).ok_or_else(|| unsupported_os(retry_uname));
     }
+    // The system `uname` path's verdict is the one a refusal should
+    // name; the bare probe's stays when the retry said nothing.
     let first_cause = if !retry.stderr_tail.is_empty() {
         (
             retry.exit_code,
@@ -311,6 +331,10 @@ where
     ))
 }
 
+/// The SSH client stderr tail a discovery refusal should name: the
+/// fallback probe's, when it names a cause, otherwise the first probe's
+/// (a failed `uname -sm` that reported the real verdict, such as a
+/// permission denial, while the fallback said nothing).
 fn reported_discovery_cause<'a>(first: &'a str, fallback: &'a str) -> &'a str {
     if fallback.is_empty() { first } else { fallback }
 }
@@ -331,6 +355,9 @@ fn discovery_failure_from_probes(
     discovery_failure(destination, exit_code, reported, failure)
 }
 
+/// A discovery refusal names the SSH client's own verdict when the client
+/// said one; classify distinct OpenSSH exit-255 failures accurately so answered
+/// hosts are never misreported as powered off.
 fn discovery_failure(
     destination: &str,
     exit_code: Option<i32>,
@@ -378,6 +405,9 @@ fn resolve_image_path(platform: RemotePlatform, distribution: &Path) -> Result<P
         .map_err(|_| unavailable("native distribution image path is unreadable"))
 }
 
+/// Resolve the running executable before consulting its neighbors: a
+/// Homebrew `bin/se` is a symlink into `libexec`, and the companion images
+/// sit beside the real binary.
 fn image(target: &str, executable: &Path) -> Result<PathBuf> {
     let executable = canonicalize_path(executable)
         .map_err(|_| unavailable("native distribution image path is unreadable"))?;

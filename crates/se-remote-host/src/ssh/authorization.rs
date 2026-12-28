@@ -316,13 +316,30 @@ mod tests {
         };
         let command = command(&config);
         let args: Vec<_> = command.as_std().get_args().collect();
-        let expected: Vec<&str> = ["-T"]
-            .into_iter()
-            .chain(crate::ssh_transport::TRUSTED_HOST_OPTIONS)
-            .chain(crate::ssh_transport::NO_FORWARDING_OPTIONS)
-            .chain(["localhost", "se remote __authorize --json"])
-            .collect();
-        assert_eq!(args, expected);
+        assert_eq!(
+            args,
+            [
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ForwardAgent=no",
+                "-o",
+                "ForwardX11=no",
+                "-o",
+                "PermitLocalCommand=no",
+                "-o",
+                "ClearAllForwardings=yes",
+                "localhost",
+                "se remote __authorize --json",
+            ]
+        );
     }
 
     fn listener_detail(error: &se_types::SeError) -> &se_types::details::ListenerUnavailable {

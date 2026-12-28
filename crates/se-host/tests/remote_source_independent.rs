@@ -238,3 +238,86 @@ fn staged_signer_enforces_saved_binding_custody_after_publication() -> Check {
     )?;
     Ok(())
 }
+
+/// Protects: rolling-upgrade compatibility for `OwnerInput::Add { prepared_image }`
+/// and capability advertisement in `HOST_CAPABILITIES`.
+#[test]
+fn prepared_image_capability_and_legacy_wire_compatibility() -> Check {
+    assert!(
+        se_host::HOST_CAPABILITIES.contains(&se_host::CAPABILITY_REMOTE_PREPARED_IMAGE),
+        "HOST_CAPABILITIES must advertise remote.prepared_image"
+    );
+    assert!(se_host::HOST_CAPABILITIES.len() <= se_host::MAX_CAPABILITIES);
+
+    let legacy_add = OwnerInput::Add {
+        destination: "example.org".into(),
+        alias: "box".into(),
+        distribution: se_types::NativePath::from_local(std::path::Path::new("/usr/local/bin/se"))?,
+        remote_home: None,
+        prepared_image: None,
+    };
+    let encoded = serde_json::to_value(&legacy_add)?;
+    require(
+        encoded["input"].get("prepared_image").is_none(),
+        "omitted prepared_image must not appear on the wire for older hosts",
+    )?;
+    Ok(())
+}
+
+/// Protects: remote listener policy and startup binding readers keep oversize
+/// and malformed JSON refusals distinct rather than collapsing causes.
+#[test]
+fn policy_and_startup_reads_preserve_distinct_oversize_and_malformed_causes() -> Check {
+    let f = Fixture::new()?;
+    let files = se_host::state_files::Files::open(&f.options.state_directory)?;
+    let policy_path = f.options.state_directory.join("remote-listener.json");
+    let startup_path = f.options.state_directory.join("remote-security.json");
+
+    files.replace_owned(&policy_path, None, &vec![b' '; 4097])?;
+    let err = se_host::remote::startup_notice(&files, &f.options.state_directory)
+        .err()
+        .ok_or("oversized policy must refuse")?;
+    require(
+        err.to_string().contains("4096"),
+        "oversized policy refusal must name the 4096-byte ceiling",
+    )?;
+
+    std::fs::remove_file(&policy_path)?;
+    files.replace_owned(&policy_path, None, b"{not-json")?;
+    let err = se_host::remote::startup_notice(&files, &f.options.state_directory)
+        .err()
+        .ok_or("malformed policy must refuse")?;
+    require(
+        err.to_string().contains("preserve malformed policy"),
+        "malformed policy refusal must name malformed schema recovery",
+    )?;
+
+    std::fs::remove_file(&policy_path)?;
+    let valid_policy = serde_json::to_vec(&json!({
+        "schema": 1,
+        "owner": f.owner,
+        "host": paired_source::NEAR,
+        "address": "127.0.0.1:4445",
+    }))?;
+    files.replace_owned(&policy_path, None, &valid_policy)?;
+
+    files.replace_owned(&startup_path, None, &vec![b' '; 4097])?;
+    let err = se_host::remote::startup_notice(&files, &f.options.state_directory)
+        .err()
+        .ok_or("oversized startup binding must refuse")?;
+    require(
+        err.to_string().contains("exceeds its size limit"),
+        "oversized startup binding must keep its size-limit cause",
+    )?;
+
+    std::fs::remove_file(&startup_path)?;
+    files.replace_owned(&startup_path, None, b"{not-json")?;
+    let err = se_host::remote::startup_notice(&files, &f.options.state_directory)
+        .err()
+        .ok_or("malformed startup binding must refuse")?;
+    require(
+        err.to_string().contains("is malformed"),
+        "malformed startup binding must keep its malformed cause",
+    )?;
+    Ok(())
+}

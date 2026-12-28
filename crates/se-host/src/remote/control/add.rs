@@ -168,23 +168,22 @@ impl Control {
             });
         }
         published.store(true, Ordering::Release);
-        let (host_id, waits) = (self.security.host(), &router.execution.mail_waits);
-        let broker = waits.remote().cloned().or_else(|| {
-            let fresh = Arc::new(broker::RemoteBroker::from_protected(
-                host_id,
-                Arc::new(connector),
-                self.records.clone(),
-                router.execution.blocking.clone(),
-            ));
-            let _ = waits.install_remote(fresh);
-            waits.remote().cloned()
-        });
-        match broker {
-            Some(b) if b.source_host() == host_id => {
-                b.seed_connection(&binding.paired, connected).await
-            }
-            _ => connected.close().await,
+        // The binding is durably saved as `connected: true`; warm-seeding the
+        // broker must never contradict a committed save if an unrelated broker
+        // is already installed or closing a redundant client fails.
+        let seed = match crate::runtime::remote::setup::install_protected(
+            &router.execution,
+            self.security.host(),
+            self.records.clone(),
+            Arc::new(connector),
+        ) {
+            Ok(broker) => broker.seed_connection(&binding.paired, connected).await,
+            Err(_) => connected.close().await,
+        };
+        if let Err(_post_save_cleanup) = seed {
+            // Saved binding remains authoritative; the next call reconnects cleanly.
         }
+        Ok(())
     }
     async fn close_source(
         &self,

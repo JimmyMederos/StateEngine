@@ -332,8 +332,16 @@ pub(crate) fn forward_owner(
     let started = Instant::now();
     let limit =
         NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or_else(|| invalid("nonzero reply budget"))?;
-    let mut connection =
-        BlockingIpcClient::connect_authenticated(endpoint, credential, limit, options)?;
+    let mut connection = BlockingIpcClient::connect_authenticated_preferring_capabilities(
+        endpoint,
+        credential,
+        limit,
+        options,
+        vec![
+            se_host::CAPABILITY_IPC_CAPABILITIES.into(),
+            se_host::CAPABILITY_REMOTE_PREPARED_IMAGE.into(),
+        ],
+    )?;
     let remaining = ExchangeBudget::Call
         .timeout(options.timeout)
         .checked_sub(started.elapsed())

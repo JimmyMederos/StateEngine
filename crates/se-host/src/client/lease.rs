@@ -558,11 +558,23 @@ impl BlockingConnection {
     #[cfg(feature = "remote")]
     pub fn exchange_remote_owner_with_progress(
         &mut self,
-        call: crate::IpcEnvelope,
+        mut call: crate::IpcEnvelope,
         options: &ClientOptions,
         progress: &mut ExchangeProgress,
     ) -> Result<crate::remote::OwnerOutput> {
         let deadline = Deadline::from_options(options)?;
+        // Rolling-upgrade compatibility: older running hosts use
+        // `deny_unknown_fields` on `OwnerInput::Add` and reject `prepared_image`.
+        let supports_prepared = self.hello.capabilities.as_deref().is_some_and(|caps| {
+            caps.iter()
+                .any(|cap| cap == crate::CAPABILITY_REMOTE_PREPARED_IMAGE)
+        });
+        if !supports_prepared
+            && let crate::IpcRequest::RemoteOwner(owner) = &mut call.request
+            && let crate::remote::OwnerInput::Add { prepared_image, .. } = owner.as_mut()
+        {
+            *prepared_image = None;
+        }
         let is_bootstrap = matches!(
             &call.request,
             crate::IpcRequest::RemoteOwner(input)

@@ -24,41 +24,34 @@ Check $HOME;foreach($d in @('.stateengine-runtime','@DIR@')){$p=Join-Path $HOME 
         .replace("@DIR@", directory)
 }
 
-pub(crate) fn prepare_windows(directory: &str) -> String {
-    format!("{}; exit 0", prepare_windows_body(directory))
-}
-
-pub(crate) fn prepare(directory: &str, windows: bool, apple: bool) -> String {
-    if windows {
-        powershell(&prepare_windows(directory))
-    } else {
-        let stat = if apple { "stat -f" } else { "stat -c" };
-        let mode = if apple { "%Lp" } else { "%a" };
-        // macOS allow entries can override the mode bits. The home
-        // directory may grant read access, but the cache must be private.
-        let (clear_acl, acl_check) = if apple {
-            (
-                r#"/bin/chmod -N "$p" || { printf "image-cache-refused:harden-failed:%s\n" "$p"; exit 1; }
+pub(crate) fn prepare_unix(directory: &str, apple: bool) -> String {
+    let stat = if apple { "stat -f" } else { "stat -c" };
+    let mode = if apple { "%Lp" } else { "%a" };
+    // macOS allow entries can override the mode bits. The home
+    // directory may grant read access, but the cache must be private.
+    let (clear_acl, acl_check) = if apple {
+        (
+            r#"/bin/chmod -N "$p" || { printf "image-cache-refused:harden-failed:%s\n" "$p"; exit 1; }
 "#,
-                r#"
+            r#"
 acl=$(LC_ALL=C /bin/ls -lden "$p") || { printf "image-cache-refused:stat-failed:%s\n" "$p"; exit 1; }
 printf '%s\n' "$acl" | /usr/bin/awk -v path="$p" '
 /^[[:space:]]*[0-9]+:/ && $(NF - 1) == "allow" {
     if (path != "." || $NF ~ /(^|,)(write|append|delete|add_file|add_subdirectory|delete_child|writeattr|writeextattr|writesecurity|chown)(,|$)/)
         exit 1
 }' || { printf "image-cache-refused:allow-acl:%s\n" "$p"; exit 1; }"#,
-            )
-        } else {
-            ("", "")
-        };
-        // Creation takes an explicit mode, never the ambient umask: a
-        // group-writable umask (002) would otherwise produce a directory
-        // this same check then refuses, and the refusal names nothing. A
-        // masked -m result is corrected in place before the mode check.
-        // Each refusal prints one fixed marker line naming the failing
-        // check and the path; the caller parses it.
-        format!(
-            r#"uid=$(id -u) && for p in . .stateengine-runtime {directory}; do
+        )
+    } else {
+        ("", "")
+    };
+    // Creation takes an explicit mode, never the ambient umask: a
+    // group-writable umask (002) would otherwise produce a directory
+    // this same check then refuses, and the refusal names nothing. A
+    // masked -m result is corrected in place before the mode check.
+    // Each refusal prints one fixed marker line naming the failing
+    // check and the path; the caller parses it.
+    format!(
+        r#"uid=$(id -u) && for p in . .stateengine-runtime {directory}; do
 if ! test -d "$p"; then
 if mkdir -m 700 "$p"; then
 {clear_acl}cm=$({stat} {mode} "$p") || {{ printf "image-cache-refused:mode-confirm:%s\n" "$p"; exit 1; }}
@@ -72,8 +65,7 @@ test "$owner" = "$uid" || {{ printf "image-cache-refused:foreign-owner:%s:%s\n" 
 test "$((0$mode & 022))" -eq 0 || {{ printf "image-cache-refused:group-or-other-writable:%s:%s\n" "$p" "$mode"; exit 1; }}
 test "$p" = . || test "$((0$mode & 077))" -eq 0 || {{ printf "image-cache-refused:group-or-other-accessible:%s:%s\n" "$p" "$mode"; exit 1; }}{acl_check}
 done"#
-        )
-    }
+    )
 }
 
 fn unix_owned_file(path: &str, stat: &str) -> String {
@@ -150,52 +142,27 @@ pub(crate) fn check(path: &str, windows: bool, apple: bool) -> String {
     }
 }
 
-/// The identity checks plus the digest proof, for paths whose bytes have not
-/// already been hash-verified in this same pairing.
-pub(crate) fn verify(path: &str, digest: &str, windows: bool, apple: bool) -> String {
-    if windows {
-        powershell(&format!(
-            r#"{identity}if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne '{digest}') {{exit 1}}; exit 0
-}} catch {{exit 1}}"#,
-            identity = windows_identity(path)
-        ))
-    } else {
-        let hash = if apple { "shasum -a 256" } else { "sha256sum" };
-        let identity = unix_identity(path, apple);
-        format!(
-            r#"{identity}
+/// The Unix identity checks plus the digest proof, for paths whose bytes have
+/// not already been hash-verified in this same pairing.
+pub(crate) fn verify_unix(path: &str, digest: &str, apple: bool) -> String {
+    let hash = if apple { "shasum -a 256" } else { "sha256sum" };
+    let identity = unix_identity(path, apple);
+    format!(
+        r#"{identity}
 hash=$({hash} {path}) && test "${{hash%% *}}" = {digest}"#
-        )
-    }
+    )
 }
-pub(crate) fn publish(upload: &str, path: &str, windows: bool) -> String {
-    if windows {
-        powershell(&format!(
-            r#"$ErrorActionPreference='Stop';
-$d='{path}';
-try {{
-$s=Join-Path $HOME '{upload}'; $d=Join-Path $HOME $d;
-[IO.File]::Move($s,$d); exit 0
-}} catch {{
-# ERROR_FILE_EXISTS and ERROR_ALREADY_EXISTS allow an incumbent check.
-$code=$_.Exception.GetBaseException().HResult -band 0xffff;
-$reason=if ($code -in @(80,183)) {{'incumbent'}} else {{'move-failed'}};
-Write-Output "image-publish-refused:${{reason}}:${{d}}";
-exit 1
-}}"#
-        ))
-    } else {
-        // `link(1)` calls link(2) on the exact destination path and never descends
-        // into a directory, so a file, directory or symlink already there is
-        // refused atomically and nothing is left inside an incumbent directory.
-        // `ln` cannot be used: a bare `ln` links INSIDE an incumbent directory and
-        // succeeds, and `ln -T` exists on GNU only, so a per-platform split would
-        // leave a check-then-link race on macOS. `link` is the same tool on both.
-        format!(
-            "chmod 700 {upload} && link {upload} {path} || \
+pub(crate) fn publish_unix(upload: &str, path: &str) -> String {
+    // `link(1)` calls link(2) on the exact destination path and never descends
+    // into a directory, so a file, directory or symlink already there is
+    // refused atomically and nothing is left inside an incumbent directory.
+    // `ln` cannot be used: a bare `ln` links INSIDE an incumbent directory and
+    // succeeds, and `ln -T` exists on GNU only, so a per-platform split would
+    // leave a check-then-link race on macOS. `link` is the same tool on both.
+    format!(
+        "chmod 700 {upload} && link {upload} {path} || \
 {{ printf \"image-publish-refused:link-failed:%s\\n\" {path}; exit 1; }}"
-        )
-    }
+    )
 }
 pub(crate) fn remove(upload: &str, windows: bool) -> String {
     if windows {
@@ -273,7 +240,8 @@ pub(crate) mod tests {
         assert!(!uc.contains("sha256sum") && !uc.contains("shasum"));
         let ac = check(".stateengine-runtime/abc", false, true);
         assert!(ac.contains("stat -f") && !ac.contains("sha256sum"));
-        let v = verify(".stateengine-runtime/abc", "deadbeef", false, false);
+        // The identity half is byte-identical between the two commands.
+        let v = verify_unix(".stateengine-runtime/abc", "deadbeef", false);
         assert!(
             v.starts_with(&uc)
                 && v.contains("hash=$(sha256sum .stateengine-runtime/abc)")
@@ -283,17 +251,19 @@ pub(crate) mod tests {
 
     #[test]
     fn windows_check_drops_only_the_file_hash() {
-        let (wc, wv) = (
-            decode_windows(&check("abc", true, false)),
-            decode_windows(&verify("abc", "deadbeef", true, false)),
-        );
+        let wc = decode_windows(&check("abc", true, false));
         assert!(wc.contains("Get-Acl -LiteralPath $p") && !wc.contains("Get-FileHash"));
+        assert!(wc.ends_with("exit 0\n} catch {exit 1}"));
+        let fused = decode_windows(&super::super::transactions::cached_windows(
+            ".stateengine-runtime/deadbeef",
+            ".stateengine-runtime/deadbeef/se.exe",
+            "deadbeef",
+        ));
         assert!(
-            wv.contains("Get-FileHash -LiteralPath $p -Algorithm SHA256")
-                && wv.contains("-ne 'deadbeef'")
+            fused.contains("Get-Acl -LiteralPath $p")
+                && fused.contains("Get-FileHash -LiteralPath $p -Algorithm SHA256")
+                && fused.contains("-ne 'deadbeef'")
         );
-        let tail = "exit 0\n} catch {exit 1}";
-        assert!(wc.ends_with(tail) && wv.starts_with(&wc[..wc.len() - tail.len()]));
     }
 }
 

@@ -100,7 +100,13 @@ fn read(files: &dyn se_store::StateFiles, root: &Path) -> Result<Option<(Record,
         MAX_BYTES,
         "remote access startup protection",
         "Restore the original protected remote-security.json; do not discard an unresolved invalidation.",
-        || unreadable("The startup binding is unreadable, oversized, or malformed"),
+        |kind| {
+            unreadable(match kind {
+                JsonReadFailure::Unreadable => "The startup binding could not be read",
+                JsonReadFailure::Oversize => "The startup binding exceeds its size limit",
+                JsonReadFailure::Malformed => "The startup binding is malformed",
+            })
+        },
     )?
     else {
         return Ok(None);

@@ -7,8 +7,8 @@ pub const CLEANUP_FAILED: &str = "image-cleanup-failed";
 pub const WINDOWS_COMMAND_MAX_CHARS: usize = 7500;
 
 pub fn cached(directory: &str, path: &str, digest: &str, apple: bool) -> String {
-    let prepare = staging::prepare(directory, false, apple);
-    let verify = staging::verify(path, digest, false, apple);
+    let prepare = staging::prepare_unix(directory, apple);
+    let verify = staging::verify_unix(path, digest, apple);
     staging::sh(&format!(
         "({prepare}) || exit 1\nprintf \"{CACHE_PREPARED}\\n\"\n({verify})"
     ))
@@ -27,11 +27,15 @@ pub fn cached_windows(directory: &str, path: &str, digest: &str) -> String {
 
 pub fn publish(upload: &str, path: &str, digest: &str, apple: bool) -> String {
     let harden = staging::harden_unix_upload(upload, apple);
-    let staged = staging::verify(upload, digest, false, apple);
-    let publish = staging::publish(upload, path, false);
+    let staged = staging::verify_unix(upload, digest, apple);
+    let publish = staging::publish_unix(upload, path);
     let promoted = staging::check(path, false, apple);
-    let published = staging::verify(path, digest, false, apple);
+    let published = staging::verify_unix(path, digest, apple);
     let remove = staging::remove(upload, false);
+    // Each verification has its own shell scope: its refusal must not bypass
+    // cleanup. A winning link makes the published path the verified upload's
+    // own inode, so it re-proves identity only; a losing publisher still
+    // verifies the incumbent's bytes before success.
     staging::sh(&format!(
         "se_ok=0\n({harden}) && ({staged}) || se_ok=1\n\
          if test \"$se_ok\" -eq 0; then\nif ({publish}); then\n({promoted}) || se_ok=1\n\
@@ -41,6 +45,10 @@ pub fn publish(upload: &str, path: &str, digest: &str, apple: bool) -> String {
     ))
 }
 
+/// Fused Windows publication transaction: verify the uploaded bytes once,
+/// promote atomically via `[IO.File]::Move`, treat only ERROR_FILE_EXISTS (80)
+/// and ERROR_ALREADY_EXISTS (183) as an incumbent collision to verify, and
+/// always clean up the temporary upload before returning.
 pub fn publish_windows(upload: &str, path: &str, digest: &str) -> String {
     let init = staging::WINDOWS_TRUSTED_INIT;
     let guards = staging::windows_acl_guards("return $false");

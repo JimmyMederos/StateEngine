@@ -17,11 +17,15 @@ fn read(files: &dyn se_store::StateFiles, root: &Path) -> Result<Option<(Policy,
         4096,
         "remote listener policy",
         "Restore its protected native custody before starting this host.",
-        || {
-            SeError::invalid(
-                "remote listener policy",
-                "the saved schema; preserve malformed policy for recovery",
-            )
+        |kind| {
+            let expected = match kind {
+                JsonReadFailure::Unreadable => "readable protected policy",
+                JsonReadFailure::Oversize => "at most 4096 bytes",
+                JsonReadFailure::Malformed => {
+                    "the saved schema; preserve malformed policy for recovery"
+                }
+            };
+            SeError::invalid("remote listener policy", expected)
         },
     )?
     else {

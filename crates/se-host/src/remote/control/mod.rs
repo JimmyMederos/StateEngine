@@ -208,13 +208,20 @@ fn revision(value: Option<u64>, subject: &str) -> Result<Option<se_store::Revisi
         .transpose()
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum JsonReadFailure {
+    Unreadable,
+    Oversize,
+    Malformed,
+}
+
 pub(super) fn read_json_file<T: serde::de::DeserializeOwned>(
     files: &dyn se_store::StateFiles,
     path: &std::path::Path,
     max_bytes: usize,
     subject: &str,
     missing_step: &str,
-    on_err: impl Fn() -> SeError,
+    on_err: impl Fn(JsonReadFailure) -> SeError,
 ) -> Result<Option<(T, [u8; 32])>> {
     use sha2::{Digest, Sha256};
     use std::io::Read as _;
@@ -225,11 +232,12 @@ pub(super) fn read_json_file<T: serde::de::DeserializeOwned>(
     let mut bytes = Vec::new();
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| on_err())?;
+        .map_err(|_| on_err(JsonReadFailure::Unreadable))?;
     if bytes.len() > max_bytes {
-        return Err(on_err());
+        return Err(on_err(JsonReadFailure::Oversize));
     }
-    let parsed: T = serde_json::from_slice(&bytes).map_err(|_| on_err())?;
+    let parsed: T =
+        serde_json::from_slice(&bytes).map_err(|_| on_err(JsonReadFailure::Malformed))?;
     Ok(Some((parsed, Sha256::digest(bytes).into())))
 }
 
