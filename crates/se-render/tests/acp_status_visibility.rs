@@ -93,6 +93,7 @@ fn acp_row(
         idle_ttl_seconds: None,
         creator_session_id: None,
         retired: false,
+        moved: None,
         created_by: None,
         pending_approvals: Vec::new(),
         resume_after: None,

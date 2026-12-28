@@ -113,6 +113,10 @@ pub struct AgentRow {
     pub idle_ttl_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retired: bool,
+    /// Set when the Owner moved this agent to another data home: it no longer
+    /// runs or changes here, and only its history is left to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<crate::ops::agent_transfer::AgentMovedView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
     /// The managed or external session that created this agent; absent when

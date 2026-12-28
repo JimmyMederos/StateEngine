@@ -429,6 +429,22 @@ impl Snapshot for SqliteSnapshot {
         let a = key(&self.db, "agent", agent.as_str(), &scope, false)?;
         self.is_principal_retired(&p, &a)
     }
+    fn agent_move(&mut self, agent: AgentId) -> StoreResult<Option<AgentMove>> {
+        self.require_local_port()?;
+        self.read_agent_move(&agent)
+    }
+    fn agent_change(&mut self, agent: AgentId) -> StoreResult<StorePosition> {
+        self.require_owner_history()?;
+        self.read_agent_change(&agent)
+    }
+    fn turn_total(&mut self, agent: AgentId) -> StoreResult<u64> {
+        self.require_owner_history()?;
+        self.read_turn_total(&agent)
+    }
+    fn name_holder(&mut self, name: &str) -> StoreResult<Option<Actor>> {
+        self.require_local_port()?;
+        self.read_name_holder(name)
+    }
     fn active_ephemeral_agents(
         &mut self,
         after_seq: Option<u64>,

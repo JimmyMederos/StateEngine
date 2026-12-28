@@ -34,6 +34,7 @@ pub(crate) fn event_kinds(selected: &[EventStreamKind]) -> Vec<EventKind> {
                 EventKind::ProcessRegistered,
                 EventKind::ProcessTransition,
                 EventKind::AgentRetired,
+                EventKind::AgentMoved,
             ]),
             EventStreamKind::Assignment => out.extend_from_slice(&[
                 EventKind::AssignmentOpened,
@@ -96,6 +97,7 @@ fn session_scope_allows(event: &StoredEvent, scope: &SessionScope<'_>) -> bool {
         | EventBody::SessionEnded { session, .. }
         | EventBody::SessionRevoked { session, .. } => session == scope.session,
         EventBody::CredentialRevoked { credential, .. } => *credential == scope.credential,
+        EventBody::AgentMoved { agent, .. } => agent == scope.agent,
         _ => true,
     }
 }
@@ -305,6 +307,15 @@ fn project_agent_or_assignment(
                 "state": "retired",
                 "reason": reason,
                 "session_id": final_session,
+            }),
+        )),
+        EventBody::AgentMoved { agent, to, .. } => Some((
+            EventStreamKind::AgentState,
+            json!({
+                "project_id": project_id,
+                "agent_id": agent,
+                "state": "moved",
+                "to": to,
             }),
         )),
         EventBody::AssignmentOpened {

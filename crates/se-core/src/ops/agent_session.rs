@@ -10,6 +10,10 @@ pub use recorded::process_from_record;
 /// Reason reported when a saved agent's harness changed since its last session.
 pub const HARNESS_CHANGED_REASON: &str = "The agent's harness changed since its last session; launch without --resume to start a fresh conversation.";
 
+/// Reason reported when the latest conversation came from another data home,
+/// where the provider's own copy of it stayed.
+pub(super) const IMPORTED_REASON: &str = "This conversation was imported without the provider's own copy; launch without --resume to start a fresh one with its history as context.";
+
 /// Current and original saved profiles from a profile projection record.
 pub(crate) fn profile_history(
     saved: &se_store::ProjectionRecord,
@@ -203,12 +207,24 @@ fn read_inner<R: Snapshot>(
         profile,
         original_profile,
     );
-    let resume = resume_advice(agent, &cx.admission.scope, harness_changed, reason);
+    let fresh = if harness_changed {
+        Some(HARNESS_CHANGED_REASON)
+    } else if conversation.is_none() && first.header.door == se_store::Door::Import {
+        Some(IMPORTED_REASON)
+    } else {
+        None
+    };
+    let resume = resume_advice(agent, &cx.admission.scope, fresh, reason);
+    let state = if fresh == Some(IMPORTED_REASON) {
+        "none"
+    } else {
+        "unverifiable"
+    };
     Ok((
         session,
         ConversationView {
             id: conversation,
-            state: "unverifiable".into(),
+            state: state.into(),
         },
         resume,
     ))
@@ -299,13 +315,14 @@ fn current_head<'a>(
     }
 }
 
+/// `fresh` is why the next launch cannot reopen the latest conversation.
 fn resume_advice(
     agent: &AgentId,
     scope: &se_store::Scope,
-    harness_changed: bool,
+    fresh: Option<&str>,
     reason: &str,
 ) -> ResumeCommand {
-    if harness_changed {
+    if let Some(fresh) = fresh {
         let project = match scope {
             se_store::Scope::Project(project) => Some(project),
             se_store::Scope::Registry => None,
@@ -314,7 +331,7 @@ fn resume_advice(
         ResumeCommand {
             ready: false,
             mode: "new".into(),
-            reason: Some(HARNESS_CHANGED_REASON.into()),
+            reason: Some(fresh.into()),
             command: Some(command.command),
             argv: Some(command.argv),
         }

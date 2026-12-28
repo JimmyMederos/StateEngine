@@ -116,7 +116,11 @@ pub fn plan<R: Snapshot>(input: AgentWake, cx: &mut Cx<'_, R>) -> Result<WakePla
         "Choose your own agent, a direct child you are currently allowed to control, or, as the project captain, any saved agent in this project.",
     )?;
     if control.retired {
-        return Err(process_plan::retired_agent_refusal("agent.wake"));
+        return Err(super::agent_transfer::closed_refusal(
+            "agent.wake",
+            &agent,
+            cx.read,
+        ));
     }
     let name = match &control.principal.current.body {
         EventBody::PrincipalRegistered { name, .. }

@@ -28,6 +28,7 @@ mod mail_legacy;
 mod mail_sender;
 mod message;
 mod message_count;
+pub(crate) mod moved;
 mod notification;
 mod page;
 mod project;

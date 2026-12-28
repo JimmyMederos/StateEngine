@@ -5,8 +5,11 @@ use crate::{apply::expected, codec, connection::project_id, error::*, identity::
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 mod apply;
+mod transfer;
 mod wire;
 pub(crate) use apply::apply;
+pub(crate) use transfer::is_transfer;
+pub use transfer::{AGENT_IMPORT_MAX_BYTES, AGENT_IMPORT_MAX_EVENTS, AGENT_IMPORT_OPERATION};
 pub(crate) use wire::decode;
 
 fn target_key(
@@ -94,7 +97,8 @@ fn counts(value: &ImportCounts) -> StoreResult<()> {
 /// Only the owner-admitted adapter can carry historical actors and ended
 /// sessions. The closed allowlist excludes every live capability/custody fact.
 pub(crate) fn validate_batch(c: &Connection, batch: &AtomicBatch) -> StoreResult<bool> {
-    if !batch.events.iter().any(|e| e.header.door == Door::Import) {
+    let transfer = is_transfer(batch);
+    if !transfer && !batch.events.iter().any(|e| e.header.door == Door::Import) {
         return Ok(false);
     }
     let Actor::Human(owner) = &batch.admission.actor else {
@@ -124,6 +128,9 @@ pub(crate) fn validate_batch(c: &Connection, batch: &AtomicBatch) -> StoreResult
             "user-history import requires owner admission in the imported scope",
         ));
     }
+    if transfer {
+        transfer::validate(batch)?;
+    }
     use EventBody::*;
     for event in &batch.events {
         if matches!(
@@ -136,7 +143,8 @@ pub(crate) fn validate_batch(c: &Connection, batch: &AtomicBatch) -> StoreResult
                 "native project mutations require the admitted owner as their actor",
             ));
         }
-        if event.header.door != Door::Import || !is_importable_event(&event.body) {
+        // A transfer's own validation is the closed list of what it carries.
+        if event.header.door != Door::Import || !(transfer || is_importable_event(&event.body)) {
             return Err(invalid(
                 "import can retain user history, never credentials, grants, live sessions or process authority",
             ));

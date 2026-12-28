@@ -289,14 +289,7 @@ pub fn project_event<R: Snapshot>(event: StoredEvent, cx: &mut Cx<'_, R>) -> Res
         .map_err(|e| store_error(&e))?;
     let (kind, mut payload) = payload::public(&event, cx.read)?;
     if event.header.door == se_store::Door::Import {
-        let fields = payload.as_object_mut().ok_or_else(|| {
-            scope::unreadable("imported history", "public payload is not an object")
-        })?;
-        fields.insert(
-            "occurred_at".into(),
-            serde_json::to_value(receipt::timestamp(event.header.occurred_at_us)?)
-                .map_err(|e| scope::unreadable("historical source time", &e.to_string()))?,
-        );
+        say_when(&event, &mut payload)?;
     }
     let writer = match event.writer.kind() {
         se_store::WriterKind::Direct => Writer::Direct,
@@ -315,6 +308,22 @@ pub fn project_event<R: Snapshot>(event: StoredEvent, cx: &mut Cx<'_, R>) -> Res
         read_at,
         payload,
     })
+}
+
+/// Imported history tells its source time, unless its payload already does: a
+/// published turn says when its harness reported it.
+fn say_when(event: &StoredEvent, payload: &mut serde_json::Value) -> Result<()> {
+    let fields = payload
+        .as_object_mut()
+        .ok_or_else(|| scope::unreadable("imported history", "public payload is not an object"))?;
+    if !fields.contains_key("occurred_at") {
+        fields.insert(
+            "occurred_at".into(),
+            serde_json::to_value(receipt::timestamp(event.header.occurred_at_us)?)
+                .map_err(|e| scope::unreadable("historical source time", &e.to_string()))?,
+        );
+    }
+    Ok(())
 }
 
 #[path = "event/payload.rs"]

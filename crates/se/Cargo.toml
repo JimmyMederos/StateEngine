@@ -23,6 +23,7 @@ se-core = { path = "../se-core" }
 se-cli-spec = { path = "../se-cli-spec" }
 se-mcp = { path = "../se-mcp" }
 se-types = { path = "../se-types" }
+se-native-path = { path = "../se-native-path" }
 se-proc = { path = "../se-proc" }
 se-local-socket = { path = "../se-local-socket" }
 se-repository = { path = "../se-repository" }

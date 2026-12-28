@@ -27,6 +27,7 @@ pub enum EventKind {
     PrincipalRenamed,
     PrincipalRoleUpdated,
     AgentRetired,
+    AgentMoved,
     AliasImported,
     ProfileSaved,
     GrantRecorded,
@@ -233,6 +234,14 @@ pub enum EventBody<T> {
         agent: AgentId,
         reason: RetirementReason,
         final_session: Option<SessionId>,
+    },
+    /// The Owner moved this saved agent to another data home. `to` is the
+    /// Owner's own label for it; `through` is the last position the exported
+    /// copy had read.
+    AgentMoved {
+        agent: AgentId,
+        to: String,
+        through: u64,
     },
     AliasImported {
         alias: String,
@@ -636,6 +645,7 @@ impl<T> EventBody<T> {
             | Self::PrincipalRenamed { .. }
             | Self::PrincipalRoleUpdated { .. }
             | Self::AgentRetired { .. }
+            | Self::AgentMoved { .. }
             | Self::AliasImported { .. }
             | Self::ProfileSaved { .. }
             | Self::GrantRecorded { .. }

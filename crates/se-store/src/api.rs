@@ -377,10 +377,22 @@ pub trait Snapshot {
     /// and every temporary agent on the chain unretired and unexpired.
     fn delegation_lineage(&mut self, max_depth: u32, now_us: i64)
     -> StoreResult<DelegationLineage>;
-    /// Whether this agent has been terminally retired (`principals.retired_seq IS NOT NULL`).
+    /// Whether this agent is closed: retired, or moved to another data home
+    /// (`principals.retired_seq IS NOT NULL`).
     /// Project-scoped roster visibility (same as `principals()` and `active_principals()`):
     /// readable under `Visibility::SelfOnly` for peer addressing without exposing private agent data.
     fn principal_retired(&mut self, agent: AgentId) -> StoreResult<bool>;
+    /// Where a moved agent went; `None` for an active or retired one. Same
+    /// visibility as `principal_retired`.
+    fn agent_move(&mut self, agent: AgentId) -> StoreResult<Option<AgentMove>>;
+    /// The newest change to what an export of this agent carries. A move
+    /// compares it with the one its export had read.
+    fn agent_change(&mut self, agent: AgentId) -> StoreResult<StorePosition>;
+    /// Every turn recorded for this agent, provider notices left out.
+    fn turn_total(&mut self, agent: AgentId) -> StoreResult<u64>;
+    /// The project principal registered under this name, closed ones included:
+    /// exactly what a new registration would collide with.
+    fn name_holder(&mut self, name: &str) -> StoreResult<Option<Actor>>;
     /// Paginated unretired ephemeral agents in the admitted project for host cascade and TTL sweeps.
     fn active_ephemeral_agents(
         &mut self,

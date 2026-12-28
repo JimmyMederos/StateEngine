@@ -29,7 +29,7 @@ pub(crate) fn receipt(
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
-    if seqs.is_empty() || seqs.len() > 64 {
+    if seqs.is_empty() || seqs.len() > crate::import::AGENT_IMPORT_MAX_EVENTS {
         return Err(fail(
             StoreErrorCode::ProjectionInconsistent,
             "operation membership absent or exceeds bound",

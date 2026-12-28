@@ -265,14 +265,14 @@ pub fn observe_agent(
     deadline: Instant,
 ) -> Result<AgentObservation> {
     // An external seat's reconnect advice is not a managed resume: provider
-    // capture never replaces it. Managed sessions keep the capture check.
-    let bridge =
-        se_core::ops::agent_status::advises_external_bridge(&plan.row.session, &plan.row.resume);
+    // capture never replaces it. Managed sessions keep the capture check,
+    // except where a moved or imported agent has nothing here to resume.
+    let settled = se_core::ops::agent_status::advice_is_settled(&plan.row);
     let observed = (|| {
         bound(deadline)?;
         if plan.identity.is_some() && !matches!(&plan.process, Read::Unreadable { .. }) {
             native::observe(&mut plan, deadline)?;
-            if !bridge {
+            if !settled {
                 capture::observe(&mut plan, deadline)?;
             }
         }

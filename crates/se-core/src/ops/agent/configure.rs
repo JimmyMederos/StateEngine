@@ -215,7 +215,11 @@ fn load_configure_target<R: Snapshot>(
         .principal_retired(agent.clone())
         .map_err(|error| store_error(&error))?
     {
-        return Err(ops::process_plan::retired_agent_refusal("agent.configure"));
+        return Err(ops::agent_transfer::closed_refusal(
+            "agent.configure",
+            &agent,
+            cx.read,
+        ));
     }
     let principal = scope::require_present(
         cx.read

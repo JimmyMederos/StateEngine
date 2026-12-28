@@ -1,5 +1,5 @@
 //! Exhaustive routing classification for Chief of Staff operations on `AnyOp`.
-use crate::ops::AnyOp;
+use crate::ops::AnyOp::{self, *};
 
 /// Attached-project directive routed by the host to one named project.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,7 +27,6 @@ impl AnyOp {
     /// Exhaustively classify Chief of Staff host-routed operations so adding a
     /// new `AnyOp` variant forces compile-time review here.
     pub fn chief_route(&self) -> Option<ChiefRoute<'_>> {
-        use AnyOp::*;
         match self {
             ChiefStatus(_) => Some(ChiefRoute::Status),
             ChiefInbox(_) => Some(ChiefRoute::Inbox),
@@ -105,6 +104,9 @@ impl AnyOp {
             | AgentCreate(_)
             | AgentRename(_)
             | AgentConfigure(_)
+            | AgentExport(_)
+            | AgentMove(_)
+            | AgentImport(_)
             | Resume(_)
             | HandoffExport(_)
             | SessionContext(_)

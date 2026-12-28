@@ -210,6 +210,9 @@ pub fn resolve<R: Snapshot>(
         match next {
             Some(cursor) => after = Some(cursor),
             None if complete => {
+                if let Some(moved) = moved_seat(snapshot, selector)? {
+                    crate::ops::agent_transfer::refuse_moved("external seat", &moved, snapshot)?;
+                }
                 return Err(SeError::invalid(
                     "external seat agent",
                     &format!(
@@ -224,6 +227,20 @@ pub fn resolve<R: Snapshot>(
         "external seat agent",
         "agent inventory is incomplete",
     ))
+}
+
+/// The agent `selector` names among those the active inventory leaves out.
+fn moved_seat<R: Snapshot>(snapshot: &mut R, selector: &str) -> Result<Option<AgentId>> {
+    if let Ok(agent) = selector.parse::<AgentId>() {
+        return Ok(Some(agent));
+    }
+    let holder = snapshot
+        .name_holder(selector)
+        .map_err(|e| crate::store_error::store_error(&e))?;
+    Ok(match holder {
+        Some(Actor::Agent(agent)) => Some(agent),
+        Some(Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_)) | None => None,
+    })
 }
 
 /// The designated Chief of Staff joins from its own client without being

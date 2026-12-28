@@ -322,6 +322,7 @@ fn remote_row(
         ephemeral: false,
         idle_ttl_seconds: None,
         retired: false,
+        moved: None,
         created_by: None,
         creator_session_id: None,
         pending_approvals: Vec::new(),

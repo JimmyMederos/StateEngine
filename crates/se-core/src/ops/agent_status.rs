@@ -189,10 +189,7 @@ fn from_principal<R: Snapshot>(
 ) -> Result<AgentStatusOutput> {
     let (name, role) = super::agent::principal_name_role(&principal)?;
     let origin = Origin::of(&principal);
-    let retired = cx
-        .read
-        .principal_retired(agent.clone())
-        .map_err(|error| store_error(&error))?;
+    let (retired, moved) = closed(&agent, cx)?;
     let (profile, original_profile) = match saved_profile(&agent, controlled_profile, cx)? {
         Ok(profiles) => profiles,
         Err(unavailable) => return Ok(unavailable),
@@ -213,6 +210,9 @@ fn from_principal<R: Snapshot>(
         &session,
         &mut resume,
     );
+    if let Some(moved) = &moved {
+        resume = moved_resume(moved);
+    }
     let unread = unread_count(&agent, cx)?;
     // The open question is a stored fact; the state itself is settled once the
     // runtime's observations are merged.
@@ -281,12 +281,41 @@ fn from_principal<R: Snapshot>(
                 ephemeral: origin.ephemeral,
                 idle_ttl_seconds: origin.idle_ttl_seconds,
                 retired,
+                moved,
                 created_by: origin.created_by,
                 creator_session_id: origin.creator_session_id,
                 resume_after: None,
             },
         },
     })
+}
+
+/// Whether the agent is retired, and where it was moved if it was: a closed
+/// agent is one or the other.
+fn closed<R: Snapshot>(
+    agent: &AgentId,
+    cx: &mut Cx<'_, R>,
+) -> Result<(bool, Option<super::agent_transfer::AgentMovedView>)> {
+    let closed = cx
+        .read
+        .principal_retired(agent.clone())
+        .map_err(|error| store_error(&error))?;
+    let moved = super::agent_transfer::moved(agent, cx.read)?;
+    Ok((closed && moved.is_none(), moved))
+}
+
+/// A moved agent has nothing to launch or resume here.
+fn moved_resume(moved: &super::agent_transfer::AgentMovedView) -> super::ResumeCommand {
+    super::ResumeCommand {
+        ready: false,
+        mode: "moved".into(),
+        reason: Some(format!(
+            "this agent was moved to {}; continue with it there",
+            moved.to
+        )),
+        command: None,
+        argv: None,
+    }
 }
 
 /// Whether this row's resume command is the external stdio bridge advice
@@ -296,6 +325,14 @@ pub fn advises_external_bridge(
     resume: &super::ResumeCommand,
 ) -> bool {
     session.surface.as_deref() == Some("external") || resume.mode == "external"
+}
+
+/// Whether the store already settled this row's resume advice: reading the
+/// provider's own files or processes cannot change it.
+pub fn advice_is_settled(row: &AgentRow) -> bool {
+    advises_external_bridge(&row.session, &row.resume)
+        || row.moved.is_some()
+        || row.resume.reason.as_deref() == Some(super::agent_session::IMPORTED_REASON)
 }
 
 fn external_seat_view(
@@ -323,7 +360,10 @@ fn external_seat_view(
         );
         resume.command = Some(bridge.command);
         resume.argv = Some(bridge.argv);
-    } else if eligible && session.state == "never-launched" {
+    } else if eligible
+        && (session.state == "never-launched"
+            || resume.reason.as_deref() == Some(super::agent_session::IMPORTED_REASON))
+    {
         let bridge = bridge();
         resume.mode = "external".into();
         resume.reason = Some(

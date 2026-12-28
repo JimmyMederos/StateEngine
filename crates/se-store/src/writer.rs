@@ -27,6 +27,9 @@ enum Lifecycle {
 struct AdmissionState {
     bytes: usize,
     requests: usize,
+    /// An agent import is queued or committing. It is far larger than the
+    /// resident bound, so it holds this one slot instead of queue bytes.
+    transfer: bool,
     lifecycle: Lifecycle,
     flush: bool,
     recovery_queued: bool,
@@ -44,6 +47,7 @@ struct Request {
     queued: Instant,
     bytes: usize,
     materialized: usize,
+    transfer: bool,
 }
 #[allow(
     clippy::large_enum_variant,
@@ -126,6 +130,13 @@ impl Shared {
             .ok_or_else(|| invalid("writer request accounting underflow"))?;
         Ok(())
     }
+    fn transfer_finished(&self) -> StoreResult<()> {
+        self.admission
+            .lock()
+            .map_err(|_| fail(StoreErrorCode::WriterClosed, "writer admission poisoned"))?
+            .transfer = false;
+        Ok(())
+    }
     fn set_recovering(&self, recovering: bool) -> StoreResult<()> {
         let mut s = self
             .admission
@@ -157,7 +168,10 @@ impl SqliteClient {
         let (bytes, materialized) = crate::transaction::batch_sizes(&batch)?;
         // Stop context has a fixed number of bounded IDs, with no free text.
         let bytes = bytes.saturating_add(if stop.is_some() { 4096 } else { 0 });
-        if materialized > self.shared.group_limit {
+        // `batch_sizes` already held a transfer to its own larger bound.
+        let transfer = crate::import::is_transfer(&batch);
+        let bytes = if transfer { 0 } else { bytes };
+        if !transfer && materialized > self.shared.group_limit {
             return Err(fail(
                 StoreErrorCode::BodyTooLarge,
                 "request exceeds writer materialized group limit",
@@ -195,6 +209,12 @@ impl SqliteClient {
                 "writer request/resident byte bound reached",
             ));
         }
+        if transfer && s.transfer {
+            return Err(fail(
+                StoreErrorCode::Backpressure,
+                "another agent import is still committing; nothing of this one was written",
+            ));
+        }
         let (reply, wait) = completion::channel();
         self.sender
             .try_send(Command::Append(Request {
@@ -204,10 +224,12 @@ impl SqliteClient {
                 queued: Instant::now(),
                 bytes,
                 materialized,
+                transfer,
             }))
             .map_err(|e| refused(e, "writer did not accept the operation"))?;
         s.bytes = next;
         s.requests += 1;
+        s.transfer |= transfer;
         Ok(wait)
     }
 }
@@ -257,6 +279,7 @@ pub(crate) fn start(
         admission: Mutex::new(AdmissionState {
             bytes: 0,
             requests: 0,
+            transfer: false,
             lifecycle: Lifecycle::Open,
             flush: false,
             recovery_queued: false,

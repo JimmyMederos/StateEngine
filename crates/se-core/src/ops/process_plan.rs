@@ -63,7 +63,7 @@ pub(crate) fn retired_agent_refusal(op: &str) -> SeError {
     .with_committed(se_types::ErrorCommitted::No)
 }
 
-fn refuse_retired_or_expired(
+fn refuse_expired(
     kernel: &Kernel,
     control: &se_store::ControlTarget,
     replayed: bool,
@@ -88,9 +88,6 @@ fn refuse_retired_or_expired(
     let ephemeral = ephemeral.clone();
     if replayed {
         return Ok(ephemeral);
-    }
-    if control.retired {
-        return Err(retired_agent_refusal("agent.launch"));
     }
     let lifetime = match &ephemeral {
         // Counts idle time only, so the host's sweep decides it, not this age.
@@ -296,9 +293,16 @@ fn prepare_launch_target<R: Snapshot>(
         "Choose a saved agent in this project that you own or are currently allowed to control.",
     )?;
     let (seed, replayed) = launch_seed(kernel, cx, input, &agent)?;
+    if control.retired && !replayed {
+        return Err(super::agent_transfer::closed_refusal(
+            "agent.launch",
+            &agent,
+            cx.read,
+        ));
+    }
     let delegation_ttl = matches!(cx.admission.actor, Actor::Agent(_))
         .then(|| configuration.delegation.ttl_seconds());
-    let ephemeral = refuse_retired_or_expired(kernel, &control, replayed, delegation_ttl)?;
+    let ephemeral = refuse_expired(kernel, &control, replayed, delegation_ttl)?;
     Ok(LaunchTargetState {
         agent,
         control,

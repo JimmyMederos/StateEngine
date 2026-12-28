@@ -477,6 +477,16 @@ are not shipped.
   `se config get agent.NAME.role` and `se config set agent.NAME.role VALUE`. Saved roles
   appear in `se agent show` / `se agent list` and are delivered in the start instructions of
   every managed launch.
+- **Moving an agent to another home.** `se agent export NAME --output FILE` writes a saved
+  agent's settings, working note and newest history to one file. In the other home, run
+  `se agent import FILE` inside the project it should join. Add `--name` if that name is
+  taken, or `--profile` to choose another permission profile. The import tells you what it
+  could not keep and what that home still needs, such as a harness to set up.
+  To make sure the agent only runs in one place, stop it and export with
+  `--move-to HOME`, where HOME is any label you choose. It then refuses to launch or change
+  here, and `se agent show` says where it went. Its history stays readable. Messages,
+  assignments, sign-ins and the provider's own conversations are not in the file, so its
+  first launch in the new home starts a fresh conversation.
 - **External seats.** To let an external MCP client join a project without StateEngine
   launching its process, register the agent with `se agent add NAME --external`, connect
   the client through `se mcp --stdio --as NAME`. A bridge you start outside every

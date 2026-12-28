@@ -267,6 +267,56 @@ impl Validate for PublishTurnRequest {
     }
 }
 
+impl PublishTurnRequest {
+    /// The turn's structure as recorded, without its prose. The digest stays
+    /// only beside stored prose.
+    pub(super) fn recorded(
+        &self,
+        agent: &AgentId,
+        session: &SessionId,
+        keeps_digest: bool,
+        content_verified: bool,
+    ) -> Result<PublishedTurn> {
+        let reported = digest(&self.content_sha256)?;
+        let role = match self.role {
+            PublishedRole::User => Role::User,
+            PublishedRole::Assistant => Role::Assistant,
+            PublishedRole::Tool => Role::Tool,
+        };
+        Ok(PublishedTurn {
+            agent: agent.clone(),
+            session: session.clone(),
+            conversation: self.conversation_id.clone(),
+            harness: self.harness.clone(),
+            model_provider: self.model.provider.clone(),
+            model: self.model.model.clone(),
+            vendor_turn: self.vendor_turn_id.clone(),
+            occurred_at_us: self.occurred_at_us,
+            role,
+            body_omitted_bytes: self.body_omitted_bytes,
+            content_sha256: keeps_digest.then_some(reported),
+            content_verified,
+            usage: self.usage.as_ref().map(|u| TurnUsage {
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                cache_read_tokens: u.cache_read_tokens,
+                cache_write_tokens: u.cache_write_tokens,
+                cost_usd: u.cost_usd,
+            }),
+            diff: self.diff_summary.as_ref().map(|d| DiffCounts {
+                files_changed: d.files_changed,
+                insertions: d.insertions,
+                deletions: d.deletions,
+            }),
+            nesting: self.nesting.as_ref().map(|n| TurnNesting {
+                parent_session: n.parent_session_id.clone(),
+                nested_agent: n.nested_agent_id.clone(),
+                depth: n.depth,
+            }),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SessionPublishTurnOutput {
     pub agent_id: AgentId,
@@ -405,42 +455,7 @@ pub fn write<R: Snapshot>(
         _ => false,
     };
     let body = prose(&input)?;
-    let role = match input.role {
-        PublishedRole::User => Role::User,
-        PublishedRole::Assistant => Role::Assistant,
-        PublishedRole::Tool => Role::Tool,
-    };
-    let turn = PublishedTurn {
-        agent,
-        session,
-        conversation: input.conversation_id.clone(),
-        harness: input.harness.clone(),
-        model_provider: input.model.provider.clone(),
-        model: input.model.model.clone(),
-        vendor_turn: input.vendor_turn_id.clone(),
-        occurred_at_us: input.occurred_at_us,
-        role,
-        body_omitted_bytes: input.body_omitted_bytes,
-        content_sha256: body.as_ref().map(|_| reported),
-        content_verified,
-        usage: input.usage.as_ref().map(|u| TurnUsage {
-            input_tokens: u.input_tokens,
-            output_tokens: u.output_tokens,
-            cache_read_tokens: u.cache_read_tokens,
-            cache_write_tokens: u.cache_write_tokens,
-            cost_usd: u.cost_usd,
-        }),
-        diff: input.diff_summary.as_ref().map(|d| DiffCounts {
-            files_changed: d.files_changed,
-            insertions: d.insertions,
-            deletions: d.deletions,
-        }),
-        nesting: input.nesting.as_ref().map(|n| TurnNesting {
-            parent_session: n.parent_session_id.clone(),
-            nested_agent: n.nested_agent_id.clone(),
-            depth: n.depth,
-        }),
-    };
+    let turn = input.recorded(&agent, &session, body.is_some(), content_verified)?;
     let key = input.idempotency_key.clone();
     let intent = canonical_intent(&input, &turn)?;
     let (turn_agent, turn_session) = (turn.agent.clone(), turn.session.clone());
