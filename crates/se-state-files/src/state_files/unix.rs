@@ -63,7 +63,7 @@ fn metadata(file: &File, path: &Path, directory: bool) -> Result<std::fs::Metada
     }
     let required = "require owner-only native regular file/directory";
     if !directory && meta.nlink() == 0 && observed.len() == 1 {
-        return Err(unlinked(required, path));
+        return Err(unlinked(required, path, NO_NAME_LEFT));
     }
     if !observed.is_empty() {
         return Err(unsafe_path_observed(required, path, observed.join("; ")));

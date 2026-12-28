@@ -388,7 +388,7 @@ fn unreadable(error: StateFileError) -> Box<StoreError> {
     fail(StoreErrorCode::Unreadable, error.to_string())
 }
 
-fn moving(home: &Path) -> Box<StoreError> {
+pub(super) fn moving(home: &Path) -> Box<StoreError> {
     context(
         fail(
             StoreErrorCode::Busy,
