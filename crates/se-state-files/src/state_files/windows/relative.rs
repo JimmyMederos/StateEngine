@@ -36,7 +36,7 @@ pub(super) fn open_by_name(parent: &File, name: &Path, path: &Path) -> Result<Op
     }
     // Win32 calls a name whose removal is still under way denied, too. Only the
     // native status tells the two apart, so look once more.
-    let leaf = path
+    let leaf = name
         .file_name()
         .ok_or_else(|| unsafe_path("state file name missing", path))?;
     match open(parent, leaf, path, false) {
@@ -93,7 +93,11 @@ pub(super) fn open(
         )
     };
     if code == STATUS_DELETE_PENDING {
-        return Err(unlinked("state file is being removed", path));
+        return Err(unlinked(
+            "state file is being removed",
+            path,
+            "STATUS_DELETE_PENDING",
+        ));
     }
     if code < 0 {
         // SAFETY: native status conversion takes no pointers.
@@ -117,14 +121,7 @@ impl Directory {
             .ok_or_else(|| unsafe_path("state file name missing", path))?;
         let file = match open(&self.file, leaf, path, false) {
             Ok(file) => file,
-            Err(error)
-                if error
-                    .source
-                    .as_ref()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-            {
-                return Ok(None);
-            }
+            Err(error) if failed_as(&error, io::ErrorKind::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         };
         metadata_for(&file, path, false, self.layout)?;
@@ -215,7 +212,11 @@ mod tests {
             assert_eq!(error.code, StateFileErrorCode::LocationUnsafe, "{dacl}");
             assert_eq!(error.is_unlinked(), unlinked, "{dacl}: {error}");
             // Removed between the link count and the DACL, which is read last.
-            if let Err(error) = verify_for(&file, &path, true, Layout::State) {
+            // Only a protected DACL proves itself without the lost parent.
+            let late = verify_for(&file, &path, true, Layout::State).err();
+            let proved = accepted && dacl.starts_with('P');
+            assert_eq!(late.is_none(), proved, "{dacl}: {late:?}");
+            if let Some(error) = late {
                 assert_eq!(error.is_unlinked(), unlinked, "{dacl}: {error}");
             }
         }
@@ -263,6 +264,7 @@ mod tests {
             let error = files.readback(&path).err();
             let error = error.ok_or_else(|| unsafe_path("a removed file was opened", &path))?;
             assert!(error.is_unlinked(), "{error}");
+            assert!(error.to_string().contains("DELETE_PENDING"), "{error}");
             assert_eq!(error.path, path);
             drop(removing);
             assert!(files.readback(&path)?.is_none());

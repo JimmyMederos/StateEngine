@@ -1,7 +1,7 @@
 //! Current-user protected DACL creation and handle-based readback. All native
 //! SID/ACE pointers come from retained aligned GetTokenInformation or
 //! LocalFree-owned GetSecurityInfo buffers, never caller-supplied bytes.
-use super::super::{Result, io_error, unlinked, unsafe_path};
+use super::super::{NO_NAME_LEFT, Result, io_error, unlinked, unsafe_path};
 use super::last;
 use se_native_path::windows::{allocation::Allocation, sid::ProcessUser};
 use std::{
@@ -403,7 +403,7 @@ pub(in crate::state_files) fn verify_for(
             "exactly one current-user private ACE required",
             path,
         )),
-        _ if removed => Err(unlinked("state file was removed", path)),
+        _ if removed => Err(unlinked("state file was removed", path, NO_NAME_LEFT)),
         _ => Ok(()),
     }
 }

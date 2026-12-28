@@ -212,6 +212,8 @@ fn a_log_removed_while_it_is_opened_is_never_called_unsafe() -> Check {
     let home = Home::new()?;
     let files = NativeStateFiles::open(&home.0)?;
     let log = home.0.join(LOG);
+    // Small, so that the log is opened and measured as often as possible.
+    fs::write(home.0.join(DATABASE), b"a small database")?;
     let stop = AtomicBool::new(false);
     let (writer, read) = std::thread::scope(|scope| {
         let writer = scope.spawn(|| -> std::io::Result<()> {
@@ -228,10 +230,14 @@ fn a_log_removed_while_it_is_opened_is_never_called_unsafe() -> Check {
         let until = Instant::now() + Duration::from_secs(1);
         let mut read = Ok(());
         while read.is_ok() && Instant::now() < until {
-            read = match log_generation(&files, &home.0) {
-                Err(error) if error.code != StoreErrorCode::Busy => Err(error),
-                Ok(_) | Err(_) => Ok(()),
-            };
+            read = [
+                log_generation(&files, &home.0).map(drop),
+                untouched::sidecar_bytes(&home.0, LOG).map(drop),
+                PrivateCopy::take(&home.0).and_then(PrivateCopy::remove),
+            ]
+            .into_iter()
+            .find(|read| matches!(read, Err(error) if error.code != StoreErrorCode::Busy))
+            .unwrap_or(Ok(()));
         }
         stop.store(true, Ordering::Relaxed);
         (writer.join(), read)
@@ -269,6 +275,34 @@ fn an_unsafe_log_is_refused_and_never_retried() -> Check {
         .ok_or("the unsafe log was read")?;
     assert_eq!(refused.code, StoreErrorCode::Unreadable, "{refused:?}");
     assert!(refused.cause.contains("LocationUnsafe"), "{refused:?}");
+    Ok(())
+}
+
+/// Only a removal under way makes a size that cannot be read worth a retry.
+#[test]
+fn a_log_that_cannot_be_measured_is_refused_and_never_retried() -> Check {
+    let home = Home::new()?;
+    let log = home.0.join(LOG);
+    let refused = |what: &str| -> Check {
+        let error = PrivateCopy::take(&home.0).err();
+        let error = error.ok_or_else(|| format!("{what} was read"))?;
+        assert_eq!(error.code, StoreErrorCode::Unreadable, "{what}: {error:?}");
+        Ok(())
+    };
+    fs::create_dir(&log)?;
+    refused("a folder")?;
+    fs::remove_dir(&log)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::symlink(home.0.join(DATABASE), &log)?;
+        refused("a link")?;
+        fs::set_permissions(&home.0, fs::Permissions::from_mode(0o600))?;
+        let closed = untouched::sidecar_bytes(&home.0, LOG).err();
+        fs::set_permissions(&home.0, fs::Permissions::from_mode(0o700))?;
+        let closed = closed.ok_or("a log in a closed home was measured")?;
+        assert_eq!(closed.code, StoreErrorCode::Unreadable, "{closed:?}");
+    }
     Ok(())
 }
 
