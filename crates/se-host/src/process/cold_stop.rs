@@ -553,7 +553,8 @@ mod cold_idle_tests {
     use std::num::NonZeroU64;
 
     fn sample_checkpoint(released: bool) -> Result<Checkpoint> {
-        let me = se_proc::current_process_identity().map_err(|e| error("test self", e))?;
+        let me = se_proc::current_process_identity(se_types::MachineId::new("cold-idle-test")?)
+            .map_err(|e| error("test self", e))?;
         let lifecycle = LifecycleId::from_parts(1_700_000_000_000, [9; 10])?;
         let generation = GenerationId::new(1).map_err(|e| error("test generation", e))?;
         let scope = ScopeIdentity::LinuxTracked {
