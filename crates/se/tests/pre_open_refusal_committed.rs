@@ -269,6 +269,7 @@ fn pre_send_ipc_connect_refusal_reports_committed_no() -> Check {
         }
         #[cfg(windows)]
         {
+            let _ = &root;
             se_host::IpcEndpoint::WindowsPipe(format!(
                 r"\\.\pipe\se-test-missing-{}-{}",
                 std::process::id(),
