@@ -94,7 +94,7 @@ pub(super) async fn execute(
     input: StoreForget,
     admission: Admission,
     deadline: &Deadline,
-) -> Result<AnyOutput> {
+) -> Result<(AnyOutput, bool)> {
     let owner = match (&admission.actor, admission.session.is_none()) {
         (Actor::Human(owner), true) => owner.clone(),
         (Actor::Human(_), false)
@@ -124,7 +124,7 @@ pub(super) async fn execute(
             .into();
         }
         planned.next = Some(next);
-        return Ok(planned.into());
+        return Ok((planned.into(), false));
     }
     let approval = ErasureApproval {
         erasure: plan.id,
@@ -149,7 +149,7 @@ pub(super) async fn execute(
                 text: "Nothing was erased: the copies StateEngine cannot erase changed since planning. Review them above, then confirm".into(),
                 argv: confirm(&input, &planned.plan).argv,
             });
-            return Ok(planned.into());
+            return Ok((planned.into(), false));
         }
         Err(error) => return Err(store_error(&error)),
     };
@@ -177,5 +177,5 @@ pub(super) async fn execute(
             argv: confirm(&input, &done.plan).argv,
         });
     }
-    Ok(done.into())
+    Ok((done.into(), true))
 }

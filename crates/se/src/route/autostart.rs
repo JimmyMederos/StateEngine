@@ -11,15 +11,6 @@ use se_proc::{NativeProcessApi, NativeProcessRuntime, RuntimeExitObservation};
 use se_types::{Read, Result, SeError};
 use std::time::Duration;
 
-pub(crate) fn endpoint(
-    cx: &Bootstrap,
-    files: &Files,
-    bound: &Deadline,
-    diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
-) -> Result<se_host::EndpointRecord> {
-    endpoint_status(cx, files, bound, diagnostic).map(|host| host.endpoint)
-}
-
 pub(crate) fn endpoint_status(
     cx: &Bootstrap,
     files: &Files,

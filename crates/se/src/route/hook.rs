@@ -27,23 +27,30 @@ pub fn forward(
     }
     let options = execute::options();
     let bound = Deadline::from_options(&options)?;
-    let target = super::autostart::endpoint(cx, files, &bound, diagnostic)?;
+    let host = super::autostart::endpoint_status(cx, files, &bound, diagnostic)?;
+    let target = host.endpoint;
+    let policy = crate::ipc::PreReplyPolicy::from_autostart(host.started);
     // As for ordinary automatic calls, startup precedes the hook request's
     // own fixed IPC budget. Exchange never renews that request clock.
-    let bound = Deadline::from_options(&options)?;
+    let bound = Deadline::from_options(&options).map_err(|e| policy.map_pre_reply(e))?;
     crate::ipc::restore_host_image(&cx.home, &target, &bound).map_err(|error| {
-        se_core::scope::unreadable("protected executable cache", &error.to_string())
-            .with_cause(error)
+        policy.map_pre_reply(
+            se_core::scope::unreadable("protected executable cache", &error.to_string())
+                .with_cause(error),
+        )
     })?;
-    crate::ipc::forward_hook(
+    let credential = execute::credential(cx, files).map_err(|e| policy.map_pre_reply(e))?;
+    let timeout = bound.remaining().map_err(|e| policy.map_pre_reply(e))?;
+    crate::ipc::forward_hook_with_policy(
         &target,
-        execute::credential(cx, files)?,
+        credential,
         input,
         &ClientOptions {
             expected_generation: Some(target.generation),
-            timeout: bound.remaining()?,
+            timeout,
             cancelled: Arc::clone(&bound.native_bound().cancelled),
         },
+        policy,
     )
 }
 

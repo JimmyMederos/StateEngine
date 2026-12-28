@@ -354,8 +354,7 @@ fn dispatch_opened(
         RuntimeNeed::Host | RuntimeNeed::HostAutoStart
     );
     if op.meta().effect == Effect::Read && !host_required {
-        return setup::uncommitted(dispatch_read(ctx, op, snapshot, diagnostic))
-            .map(ControlFlow::Break);
+        return dispatch_read(ctx, op, snapshot, diagnostic).map(ControlFlow::Break);
     }
     let identity = snapshot
         .info()
@@ -471,6 +470,14 @@ fn route_without_store(
 
 /// A read that needs no host: plan it on the finite snapshot, then merge a
 /// live runtime observation when the output asks for one.
+fn read_outcome<T>(host_contacted: bool, result: Result<T>) -> Result<T> {
+    if host_contacted {
+        result.map_err(setup::after_prior_write)
+    } else {
+        setup::uncommitted(result)
+    }
+}
+
 fn dispatch_read(
     ctx: RouteContext<'_>,
     op: AnyOp,
@@ -478,28 +485,42 @@ fn dispatch_read(
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<AnyOutput> {
     let mut op = op;
-    let mut snapshot = match hosted_resume(ctx, &mut op, snapshot, diagnostic)? {
-        Resumed::Hosted(hosted) => {
-            return super::status::finish(ctx.cx, ctx.reader, hosted, &ctx.caller.admission);
-        }
-        Resumed::Local(snapshot) => *snapshot,
-    };
+    let (mut snapshot, mut host_contacted) =
+        match hosted_resume(ctx, &mut op, snapshot, diagnostic)? {
+            Resumed::Hosted(hosted) => {
+                return super::status::finish(ctx.cx, ctx.reader, hosted, &ctx.caller.admission)
+                    .map_err(setup::after_prior_write);
+            }
+            Resumed::Local {
+                snapshot,
+                host_contacted,
+            } => (*snapshot, host_contacted),
+        };
     let RouteContext {
         cx,
-        files,
         reader,
         caller,
         selections,
         observation_deadline,
+        ..
     } = ctx;
     let observation_op = op.clone();
-    let observed = se_types::UnixMicros::new(u64::try_from(now_us()?).map_err(|_| {
-        SeError::invalid("read observation clock", "nonnegative Unix microseconds")
-    })?)?;
-    let read_kernel = Kernel::read_only_at(observed)
-        .with_command_home(&cx.home)
-        .with_configuration(cx.config.value.clone())?
-        .with_config_origin(cx.config.origin.label());
+    let observed = read_outcome(
+        host_contacted,
+        now_us().and_then(|us| {
+            let micros = u64::try_from(us).map_err(|_| {
+                SeError::invalid("read observation clock", "nonnegative Unix microseconds")
+            })?;
+            se_types::UnixMicros::new(micros)
+        }),
+    )?;
+    let read_kernel = read_outcome(
+        host_contacted,
+        Kernel::read_only_at(observed)
+            .with_command_home(&cx.home)
+            .with_configuration(cx.config.value.clone()),
+    )?
+    .with_config_origin(cx.config.origin.label());
     let result = direct::plan_snapshot(
         &mut snapshot,
         &caller.admission,
@@ -523,37 +544,76 @@ fn dispatch_read(
             observation_deadline,
         )
     });
-    let prepared = finish_read(result, snapshot.close().map_err(|e| store_error(&e)))?;
-    let mut output = super::session_observation::finish(prepared, &cx.home)?;
+    let prepared = read_outcome(
+        host_contacted,
+        finish_read(result, snapshot.close().map_err(|e| store_error(&e))),
+    )?;
+    let mut output = read_outcome(
+        host_contacted,
+        super::session_observation::finish(prepared, &cx.home),
+    )?;
     if super::session_observation::has_runtime_observation(&output) {
-        let live = match endpoint(files) {
-            Ok(Read::Present { .. }) => Some(super::hosted::forward(
-                cx,
-                files,
-                reader,
-                caller,
-                observation_op,
-                selections,
-                diagnostic,
-            )),
-            Ok(Read::Absent { .. }) => None,
-            Ok(Read::Unreadable { source, reason, .. }) => {
-                Some(Err(scope::unreadable(&source, &reason)))
-            }
-            Ok(Read::Unknown { what }) => Some(Err(scope::unreadable("runtime endpoint", &what))),
-            Err(error) => Some(Err(error)),
-        };
-        if let Some(live) = live {
-            output = super::session_observation::merge_runtime_observation(output, live)?;
-        }
+        output =
+            merge_live_observation(ctx, output, observation_op, &mut host_contacted, diagnostic)?;
     }
-    super::status::finish(cx, reader, output, &caller.admission)
+    read_outcome(
+        host_contacted,
+        super::status::finish(cx, reader, output, &caller.admission),
+    )
+}
+
+fn merge_live_observation(
+    ctx: RouteContext<'_>,
+    output: AnyOutput,
+    observation_op: AnyOp,
+    host_contacted: &mut bool,
+    diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<AnyOutput> {
+    let live = match endpoint(ctx.files) {
+        Ok(Read::Present { .. }) => {
+            *host_contacted = true;
+            Some(super::hosted::forward(
+                ctx.cx,
+                ctx.files,
+                ctx.reader,
+                ctx.caller,
+                observation_op,
+                ctx.selections,
+                diagnostic,
+            ))
+        }
+        Ok(Read::Absent { .. }) => None,
+        Ok(Read::Unreadable { source, reason, .. }) => {
+            Some(Err(scope::unreadable(&source, &reason)))
+        }
+        Ok(Read::Unknown { what }) => Some(Err(scope::unreadable("runtime endpoint", &what))),
+        Err(error) => Some(Err(error)),
+    };
+    match live {
+        Some(live) => read_outcome(
+            *host_contacted,
+            super::session_observation::merge_runtime_observation(output, live),
+        ),
+        None => Ok(output),
+    }
 }
 
 /// Who answers a resume: the running host, or this process from the store.
 enum Resumed {
     Hosted(AnyOutput),
-    Local(Box<se_store::SqliteSnapshot>),
+    Local {
+        snapshot: Box<se_store::SqliteSnapshot>,
+        host_contacted: bool,
+    },
+}
+
+impl Resumed {
+    fn local(snapshot: se_store::SqliteSnapshot, host_contacted: bool) -> Self {
+        Self::Local {
+            snapshot: Box::new(snapshot),
+            host_contacted,
+        }
+    }
 }
 
 /// A resume is answered by the running host, which adds code context and
@@ -577,16 +637,16 @@ fn hosted_resume(
         ..
     } = ctx;
     let AnyOp::Resume(input) = op else {
-        return Ok(Resumed::Local(Box::new(snapshot)));
+        return Ok(Resumed::local(snapshot, false));
     };
     let preview = matches!(caller.admission.actor, se_store::Actor::Human(_));
     if !preview && caller.admission.session.is_none() {
-        return Ok(Resumed::Local(Box::new(snapshot)));
+        return Ok(Resumed::local(snapshot, false));
     }
-    let (failure, snapshot) = match endpoint(files) {
-        Ok(Read::Absent { .. }) => return Ok(Resumed::Local(Box::new(snapshot))),
+    let (failure, snapshot, host_contacted) = match endpoint(files) {
+        Ok(Read::Absent { .. }) => return Ok(Resumed::local(snapshot, false)),
         Ok(Read::Present { .. }) => {
-            snapshot.close().map_err(|e| store_error(&e))?;
+            snapshot.close().map_err(|e| setup::uncommitted_store(&e))?;
             let forwarded = AnyOp::Resume(input.clone());
             let failure = match super::hosted::forward(
                 cx, files, reader, caller, forwarded, selections, diagnostic,
@@ -597,13 +657,21 @@ fn hosted_resume(
                 }
                 Err(error) => error,
             };
-            (failure, fallback_snapshot(ctx, op)?)
+            (
+                failure,
+                fallback_snapshot(ctx, op).map_err(setup::after_prior_write)?,
+                true,
+            )
         }
         Ok(Read::Unreadable { source, reason, .. }) => {
-            (scope::unreadable(&source, &reason), snapshot)
+            (scope::unreadable(&source, &reason), snapshot, false)
         }
-        Ok(Read::Unknown { what }) => (scope::unreadable("runtime endpoint", &what), snapshot),
-        Err(error) => (error, snapshot),
+        Ok(Read::Unknown { what }) => (
+            scope::unreadable("runtime endpoint", &what),
+            snapshot,
+            false,
+        ),
+        Err(error) => (error, snapshot, false),
     };
     if let AnyOp::Resume(input) = op
         && !preview
@@ -616,7 +684,7 @@ fn hosted_resume(
             .into_body(),
         );
     }
-    Ok(Resumed::Local(Box::new(snapshot)))
+    Ok(Resumed::local(snapshot, host_contacted))
 }
 
 /// A fresh admitted snapshot for the store-only resume. The presented

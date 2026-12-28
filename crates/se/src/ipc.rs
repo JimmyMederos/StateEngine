@@ -2,6 +2,8 @@
 //! is returned to the caller with its existing operation key; this layer retries nothing.
 use se_core::ops::{AnyOp, AnyOutput, CliSelections, client::CallBudget};
 pub use se_host::client::operation::{decode, operation, uncertain};
+#[path = "ipc/session.rs"]
+mod session;
 #[path = "ipc/watch.rs"]
 pub(crate) mod watch;
 use se_host::{
@@ -14,6 +16,7 @@ use se_host::{
     },
 };
 use se_types::{Detail, Result, SeError, details};
+pub use session::SessionForwarder;
 use sha2::{Digest, Sha256};
 use std::{num::NonZeroU32, path::Path, time::Instant};
 
@@ -225,6 +228,16 @@ pub fn forward_hook(
     hook: se_host::ClaudeHookInput,
     options: &ClientOptions,
 ) -> Result<AnyOutput> {
+    forward_hook_with_policy(endpoint, credential, hook, options, PreReplyPolicy::Fresh)
+}
+
+pub(crate) fn forward_hook_with_policy(
+    endpoint: &EndpointRecord,
+    credential: ClientCredential,
+    hook: se_host::ClaudeHookInput,
+    options: &ClientOptions,
+    policy: PreReplyPolicy,
+) -> Result<AnyOutput> {
     let expected = se_core::ops::HookClaude::META.family.schema();
     exchange(
         endpoint,
@@ -234,7 +247,7 @@ pub fn forward_hook(
         ExchangePlan {
             expected: &expected,
             budget: ExchangeBudget::Call,
-            policy: PreReplyPolicy::Fresh,
+            policy,
         },
     )
 }
@@ -341,20 +354,23 @@ pub(crate) fn exchange_output(
     call: IpcEnvelope,
     options: &ClientOptions,
 ) -> Result<OperationOutput> {
+    exchange_output_with_policy(endpoint, credential, call, options, PreReplyPolicy::Fresh)
+}
+
+pub(crate) fn exchange_output_with_policy(
+    endpoint: &EndpointRecord,
+    credential: ClientCredential,
+    call: IpcEnvelope,
+    options: &ClientOptions,
+    policy: PreReplyPolicy,
+) -> Result<OperationOutput> {
     // A forget call carries the erasure bound its caller sized for the store.
     let budget = if se_host::client::lease::is_erasure(&call.request) {
         ExchangeBudget::Erasure
     } else {
         ExchangeBudget::Call
     };
-    exchange_output_bounded(
-        endpoint,
-        credential,
-        call,
-        options,
-        budget,
-        PreReplyPolicy::Fresh,
-    )
+    exchange_output_bounded(endpoint, credential, call, options, budget, policy)
 }
 pub(crate) fn exchange_long_poll_output(
     endpoint: &EndpointRecord,
@@ -550,182 +566,6 @@ fn call_operation(call: &IpcEnvelope) -> &str {
 }
 fn invalid(expected: &str) -> SeError {
     SeError::invalid("CLI IPC", expected)
-}
-
-/// A session-only client with one outstanding request and a pinned host epoch.
-/// Every call sends its capability again; the host rechecks revocation and scope.
-/// Incomplete exchanges consume the native channel and never trigger a retry.
-pub struct SessionForwarder {
-    connection: se_host::client::BlockingConnection,
-    request_id: u64,
-    source_hash: Option<[u8; 32]>,
-}
-impl SessionForwarder {
-    fn open(
-        endpoint: &EndpointRecord,
-        credential: ClientCredential,
-        options: &ClientOptions,
-        cold: bool,
-    ) -> Result<Self> {
-        // The forwarder carries replies for one MCP stdio frame, so it takes
-        // the whole frame budget its consumer reports as `response_limit`.
-        let frame = u32::try_from(se_host::client::wire::MAX_FRAME_BYTES)
-            .map_err(|_| invalid("a 32-bit reply budget"))?;
-        let limit = NonZeroU32::new(frame).ok_or_else(|| invalid("nonzero reply budget"))?;
-        let connection = if cold {
-            BlockingIpcClient::connect_cold_authenticated(endpoint, credential, limit, options)?
-        } else {
-            BlockingIpcClient::connect_authenticated_preferring_capabilities(
-                endpoint,
-                credential,
-                limit,
-                options,
-                vec![
-                    se_host::CAPABILITY_IPC_CAPABILITIES.into(),
-                    se_host::CAPABILITY_ATLAS_ASK.into(),
-                ],
-            )?
-        };
-        Ok(Self {
-            connection,
-            request_id: 0,
-            source_hash: None,
-        })
-    }
-    pub fn connect_guest(
-        endpoint: &EndpointRecord,
-        cwd: se_types::NativePath,
-        options: &ClientOptions,
-        cold: bool,
-    ) -> Result<Self> {
-        let cred = ClientCredential::GuestBootstrap(cwd);
-        let client = Self::open(endpoint, cred, options, cold)?;
-        if client.connection.negotiated().lease.is_none() {
-            return Err(invalid("a host-issued guest ticket"));
-        }
-        Ok(client)
-    }
-    pub fn guest_ticket(&self) -> Option<&se_host::ConnectionTicket> {
-        self.connection
-            .negotiated()
-            .lease
-            .as_ref()
-            .filter(|ticket| ticket.agent.is_none())
-    }
-    pub fn is_leased(&self) -> bool {
-        self.connection.negotiated().lease.is_some()
-    }
-    pub fn is_consumed(&self) -> bool {
-        self.connection.is_consumed()
-    }
-    pub fn connect_renewed(
-        endpoint: &EndpointRecord,
-        secret: &se_types::Secret,
-        options: &ClientOptions,
-        cold: bool,
-    ) -> Result<Self> {
-        let cred = ClientCredential::SessionBootstrap(clone_secret(secret)?);
-        let mut client = Self::open(endpoint, cred, options, cold)?;
-        let ticket = client
-            .connection
-            .negotiated()
-            .lease
-            .as_ref()
-            .filter(|t| t.agent.is_some() && t.session.is_some())
-            .ok_or_else(|| invalid("a host-issued session ticket"))?;
-        let requested =
-            std::env::var("SE_SESSION").map_err(|_| invalid("the launched session handle"))?;
-        if ticket
-            .session
-            .as_ref()
-            .is_none_or(|s| s.as_str() != requested)
-        {
-            return Err(invalid("the same launched session handle"));
-        }
-        client.source_hash = Some(Sha256::digest(secret.expose()).into());
-        Ok(client)
-    }
-    pub fn connect(
-        endpoint: &EndpointRecord,
-        secret: &se_types::Secret,
-        options: &ClientOptions,
-    ) -> Result<Self> {
-        Self::open(
-            endpoint,
-            ClientCredential::Session(clone_secret(secret)?),
-            options,
-            false,
-        )
-    }
-    pub fn connect_cold(
-        endpoint: &EndpointRecord,
-        secret: &se_types::Secret,
-        options: &ClientOptions,
-    ) -> Result<Self> {
-        Self::open(
-            endpoint,
-            ClientCredential::Session(clone_secret(secret)?),
-            options,
-            true,
-        )
-    }
-    pub fn forward(
-        &mut self,
-        secret: &se_types::Secret,
-        op: AnyOp,
-        options: &ClientOptions,
-    ) -> Result<AnyOutput> {
-        self.request_id = self
-            .request_id
-            .checked_add(1)
-            .ok_or_else(|| invalid("an unexhausted request sequence"))?;
-        let budget = ExchangeBudget::for_operation(&op);
-        let expected = op.meta().family.schema();
-        let keyed = op
-            .idempotency_key()
-            .map(|key| (op.meta().name.to_owned(), key.clone()));
-        let mut call = operation(
-            op,
-            &CliSelections::default(),
-            self.connection.negotiated().generation,
-        )?;
-        call.request_id = self.request_id;
-        call.cli_selections = None;
-        call.authority = Some(
-            if let Some(ticket) = self.connection.negotiated().lease.as_ref() {
-                if let Some(hash) = self.source_hash {
-                    if <[u8; 32]>::from(Sha256::digest(secret.expose())) != hash {
-                        return Err(invalid("the original renewed session credential"));
-                    }
-                } else if secret.expose() != ticket.secret.expose() {
-                    return Err(invalid("the original guest ticket"));
-                }
-                se_host::PresentedAuthority::Lease(clone_secret(&ticket.secret)?)
-            } else {
-                se_host::PresentedAuthority::Session(clone_secret(secret)?)
-            },
-        );
-        if options
-            .expected_generation
-            .is_some_and(|expected| expected != call.generation)
-        {
-            return Err(invalid("the expected session transport generation"));
-        }
-        let generation = call.generation;
-        let output = exchange_connected(
-            &mut self.connection,
-            call,
-            ConnectedExchange {
-                generation,
-                options,
-                budget,
-                started: Instant::now(),
-                keyed: keyed.as_ref(),
-                policy: PreReplyPolicy::Fresh,
-            },
-        )?;
-        decode(output, &expected).map_err(|error| uncertain(keyed.as_ref(), error))
-    }
 }
 
 #[cfg(test)]

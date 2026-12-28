@@ -330,6 +330,7 @@ fn empty_capture(kind: crate::ClaudeHookKind) -> ExecutedCall {
         .into(),
         write_timings: None,
         committed: None,
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     }

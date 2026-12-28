@@ -113,25 +113,35 @@ fn prepare(
     // An SSH shell may select a different runtime directory. The protected
     // publication and native server proof identify the already-running host;
     // only an absent publication needs the ordinary startup rendezvous.
-    let endpoint = match execute::endpoint(&files)? {
-        Read::Present { value } => value,
-        Read::Absent { .. } => super::autostart::endpoint(cx, &files, &deadline, diagnostic)?,
+    let (endpoint, started_host) = match execute::endpoint(&files)? {
+        Read::Present { value } => (value, false),
+        Read::Absent { .. } => {
+            let host = super::autostart::endpoint_status(cx, &files, &deadline, diagnostic)?;
+            (host.endpoint, host.started)
+        }
         Read::Unreadable { source, reason, .. } => return Err(scope::unreadable(&source, &reason)),
         Read::Unknown { what } => return Err(scope::unreadable("runtime endpoint", &what)),
     };
-    let mut call = crate::ipc::operation(operation, &selections, endpoint.generation)?;
+    let policy = crate::ipc::PreReplyPolicy::from_autostart(started_host);
+    let mut call = crate::ipc::operation(operation, &selections, endpoint.generation)
+        .map_err(|e| policy.map_pre_reply(e))?;
     call.presence = caller.owner.as_ref().map(|owner| {
         se_host::client::presence::OwnerPresence::from_observation(owner.native_observation())
     });
-    crate::ipc::restore_host_image(&cx.home, &endpoint, &deadline)
-        .map_err(|error| scope::unreadable("protected executable cache", &error.to_string()))?;
+    crate::ipc::restore_host_image(&cx.home, &endpoint, &deadline).map_err(|error| {
+        policy.map_pre_reply(scope::unreadable(
+            "protected executable cache",
+            &error.to_string(),
+        ))
+    })?;
     let connection = BlockingIpcClient::connect_authenticated(
         &endpoint,
-        execute::credential(cx, &files)?,
+        execute::credential(cx, &files).map_err(|e| policy.map_pre_reply(e))?,
         NonZeroU32::new(se_host::client::wire::DEFAULT_REPLY_BYTES)
-            .ok_or_else(|| SeError::invalid("reply budget", "positive"))?,
+            .ok_or_else(|| policy.map_pre_reply(SeError::invalid("reply budget", "positive")))?,
         &options,
-    )?;
+    )
+    .map_err(|e| policy.map_pre_reply(e))?;
     Ok((connection, call, options))
 }
 

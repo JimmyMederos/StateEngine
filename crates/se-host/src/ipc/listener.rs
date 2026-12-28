@@ -476,7 +476,7 @@ impl PendingIpcHandshake {
         admitted: AuthorizedConnection,
         server_cap: std::num::NonZeroU32,
     ) -> Result<IpcConnection> {
-        self.finish_with_guest(admitted, server_cap, None, None)
+        self.finish_with_guest(admitted, server_cap, None, None, false)
             .await
     }
 
@@ -486,11 +486,14 @@ impl PendingIpcHandshake {
         server_cap: std::num::NonZeroU32,
         guest: Option<crate::ConnectionTicket>,
         store_id: Option<&str>,
+        prior_write: bool,
     ) -> Result<IpcConnection> {
         let HandshakeInput::Call(hello) = self.input else {
             return Err(SeError::invalid("IPC handshake", "an operation hello"));
         };
-        let has_guest = guest.is_some();
+        let prior_write = prior_write
+            || guest.is_some()
+            || matches!(hello.authority, crate::PresentedAuthority::ExternalClaim(_));
         let negotiated = (|| {
             let slot = self
                 .connections
@@ -505,7 +508,7 @@ impl PendingIpcHandshake {
         let (connection_slot, ready, frame) = match negotiated {
             Ok(ready) => ready,
             Err(error) => {
-                let error = if has_guest {
+                let error = if prior_write {
                     crate::guard_prior_write(true, error)
                 } else {
                     error.with_committed(se_types::ErrorCommitted::No)

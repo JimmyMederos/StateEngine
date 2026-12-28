@@ -156,14 +156,18 @@ impl Backend {
             return Ok(());
         }
         let cold = !self.warmed;
+        let mut started_host = false;
         let connected = super::connect::session(|limit| {
             let autostart = std::env::var_os("SE_SESSION").is_some();
-            let (endpoint, mut options, _) = discover_endpoint(
+            let discovered = discover_endpoint(
                 self.home.clone(),
                 autostart.then_some(operation),
                 started,
                 limit,
             )?;
+            started_host |= discovered.started_host;
+            let mut options = discovered.options;
+            let endpoint = discovered.endpoint;
             let attempt = if cold {
                 crate::ipc::SessionForwarder::connect_cold(&endpoint, secret, &options)
             } else {
@@ -180,7 +184,8 @@ impl Backend {
                 }
                 other => other,
             }
-        })?;
+        })
+        .map_err(|e| crate::ipc::PreReplyPolicy::from_autostart(started_host).map_pre_reply(e))?;
         self.client = Some(connected);
         self.warmed = true;
         Ok(())
@@ -228,8 +233,11 @@ impl Backend {
             }
             Err(error) if expired_session(&error) && std::env::var_os("SE_SESSION").is_some() => {
                 self.client = None;
-                let (endpoint, mut options, _) =
-                    discover_endpoint(self.home.clone(), None, started, None)?;
+                let DiscoveredEndpoint {
+                    endpoint,
+                    mut options,
+                    ..
+                } = discover_endpoint(self.home.clone(), None, started, None)?;
                 let mut client = crate::ipc::SessionForwarder::connect_renewed(
                     &endpoint, secret, &options, false,
                 )?;
@@ -281,39 +289,58 @@ impl Backend {
             return Ok(());
         }
         let op = AnyOp::ProjectStatus(ProjectStatus::default());
-        self.client = Some(super::connect::session(|limit| {
-            let (endpoint, options, cwd) =
-                discover_endpoint(self.home.clone(), Some(&op), started, limit)?;
-            let cwd = se_types::NativePath::from_local(
-                cwd.ok_or_else(|| invalid_capability("missing working directory"))?,
-            )?;
-            crate::ipc::SessionForwarder::connect_guest(&endpoint, cwd, &options, !self.warmed)
-        })?);
+        let mut started_host = false;
+        self.client = Some(
+            super::connect::session(|limit| {
+                let discovered = discover_endpoint(self.home.clone(), Some(&op), started, limit)?;
+                started_host |= discovered.started_host;
+                let cwd = se_types::NativePath::from_local(
+                    discovered
+                        .cwd
+                        .ok_or_else(|| invalid_capability("missing working directory"))?,
+                )?;
+                crate::ipc::SessionForwarder::connect_guest(
+                    &discovered.endpoint,
+                    cwd,
+                    &discovered.options,
+                    !self.warmed,
+                )
+            })
+            .map_err(|e| {
+                crate::ipc::PreReplyPolicy::from_autostart(started_host).map_pre_reply(e)
+            })?,
+        );
         self.warmed = true;
         Ok(())
     }
+}
+struct DiscoveredEndpoint {
+    endpoint: se_host::EndpointRecord,
+    options: ClientOptions,
+    cwd: Option<PathBuf>,
+    started_host: bool,
 }
 fn discover_endpoint(
     home: Option<PathBuf>,
     autostart: Option<&AnyOp>,
     started: Instant,
     limit: Option<&Deadline>,
-) -> Result<(se_host::EndpointRecord, ClientOptions, Option<PathBuf>)> {
+) -> Result<DiscoveredEndpoint> {
     let mut options = crate::route::execute::options();
     charge_elapsed(&mut options, started)?;
     if let Some(limit) = limit {
         options.timeout = options.timeout.min(limit.remaining()?);
     }
     let bound = Deadline::from_options(&options)?;
-    let (home, endpoint, cwd) = if let Some(operation) = autostart {
+    let (home, endpoint, cwd, started_host) = if let Some(operation) = autostart {
         let cx = crate::bootstrap::Bootstrap::resolve(home, None, false, true, operation)?;
         let files =
             crate::route::files::Files::open(&cx.home).map_err(|error| store_error(&error))?;
-        let endpoint = crate::route::autostart::endpoint(&cx, &files, &bound, &mut |message| {
+        let host = crate::route::autostart::endpoint_status(&cx, &files, &bound, &mut |message| {
             use std::io::Write;
             writeln!(std::io::stderr().lock(), "{message}")
         })?;
-        (cx.home, endpoint, Some(cx.cwd))
+        (cx.home, host.endpoint, Some(cx.cwd), host.started)
     } else {
         let home = crate::bootstrap::state_home(home)?;
         let files = crate::route::files::Files::open(&home).map_err(|error| store_error(&error))?;
@@ -322,13 +349,23 @@ fn discover_endpoint(
             "live runtime endpoint",
             "Launch this agent through StateEngine or run se up in this data home; MCP never writes directly or uses owner authority.",
         )?;
-        (home, endpoint, None)
+        (home, endpoint, None, false)
     };
-    crate::ipc::restore_host_image(&home, &endpoint, &bound)
-        .map_err(|error| scope::unreadable("protected executable cache", &error.to_string()))?;
-    options.timeout = bound.remaining()?;
+    let policy = crate::ipc::PreReplyPolicy::from_autostart(started_host);
+    crate::ipc::restore_host_image(&home, &endpoint, &bound).map_err(|error| {
+        policy.map_pre_reply(scope::unreadable(
+            "protected executable cache",
+            &error.to_string(),
+        ))
+    })?;
+    options.timeout = bound.remaining().map_err(|e| policy.map_pre_reply(e))?;
     options.expected_generation = Some(endpoint.generation);
-    Ok((endpoint, options, cwd))
+    Ok(DiscoveredEndpoint {
+        endpoint,
+        options,
+        cwd,
+        started_host,
+    })
 }
 fn expired_session(error: &se_types::SeError) -> bool {
     matches!(error.body.detail(), se_types::Detail::CapabilityInvalid(detail)

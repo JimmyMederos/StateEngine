@@ -78,6 +78,7 @@ pub(crate) async fn execute(
         output: output.into(),
         write_timings: None,
         committed: None,
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })

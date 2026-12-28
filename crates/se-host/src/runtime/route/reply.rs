@@ -33,10 +33,14 @@ impl ReplyFailureContext {
             {
                 Some(se_types::ErrorCommitted::Yes)
             }
-            Ok(_) => match reply_kind {
-                ReplyCommitKind::PureRead => None,
-                ReplyCommitKind::ReadWithReconcile => Some(se_types::ErrorCommitted::Unknown),
-                ReplyCommitKind::Mutating => Some(se_types::ErrorCommitted::Yes),
+            Ok(completed) => match completed.reply_committed {
+                Some(se_types::ErrorCommitted::No) => None,
+                Some(other) => Some(other),
+                None => match reply_kind {
+                    ReplyCommitKind::PureRead => None,
+                    ReplyCommitKind::ReadWithReconcile => Some(se_types::ErrorCommitted::Unknown),
+                    ReplyCommitKind::Mutating => Some(se_types::ErrorCommitted::Yes),
+                },
             },
         };
         let committed = output

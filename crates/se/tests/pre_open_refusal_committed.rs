@@ -600,10 +600,6 @@ fn serve_one_live_config_call(
     Ok(())
 }
 
-/// Protects: live config reads (`se config get delegation.*` / `se config list`)
-/// do NOT wrap `ipc::forward` in `ErrorCommitted::No`, so post-send dropped
-/// replies stay `committed: "unknown"` and authoritative host errors preserve
-/// their exact `committed` value.
 #[cfg(unix)]
 fn fresh_short_socket_root(
     label: &str,
@@ -621,6 +617,10 @@ fn fresh_short_socket_root(
     Ok((root, owner))
 }
 
+/// Protects: live config reads (`se config get delegation.*` / `se config list`)
+/// do NOT wrap `ipc::forward` in `ErrorCommitted::No`, so post-send dropped
+/// replies stay `committed: "unknown"` and authoritative host errors preserve
+/// their exact `committed` value.
 #[cfg(unix)]
 #[test]
 fn live_config_read_preserves_unknown_on_post_send_drop_and_host_error() -> Check {

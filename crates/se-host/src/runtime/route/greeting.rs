@@ -45,6 +45,7 @@ impl HostedRouter {
                     self.response_bytes,
                     grant.connection_ticket(),
                     self.store_id.as_deref(),
+                    claim.is_some(),
                 )
                 .await?;
             Ok(AcceptedPeer::Operation(Box::new(HostedConnection {

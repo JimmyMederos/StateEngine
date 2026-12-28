@@ -89,6 +89,7 @@ pub(super) async fn execute(
         output,
         write_timings: None,
         committed: None,
+        reply_committed: None,
         capture_commits: vec![],
         capture_keys: vec![],
     })

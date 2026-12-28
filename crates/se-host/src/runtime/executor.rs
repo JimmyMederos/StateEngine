@@ -383,6 +383,7 @@ async fn finish_complete(
         output,
         write_timings: None,
         committed: None,
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -483,6 +484,7 @@ async fn finish_commit(
         output,
         write_timings,
         committed: Some(committed),
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -503,6 +505,7 @@ async fn finish_import(
             .await?,
         write_timings: None,
         committed: None,
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -525,6 +528,7 @@ async fn finish_init(
         output,
         write_timings: None,
         committed,
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -537,11 +541,17 @@ async fn finish_forget(
     deadline: Deadline,
     host_phases: se_core::ops::HostPhaseTimings,
 ) -> Result<ExecutedCall> {
+    let (output, erased) = super::forget::execute(context, input, admission, &deadline).await?;
     Ok(ExecutedCall {
         host_phases,
-        output: super::forget::execute(context, input, admission, &deadline).await?,
+        output,
         write_timings: None,
         committed: None,
+        reply_committed: Some(if erased {
+            se_types::ErrorCommitted::Yes
+        } else {
+            se_types::ErrorCommitted::No
+        }),
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -738,7 +748,7 @@ fn plan_capture(
 pub(crate) use super::close_read;
 #[cfg(feature = "listener")]
 pub(crate) use super::planning::check_generation;
-#[cfg(any(test, feature = "grapt", feature = "listener"))]
+#[cfg(any(test, feature = "grapt"))]
 pub(super) use super::planning::checked_phase;
 pub(crate) use super::planning::{check_phase, checked_pooled_phase, with_phase};
 

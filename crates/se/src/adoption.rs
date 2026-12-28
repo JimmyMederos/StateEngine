@@ -251,34 +251,45 @@ fn forward(cx: &Bootstrap, input: Input) -> Result<serde_json::Value> {
     let files =
         route::files::Files::open(&cx.home).map_err(|e| se_core::store_error::store_error(&e))?;
     let bound = Deadline::from_options(&route::execute::options())?;
-    let target = if input.action == Action::End {
+    let (target, started_host) = if input.action == Action::End {
         // Closing a user-owned provider never resurrects a host stopped by
         // the owner. Down already retires its observed bindings.
         match route::execute::endpoint(&files)? {
-            se_types::Read::Present { value } => value,
+            se_types::Read::Present { value } => (value, false),
             se_types::Read::Absent { .. } => return Ok(serde_json::json!({"state":"detached"})),
-            other => se_core::scope::require_present(
-                other,
-                "observed session end",
-                "Restore access to the runtime publication.",
-            )?,
+            other => (
+                se_core::scope::require_present(
+                    other,
+                    "observed session end",
+                    "Restore access to the runtime publication.",
+                )?,
+                false,
+            ),
         }
     } else {
-        route::autostart::endpoint(cx, &files, &bound, &mut |_| Ok(()))?
+        let host = route::autostart::endpoint_status(cx, &files, &bound, &mut |_| Ok(()))?;
+        (host.endpoint, host.started)
     };
-    forward_to(cx, input, &target)
+    forward_to(cx, input, &target, started_host)
 }
 #[cfg(any(target_os = "linux", windows))]
 fn forward_to(
     cx: &Bootstrap,
     input: Input,
     target: &se_host::EndpointRecord,
+    started_host: bool,
 ) -> Result<serde_json::Value> {
-    let files =
-        route::files::Files::open(&cx.home).map_err(|e| se_core::store_error::store_error(&e))?;
-    let bound = Deadline::from_options(&route::execute::options())?;
-    crate::ipc::restore_host_image(&cx.home, target, &bound)
-        .map_err(|e| se_core::scope::unreadable("native hook image cache", &e.to_string()))?;
+    let policy = crate::ipc::PreReplyPolicy::from_autostart(started_host);
+    let files = route::files::Files::open(&cx.home)
+        .map_err(|e| policy.map_pre_reply(se_core::store_error::store_error(&e)))?;
+    let bound =
+        Deadline::from_options(&route::execute::options()).map_err(|e| policy.map_pre_reply(e))?;
+    crate::ipc::restore_host_image(&cx.home, target, &bound).map_err(|e| {
+        policy.map_pre_reply(se_core::scope::unreadable(
+            "native hook image cache",
+            &e.to_string(),
+        ))
+    })?;
     let options = ClientOptions {
         expected_generation: Some(target.generation),
         timeout: Duration::from_secs(25),
@@ -287,9 +298,10 @@ fn forward_to(
     let project = input.project.clone();
     let action = input.action;
     let kind = input.kind;
-    let output = crate::ipc::exchange_output(
+    let credential = route::execute::credential(cx, &files).map_err(|e| policy.map_pre_reply(e))?;
+    let output = crate::ipc::exchange_output_with_policy(
         target,
-        route::execute::credential(cx, &files)?,
+        credential,
         se_host::IpcEnvelope {
             version: se_types::API_VERSION,
             request_id: 1,
@@ -300,6 +312,7 @@ fn forward_to(
             request: se_host::IpcRequest::Adopt(input),
         },
         &options,
+        policy,
     )?;
     if output.schema != "se.adoption/1" {
         return Err(SeError::invalid(
