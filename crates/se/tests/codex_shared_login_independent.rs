@@ -19,6 +19,12 @@ fn codex_server_exit_before_socket_is_reported_promptly() -> Result<(), Box<dyn 
     judge(&["--exit-before-socket"])
 }
 
+#[test]
+fn codex_server_exit_after_executable_observation_is_reported_promptly()
+-> Result<(), Box<dyn std::error::Error>> {
+    judge(&["--exit-after-observation"])
+}
+
 fn judge(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let home = directory::private_case_directory()?;
     let root = home.join("run");

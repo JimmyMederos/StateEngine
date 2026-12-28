@@ -436,6 +436,13 @@ pub(super) async fn wait_served(
         .await
 }
 
+pub(super) fn exited_before_socket() -> se_types::SeError {
+    crate::codex_rpc::incompatible(
+        "the Codex app-server exited before opening its control socket",
+        "Check that the configured Codex app-server can start, then retry.",
+    )
+}
+
 async fn socket_or_exit(
     socket: impl Future<Output = Result<()>>,
     exit: impl Future<Output = Result<()>>,
@@ -445,10 +452,7 @@ async fn socket_or_exit(
         biased;
         ready = &mut socket => ready,
         observed = exit => match observed {
-            Ok(()) => Err(crate::codex_rpc::incompatible(
-                "the Codex app-server exited before opening its control socket",
-                "Check that the configured Codex app-server can start, then retry.",
-            )),
+            Ok(()) => Err(exited_before_socket()),
             Err(failure) => {
                 // Losing the early-exit witness proves nothing about liveness.
                 // Continue the original socket wait without renewing its clock.

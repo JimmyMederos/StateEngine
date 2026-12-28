@@ -304,8 +304,11 @@ impl LaunchCoordinator {
         if control != probe_control && probe_served(&control).await?.is_some() {
             return unrecorded_server(control, launch.windows_sandbox);
         }
-        let (owner, verified) = self
-            .start_codex_server(&login, &control, &path, launch, deadline)
+        let (owner, record, ticket) = self
+            .begin_codex_server(&login, &control, &path, launch, deadline)
+            .await?;
+        let verified = self
+            .finish_codex_launch(&path, record, ticket, deadline)
             .await?;
         self.set_codex_login(requester, &login, Some(verified.clone()))?;
         slot.insert(login.clone(), (owner.clone(), verified.clone()));
@@ -708,14 +711,14 @@ impl LaunchCoordinator {
         }
     }
 
-    async fn start_codex_server(
+    async fn begin_codex_server(
         &self,
         login: &Path,
         control: &Path,
         path: &Path,
         launch: ServerLaunch,
         deadline: &Deadline,
-    ) -> Result<(Arc<se_proc::OwnedProcess>, se_proc::ProcessIdentity)> {
+    ) -> Result<(Arc<se_proc::OwnedProcess>, Record, se_proc::LaunchTicket)> {
         let reservation = codex_reservation(self.host, &self.owner, self.options.epoch.generation)?;
         let lifecycle = reservation.lifecycle.clone();
         let mut record = Record {
@@ -761,16 +764,11 @@ impl LaunchCoordinator {
             .run_owned(deadline, move || {
                 match native.begin_launch(prepared.prepared) {
                     LaunchStart::Pending { ticket, .. } => Ok(ticket),
-                    LaunchStart::Failed(failure) => {
-                        Err(error("Codex shared server launch", failure.error))
-                    }
+                    LaunchStart::Failed(failure) => Err(spec::launch_error(failure.error)),
                 }
             })
             .await?;
-        let identity = self
-            .finish_codex_launch(path, record, ticket, deadline)
-            .await?;
-        Ok((owner, identity))
+        Ok((owner, record, ticket))
     }
 
     /// Record each exec barrier and authorize it until the server has started.
@@ -787,9 +785,7 @@ impl LaunchCoordinator {
                 .store
                 .pool
                 .run_owned(deadline, move || {
-                    let progress = native
-                        .poll_launch(&ticket)
-                        .map_err(|e| error("Codex shared server launch", e))?;
+                    let progress = native.poll_launch(&ticket).map_err(spec::launch_error)?;
                     Ok((ticket, progress))
                 })
                 .await?;
@@ -818,7 +814,7 @@ impl LaunchCoordinator {
                     return Ok(identity);
                 }
                 LaunchProgress::Failed(failure) => {
-                    return Err(error("Codex shared server launch", failure.error));
+                    return Err(spec::launch_error(failure.error));
                 }
                 LaunchProgress::Pending => {
                     tokio::time::sleep(deadline.remaining()?.min(Duration::from_millis(25))).await;

@@ -408,36 +408,22 @@ impl Scope {
         if !child.eof {
             return Ok(Progress::Pending);
         }
-        match read_process(machine.clone(), child.pid)? {
-            ProcessRead::Present(live) => {
-                if live.identity.start != pre.start || live.identity.boot != pre.boot {
-                    return Err(changed(&pre, Some(&live.identity)));
-                }
-                // The close-on-exec error channel plus fresh executable and
-                // known child state proves exec; EOF alone never does.
-                child.root = Some(live.identity.clone());
-                self.scope = ScopeIdentity::LinuxTracked {
-                    process_group: child.pid,
-                    root: live.identity.clone(),
-                };
-                self.tracked.retain(|p| p.pid != child.pid);
-                self.tracked.push(live.identity.clone());
-                Ok(Progress::Executed(
-                    live.identity.clone(),
-                    Box::new(ProcessObservation::Live(live)),
-                ))
-            }
-            _ => {
-                // A normal child exit following an empty exec-error channel
-                // proves exec, but does not supply its possibly interpreted
-                // image. Keep the checkpoint and return an honest failed start.
-                let _status = child.peek_status()?;
-                Err(input(
-                    "launch",
-                    "child exited before its executable could be observed; retain root checkpoint for cleanup",
-                ))
-            }
-        }
+        let live = super::launch_image(&pre, read_process(machine.clone(), child.pid), || {
+            Ok(child.peek_status()?.is_some())
+        })?;
+        // The close-on-exec error channel plus fresh executable and
+        // known child state proves exec; EOF alone never does.
+        child.root = Some(live.identity.clone());
+        self.scope = ScopeIdentity::LinuxTracked {
+            process_group: child.pid,
+            root: live.identity.clone(),
+        };
+        self.tracked.retain(|p| p.pid != child.pid);
+        self.tracked.push(live.identity.clone());
+        Ok(Progress::Executed(
+            live.identity.clone(),
+            Box::new(ProcessObservation::Live(live)),
+        ))
     }
     pub fn authorize(&mut self) -> ProcResult<()> {
         let child = self
