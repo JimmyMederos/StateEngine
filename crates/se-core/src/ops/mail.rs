@@ -202,7 +202,8 @@ pub fn reserve_notice_bounded<S: MailSnapshot>(
                 },
                 receipt,
             )
-            .map(|value| OpStep::Complete(Read::Present { value }));
+            .map(|value| OpStep::Complete(Read::Present { value }))
+            .map_err(|error| error.with_committed(se_types::ErrorCommitted::Yes));
         }
         Read::Absent { .. } => (),
         Read::Unknown { what } => {

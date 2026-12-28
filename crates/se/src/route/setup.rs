@@ -256,23 +256,6 @@ fn inspect_with_files<T>(
     files: fn(&Path) -> StoreResult<Files>,
     bound: Option<&Deadline>,
 ) -> Result<Setup<(Files, T)>> {
-    uncommitted(inspect_with_files_inner(
-        home,
-        generated_at,
-        open,
-        missing_database,
-        files,
-        bound,
-    ))
-}
-fn inspect_with_files_inner<T>(
-    home: &Path,
-    generated_at: String,
-    open: impl FnOnce(&Files, &StoreOptions) -> StoreResult<Read<T>>,
-    missing_database: impl FnOnce(&Files) -> Result<()>,
-    files: fn(&Path) -> StoreResult<Files>,
-    bound: Option<&Deadline>,
-) -> Result<Setup<(Files, T)>> {
     match std::fs::symlink_metadata(home) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(missing(
@@ -324,7 +307,7 @@ fn unsafe_home_error(home: &Path, error: &se_store::StoreError) -> SeError {
     if error.code != se_store::StoreErrorCode::LocationUnsafe {
         return mapped;
     }
-    let Some(next_step) = empty_unprotected_home_remedy(home, error) else {
+    let Some(next_step) = empty_unprotected_home_remedy(home) else {
         return mapped;
     };
     if let se_types::Detail::StateConflict(detail) = mapped.body.detail() {
@@ -336,15 +319,14 @@ fn unsafe_home_error(home: &Path, error: &se_store::StoreError) -> SeError {
     }
     mapped
 }
-fn empty_unprotected_home_remedy(home: &Path, error: &se_store::StoreError) -> Option<String> {
+fn empty_unprotected_home_remedy(home: &Path) -> Option<String> {
     let quoted_home = || {
         se_core::ops::AgentCommand::home_argument(home)
             .and_then(se_core::ops::AgentCommand::quoted_word)
     };
     #[cfg(windows)]
     {
-        let _ = error;
-        if !se_proc::is_empty_unprotected_user_home(home) {
+        if !is_empty_unprotected_windows_dir(home) {
             return None;
         }
         Some(match quoted_home() {
@@ -356,7 +338,7 @@ fn empty_unprotected_home_remedy(home: &Path, error: &se_store::StoreError) -> O
     }
     #[cfg(unix)]
     {
-        if !is_empty_unprotected_unix_dir(home, error) {
+        if !is_empty_unprotected_unix_dir(home) {
             return None;
         }
         Some(match quoted_home() {
@@ -368,28 +350,45 @@ fn empty_unprotected_home_remedy(home: &Path, error: &se_store::StoreError) -> O
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (home, error, quoted_home);
+        let _ = (home, quoted_home);
         None
     }
 }
-#[cfg(unix)]
-fn is_empty_unprotected_unix_dir(home: &Path, error: &se_store::StoreError) -> bool {
-    if !error.cause.contains("grants group or other access")
-        || error.cause.contains("owner uid")
-        || error.cause.contains("not a directory")
+#[cfg(windows)]
+fn is_empty_unprotected_windows_dir(home: &Path) -> bool {
+    let Ok(Some(pin)) = se_proc::PermissionRepairPin::open(home) else {
+        return false;
+    };
+    if pin.snapshot().kind != se_proc::PermissionKind::Directory
+        || !matches!(pin.is_owner_only(), Ok(false))
     {
         return false;
     }
-    let Ok(meta) = std::fs::symlink_metadata(home) else {
+    se_proc::is_empty_unprotected_user_home(home) && pin.reopen_unchanged().is_ok()
+}
+#[cfg(unix)]
+fn is_empty_unprotected_unix_dir(home: &Path) -> bool {
+    let Ok(Some(pin)) = se_proc::PermissionRepairPin::open(home) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if pin.snapshot().kind != se_proc::PermissionKind::Directory
+        || !matches!(pin.is_owner_only(), Ok(false))
+    {
+        return false;
+    }
+    let has_loose_mode = match &pin.snapshot().protection {
+        se_proc::PermissionProtection::UnixMode { mode, .. } => mode & 0o077 != 0,
+        #[cfg(target_os = "macos")]
+        se_proc::PermissionProtection::MacOsAcl { mode, .. } => mode & 0o077 != 0,
+        se_proc::PermissionProtection::WindowsDacl { .. } => false,
+    };
+    if !has_loose_mode || !matches!(pin.has_blocking_directory_acl(), Ok(false)) {
         return false;
     }
     let Ok(mut entries) = std::fs::read_dir(home) else {
         return false;
     };
-    entries.next().is_none()
+    entries.next().is_none() && pin.reopen_unchanged().is_ok()
 }
 fn missing<T>(home: &Path, generated_at: String, checked: String) -> Setup<T> {
     Setup::Absent(Box::new(status::missing(

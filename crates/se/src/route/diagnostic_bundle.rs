@@ -172,7 +172,7 @@ fn require_owner(cx: &Bootstrap, op: &AnyOp) -> Result<()> {
 }
 
 pub(super) fn execute(cx: &Bootstrap, input: DiagnosticBundle) -> Result<AnyOutput> {
-    require_owner(cx, &AnyOp::DiagnosticBundle(input))?;
+    setup::uncommitted(require_owner(cx, &AnyOp::DiagnosticBundle(input)))?;
     let status_output = status(cx);
     let project_roots = project_roots(&status_output);
     let remotes = remote_destinations(cx);

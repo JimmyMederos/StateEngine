@@ -447,13 +447,15 @@ pub fn write<R: Snapshot>(
         .map_err(|e| store_error(&e))?
     {
         se_types::Read::Present { value } => {
-            return Ok(OpStep::Complete(committed(
+            return committed(
                 AssignmentThen {
                     key: input.idempotency_key,
                 },
                 value,
                 cx,
-            )?));
+            )
+            .map(OpStep::Complete)
+            .map_err(|error| error.with_committed(se_types::ErrorCommitted::Yes));
         }
         se_types::Read::Absent { .. } => {}
         other => {

@@ -1,5 +1,5 @@
 //! Pre-open and pre-send refusals must honestly report `committed: "no"`, while
-//! post-send/post-commit uncertain failures remain `committed: "unknown"`.
+//! post-send, post-publish, and post-commit failures never falsely claim `"no"`.
 #[path = "../../test-support/directory.rs"]
 mod cleanup_directory;
 #[path = "../../test-support/executable.rs"]
@@ -46,6 +46,15 @@ fn make_unprotected_dir(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn count_dir_entries(path: &Path) -> std::io::Result<usize> {
+    let mut count = 0;
+    for entry in fs::read_dir(path)? {
+        let _ = entry?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 fn se_command(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_se"));
     command.arg("--json").arg("--home").arg(home);
@@ -63,6 +72,17 @@ fn se_command(home: &Path) -> Command {
     }
     provider_home::for_state(&mut command, home);
     command
+}
+
+fn run_json_ok(command: &mut Command) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let output = command.output_executable()?;
+    assert!(
+        output.status.success(),
+        "expected success, got refusal: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 fn run_json_refusal(
@@ -86,12 +106,27 @@ fn run_json_refusal(
     Ok(value)
 }
 
+fn init_test_home(home: &Path, repo: &Path, no_config_write: bool) -> Check {
+    fs::create_dir_all(repo)?;
+    let mut cmd = se_command(home);
+    cmd.args(["init", "--repo"]);
+    cmd.arg(repo);
+    if no_config_write {
+        cmd.arg("--no-config-write");
+    }
+    let _ = run_json_ok(&mut cmd)?;
+    Ok(())
+}
+
 /// Protects: pre-open commands pointed at an ordinary empty unprotected
 /// directory refuse fail-closed with `LocationUnsafe` and `committed: "no"`,
 /// leave zero files behind, do not mutate directory protection, and guide the
 /// user to initialize it.
 #[test]
 fn unprotected_empty_home_refuses_pre_open_commands_with_committed_no() -> Check {
+    #[cfg(windows)]
+    se_proc::initialize_file_creation_owner()?;
+
     let (root, owner) = fresh_case_root("empty")?;
     let home = root.join("empty-unprotected");
     make_unprotected_dir(&home)?;
@@ -101,10 +136,17 @@ fn unprotected_empty_home_refuses_pre_open_commands_with_committed_no() -> Check
         fs::symlink_metadata(&home)?.mode()
     };
     #[cfg(windows)]
-    assert!(
-        se_proc::is_empty_unprotected_user_home(&home),
-        "ordinary Windows temp dir should lack protected DACL before test"
-    );
+    let before_protection = {
+        assert!(
+            se_proc::is_empty_unprotected_user_home(&home),
+            "ordinary Windows temp dir should lack protected DACL before test"
+        );
+        se_proc::PermissionRepairPin::open(&home)?
+            .ok_or("expected Windows repair pin for empty home")?
+            .snapshot()
+            .protection
+            .clone()
+    };
 
     let se_bin = env!("CARGO_BIN_EXE_se");
     let cases: Vec<Vec<&str>> = vec![
@@ -145,7 +187,7 @@ fn unprotected_empty_home_refuses_pre_open_commands_with_committed_no() -> Check
             "args={args:?} missing Unix chmod 0700 recovery step: {value}"
         );
         assert_eq!(
-            fs::read_dir(&home)?.count(),
+            count_dir_entries(&home)?,
             0,
             "args={args:?} wrote files into unprotected empty directory"
         );
@@ -159,10 +201,17 @@ fn unprotected_empty_home_refuses_pre_open_commands_with_committed_no() -> Check
             );
         }
         #[cfg(windows)]
-        assert!(
-            se_proc::is_empty_unprotected_user_home(&home),
-            "args={args:?} mutated Windows directory DACL"
-        );
+        {
+            let after_protection = se_proc::PermissionRepairPin::open(&home)?
+                .ok_or("expected Windows repair pin after refusal")?
+                .snapshot()
+                .protection
+                .clone();
+            assert_eq!(
+                after_protection, before_protection,
+                "args={args:?} mutated Windows directory DACL"
+            );
+        }
     }
 
     owner.finish(Ok(()))
@@ -173,6 +222,9 @@ fn unprotected_empty_home_refuses_pre_open_commands_with_committed_no() -> Check
 /// ownership/protection recovery advice instead of treating it as empty.
 #[test]
 fn unprotected_nonempty_home_keeps_custody_recovery_and_committed_no() -> Check {
+    #[cfg(windows)]
+    se_proc::initialize_file_creation_owner()?;
+
     let (root, owner) = fresh_case_root("nonempty")?;
     let home = root.join("nonempty-unprotected");
     fs::create_dir(&home)?;
@@ -215,7 +267,7 @@ fn unprotected_nonempty_home_keeps_custody_recovery_and_committed_no() -> Check 
             "args={args:?} misclassified non-empty directory as empty: {value}"
         );
         assert_eq!(fs::read(&sentinel)?, b"retain original state");
-        assert_eq!(fs::read_dir(&home)?.count(), 1);
+        assert_eq!(count_dir_entries(&home)?, 1);
     }
 
     owner.finish(Ok(()))
@@ -277,11 +329,27 @@ fn pre_send_ipc_connect_refusal_reports_committed_no() -> Check {
             ))
         }
     };
+    let started = {
+        #[cfg(target_os = "linux")]
+        {
+            StartIdentity::Linux { start_ticks: 1 }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            StartIdentity::MacOs { start_us: 1 }
+        }
+        #[cfg(windows)]
+        {
+            StartIdentity::Windows {
+                creation_time_100ns: 1,
+            }
+        }
+    };
     let process = ProcessInstance::from_observation(ProcessFields {
         machine: MachineId::new("machine-test")?,
         boot: BootId::new("boot-test")?,
         pid: NonZeroU32::new(1).ok_or("nonzero pid")?,
-        started: StartIdentity::Linux { start_ticks: 1 },
+        started,
         executable: NativePath::from_local(PathBuf::from(env!("CARGO_BIN_EXE_se")))?,
         argv_sha256: Sha256::from_bytes([1; 32]),
     })?;
@@ -320,6 +388,270 @@ fn pre_send_ipc_connect_refusal_reports_committed_no() -> Check {
         "pre-send IPC connect failure must report committed: no"
     );
     owner_dir.finish(Ok(()))
+}
+
+/// Protects: failed replay continuations inside planning keep `committed: "yes"`
+/// (never overwritten to `"no"`), and unreadable receipt lookups keep
+/// `committed: "unknown"` (never overwritten to `"no"`).
+#[test]
+fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Check {
+    let (root, owner) = fresh_case_root("replay")?;
+    let home = root.join("home");
+    let repo = root.join("repo");
+    init_test_home(&home, &repo, true)?;
+
+    let mut send_yes = se_command(&home);
+    send_yes.args(["--key", "k-replay-yes", "msg", "send", "main", "first"]);
+    let _ = run_json_ok(&mut send_yes)?;
+
+    let mut send_unknown = se_command(&home);
+    send_unknown.args(["--key", "k-replay-unknown", "msg", "send", "main", "second"]);
+    let _ = run_json_ok(&mut send_unknown)?;
+
+    let db = rusqlite::Connection::open(home.join("state.db"))?;
+    let yes_seq: i64 = db.query_row(
+        "SELECT oe.event_seq FROM operations o JOIN operation_events oe ON oe.operation_id = o.operation_id WHERE o.request_key = 'k-replay-yes' ORDER BY oe.ordinal LIMIT 1",
+        [],
+        |row| row.get(0),
+    )?;
+    db.execute(
+        "UPDATE events SET body_json = '{corrupt' WHERE seq = ?",
+        [yes_seq],
+    )?;
+    db.execute(
+        "DELETE FROM operation_events WHERE operation_id IN (SELECT operation_id FROM operations WHERE request_key = 'k-replay-unknown')",
+        [],
+    )?;
+    drop(db);
+
+    let mut replay_yes = se_command(&home);
+    replay_yes.args(["--key", "k-replay-yes", "msg", "send", "main", "first"]);
+    let yes_err = run_json_refusal(&mut replay_yes)?;
+    assert_eq!(
+        yes_err["committed"], "yes",
+        "failed replay readback after receipt lookup must report committed: yes: {yes_err}"
+    );
+
+    let mut replay_unknown = se_command(&home);
+    replay_unknown.args(["--key", "k-replay-unknown", "msg", "send", "main", "second"]);
+    let unknown_err = run_json_refusal(&mut replay_unknown)?;
+    assert_eq!(
+        unknown_err["committed"], "unknown",
+        "unreadable receipt lookup must stay committed: unknown: {unknown_err}"
+    );
+
+    owner.finish(Ok(()))
+}
+
+/// Protects: direct write failure occurring AFTER `config.toml` has already been
+/// published by catalog harness preparation does not falsely claim `committed: "no"`.
+#[test]
+fn post_config_publish_direct_failure_does_not_claim_committed_no() -> Check {
+    let (root, owner) = fresh_case_root("config-pub")?;
+    let home = root.join("home");
+    let repo = root.join("repo");
+    init_test_home(&home, &repo, true)?;
+    let config_path = home.join("config.toml");
+    assert!(
+        !config_path.exists(),
+        "--no-config-write init should leave config.toml absent"
+    );
+
+    let bin_dir = root.join("fake-bin");
+    fs::create_dir_all(&bin_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = bin_dir.join("goose");
+        fs::write(&stub, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(windows)]
+    {
+        let stub = bin_dir.join("goose.cmd");
+        fs::write(&stub, "@echo off\r\nexit /b 0\r\n")?;
+    }
+    let path_var = match std::env::var_os("PATH") {
+        Some(existing) => std::env::join_paths(
+            std::iter::once(bin_dir.clone()).chain(std::env::split_paths(&existing)),
+        )?,
+        None => std::env::join_paths(std::iter::once(bin_dir.clone()))?,
+    };
+
+    let mut cmd = se_command(&home);
+    cmd.env("PATH", path_var);
+    cmd.args([
+        "--key",
+        "k-dup-after-publish",
+        "agent",
+        "add",
+        "main",
+        "--harness",
+        "goose",
+    ]);
+    let refusal = run_json_refusal(&mut cmd)?;
+    let published = fs::read_to_string(&config_path)?;
+    assert!(
+        published.contains("[harnesses.goose]"),
+        "expected config.toml to have been published before agent.create planning: {published}"
+    );
+    assert_ne!(
+        refusal["committed"], "no",
+        "refusal after config.toml publish must not claim committed: no: {refusal}"
+    );
+
+    owner.finish(Ok(()))
+}
+
+#[cfg(unix)]
+fn serve_one_live_config_call(
+    listener: &std::os::unix::net::UnixListener,
+    endpoint: &se_host::EndpointRecord,
+    reply_error: Option<se_types::SeError>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use se_host::{
+        CAPABILITY_ERRORS_COMMITTED, IpcResponse, IpcResult, ServerChallenge, ServerHello,
+        client::{auth, wire},
+    };
+    use std::{
+        io::{Read, Write},
+        num::NonZeroU32,
+    };
+
+    let (mut stream, _) = listener.accept()?;
+    let challenge = ServerChallenge {
+        version: endpoint.api,
+        epoch: endpoint.epoch.clone(),
+        nonce: [9; 32],
+        image_sha256: endpoint.image_sha256,
+    };
+    stream.write_all(auth::encode_challenge(&challenge)?.as_bytes())?;
+    stream.flush()?;
+
+    let mut read_frame = |s: &mut std::os::unix::net::UnixStream| -> std::io::Result<Vec<u8>> {
+        let mut len_buf = [0u8; 4];
+        s.read_exact(&mut len_buf)?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body)?;
+        Ok(body)
+    };
+    let _client_hello = read_frame(&mut stream)?;
+    let hello = ServerHello {
+        version: endpoint.api,
+        epoch: endpoint.epoch.clone(),
+        generation: endpoint.generation,
+        maximum_reply_bytes: NonZeroU32::new(64 * 1024).ok_or("nonzero reply cap")?,
+        package_version: Some(endpoint.package_version.clone()),
+        store_id: None,
+        capabilities: Some(vec![CAPABILITY_ERRORS_COMMITTED.into()]),
+    };
+    stream.write_all(auth::encode_server_hello(&hello)?.as_bytes())?;
+    stream.flush()?;
+
+    let _request_frame = read_frame(&mut stream)?;
+    if let Some(error) = reply_error {
+        let response = IpcResponse {
+            version: endpoint.api,
+            request_id: 1,
+            generation: endpoint.generation,
+            result: IpcResult::Error(se_types::ErrorEnvelope::from_body(error.body)),
+        };
+        let bytes = wire::encode_response(&response, wire::MAX_FRAME_BYTES)?;
+        stream.write_all(bytes.as_bytes())?;
+        stream.flush()?;
+    }
+    Ok(())
+}
+
+/// Protects: live config reads (`se config get delegation.*` / `se config list`)
+/// do NOT wrap `ipc::forward` in `ErrorCommitted::No`, so post-send dropped
+/// replies stay `committed: "unknown"` and authoritative host errors preserve
+/// their exact `committed` value.
+#[cfg(unix)]
+#[test]
+fn live_config_read_preserves_unknown_on_post_send_drop_and_host_error() -> Check {
+    use se_types::{
+        BootId, Generation, HostEpoch, HostGeneration, MachineId, NativePath, ProcessFields,
+        ProcessInstance, Sha256,
+    };
+    use std::{num::NonZeroU32, os::unix::fs::PermissionsExt};
+
+    let (root, owner) = fresh_case_root("live-cfg")?;
+    let home = root.join("home");
+    let repo = root.join("repo");
+    init_test_home(&home, &repo, true)?;
+
+    let self_peer = se_proc::native_ipc::observe_ipc_self()?;
+    let sock_path = home.join("ipc.sock");
+    let native_ep = se_proc::native_ipc::NativeEndpoint::bind(&sock_path)?;
+    let listener = native_ep.reactor_listener()?;
+    listener.set_nonblocking(false)?;
+
+    let process = ProcessInstance::from_observation(ProcessFields {
+        machine: MachineId::new("machine-live-cfg")?,
+        boot: BootId::new("boot-live-cfg")?,
+        pid: NonZeroU32::new(self_peer.pid()).ok_or("nonzero self pid")?,
+        started: self_peer.started().clone(),
+        executable: self_peer.image().clone(),
+        argv_sha256: Sha256::from_bytes([3; 32]),
+    })?;
+    let endpoint = se_host::EndpointRecord {
+        schema: 1,
+        address: se_host::IpcEndpoint::UnixSocket(NativePath::from_local(sock_path)?),
+        epoch: HostEpoch {
+            owner: process,
+            generation: HostGeneration::new(1)?,
+        },
+        generation: Generation::new(1)?,
+        kind: se_host::HostKind::Standalone,
+        listener_port: None,
+        api: se_types::API_VERSION,
+        package_version: env!("CARGO_PKG_VERSION").into(),
+        image_sha256: self_peer.image_sha256(),
+    };
+    let endpoint_path = home.join("endpoint.json");
+    let encoded = se_host::client::endpoint::encode_endpoint(&endpoint)?;
+    fs::write(&endpoint_path, encoded.as_bytes())?;
+    fs::set_permissions(&endpoint_path, fs::Permissions::from_mode(0o600))?;
+
+    let ep_clone = endpoint.clone();
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        serve_one_live_config_call(&listener, &ep_clone, None).map_err(|e| e.to_string())?;
+        let host_err = se_types::SeError::new(se_types::Detail::SourceUnreadable(
+            se_types::details::SourceUnreadable {
+                source: "simulated host reply".into(),
+                reason: "post-commit host error".into(),
+            },
+        ))
+        .with_committed(ErrorCommitted::Yes);
+        serve_one_live_config_call(&listener, &ep_clone, Some(host_err))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+
+    let mut drop_cmd = se_command(&home);
+    drop_cmd.args(["config", "get", "delegation.allow"]);
+    let drop_err = run_json_refusal(&mut drop_cmd)?;
+    assert_eq!(
+        drop_err["committed"], "unknown",
+        "post-send dropped reply on live config read must report committed: unknown: {drop_err}"
+    );
+
+    let mut host_cmd = se_command(&home);
+    host_cmd.args(["config", "get", "delegation.allow"]);
+    let host_err = run_json_refusal(&mut host_cmd)?;
+    assert_eq!(
+        host_err["committed"], "yes",
+        "authoritative host error on live config read must preserve host committed value: {host_err}"
+    );
+
+    server
+        .join()
+        .map_err(|_| "listener thread panicked")?
+        .map_err(|e| format!("listener thread failed: {e}"))?;
+    drop(native_ep);
+    owner.finish(Ok(()))
 }
 
 /// Protects: genuinely uncertain post-send/post-commit errors still report

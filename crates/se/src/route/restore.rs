@@ -153,7 +153,18 @@ fn run(
         state_directory: cx.home.clone(),
         busy_timeout: Duration::from_secs(5),
     };
-    let (files, live, live_owners, request, backup) = setup::uncommitted((|| {
+    struct RestoreReady {
+        files: Files,
+        live: Option<Live>,
+        live_owners: Option<Vec<HumanId>>,
+        request: RequestIdentity,
+        backup: Option<BackupGeneration>,
+    }
+    enum RestorePrep {
+        Replayed(Box<RestoreResult>),
+        Ready(Box<RestoreReady>),
+    }
+    let prepared = setup::uncommitted((|| {
         let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
         let live = observe_live(&cx.home, &files, diagnostic)?;
         let observed = match &live {
@@ -175,13 +186,25 @@ fn run(
             .map(|live| sorted(live.inventory.owners.clone()))
             .filter(|owners| !owners.is_empty());
         if let Some(replayed) = replayed(input, &options, &request, live_owners.as_deref())? {
-            return Ok((files, live, live_owners, request, Err(replayed)));
+            return Ok(RestorePrep::Replayed(Box::new(replayed)));
         }
-        Ok((files, live, live_owners, request, Ok(newest(&options)?)))
+        Ok(RestorePrep::Ready(Box::new(RestoreReady {
+            files,
+            live,
+            live_owners,
+            request,
+            backup: newest(&options)?,
+        })))
     })())?;
-    let backup = match backup {
-        Ok(backup) => backup,
-        Err(replayed) => return Ok(replayed),
+    let RestoreReady {
+        files,
+        live,
+        live_owners,
+        request,
+        backup,
+    } = match prepared {
+        RestorePrep::Replayed(replayed) => return Ok(*replayed),
+        RestorePrep::Ready(ready) => *ready,
     };
     let Some(backup) = backup else {
         return Ok(refused(

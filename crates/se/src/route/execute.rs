@@ -14,7 +14,7 @@ use se_core::{
     store_error::store_error,
 };
 use se_host::client::{ClientOptions, lease::ClientCredential};
-use se_store::{DirectStore, Snapshot, SqliteFactory, StateFiles, StoreFactory, StoreOptions};
+use se_store::{Snapshot, SqliteFactory, StateFiles};
 use se_types::{AgentId, EventId, MessageId, Read, Result, SeError, Secret};
 use std::{
     io::Read as _,
@@ -263,9 +263,12 @@ fn dispatch_opened(
     // End this finite read pin before stdin or forwarding; ordinary operations
     // still require active-session admission below.
     if let AnyOp::HookClaude(hook) = &op {
-        admit::hook_session(cx, &files, phase)?;
+        setup::uncommitted(admit::hook_session(cx, &files, phase))?;
         drop(reader);
-        let input = crate::hook::read_native(hook.event, &mut std::io::stdin().lock())?;
+        let input = setup::uncommitted(crate::hook::read_native(
+            hook.event,
+            &mut std::io::stdin().lock(),
+        ))?;
         return super::hook::forward(cx, &files, input, diagnostic).map(ControlFlow::Break);
     }
     let owner = if matches!(op, AnyOp::ProjectStatus(_)) {
@@ -278,7 +281,9 @@ fn dispatch_opened(
         None
     };
     let owner_mode = se_host::owner_mode_for(&op, Some(&cx.selections));
-    let mut caller = match admit::observe_with_mode(cx, &mut phase, &files, owner_mode, None) {
+    let mut caller = match setup::uncommitted(admit::observe_with_mode(
+        cx, &mut phase, &files, owner_mode, None,
+    )) {
         Ok(caller) => caller,
         Err(error) if matches!(op, AnyOp::RuntimeDown(_)) => {
             // Never wait on a pinned view of the launch. The next pass
@@ -302,7 +307,13 @@ fn dispatch_opened(
         .as_deref()
         .filter(|_| se_core::external_seat::admits_without_session(op.meta().name));
     if let Some(seat) = seat_without_session {
-        snapshot = admit::narrow_to_seat(&reader, &mut caller, snapshot, &op, seat)?;
+        snapshot = setup::uncommitted(admit::narrow_to_seat(
+            &reader,
+            &mut caller,
+            snapshot,
+            &op,
+            seat,
+        ))?;
     }
     let ctx = RouteContext {
         cx,
@@ -661,15 +672,15 @@ fn dispatch_write(
         selections,
         ..
     } = ctx;
-    se_core::admission::authorize(op.meta(), &caller.admission)?;
+    setup::uncommitted(se_core::admission::authorize(op.meta(), &caller.admission))?;
     // Refuse before acquiring writer custody or looking for a busy host's
     // endpoint; Kernel::plan still enforces policy for every execution path.
-    if op.requires_human_terminal_with(Some(&cx.config.value))? {
-        se_core::admission::require_human_terminal(
+    if setup::uncommitted(op.requires_human_terminal_with(Some(&cx.config.value)))? {
+        setup::uncommitted(se_core::admission::require_human_terminal(
             op.meta().name,
             &caller.admission,
             &caller.terminal,
-        )?;
+        ))?;
     }
     if let AnyOp::ProjectRemove(input) = &op
         && let Some(absent) = super::remove::absent(cx, files, reader, &caller.admission, input)?
@@ -719,88 +730,7 @@ fn dispatch_write(
             &forwarding,
         );
     };
-    execute_direct(ctx, op, lease)
-}
-
-/// Execute under the direct writer lease, naming a committed operation when
-/// the store close fails after COMMIT.
-fn execute_direct(
-    ctx: RouteContext<'_>,
-    op: AnyOp,
-    lease: DirectLease<&Files>,
-) -> Result<AnyOutput> {
-    let RouteContext {
-        cx,
-        caller,
-        selections,
-        ..
-    } = ctx;
-    let store_options = StoreOptions {
-        state_directory: cx.home.clone(),
-        busy_timeout: Duration::from_millis(250),
-    };
-    let mut store = setup::uncommitted(scope::require_present(
-        SqliteFactory::open_direct(&store_options, &lease)
-            .map_err(|e| setup::uncommitted_store(&e))?,
-        "initialized direct store",
-        "Restore access to the initialized store in this same data home before retrying with the original --key; do not recreate or replace the store.",
-    ))?;
-    let harness_prep = match &op {
-        AnyOp::AgentCreate(input) => input.harness.as_deref().map(|h| (h, input.provider)),
-        AnyOp::AgentConfigure(input) => input.harness.as_deref().map(|h| (h, None)),
-        _ => None,
-    };
-    let configuration = if let Some((harness, provider)) = harness_prep
-        && matches!(caller.admission.actor, se_store::Actor::Human(_))
-        && caller.admission.session.is_none()
-    {
-        super::harness_setup::prepare_direct_agent_harness(cx, ctx.files, harness, provider)?
-    } else {
-        cx.config.value.clone()
-    };
-    // The same data home the host binds for its own writes.
-    let kernel = setup::uncommitted(
-        Kernel::new(setup::uncommitted(facts())?).and_then(|k| k.with_configuration(configuration)),
-    )?
-    .with_config_origin(cx.config.origin.label())
-    .with_command_home(&cx.home);
-    let operation_name = op.meta().name;
-    let result = direct::execute(
-        &mut store,
-        &lease,
-        &caller.admission,
-        &caller.terminal,
-        &kernel,
-        op,
-        selections,
-    );
-    let closed = store.close().map_err(|e| store_error(&e));
-    match result {
-        Ok(outcome) => {
-            if let Err(error) = closed {
-                return Err(match &outcome {
-                    direct::Outcome::Committed {
-                        key,
-                        natural_events,
-                        events,
-                        ..
-                    } => direct::committed_failure(
-                        operation_name,
-                        key.as_ref(),
-                        natural_events,
-                        events,
-                        error,
-                    ),
-                    _ => error,
-                });
-            }
-            outcome.into_output()
-        }
-        Err(error) => Err(match closed {
-            Ok(()) => error,
-            Err(close) => error.with_cause(close),
-        }),
-    }
+    direct::execute_direct(ctx.cx, ctx.files, ctx.caller, ctx.selections, op, lease)
 }
 
 pub(super) fn finish_read<T>(result: Result<T>, closed: Result<()>) -> Result<T> {

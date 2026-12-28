@@ -114,6 +114,7 @@ fn run_direct(
         &kernel,
         op,
         &CliSelections::default(),
+        true,
     )? {
         crate::route::direct::Outcome::Complete(output) => Ok(output),
         crate::route::direct::Outcome::Committed { output, .. } => {

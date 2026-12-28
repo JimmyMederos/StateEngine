@@ -176,15 +176,19 @@ fn acquire_setup_lease(cx: &Bootstrap, human_only: bool) -> Result<SetupLease> {
     // Ordinary setup changes only this state home. Its no-replace publication
     // and direct writer lease coordinate setup without blocking other homes
     // behind an unrelated account-wide install or PATH edit.
-    let before = setup::inspect_for_init(&cx.home, receipt::timestamp(execute::now_us()?)?, false)?;
-    let observed = match &before {
-        setup::Setup::Absent(_) => owner::without_store(&cx.home)?,
-        setup::Setup::Present(reader) => {
-            let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
-            owner::from_inventory(&owner::inventory(reader, &files)?)?
-        }
-    };
-    observed.authorize("project.init", observed.os_owner(), false, human_only)?;
+    let (before, observed) = setup::uncommitted((|| {
+        let before =
+            setup::inspect_for_init(&cx.home, receipt::timestamp(execute::now_us()?)?, false)?;
+        let observed = match &before {
+            setup::Setup::Absent(_) => owner::without_store(&cx.home)?,
+            setup::Setup::Present(reader) => {
+                let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
+                owner::from_inventory(&owner::inventory(reader, &files)?)?
+            }
+        };
+        observed.authorize("project.init", observed.os_owner(), false, human_only)?;
+        Ok((before, observed))
+    })())?;
     let files = Files::create_or_adopt_empty(&cx.home).map_err(|e| store_error(&e))?;
     drop(before);
     if let Some(lease) = DirectLease::acquire_setup(
@@ -215,8 +219,7 @@ fn acquire_setup_lease(cx: &Bootstrap, human_only: bool) -> Result<SetupLease> {
                 "Wait for that operation, or run se down with the same --home, then retry se init"
                     .into(),
         },
-    ))
-    .with_committed(se_types::ErrorCommitted::No))
+    )))
 }
 fn reobserve_after_exclusion(
     cx: &Bootstrap,
@@ -426,18 +429,22 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
 }
 pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
     use se_core::ops::inputs::Validate;
-    input.validate()?;
+    setup::uncommitted(input.validate())?;
     // Fresh home initialization defaults to the `full` preset unless the owner
     // explicitly picks a stricter level (`--preset default|locked`) or skips
     // config writes (`--no-config-write`). Re-init on an existing home
     // preserves its configured preset unless `--preset` is passed.
     let store_absent = matches!(
-        setup::inspect_for_init(&cx.home, receipt::timestamp(execute::now_us()?)?, false),
+        setup::inspect_for_init(
+            &cx.home,
+            setup::uncommitted(receipt::timestamp(setup::uncommitted(execute::now_us())?))?,
+            false,
+        ),
         Ok(setup::Setup::Absent(_))
     );
     #[cfg(windows)]
     if store_absent {
-        se_config::check_windows_home_path_length(&cx.home)?;
+        setup::uncommitted(se_config::check_windows_home_path_length(&cx.home))?;
     }
     let fresh_home = matches!(cx.config.origin, crate::config::Origin::BuiltIn) && store_absent;
     if input.no_config_write.is_write()
@@ -452,7 +459,7 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
     let human_only = input.profile.as_deref().is_some_and(|profile| {
         se_core::ops::agent_config::profile_is_custom_bypass(profile, Some(&configuration))
     });
-    let mut lease = match setup::uncommitted(acquire_setup_lease(cx, human_only))? {
+    let mut lease = match acquire_setup_lease(cx, human_only)? {
         SetupLease::Direct(lease) => lease,
         SetupLease::LiveHost {
             files,

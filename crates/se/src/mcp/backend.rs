@@ -410,7 +410,11 @@ impl se_host::McpBackend for Backend {
         let facts = pin.and_then(|(home, secret)| {
             let secret = secret
                 .ok_or_else(|| invalid_capability("the launched session handle disappeared"))?;
-            crate::route::admit::seat_initialization(&home, &secret, config.as_ref().ok())
+            crate::route::setup::uncommitted(crate::route::admit::seat_initialization(
+                &home,
+                &secret,
+                config.as_ref().ok(),
+            ))
         });
         let mut init = facts.unwrap_or_else(|error| se_mcp::Initialization {
             atlas: false,

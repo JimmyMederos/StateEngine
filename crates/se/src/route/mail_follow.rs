@@ -77,17 +77,18 @@ fn prepare(
             "follow streams oldest-first, so a newest-first cursor would miss mail sent after the first page; drop --follow for one-shot newest-first pages",
         ));
     }
-    let setup::Setup::Present((files, (reader, mut phase))) = setup::inspect_phase(&cx.home, None)?
+    let setup::Setup::Present((files, (reader, mut phase))) =
+        setup::uncommitted(setup::inspect_phase(&cx.home, None))?
     else {
         return Err(setup::required(cx));
     };
-    let mut caller = admit::observe_with_mode(
+    let mut caller = setup::uncommitted(admit::observe_with_mode(
         cx,
         &mut phase,
         &files,
         se_host::OwnerInventoryMode::ReadOnly,
         None,
-    )?;
+    ))?;
     if !matches!(caller.admission.actor, Actor::Human(_)) {
         phase.close().map_err(|e| store_error(&e))?;
         return Err(SeError::new(se_types::Detail::OwnerRequired(

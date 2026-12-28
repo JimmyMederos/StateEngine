@@ -10,43 +10,58 @@ pub(crate) fn execute_bounded(
     input: Input,
     bound: &Deadline,
 ) -> Result<se_host::remote::OwnerOutput> {
-    bound.remaining()?;
-    if cx.session.is_some() {
-        return Err(SeError::invalid(
-            "remote authority control",
-            "native human presence; session authority cannot pair or expose a listener",
-        ));
-    }
-    let mut setup = setup::inspect_phase(&cx.home, Some(bound))?;
-    bound.remaining()?;
+    let mut setup = setup::uncommitted((|| {
+        bound.remaining()?;
+        if cx.session.is_some() {
+            return Err(SeError::invalid(
+                "remote authority control",
+                "native human presence; session authority cannot pair or expose a listener",
+            ));
+        }
+        let setup = setup::inspect_phase(&cx.home, Some(bound))?;
+        bound.remaining()?;
+        Ok(setup)
+    })())?;
+    let mut bootstrapped = false;
     if matches!(setup, setup::Setup::Absent(_)) && input.is_bootstrap() {
         bootstrap_default_workspace(cx)?;
+        bootstrapped = true;
         setup = setup::inspect_phase(&cx.home, Some(bound))?;
     }
-    bound.remaining()?;
-    let setup::Setup::Present((files, (reader, phase))) = setup else {
-        return Err(setup::required(cx));
+    let pre_bootstrap = |result| {
+        if bootstrapped {
+            result
+        } else {
+            setup::uncommitted(result)
+        }
     };
-    let caller = admit_caller(cx, phase, &files, bound)?;
-    bound.remaining()?;
-    if input.requires_terminal() {
-        se_core::admission::require_human_terminal(
-            "remote authority control",
-            &caller.admission,
-            &caller.terminal,
-        )?;
-    }
-    let owner = caller.owner.as_ref().ok_or_else(|| {
-        SeError::invalid(
-            "remote authority control",
-            "an independently observed native human Owner",
-        )
-    })?;
-    let bootstrap = input.is_bootstrap();
-    let input = input.resolve();
-    input.validate()?;
-    drop(reader);
-    bound.remaining()?;
+    let (files, owner, bootstrap, input) = pre_bootstrap((|| {
+        bound.remaining()?;
+        let setup::Setup::Present((files, (reader, phase))) = setup else {
+            return Err(setup::required(cx));
+        };
+        let caller = admit_caller(cx, phase, &files, bound)?;
+        bound.remaining()?;
+        if input.requires_terminal() {
+            se_core::admission::require_human_terminal(
+                "remote authority control",
+                &caller.admission,
+                &caller.terminal,
+            )?;
+        }
+        let owner = caller.owner.ok_or_else(|| {
+            SeError::invalid(
+                "remote authority control",
+                "an independently observed native human Owner",
+            )
+        })?;
+        let bootstrap = input.is_bootstrap();
+        let input = input.resolve();
+        input.validate()?;
+        drop(reader);
+        bound.remaining()?;
+        Ok((files, owner, bootstrap, input))
+    })())?;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let mut diagnostic = |_: &str| Ok(());
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

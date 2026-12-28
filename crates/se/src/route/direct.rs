@@ -65,10 +65,18 @@ pub fn execute<S: DirectStore>(
     kernel: &Kernel,
     op: AnyOp,
     selections: &se_core::ops::CliSelections,
+    prior_write: bool,
 ) -> Result<Outcome> {
     let operation = op.meta().name;
-    let step = plan(store, admission, terminal, kernel, op, selections)
-        .map_err(|error| error.with_committed(se_types::ErrorCommitted::No))?;
+    let step = plan(
+        store,
+        admission,
+        terminal,
+        kernel,
+        op,
+        selections,
+        prior_write,
+    )?;
     match step {
         OpStep::Complete(output) => Ok(Outcome::Complete(output)),
         OpStep::Custody(plan) => Ok(Outcome::Custody(plan)),
@@ -138,10 +146,16 @@ fn plan<S: ReadStore>(
     kernel: &Kernel,
     op: AnyOp,
     selections: &se_core::ops::CliSelections,
+    prior_write: bool,
 ) -> Result<OpStep<AnyOutput, Then, CustodyPlan>> {
-    let mut snapshot = store
-        .snapshot(read_scope(admission))
-        .map_err(|e| store_error(&e))?;
+    let mut snapshot = store.snapshot(read_scope(admission)).map_err(|e| {
+        let error = store_error(&e);
+        if prior_write {
+            error
+        } else {
+            error.with_committed(se_types::ErrorCommitted::No)
+        }
+    })?;
     let planned = plan_snapshot(&mut snapshot, admission, terminal, kernel, op, selections);
     let closed = snapshot.close().map_err(|e| store_error(&e));
     let step = match planned {
@@ -204,4 +218,90 @@ pub fn committed_failure(
         },
     ))
     .with_cause(error)
+}
+
+/// Execute under the direct writer lease, naming a committed operation when
+/// the store close fails after COMMIT.
+pub(super) fn execute_direct(
+    cx: &crate::bootstrap::Bootstrap,
+    files: &super::files::Files,
+    caller: &super::admit::Caller,
+    selections: &se_core::ops::CliSelections,
+    op: AnyOp,
+    lease: super::files::DirectLease<&super::files::Files>,
+) -> Result<AnyOutput> {
+    use se_core::scope;
+    use se_store::{SqliteFactory, StoreFactory, StoreOptions};
+    use std::time::Duration;
+    let store_options = StoreOptions {
+        state_directory: cx.home.clone(),
+        busy_timeout: Duration::from_millis(250),
+    };
+    let mut store = super::setup::uncommitted(scope::require_present(
+        SqliteFactory::open_direct(&store_options, &lease)
+            .map_err(|e| super::setup::uncommitted_store(&e))?,
+        "initialized direct store",
+        "Restore access to the initialized store in this same data home before retrying with the original --key; do not recreate or replace the store.",
+    ))?;
+    let base_facts = super::setup::uncommitted(super::execute::facts())?;
+    let harness_prep = match &op {
+        AnyOp::AgentCreate(input) => input.harness.as_deref().map(|h| (h, input.provider)),
+        AnyOp::AgentConfigure(input) => input.harness.as_deref().map(|h| (h, None)),
+        _ => None,
+    };
+    let (configuration, config_published) = if let Some((harness, provider)) = harness_prep
+        && matches!(caller.admission.actor, se_store::Actor::Human(_))
+        && caller.admission.session.is_none()
+    {
+        super::harness_setup::prepare_direct_agent_harness(cx, files, harness, provider)?
+    } else {
+        (cx.config.value.clone(), false)
+    };
+    // The same data home the host binds for its own writes.
+    let kernel_result = Kernel::new(base_facts).and_then(|k| k.with_configuration(configuration));
+    let kernel = (if config_published {
+        kernel_result
+    } else {
+        super::setup::uncommitted(kernel_result)
+    })?
+    .with_config_origin(cx.config.origin.label())
+    .with_command_home(&cx.home);
+    let operation_name = op.meta().name;
+    let result = execute(
+        &mut store,
+        &lease,
+        &caller.admission,
+        &caller.terminal,
+        &kernel,
+        op,
+        selections,
+        config_published,
+    );
+    let closed = store.close().map_err(|e| store_error(&e));
+    match result {
+        Ok(outcome) => {
+            if let Err(error) = closed {
+                return Err(match &outcome {
+                    Outcome::Committed {
+                        key,
+                        natural_events,
+                        events,
+                        ..
+                    } => committed_failure(
+                        operation_name,
+                        key.as_ref(),
+                        natural_events,
+                        events,
+                        error,
+                    ),
+                    _ => error,
+                });
+            }
+            outcome.into_output()
+        }
+        Err(error) => Err(match closed {
+            Ok(()) => error,
+            Err(close) => error.with_cause(close),
+        }),
+    }
 }

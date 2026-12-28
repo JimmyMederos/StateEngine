@@ -63,7 +63,8 @@ fn replay<S: MailSnapshot>(
         .operation_receipt(cx.admission.actor.clone(), then.key.clone())
         .map_err(|error| store_error(&error))?
     {
-        Read::Present { value } => Ok(Ok(observation_committed(kernel, cx, then, value)?)),
+        Read::Present { value } => Ok(Ok(observation_committed(kernel, cx, then, value)
+            .map_err(|error| error.with_committed(se_types::ErrorCommitted::Yes))?)),
         Read::Absent { .. } => Ok(Err(then)),
         Read::Unknown { what } => Err(scope::unreadable("mail observation reconciliation", &what)),
         Read::Unreadable { source, reason, .. } => Err(scope::unreadable(&source, &reason)),

@@ -113,6 +113,15 @@ pub(crate) async fn reconcile_expired_leases(
         &deadline,
     )
     .await
+    .map(|outcome| outcome.disconnected)
+}
+
+/// Result of expired-lease reconciliation: `had_work` is true whenever any
+/// matching expired lease entered revocation/disconnect (so a store write may
+/// have committed even if `disconnected == 0`).
+pub(crate) struct ReconcileOutcome {
+    pub(crate) disconnected: usize,
+    pub(crate) had_work: bool,
 }
 
 /// Shared durable expiry reconciliation usable by external RPCs, `se status`/`agent show`,
@@ -123,14 +132,16 @@ pub(crate) async fn reconcile_expired_on_execution(
     project: Option<&ProjectId>,
     agent_filter: Option<&AgentId>,
     deadline: &Deadline,
-) -> Result<usize> {
+) -> Result<ReconcileOutcome> {
     let now_us = now_unix_micros()?;
     let expired = execution.external.expired_leases(project, now_us)?;
     let mut reconciled = 0usize;
+    let mut had_work = false;
     for lease in expired {
         if agent_filter.is_some_and(|a| a != &lease.agent_id) {
             continue;
         }
+        had_work = true;
         let _guard = execution
             .external
             .agent_lock(&lease.project_id, &lease.agent_id)?
@@ -164,7 +175,10 @@ pub(crate) async fn reconcile_expired_on_execution(
             reconciled += 1;
         }
     }
-    Ok(reconciled)
+    Ok(ReconcileOutcome {
+        disconnected: reconciled,
+        had_work,
+    })
 }
 
 async fn revoke_expired_lease_on_store(

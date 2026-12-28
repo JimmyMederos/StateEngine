@@ -128,4 +128,15 @@ impl Pin {
                 && acl::is_owner_only(&self.file, meta.uid(), &self.path)?,
         )
     }
+    pub(in crate::state_files) fn has_blocking_directory_acl(&self) -> Result<bool> {
+        let snapshot = self.snapshot()?;
+        if snapshot.kind != PermissionKind::Directory {
+            return Ok(false);
+        }
+        let meta = self
+            .file
+            .metadata()
+            .map_err(|e| io_error("read Darwin ACL owner", &self.path, e))?;
+        Ok(!acl::is_owner_only(&self.file, meta.uid(), &self.path)?)
+    }
 }

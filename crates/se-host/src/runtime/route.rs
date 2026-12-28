@@ -512,18 +512,7 @@ fn route(
     deadline: Deadline,
     admitted_at: Instant,
 ) -> Result<RouteChoice> {
-    route_inner(context, connection, wire, execution, deadline, admitted_at)
-        .map_err(|error| error.with_committed(se_types::ErrorCommitted::No))
-}
-
-fn route_inner(
-    context: &AdmissionContext,
-    connection: &HostedConnection,
-    wire: crate::IpcEnvelope,
-    execution: &ExecutionContext,
-    deadline: Deadline,
-    admitted_at: Instant,
-) -> Result<RouteChoice> {
+    let pre_plan = |error: SeError| error.with_committed(se_types::ErrorCommitted::No);
     let scoped = RouteScope {
         context,
         connection,
@@ -535,18 +524,20 @@ fn route_inner(
         AdmissionContext::refuse_act_as_off_operation(wire.cli_selections.as_ref())?;
     }
     let (raw, hook) = match wire.request {
-        IpcRequest::Adopt(input) => return scoped.adopt(input),
+        IpcRequest::Adopt(input) => return scoped.adopt(input).map_err(pre_plan),
         #[cfg(feature = "remote")]
-        IpcRequest::RemoteOwner(input) => return scoped.owner(*input),
+        IpcRequest::RemoteOwner(input) => return scoped.owner(*input).map_err(pre_plan),
         IpcRequest::External(input) => {
-            let call = context.admit_external(
-                connection.connection.peer(),
-                connection.connection.connection_authority(),
-                wire.authority.as_ref(),
-                &connection.grant,
-                wire.presence.as_ref(),
-                *input,
-            )?;
+            let call = context
+                .admit_external(
+                    connection.connection.peer(),
+                    connection.connection.connection_authority(),
+                    wire.authority.as_ref(),
+                    &connection.grant,
+                    wire.presence.as_ref(),
+                    *input,
+                )
+                .map_err(pre_plan)?;
             return Ok(RouteChoice::External(Box::new(call)));
         }
         IpcRequest::Subscribe(input) => {
@@ -565,7 +556,8 @@ fn route_inner(
                         .get(),
                 },
                 *input,
-            )?;
+            )
+            .map_err(pre_plan)?;
             return Ok(RouteChoice::Subscribe(Box::new(call)));
         }
         IpcRequest::Operation(raw) => {
