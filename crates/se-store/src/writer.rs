@@ -250,6 +250,7 @@ pub(crate) fn start(
             ));
         }
     }
+    connection::explicit_checkpoints(&host.engine.db)?;
     host.lease = Some(lease.clone());
     // Three reserved control slots: one flush, one coalesced recovery request,
     // and the unique owner's drain. Regular submissions remain bounded by queue_requests.
@@ -278,8 +279,7 @@ pub(crate) fn start(
     };
     let context = host.context.clone();
     let checkpoint = checkpoint_task::CheckpointTask::spawn(
-        host.reader.path.clone(),
-        host.reader.timeout,
+        host.reader.clone(),
         context.clone(),
         lease.clone(),
         host.engine.checkpoints.gate.clone(),
@@ -542,28 +542,25 @@ fn run(
                     .flush = false;
                 reply.send(result);
             }
-            Command::Displaced(deadline) => {
+            Command::Displaced(deadline) | Command::Drain(deadline) => {
                 // SQLite's last close can otherwise unlink WAL sidecars by name
                 // in the replacement directory. Leave the original WAL intact.
-                host.engine
-                    .db
-                    .set_db_config(
-                        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-                        true,
-                    )
-                    .map_err(sql)?;
-                checkpoint.join(deadline)?;
-                let through = connection::info(&host.engine.db)?.head;
-                let report = flush_report(&host, &status, through);
-                return Ok(DrainedHost { host, report });
-            }
-            Command::Drain(deadline) => {
+                connection::explicit_checkpoints(&host.engine.db)?;
                 // The report reads the task status, so the task must be dead
                 // first: no tick can then move Pending between the writer's
                 // final checkpoint and the read. A missed deadline returns an
                 // error instead of a host with a live maintenance connection.
                 checkpoint.join(deadline)?;
-                let report = flush(&mut host, deadline, &*lease, &status)?;
+                let report = if matches!(command, Command::Displaced(_))
+                    || !lease
+                        .checkpoint_allowed()
+                        .map_err(|e| fail(StoreErrorCode::Unreadable, e.to_string()))?
+                {
+                    let through = connection::info(&host.engine.db)?.head;
+                    flush_report(&host, &status, through)
+                } else {
+                    flush(&mut host, deadline, &*lease, &status)?
+                };
                 return Ok(DrainedHost { host, report });
             }
         }

@@ -1,4 +1,6 @@
+//! Native home events stay armed while idle. Only live work arms the catch-up timer.
 //! One live-work timer per host. Zero activity disarms it; missed ticks coalesce.
+mod home;
 use std::{future::Future, pin::Pin, time::Duration};
 use std::{
     sync::Arc,
@@ -83,7 +85,7 @@ pub(super) struct HomeWatch {
 impl super::HostLease {
     /// A background worker can notice displacement before the timer fires.
     /// Wake the supervisor to confirm it and own the shutdown transition.
-    pub(super) fn check_home(&self) -> std::io::Result<bool> {
+    pub(crate) fn check_home(&self) -> std::io::Result<bool> {
         let lost = self.home_lost() || self.files.0.root_displaced()?;
         if lost {
             self.home.requested.notify_one();
@@ -130,31 +132,67 @@ impl super::AdmissionContext {
     }
 }
 
+enum Observation {
+    Displaced,
+    Armed(home::Watch),
+    Retry,
+}
+
 async fn watch_home(lease: Arc<super::HostLease>, pool: super::BlockingPool) {
-    const PERIOD: Duration = Duration::from_secs(2);
-    let mut delay = PERIOD;
+    let mut watch = None;
+    let mut retry = se_types::Backoff::new(Duration::from_secs(1), Duration::from_secs(8));
     loop {
-        tokio::select! {
-            () = lease.home.requested.notified() => (),
-            () = tokio::time::sleep(delay) => (),
-        }
         let pin = lease.clone();
         let observed = async {
-            let bound = super::serve::options(PERIOD)?;
-            pool.run_owned(&bound, move || Ok(pin.files.0.root_displaced()))
-                .await
+            let bound = super::serve::options(Duration::from_secs(5))?;
+            pool.run_owned(&bound, move || {
+                // Subscribe before observing so no rename can slip between
+                // the initial check and the first wait.
+                let armed = match watch {
+                    Some(watch) => Ok(watch),
+                    None => home::Watch::arm(pin.files.0.root()),
+                };
+                Ok(match (armed, pin.files.0.root_displaced()) {
+                    (_, Ok(true)) => Observation::Displaced,
+                    (Ok(armed), Ok(false)) => Observation::Armed(armed),
+                    (Err(_), Ok(false)) | (_, Err(_)) => Observation::Retry,
+                })
+            })
+            .await
         }
         .await;
+        watch = None;
+        let request = lease.home.requested.notified();
+        tokio::pin!(request);
+        request.as_mut().enable();
         match observed {
-            Ok(Ok(true)) => {
+            Ok(Observation::Displaced) => {
                 lease
                     .home
                     .lost
                     .store(true, std::sync::atomic::Ordering::Release);
                 return;
             }
-            Ok(Ok(false)) => delay = PERIOD,
-            Ok(Err(_)) | Err(_) => delay = (delay * 2).min(Duration::from_secs(30)),
+            Ok(Observation::Armed(mut armed)) => {
+                let changed = tokio::select! {
+                    () = &mut request => Ok(()),
+                    result = armed.changed() => result,
+                };
+                if changed.is_ok() {
+                    retry.succeeded();
+                    watch = Some(armed);
+                    continue;
+                }
+                // Native stream retirement may join a worker or callback.
+                if let Err(error) = pool.handle().spawn_blocking(move || drop(armed)).await {
+                    diagnostic!("Home watcher retirement failed: {error}");
+                }
+            }
+            Ok(Observation::Retry) | Err(_) => (),
+        }
+        tokio::select! {
+            () = &mut request => (),
+            () = tokio::time::sleep(retry.failed()) => (),
         }
     }
 }

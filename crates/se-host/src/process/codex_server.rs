@@ -23,6 +23,7 @@ use std::{path::Path, time::Duration};
 mod record;
 mod socket;
 mod spec;
+mod watch;
 pub(crate) use record::owner_checkpoints;
 use record::{Record, checkpoint_source, refusal, remove_record};
 use socket::{
@@ -61,6 +62,7 @@ enum Recovered {
 
 #[derive(Default)]
 pub(super) struct CodexServer {
+    watcher: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Servers this host holds native custody of, with their verified identity, by login.
     slot: tokio::sync::Mutex<
         std::collections::BTreeMap<PathBuf, (Arc<se_proc::OwnedProcess>, se_proc::ProcessIdentity)>,
@@ -379,34 +381,6 @@ impl LaunchCoordinator {
         settled.await.map_err(|failure| for_login(failure, &login))
     }
 
-    /// Re-check after every lifecycle change whether the shared server is idle.
-    pub(super) fn watch_codex_server(self: &Arc<Self>) {
-        let mut activity = self.subscribe_activity();
-        let coordinator = Arc::downgrade(self);
-        tokio::spawn(async move {
-            loop {
-                let Some(current) = coordinator.upgrade() else {
-                    return;
-                };
-                if current.capability_admission.home_lost() {
-                    return;
-                }
-                let retired = async {
-                    let deadline = Deadline::idle()?.stage(Duration::from_secs(30))?;
-                    current.retire_idle_codex_server(&deadline).await
-                }
-                .await;
-                if let Err(failure) = retired {
-                    diagnostic!("Codex shared server was not stopped: {}", failure.body);
-                }
-                drop(current);
-                if activity.changed().await.is_err() {
-                    return;
-                }
-            }
-        });
-    }
-
     /// Once no Codex agent remains, stop every server this host holds and
     /// settle every record under the state home, whichever login each names.
     /// Complete only when every record is settled.
@@ -503,13 +477,20 @@ impl LaunchCoordinator {
         control: Option<PathBuf>,
         deadline: &Deadline,
     ) -> Result<()> {
+        let lease = self.capability_admission.lease()?;
         let retire = match control {
             Some(c) => {
                 let c_obs = c.clone();
+                let pin = lease.clone();
                 let observed = self
                     .store
                     .pool
-                    .run_owned(deadline, move || observe_control(&c_obs))
+                    .run_owned(deadline, move || {
+                        if pin.check_home().map_err(|e| error("Codex home", e))? {
+                            return Ok(None);
+                        }
+                        observe_control(&c_obs)
+                    })
                     .await;
                 check_retirement(c, observed).await
             }
@@ -520,7 +501,7 @@ impl LaunchCoordinator {
         self.store
             .pool
             .run_owned(deadline, move || {
-                remove_record(&path)?;
+                remove_record(&lease.files.0, &path)?;
                 if let Some((control, id)) = retire {
                     retire_control_socket(&control, id, &bound);
                 }
@@ -744,12 +725,20 @@ impl LaunchCoordinator {
         )?;
         let control_for_prep = control.to_owned();
         let prep_bound = deadline.native_bound();
+        let lease = self.capability_admission.lease()?;
         let native = self.native.clone();
         let prepared = self
             .store
             .pool
             .run_owned(deadline, move || {
-                se_proc::NativeStateFiles::create(&scratch)
+                let records = lease
+                    .files
+                    .0
+                    .child_directory(&lease.files.0.root().join("codex-servers"))
+                    .map_err(|e| error("Codex server directory", e))?
+                    .ok_or_else(|| error("Codex server directory", "retained directory missing"))?;
+                records
+                    .prepare_directory(&scratch)
                     .map_err(|e| error("Codex server temporary directory", e))?;
                 prepare_control_socket(&control_for_prep, &prep_bound)?;
                 native

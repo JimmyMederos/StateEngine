@@ -10,7 +10,11 @@ impl NativeStateFiles {
     /// This probe does not confer authority to open any state file.
     pub fn root_displaced(&self) -> io::Result<bool> {
         let held = crate::observe_file_revision_for(&self.directory.file, true)?.object_key();
-        displaced(&self.root, held, observe)
+        #[cfg(windows)]
+        let root = &self.directory.resolved_root;
+        #[cfg(unix)]
+        let root = &self.root;
+        displaced(root, held, |path| observe(path, path == root))
     }
 }
 
@@ -35,13 +39,17 @@ fn displaced(
 }
 
 #[cfg(unix)]
-fn observe(path: &Path) -> io::Result<(NativeObjectKey, bool)> {
-    let meta = std::fs::symlink_metadata(path)?;
+fn observe(path: &Path, leaf: bool) -> io::Result<(NativeObjectKey, bool)> {
+    let meta = if leaf {
+        std::fs::symlink_metadata(path)?
+    } else {
+        std::fs::metadata(path)?
+    };
     Ok((crate::object_key_from_metadata(&meta), meta.is_dir()))
 }
 
 #[cfg(windows)]
-fn observe(path: &Path) -> io::Result<(NativeObjectKey, bool)> {
+fn observe(path: &Path, leaf: bool) -> io::Result<(NativeObjectKey, bool)> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::*;
     // Keep the protected directory's existing delete-sharing guard. The
@@ -49,7 +57,14 @@ fn observe(path: &Path) -> io::Result<(NativeObjectKey, bool)> {
     let file = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(
+            FILE_FLAG_BACKUP_SEMANTICS
+                | if leaf {
+                    FILE_FLAG_OPEN_REPARSE_POINT
+                } else {
+                    0
+                },
+        )
         .open(path)?;
     let meta = file.metadata()?;
     Ok((
@@ -66,6 +81,72 @@ mod tests {
         volume: [1; 16],
         file: [2; 16],
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_leaf_checks_the_target_volume_of_a_linked_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        crate::initialize_file_creation_owner()?;
+        let mut nonce = [0; 16];
+        crate::fill_entropy(&mut nonce)?;
+        let base = std::env::temp_dir().join(se_types::hex_lower(&nonce));
+        let parent = base.join("parent");
+        let alias = base.join("alias");
+        let leaf = alias.join("state");
+        drop(NativeStateFiles::create(&parent)?);
+        symlink(&parent, &alias)?;
+        let state = NativeStateFiles::create(&parent.join("state"))?;
+        let held = crate::observe_file_revision_for(&state.directory.file, true)?.object_key();
+        std::fs::remove_dir(&leaf)?;
+        let target = observe(&parent, true)?.0;
+        assert!(displaced(&leaf, held, |path| {
+            let observed = observe(path, path == leaf)?;
+            assert_eq!(observed.0, target);
+            Ok(observed)
+        })?);
+        assert!(state.root_displaced()?);
+        drop(state);
+        std::fs::remove_file(alias)?;
+        std::fs::remove_dir(parent)?;
+        std::fs::remove_dir(base)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_root_and_permissive_rename_use_real_volume_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        crate::initialize_file_creation_owner()?;
+        let mut nonce = [0; 16];
+        crate::fill_entropy(&mut nonce)?;
+        let base = std::env::temp_dir().join(se_types::hex_lower(&nonce));
+        let home = base.join("a".repeat(125)).join("b".repeat(125));
+        let mut state = NativeStateFiles::create(&home)?;
+        assert!(!state.root_displaced()?);
+        let path = state.directory.resolved_root.clone();
+        let volume = path.ancestors().last().ok_or("missing volume")?;
+        let (id, directory) = observe(volume, true)?;
+        assert!(directory);
+        assert!(!displaced(volume, id, |p| observe(p, true))?);
+        // Only this fixture substitutes a delete-sharing handle for the
+        // production pin. Its file identity and absolute name stay unchanged.
+        state.directory.file = std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        let moved = path.with_file_name("moved");
+        std::fs::rename(&path, &moved)?;
+        assert!(state.root_displaced()?);
+        std::fs::create_dir(&path)?;
+        assert!(state.root_displaced()?);
+        drop(state);
+        std::fs::remove_dir_all(base)?;
+        Ok(())
+    }
 
     #[test]
     fn unreadable_or_disconnected_is_not_proof_of_removal() {

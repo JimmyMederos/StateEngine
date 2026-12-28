@@ -167,6 +167,13 @@ impl LaunchCoordinator {
         let owner = work.process.clone().ok_or_else(|| {
             se_core::scope::unreadable("forced stop", "owned native reference is absent")
         })?;
+        if self.capability_admission.home_lost() {
+            // There is no durable head to mark unproved at the ordinary
+            // force interval. Use the full native shutdown witness window.
+            return self
+                .stop_retained_scope(&owner, deadline, "displaced agent stop")
+                .await;
+        }
         let native = self.native.clone();
         let generation = self.options.epoch.generation;
         let at = deadline.at();

@@ -75,7 +75,62 @@ fn exited(mut log: fs::File, host: &ForegroundHost, since: Instant) -> Check {
     Ok(())
 }
 
+fn inventory(
+    home: &std::path::Path,
+) -> Check<std::collections::BTreeMap<std::path::PathBuf, [u8; 32]>> {
+    use sha2::{Digest, Sha256};
+    let mut entries = std::collections::BTreeMap::new();
+    let mut pending = vec![home.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let key = path.strip_prefix(home)?.to_owned();
+            if entry.file_type()?.is_dir() {
+                entries.insert(key, [0; 32]);
+                pending.push(path);
+            } else {
+                assert!(entry.file_type()?.is_file());
+                entries.insert(key, Sha256::digest(fs::read(path)?).into());
+            }
+        }
+    }
+    Ok(entries)
+}
+
+#[cfg(unix)]
+fn deny_parent_temporarily(f: &Fixture) -> Check {
+    use std::os::unix::fs::PermissionsExt;
+    let held = se_proc::NativeStateFiles::open(&f.state)?;
+    let perms = fs::metadata(&f.root)?.permissions();
+    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o000))?;
+    let observed = held.root_displaced();
+    let accessible = fs::symlink_metadata(&f.state);
+    std::thread::sleep(Duration::from_secs(5));
+    fs::set_permissions(&f.root, perms)?;
+    // A privileged runner may retain search access even with mode zero.
+    match observed {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        Ok(false) if accessible.is_ok() => Ok(()),
+        other => Err(format!("unexpected state of inaccessible home: {other:?}").into()),
+    }
+}
+
 fn run(mut f: Fixture) -> Check {
+    let replacement_root = directory::private_directory()?;
+    let mut replacement = Fixture::new(&replacement_root)?;
+    replacement.init_agent()?;
+    replacement.ok(&["down"])?;
+    for name in ["runtime.lock", "state.db", "credential"] {
+        assert!(replacement.state.join(name).is_file());
+    }
+    for name in ["endpoint.json", "state.db-wal", "state.db-shm"] {
+        let path = replacement.state.join(name);
+        if !path.try_exists()? {
+            fs::File::create_new(path)?;
+        }
+    }
+    let expected = inventory(&replacement.state)?;
     let sibling_root = directory::private_directory()?;
     let mut sibling = Fixture::new(&sibling_root)?;
     let (other, _, _) = start(&mut sibling)?;
@@ -88,16 +143,11 @@ fn run(mut f: Fixture) -> Check {
     let since = Instant::now();
     match fs::rename(&f.state, &original) {
         Ok(()) => {
-            fs::create_dir(&f.state)?;
-            for name in ["endpoint.json", "state.db-wal", "state.db-shm"] {
-                fs::write(f.state.join(name), b"replacement")?;
-            }
+            fs::rename(&replacement.state, &f.state)?;
             exited(log, &host, since)?;
             assert!(!f.live(&agent.process)?);
             assert!(!f.live(&server)?);
-            for name in ["endpoint.json", "state.db-wal", "state.db-shm"] {
-                assert_eq!(fs::read(f.state.join(name))?, b"replacement");
-            }
+            assert_eq!(inventory(&f.state)?, expected);
         }
         // A live Windows directory pin can deny rename altogether. A denied
         // attempt must leave this exact host and its agent available.
@@ -113,11 +163,7 @@ fn run(mut f: Fixture) -> Check {
     healthy(&mut sibling, &other)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::metadata(&sibling.state)?.permissions();
-        fs::set_permissions(&sibling.state, fs::Permissions::from_mode(0o000))?;
-        std::thread::sleep(Duration::from_secs(5));
-        fs::set_permissions(&sibling.state, perms)?;
+        deny_parent_temporarily(&sibling)?;
         healthy(&mut sibling, &other)?;
         let log = stderr(&sibling)?;
         let since = Instant::now();

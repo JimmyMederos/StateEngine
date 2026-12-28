@@ -124,9 +124,19 @@ impl CodexHarness {
     /// Called only after native scope exit, including cold cleanup. No recursive
     /// removal, path reconstruction from provider output, or permission repair.
     pub fn retire_socket(&self, session: &se_types::SessionId) -> Result<()> {
+        let state = se_proc::NativeStateFiles::open(&self.state_home).map_err(native_error)?;
+        self.retire_socket_in(&state, session)
+    }
+
+    /// Host retirement uses the original state lease even during shutdown.
+    pub fn retire_socket_in(
+        &self,
+        state: &se_proc::NativeStateFiles,
+        session: &se_types::SessionId,
+    ) -> Result<()> {
         let path = self.directory(session)?.join("codex-runtime.json");
-        let Some(mut owned) = se_proc::OwnedFile::open(&path).map_err(native_error)? else {
-            return self.verify_planned_rendezvous(session);
+        let Some(mut owned) = state.owned_file(&path).map_err(native_error)? else {
+            return self.verify_planned_rendezvous(state, session);
         };
         let bytes = owned.read(8192).map_err(native_error)?;
         let value: Record = serde_json::from_slice(&bytes)
@@ -148,7 +158,8 @@ impl CodexHarness {
         crate::codex_endpoint::retire(&socket, &path, session)?;
         #[cfg(not(any(unix, windows)))]
         let _ = socket;
-        se_proc::OwnedFile::open(&path)
+        state
+            .owned_file(&path)
             .map_err(native_error)?
             .ok_or_else(|| {
                 se_core::scope::unreadable(
@@ -159,12 +170,16 @@ impl CodexHarness {
             .remove(Sha256::digest(&bytes).into())
             .map_err(native_error)
     }
-    fn verify_planned_rendezvous(&self, session: &se_types::SessionId) -> Result<()> {
+    fn verify_planned_rendezvous(
+        &self,
+        state: &se_proc::NativeStateFiles,
+        session: &se_types::SessionId,
+    ) -> Result<()> {
         // A durable plan precedes creation. If creation was interrupted
         // before its incarnation record, absence and unproved custody are
         // different outcomes; never call a remaining directory removed.
         let plan = self.directory(session)?.join("codex-plan.json");
-        if let Some(mut file) = se_proc::OwnedFile::open(&plan).map_err(native_error)? {
+        if let Some(mut file) = state.owned_file(&plan).map_err(native_error)? {
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Planned {

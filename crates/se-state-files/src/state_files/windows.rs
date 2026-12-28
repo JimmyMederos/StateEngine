@@ -433,7 +433,7 @@ fn final_local_path(file: &File, path: &Path) -> Result<PathBuf> {
 pub(super) struct Directory {
     pub(super) file: File,
     identity: Identity,
-    resolved_root: PathBuf,
+    pub(super) resolved_root: PathBuf,
     layout: Layout,
     retained: Option<RetainedParent>,
 }

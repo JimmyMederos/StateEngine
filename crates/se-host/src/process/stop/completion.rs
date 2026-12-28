@@ -26,7 +26,7 @@ impl CleanupFile {
                     .remove(*digest)
                     .map_err(|e| error(self.label(), e))
             }
-            Self::Launch(path, digest) => match se_proc::OwnedFile::open(path)? {
+            Self::Launch(path, digest) => match state.owned_file(path)? {
                 Some(file) => file.remove(*digest).map_err(|e| error(self.label(), e)),
                 None => Ok(()),
             },
@@ -270,7 +270,7 @@ impl LaunchCoordinator {
             self.restore_cleanup(work, deadline).await?;
         }
         self.close_transport(work, deadline).await?;
-        let home = self.options.home.clone();
+        let lease = self.capability_admission.lease()?;
         let session = work.meta.session.clone();
         let codex = self.codex.clone();
         let is_codex = work.meta.provider == se_store::Provider::Codex;
@@ -280,12 +280,10 @@ impl LaunchCoordinator {
         let cleanup_deadline = at.checked_sub(Duration::from_secs(1)).unwrap_or(at);
         let state = self
             .on_pool(deadline, move || {
-                let state = se_proc::NativeStateFiles::open(&home)
-                    .map_err(|e| error("session cleanup state", e))?;
                 if is_codex {
-                    codex.retire_socket(&session)?;
+                    codex.retire_socket_in(&lease.files.0, &session)?;
                 }
-                Ok(Arc::new(state))
+                Ok(lease)
             })
             .await?;
         let pin = work.cleanup.pin_file_hash;
@@ -300,7 +298,7 @@ impl LaunchCoordinator {
                 let (state, operation) = (state.clone(), removal.clone());
                 let (next, attempt) = self
                     .on_pool(deadline, move || {
-                        let result = retry.acquire(|| operation.remove(&state));
+                        let result = retry.acquire(|| operation.remove(&state.files.0));
                         Ok((retry, result))
                     })
                     .await?;

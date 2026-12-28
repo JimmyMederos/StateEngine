@@ -19,6 +19,9 @@ impl LaunchCoordinator {
         self.preflight.request_startup_stop();
         self.ephemeral_ttl.wake_for_shutdown();
         let mut report = ProcessDrain::default();
+        if let Err(failure) = self.join_codex_watcher(deadline).await {
+            report.pending.push(failure.to_string());
+        }
         if let Err(failure) = self.ephemeral_ttl.join(deadline).await {
             report
                 .pending

@@ -140,6 +140,12 @@ impl HostedRuntime {
         outcome
             .fence_and_join(supervisor.tasks, &shutdown, requested_by)
             .await;
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Err(error) = runtime.spawn_blocking(move || drop(timers)).await {
+            outcome.failure.get_or_insert_with(|| {
+                se_core::scope::unreadable("home watcher retirement", &error.to_string())
+            });
+        }
         outcome
     }
     /// Only an automatically started host with a known activity count may exit
