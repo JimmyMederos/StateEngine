@@ -529,15 +529,14 @@ mod recovery_tests {
                 Ok(Vec::new())
             );
         }
-        let inventory = recovery_inventory(
-            Err(fail(StoreErrorCode::Unreadable, "control unavailable")),
-            &session,
-        );
-        let advice = RecoveryPending::new(RecoveryPendingReason::ProviderRefused, inventory);
-        let wire = serde_json::to_value(advice).map_err(|e| invalid(&e.to_string()))?;
-        assert!(wire.get("allowed_next_actions").is_none());
-        assert!(wire["recovery_actions_error"].is_string());
-        assert_eq!(wire["recovery_reason"], "provider_refused");
+        for code in [StoreErrorCode::Unreadable, StoreErrorCode::Corrupt] {
+            let inventory = recovery_inventory(Err(fail(code, "control unavailable")), &session);
+            let advice = RecoveryPending::new(RecoveryPendingReason::ProviderRefused, inventory);
+            let wire = serde_json::to_value(advice).map_err(|e| invalid(&e.to_string()))?;
+            assert!(wire.get("allowed_next_actions").is_none());
+            assert!(wire["recovery_actions_error"].is_string());
+            assert_eq!(wire["recovery_reason"], "provider_refused");
+        }
         Ok(())
     }
 }

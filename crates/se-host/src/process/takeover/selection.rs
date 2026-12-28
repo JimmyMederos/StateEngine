@@ -313,3 +313,105 @@ pub(super) fn combine_reports(mut reports: Vec<TakeoverReport>) -> Result<Takeov
     first.jobs_remaining.sort_by_key(|job| job.pid);
     Ok(first)
 }
+
+#[cfg(all(test, feature = "listener", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::process::live_work::tests::{planned, rooted_agent};
+    use crate::runtime::test_support::{
+        Check, bound, coordinator_options, prepared_host, release_host, request, revision, session,
+    };
+    use se_store::{
+        Actor, ContainmentFact, InputText, NativeCustody, RecordedIdentity, RootIdentityState,
+        SessionSurface, WriterClient,
+    };
+
+    #[test]
+    fn settlement_replan_replays_the_winning_launch_without_takeover() -> Check {
+        let f = rooted_agent()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let coordinator =
+                LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+            let admission = coordinator.owner_project_admission(&f.project);
+
+            // The first snapshot observes an external seat, so settlement
+            // must reconcile and replan even if a different call won the race.
+            let old = session::session()?;
+            let mut seat = session::prepared(&f, &old, &f.a);
+            if let EventBody::SessionPrepared { surface, .. } = &mut seat {
+                *surface = Some(SessionSurface::External);
+            }
+            coordinator
+                .store
+                .writer
+                .submit(f.batch(
+                    admission.clone(),
+                    Some(request("prepare-seat")?),
+                    vec![seat],
+                )?)?
+                .await?;
+            let (mut stale, _) = planned(&coordinator, &admission, &f.a).await?;
+            stale.input.override_live = true;
+            assert!(!stale.replayed);
+            assert_eq!(takeover_gate(&stale.control), TakeoverGate::ExternalSeat);
+
+            // Commit a real reservation under the same key between snapshots.
+            coordinator
+                .store
+                .writer
+                .submit(f.batch(
+                    admission.clone(),
+                    Some(request("revoke-seat")?),
+                    vec![EventBody::SessionRevoked {
+                        session: old,
+                        expected: revision(1)?,
+                        reason: InputText::Inline("revoked".into()),
+                    }],
+                )?)?
+                .await?;
+            let (mut winner, _) = planned(&coordinator, &admission, &f.a).await?;
+            winner.input.override_live = true;
+            let session = winner.session.clone();
+            let identity = ProcessIdentityRecord {
+                record: winner.lifecycle.clone(),
+                principal: Actor::Agent(f.a.clone()),
+                session: Some(session.clone()),
+                root_identity: RootIdentityState::NoChildCreated,
+                instance: RecordedIdentity::Absent {
+                    reason: "reserved".into(),
+                },
+                custody: NativeCustody {
+                    format_version: 1,
+                    record: vec![1],
+                },
+                containment: ContainmentFact::NotLaunched,
+            };
+            coordinator
+                .store
+                .commit(
+                    admission.clone(),
+                    &bound()?,
+                    Some(winner.seed.clone()),
+                    move |kernel, cx| {
+                        se_core::ops::process_commit::reserve(
+                            kernel, &winner, identity, [1; 32], [2; 32], cx,
+                        )
+                    },
+                )
+                .await?;
+            let (settled, takeover) = coordinator
+                .settle_before_launch(stale, &admission, &bound()?)
+                .await?;
+            assert!(settled.replayed);
+            assert_eq!(settled.session, session);
+            assert_eq!(takeover_gate(&settled.control), TakeoverGate::Confirmation);
+            assert!(!takeover, "a replay must never replace its own successor");
+            drop(coordinator);
+            release_host(&f, host).await
+        })
+    }
+}

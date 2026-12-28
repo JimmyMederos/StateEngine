@@ -154,6 +154,11 @@ impl LaunchCoordinator {
         let plan = self
             .reconcile_external_before_launch(plan, admission, deadline)
             .await?;
+        // Settlement can replan after a same-key launch committed. Its
+        // successor is the result to replay, never a takeover target.
+        if plan.replayed {
+            return Ok((plan, false));
+        }
         let takeover = match takeover_gate(&plan.control) {
             TakeoverGate::ExternalSeat => {
                 return Err(selection::live_external_seat_error(

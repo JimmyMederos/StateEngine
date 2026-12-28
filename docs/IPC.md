@@ -505,9 +505,12 @@ against a replacement. `forced_launch` selects `agent.launch` with `force: true`
 (CLI `launch --force`). This explicitly authorizes replacing the selected work
 and stopping managed jobs. An ordinary launch can return
 `launch-confirmation-required`. A live external seat blocks forced takeover.
-For the Chief of Staff, use `chief.stop` or `chief.launch` with `force: true`
-(CLI `se chief stop` or `se chief launch --force`). These commands select the
-coordination home directly.
+
+For the Chief of Staff, scope IPC requests to the coordination home and set
+`target_agent_id` to the Chief's agent ID. The owner CLI translates
+`se chief stop` to `agent.stop` and `se chief launch --force` to `agent.launch`
+with `force: true`. Direct IPC calls to `chief.stop` and `chief.launch` are
+rejected.
 
 An empty list means neither recovery action is offered for this snapshot.
 This includes a live external seat, a caller without control permission and
