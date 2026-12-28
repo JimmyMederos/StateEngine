@@ -7,6 +7,7 @@ pub(super) struct AddRequest {
     pub alias: String,
     pub distribution: se_types::NativePath,
     pub remote_home: Option<String>,
+    pub prepared_image: Option<ssh::PreparedImage>,
 }
 impl Control {
     pub(super) async fn add(
@@ -21,6 +22,7 @@ impl Control {
             alias,
             distribution,
             remote_home,
+            prepared_image,
         } = request;
         self.security.owner(&owner)?;
         let _configure = self.configure.lock().await;
@@ -34,6 +36,7 @@ impl Control {
             self.security.host(),
             distribution.to_local()?,
             remote_home.as_deref(),
+            prepared_image.as_ref(),
         )
         .await?;
         if let Some(prior) = &prior
@@ -47,9 +50,8 @@ impl Control {
         let local = match &prior {
             Some(prior) => prior.binding.route,
             None => std::net::TcpListener::bind("127.0.0.1:0")
-                .map_err(|_| SeError::invalid("SSH forward", "an available local loopback port"))?
-                .local_addr()
-                .map_err(|_| SeError::invalid("SSH forward", "its reserved local address"))?,
+                .and_then(|l| l.local_addr())
+                .map_err(|_| SeError::invalid("SSH forward", "an available local loopback port"))?,
         };
         let host = session.device.host;
         let binding = bindings::SavedBinding {
@@ -68,9 +70,7 @@ impl Control {
                 host,
             }),
         };
-        let records = self.records.clone();
-        let save = binding.clone();
-        let secret = session.secret;
+        let (records, save, secret) = (self.records.clone(), binding.clone(), session.secret);
         let key = router
             .execution
             .blocking
@@ -88,10 +88,10 @@ impl Control {
             .clone()
             .ok_or_else(|| SeError::invalid("SSH forward", "verified configuration"))?;
         forwards.activate(config.clone()).await?;
-        let result = self
+        if let Err(error) = self
             .verify_and_save(router, owner, &binding, key, expected, deadline)
-            .await;
-        if let Err(error) = result {
+            .await
+        {
             if !unchanged && let Err(close) = forwards.disconnect(config).await {
                 return Err(error.with_cause(close));
             }
@@ -119,9 +119,7 @@ impl Control {
         }
         let mut disconnected = prior.binding.clone();
         disconnected.connected = false;
-        let records = self.records.clone();
-        let owner = owner.clone();
-        let hash = prior.sha256;
+        let (records, owner, hash) = (self.records.clone(), owner.clone(), prior.sha256);
         let fenced = router
             .execution
             .blocking
@@ -133,7 +131,8 @@ impl Control {
         self.close_source(router, &prior.binding).await?;
         Ok(Some(fenced))
     }
-    /// Prove one reusable connection through the forward before saving its name.
+    /// Prove one reusable connection through the forward before saving its name,
+    /// then seed the host's broker with the verified live client.
     async fn verify_and_save(
         &self,
         router: &crate::HostedRouter,
@@ -147,25 +146,54 @@ impl Control {
             router.execution.blocking.clone(),
             router.execution.mail_waits.forwards(),
         );
+        let (signer, published) = self.records.staged_signer(binding.clone(), key);
+        let route = RemoteRoute {
+            address: binding.route,
+            host: binding.paired.host,
+            forward: binding.forward.clone(),
+        };
         let connected = connector
-            .connect(
-                RemoteRoute {
-                    address: binding.route,
-                    host: binding.paired.host,
-                    forward: binding.forward.clone(),
-                },
-                binding.paired.clone(),
-                Arc::new(key),
-            )
+            .connect(route, binding.paired.clone(), signer)
             .await?;
-        connected.close().await?;
-        let records = self.records.clone();
-        let save = binding.clone();
-        router
+        let (records, save) = (self.records.clone(), binding.clone());
+        if let Err(error) = router
             .execution
             .blocking
             .run_owned(deadline, move || records.save(&owner, save, expected))
-            .await?;
+            .await
+        {
+            return Err(match connected.close().await {
+                Ok(()) => error,
+                Err(close) => error.with_cause(close),
+            });
+        }
+        published.store(true, Ordering::Release);
+        // The binding is durably saved as `connected: true`; warm-seeding the
+        // broker must never contradict a committed save if an unrelated broker
+        // is already installed or closing a redundant client fails.
+        let seed = match crate::runtime::remote::setup::install_protected(
+            &router.execution,
+            self.security.host(),
+            self.records.clone(),
+            Arc::new(connector),
+        ) {
+            Ok(broker) => broker.seed_connection(&binding.paired, connected).await,
+            Err(install_error) => {
+                diagnostic!(
+                    "Remote broker install skipped after saving '{}': {}",
+                    se_types::terminal::line(&binding.alias),
+                    install_error.body
+                );
+                connected.close().await
+            }
+        };
+        if let Err(cleanup_error) = seed {
+            diagnostic!(
+                "Post-save remote client seed/close failed for '{}': {}",
+                se_types::terminal::line(&binding.alias),
+                cleanup_error.body
+            );
+        }
         Ok(())
     }
     async fn close_source(
@@ -173,16 +201,12 @@ impl Control {
         router: &crate::HostedRouter,
         binding: &bindings::SavedBinding,
     ) -> Result<()> {
-        if let Some(broker) = router.execution.mail_waits.remote() {
+        let waits = &router.execution.mail_waits;
+        if let Some(broker) = waits.remote() {
             broker.disconnect(binding.paired.host).await?;
         }
         if let Some(config) = binding.forward.clone() {
-            router
-                .execution
-                .mail_waits
-                .forwards()
-                .disconnect(config)
-                .await?;
+            waits.forwards().disconnect(config).await?;
         }
         Ok(())
     }
@@ -199,20 +223,18 @@ impl Control {
     ) -> Result<serde_json::Value> {
         self.security.owner(&owner)?;
         let _configure = self.configure.lock().await;
-        let records = self.records.clone();
-        let name = alias.clone();
+        let (records, name) = (self.records.clone(), alias.clone());
         let (binding, hash) = router
             .execution
             .blocking
             .run_owned(deadline, move || {
-                let record = se_core::scope::require_present(
+                let mut r = se_core::scope::require_present(
                     records.read(&name)?,
                     "saved machine",
                     "Use an existing machine name.",
                 )?;
-                let mut binding = record.binding;
-                binding.connected = false;
-                let saved = records.save(&owner, binding, Some(record.sha256))?;
+                r.binding.connected = false;
+                let saved = records.save(&owner, r.binding, Some(r.sha256))?;
                 Ok((saved.binding, saved.sha256))
             })
             .await?;
@@ -236,8 +258,7 @@ impl Control {
         alias: &str,
         deadline: &crate::client::lease::Deadline,
     ) -> Result<Option<bindings::BindingRecord>> {
-        let records = self.records.clone();
-        let name = alias.to_owned();
+        let (records, name) = (self.records.clone(), alias.to_owned());
         let prior = router
             .execution
             .blocking
@@ -251,13 +272,12 @@ impl Control {
                 .map(Some),
             })
             .await?;
-        if let Some(prior) = &prior
-            && prior
-                .binding
+        if prior.as_ref().is_some_and(|p| {
+            p.binding
                 .forward
                 .as_ref()
                 .is_none_or(|f| f.destination != destination)
-        {
+        }) {
             return Err(SeError::invalid(
                 "saved machine",
                 "its original SSH destination; explicitly forget the old connection before choosing another",

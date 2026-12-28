@@ -36,13 +36,7 @@ impl Control {
         }
         let listener = listener::ClientListener::bind(address)?;
         let publisher = self.publisher(router, deadline).await?;
-        let service = Arc::new(service::Service::new(
-            router.clone(),
-            self.security.store.clone(),
-            publisher,
-            self.cipher.clone(),
-            self.security.host(),
-        ));
+        let service = Arc::new(self.make_service(router, publisher));
         let endpoint = Arc::new(listener::ClientEndpoint {
             security: self.security.clone(),
             key: self.key.clone(),
@@ -75,13 +69,7 @@ impl Control {
         let _work = router.execution.mail_waits.client_work()?;
         let (control, _) = Self::prepare(router, owner, true, deadline).await?;
         let publisher = control.publisher(router, deadline).await?;
-        let service = service::Service::new(
-            router.clone(),
-            control.security.store.clone(),
-            publisher,
-            control.cipher.clone(),
-            control.security.host(),
-        );
+        let service = control.make_service(router, publisher);
         let result = control
             .local_watches
             .read_local(
@@ -142,6 +130,19 @@ impl Control {
             ));
         }
         Ok(publisher)
+    }
+    fn make_service(
+        &self,
+        router: &crate::HostedRouter,
+        publisher: Arc<publish::LivePublisher>,
+    ) -> service::Service {
+        service::Service::new(
+            router.clone(),
+            self.security.store.clone(),
+            publisher,
+            self.cipher.clone(),
+            self.security.host(),
+        )
     }
     fn enabled(&self, address: std::net::SocketAddr) -> serde_json::Value {
         serde_json::json!({"state":"enabled","address":address,"host":self.security.host(),"instance":self.security.instance(),"generation":self.security.generation,"security_notice":self.startup.notice()})

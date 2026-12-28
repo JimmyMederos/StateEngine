@@ -6,7 +6,7 @@ use se_types::{Result, SeError};
 use std::sync::Arc;
 pub(crate) mod approvals;
 #[cfg(feature = "remote")]
-mod setup;
+pub(crate) mod setup;
 impl HostedRuntime {
     /// Integration installs only native-guarded bindings and protected signers.
     /// Ordinary/disabled hosts leave this slot empty and start no remote work.

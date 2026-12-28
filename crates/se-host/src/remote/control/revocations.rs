@@ -2,10 +2,9 @@
 use super::*;
 // Bounded unresolved work, independent of enrolled machines or agents.
 const MAX_PENDING_REVOKES: usize = 128;
-use se_types::{IdempotencyKey, Read};
+use se_types::IdempotencyKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{io::Read as _, path::Path};
+use std::path::Path;
 
 const MAX_BYTES: usize = 65536;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,38 +51,28 @@ fn read_journal(
     files: &dyn se_store::StateFiles,
     root: &Path,
 ) -> Result<Option<(Journal, [u8; 32])>> {
-    let file = match files
-        .readback(&root.join("remote-revocations.json"))
-        .map_err(|error| store_error(&error))?
-    {
-        Read::Absent { .. } => return Ok(None),
-        other => se_core::scope::require_present(
-            other,
-            "unresolved remote revocations",
-            "Restore protected custody; do not discard an unresolved revoke intent.",
-        )?,
+    let Some((journal, hash)) = read_json_file::<Journal>(
+        files,
+        &root.join("remote-revocations.json"),
+        MAX_BYTES,
+        "unresolved remote revocations",
+        "Restore protected custody; do not discard an unresolved revoke intent.",
+        |_| invalid(),
+    )?
+    else {
+        return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| invalid())?;
-    if bytes.len() > MAX_BYTES {
-        return Err(invalid());
-    }
-    let journal: Journal = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     if journal.schema != 1
         || journal.pending.len() > MAX_PENDING_REVOKES
-        || journal.pending.iter().enumerate().any(|(i, entry)| {
-            entry.authority_revision == 0
-                || entry.authority_revision > i64::MAX as u64
-                || journal.pending[..i]
-                    .iter()
-                    .any(|prior| prior.grant == entry.grant)
+        || journal.pending.iter().enumerate().any(|(i, e)| {
+            e.authority_revision == 0
+                || e.authority_revision > i64::MAX as u64
+                || journal.pending[..i].iter().any(|p| p.grant == e.grant)
         })
     {
         return Err(invalid());
     }
-    Ok(Some((journal, Sha256::digest(bytes).into())))
+    Ok(Some((journal, hash)))
 }
 /// Only after the startup fence's FULL revoke-all resolved every old grant.
 pub(super) fn reset_after_revoke_all(

@@ -3,6 +3,28 @@ use super::*;
 use crate::remote::owner_input::SourcePermissionChange;
 
 impl Control {
+    pub(super) async fn saved_forward(
+        &self,
+        router: &crate::HostedRouter,
+        alias: String,
+        subject: &'static str,
+        step: &'static str,
+        deadline: &crate::client::lease::Deadline,
+    ) -> Result<(ssh::ForwardConfig, RemoteGrantId)> {
+        let records = self.records.clone();
+        router
+            .execution
+            .blocking
+            .run_owned(deadline, move || {
+                let r = se_core::scope::require_present(records.read(&alias)?, subject, step)?;
+                let c = r
+                    .binding
+                    .forward
+                    .ok_or_else(|| SeError::invalid(subject, "a saved native SSH connection"))?;
+                Ok((c, r.binding.paired.grant))
+            })
+            .await
+    }
     pub(super) async fn pairing_permissions(
         &self,
         router: &crate::HostedRouter,
@@ -13,20 +35,14 @@ impl Control {
         deadline: &crate::client::lease::Deadline,
     ) -> Result<serde_json::Value> {
         self.security.owner(&owner)?;
-        let records = self.records.clone();
-        let config = router
-            .execution
-            .blocking
-            .run_owned(deadline, move || {
-                let record = se_core::scope::require_present(
-                    records.read(&alias)?,
-                    "pairing permissions",
-                    "Connect this destination through remote add first.",
-                )?;
-                record.binding.forward.ok_or_else(|| {
-                    SeError::invalid("pairing permissions", "a saved native SSH connection")
-                })
-            })
+        let (config, _) = self
+            .saved_forward(
+                router,
+                alias,
+                "pairing permissions",
+                "Connect this destination through remote add first.",
+                deadline,
+            )
             .await?;
         ssh::permissions(
             &config,

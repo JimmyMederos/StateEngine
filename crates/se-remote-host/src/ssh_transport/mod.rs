@@ -25,7 +25,8 @@ mod sftp;
 mod transfer;
 #[cfg(all(test, windows))]
 mod windows_stdout_eof;
-pub(crate) use classify::{SshFailure, classified_unavailable, classify_ssh_failure};
+pub use classify::SshFailure;
+pub(crate) use classify::{classified_unavailable, classify_ssh_failure};
 pub use diagnostics::Diagnostics;
 use diagnostics::{StderrSummary, read_errors};
 pub use transfer::upload;
@@ -81,7 +82,7 @@ pub struct SshOutcome {
     pub exit_code: Option<i32>,
     pub stdout: zeroize::Zeroizing<Vec<u8>>,
     pub stderr_tail: String,
-    pub(crate) ssh_failure: Option<SshFailure>,
+    pub ssh_failure: Option<SshFailure>,
 }
 
 /// What the deadline refusal can still know once the readers are dropped:
@@ -401,11 +402,14 @@ mod tests {
         path
     }
 
-    fn deadline_reason(error: SeError) -> String {
+    fn listener_detail(error: &SeError) -> &se_types::details::ListenerUnavailable {
         match error.body.detail() {
-            Detail::ListenerUnavailable(detail) => detail.reason.clone(),
+            Detail::ListenerUnavailable(detail) => detail,
             other => panic!("expected listener-unavailable, got {other:?}"),
         }
+    }
+    fn deadline_reason(error: SeError) -> String {
+        listener_detail(&error).reason.clone()
     }
 
     #[tokio::test]
@@ -451,27 +455,16 @@ mod tests {
         )
         .await
         .unwrap_err();
-        let next_step = match error.body.detail() {
-            Detail::ListenerUnavailable(detail) => detail.next_step.clone(),
-            other => panic!("expected listener-unavailable, got {other:?}"),
-        };
+        let next_step = listener_detail(&error).next_step.clone();
         let reason = deadline_reason(error);
-        assert!(
-            reason.contains("SSH bootstrap exceeded 2 seconds"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("0 stdout bytes (pipe still open)"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("0 stderr bytes (pipe still open)"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("the client was still running at the deadline"),
-            "{reason}"
-        );
+        for part in [
+            "SSH bootstrap exceeded 2 seconds",
+            "0 stdout bytes (pipe still open)",
+            "0 stderr bytes (pipe still open)",
+            "the client was still running at the deadline",
+        ] {
+            assert!(reason.contains(part), "{reason}");
+        }
         assert!(
             next_step.contains("powered off or unreachable"),
             "{next_step}"
@@ -486,10 +479,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        let post_step = match post.body.detail() {
-            Detail::ListenerUnavailable(detail) => detail.next_step.clone(),
-            other => panic!("expected listener-unavailable, got {other:?}"),
-        };
+        let post_step = listener_detail(&post).next_step.clone();
         assert!(
             !post_step.contains("powered off or unreachable"),
             "{post_step}"
@@ -512,18 +502,13 @@ mod tests {
         .await
         .unwrap_err();
         let reason = deadline_reason(error);
-        assert!(
-            reason.contains("SSH bootstrap exceeded 2 seconds"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("8 stdout bytes (pipe still open)"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("the client had already exited at the deadline"),
-            "{reason}"
-        );
+        for part in [
+            "SSH bootstrap exceeded 2 seconds",
+            "8 stdout bytes (pipe still open)",
+            "the client had already exited at the deadline",
+        ] {
+            assert!(reason.contains(part), "{reason}");
+        }
         std::fs::remove_file(&program).ok();
     }
 
@@ -541,17 +526,15 @@ mod tests {
         )
         .await
         .unwrap_err();
-        let next_step = match error.body.detail() {
-            Detail::ListenerUnavailable(detail) => detail.next_step.clone(),
-            other => panic!("expected listener-unavailable, got {other:?}"),
-        };
+        let next_step = listener_detail(&error).next_step.clone();
         let reason = deadline_reason(error);
-        assert!(reason.contains("5 stdout bytes (pipe closed)"), "{reason}");
-        assert!(reason.contains("4 stderr bytes (pipe closed)"), "{reason}");
-        assert!(
-            reason.contains("the client was still running at the deadline"),
-            "{reason}"
-        );
+        for part in [
+            "5 stdout bytes (pipe closed)",
+            "4 stderr bytes (pipe closed)",
+            "the client was still running at the deadline",
+        ] {
+            assert!(reason.contains(part), "{reason}");
+        }
         assert!(next_step.contains("retry the bootstrap"), "{next_step}");
         std::fs::remove_file(&program).ok();
     }
@@ -587,9 +570,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(outcome.success);
-        assert_eq!(outcome.stdout.as_slice(), b"ok\n");
-        assert_eq!(outcome.stderr_tail, "");
+        assert!(
+            outcome.success
+                && outcome.stdout.as_slice() == b"ok\n"
+                && outcome.stderr_tail.is_empty()
+        );
         std::fs::remove_file(&program).ok();
     }
 }
