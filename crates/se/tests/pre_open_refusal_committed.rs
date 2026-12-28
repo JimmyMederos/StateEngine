@@ -403,8 +403,12 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
     let repo = root.join("repo");
     init_test_home(&home, &repo, true)?;
 
+    let mut seat_cmd = se_command(&home);
+    seat_cmd.args(["agent", "add", "seat", "--external"]);
+    let _ = run_json_ok(&mut seat_cmd)?;
+
     let mut send_cmd = se_command(&home);
-    send_cmd.args(["msg", "send", "main", "first"]);
+    send_cmd.args(["msg", "send", "seat", "first"]);
     let sent = run_json_ok(&mut send_cmd)?;
     let msg_id = sent["message_id"]
         .as_str()
@@ -412,7 +416,7 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
         .to_owned();
 
     let mut dismiss_cmd = se_command(&home);
-    dismiss_cmd.args(["--as", "main", "msg", "dismiss", &msg_id]);
+    dismiss_cmd.args(["--as", "seat", "msg", "dismiss", &msg_id]);
     let _ = run_json_ok(&mut dismiss_cmd)?;
 
     let mut rename_unknown = se_command(&home);
@@ -439,7 +443,7 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
     drop(db);
 
     let mut replay_yes = se_command(&home);
-    replay_yes.args(["--as", "worker-a", "msg", "dismiss", &msg_id]);
+    replay_yes.args(["--as", "seat", "msg", "dismiss", &msg_id]);
     let yes_err = run_json_refusal(&mut replay_yes)?;
     assert_eq!(
         yes_err["committed"], "yes",
