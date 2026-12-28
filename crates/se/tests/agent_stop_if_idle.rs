@@ -271,6 +271,10 @@ fn setup_managed_fixture() -> Result<ManagedFixture, Box<dyn std::error::Error>>
             &stub.display().to_string(),
         ],
     )?;
+    let config = home.join("config.toml");
+    let mut cfg_text = fs::read_to_string(&config)?;
+    cfg_text.push_str("\n[harnesses.gated-acp.permissions.locked]\narguments = []\nmode = \"\"\n");
+    fs::write(&config, cfg_text)?;
     let worker_id = run_se_json(
         root.path(),
         &home,
