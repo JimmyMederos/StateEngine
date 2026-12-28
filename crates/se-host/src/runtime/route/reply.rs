@@ -238,7 +238,9 @@ pub(crate) fn encode_executed(completed: ExecutedCall) -> Result<OperationOutput
 
 // The canonical value fixes nested field order on the wire. Deserialize the
 // public window directly from that value without cloning its object tree.
-pub(super) fn encode_output(output: se_core::ops::AnyOutput) -> Result<OperationOutput> {
+pub(in crate::runtime) fn encode_output(
+    output: se_core::ops::AnyOutput,
+) -> Result<OperationOutput> {
     use serde::Deserialize;
     let schema = output.family().schema();
     let value = serde_json::to_value(output)
@@ -255,7 +257,7 @@ pub(super) fn encode_output(output: se_core::ops::AnyOutput) -> Result<Operation
     })
 }
 
-pub(super) fn envelope(error: &SeError) -> Result<ErrorEnvelope> {
+pub(in crate::runtime) fn envelope(error: &SeError) -> Result<ErrorEnvelope> {
     // The store cause is local. Preserve its reread instruction across IPC
     // without making clients interpret a rendered diagnostic.
     let mut body = error.body.clone();
