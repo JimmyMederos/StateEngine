@@ -120,10 +120,10 @@ impl LaunchCoordinator {
             }
             EventBody::ProcessTransition { identity, to, .. } => (identity.as_ref().clone(), *to),
             _ => {
-                return Err(se_core::scope::unreadable(
+                return Err(outcome::StopOutcomeError::from(se_core::scope::unreadable(
                     "stop CAS",
                     "wrong process projection",
-                ));
+                )));
             }
         };
         // A remote stop starts effects only under the fenced admission this

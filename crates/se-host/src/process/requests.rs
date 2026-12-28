@@ -108,6 +108,7 @@ impl LaunchCoordinator {
     ) -> Result<()> {
         let controls = self
             .controls
+            .0
             .entries
             .lock()
             .map_err(|_| error("process request shutdown", "poisoned registry"))?
