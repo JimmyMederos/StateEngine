@@ -185,14 +185,6 @@ enum AdmittedJob {
     Running(Arc<Job>),
 }
 
-fn ready_reply(ready: &watch::Receiver<Reply>) -> Option<Result<LaunchReply>> {
-    ready.borrow().clone().map(|result| {
-        result
-            .map(LaunchReply::from)
-            .map_err(|body| SeError { body, cause: None })
-    })
-}
-
 impl LaunchCoordinator {
     /// Includes prepared launches and unresolved cleanup, not just providers
     /// currently running. The host's one empty-host timer may arm only at zero.
@@ -466,49 +458,41 @@ impl LaunchCoordinator {
         waiter: &Deadline,
         attended: bool,
     ) -> Result<LaunchReply> {
-        let mut ready = job.ready.subscribe();
-        loop {
-            if let Some(reply) = ready_reply(&ready) {
-                return reply;
-            }
-            match timeout_at(Instant::from_std(waiter.at()), ready.changed()).await {
-                Ok(changed) => changed.map_err(|e| error("launch supervisor result", e))?,
-                Err(_) if attended => {
-                    // Completion can race the waiter; never hide an already known failure.
-                    if let Some(reply) = ready_reply(&ready) {
-                        return reply;
-                    }
-                    deadline.remaining()?;
-                    job.wake.require_startup()?;
-                    let state = if job.wake.awaiting_window.load(Ordering::Acquire) {
-                        LaunchPendingState::SetupNeeded
-                    } else {
-                        LaunchPendingState::Starting
-                    };
-                    let pending = job
-                        .pending
-                        .lock()
-                        .map_err(|_| error("launch metadata", "poisoned slot"))?;
-                    let Some(launch) = pending.as_ref() else {
-                        return ready_reply(&ready).ok_or_else(|| {
-                            error("launch pending metadata", "missing launch reply")
-                        })?;
-                    };
-                    return Ok(LaunchReply::Pending(Box::new(LaunchPending::new(
-                        &launch.plan,
-                        state,
-                        &self.options.home,
-                        launch.takeover.clone(),
-                    ))));
-                }
-                Err(_) => {
-                    return Err(unreadable(
-                        "launch request wait",
-                        "the supervisor retains the original request; retry with the same key",
-                    ));
-                }
-            }
+        if let Some(reply) = self.wait_retained(&job.ready, waiter).await? {
+            return Ok(reply.into());
         }
+        if !attended {
+            return Err(unreadable(
+                "launch request wait",
+                "the agent may still be starting or running. Retry the original request with the same key",
+            ));
+        }
+        deadline.remaining()?;
+        job.wake.require_startup()?;
+        let state = if job.wake.awaiting_window.load(Ordering::Acquire) {
+            LaunchPendingState::SetupNeeded
+        } else {
+            LaunchPendingState::Starting
+        };
+        let pending = job
+            .pending
+            .lock()
+            .map_err(|_| error("launch metadata", "poisoned slot"))?;
+        let Some(launch) = pending.as_ref() else {
+            return job
+                .ready
+                .borrow()
+                .clone()
+                .ok_or_else(|| error("launch pending metadata", "missing launch reply"))?
+                .map(LaunchReply::from)
+                .map_err(SeError::from);
+        };
+        Ok(LaunchReply::Pending(Box::new(LaunchPending::new(
+            &launch.plan,
+            state,
+            &self.options.home,
+            launch.takeover.clone(),
+        ))))
     }
 }
 

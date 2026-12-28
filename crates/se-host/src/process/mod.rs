@@ -155,6 +155,9 @@ pub struct LaunchCoordinator {
     atlas: Arc<crate::atlas_runtime::read_port::AtlasOwnerPort>,
     proofs: PreparedRequestProofs,
     stopping: std::sync::atomic::AtomicBool,
+    /// Host shutdown interrupts reply waits and provider readiness, never
+    /// native allocation, accepted commits or retained cleanup.
+    preflight: events::Wake,
     orphans: std::sync::Mutex<std::collections::BTreeSet<se_types::LifecycleId>>,
     ephemeral_ttl: Arc<ephemeral::TtlTimer>,
     delegate_create_lock: tokio::sync::Mutex<()>,
@@ -325,6 +328,7 @@ impl LaunchCoordinator {
             controls: requests::Controls::default(),
             operations: live_work::Operations::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            preflight: events::Wake::default(),
             orphans: std::sync::Mutex::default(),
             ephemeral_ttl: Arc::new(ephemeral::TtlTimer::new()),
             delegate_create_lock: tokio::sync::Mutex::new(()),
@@ -352,7 +356,9 @@ impl LaunchCoordinator {
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
             Arc::clone(locks.entry((project.clone(), agent.clone())).or_default())
         };
-        crate::runtime::pool::within(deadline, lock.lock_owned()).await
+        self.preflight
+            .readiness(crate::runtime::pool::within(deadline, lock.lock_owned()))
+            .await
     }
 
     /// Own one delegation request from creation through first launch and any
@@ -386,7 +392,9 @@ impl LaunchCoordinator {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
-        crate::runtime::pool::within(deadline, lock.lock_owned()).await
+        self.preflight
+            .readiness(crate::runtime::pool::within(deadline, lock.lock_owned()))
+            .await
     }
 
     /// Compose the process configuration from the runtime and requested options.

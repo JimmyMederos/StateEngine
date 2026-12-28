@@ -42,6 +42,8 @@ use std::{path::PathBuf, sync::Arc};
 pub struct Coordinator<'a, H: HostPort> {
     pub host: &'a H,
     pub services: &'a Services,
+    /// Only startup observes this signal. Cleanup must run after it fires.
+    pub launch_shutdown: &'a Wake,
     pub native: &'a Arc<NativeProcessRuntime>,
     pub io: &'a Arc<dyn ProviderIoPlatform>,
     pub grapt_harness: &'a Arc<se_harness::grapt_process::GraptHarness>,

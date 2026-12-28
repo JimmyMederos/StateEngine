@@ -22,8 +22,14 @@ impl LaunchCoordinator {
             .startup_timing
             .get_or_insert_with(|| Timing::new(&request.resume));
         let outcome = self
-            .codex
-            .attach_transport(request, transport, work.meta.lifecycle.clone(), cx, timing)
+            .preflight
+            .readiness(self.codex.attach_transport(
+                request,
+                transport,
+                work.meta.lifecycle.clone(),
+                cx,
+                timing,
+            ))
             .await?;
         // Retain the connection before any further fallible step, so ordinary
         // launch rollback can close it even when the second C2 cannot commit.
