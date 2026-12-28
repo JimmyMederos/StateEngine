@@ -293,11 +293,21 @@ impl LaunchCoordinator {
                 "more than one unreleased lifecycle belongs to this agent; retain the full inventory for owner reconciliation",
             )));
         }
+        self.resolve_retained_or_cold_job(ctx, &current, retained, row)
+            .await
+    }
+    async fn resolve_retained_or_cold_job(
+        self: &Arc<Self>,
+        ctx: &StopTargetCtx<'_>,
+        current: &se_store::ControlTarget,
+        retained: Result<Option<Arc<Job>>>,
+        row: &mut AgentStopResult,
+    ) -> std::result::Result<Option<Arc<Job>>, StopOutcomeError> {
         let job = match retained? {
             Some(job) => Some(job),
             None => match &ctx.expected_session_id {
                 Some(expected_session)
-                    if latest_process_is_other_or_absent(&current, expected_session) =>
+                    if latest_process_is_other_or_absent(current, expected_session) =>
                 {
                     if current.processes.is_empty() && current.sessions.is_empty() {
                         already_stopped(
@@ -309,7 +319,7 @@ impl LaunchCoordinator {
                     None
                 }
                 _ => {
-                    self.cold_stop_job(&current, &row.target.project.id, ctx.deadline)
+                    self.cold_stop_job(current, &row.target.project.id, ctx.deadline)
                         .await?
                 }
             },
@@ -332,11 +342,10 @@ impl LaunchCoordinator {
         };
         Ok(Some(job))
     }
-    async fn stop_resolved_job(
-        self: &Arc<Self>,
+    fn verify_resolved_job_preconditions(
+        &self,
         ctx: &StopTargetCtx<'_>,
-        job: Arc<Job>,
-        row: &mut AgentStopResult,
+        job: &Job,
     ) -> std::result::Result<(), StopOutcomeError> {
         if ctx
             .expected
@@ -361,9 +370,18 @@ impl LaunchCoordinator {
             ));
         }
         if ctx.if_idle {
-            self.check_if_idle_job_ready(&job)
+            self.check_if_idle_job_ready(job)
                 .map_err(StopOutcomeError::Precondition)?;
         }
+        Ok(())
+    }
+    async fn stop_resolved_job(
+        self: &Arc<Self>,
+        ctx: &StopTargetCtx<'_>,
+        job: Arc<Job>,
+        row: &mut AgentStopResult,
+    ) -> std::result::Result<(), StopOutcomeError> {
+        self.verify_resolved_job_preconditions(ctx, &job)?;
         let admitted_here = if ctx.release || ctx.if_idle {
             None
         } else {
@@ -402,6 +420,17 @@ impl LaunchCoordinator {
                 StopOutcomeError::Precondition(conflict)
             });
         }
+        self.stop_locked_work(ctx, &job, work, admitted_here, row)
+            .await
+    }
+    async fn stop_locked_work(
+        &self,
+        ctx: &StopTargetCtx<'_>,
+        job: &Job,
+        work: &mut super::launch::Work,
+        admitted_here: Option<se_types::EventId>,
+        row: &mut AgentStopResult,
+    ) -> std::result::Result<(), StopOutcomeError> {
         row.target.session_id = Some(work.meta.session.clone());
         row.target.launch_id = Some(
             se_proc::session_launch_id(&work.meta.session)
@@ -416,7 +445,7 @@ impl LaunchCoordinator {
             work.custody.key = Some(ctx.key.clone());
             work.admission = ctx.admission.clone();
             self.release_target(work, row, ctx.deadline).await?;
-            self.settle(&job);
+            self.settle(job);
             return Ok(());
         }
         if work.custody.released() {
@@ -430,7 +459,7 @@ impl LaunchCoordinator {
         }
         if ctx.if_idle {
             self.check_if_idle_work(
-                &job,
+                job,
                 work,
                 ctx.expected_session_id.as_ref(),
                 &ctx.admission,
@@ -448,7 +477,7 @@ impl LaunchCoordinator {
             ctx.deadline,
         )
         .await?;
-        self.settle(&job);
+        self.settle(job);
         Ok(self.fill_exited(row, work, false, ctx.deadline).await?)
     }
     /// A witnessed exit, and the temporary agents that outlived it.
