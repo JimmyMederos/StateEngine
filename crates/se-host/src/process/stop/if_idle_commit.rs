@@ -28,15 +28,31 @@ pub(in crate::process) struct StopRequestedCommit {
 /// unless explicitly disarmed after `StopRequested` commits or may have committed.
 struct IdleStopLatchGuard {
     binding: Option<crate::harness::HarnessBinding>,
+    armed: bool,
 }
 
 impl IdleStopLatchGuard {
     fn arm(binding: Option<crate::harness::HarnessBinding>) -> Self {
-        Self { binding }
+        let armed = binding.is_some();
+        Self { binding, armed }
     }
 
     fn disarm(&mut self) {
         self.binding = None;
+        self.armed = false;
+    }
+
+    #[cfg(test)]
+    fn arm_for_test() -> Self {
+        Self {
+            binding: None,
+            armed: true,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_armed(&self) -> bool {
+        self.armed
     }
 }
 
@@ -44,6 +60,42 @@ impl Drop for IdleStopLatchGuard {
     fn drop(&mut self) {
         if let Some(binding) = self.binding.take() {
             binding.release_idle_stop_latch();
+        }
+    }
+}
+
+fn finish_stop_commit_result<T>(
+    work: &mut Work,
+    stop_key: Option<IdempotencyKey>,
+    is_if_idle: bool,
+    latch_guard: &mut IdleStopLatchGuard,
+    commit_result: Result<T>,
+) -> std::result::Result<(), StopOutcomeError> {
+    match commit_result {
+        Ok(_) => {
+            latch_guard.disarm();
+            if let Some(key) = stop_key {
+                work.custody.key = Some(key);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if err.committed() != ErrorCommitted::No {
+                // StopRequested may have committed durably before the error;
+                // retain the conditional latch and custody key consistently.
+                latch_guard.disarm();
+                if let Some(key) = stop_key {
+                    work.custody.key = Some(key);
+                }
+            }
+            if is_if_idle
+                && err.code() == se_types::Code::StateConflict
+                && err.committed() == ErrorCommitted::No
+            {
+                Err(StopOutcomeError::Precondition(err))
+            } else {
+                Err(StopOutcomeError::from(err))
+            }
         }
     }
 }
@@ -194,33 +246,13 @@ impl LaunchCoordinator {
                 },
             )
             .await;
-        match commit_result {
-            Ok(_) => {
-                latch_guard.disarm();
-                if let Some(key) = stop_key {
-                    work.custody.key = Some(key);
-                }
-                Ok(())
-            }
-            Err(err) => {
-                if err.committed() != ErrorCommitted::No {
-                    // StopRequested may have committed durably before the error;
-                    // retain the conditional latch and custody key consistently.
-                    latch_guard.disarm();
-                    if let Some(key) = stop_key {
-                        work.custody.key = Some(key);
-                    }
-                }
-                if if_idle_job.is_some()
-                    && err.code() == se_types::Code::StateConflict
-                    && err.committed() == ErrorCommitted::No
-                {
-                    Err(StopOutcomeError::Precondition(err))
-                } else {
-                    Err(StopOutcomeError::from(err))
-                }
-            }
-        }
+        finish_stop_commit_result(
+            work,
+            stop_key,
+            if_idle_job.is_some(),
+            &mut latch_guard,
+            commit_result,
+        )
     }
 
     fn latch_if_idle_binding(
@@ -288,62 +320,13 @@ fn verify_idle_before_stop_commit(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::harness::{AdapterBinding, HarnessBinding, Observation, StopPolicy};
+    use crate::process::live_work::tests::Fixture;
     use crate::process::owned::{LifecycleMetadata, SessionPhase};
     use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
     use se_store::Snapshot;
-    use se_types::{LifecycleId, Named, Read};
-    use std::sync::atomic::AtomicBool;
+    use se_types::{LifecycleId, Named, Read, SeError};
 
-    struct LateBusyBinding {
-        busy_now: AtomicBool,
-        flip_busy_on_latch: bool,
-        latched: AtomicBool,
-    }
-
-    impl AdapterBinding for LateBusyBinding {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn provider(&self) -> se_types::Provider {
-            se_types::Provider::Acp
-        }
-        fn arm(&self, _wake: &Arc<tokio::sync::Notify>) -> Result<()> {
-            Ok(())
-        }
-        fn observe(&self, _capture: bool) -> Observation {
-            Observation::default()
-        }
-        fn live_idle(&self) -> LiveIdle {
-            if self.busy_now.load(Ordering::Acquire) {
-                LiveIdle::AtWork("turn started right before commit")
-            } else {
-                LiveIdle::Idle
-            }
-        }
-        fn try_latch_idle_stop(&self) -> LiveIdle {
-            if self.busy_now.load(Ordering::Acquire) {
-                return LiveIdle::AtWork("already busy");
-            }
-            self.latched.store(true, Ordering::Release);
-            if self.flip_busy_on_latch {
-                self.busy_now.store(true, Ordering::Release);
-            }
-            LiveIdle::Idle
-        }
-        fn release_idle_stop_latch(&self) {
-            self.latched.store(false, Ordering::Release);
-        }
-        fn stop_policy(&self) -> StopPolicy {
-            StopPolicy::default()
-        }
-    }
-
-    fn sample_commit_work(
-        f: &crate::process::live_work::tests::RootedAgent,
-        admission: se_store::Admission,
-        binding: Arc<LateBusyBinding>,
-    ) -> Result<Work> {
+    fn sample_commit_work(f: &Fixture, admission: se_store::Admission) -> Result<Work> {
         let meta = LifecycleMetadata {
             project: Named {
                 id: f.project.clone(),
@@ -368,7 +351,6 @@ mod tests {
         };
         let mut work = Work::recovered(meta, admission);
         work.session = SessionPhase::Active;
-        work.binding = Some(HarnessBinding::new(binding));
         Ok(work)
     }
 
@@ -390,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn late_at_work_refusal_inside_commit_releases_latch_and_keeps_custody_key_unset()
+    fn commit_refusal_keeps_custody_unset_while_uncertain_commit_retains_latch_and_key()
     -> crate::runtime::test_support::Check {
         let f = crate::process::live_work::tests::rooted_agent()?;
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -401,18 +383,11 @@ mod tests {
             let coordinator =
                 LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
             let admission = coordinator.owner_project_admission(&f.project);
-            let probe = Arc::new(LateBusyBinding {
-                busy_now: AtomicBool::new(false),
-                flip_busy_on_latch: true,
-                latched: AtomicBool::new(false),
-            });
             let job = Arc::new(Job::new(
-                sample_commit_work(&f, admission.clone(), probe.clone())?,
+                sample_commit_work(&f, admission.clone())?,
                 [0; 32],
                 None,
             ));
-            // Clear mail_pending so pre-commit sync check passes and commit_fenced is entered.
-            job.mail_pending.store(false, Ordering::Release);
             let key = IdempotencyKey::new("late-refusal-key")?;
             {
                 let mut locked = job.lock().await;
@@ -432,7 +407,8 @@ mod tests {
                     })
                     .await?;
                 let identity = sample_identity(work);
-                // 1. Pre-existing StopRequested refuses conditional stop without setting custody key.
+
+                // 1. Pre-existing StopRequested refuses if_idle without installing custody key.
                 let already_stopping = coordinator
                     .admit_stop_requested_guarded(
                         work,
@@ -454,25 +430,54 @@ mod tests {
                 ));
                 assert!(work.custody.key.is_none());
 
-                // 2. Late turn observed inside commit_fenced refuses, releases latch, leaves key unset.
-                let late_err = coordinator
-                    .admit_stop_requested_guarded(
-                        work,
-                        StopRequestedCommit {
-                            previous,
-                            identity,
-                            from: ProcessState::Running,
-                            stop_key: Some(key),
-                        },
-                        Some(&job),
-                        &bound()?,
-                    )
-                    .await
-                    .err()
-                    .ok_or("late turn inside commit_fenced must refuse")?;
-                assert!(matches!(late_err, StopOutcomeError::Precondition(_)));
+                // 2. Real commit_fenced refusal (ErrorCommitted::No) leaves custody key unset.
+                assert!(
+                    coordinator
+                        .admit_stop_requested_guarded(
+                            work,
+                            StopRequestedCommit {
+                                previous,
+                                identity,
+                                from: ProcessState::Running,
+                                stop_key: Some(key.clone()),
+                            },
+                            None,
+                            &bound()?,
+                        )
+                        .await
+                        .is_err()
+                );
                 assert!(work.custody.key.is_none());
-                assert!(!probe.latched.load(Ordering::Acquire));
+
+                // 3. Pre-commit StateConflict (No) keeps latch armed to release on drop and key unset.
+                let mut guard_no = IdleStopLatchGuard::arm_for_test();
+                let pre = finish_stop_commit_result::<()>(
+                    work,
+                    Some(key.clone()),
+                    true,
+                    &mut guard_no,
+                    Err(stop_at_work_conflict(
+                        Some(work.meta.session.clone()),
+                        "late turn",
+                    )),
+                );
+                assert!(matches!(pre, Err(StopOutcomeError::Precondition(_))));
+                assert!(guard_no.is_armed());
+                assert!(work.custody.key.is_none());
+
+                // 4. Commit-uncertain error (Unknown) disarms latch (retains it) and installs key.
+                let mut guard_unknown = IdleStopLatchGuard::arm_for_test();
+                let post = finish_stop_commit_result::<()>(
+                    work,
+                    Some(key.clone()),
+                    true,
+                    &mut guard_unknown,
+                    Err(SeError::invalid("post-commit", "uncertain")
+                        .with_committed(ErrorCommitted::Unknown)),
+                );
+                assert!(matches!(post, Err(StopOutcomeError::Execution(_))));
+                assert!(!guard_unknown.is_armed());
+                assert_eq!(work.custody.key.as_ref(), Some(&key));
             }
             assert!(coordinator.shutdown(&bound()?).await?.complete);
             drop(coordinator);

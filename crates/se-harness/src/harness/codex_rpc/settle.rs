@@ -237,6 +237,7 @@ impl Binding {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::harness::binding::LiveIdle;
     use std::{
         collections::VecDeque,
         sync::atomic::{AtomicU32, Ordering},
