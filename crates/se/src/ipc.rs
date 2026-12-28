@@ -276,11 +276,15 @@ fn exchange_output_bounded(
                     .and_then(serde_json::Value::as_bool)
                     == Some(true)
     );
-    let host_supports_stop_if_idle = connection
-        .negotiated()
-        .capabilities
-        .as_deref()
-        .is_some_and(|caps| caps.iter().any(|c| c == se_host::CAPABILITY_AGENT_STOP_IF_IDLE));
+    let host_supports_stop_if_idle =
+        connection
+            .negotiated()
+            .capabilities
+            .as_deref()
+            .is_some_and(|caps| {
+                caps.iter()
+                    .any(|c| c == se_host::CAPABILITY_AGENT_STOP_IF_IDLE)
+            });
     if asks_stop_if_idle && !host_supports_stop_if_idle {
         return Err(SeError::invalid(
             "--if-idle",

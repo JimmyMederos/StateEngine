@@ -1,8 +1,8 @@
 //! Stop requests keep their exact admitted selection and continue after caller
 //! disconnect. One target's failure cannot suppress independent target results.
 use super::cold_stop::{already_stopped, empty_row, fill_embedded_retired};
-use super::stop::outcome::{StopOutcomeError, finalize_stop_row, lock_timeout_error};
 pub(super) use super::cold_stop::{fill_stopped, refusal_detail};
+use super::stop::outcome::{StopOutcomeError, finalize_stop_row, lock_timeout_error};
 use super::supervisor::Job;
 use super::*;
 use crate::client::lease::Deadline;
@@ -429,9 +429,15 @@ impl LaunchCoordinator {
             return Ok(self.fill_exited(row, work, true, ctx.deadline).await?);
         }
         if ctx.if_idle {
-            self.check_if_idle_work(&job, work, ctx.expected_session_id.as_ref(), &ctx.admission, ctx.deadline)
-                .await
-                .map_err(StopOutcomeError::Precondition)?;
+            self.check_if_idle_work(
+                &job,
+                work,
+                ctx.expected_session_id.as_ref(),
+                &ctx.admission,
+                ctx.deadline,
+            )
+            .await
+            .map_err(StopOutcomeError::Precondition)?;
         }
         self.stop_and_finish(
             work,
@@ -669,4 +675,3 @@ struct StopTargetCtx<'a> {
     fence: &'a crate::runtime::store::StopFence,
     deadline: &'a Deadline,
 }
-
