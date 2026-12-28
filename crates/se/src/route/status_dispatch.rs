@@ -231,6 +231,14 @@ fn finish_status_observation(
         .flatten())
 }
 
+fn local_read<T>(ask_daemon: bool, result: Result<T>) -> Result<T> {
+    if ask_daemon {
+        result
+    } else {
+        super::setup::uncommitted(result)
+    }
+}
+
 pub(super) fn dispatch(
     req: RouteContext<'_>,
     op: &AnyOp,
@@ -247,7 +255,8 @@ pub(super) fn dispatch(
         observation_deadline,
     } = req;
     let AnyOp::ProjectStatus(request) = op else {
-        return Err(SeError::invalid("status operation", "project.status"));
+        return Err(SeError::invalid("status operation", "project.status")
+            .with_committed(se_types::ErrorCommitted::No));
     };
     // Ask the daemon concurrently with this process's own build. The local
     // build stays authoritative, so status is still honest when the daemon
@@ -300,8 +309,14 @@ pub(super) fn dispatch(
             observation_deadline,
         )
     });
-    let prepared = execute::finish_read(result, snapshot.close().map_err(|e| store_error(&e)))?;
-    let mut output = super::session_observation::finish(prepared, &cx.home)?;
+    let prepared = local_read(
+        ask_daemon,
+        execute::finish_read(result, snapshot.close().map_err(|e| store_error(&e))),
+    )?;
+    let mut output = local_read(
+        ask_daemon,
+        super::session_observation::finish(prepared, &cx.home),
+    )?;
     // None means nothing was asked, so there is nothing to merge and no
     // invented error: a read that never needs the host behaves exactly as it
     // did before this overlap existed.

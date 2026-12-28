@@ -32,6 +32,7 @@ impl HostedRouter {
         let active = grant.external_active.clone();
         let result = async {
             if let Err(error) = self.check_open() {
+                let error = crate::guard_prior_write(claim.is_some(), error);
                 pending.refuse(envelope(&error)?).await?;
                 return Err(error);
             }

@@ -306,7 +306,8 @@ fn add_harness_blocking(
         ));
     }
     publish_bytes(state_dir, &path, pin, prior.as_deref(), bytes.as_bytes())?;
-    reload_live(live, custody, updated, None)?;
+    reload_live(live, custody, updated, None)
+        .map_err(|error| crate::guard_prior_write(true, error))?;
     Ok(HarnessAddOutput {
         name: input.name,
         command: input.command,
@@ -384,7 +385,8 @@ fn ensure_harness_blocking(
         custody,
         parsed.clone(),
         Some((path, bytes.as_bytes())),
-    )?;
+    )
+    .map_err(|error| crate::guard_prior_write(true, error))?;
     Ok(EnsuredHarness {
         config: parsed,
         published: true,

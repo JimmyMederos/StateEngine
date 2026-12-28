@@ -28,37 +28,21 @@ fn forward_once<R: se_store::ReadStore>(
     let automatic = operation.meta().runtime == RuntimeNeed::HostAutoStart;
     // Automatic startup may retain a stale endpoint or launch a host daemon, so
     // only the non-automatic read-only preparation path may stamp committed: no.
-    let target = if automatic {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        {
-            super::autostart::endpoint(cx, files, &bound, diagnostic)?
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        {
-            let _ = diagnostic;
-            return Err(SeError::new(se_types::Detail::RuntimeNotRunning(
-                se_types::details::RuntimeNotRunning {
-                    op: operation.meta().name.into(),
-                    reason: "native automatic host startup is unavailable on this platform".into(),
-                },
-            )));
-        }
-    } else {
-        super::setup::uncommitted(running_endpoint(files, operation.meta().name))?
-    };
-    fn pre_send<T>(automatic: bool, result: Result<T>) -> Result<T> {
-        if automatic {
-            result
-        } else {
-            super::setup::uncommitted(result)
-        }
-    }
+    let (target, started_host) = resolve_target(
+        cx,
+        files,
+        &bound,
+        automatic,
+        operation.meta().name,
+        diagnostic,
+    )?;
     // Bootstrap has its own se-up budget before any operation is submitted.
     // The ensuing call still gets its bounded IPC budget; a slow
     // but successful bootstrap must not leave just milliseconds for custody.
     // Forgetting rewrites the store and replaces its backups, which grows with its size.
     let bound = pre_send(
         automatic,
+        started_host,
         match operation.call_budget() {
             CallBudget::Erasure => se_host::lifecycle_bound::erasure_deadline(&cx.home),
             CallBudget::Launch => Deadline::new(lease::CLIENT_LAUNCH_TIMEOUT, options.cancelled),
@@ -73,6 +57,7 @@ fn forward_once<R: se_store::ReadStore>(
     )?;
     pre_send(
         automatic,
+        started_host,
         se_proc::native_ipc::restore_image_hint(
             &files.0,
             target.image_sha256,
@@ -82,19 +67,28 @@ fn forward_once<R: se_store::ReadStore>(
         .map_err(cache_error),
     )?;
     let remove_all = matches!(&operation, AnyOp::ProjectRemove(input) if input.all);
-    let credential = pre_send(automatic, execute::credential(cx, files))?;
+    let credential = pre_send(automatic, started_host, execute::credential(cx, files))?;
     let observation = caller
         .owner
         .as_ref()
         .map(|owner| owner.native_observation());
-    let options = pre_send(automatic, bound_options(target.generation, &bound))?;
-    let output = match operation {
+    let options = pre_send(
+        automatic,
+        started_host,
+        bound_options(target.generation, &bound),
+    )?;
+    let forward_result = match operation {
         AnyOp::ClientWatch(i) if i.follow => {
             cx.watch
                 .forward(&target, credential, i, selections, observation, &options)
         }
         op => crate::ipc::forward(&target, credential, op, selections, observation, &options),
-    }?;
+    };
+    let output = if started_host {
+        forward_result.map_err(super::setup::after_prior_write)?
+    } else {
+        forward_result?
+    };
     if remove_all {
         // Stopping the host waits for its clean-close backup, which grows with the store.
         let shutdown = se_host::lifecycle_bound::shutdown_timeout(&cx.home);
@@ -112,6 +106,47 @@ fn forward_once<R: se_store::ReadStore>(
     }
 }
 
+fn pre_send<T>(automatic: bool, started_host: bool, result: Result<T>) -> Result<T> {
+    if started_host {
+        result.map_err(super::setup::after_prior_write)
+    } else if automatic {
+        result
+    } else {
+        super::setup::uncommitted(result)
+    }
+}
+fn resolve_target(
+    cx: &Bootstrap,
+    files: &Files,
+    bound: &Deadline,
+    automatic: bool,
+    op_name: &str,
+    diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<(se_host::EndpointRecord, bool)> {
+    if automatic {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let host = super::autostart::endpoint_status(cx, files, bound, diagnostic)?;
+            Ok((host.endpoint, host.started))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = (cx, files, bound, diagnostic);
+            Err(SeError::new(se_types::Detail::RuntimeNotRunning(
+                se_types::details::RuntimeNotRunning {
+                    op: op_name.into(),
+                    reason: "native automatic host startup is unavailable on this platform".into(),
+                },
+            )))
+        }
+    } else {
+        let _ = (cx, bound, diagnostic);
+        Ok((
+            super::setup::uncommitted(running_endpoint(files, op_name))?,
+            false,
+        ))
+    }
+}
 fn bound_options(generation: se_types::Generation, bound: &Deadline) -> Result<ClientOptions> {
     Ok(ClientOptions {
         expected_generation: Some(generation),

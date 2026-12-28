@@ -500,8 +500,8 @@ fn post_config_publish_direct_failure_does_not_claim_committed_no() -> Check {
     }
     #[cfg(windows)]
     {
-        let stub = bin_dir.join("goose.cmd");
-        fs::write(&stub, "@echo off\r\nexit /b 0\r\n")?;
+        let stub = bin_dir.join("goose.exe");
+        fs::copy(env!("CARGO_BIN_EXE_se"), &stub)?;
     }
     let path_var = match std::env::var_os("PATH") {
         Some(existing) => std::env::join_paths(
@@ -605,6 +605,23 @@ fn serve_one_live_config_call(
 /// replies stay `committed: "unknown"` and authoritative host errors preserve
 /// their exact `committed` value.
 #[cfg(unix)]
+fn fresh_short_socket_root(
+    label: &str,
+) -> Result<(PathBuf, cleanup_directory::PrivateDirectory), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/private/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = PathBuf::from("/tmp");
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() & 0xffff_ffff;
+    let root = base.join(format!("se-{label}-{}-{nanos:x}", std::process::id()));
+    fs::create_dir(&root)?;
+    let owner = cleanup_directory::PrivateDirectory::for_case(root.clone());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    Ok((root, owner))
+}
+
+#[cfg(unix)]
 #[test]
 fn live_config_read_preserves_unknown_on_post_send_drop_and_host_error() -> Check {
     use se_types::{
@@ -613,7 +630,7 @@ fn live_config_read_preserves_unknown_on_post_send_drop_and_host_error() -> Chec
     };
     use std::{num::NonZeroU32, os::unix::fs::PermissionsExt};
 
-    let (root, owner) = fresh_case_root("live-cfg")?;
+    let (root, owner) = fresh_short_socket_root("lc")?;
     let home = root.join("home");
     let repo = root.join("repo");
     init_test_home(&home, &repo, true)?;

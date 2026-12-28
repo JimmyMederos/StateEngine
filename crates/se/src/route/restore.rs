@@ -161,26 +161,29 @@ fn prepare_restore(
     options: &StoreOptions,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<RestorePrep> {
-    let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
-    let live = observe_live(&cx.home, &files, diagnostic)?;
-    let observed = match &live {
-        Some(live) => owner::from_inventory(&live.inventory)?,
-        // Without a readable store, the provider custody kept beside it is
-        // still read; the terminal, session and provider checks below apply.
-        None => owner::without_store(&cx.home)?,
-    };
-    // Only a confirmed restore needs the terminal; its preview changes nothing.
-    observed.authorize(
-        "store.restore",
-        observed.os_owner(),
-        cx.session.is_some(),
-        input.yes,
-    )?;
-    let request = request(input)?;
-    let live_owners = live
-        .as_ref()
-        .map(|live| sorted(live.inventory.owners.clone()))
-        .filter(|owners| !owners.is_empty());
+    let (files, live, live_owners, request) = setup::uncommitted((|| {
+        let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
+        let live = observe_live(&cx.home, &files, diagnostic)?;
+        let observed = match &live {
+            Some(live) => owner::from_inventory(&live.inventory)?,
+            // Without a readable store, the provider custody kept beside it is
+            // still read; the terminal, session and provider checks below apply.
+            None => owner::without_store(&cx.home)?,
+        };
+        // Only a confirmed restore needs the terminal; its preview changes nothing.
+        observed.authorize(
+            "store.restore",
+            observed.os_owner(),
+            cx.session.is_some(),
+            input.yes,
+        )?;
+        let request = request(input)?;
+        let live_owners = live
+            .as_ref()
+            .map(|live| sorted(live.inventory.owners.clone()))
+            .filter(|owners| !owners.is_empty());
+        Ok((files, live, live_owners, request))
+    })())?;
     if let Some(replayed) = replayed(input, options, &request, live_owners.as_deref())? {
         return Ok(RestorePrep::Replayed(Box::new(replayed)));
     }
@@ -189,7 +192,7 @@ fn prepare_restore(
         live,
         live_owners,
         request,
-        backup: newest(options)?,
+        backup: setup::uncommitted(newest(options))?,
     })))
 }
 fn run(
@@ -201,7 +204,7 @@ fn run(
         state_directory: cx.home.clone(),
         busy_timeout: Duration::from_secs(5),
     };
-    let prepared = setup::uncommitted(prepare_restore(cx, input, &options, diagnostic))?;
+    let prepared = prepare_restore(cx, input, &options, diagnostic)?;
     let RestoreReady {
         files,
         live,
@@ -293,8 +296,14 @@ fn replayed(
     if let Some(owner) = live_owners.and_then(|owners| owners.first()) {
         let admission = admission(owner);
         if let Read::Present { value } =
-            SqliteFactory::recovery_receipt(options, request, &admission)
-                .map_err(|e| store_error(&e))?
+            SqliteFactory::recovery_receipt(options, request, &admission).map_err(|e| {
+                let mapped = store_error(&e);
+                if e.code == se_store::StoreErrorCode::RecoveryIncomplete {
+                    mapped.with_committed(se_types::ErrorCommitted::Yes)
+                } else {
+                    mapped
+                }
+            })?
         {
             return Ok(Some(RestoreResult {
                 receipt: Some(value.original_receipt),

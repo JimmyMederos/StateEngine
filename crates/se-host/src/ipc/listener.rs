@@ -232,7 +232,8 @@ impl AcceptedIpcStream {
         let incoming_slot = self.incoming_slot;
         let stream = self.stream;
         let Some(preauth_slot) = self.preauth_slot else {
-            let error = capacity_error("IPC pre-authentication capacity is occupied");
+            let error = capacity_error("IPC pre-authentication capacity is occupied")
+                .with_committed(se_types::ErrorCommitted::No);
             refusal::hello_error(&stream, &error, &deadline).await;
             return Err(error);
         };
@@ -339,6 +340,7 @@ async fn receive_hello(
     {
         Ok(input) => input,
         Err(error) => {
+            let error = error.with_committed(se_types::ErrorCommitted::No);
             // An incomplete transport has no reliable reply channel.
             if error.code() != se_types::Code::IpcUnavailable {
                 refusal::hello_error(stream, &error, &deadline).await;
@@ -502,6 +504,11 @@ impl PendingIpcHandshake {
         let (connection_slot, ready, frame) = match negotiated {
             Ok(ready) => ready,
             Err(error) => {
+                let error = if guest.is_some() {
+                    crate::guard_prior_write(true, error)
+                } else {
+                    error.with_committed(se_types::ErrorCommitted::No)
+                };
                 refusal::hello_error(&self.stream, &error, &self.deadline).await;
                 return Err(error);
             }

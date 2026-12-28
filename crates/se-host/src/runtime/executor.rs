@@ -254,13 +254,7 @@ async fn complete(
         .map_err(|error| guard_prior_write(prior_write, error))
 }
 
-fn guard_prior_write(prior_write: bool, error: SeError) -> SeError {
-    if prior_write && error.committed() == se_types::ErrorCommitted::No {
-        error.with_committed(se_types::ErrorCommitted::Unknown)
-    } else {
-        error
-    }
-}
+use crate::guard_prior_write;
 
 pub(super) async fn finish(
     context: ExecutionContext,

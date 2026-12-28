@@ -45,7 +45,8 @@ async fn ensure_preset_for_owner(
             custody,
             observed.clone(),
             published.as_deref().map(|b| (path, b)),
-        )?;
+        )
+        .map_err(|error| crate::guard_prior_write(changed, error))?;
         Ok((observed, changed))
     })
     .await
@@ -134,14 +135,14 @@ pub(crate) async fn prepare_init_configuration(
     mut configuration: ConfigFile,
     deadline: &Deadline,
     changed: &mut Vec<String>,
-) -> Result<ConfigFile> {
+) -> Result<(ConfigFile, bool)> {
     preview_preset_and_harness(&configuration, input)?;
     if input.no_config_write.is_skip() {
         if let Some(name) = input.harness.as_deref() {
             se_core::harness_selection::check_no_config_write_harness(&configuration, name)?;
             se_core::harness_selection::resolve(&configuration, input.provider, Some(name))?;
         }
-        return Ok(configuration);
+        return Ok((configuration, false));
     }
     let mut persisted_harness = false;
     if let Some(name) = input.harness.as_deref() {
@@ -158,17 +159,21 @@ pub(crate) async fn prepare_init_configuration(
             configuration = ensured.config;
         }
         if !is_selectable_builtin(name) && !configuration.harnesses.contains_key(name) {
-            return Err(se_types::SeError::new(se_types::Detail::StateConflict(
-                se_types::details::StateConflict {
-                    subject: "running host configuration".into(),
-                    reason: format!(
-                        "harness `{name}` is not loaded in the running host's startup configuration"
-                    ),
-                    next_step: "Check and restart the running host (`se down` then `se up` with the same --home) after publishing the harness descriptor, then retry `se init`".into(),
-                },
-            )));
+            return Err(crate::guard_prior_write(
+                persisted_harness,
+                se_types::SeError::new(se_types::Detail::StateConflict(
+                    se_types::details::StateConflict {
+                        subject: "running host configuration".into(),
+                        reason: format!(
+                            "harness `{name}` is not loaded in the running host's startup configuration"
+                        ),
+                        next_step: "Check and restart the running host (`se down` then `se up` with the same --home) after publishing the harness descriptor, then retry `se init`".into(),
+                    },
+                )),
+            ));
         }
-        se_core::harness_selection::resolve(&configuration, input.provider, Some(name))?;
+        se_core::harness_selection::resolve(&configuration, input.provider, Some(name))
+            .map_err(|error| crate::guard_prior_write(persisted_harness, error))?;
     }
     let (updated, persisted) = ensure_preset_for_owner(
         context,
@@ -177,9 +182,11 @@ pub(crate) async fn prepare_init_configuration(
         &configuration,
         deadline,
     )
-    .await?;
-    if persisted || persisted_harness {
+    .await
+    .map_err(|error| crate::guard_prior_write(persisted_harness, error))?;
+    let published = persisted || persisted_harness;
+    if published {
         changed.push("persisted the setup configuration".into());
     }
-    Ok(updated)
+    Ok((updated, published))
 }

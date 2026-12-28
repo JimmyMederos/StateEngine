@@ -17,13 +17,8 @@ async fn write_hello_error(
     error: &SeError,
     deadline: &Deadline,
 ) -> Result<()> {
-    let envelope = se_types::ErrorEnvelope::new(
-        error
-            .body
-            .clone()
-            .with_committed(se_types::ErrorCommitted::No),
-        &se_types::RenderCx::default(),
-    )?;
+    let envelope =
+        se_types::ErrorEnvelope::new(error.body.clone(), &se_types::RenderCx::default())?;
     send_refusal(stream, &auth::encode_hello_refusal(&envelope)?, deadline).await
 }
 

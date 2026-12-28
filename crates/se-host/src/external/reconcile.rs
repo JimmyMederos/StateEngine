@@ -141,12 +141,14 @@ pub(crate) async fn reconcile_expired_on_execution(
         if agent_filter.is_some_and(|a| a != &lease.agent_id) {
             continue;
         }
-        had_work = true;
+        let prior = had_work;
         let _guard = execution
             .external
-            .agent_lock(&lease.project_id, &lease.agent_id)?
+            .agent_lock(&lease.project_id, &lease.agent_id)
+            .map_err(|error| crate::guard_prior_write(prior, error))?
             .lock_owned()
             .await;
+        had_work = true;
         reconcile_pending_revocations_on_execution(
             execution,
             owner,
@@ -154,7 +156,8 @@ pub(crate) async fn reconcile_expired_on_execution(
             &lease.agent_id,
             deadline,
         )
-        .await?;
+        .await
+        .map_err(|error| crate::guard_prior_write(had_work, error))?;
         let outcome = fenced_disconnect_locked_on_execution(
             execution,
             owner,
@@ -167,9 +170,10 @@ pub(crate) async fn reconcile_expired_on_execution(
             lease.cleanup_reason.unwrap_or(EXPIRED_LEASE_REASON),
             deadline,
         )
-        .await?;
+        .await
+        .map_err(|error| crate::guard_prior_write(had_work, error))?;
         if let Some(warn) = outcome.observer_warning {
-            return Err(warn);
+            return Err(crate::guard_prior_write(had_work, warn));
         }
         if outcome.revoked {
             reconciled += 1;

@@ -4,8 +4,9 @@ use crate::client::ClientOptions;
 use se_types::{Result, SeError};
 use std::time::{Duration, Instant};
 
+mod control;
 mod follow;
-pub use follow::StopRequest;
+pub use control::StopRequest;
 
 const COLD_HELLO_ATTEMPTS: usize = 3;
 const COLD_HELLO_PAUSE: Duration = Duration::from_millis(50);

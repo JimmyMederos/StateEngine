@@ -62,38 +62,22 @@ pub(crate) fn execute_bounded(
         bound.remaining()?;
         Ok((files, owner, bootstrap, input))
     })())?;
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let mut diagnostic = |_: &str| Ok(());
-    let guard_bootstrapped = |error: SeError| {
-        if bootstrapped {
-            setup::after_prior_write(error)
-        } else {
-            error
-        }
-    };
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let endpoint =
-        autostart::endpoint(cx, &files, bound, &mut diagnostic).map_err(guard_bootstrapped)?;
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let endpoint = scope::require_present(
-        execute::endpoint(&files).map_err(guard_bootstrapped)?,
-        "remote control host",
-        "Start the existing native host before remote setup on this platform.",
-    )
-    .map_err(guard_bootstrapped)?;
-    restore_image_caches(cx, &endpoint, bound).map_err(guard_bootstrapped)?;
+    let (endpoint, started_host) =
+        resolve_owner_endpoint(cx, &files, bound).map_err(|e| guard_prior(bootstrapped, e))?;
+    let prior_write = bootstrapped || started_host;
+    restore_image_caches(cx, &endpoint, bound).map_err(|e| guard_prior(prior_write, e))?;
     let output = crate::ipc::forward_owner(
         &endpoint,
-        execute::credential(cx, &files).map_err(guard_bootstrapped)?,
+        execute::credential(cx, &files).map_err(|e| guard_prior(prior_write, e))?,
         input,
         owner.native_observation(),
         &ClientOptions {
             expected_generation: Some(endpoint.generation),
-            timeout: bound.remaining().map_err(guard_bootstrapped)?,
+            timeout: bound.remaining().map_err(|e| guard_prior(prior_write, e))?,
             cancelled: bound.cancelled(),
         },
     )
-    .map_err(guard_bootstrapped)?;
+    .map_err(|e| guard_prior(prior_write, e))?;
     if bootstrap
         && let Err(error) = se_proc::native_ipc::publish_remote_image_cache(
             &cx.home,
@@ -106,6 +90,35 @@ pub(crate) fn execute_bounded(
         );
     }
     Ok(output)
+}
+fn guard_prior(prior: bool, error: SeError) -> SeError {
+    if prior {
+        setup::after_prior_write(error)
+    } else {
+        error
+    }
+}
+fn resolve_owner_endpoint(
+    cx: &Bootstrap,
+    files: &files::Files,
+    bound: &Deadline,
+) -> Result<(se_host::EndpointRecord, bool)> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let mut diagnostic = |_: &str| Ok(());
+        let host = autostart::endpoint_status(cx, files, bound, &mut diagnostic)?;
+        Ok((host.endpoint, host.started))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (cx, bound);
+        let endpoint = scope::require_present(
+            execute::endpoint(files)?,
+            "remote control host",
+            "Start the existing native host before remote setup on this platform.",
+        )?;
+        Ok((endpoint, false))
+    }
 }
 fn bootstrap_default_workspace(cx: &Bootstrap) -> Result<()> {
     let workspace = cx.home.join("workspaces/default");

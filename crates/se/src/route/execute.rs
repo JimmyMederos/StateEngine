@@ -335,7 +335,7 @@ fn dispatch_opened(
         if !sidecars_clean {
             return Ok(ControlFlow::Continue(op));
         }
-        let mut output = setup::uncommitted(result)?;
+        let mut output = result?;
         if held {
             super::status::complete_deferred_git(cx, &files, &mut output, None);
         }

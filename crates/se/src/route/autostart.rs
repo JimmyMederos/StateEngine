@@ -17,6 +17,15 @@ pub(crate) fn endpoint(
     bound: &Deadline,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<se_host::EndpointRecord> {
+    endpoint_status(cx, files, bound, diagnostic).map(|host| host.endpoint)
+}
+
+pub(crate) fn endpoint_status(
+    cx: &Bootstrap,
+    files: &Files,
+    bound: &Deadline,
+    diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<RunningHost> {
     endpoint_with_origin(
         cx,
         files,
@@ -25,7 +34,6 @@ pub(crate) fn endpoint(
         StartupOrigin::Automatic,
         &mut None,
     )
-    .map(|host| host.endpoint)
 }
 
 /// The host owns runtime.lock for its whole lifetime. This separate lock
@@ -78,7 +86,7 @@ fn transition(files: &Files, action: Transition) -> Result<std::fs::File> {
 }
 
 /// A live host, and whether this request is the one that started it.
-pub(super) struct RunningHost {
+pub(crate) struct RunningHost {
     pub endpoint: se_host::EndpointRecord,
     pub started: bool,
 }

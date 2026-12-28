@@ -90,6 +90,7 @@ async fn run_kernel_op(
 struct InitProgress {
     changed: Vec<String>,
     events: Vec<EventId>,
+    config_published: bool,
 }
 
 impl InitProgress {
@@ -103,7 +104,7 @@ impl InitProgress {
             }
         }
         if committed.is_empty() {
-            return error;
+            return crate::guard_prior_write(self.config_published, error);
         }
         let uncertain = matches!(
             error.body.detail(),
@@ -430,7 +431,7 @@ async fn prepare_configuration(
 ) -> Result<ConfigFile> {
     verify_existing_agent_before_config(context, admission, target, deadline).await?;
     let base = kernel.configuration().cloned().unwrap_or_default();
-    crate::harness_setup::preset::prepare_init_configuration(
+    let (configuration, published) = crate::harness_setup::preset::prepare_init_configuration(
         context,
         admission,
         target.input,
@@ -438,7 +439,9 @@ async fn prepare_configuration(
         deadline,
         &mut progress.changed,
     )
-    .await
+    .await?;
+    progress.config_published |= published;
+    Ok(configuration)
 }
 
 fn active_session_profile(
