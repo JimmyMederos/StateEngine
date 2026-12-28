@@ -96,11 +96,13 @@ class Judge:
         source.write_text(
             'fn main(){let a:Vec<String>=std::env::args().collect();'
             'if a.iter().any(|v|v=="--version"){println!("codex-cli 0.152.0");return;}'
+            'if EXIT_ON_START {std::process::exit(17);}'
             'let root=std::path::Path::new(HELPER).parent().unwrap();'
             'let log=std::fs::File::create(root.join("provider-stderr.txt")).unwrap();'
             'let s=std::process::Command::new(PYTHON).arg(HELPER).args(&a[1..])'
             '.stderr(log).status().unwrap();'
             'std::process::exit(s.code().unwrap_or(1));}'
+            .replace("EXIT_ON_START", json.dumps(args.exit_before_socket))
             .replace("PYTHON", json.dumps(os.sys.executable))
             .replace("HELPER", json.dumps(str(helper)))
         )
@@ -156,6 +158,42 @@ class Judge:
             1,
         )
         config.write_text(text)
+
+        if self.args.exit_before_socket or self.args.exit_after_observation:
+            # The immediate case exits in the native wrapper. In the other
+            # case the helper keeps that same process alive until the host
+            # has published its actual executable, without opening a socket.
+            records = self.home / "codex-servers"
+            if self.args.exit_after_observation:
+                (self.root / "provider.py").write_text("""
+import json, os, time
+from pathlib import Path
+root = Path(__file__).parent
+until = time.monotonic() + 10
+while time.monotonic() < until:
+    for path in (root / "state" / "codex-servers").glob("*.json"):
+        checkpoint = json.loads(path.read_text())["checkpoint"]["checkpoint"]
+        if checkpoint["kind"] == "process" and checkpoint["value"]["root"]["pid"] == os.getppid():
+            (root / "observed").touch()
+            raise SystemExit(17)
+    time.sleep(0.01)
+raise RuntimeError("server process checkpoint not published")
+""")
+            self.ok("up")
+            started = time.monotonic()
+            reply = self.call("--project", project, "launch", alpha, "--detach")
+            elapsed = time.monotonic() - started
+            assert reply.returncode != 0, reply.stdout
+            error = json.loads(reply.stdout)
+            assert error["code"] == "provider-incompatible", error
+            assert "exited before opening its control socket" in error["message"], error
+            assert elapsed < 12, ("slow exit detection", elapsed, error)
+            if self.args.exit_after_observation:
+                assert (self.root / "observed").exists(), "exit preceded process publication"
+            stopped, _ = self.ok("down")
+            assert stopped["complete"] and stopped["witness"]["state"] == "witnessed", stopped
+            assert not list(records.glob("*.json")), "shared server record survived shutdown"
+            return
 
         beta_data, _ = self.ok(
             "--project", project, "--key", str(uuid.uuid4()),
@@ -225,6 +263,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--se", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--exit-before-socket", action="store_true")
+    timing.add_argument("--exit-after-observation", action="store_true")
     judge = Judge(parser.parse_args())
     try:
         judge.run()

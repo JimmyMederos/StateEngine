@@ -265,7 +265,7 @@ pub(crate) async fn retire_prior_seats(
         after = last;
         for (project, agent) in page.targets {
             if let Err(failure) = reconcile_external_for_launch_on_store(
-                store, external, owner, &project, &agent, deadline,
+                store, external, owner, &project, &agent, deadline, None,
             )
             .await
             {
@@ -287,11 +287,18 @@ pub(crate) async fn reconcile_external_for_launch_on_store(
     project_id: &ProjectId,
     agent_id: &AgentId,
     deadline: &Deadline,
+    preflight: Option<&se_grapt_service::Wake>,
 ) -> Result<bool> {
-    let _guard = external
-        .agent_lock(project_id, agent_id)?
-        .lock_owned()
-        .await;
+    // A launch can abandon the queue. Once admitted it must finish any
+    // revocation it starts, even when the host is draining.
+    let lock = external.agent_lock(project_id, agent_id)?.lock_owned();
+    let _guard = match preflight {
+        Some(wake) => {
+            wake.readiness(crate::runtime::pool::within(deadline, lock))
+                .await?
+        }
+        None => lock.await,
+    };
     reconcile_pending_revocations_on_store(store, external, owner, project_id, agent_id, deadline)
         .await?;
     let now_us = now_unix_micros()?;

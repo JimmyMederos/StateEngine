@@ -147,10 +147,11 @@ fn git_status_porcelain(repo: &Path) -> Result<String, Box<dyn std::error::Error
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn write_acp_opencode_stub(dir: &Path, name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let script = dir.join(name);
+fn write_acp_opencode_stub(dir: &Path, startup: &str) -> Check {
+    let script = dir.join("opencode");
     let body = r#"#!/usr/bin/env python3
-import json, sys
+import json, sys, time
+# startup
 
 for raw in sys.stdin:
     raw = raw.strip()
@@ -191,9 +192,9 @@ for raw in sys.stdin:
     elif mid is not None:
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
 "#;
-    fs::write(&script, body)?;
+    fs::write(&script, body.replace("# startup", startup))?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
-    Ok(script)
+    Ok(())
 }
 
 fn write_parent_delegator_stub(
@@ -326,6 +327,61 @@ fn wait_for_temp_agent_retired(
     }
 }
 
+fn delegate_with_startup(startup: &str, succeeds: bool) -> Check {
+    let root = TempRoot::new("delegate-startup")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    let bin = root.path().join("bin");
+    fs::create_dir_all(&bin)?;
+    init_git_repo(&repo)?;
+    write_acp_opencode_stub(&bin, startup)?;
+    run_se_json_with_path(&home, &repo, Some(&bin), &["init", "--name", "demo"])?;
+    run_se_json_with_path(&home, &repo, Some(&bin), &["up"])?;
+    let started = Instant::now();
+    let (ok, stdout, stderr) = run_se_with_path(
+        &home,
+        &repo,
+        Some(&bin),
+        &[
+            "delegate",
+            "--harness",
+            "opencode",
+            "--task",
+            "test readiness",
+            "--json",
+        ],
+    )?;
+    let elapsed = started.elapsed();
+    assert_eq!(ok, succeeds, "{elapsed:?}: {stdout} {stderr}");
+    if succeeds {
+        let reply: Value = serde_json::from_str(&stdout)?;
+        assert!(reply["session_id"].is_string(), "{reply}");
+        assert!(elapsed >= Duration::from_secs(31));
+    } else {
+        assert!(
+            elapsed < Duration::from_secs(12),
+            "{elapsed:?}: {stdout} {stderr}"
+        );
+        let failure: Value = serde_json::from_str(if stdout.trim().is_empty() {
+            &stderr
+        } else {
+            &stdout
+        })?;
+        assert_eq!(failure["committed"], "yes", "{failure}");
+    }
+    Ok(())
+}
+
+#[test]
+fn delegate_startup_outlasts_an_ordinary_ipc_call() -> Check {
+    delegate_with_startup("time.sleep(31)", true)
+}
+
+#[test]
+fn delegate_startup_observes_immediate_provider_exit() -> Check {
+    delegate_with_startup("sys.exit(17)", false)
+}
+
 #[test]
 fn owner_delegate_uninitialized_opencode_succeeds_and_writes_zero_repo_files() -> Check {
     let root = TempRoot::new("owner-delegate-opencode")?;
@@ -334,7 +390,7 @@ fn owner_delegate_uninitialized_opencode_succeeds_and_writes_zero_repo_files() -
     let bin = root.path().join("bin");
     fs::create_dir_all(&bin)?;
     init_git_repo(&repo)?;
-    write_acp_opencode_stub(&bin, "opencode")?;
+    write_acp_opencode_stub(&bin, "")?;
 
     let before_entries = repo_worktree_entries(&repo)?;
     assert_eq!(git_status_porcelain(&repo)?, "");
@@ -414,7 +470,7 @@ fn setup_parent_delegator(
     let bin = root.path().join("bin");
     fs::create_dir_all(&bin)?;
     init_git_repo(&repo)?;
-    write_acp_opencode_stub(&bin, "opencode")?;
+    write_acp_opencode_stub(&bin, "")?;
 
     let result_file = root.path().join("agent-delegate-result.json");
     let se_bin = PathBuf::from(env!("CARGO_BIN_EXE_se"));

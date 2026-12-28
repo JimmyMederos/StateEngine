@@ -154,12 +154,15 @@ impl LaunchCoordinator {
                 .attach(input, &mut work.binding, cx)
         };
         let owned::SessionPhase::AwaitingSetup(activation_deadline) = work.session else {
-            return wake.readiness(attach).await;
+            // Shutdown can precede the process checkpoint that enables a
+            // per-job stop. The host signal remains latched across that gap.
+            return self.preflight.readiness(wake.readiness(attach)).await;
         };
         wake.awaiting_window
             .store(true, std::sync::atomic::Ordering::Release);
         let result = self
-            .wait_window(owner, wake.clone(), activation_deadline, relaunch, attach)
+            .preflight
+            .readiness(self.wait_window(owner, wake.clone(), activation_deadline, relaunch, attach))
             .await;
         wake.awaiting_window
             .store(false, std::sync::atomic::Ordering::Release);
@@ -322,6 +325,7 @@ impl LaunchCoordinator {
     ) -> Result<Option<se_proc::NativeSourcePin>> {
         let mut pin = None;
         while pin.is_none() {
+            self.preflight.require_startup()?;
             let remaining = readiness
                 .remaining()
                 .map_err(transcript_readiness_expired)?;
@@ -388,7 +392,10 @@ impl LaunchCoordinator {
             _ => None,
         };
         let previous = self.head(work, deadline).await?;
-        let credentials = self.first_use(work, plan, owner, deadline).await?;
+        let credentials = self
+            .preflight
+            .readiness(self.first_use(work, plan, owner, deadline))
+            .await?;
         let committed_plan = plan.clone();
         work.wake.require_startup()?;
         let capture = transcript_capture(work, plan, &witness.conversation)?;

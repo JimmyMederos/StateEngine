@@ -288,6 +288,14 @@ fn executable_failure(
         cause,
     ))
 }
+pub(in crate::platform) fn executable_teardown(error: &ProcError) -> bool {
+    error.code == ProcErrorCode::IdentityUnreadable
+        && error.native.as_ref().is_some_and(|failure| {
+            failure.api == "read proc executable"
+                && matches!(failure.code, Some(code) if code == i64::from(libc::ENOENT) || code == i64::from(libc::ESRCH))
+        })
+}
+
 pub fn read_process_until(
     machine: MachineId,
     pid: ProcessId,
@@ -296,12 +304,7 @@ pub fn read_process_until(
     loop {
         let mut original = match read_process(machine.clone(), pid) {
             Ok(observed) => return Ok(observed),
-            Err(error)
-                if error.code == ProcErrorCode::IdentityUnreadable
-                    && error.native.as_ref().is_some_and(|failure| {
-                        failure.api == "read proc executable"
-                            && matches!(failure.code, Some(code) if code == i64::from(libc::ENOENT) || code == i64::from(libc::ESRCH))
-                    }) => error,
+            Err(error) if executable_teardown(&error) => error,
             Err(error) => return Err(error),
         };
         // exit_group can remove exe before stat becomes terminal. ENOENT is

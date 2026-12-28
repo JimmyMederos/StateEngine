@@ -176,7 +176,10 @@ impl<H: HostPort> Coordinator<'_, H> {
             .await?;
         let profile = service.journal.profile.to_local()?;
         let directory = request.cwd.to_local()?;
-        let observed = sandbox::inspect(server, &profile, &directory, deadline).await?;
+        let observed = self
+            .launch_shutdown
+            .readiness(sandbox::inspect(server, &profile, &directory, deadline))
+            .await?;
         let mut expected = vec![directory, profile.with_extension("scratch")];
         if let WritePolicy::Workspace { roots, .. } = &request.policy.writes {
             expected.extend(roots.iter().cloned());

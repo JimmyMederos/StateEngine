@@ -53,6 +53,8 @@ fn unreadable_project_root_does_not_hide_other_projects() -> fixture::Check {
         .find(|row| row.id == f.project)
         .ok_or("broken row was hidden")?;
     assert!(broken.root.is_none());
+    assert!(broken.agents_running.is_none());
+    assert!(broken.agents_total.is_none());
     assert!(!broken.errors.is_empty());
     let readable = rows
         .items()
@@ -60,6 +62,8 @@ fn unreadable_project_root_does_not_hide_other_projects() -> fixture::Check {
         .find(|row| row.id == other)
         .ok_or("readable row was hidden")?;
     assert!(readable.root.is_some() && readable.errors.is_empty());
+    assert_eq!(readable.agents_running, Some(0));
+    assert_eq!(readable.agents_total, Some(0));
     assert_eq!(readable.owner_unread, Some(0));
     store.close()?;
     Ok(())
@@ -128,6 +132,126 @@ fn partial_agent_page_refuses_a_running_total() -> fixture::Check {
         .err()
         .ok_or("partial page supplied an exact running count")?;
     assert!(error.to_string().contains("incomplete"));
+    store.close()?;
+    Ok(())
+}
+
+fn mixed_agent_events(
+    owner: &se_types::HumanId,
+) -> se_types::Result<Vec<EventBody<se_store::InputText>>> {
+    let saved_one = se_types::AgentId::from_parts(1_700_000_000_201, [1; 10])?;
+    let saved_two = se_types::AgentId::from_parts(1_700_000_000_202, [2; 10])?;
+    let temp_helper = se_types::AgentId::from_parts(1_700_000_000_203, [3; 10])?;
+    let temp_external = se_types::AgentId::from_parts(1_700_000_000_204, [4; 10])?;
+    let retired_helper = se_types::AgentId::from_parts(1_700_000_000_205, [5; 10])?;
+    let one_shot = se_store::EphemeralSpec {
+        one_shot: true,
+        ttl_seconds: 300,
+        idle_ttl: false,
+        worktree: None,
+    };
+    let idle_ext = se_store::EphemeralSpec {
+        one_shot: false,
+        ttl_seconds: 300,
+        idle_ttl: true,
+        worktree: None,
+    };
+    let mut events = vec![EventBody::PrincipalRegistered {
+        principal: Actor::Human(owner.clone()),
+        kind: se_store::PrincipalKind::Human,
+        owner: owner.clone(),
+        created_by: None,
+        name: "Owner".into(),
+        role: "owner".into(),
+        ephemeral: None,
+        expected: Expected::Absent,
+    }];
+    for (agent, name, ephemeral, external) in [
+        (&saved_one, "saved-one", None, false),
+        (&saved_two, "saved-two", None, false),
+        (&temp_helper, "temp-helper", Some(one_shot.clone()), false),
+        (&temp_external, "temp-external", Some(idle_ext), true),
+        (&retired_helper, "retired-helper", Some(one_shot), false),
+    ] {
+        events.push(EventBody::PrincipalRegistered {
+            principal: Actor::Agent(agent.clone()),
+            kind: se_store::PrincipalKind::Agent,
+            owner: owner.clone(),
+            created_by: Some(Actor::Human(owner.clone())),
+            name: name.into(),
+            role: "worker".into(),
+            ephemeral,
+            expected: Expected::Absent,
+        });
+        events.push(EventBody::ProfileSaved {
+            agent: agent.clone(),
+            profile: se_store::Profile {
+                provider_settings: Default::default(),
+                provider: se_store::Provider::Claude,
+                model: None,
+                permission: se_store::PermissionProfile::WorkspaceWrite,
+                harness: None,
+                named_profile: "default".into(),
+                effort: None,
+                external,
+            },
+            expected: Expected::Absent,
+        });
+    }
+    events.push(EventBody::AgentRetired {
+        agent: retired_helper,
+        reason: se_store::RetirementReason::Cancelled,
+        final_session: None,
+    });
+    Ok(events)
+}
+
+#[test]
+fn agents_total_counts_lasting_agents_and_excludes_temporary_agents() -> fixture::Check {
+    se_proc::initialize_file_creation_owner()?;
+    let f = fixture::Fixture::new()?;
+    let (mut store, lease) = f.direct()?;
+    let project = ProjectId::from_parts(1_700_000_000_200, [7; 10])?;
+    let project_admission = f.admission(
+        Scope::Project(project.clone()),
+        Actor::Human(f.owner.clone()),
+    );
+    store.append(
+        f.batch(
+            project_admission.clone(),
+            Some(fixture::request("lasting-count-project")?),
+            vec![EventBody::ProjectRegistered {
+                project: project.clone(),
+                name: "Mixed agents".into(),
+                roots: vec![Root {
+                    path: NativePath::from_local(f.home.clone())?,
+                    canonical_key: b"mixed-agents-root".to_vec(),
+                }],
+                owner: f.owner.clone(),
+                history_from: None,
+                expected: Expected::Absent,
+            }],
+        )?,
+        &*lease,
+    )?;
+    store.append(
+        f.batch(
+            project_admission,
+            Some(fixture::request("lasting-count-agents")?),
+            mixed_agent_events(&f.owner)?,
+        )?,
+        &*lease,
+    )?;
+    let registry = f.admission(Scope::Registry, Actor::Human(f.owner.clone()));
+    let rows = summaries(&store, &registry, &f.home).page(None, None)?;
+    let row = rows
+        .items()
+        .iter()
+        .find(|row| row.id == project)
+        .ok_or("mixed-agents project row missing")?;
+    assert!(row.errors.is_empty(), "{:?}", row.errors);
+    assert_eq!(row.agents_total, Some(2));
+    assert_eq!(row.agents_running, Some(0));
     store.close()?;
     Ok(())
 }

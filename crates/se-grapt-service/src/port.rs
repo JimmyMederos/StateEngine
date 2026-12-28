@@ -216,6 +216,24 @@ pub struct Wake {
 }
 
 impl Wake {
+    /// Keep ordinary launches asleep until native readiness. Only an
+    /// inconclusive image read needs a fallback wake at its grace limit.
+    pub async fn wait_launch(
+        &self,
+        ticket: &se_proc::LaunchTicket,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        let wait = wait_wake(self, deadline);
+        match ticket.image_recheck_at() {
+            Some(at) if at < deadline.at() => {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(at), wait)
+                    .await
+                    .unwrap_or(Ok(()))
+            }
+            _ => wait.await,
+        }
+    }
+
     pub fn request_startup_stop(&self) {
         self.startup_stop.store(true, Ordering::Release);
         self.event.notify_waiters();
@@ -233,9 +251,9 @@ impl Wake {
         Ok(())
     }
 
-    /// Only provider handshake waits may be interrupted here. The coordinator
-    /// retains native custody, joins accepted effects, and runs normal cleanup;
-    /// this never wraps native allocation or an accepted store commit.
+    /// Interrupt only lock waits, reply waits and provider readiness.
+    /// The coordinator retains native custody, joins accepted effects and
+    /// runs cleanup. Never wrap native allocation or an accepted store commit.
     pub async fn readiness<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
         use std::task::Poll;
         let mut future = std::pin::pin!(future);

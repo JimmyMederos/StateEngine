@@ -40,10 +40,22 @@ pub struct PreparedLaunch {
     pub(crate) _private: (),
 }
 pub struct LaunchTicket {
+    #[cfg(target_os = "linux")]
+    pub(crate) image_grace: crate::platform::ImageGrace,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) key: crate::runtime::Reference,
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(crate) _private: (),
+}
+impl LaunchTicket {
+    /// A single timed recheck when a disappearing Linux image has no exit
+    /// witness yet. A pidfd may be unavailable or may never signal.
+    pub fn image_recheck_at(&self) -> Option<Instant> {
+        #[cfg(target_os = "linux")]
+        return self.image_grace.pending().map(|(at, _)| *at);
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
 }
 pub struct ExitWatch {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

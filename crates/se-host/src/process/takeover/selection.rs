@@ -266,7 +266,13 @@ impl LaunchCoordinator {
         )
         .await?;
         let images = if plan.profile.provider == se_store::Provider::Grapt {
-            Some(self.grapt().preflight_grapt(plan, deadline).await?)
+            // Only probe children (kill-on-drop) and image pins exist here.
+            // Native allocation and store commits remain owned after this wait.
+            Some(
+                self.preflight
+                    .readiness(self.grapt().preflight_grapt(plan, deadline))
+                    .await?,
+            )
         } else {
             None
         };

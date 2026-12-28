@@ -342,11 +342,7 @@ impl ExternalBackend {
 
     fn call_sync(&mut self, capability: &Secret, operation: AnyOp) -> Result<Value> {
         self.active_seat(capability)?;
-        let timeout = if let AnyOp::MessageWait(ref input) = operation {
-            Duration::from_secs(input.bounded_timeout_seconds().saturating_add(10))
-        } else {
-            Duration::from_secs(30)
-        };
+        let timeout = crate::ipc::mcp_timeout(&operation);
         let options = ClientOptions {
             expected_generation: Some(self.endpoint.generation),
             timeout,

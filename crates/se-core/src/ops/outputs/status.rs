@@ -111,6 +111,7 @@ pub struct ProjectSummary {
     pub name: String,
     pub root: Option<String>,
     pub agents_running: Option<u64>,
+    pub agents_total: Option<u64>,
     pub owner_unread: Option<u64>,
     pub errors: Vec<se_types::ErrorBody>,
 }

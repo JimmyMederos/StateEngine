@@ -1,6 +1,6 @@
 //! Ordered launch barriers and real provider readiness. The supervisor retains
 //! every intermediate native reference and file digest through failures.
-use super::launch_util::{call, chief_folder, policy, token, wait};
+use super::launch_util::{call, chief_folder, policy, token};
 use super::*;
 use crate::{
     ConfigPlan, HarnessRequest, ProviderInvocation, ProviderTransport, SessionIdentity,
@@ -68,8 +68,11 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<(ConfigPlan, ProviderInvocation)> {
         let provider = plan.details().provider;
-        let mut configuration = harness
-            .configuration(request, call(self.store.generation, deadline)?)
+        // Claude may run plugin and authentication probes at these two
+        // points. Never interrupt the shared server's native creation below.
+        let mut configuration = self
+            .preflight
+            .readiness(harness.configuration(request, call(self.store.generation, deadline)?))
             .await?;
         // A new launch is the one place a Codex agent's login is chosen; it is
         // recorded for the agent's life and every later reader uses the record.
@@ -85,8 +88,8 @@ impl LaunchCoordinator {
         let mut invocation = match &qualified.grapt {
             Some(images) => self.grapt.launch_invocation(request, images)?,
             None => {
-                harness
-                    .invocation(request, call(self.store.generation, deadline)?)
+                self.preflight
+                    .readiness(harness.invocation(request, call(self.store.generation, deadline)?))
                     .await?
             }
         };
@@ -367,6 +370,7 @@ impl LaunchCoordinator {
             self.register_grapt(work, &plan.session, &request, &images, deadline)
                 .await?;
         }
+        self.preflight.require_startup()?;
         self.require_calling_seat(&plan.agent.id, &work.admission, deadline)
             .await?;
         let (io, identity, runtime, owner) = (
@@ -613,7 +617,11 @@ impl LaunchCoordinator {
                         );
                     }
                 }
-                LaunchProgress::Pending => wait(&work.wake, deadline).await?,
+                LaunchProgress::Pending => {
+                    self.preflight
+                        .readiness(work.wake.wait_launch(&ticket, deadline))
+                        .await?
+                }
             }
         };
         self.commit_exec_observed(work, &record, deadline).await?;
