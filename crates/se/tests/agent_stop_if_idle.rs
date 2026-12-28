@@ -283,7 +283,7 @@ fn setup_managed_fixture() -> Result<ManagedFixture, Box<dyn std::error::Error>>
             "--harness",
             "gated-acp",
             "--profile",
-            "default",
+            "locked",
         ],
     )?["agent"]["id"]
         .as_str()
