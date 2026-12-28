@@ -77,18 +77,26 @@ fn forward_once<R: se_store::ReadStore>(
         started_host,
         bound_options(target.generation, &bound),
     )?;
-    let forward_result = match operation {
-        AnyOp::ClientWatch(i) if i.follow => {
-            cx.watch
-                .forward(&target, credential, i, selections, observation, &options)
-        }
+    let output = match operation {
+        AnyOp::ClientWatch(i) if i.follow => cx.watch.forward(crate::ipc::watch::WatchCall {
+            endpoint: &target,
+            credential,
+            input: i,
+            selections,
+            observation,
+            options: &options,
+            policy: crate::ipc::PreReplyPolicy::from_autostart(started_host),
+        }),
+        op if started_host => crate::ipc::forward_after_autostart(
+            &target,
+            credential,
+            op,
+            selections,
+            observation,
+            &options,
+        ),
         op => crate::ipc::forward(&target, credential, op, selections, observation, &options),
-    };
-    let output = if started_host {
-        forward_result.map_err(super::setup::after_prior_write)?
-    } else {
-        forward_result?
-    };
+    }?;
     if remove_all {
         // Stopping the host waits for its clean-close backup, which grows with the store.
         let shutdown = se_host::lifecycle_bound::shutdown_timeout(&cx.home);

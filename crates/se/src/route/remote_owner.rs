@@ -76,8 +76,9 @@ pub(crate) fn execute_bounded(
             timeout: bound.remaining().map_err(|e| guard_prior(prior_write, e))?,
             cancelled: bound.cancelled(),
         },
+        crate::ipc::PreReplyPolicy::from_autostart(started_host),
     )
-    .map_err(|e| guard_prior(prior_write, e))?;
+    .map_err(|e| guard_prior(bootstrapped, e))?;
     if bootstrap
         && let Err(error) = se_proc::native_ipc::publish_remote_image_cache(
             &cx.home,
