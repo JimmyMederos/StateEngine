@@ -38,6 +38,43 @@ pub enum Progress {
     Executed(ProcessIdentity, Box<ProcessObservation>),
 }
 
+/// One fixed observation window per launch ticket. Linux can lose /proc/PID/exe
+/// just before either the zombie record or wait status is available.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub struct ImageGrace(std::sync::OnceLock<Box<(std::time::Instant, crate::ProcError)>>);
+
+#[cfg(target_os = "linux")]
+impl ImageGrace {
+    pub fn pending(&self) -> Option<&(std::time::Instant, crate::ProcError)> {
+        self.0.get().map(Box::as_ref)
+    }
+
+    fn defer(
+        &self,
+        error: crate::ProcError,
+        now: std::time::Instant,
+        deadline: std::time::Instant,
+    ) -> crate::ProcResult<Progress> {
+        if !linux::executable_teardown(&error) {
+            return Err(error);
+        }
+        let (until, original) = self
+            .0
+            .get_or_init(|| {
+                Box::new((
+                    (now + std::time::Duration::from_millis(25)).min(deadline),
+                    error,
+                ))
+            })
+            .as_ref();
+        if now >= *until {
+            return Err(original.clone());
+        }
+        Ok(Progress::Pending)
+    }
+}
+
 /// A normal child exit after an empty exec-error channel cannot supply
 /// the possibly interpreted image. Keep the root checkpoint for cleanup.
 /// A matching zombie proves exit even before wait status becomes available.
@@ -69,6 +106,10 @@ fn launch_image(
         Err(failure) => {
             // The executable can disappear just before the zombie record.
             // An unreadable image is not proof without the child's status.
+            #[cfg(target_os = "linux")]
+            if !linux::executable_teardown(&failure) {
+                return Err(failure);
+            }
             if failure.code != crate::ProcErrorCode::IdentityUnreadable || !exited()? {
                 return Err(failure);
             }
@@ -99,10 +140,17 @@ fn launch_image_requires_exit_evidence() -> Result<(), Box<dyn std::error::Error
     use crate::{MachineId, ProcErrorCode, ProcErrorDetail, ProcessRead};
     let root = crate::current_process_identity(MachineId::new("launch-image-test")?)
         .map_err(|e| format!("{e:?}"))?;
+    #[cfg(target_os = "macos")]
     let unreadable = crate::support::native(
         ProcErrorCode::IdentityUnreadable,
         "image observation",
         std::io::ErrorKind::PermissionDenied.into(),
+    );
+    #[cfg(target_os = "linux")]
+    let unreadable = crate::support::native(
+        ProcErrorCode::IdentityUnreadable,
+        "read proc executable",
+        std::io::Error::from_raw_os_error(libc::ENOENT),
     );
     let absent = ProcessRead::Absent {
         pid: root.pid,
@@ -123,5 +171,62 @@ fn launch_image_requires_exit_evidence() -> Result<(), Box<dyn std::error::Error
             matches!(witnessed.detail.as_ref(), ProcErrorDetail::ExitedBeforeImage { pid } if *pid == root.pid)
         );
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn disappearing_executable_defers_only_until_the_original_bound()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{MachineId, ProcErrorCode, ProcErrorDetail};
+    use std::time::{Duration, Instant};
+    let root = crate::current_process_identity(MachineId::new("teardown-test")?)
+        .map_err(|e| format!("{e:?}"))?;
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+    let failure = |errno| {
+        crate::support::native(
+            ProcErrorCode::IdentityUnreadable,
+            "read proc executable",
+            std::io::Error::from_raw_os_error(errno),
+        )
+    };
+    for errno in [libc::ENOENT, libc::ESRCH] {
+        let original = failure(errno);
+        let grace = ImageGrace::default();
+        let gap = launch_image(&root, Err(original.clone()), || Ok(false))
+            .err()
+            .ok_or("missing image accepted")?;
+        assert!(matches!(
+            grace.defer(gap, now, deadline),
+            Ok(Progress::Pending)
+        ));
+        let (until, _) = grace.pending().ok_or("missing retry time")?;
+        assert!(now < *until && *until < deadline);
+        assert_eq!(
+            grace.defer(failure(libc::ESRCH), *until, deadline).err(),
+            Some(original.clone())
+        );
+        assert_eq!(
+            ImageGrace::default()
+                .defer(original.clone(), deadline, deadline)
+                .err(),
+            Some(original.clone())
+        );
+        let exit = launch_image(&root, Err(original), || Ok(true))
+            .err()
+            .ok_or("exited image accepted")?;
+        assert!(matches!(
+            exit.detail.as_ref(),
+            ProcErrorDetail::ExitedBeforeImage { .. }
+        ));
+    }
+    let denied = failure(libc::EACCES);
+    let error = launch_image(&root, Err(denied.clone()), || Ok(true))
+        .err()
+        .ok_or("denied image accepted")?;
+    let grace = ImageGrace::default();
+    assert_eq!(grace.defer(error, now, deadline).err(), Some(denied));
+    assert!(grace.pending().is_none());
     Ok(())
 }

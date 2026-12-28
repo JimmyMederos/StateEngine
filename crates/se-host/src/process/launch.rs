@@ -1,6 +1,6 @@
 //! Ordered launch barriers and real provider readiness. The supervisor retains
 //! every intermediate native reference and file digest through failures.
-use super::launch_util::{call, chief_folder, policy, token, wait};
+use super::launch_util::{call, chief_folder, policy, token};
 use super::*;
 use crate::{
     ConfigPlan, HarnessRequest, ProviderInvocation, ProviderTransport, SessionIdentity,
@@ -618,7 +618,9 @@ impl LaunchCoordinator {
                     }
                 }
                 LaunchProgress::Pending => {
-                    self.preflight.readiness(wait(&work.wake, deadline)).await?
+                    self.preflight
+                        .readiness(work.wake.wait_launch(&ticket, deadline))
+                        .await?
                 }
             }
         };

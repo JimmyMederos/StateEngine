@@ -216,6 +216,24 @@ pub struct Wake {
 }
 
 impl Wake {
+    /// Keep ordinary launches asleep until native readiness. Only an
+    /// inconclusive image read needs a fallback wake at its grace limit.
+    pub async fn wait_launch(
+        &self,
+        ticket: &se_proc::LaunchTicket,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        let wait = wait_wake(self, deadline);
+        match ticket.image_recheck_at() {
+            Some(at) if at < deadline.at() => {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(at), wait)
+                    .await
+                    .unwrap_or(Ok(()))
+            }
+            _ => wait.await,
+        }
+    }
+
     pub fn request_startup_stop(&self) {
         self.startup_stop.store(true, Ordering::Release);
         self.event.notify_waiters();
