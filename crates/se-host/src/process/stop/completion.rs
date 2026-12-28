@@ -26,7 +26,7 @@ impl CleanupFile {
                     .remove(*digest)
                     .map_err(|e| error(self.label(), e))
             }
-            Self::Launch(path, digest) => match se_proc::OwnedFile::open(path)? {
+            Self::Launch(path, digest) => match state.owned_file(path)? {
                 Some(file) => file.remove(*digest).map_err(|e| error(self.label(), e)),
                 None => Ok(()),
             },
@@ -180,6 +180,15 @@ impl LaunchCoordinator {
         if work.meta.provider == se_store::Provider::Grapt {
             self.grapt_client_closed(work, &witness, deadline).await?;
         }
+        self.release_owned(work, witness, deadline).await
+    }
+
+    pub(in crate::process) async fn release_owned(
+        &self,
+        work: &mut Work,
+        witness: se_proc::StopWitness,
+        deadline: &Deadline,
+    ) -> Result<()> {
         if !work.custody.reconciled() {
             let native = self.native.clone();
             let process = work.process.clone().ok_or_else(|| {
@@ -214,6 +223,27 @@ impl LaunchCoordinator {
         work.wake.event.notify_one();
         Ok(())
     }
+    pub(in crate::process) async fn close_transport(
+        &self,
+        work: &mut Work,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        if let Some(binding) = &work.binding {
+            self.harness_for(work.meta.provider)?
+                .close_binding(binding, call(self.store.generation, deadline)?)
+                .await?;
+        }
+        if let owned::Launch::Fresh(start) = &mut work.launch
+            && let Some(transport) = &start.pending_transport
+        {
+            self.io
+                .close(transport, call(self.store.generation, deadline)?)
+                .await?;
+            start.pending_transport = None;
+        }
+        Ok(())
+    }
+
     pub(in crate::process) async fn retire_files(
         &self,
         work: &mut Work,
@@ -239,20 +269,8 @@ impl LaunchCoordinator {
         if !work.cleanup.known {
             self.restore_cleanup(work, deadline).await?;
         }
-        if let Some(binding) = &work.binding {
-            self.harness_for(work.meta.provider)?
-                .close_binding(binding, call(self.store.generation, deadline)?)
-                .await?;
-        }
-        if let owned::Launch::Fresh(start) = &mut work.launch
-            && let Some(transport) = &start.pending_transport
-        {
-            self.io
-                .close(transport, call(self.store.generation, deadline)?)
-                .await?;
-            start.pending_transport = None;
-        }
-        let home = self.options.home.clone();
+        self.close_transport(work, deadline).await?;
+        let lease = self.capability_admission.lease()?;
         let session = work.meta.session.clone();
         let codex = self.codex.clone();
         let is_codex = work.meta.provider == se_store::Provider::Codex;
@@ -262,12 +280,10 @@ impl LaunchCoordinator {
         let cleanup_deadline = at.checked_sub(Duration::from_secs(1)).unwrap_or(at);
         let state = self
             .on_pool(deadline, move || {
-                let state = se_proc::NativeStateFiles::open(&home)
-                    .map_err(|e| error("session cleanup state", e))?;
                 if is_codex {
-                    codex.retire_socket(&session)?;
+                    codex.retire_socket_in(&lease.files.0, &session)?;
                 }
-                Ok(Arc::new(state))
+                Ok(lease)
             })
             .await?;
         let pin = work.cleanup.pin_file_hash;
@@ -282,7 +298,7 @@ impl LaunchCoordinator {
                 let (state, operation) = (state.clone(), removal.clone());
                 let (next, attempt) = self
                     .on_pool(deadline, move || {
-                        let result = retry.acquire(|| operation.remove(&state));
+                        let result = retry.acquire(|| operation.remove(&state.files.0));
                         Ok((retry, result))
                     })
                     .await?;

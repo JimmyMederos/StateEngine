@@ -99,74 +99,12 @@ impl LaunchCoordinator {
             .await
             .map_err(outcome::StopOutcomeError::into_error)
     }
-    pub(super) async fn stop_native_guarded(
+
+    pub(super) async fn stop_owned(
         &self,
         work: &mut Work,
-        if_idle_job: Option<&std::sync::Arc<supervisor::Job>>,
-        stop_key: Option<&se_types::IdempotencyKey>,
         deadline: &Deadline,
-    ) -> std::result::Result<se_proc::StopWitness, outcome::StopOutcomeError> {
-        // Recovery can prove exit without adopting a live native handle. Both
-        // explicit stop and host shutdown must retain that fresh proof while
-        // retrying later capture, session or file cleanup.
-        if let Some(witness) = work.custody.reconciled_witness() {
-            return Ok(witness.clone());
-        }
-        if let StopObservation::Complete(witness) = self.exit_observation(work, deadline).await? {
-            return Ok(*witness);
-        }
-        let previous = self.head(work, deadline).await?;
-        let (identity, from) = match &previous.current.body {
-            EventBody::ProcessRegistered { identity, initial } => {
-                (identity.as_ref().clone(), *initial)
-            }
-            EventBody::ProcessTransition { identity, to, .. } => (identity.as_ref().clone(), *to),
-            _ => {
-                return Err(outcome::StopOutcomeError::from(se_core::scope::unreadable(
-                    "stop CAS",
-                    "wrong process projection",
-                )));
-            }
-        };
-        // A remote stop starts effects only under the fenced admission this
-        // attempt commits itself: the startup interrupt counts only while it is
-        // still the exact head. Any other StopRequested, and every StopUnproved,
-        // is only observed: an exit observed above still gets host cleanup;
-        // otherwise the destination Owner recovers it.
-        let fresh = from == ProcessState::StopRequested
-            && work.custody.admitted_here.as_ref() == Some(&previous.current.header.event);
-        if work.custody.fence.is_some()
-            && !fresh
-            && matches!(
-                from,
-                ProcessState::StopRequested | ProcessState::StopUnproved
-            )
-        {
-            return Err(outcome::StopOutcomeError::from(se_types::SeError::new(se_types::Detail::StateConflict(
-                se_types::details::StateConflict {
-                    subject: "remote stop".into(),
-                    reason: "this session's stop was already admitted and its exit is not yet observed".into(),
-                    next_step: "Repeat this stop later to observe the exit, or ask the Owner of that machine to run se stop AGENT in a terminal there.".into(),
-                    stop_conflict: None,
-                },
-            ))));
-        }
-        self.admit_stop_requested_guarded(
-            work,
-            if_idle_commit::StopRequestedCommit {
-                previous,
-                identity,
-                from,
-                stop_key: stop_key.cloned(),
-            },
-            if_idle_job,
-            deadline,
-        )
-        .await?;
-        // Standalone takeover uses stop followed by launch. Close the old
-        // binding durably before any interruption, even with an empty inbox;
-        // failed native closure must never reopen external admission.
-        self.revoke_credentials(work, deadline).await?;
+    ) -> Result<se_proc::StopWitness> {
         if let Some(witness) = self.graceful_stop(work, deadline).await? {
             return Ok(witness);
         }
@@ -185,6 +123,13 @@ impl LaunchCoordinator {
         let owner = work.process.clone().ok_or_else(|| {
             se_core::scope::unreadable("forced stop", "owned native reference is absent")
         })?;
+        if self.capability_admission.home_lost() {
+            // There is no durable head to mark unproved at the ordinary
+            // force interval. Use the full native shutdown witness window.
+            return self
+                .stop_retained_scope(&owner, deadline, "displaced agent stop")
+                .await;
+        }
         let native = self.native.clone();
         let generation = self.options.epoch.generation;
         let at = deadline.at();

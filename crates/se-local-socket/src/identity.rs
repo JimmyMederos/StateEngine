@@ -1,6 +1,8 @@
 //! Native identity of a local socket and of the private directory it lives in,
 //! and removal that touches only the object a caller recorded.
 use std::{io, path::Path};
+mod pin;
+pub use pin::DirectoryPin;
 
 /// A native object: volume then file, 16 bytes each. On Unix the device and
 /// inode; on Windows the volume serial and 128-bit file index.
@@ -83,10 +85,7 @@ fn observe(path: &Path, kind: Kind) -> io::Result<ObjectId> {
     if !matches {
         return Err(unexpected(kind));
     }
-    let mut bytes = [0; 32];
-    bytes[..8].copy_from_slice(&metadata.dev().to_be_bytes());
-    bytes[16..24].copy_from_slice(&metadata.ino().to_be_bytes());
-    Ok(ObjectId(bytes))
+    Ok(ObjectId::unix(metadata.dev(), metadata.ino()))
 }
 
 /// Unix has no removal by descriptor, so this compares and then unlinks.
@@ -134,7 +133,7 @@ mod windows {
         System::SystemServices::IO_REPARSE_TAG_AF_UNIX,
     };
 
-    fn open(path: &Path, access: u32) -> io::Result<File> {
+    pub(super) fn open(path: &Path, access: u32) -> io::Result<File> {
         OpenOptions::new()
             .access_mode(access)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -169,7 +168,7 @@ mod windows {
         Ok(Removal::Removed)
     }
 
-    fn identify(file: &File, kind: Kind) -> io::Result<ObjectId> {
+    pub(super) fn identify(file: &File, kind: Kind) -> io::Result<ObjectId> {
         let tag = attribute_tag(file)?;
         let directory = tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let reparse = tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;

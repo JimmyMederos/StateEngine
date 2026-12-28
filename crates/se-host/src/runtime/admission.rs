@@ -165,7 +165,7 @@ impl AdmissionContext {
         {
             return self.external_claim_handshake(pending.peer(), claim);
         }
-        let mut phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let mut phase = self.open_phase()?;
         let result = (|| {
             self.check_generation(&phase)?;
             match pending.input() {
@@ -326,7 +326,7 @@ impl AdmissionContext {
         finish: impl FnOnce(se_store::ReadPhase, HostedCall) -> Result<T>,
     ) -> Result<T> {
         let (peer, connection) = native;
-        let mut phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let mut phase = self.open_phase()?;
         let prepared = (|| {
             self.check_generation(&phase)?;
             let operation = ops::decode_operation(&raw.name, raw.arguments, raw.key.as_ref())?;
@@ -429,7 +429,7 @@ impl AdmissionContext {
         operation: ops::AnyOp,
         finish: impl FnOnce(se_store::ReadPhase, HostedCall) -> Result<T>,
     ) -> Result<T> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let phase = self.open_phase()?;
         let result = (|| {
             self.check_generation(&phase)?;
             let admission = self.credential(&phase, secret, crate::MCP_BEARER_PURPOSE)?;
@@ -457,7 +457,7 @@ impl AdmissionContext {
         }
     }
     pub fn mcp_principal(&self, secret: &se_types::Secret) -> Result<crate::mcp::McpPrincipal> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let phase = self.open_phase()?;
         let result = (|| {
             self.check_generation(&phase)?;
             let admission = self.credential(&phase, secret, crate::MCP_BEARER_PURPOSE)?;
@@ -476,7 +476,7 @@ impl AdmissionContext {
     }
     /// Read-only MCP methods still require the same current session bearer.
     pub fn check_session(&self, secret: &se_types::Secret) -> Result<()> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let phase = self.open_phase()?;
         let result = (|| {
             self.check_generation(&phase)?;
             self.credential_in(&phase, secret, crate::MCP_BEARER_PURPOSE, Pending::Discover)
@@ -631,6 +631,9 @@ impl AdmissionContext {
         Ok(admission)
     }
     pub(crate) fn machine_key(&self) -> Result<se_types::Secret> {
+        self.read_machine_key().inspect_err(|_| self.probe_home())
+    }
+    fn read_machine_key(&self) -> Result<se_types::Secret> {
         let path = self.state_directory.join("credential");
         let lease = self.lease()?;
         let file = match lease.files().readback(&path).map_err(|e| store_error(&e))? {
@@ -706,7 +709,7 @@ impl AdmissionContext {
         pending.validate_rebind()?;
         pending.recheck_rebind_peer(deadline)?;
         let peer = pending.peer();
-        let mut phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let mut phase = self.open_phase()?;
         let result = self.check_generation(&phase).and_then(|()| {
             self.owner_peer(&mut phase, peer, OwnerInventoryMode::Strict)
                 .map(|_| ())
@@ -723,12 +726,17 @@ impl AdmissionContext {
         let lease = self.lease()?;
         let inventory = phase
             .owner_guard(lease.files(), owner_budget()?)
+            .inspect_err(|_| self.probe_home())
             .map_err(|e| store_error(&e))?;
         crate::owner_inventory::verify_owner_peer(&inventory, &self.owner, peer, mode)
     }
 
     pub(crate) fn check_generation(&self, phase: &se_store::ReadPhase) -> Result<()> {
-        match phase.runtime_owner().map_err(|e| store_error(&e))? {
+        match phase
+            .runtime_owner()
+            .inspect_err(|_| self.probe_home())
+            .map_err(|e| store_error(&e))?
+        {
             Read::Present { value } if value.generation == self.generation => Ok(()),
             _ => Err(SeError::invalid(
                 "host generation",

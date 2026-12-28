@@ -48,6 +48,7 @@ pub struct HostLease {
     pub(crate) files: Files,
     identity: se_store::LeaseIdentity,
     _lock: Arc<File>,
+    pub(super) home: super::live::HomeWatch,
 }
 impl HostLease {
     pub(crate) fn store_id(&self) -> Option<String> {
@@ -60,6 +61,9 @@ impl HostLease {
 impl RuntimeLease for HostLease {
     fn identity(&self) -> se_store::StoreResult<se_store::LeaseIdentity> {
         Ok(self.identity.clone())
+    }
+    fn checkpoint_allowed(&self) -> std::io::Result<bool> {
+        self.check_home().map(|lost| !lost)
     }
     fn files(&self) -> &dyn StateFiles {
         &self.files
@@ -82,6 +86,8 @@ pub struct HostedRuntime {
     pub(crate) shutdown_deadline: Option<Deadline>,
     pub(crate) lease: Arc<HostLease>,
     pub(crate) epoch: HostEpoch,
+    /// Worker handles carried by errors must survive an earlier serve failure.
+    pub(super) watcher_failures: Vec<SeError>,
     pub(crate) connection_failures: Option<u64>,
     pub(crate) last_connection_error: Option<se_types::ErrorBody>,
     pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
@@ -278,6 +284,7 @@ fn prepare(
             mode: se_store::LeaseMode::Host,
         },
         _lock: lock,
+        home: Default::default(),
     });
     let peer =
         se_proc::native_ipc::observe_ipc_self().map_err(crate::client::lease::native_error)?;
@@ -472,6 +479,7 @@ fn launch(options: HostStart, blocking: BlockingPool, owned: Owned) -> Result<Ho
         shutdown_deadline: None,
         lease: owned.lease,
         epoch: options.epoch,
+        watcher_failures: Vec::new(),
         connection_failures: Some(0),
         last_connection_error: None,
         fenced: Arc::new(std::sync::atomic::AtomicBool::new(true)),

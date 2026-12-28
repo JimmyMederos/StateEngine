@@ -29,6 +29,19 @@ pub struct SqliteHost {
     pub(crate) lease: Option<Arc<dyn RuntimeLease>>,
 }
 impl SqliteHost {
+    fn require_checkpoint_home(&self, lease: &dyn RuntimeLease) -> StoreResult<()> {
+        if !lease
+            .checkpoint_allowed()
+            .map_err(|e| fail(StoreErrorCode::Unreadable, e.to_string()))?
+        {
+            return Err(fail(
+                StoreErrorCode::SourceChanged,
+                "host home displaced before checkpoint",
+            ));
+        }
+        self.reader.validate_connection(&self.engine.db, true)
+    }
+
     fn maintenance(reader: SqliteReader, mut engine: Engine) -> StoreResult<Self> {
         let context = BackupContext::bound(
             &connection::info(&engine.db)?,
@@ -540,6 +553,7 @@ impl HostStore for SqliteHost {
         mode: CheckpointMode,
         lease: &dyn RuntimeLease,
     ) -> StoreResult<CheckpointReport> {
+        self.require_checkpoint_home(lease)?;
         crate::open::validate_lease(&connection::info(&self.engine.db)?, lease, LeaseMode::Host)?;
         let gate = self.engine.checkpoints.gate.clone();
         let _permit = gate.acquire(self.engine.timeout)?;
@@ -583,6 +597,7 @@ impl HostStore for SqliteHost {
         lease: &dyn RuntimeLease,
         deadline: Duration,
     ) -> StoreResult<BackupReport> {
+        self.require_checkpoint_home(lease)?;
         let start = std::time::Instant::now();
         self.engine.require_resolved()?;
         self.engine
@@ -613,7 +628,28 @@ impl HostStore for SqliteHost {
                 "clean-close checkpoint is pinned by another reader",
             ));
         }
-        self.engine.db.close().map_err(|(_, error)| sql(error))?;
+        // Only a successful clean close on the original name may let
+        // SQLite retire its WAL and shared-memory files on last close.
+        self.require_checkpoint_home(lease)?;
+        self.engine
+            .db
+            .set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                false,
+            )
+            .map_err(sql)?;
+        self.engine.db.close().map_err(|(db, error)| {
+            // A failed close returns a live connection. Its destructor will
+            // retry after the final name check, so restore explicit custody.
+            let mut failure = sql(error);
+            if let Err(restore) = connection::explicit_checkpoints(&db) {
+                failure.cause.push_str(&format!(
+                    "; could not restore explicit checkpoints: {}",
+                    restore.cause
+                ));
+            }
+            failure
+        })?;
         if start.elapsed() >= deadline {
             return Err(fail(
                 StoreErrorCode::BackupFailed,

@@ -22,6 +22,72 @@ pub(in crate::process) struct StopRequestedCommit {
 }
 
 impl LaunchCoordinator {
+    pub(in crate::process) async fn stop_native_guarded(
+        &self,
+        work: &mut Work,
+        if_idle_job: Option<&Arc<Job>>,
+        stop_key: Option<&IdempotencyKey>,
+        deadline: &Deadline,
+    ) -> std::result::Result<se_proc::StopWitness, StopOutcomeError> {
+        if let Some(witness) = work.custody.reconciled_witness() {
+            return Ok(witness.clone());
+        }
+        if let super::StopObservation::Complete(witness) =
+            self.exit_observation(work, deadline).await?
+        {
+            return Ok(*witness);
+        }
+        let previous = self.head(work, deadline).await?;
+        let (identity, from) = match &previous.current.body {
+            se_store::EventBody::ProcessRegistered { identity, initial } => {
+                (identity.as_ref().clone(), *initial)
+            }
+            se_store::EventBody::ProcessTransition { identity, to, .. } => {
+                (identity.as_ref().clone(), *to)
+            }
+            _ => {
+                return Err(StopOutcomeError::from(se_core::scope::unreadable(
+                    "stop CAS",
+                    "wrong process projection",
+                )));
+            }
+        };
+        let fresh = from == ProcessState::StopRequested
+            && work.custody.admitted_here.as_ref() == Some(&previous.current.header.event);
+        if work.custody.fence.is_some()
+            && !fresh
+            && matches!(
+                from,
+                ProcessState::StopRequested | ProcessState::StopUnproved
+            )
+        {
+            return Err(StopOutcomeError::from(se_types::SeError::new(
+                se_types::Detail::StateConflict(se_types::details::StateConflict {
+                    subject: "remote stop".into(),
+                    reason: "this session's stop was already admitted and its exit is not yet observed".into(),
+                    next_step: "Repeat this stop later to observe the exit, or ask the Owner of that machine to run se stop AGENT in a terminal there.".into(),
+                    stop_conflict: None,
+                }),
+            )));
+        }
+        self.admit_stop_requested_guarded(
+            work,
+            StopRequestedCommit {
+                previous,
+                identity,
+                from,
+                stop_key: stop_key.cloned(),
+            },
+            if_idle_job,
+            deadline,
+        )
+        .await?;
+        self.revoke_credentials(work, deadline).await?;
+        self.stop_owned(work, deadline)
+            .await
+            .map_err(StopOutcomeError::from)
+    }
+
     /// Admit durable `StopRequested` using the already-read `previous` process head.
     /// When `if_idle_job` is `Some`, atomically latches conditional stop on the harness
     /// binding and re-verifies live idle state *inside* the SQLite write transaction.

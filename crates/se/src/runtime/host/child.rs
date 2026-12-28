@@ -531,10 +531,13 @@ fn startup_deadline(home: &std::path::Path) -> Result<se_host::client::lease::De
 }
 /// Shutdown's bound includes the clean-close backup allowance for this store.
 async fn finish(exit: se_host::HostServeExit, home: &std::path::Path) -> Result<u8> {
-    let bound = se_host::lifecycle_bound::shutdown_timeout(home);
-    let report = exit
-        .finish(&se_host::lifecycle_bound::deadline(bound)?)
-        .await;
+    let bound = match exit.shutdown_deadline() {
+        Some(deadline) => deadline.clone(),
+        None => {
+            se_host::lifecycle_bound::deadline(se_host::lifecycle_bound::shutdown_timeout(home))?
+        }
+    };
+    let report = exit.finish(&bound).await;
     if !report.pending.is_empty() {
         return Err(
             se_core::scope::unreadable("host shutdown", &report.pending.join("; ")).with_cause(
