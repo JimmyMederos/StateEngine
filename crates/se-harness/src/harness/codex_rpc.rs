@@ -579,8 +579,9 @@ impl Harness for CodexHarness {
             // with no running work, so a later resume finds it idle. These
             // asks take at most half of what remains, keeping time to close.
             let asks = tokio::time::Instant::now() + left() / 2;
+            let policy = settle::InterruptPolicy::from_latched(skip_interrupt);
             if let Err(failure) =
-                settle::end_work(binding, conversation.as_str(), asks, cx.generation).await
+                settle::end_work(binding, conversation.as_str(), asks, cx.generation, policy).await
             {
                 unconfirmed.push(format!(
                     "did not confirm it settled this thread's work and cleaned its background terminals ({failure})"

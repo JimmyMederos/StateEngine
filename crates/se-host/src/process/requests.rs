@@ -42,6 +42,7 @@ enum ControlPhase {
 struct ControlMeta {
     phase: ControlPhase,
     seq: u64,
+    ever_partial: bool,
 }
 
 #[derive(Default)]
@@ -238,6 +239,7 @@ impl LaunchCoordinator {
                 meta: Mutex::new(ControlMeta {
                     phase: ControlPhase::InFlight,
                     seq,
+                    ever_partial: false,
                 }),
                 ready: watch::channel(None).0,
                 task: Mutex::new(None),
@@ -373,6 +375,20 @@ impl LaunchCoordinator {
     }
 }
 
+pub(super) fn classify_stop_outcome(
+    complete: bool,
+    any_mutated: bool,
+    all: bool,
+) -> ControlOutcome {
+    if complete {
+        ControlOutcome::Committed
+    } else if !any_mutated && !all {
+        ControlOutcome::UncommittedPoll
+    } else {
+        ControlOutcome::PartialRetryable
+    }
+}
+
 fn default_output_outcome(output: &AnyOutput) -> ControlOutcome {
     match output {
         AnyOutput::AgentStop(stop) if !stop.value.complete => ControlOutcome::PartialRetryable,
@@ -400,10 +416,24 @@ impl Attempt {
     ) {
         if let Some((control, controls)) = self.0.take() {
             if let Ok(mut meta) = control.meta.lock() {
-                meta.phase = ControlPhase::Finished(outcome);
+                // Publish result BEFORE transitioning phase to Finished so no concurrent
+                // retry can enter InFlight and have its cleared slot overwritten.
+                control.ready.send_replace(Some(result));
+                let effective = match outcome {
+                    ControlOutcome::PartialRetryable => {
+                        meta.ever_partial = true;
+                        ControlOutcome::PartialRetryable
+                    }
+                    ControlOutcome::UncommittedPoll if meta.ever_partial => {
+                        ControlOutcome::PartialRetryable
+                    }
+                    other => other,
+                };
+                meta.phase = ControlPhase::Finished(effective);
                 meta.seq = controls.next_seq();
+            } else {
+                control.ready.send_replace(Some(result));
             }
-            control.ready.send_replace(Some(result));
             controls.prune_finished();
         }
     }
@@ -411,15 +441,19 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         if let Some((control, controls)) = self.0.take() {
-            if let Ok(mut meta) = control.meta.lock() {
-                meta.phase = ControlPhase::Finished(ControlOutcome::PartialRetryable);
-                meta.seq = controls.next_seq();
-            }
-            control.ready.send_replace(Some(Err(error(
+            let failure = Err(error(
                 "retained request join",
                 "the request task ended without publishing a result",
             )
-            .body)));
+            .body);
+            if let Ok(mut meta) = control.meta.lock() {
+                control.ready.send_replace(Some(failure));
+                meta.ever_partial = true;
+                meta.phase = ControlPhase::Finished(ControlOutcome::PartialRetryable);
+                meta.seq = controls.next_seq();
+            } else {
+                control.ready.send_replace(Some(failure));
+            }
         }
     }
 }
@@ -573,6 +607,19 @@ fn uncommitted_polls_never_evict_committed_receipts_or_wedge_capacity()
 fn post_mutation_unwitnessed_stays_partial_retryable() -> crate::runtime::test_support::Check {
     use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
     use se_core::ops::stop_plan::stop_at_work_conflict;
+    use std::sync::atomic::AtomicBool;
+    assert_eq!(
+        classify_stop_outcome(false, true, false),
+        ControlOutcome::PartialRetryable
+    );
+    assert_eq!(
+        classify_stop_outcome(false, false, false),
+        ControlOutcome::UncommittedPoll
+    );
+    assert_eq!(
+        classify_stop_outcome(true, true, false),
+        ControlOutcome::Committed
+    );
     let f = super::live_work::tests::rooted_agent()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -582,6 +629,8 @@ fn post_mutation_unwitnessed_stays_partial_retryable() -> crate::runtime::test_s
         let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
         let deadline = bound()?;
         let post_mut_out = sample_stop_output("post-mut", "unwitnessed", false)?;
+        let retry_uncommitted = Arc::new(AtomicBool::new(false));
+        let flag = retry_uncommitted.clone();
         let _ = coordinator
             .supervise_fenced_classified(
                 "post-mut".into(),
@@ -590,10 +639,27 @@ fn post_mutation_unwitnessed_stays_partial_retryable() -> crate::runtime::test_s
                 &deadline,
                 move |_, _| {
                     let out = post_mut_out.clone();
-                    async move { Ok((out, ControlOutcome::PartialRetryable)) }
+                    let flag = flag.clone();
+                    async move {
+                        if flag.load(Ordering::Acquire) {
+                            Err(stop_at_work_conflict(None, "transient retry conflict"))
+                        } else {
+                            Ok((out, classify_stop_outcome(false, true, false)))
+                        }
+                    }
                 },
             )
             .await?;
+        // A later uncommitted retry must NOT downgrade PartialRetryable back to UncommittedPoll.
+        retry_uncommitted.store(true, Ordering::Release);
+        assert!(
+            coordinator
+                .supervise_fenced_classified("post-mut".into(), [9; 32], None, &deadline, |_, _| {
+                    async move { Err(error("unused", "runs retained closure")) }
+                })
+                .await
+                .is_err()
+        );
         for idx in 0..140u32 {
             let _ = coordinator
                 .supervise_control(format!("poll-{idx}"), [8; 32], &deadline, |_| async {
@@ -609,7 +675,7 @@ fn post_mutation_unwitnessed_stays_partial_retryable() -> crate::runtime::test_s
                 .lock()
                 .map_err(|_| "poisoned")?
                 .contains_key("post-mut"),
-            "PartialRetryable post-mutation entry must never be evicted by polls"
+            "PartialRetryable entry must remain monotonic and never be evicted by polls"
         );
         assert!(coordinator.shutdown(&deadline).await?.complete);
         drop(coordinator);

@@ -114,13 +114,7 @@ impl LaunchCoordinator {
             && stops
                 .iter()
                 .all(|row| matches!(row.result.as_str(), "stopped" | "already-stopped"));
-        let outcome = if complete {
-            ControlOutcome::Committed
-        } else if !any_mutated && !plan.input.all {
-            ControlOutcome::UncommittedPoll
-        } else {
-            ControlOutcome::PartialRetryable
-        };
+        let outcome = requests::classify_stop_outcome(complete, any_mutated, plan.input.all);
         if plan.input.all {
             return Ok((
                 StopResult {
@@ -323,6 +317,9 @@ impl LaunchCoordinator {
             return Ok(None);
         }
         if !unsettled {
+            if Self::has_embedded_binding(&current) {
+                *mutated = true;
+            }
             *external = self
                 .retire_embedded_bindings(
                     &current,

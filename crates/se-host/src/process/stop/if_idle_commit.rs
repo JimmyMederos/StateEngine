@@ -1,16 +1,19 @@
 //! Guarded durable `StopRequested` admission for conditional `agent.stop` (`if_idle: true`).
 //!
 //! Atomically latches conditional stop on in-process harness bindings and re-verifies
-//! live idle state, pending approvals, and pending mail *inside* the SQLite write
-//! transaction immediately before `process_commit::advance`. Any pre-commit refusal
-//! rolls back the transaction, releases the harness latch, and leaves `work.custody.key`
-//! untouched so ongoing mail delivery is never disabled.
+//! live idle state, pending approvals, and pending mail on a fresh store snapshot
+//! immediately before submitting the fenced `StopRequested` CAS batch. Any definitely
+//! uncommitted (`ErrorCommitted::No`) refusal releases the harness latch and leaves
+//! `work.custody.key` untouched so ongoing mail delivery is never disabled.
 use super::super::{LaunchCoordinator, launch::Work, supervisor::Job};
 use super::outcome::StopOutcomeError;
 use crate::{client::lease::Deadline, harness::binding::LiveIdle};
-use se_core::ops::{process_commit, stop_plan::stop_at_work_conflict};
+use se_core::ops::{
+    process_commit,
+    stop_plan::{StopEventFact, classify_stop_event, stop_at_work_conflict},
+};
 use se_store::{ProcessIdentityRecord, ProcessState, ProjectionRecord};
-use se_types::{AgentId, IdempotencyKey, ProjectId, Result, SessionId};
+use se_types::{AgentId, ErrorCommitted, IdempotencyKey, ProjectId, Result, SessionId};
 use std::sync::{Arc, atomic::Ordering};
 
 /// Durable `StopRequested` commit coordinates passed to `admit_stop_requested_guarded`.
@@ -21,6 +24,30 @@ pub(in crate::process) struct StopRequestedCommit {
     pub stop_key: Option<IdempotencyKey>,
 }
 
+/// Releases a pre-commit conditional-stop latch on early exit or future cancellation
+/// unless explicitly disarmed after `StopRequested` commits or may have committed.
+struct IdleStopLatchGuard {
+    binding: Option<crate::harness::HarnessBinding>,
+}
+
+impl IdleStopLatchGuard {
+    fn arm(binding: Option<crate::harness::HarnessBinding>) -> Self {
+        Self { binding }
+    }
+
+    fn disarm(&mut self) {
+        self.binding = None;
+    }
+}
+
+impl Drop for IdleStopLatchGuard {
+    fn drop(&mut self) {
+        if let Some(binding) = self.binding.take() {
+            binding.release_idle_stop_latch();
+        }
+    }
+}
+
 impl LaunchCoordinator {
     pub(in crate::process) async fn stop_native_guarded(
         &self,
@@ -29,6 +56,13 @@ impl LaunchCoordinator {
         stop_key: Option<&IdempotencyKey>,
         deadline: &Deadline,
     ) -> std::result::Result<se_proc::StopWitness, StopOutcomeError> {
+        // An unconditional stop or retry must not inherit a stale conditional-stop
+        // latch left by an earlier conditional stop attempt.
+        if if_idle_job.is_none()
+            && let Some(binding) = &work.binding
+        {
+            binding.release_idle_stop_latch();
+        }
         if let Some(witness) = work.custody.reconciled_witness() {
             return Ok(witness.clone());
         }
@@ -38,14 +72,11 @@ impl LaunchCoordinator {
             return Ok(*witness);
         }
         let previous = self.head(work, deadline).await?;
-        let (identity, from) = match &previous.current.body {
-            se_store::EventBody::ProcessRegistered { identity, initial } => {
-                (identity.as_ref().clone(), *initial)
-            }
-            se_store::EventBody::ProcessTransition { identity, to, .. } => {
-                (identity.as_ref().clone(), *to)
-            }
-            _ => {
+        let (identity, from) = match classify_stop_event(&previous.current.body) {
+            StopEventFact::Process { identity, state } => (identity.clone(), state),
+            StopEventFact::LiveSession { .. }
+            | StopEventFact::EndedSession(_)
+            | StopEventFact::Other => {
                 return Err(StopOutcomeError::from(se_core::scope::unreadable(
                     "stop CAS",
                     "wrong process projection",
@@ -90,7 +121,8 @@ impl LaunchCoordinator {
 
     /// Admit durable `StopRequested` using the already-read `previous` process head.
     /// When `if_idle_job` is `Some`, atomically latches conditional stop on the harness
-    /// binding and re-verifies live idle state *inside* the SQLite write transaction.
+    /// binding and re-verifies live idle state on a fresh snapshot immediately before
+    /// submitting the fenced `StopRequested` CAS batch.
     pub(in crate::process) async fn admit_stop_requested_guarded(
         &self,
         work: &mut Work,
@@ -105,6 +137,12 @@ impl LaunchCoordinator {
             stop_key,
         } = commit;
         if from == ProcessState::StopRequested {
+            if if_idle_job.is_some() {
+                return Err(StopOutcomeError::Precondition(stop_at_work_conflict(
+                    Some(work.meta.session.clone()),
+                    "a stop is already in progress",
+                )));
+            }
             if let Some(key) = stop_key {
                 work.custody.key = Some(key);
             }
@@ -114,9 +152,9 @@ impl LaunchCoordinator {
             .clone()
             .or_else(|| work.custody.key.clone())
             .unwrap_or_else(|| work.meta.request.clone());
-        let latched = match if_idle_job {
+        let mut latch_guard = match if_idle_job {
             Some(job) => self.latch_if_idle_binding(job, work)?,
-            None => false,
+            None => IdleStopLatchGuard::arm(None),
         };
         let request = resolved_key.clone();
         let guard_job = if_idle_job.cloned();
@@ -133,7 +171,7 @@ impl LaunchCoordinator {
                 &work.custody.fence,
                 move |kernel, cx| {
                     if let Some(job) = &guard_job {
-                        verify_idle_in_write_tx(
+                        verify_idle_before_stop_commit(
                             job,
                             &guard_approvals,
                             guard_binding.as_ref(),
@@ -158,18 +196,24 @@ impl LaunchCoordinator {
             .await;
         match commit_result {
             Ok(_) => {
+                latch_guard.disarm();
                 if let Some(key) = stop_key {
                     work.custody.key = Some(key);
                 }
                 Ok(())
             }
             Err(err) => {
-                if latched && let Some(binding) = &work.binding {
-                    binding.release_idle_stop_latch();
+                if err.committed() != ErrorCommitted::No {
+                    // StopRequested may have committed durably before the error;
+                    // retain the conditional latch and custody key consistently.
+                    latch_guard.disarm();
+                    if let Some(key) = stop_key {
+                        work.custody.key = Some(key);
+                    }
                 }
                 if if_idle_job.is_some()
                     && err.code() == se_types::Code::StateConflict
-                    && err.committed() == se_types::ErrorCommitted::No
+                    && err.committed() == ErrorCommitted::No
                 {
                     Err(StopOutcomeError::Precondition(err))
                 } else {
@@ -178,21 +222,19 @@ impl LaunchCoordinator {
             }
         }
     }
-}
 
-impl LaunchCoordinator {
     fn latch_if_idle_binding(
         &self,
         job: &Job,
         work: &Work,
-    ) -> std::result::Result<bool, StopOutcomeError> {
+    ) -> std::result::Result<IdleStopLatchGuard, StopOutcomeError> {
         self.recheck_work_live_idle_sync(job, work)
             .map_err(StopOutcomeError::Precondition)?;
         let Some(binding) = &work.binding else {
-            return Ok(false);
+            return Ok(IdleStopLatchGuard::arm(None));
         };
         match binding.try_latch_idle_stop() {
-            LiveIdle::Idle => Ok(true),
+            LiveIdle::Idle => Ok(IdleStopLatchGuard::arm(Some(binding.clone()))),
             LiveIdle::AtWork(cause) | LiveIdle::Uncertain(cause) => {
                 Err(StopOutcomeError::Precondition(stop_at_work_conflict(
                     Some(work.meta.session.clone()),
@@ -203,7 +245,7 @@ impl LaunchCoordinator {
     }
 }
 
-fn verify_idle_in_write_tx(
+fn verify_idle_before_stop_commit(
     job: &Job,
     approvals: &crate::approvals::ApprovalRegistry,
     binding: Option<&crate::harness::HarnessBinding>,
@@ -214,23 +256,14 @@ fn verify_idle_in_write_tx(
     if job.mail_pending.load(Ordering::Acquire) {
         return Err(stop_at_work_conflict(
             Some(session.clone()),
-            "pending mail delivery awaits processing",
+            "agent has undelivered mail in flight",
         ));
     }
-    match approvals.has_pending_for_session(project, agent, session) {
-        Ok(true) => {
-            return Err(stop_at_work_conflict(
-                Some(session.clone()),
-                "pending tool approval awaits a decision",
-            ));
-        }
-        Ok(false) => {}
-        Err(_) => {
-            return Err(stop_at_work_conflict(
-                Some(session.clone()),
-                "pending tool approval state is unreadable",
-            ));
-        }
+    if approvals.has_pending_for_session(project, agent, session)? {
+        return Err(stop_at_work_conflict(
+            Some(session.clone()),
+            "pending approval or form request",
+        ));
     }
     if let Some(binding) = binding {
         match binding.live_idle() {
@@ -239,20 +272,14 @@ fn verify_idle_in_write_tx(
                 return Err(stop_at_work_conflict(Some(session.clone()), cause));
             }
         }
-        match binding.pending_approvals() {
-            Ok(pending) if pending.is_empty() => {}
-            Ok(_) => {
-                return Err(stop_at_work_conflict(
-                    Some(session.clone()),
-                    "pending tool approval awaits a decision",
-                ));
-            }
-            Err(_) => {
-                return Err(stop_at_work_conflict(
-                    Some(session.clone()),
-                    "live tool approval state is unreadable",
-                ));
-            }
+        let pending = binding
+            .pending_approvals()
+            .map_err(|_| stop_at_work_conflict(Some(session.clone()), "approvals unreadable"))?;
+        if !pending.is_empty() {
+            return Err(stop_at_work_conflict(
+                Some(session.clone()),
+                "pending approval or form request",
+            ));
         }
     }
     Ok(())
@@ -261,13 +288,110 @@ fn verify_idle_in_write_tx(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::harness::{AdapterBinding, HarnessBinding, Observation, StopPolicy};
     use crate::process::owned::{LifecycleMetadata, SessionPhase};
     use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
     use se_store::Snapshot;
     use se_types::{LifecycleId, Named, Read};
+    use std::sync::atomic::AtomicBool;
+
+    struct LateBusyBinding {
+        busy_now: AtomicBool,
+        flip_busy_on_latch: bool,
+        latched: AtomicBool,
+    }
+
+    impl AdapterBinding for LateBusyBinding {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn provider(&self) -> se_types::Provider {
+            se_types::Provider::Acp
+        }
+        fn arm(&self, _wake: &Arc<tokio::sync::Notify>) -> Result<()> {
+            Ok(())
+        }
+        fn observe(&self, _capture: bool) -> Observation {
+            Observation::default()
+        }
+        fn live_idle(&self) -> LiveIdle {
+            if self.busy_now.load(Ordering::Acquire) {
+                LiveIdle::AtWork("turn started right before commit")
+            } else {
+                LiveIdle::Idle
+            }
+        }
+        fn try_latch_idle_stop(&self) -> LiveIdle {
+            if self.busy_now.load(Ordering::Acquire) {
+                return LiveIdle::AtWork("already busy");
+            }
+            self.latched.store(true, Ordering::Release);
+            if self.flip_busy_on_latch {
+                self.busy_now.store(true, Ordering::Release);
+            }
+            LiveIdle::Idle
+        }
+        fn release_idle_stop_latch(&self) {
+            self.latched.store(false, Ordering::Release);
+        }
+        fn stop_policy(&self) -> StopPolicy {
+            StopPolicy::default()
+        }
+    }
+
+    fn sample_commit_work(
+        f: &crate::process::live_work::tests::RootedAgent,
+        admission: se_store::Admission,
+        binding: Arc<LateBusyBinding>,
+    ) -> Result<Work> {
+        let meta = LifecycleMetadata {
+            project: Named {
+                id: f.project.clone(),
+                name: "proj".into(),
+            },
+            agent: Named {
+                id: f.a.clone(),
+                name: "worker".into(),
+            },
+            owner: f.owner.clone(),
+            session: SessionId::from_parts(1_700_000_000_000, [0x42; 10])?,
+            lifecycle: LifecycleId::from_parts(1_700_000_000_000, [0x43; 10])?,
+            request: IdempotencyKey::new("recovered-idle-test")?,
+            conversation: Read::Absent {
+                checked: "test".into(),
+            },
+            model: None,
+            provider: se_store::Provider::Acp,
+            capture: false,
+            attended: false,
+            ephemeral_one_shot: false,
+        };
+        let mut work = Work::recovered(meta, admission);
+        work.session = SessionPhase::Active;
+        work.binding = Some(HarnessBinding::new(binding));
+        Ok(work)
+    }
+
+    fn sample_identity(work: &Work) -> ProcessIdentityRecord {
+        ProcessIdentityRecord {
+            record: work.meta.lifecycle.clone(),
+            principal: se_store::Actor::Agent(work.meta.agent.id.clone()),
+            session: Some(work.meta.session.clone()),
+            root_identity: se_store::RootIdentityState::NoChildCreated,
+            instance: se_store::RecordedIdentity::Absent {
+                reason: "test".into(),
+            },
+            custody: se_store::NativeCustody {
+                format_version: 1,
+                record: Vec::new(),
+            },
+            containment: se_store::ContainmentFact::NotLaunched,
+        }
+    }
 
     #[test]
-    fn late_at_work_refusal_keeps_custody_key_unset() -> crate::runtime::test_support::Check {
+    fn late_at_work_refusal_inside_commit_releases_latch_and_keeps_custody_key_unset()
+    -> crate::runtime::test_support::Check {
         let f = crate::process::live_work::tests::rooted_agent()?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -277,36 +401,22 @@ mod tests {
             let coordinator =
                 LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
             let admission = coordinator.owner_project_admission(&f.project);
-            let meta = LifecycleMetadata {
-                project: Named {
-                    id: f.project.clone(),
-                    name: "proj".into(),
-                },
-                agent: Named {
-                    id: f.a.clone(),
-                    name: "worker".into(),
-                },
-                owner: f.owner.clone(),
-                session: SessionId::from_parts(1_700_000_000_000, [0x42; 10])?,
-                lifecycle: LifecycleId::from_parts(1_700_000_000_000, [0x43; 10])?,
-                request: IdempotencyKey::new("recovered-idle-test")?,
-                conversation: Read::Absent {
-                    checked: "test".into(),
-                },
-                model: None,
-                provider: se_store::Provider::Acp,
-                capture: false,
-                attended: false,
-                ephemeral_one_shot: false,
-            };
-            let mut work = Work::recovered(meta, admission.clone());
-            work.session = SessionPhase::Active;
-            let job = Arc::new(Job::new(work, [0; 32], None));
+            let probe = Arc::new(LateBusyBinding {
+                busy_now: AtomicBool::new(false),
+                flip_busy_on_latch: true,
+                latched: AtomicBool::new(false),
+            });
+            let job = Arc::new(Job::new(
+                sample_commit_work(&f, admission.clone(), probe.clone())?,
+                [0; 32],
+                None,
+            ));
+            // Clear mail_pending so pre-commit sync check passes and commit_fenced is entered.
+            job.mail_pending.store(false, Ordering::Release);
             let key = IdempotencyKey::new("late-refusal-key")?;
             {
                 let mut locked = job.lock().await;
                 let work = locked.control()?;
-                assert!(work.custody.key.is_none());
                 let agent_id = f.a.clone();
                 let previous = coordinator
                     .store
@@ -321,21 +431,31 @@ mod tests {
                         .map(|target| target.principal)
                     })
                     .await?;
-                let identity = ProcessIdentityRecord {
-                    record: work.meta.lifecycle.clone(),
-                    principal: se_store::Actor::Agent(work.meta.agent.id.clone()),
-                    session: Some(work.meta.session.clone()),
-                    root_identity: se_store::RootIdentityState::NoChildCreated,
-                    instance: se_store::RecordedIdentity::Absent {
-                        reason: "test".into(),
-                    },
-                    custody: se_store::NativeCustody {
-                        format_version: 1,
-                        record: Vec::new(),
-                    },
-                    containment: se_store::ContainmentFact::NotLaunched,
-                };
-                let err = coordinator
+                let identity = sample_identity(work);
+                // 1. Pre-existing StopRequested refuses conditional stop without setting custody key.
+                let already_stopping = coordinator
+                    .admit_stop_requested_guarded(
+                        work,
+                        StopRequestedCommit {
+                            previous: previous.clone(),
+                            identity: identity.clone(),
+                            from: ProcessState::StopRequested,
+                            stop_key: Some(key.clone()),
+                        },
+                        Some(&job),
+                        &bound()?,
+                    )
+                    .await
+                    .err()
+                    .ok_or("StopRequested head must refuse if_idle")?;
+                assert!(matches!(
+                    already_stopping,
+                    StopOutcomeError::Precondition(_)
+                ));
+                assert!(work.custody.key.is_none());
+
+                // 2. Late turn observed inside commit_fenced refuses, releases latch, leaves key unset.
+                let late_err = coordinator
                     .admit_stop_requested_guarded(
                         work,
                         StopRequestedCommit {
@@ -349,12 +469,10 @@ mod tests {
                     )
                     .await
                     .err()
-                    .ok_or("late mail_pending must refuse before StopRequested commit")?;
-                assert!(matches!(err, StopOutcomeError::Precondition(_)));
-                assert!(
-                    work.custody.key.is_none(),
-                    "late at_work refusal must not leave work.custody.key installed"
-                );
+                    .ok_or("late turn inside commit_fenced must refuse")?;
+                assert!(matches!(late_err, StopOutcomeError::Precondition(_)));
+                assert!(work.custody.key.is_none());
+                assert!(!probe.latched.load(Ordering::Acquire));
             }
             assert!(coordinator.shutdown(&bound()?).await?.complete);
             drop(coordinator);
