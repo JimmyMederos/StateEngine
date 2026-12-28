@@ -61,6 +61,46 @@ pub struct ForceSelection {
     pub sessions: Vec<SessionId>,
 }
 
+/// A live external seat holds this agent.
+fn live_external_seat(control: &se_store::ControlTarget) -> bool {
+    control.sessions.iter().any(|head| {
+        matches!(
+            head.current.body,
+            se_store::EventBody::SessionPrepared { .. }
+                | se_store::EventBody::SessionActivated { .. }
+        ) && matches!(
+            &head.original.as_deref().unwrap_or(&head.current).body,
+            se_store::EventBody::SessionPrepared {
+                surface: Some(se_store::SessionSurface::External),
+                ..
+            }
+        )
+    })
+}
+
+/// The same inventory decides which launch requires explicit confirmation
+/// and whether force can replace the selected sessions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TakeoverGate {
+    NoWork,
+    ExternalSeat,
+    RetrySetup,
+    Confirmation,
+}
+
+pub fn takeover_gate(control: &se_store::ControlTarget) -> TakeoverGate {
+    if control.processes.is_empty() && control.sessions.is_empty() {
+        TakeoverGate::NoWork
+    } else if live_external_seat(control) {
+        TakeoverGate::ExternalSeat
+    } else if matches!(&control.latest_session, Read::Present { value } if retryable_attended_setup(value))
+    {
+        TakeoverGate::RetrySetup
+    } else {
+        TakeoverGate::Confirmation
+    }
+}
+
 fn headless() -> bool {
     true
 }

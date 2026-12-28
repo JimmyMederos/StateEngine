@@ -6,6 +6,19 @@ use std::{
     path::PathBuf,
 };
 
+/// Why the original session still needs reconciliation. Human diagnostics
+/// can change independently of these persisted and public wire values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryPendingReason {
+    ReviewerNotPerson,
+    ProviderRefused,
+    ProviderSilent,
+    ProviderGone,
+    OwnershipUnproved,
+    Unknown,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "encoding", content = "units", rename_all = "snake_case")]
 pub enum PathEncoding {

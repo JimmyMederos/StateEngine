@@ -92,9 +92,6 @@ macro_rules! aux_codec {
             // Names after a semicolon belong to the separate payload table.
             typed {
                 "process.registered" => ProcessRegistered { identity, initial }
-                "process.transition" => ProcessTransition {
-                    process, identity, expected, from, to, observation, outcome, containment
-                }
                 "session.activated" => SessionActivated {
                     session, expected, incumbent, process, containment, witnesses
                 }

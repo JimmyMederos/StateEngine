@@ -137,7 +137,7 @@ impl SqliteSnapshot {
             "project_id=? AND agent_id=? AND session_id=?",
             &[&project, &agent, &session],
             Some("first_seq"),
-            &|seq| self.control_event(seq, &target),
+            &|seq| self.control_event(seq, &target, StoreErrorCode::Corrupt),
         )
     }
     /// The control target's non-present read, or `None` once this caller may
@@ -177,7 +177,9 @@ impl SqliteSnapshot {
             "project_id=? AND process_id=?",
             &[&project, &process],
             Some("first_seq"),
-            &|seq| self.control_event(seq, &target),
+            // The caller selected this lifecycle by ID. A different
+            // agent's process is outside its grant.
+            &|seq| self.control_event(seq, &target, StoreErrorCode::ScopeMismatch),
         )
     }
     /// Refuse unless this caller may reopen `target`'s saved conversation:
@@ -236,7 +238,9 @@ impl SqliteSnapshot {
         let p = self.project_bytes()?;
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
         let a = key(&self.db, "agent", target.as_str(), &scope, false)?;
-        let load = |seq| self.control_event(seq, &target);
+        // These heads were selected by target. A foreign fact means the
+        // projection is inconsistent, independent of the caller's grant.
+        let load = |seq| self.control_event(seq, &target, StoreErrorCode::Corrupt);
         let principal = match self.head_with(
             "principals",
             "project_id=? AND principal_id=? AND principal_kind='agent'",
@@ -413,7 +417,12 @@ impl SqliteSnapshot {
     }
     /// Only the target's own metadata, session and process facts load here;
     /// every other kind, including runtime ownership facts, refuses.
-    fn control_event(&self, seq: i64, target: &AgentId) -> StoreResult<StoredEvent> {
+    fn control_event(
+        &self,
+        seq: i64,
+        target: &AgentId,
+        mismatch: StoreErrorCode,
+    ) -> StoreResult<StoredEvent> {
         let e = load_event(&self.db, seq, &self.info)
             .map_err(|error| context(error, &self.path, StoreIoStage::ReadSnapshot))?;
         let about_target = e.header.scope == self.scope.admission.scope
@@ -427,7 +436,7 @@ impl SqliteSnapshot {
             };
         if !about_target {
             return Err(fail(
-                StoreErrorCode::ScopeMismatch,
+                mismatch,
                 "control target read reached a fact outside the target's metadata",
             ));
         }

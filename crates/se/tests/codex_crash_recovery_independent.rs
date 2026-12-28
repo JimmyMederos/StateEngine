@@ -50,3 +50,23 @@ fn runtime_crash_preserves_a_provider_that_refuses_reconnect()
 -> Result<(), Box<dyn std::error::Error>> {
     judge("refused")
 }
+
+#[test]
+fn recovery_classifies_reviewer_failure() -> Result<(), Box<dyn std::error::Error>> {
+    judge("reviewer")
+}
+
+#[test]
+fn recovery_classifies_gone_failure() -> Result<(), Box<dyn std::error::Error>> {
+    judge("gone")
+}
+
+#[test]
+fn recovery_classifies_ownership_failure() -> Result<(), Box<dyn std::error::Error>> {
+    judge("ownership")
+}
+
+#[test]
+fn recovery_classifies_unexpected_failure() -> Result<(), Box<dyn std::error::Error>> {
+    judge("unexpected")
+}

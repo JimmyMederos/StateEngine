@@ -265,6 +265,7 @@ fn submit_capture_and_end(
                 from: ProcessState::Running,
                 to: ProcessState::Exited,
                 observation: start_event,
+                recovery_reason: None,
                 outcome: "exited cleanly".into(),
                 containment: ContainmentFact::NotLaunched,
             },

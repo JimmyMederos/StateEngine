@@ -14,6 +14,15 @@ struct Record {
     #[cfg(unix)]
     inode: u64,
 }
+#[cfg(any(unix, windows))]
+fn endpoint_failure(error: SeError) -> SeError {
+    if error.recovery_reason().is_some() {
+        error
+    } else {
+        error.with_recovery_reason(se_types::RecoveryPendingReason::OwnershipUnproved)
+    }
+}
+
 impl CodexHarness {
     pub(super) fn validate_socket(
         socket: &Path,
@@ -49,6 +58,7 @@ impl CodexHarness {
                     "Codex recovery",
                     "original private rendezvous record is absent",
                 )
+                .with_recovery_reason(se_types::RecoveryPendingReason::ProviderGone)
             })?;
         let value: Record = serde_json::from_slice(&file.read(8192).map_err(native_error)?)
             .map_err(|e| se_core::scope::unreadable("Codex recovery record", &e.to_string()))?;
@@ -61,9 +71,9 @@ impl CodexHarness {
         }
         let socket = value.socket.to_local()?;
         #[cfg(unix)]
-        endpoint::recover(&socket, record, session)?;
+        endpoint::recover(&socket, record, session).map_err(endpoint_failure)?;
         #[cfg(windows)]
-        crate::codex_endpoint::recover(&socket, record, session)?;
+        crate::codex_endpoint::recover(&socket, record, session).map_err(endpoint_failure)?;
         Ok(socket)
     }
     pub async fn prepare_socket(&self, request: &HarnessRequest, cx: &CallContext) -> Result<()> {

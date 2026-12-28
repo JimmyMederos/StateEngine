@@ -114,3 +114,37 @@ fn creator_controls_the_owner_launch_of_its_child() -> Check {
     drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
     Ok(())
 }
+
+#[test]
+fn control_inventory_distinguishes_caller_refusal_from_an_unrelated_head() -> Check {
+    let f = Fixture::new()?;
+    let (direct, lease) = f.direct()?;
+    direct.close()?;
+    drop(lease);
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let mut guest = reader.snapshot(ReadScope {
+        admission: f.admission(Scope::Project(f.project.clone()), Actor::Guest),
+        visibility: Visibility::Guest,
+    })?;
+    assert!(
+        matches!(guest.control_target(f.a.clone()), Err(error) if error.code == StoreErrorCode::ScopeMismatch)
+    );
+    drop(guest);
+
+    // Keep the events intact but point one agent's projection at the other's
+    // registration. Even the owner must see a failed inventory read.
+    let db = rusqlite::Connection::open(f.options.state_directory.join("state.db"))?;
+    assert_eq!(db.execute(
+        "UPDATE principals SET last_seq=(SELECT max(last_seq) FROM principals WHERE principal_kind='agent')
+         WHERE first_seq=(SELECT min(first_seq) FROM principals WHERE principal_kind='agent')",
+        [],
+    )?, 1);
+    drop(db);
+    let mut owner = reader.snapshot(f.scoped(Visibility::Owner))?;
+    let error = owner
+        .control_target(f.a.clone())
+        .err()
+        .ok_or("foreign head accepted")?;
+    assert_eq!(error.code, StoreErrorCode::Corrupt);
+    Ok(())
+}

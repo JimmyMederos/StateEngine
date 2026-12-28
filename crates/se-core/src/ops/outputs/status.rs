@@ -93,9 +93,37 @@ fn unavailable_history() -> String {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct PendingFact {
+    #[serde(flatten, default, deserialize_with = "PendingRecovery::optional")]
+    pub recovery: Option<PendingRecovery>,
     pub what: String,
     pub since: Option<String>,
     pub detail: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PendingRecovery {
+    pub session_id: SessionId,
+    #[serde(flatten)]
+    pub advice: super::RecoveryPending,
+}
+impl PendingRecovery {
+    fn optional<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            session_id: Option<SessionId>,
+            #[serde(flatten)]
+            advice: super::agent::RecoveryFields,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        match (fields.session_id, fields.advice.decode()?) {
+            (None, None) => Ok(None),
+            (Some(session_id), Some(advice)) => Ok(Some(Self { session_id, advice })),
+            _ => Err(serde::de::Error::custom(
+                "expected a recovery session ID and advice together",
+            )),
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectSummary {
@@ -111,6 +139,12 @@ pub struct ProjectSummary {
 /// distinct from repository `ProjectSummary` rows and never part of `projects`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ChiefStatusSummary {
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "super::RecoveryPending::optional"
+    )]
+    pub recovery: Option<super::RecoveryPending>,
     pub home_id: ProjectId,
     pub agent_id: AgentId,
     pub name: String,
@@ -178,4 +212,30 @@ pub struct StatusOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<Read<Vec<super::PeerRow>>>,
     pub next: NextStep,
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn pending_recovery_keeps_session_and_refuses_unknown_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = SessionId::from_parts(1_700_000_000_000, [1; 10])?;
+        let mut wire = serde_json::json!({
+            "session_id": id, "what":"recovery", "detail":"diagnostic",
+            "recovery_reason":"unknown", "recovery_actions_error":"inventory unavailable"
+        });
+        let fact: PendingFact = serde_json::from_value(wire.clone())?;
+        let recovery = fact.recovery.ok_or("lost recovery")?;
+        assert_eq!(recovery.session_id, id);
+        assert!(recovery.advice.allowed_next_actions.is_none());
+        wire["recovery_reason"] = serde_json::json!("future_reason");
+        assert!(serde_json::from_value::<PendingFact>(wire.clone()).is_err());
+        wire["recovery_reason"] = serde_json::json!("unknown");
+        wire["recovery_actions_error"] = serde_json::Value::Null;
+        wire["allowed_next_actions"] = serde_json::json!(["future_action"]);
+        assert!(serde_json::from_value::<PendingFact>(wire).is_err());
+        Ok(())
+    }
 }

@@ -300,6 +300,7 @@ fn remote_row(
             state: "unverified".into(),
         },
         resume: ResumeCommand {
+            recovery: None,
             ready: false,
             mode: "unavailable".into(),
             reason: None,

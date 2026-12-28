@@ -94,6 +94,7 @@ fn render_launch_with_workspace(
         containment: "contained".into(),
         containment_cause: None,
         resume: ResumeCommand {
+            recovery: None,
             ready: false,
             mode: "fresh".into(),
             reason: None,
@@ -336,6 +337,7 @@ fn non_main_and_custom_profile_notes_point_to_config_set() -> Result<(), Box<dyn
         containment: "contained".into(),
         containment_cause: None,
         resume: ResumeCommand {
+            recovery: None,
             ready: false,
             mode: "fresh".into(),
             reason: None,

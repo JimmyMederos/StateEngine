@@ -12,7 +12,7 @@ impl LaunchCoordinator {
             return Ok(());
         };
         for name in self.store.fault.failed_routes()? {
-            status.value.pending.push(se_core::ops::PendingFact { what: name.into(), since: None, detail: "This listener route failed; retry is bounded to once per minute while other routes and native sessions remain available.".into() });
+            status.value.pending.push(se_core::ops::PendingFact { recovery: None, what: name.into(), since: None, detail: "This listener route failed; retry is bounded to once per minute while other routes and native sessions remain available.".into() });
         }
         let jobs = self
             .jobs
@@ -31,7 +31,19 @@ impl LaunchCoordinator {
                 .lock()
                 .map_err(|_| error("session task status", "fault diagnostic is poisoned"))?;
             if let Some(reason) = fault.as_ref() {
+                // Keep the original task diagnostic and attach it to the
+                // exact session already observed in this status snapshot.
+                if let Some(fact) = status.value.pending.iter_mut().find(|fact| {
+                    fact.recovery
+                        .as_ref()
+                        .is_some_and(|pending| pending.session_id == job.session)
+                }) {
+                    fact.what = format!("session task {}", job.lifecycle);
+                    fact.detail.clone_from(reason);
+                    continue;
+                }
                 status.value.pending.push(se_core::ops::PendingFact {
+                    recovery: None,
                     what: format!("session task {}", job.lifecycle),
                     since: None,
                     detail: reason.clone(),

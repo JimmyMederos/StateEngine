@@ -167,8 +167,14 @@ fn check(socket: &Path, record: &Path, session: &SessionId, publish_new: bool) -
         .parent()
         .ok_or_else(|| failure("missing listen parent"))?;
     same_directory(parent, &value)?;
-    let observed = ObjectId::local_socket(socket)
-        .map_err(|e| failure(&format!("listen leaf is not the local socket: {e}")))?;
+    let observed = ObjectId::local_socket(socket).map_err(|e| {
+        let error = failure(&format!("listen leaf is not the local socket: {e}"));
+        if e.kind() == std::io::ErrorKind::NotFound {
+            error.with_recovery_reason(se_types::RecoveryPendingReason::ProviderGone)
+        } else {
+            error
+        }
+    })?;
     match leaf(record, session)? {
         Some((pinned, _)) if pinned == observed => Ok(()),
         Some(_) => Err(failure("the socket leaf was replaced since it was pinned")),

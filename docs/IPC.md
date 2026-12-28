@@ -472,6 +472,64 @@ Both need an Owner's connection: an `owner_proof` caller outside every StateEngi
 
 Environment **values** are never returned, only names: a value written into a permission mapping may be a credential. Arguments are returned as configured, so keep credentials out of them. The CLI's own `se harness list` reads the configuration file itself, without a host, and shows the same fields.
 
+### Recovery after a host restart
+
+When an agent's `session.state` is `"recovery-pending"`, read `recovery_reason` and
+`allowed_next_actions` on either `session` or `resume`. The same fields appear on
+the corresponding `project.status` entry in `pending[]`, keyed by `session_id`,
+and on a recovering Chief of Staff summary. They are omitted for other states.
+The CLI and IPC share these fields in `project.status`, `agent.list` and
+`agent.show` (the agent status result). The human text in `resume.reason` and
+`pending[].detail` remains available for display.
+
+```json
+{
+  "state": "recovery-pending",
+  "recovery_reason": "provider_refused",
+  "allowed_next_actions": ["stop", "forced_launch"]
+}
+```
+
+| `recovery_reason` | What the host observed |
+| --- | --- |
+| `reviewer_not_person` | An approval policy that can prompt did not confirm a human reviewer. |
+| `provider_refused` | The provider rejected the handshake or resume request. |
+| `provider_silent` | The provider did not respond within the recovery window. |
+| `provider_gone` | The original process, connection, endpoint or provider session was missing or closed. |
+| `ownership_unproved` | The host could not prove native ownership, endpoint identity or a completed stop. |
+| `unknown` | The failure is unclassified, including legacy records without a reason and unresolved final transcript capture. |
+
+`allowed_next_actions` describes the current control inventory. `stop` selects
+`agent.stop` for this session. Supply its ID as `expected_session_id` to guard
+against a replacement. `forced_launch` selects `agent.launch` with `force: true`
+(CLI `launch --force`). This explicitly authorizes replacing the selected work
+and stopping managed jobs. An ordinary launch can return
+`launch-confirmation-required`. A live external seat blocks forced takeover.
+
+For the Chief of Staff, scope IPC requests to the coordination home and set
+`target_agent_id` to the Chief's agent ID. The owner CLI translates
+`se chief stop` to `agent.stop` and `se chief launch --force` to `agent.launch`
+with `force: true`. Direct IPC calls to `chief.stop` and `chief.launch` are
+rejected.
+
+An empty list means neither recovery action is offered for this snapshot.
+This includes a live external seat, a caller without control permission and
+a session whose native ownership was released. After `stop --release`, another
+stop can only replay the incomplete release receipt. Ordinary launch can
+proceed without takeover when there is no live work. Retired agents and
+temporary agents past their launch lifetime cannot be forcibly relaunched.
+
+If the control inventory could not be read, `allowed_next_actions` is omitted
+and `recovery_actions_error` describes the problem. The session's reason and
+native liveness remain available. Refresh status before choosing an action.
+Older hosts may omit both fields.
+
+The host rechecks authority, delegation limits, selection, native custody and provider readiness
+when executing a request. An offered action can still fail, for example if
+the session changed or its original transcript remains unavailable. Refresh
+status after a failure. Recovery reasons are saved with process transition
+facts, while actions are computed on each read. No store migration is required.
+
 ### Agent list filters and seat states (`agent.list_filters`)
 
 `agent.list` takes two more filters, and the CLI has `se agent list --only-temp` and `--only-active`. Both default to `false`, both may be set, and both apply before `limit`: a page counts only matching agents, and is short only when it is the last one or reaches its byte limit. A `cursor` belongs to the filters that made it; with others it is refused with `cursor-invalid`.
