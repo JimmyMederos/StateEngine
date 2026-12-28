@@ -46,29 +46,33 @@ fn forward_once<R: se_store::ReadStore>(
     } else {
         super::setup::uncommitted(running_endpoint(files, operation.meta().name))?
     };
-    let pre_send = |result| {
+    fn pre_send<T>(automatic: bool, result: Result<T>) -> Result<T> {
         if automatic {
             result
         } else {
             super::setup::uncommitted(result)
         }
-    };
+    }
     // Bootstrap has its own se-up budget before any operation is submitted.
     // The ensuing call still gets its bounded IPC budget; a slow
     // but successful bootstrap must not leave just milliseconds for custody.
     // Forgetting rewrites the store and replaces its backups, which grows with its size.
-    let bound = pre_send(match operation.call_budget() {
-        CallBudget::Erasure => se_host::lifecycle_bound::erasure_deadline(&cx.home),
-        CallBudget::Launch => Deadline::new(lease::CLIENT_LAUNCH_TIMEOUT, options.cancelled),
-        CallBudget::Ordinary | CallBudget::Watch | CallBudget::MailWait(_) => {
-            if automatic {
-                Deadline::from_options(&options)
-            } else {
-                Ok(bound)
+    let bound = pre_send(
+        automatic,
+        match operation.call_budget() {
+            CallBudget::Erasure => se_host::lifecycle_bound::erasure_deadline(&cx.home),
+            CallBudget::Launch => Deadline::new(lease::CLIENT_LAUNCH_TIMEOUT, options.cancelled),
+            CallBudget::Ordinary | CallBudget::Watch | CallBudget::MailWait(_) => {
+                if automatic {
+                    Deadline::from_options(&options)
+                } else {
+                    Ok(bound)
+                }
             }
-        }
-    })?;
+        },
+    )?;
     pre_send(
+        automatic,
         se_proc::native_ipc::restore_image_hint(
             &files.0,
             target.image_sha256,
@@ -78,12 +82,12 @@ fn forward_once<R: se_store::ReadStore>(
         .map_err(cache_error),
     )?;
     let remove_all = matches!(&operation, AnyOp::ProjectRemove(input) if input.all);
-    let credential = pre_send(execute::credential(cx, files))?;
+    let credential = pre_send(automatic, execute::credential(cx, files))?;
     let observation = caller
         .owner
         .as_ref()
         .map(|owner| owner.native_observation());
-    let options = pre_send(bound_options(target.generation, &bound))?;
+    let options = pre_send(automatic, bound_options(target.generation, &bound))?;
     let output = match operation {
         AnyOp::ClientWatch(i) if i.follow => {
             cx.watch
@@ -286,7 +290,7 @@ pub(super) fn execute_direct(
     lease: super::files::DirectLease<&super::files::Files>,
 ) -> Result<AnyOutput> {
     use se_core::scope;
-    use se_store::{SqliteFactory, StoreFactory, StoreOptions};
+    use se_store::{DirectStore, SqliteFactory, StoreFactory, StoreOptions};
     use std::time::Duration;
     let store_options = StoreOptions {
         state_directory: cx.home.clone(),
