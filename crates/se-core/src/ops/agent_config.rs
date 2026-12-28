@@ -235,6 +235,13 @@ fn replay_target<R: Snapshot>(key: &IdempotencyKey, cx: &mut Cx<'_, R>) -> Resul
         }
     }
 }
+/// The agent whose settings `selector` may still change here.
+fn changeable<R: Snapshot>(selector: &str, cx: &mut Cx<'_, R>) -> Result<AgentId> {
+    let agent = agent(selector, cx)?;
+    super::agent_transfer::refuse_moved("config.set", &agent, cx.read)?;
+    Ok(agent)
+}
+
 pub fn set<R: Snapshot>(
     kernel: &Kernel,
     input: ConfigSet,
@@ -259,7 +266,7 @@ pub fn set<R: Snapshot>(
     }
     let agent = match replay_target(&input.idempotency_key, cx)? {
         Some(agent) => agent,
-        None => agent(selector, cx)?,
+        None => changeable(selector, cx)?,
     };
     // A managed agent changes only its own settings that any caller may.
     match &cx.admission.actor {

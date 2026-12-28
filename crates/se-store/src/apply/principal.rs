@@ -37,6 +37,7 @@ pub(super) fn apply(
             final_session,
             ..
         } => retire(x, &agent, final_session.as_ref()),
+        AgentMoved { agent, to, through } => super::moved::apply(x, &agent, &to, through),
         ProfileSaved { agent, profile, .. } => save_profile(x, &agent, &profile, authority),
         GrantRecorded {
             principal,
@@ -282,13 +283,24 @@ pub(super) fn refuse_retired(
         )
         .optional()
         .map_err(sql)?;
-    if matches!(retired, Some(Some(_))) {
-        return Err(invalid_transition(RETIRED_REFUSAL));
+    match retired.flatten() {
+        Some(closed) => Err(super::moved::closed_refusal(c, info, closed)),
+        None => Ok(()),
+    }
+}
+
+fn refuse_live_work(c: &Connection, project: &[u8], target: &[u8]) -> StoreResult<()> {
+    if has_live_work(c, project, target)? {
+        return Err(invalid_transition(
+            "cannot retire an agent while it still has live sessions or unreleased processes",
+        ));
     }
     Ok(())
 }
 
-fn refuse_live_work(c: &Connection, project: &[u8], target: &[u8]) -> StoreResult<()> {
+/// Whether the agent has a prepared or active session, or a process whose
+/// ownership is not released.
+pub(super) fn has_live_work(c: &Connection, project: &[u8], target: &[u8]) -> StoreResult<bool> {
     let has_live_session: bool = c
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=? AND agent_id=? AND state IN ('prepared','active'))",
@@ -303,12 +315,7 @@ fn refuse_live_work(c: &Connection, project: &[u8], target: &[u8]) -> StoreResul
             |r| r.get(0),
         )
         .map_err(sql)?;
-    if has_live_session || has_unreleased_process {
-        return Err(invalid_transition(
-            "cannot retire an agent while it still has live sessions or unreleased processes",
-        ));
-    }
-    Ok(())
+    Ok(has_live_session || has_unreleased_process)
 }
 
 fn retire(
@@ -398,7 +405,7 @@ fn retire(
     crate::remote::helper_sender_retired(c, &header.scope, agent)
 }
 
-pub(super) fn validate_role(role: &str) -> StoreResult<()> {
+pub(crate) fn validate_role(role: &str) -> StoreResult<()> {
     if role.len() > 512 || role.contains('\0') || se_types::terminal::line(role) != role {
         return Err(invalid(
             "principal role must be single-line UTF-8 text of at most 512 bytes without control or BiDi characters",
@@ -533,6 +540,9 @@ pub(super) fn record_grant(
             StoreErrorCode::CreatorControlRefused,
             "only owner may change grants",
         ));
+    }
+    if let Actor::Agent(agent) = principal {
+        super::moved::refuse(x, agent)?;
     }
     x.c.execute(
         "INSERT INTO grants(scope_key,principal_id,grant_key,revision,last_seq,active) VALUES(?,?,?,?,?,?)

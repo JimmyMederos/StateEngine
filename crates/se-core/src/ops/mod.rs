@@ -41,6 +41,7 @@ pub mod adoption;
 pub mod agent;
 pub mod agent_launch;
 pub mod agent_stop;
+pub mod agent_transfer;
 pub mod agent_wake;
 pub mod delegate;
 pub mod process_commit;
@@ -54,6 +55,9 @@ pub mod store_forget;
 pub mod store_restore;
 pub use agent_launch::{AgentLaunch, LaunchPending, LaunchPendingState, LaunchReply, LaunchResult};
 pub use agent_stop::{AgentStop, StopResult};
+pub use agent_transfer::{
+    AgentExport, AgentExportOutput, AgentImport, AgentImportOutput, AgentMove, AgentMoveOutput,
+};
 pub use agent_wake::{AgentWake, WakeResult};
 pub use delegate::{
     DelegateCancel, DelegateCancelOutput, DelegateHandoff, DelegateStart, DelegateStartOutput,
@@ -333,6 +337,9 @@ ops! {
     AgentCreate => AgentCreate, AgentReceipt, key[idempotency_key], ("agent.create",leaf(&["agent","add"]),tool("stateengine_agent_create","Create an agent","Save an agent/profile without launching. Requires your current create grant."),Either,false,Never,Write,Project,HostForWrites,"se.agent-receipt",AgentReceipt,&["E3","J2","J4"]);
     AgentRename => AgentRename, AgentReceipt, key[idempotency_key], ("agent.rename",leaf(&["agent","rename"]),no_mcp("owner controls identity labels"),Owner,false,Never,Write,Project,HostForWrites,"se.agent-receipt",AgentReceipt,&["J2","J3","J4"]);
     AgentConfigure => AgentConfigure, AgentReceipt, key[idempotency_key], ("agent.configure",leaf(&["agent","configure"]),no_mcp("Only the owner configures saved agents; use se agent configure from an owner terminal."),Owner,false,Never,Write,Project,HostForWrites,"se.agent-receipt",AgentReceipt,&["J2","J3","J4"]);
+    AgentExport => AgentExport, AgentExportOutput, key[], ("agent.export",leaf(&["agent","export"]),no_mcp("Only the owner carries an agent's settings and history out of a data home."),Owner,false,Never,Read,Project,None,"se.agent-export",AgentExport,&["J3"]);
+    AgentMove => AgentMove, AgentMoveOutput, key[idempotency_key], ("agent.move",CliExposure::Leaf {path:&["agent","export"],hidden:false,select:Selector::Flag("move-to")},no_mcp("Only the owner moves an agent to another data home; use se agent export --move-to."),Owner,false,Never,Write,Project,HostForWrites,"se.agent-move",AgentMove,&["J3"]);
+    AgentImport => AgentImport, AgentImportOutput, key[idempotency_key], ("agent.import",leaf(&["agent","import"]),no_mcp("Only the owner brings an agent into a data home; use se agent import."),Owner,false,Never,Write,Project,HostForWrites,"se.agent-import",AgentImport,&["J3"]);
     Resume => Resume, ResumeOutput, key[], ("continuity.resume",leaf(&["resume"]),tool("stateengine_resume","Restore your context","Restore your context; omitted detail names full reads. Does not acknowledge mail."),Either,false,Never,Read,Project,None,"se.resume",Resume,&["J3","J4"]);
     HandoffExport => HandoffExport, HandoffOutput, key[], ("handoff.export",leaf(&["handoff","export"]),tool("stateengine_handoff_export","Export context handoff","Export a bounded, model-agnostic context handoff from committed turns, working state and active decisions."),Either,false,Never,Read,Project,None,"se.handoff",Handoff,&["J3","J4"]);
     SessionContext => SessionContextRequest, SessionContextOutput, key[], ("session.context",CliExposure::Leaf{path:&["session","context"],hidden:true,select:Selector::Always},no_mcp("Harness/Grapt context uses the verified bound session; model tools use stateengine_resume."),Session,false,Never,Read,Session,None,"secode.session-context",SessionContext,&["J2","J3"]);
@@ -433,21 +440,18 @@ impl AnyOp {
         &self,
         configuration: Option<&se_config::config_policy::ConfigFile>,
     ) -> Result<bool> {
+        let bypasses = |profile: Option<&str>| {
+            profile.is_some_and(|name| agent_config::profile_is_custom_bypass(name, configuration))
+        };
+        if let Self::AgentImport(input) = self {
+            return Ok(bypasses(Some(&input.saved_profile()?)));
+        }
         Ok(self.requires_human_terminal()?
             || matches!(self, Self::ConfigSet(input)
                 if agent_config::selects_bypass(input, configuration))
-            || matches!(self, Self::ProjectInit(input)
-            if input.profile.as_deref().is_some_and(|profile| {
-                agent_config::profile_is_custom_bypass(profile, configuration)
-            }))
-            || matches!(self, Self::AgentCreate(input)
-            if input.profile.as_deref().is_some_and(|profile| {
-                agent_config::profile_is_custom_bypass(profile, configuration)
-            }))
-            || matches!(self, Self::AgentConfigure(input)
-            if input.profile.as_deref().is_some_and(|profile| {
-                agent_config::profile_is_custom_bypass(profile, configuration)
-            })))
+            || matches!(self, Self::ProjectInit(input) if bypasses(input.profile.as_deref()))
+            || matches!(self, Self::AgentCreate(input) if bypasses(input.profile.as_deref()))
+            || matches!(self, Self::AgentConfigure(input) if bypasses(input.profile.as_deref())))
     }
     /// Whether only the verified owner outside every StateEngine agent tree
     /// may make this call: a person or the owner's own standalone agent.

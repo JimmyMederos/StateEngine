@@ -392,7 +392,7 @@ fn restore_dot_git(verified: &VerifiedWorktree, dot_git_bytes: &[u8]) -> (bool, 
         Ok(reopened) => match reopened.stat_self() {
             Ok((id, _)) if id == verified.root_id => {
                 match reopened.create_child_file_exclusive(OsStr::new(".git"), dot_git_bytes) {
-                    Ok(()) => (true, String::new()),
+                    Ok(_) => (true, String::new()),
                     Err(restore_err) => (false, format!("; failed to restore .git: {restore_err}")),
                 }
             }

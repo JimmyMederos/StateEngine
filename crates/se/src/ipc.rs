@@ -222,16 +222,7 @@ fn one_shot_envelope(
 
 /// Hooks use their closed native request branch with no CLI scope metadata and
 /// no direct-write fallback. The caller retains its source's natural identity.
-pub fn forward_hook(
-    endpoint: &EndpointRecord,
-    credential: ClientCredential,
-    hook: se_host::ClaudeHookInput,
-    options: &ClientOptions,
-) -> Result<AnyOutput> {
-    forward_hook_with_policy(endpoint, credential, hook, options, PreReplyPolicy::Fresh)
-}
-
-pub(crate) fn forward_hook_with_policy(
+pub(crate) fn forward_hook(
     endpoint: &EndpointRecord,
     credential: ClientCredential,
     hook: se_host::ClaudeHookInput,

@@ -1,6 +1,7 @@
 //! Native source admission has finished before the broker awaits any network.
 use super::*;
 use crate::remote::broker::RemoteBroker;
+use se_core::ops::AnyOp;
 use se_types::{Result, SeError};
 use std::sync::Arc;
 pub(crate) mod approvals;
@@ -36,7 +37,7 @@ pub(super) async fn execute(
         deadline,
     )
     .await?;
-    if let se_core::ops::AnyOp::RemoteLaunch(input) = &mut operation {
+    if let AnyOp::RemoteLaunch(input) = &mut operation {
         admit_launch(
             context,
             &call.kernel,
@@ -46,7 +47,7 @@ pub(super) async fn execute(
         )
         .await?;
     }
-    if let se_core::ops::AnyOp::RemoteDelegate(input) = &mut operation {
+    if let AnyOp::RemoteDelegate(input) = &mut operation {
         admit_delegate(
             context,
             &call.kernel,
@@ -62,7 +63,7 @@ pub(super) async fn execute(
         let _retained_status = broker.start_mail(context, source.clone()).await?;
     }
     #[cfg(feature = "remote")]
-    if let (Some(source), se_core::ops::AnyOp::RemoteSend(input)) = (&source, &mut operation) {
+    if let (Some(source), AnyOp::RemoteSend(input)) = (&source, &mut operation) {
         broker
             .prepare_contact(context, source, input, &call.terminal, deadline)
             .await?;
@@ -110,16 +111,17 @@ enum KeptRequest {
 }
 #[cfg(feature = "remote")]
 impl KeptRequest {
+    fn helper(host: &str) -> Self {
+        Self::Helper { host: host.into() }
+    }
+
     /// Only remote operations get this far. The list is whole all the same, so
     /// that whoever adds an operation decides here whether an agent is owed
     /// something after it.
-    fn of(operation: &se_core::ops::AnyOp) -> Option<Self> {
-        use se_core::ops::AnyOp;
+    fn of(operation: &AnyOp) -> Option<Self> {
         Some(match operation {
             AnyOp::RemoteSend(input) => Self::Send(Box::new(input.clone())),
-            AnyOp::RemoteDelegate(input) => Self::Helper {
-                host: input.host.clone(),
-            },
+            AnyOp::RemoteDelegate(input) => Self::helper(&input.host),
             AnyOp::AtlasAugment(_)
             | AnyOp::AtlasAsk(_)
             | AnyOp::AtlasCoverage(_)
@@ -192,6 +194,9 @@ impl KeptRequest {
             | AnyOp::AgentCreate(_)
             | AnyOp::AgentRename(_)
             | AnyOp::AgentConfigure(_)
+            | AnyOp::AgentExport(_)
+            | AnyOp::AgentMove(_)
+            | AnyOp::AgentImport(_)
             | AnyOp::Resume(_)
             | AnyOp::HandoffExport(_)
             | AnyOp::SessionContext(_)
@@ -218,10 +223,7 @@ impl KeptRequest {
 }
 #[cfg(feature = "remote")]
 impl Kept {
-    fn of(
-        operation: &se_core::ops::AnyOp,
-        source: crate::remote::broker::VerifiedSourceSession,
-    ) -> Option<Self> {
+    fn of(operation: &AnyOp, source: crate::remote::broker::VerifiedSourceSession) -> Option<Self> {
         Some(Self {
             source,
             key: operation.idempotency_key()?.clone(),

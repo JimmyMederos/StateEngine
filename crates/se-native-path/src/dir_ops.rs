@@ -137,7 +137,11 @@ impl DirHandle {
 
     /// Exclusively create a direct regular child file by literal name relative
     /// to `self` without following symlinks or reparse points, writing `bytes`.
-    pub fn create_child_file_exclusive(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    /// Only this user may open it: mode 0600 on Unix, a protected owner-only
+    /// DACL on Windows, where nothing else can open it until it is written.
+    /// The identity is read from the handle that created the file, so it never
+    /// names one put in its place. A failed write leaves the file behind.
+    pub fn create_child_file_exclusive(&self, name: &OsStr, bytes: &[u8]) -> io::Result<NodeId> {
         self.0.create_child_file_exclusive(name, bytes)
     }
 

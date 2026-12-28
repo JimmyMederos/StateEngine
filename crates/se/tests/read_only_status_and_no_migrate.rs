@@ -89,8 +89,8 @@ impl Fixture {
 
     fn to_previous_schema(&self) -> Result<(u32, u32), Fault> {
         let current = self.recorded_schema()?;
-        assert_eq!(current, 23, "undo the newest migration here instead");
-        self.rewrite(|db| db.execute_batch("DROP TABLE remote_helpers; PRAGMA user_version=22;"))?;
+        assert_eq!(current, 24, "undo the newest migration here instead");
+        self.rewrite(|db| db.execute_batch("PRAGMA user_version=23;"))?;
         Ok((current - 1, current))
     }
 

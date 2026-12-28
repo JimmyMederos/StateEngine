@@ -243,11 +243,23 @@ fn client_requests(
         claimed_transcript: path.clone(),
         payload: serde_json::Value::Null,
     };
-    let captured = ipc::forward_hook(endpoint, credential()?, hook(), &options())?;
+    let captured = ipc::forward_hook(
+        endpoint,
+        credential()?,
+        hook(),
+        &options(),
+        ipc::PreReplyPolicy::Fresh,
+    )?;
     assert!(
         matches!(captured,se_core::ops::AnyOutput::HookClaude(ref value) if value.value.receipt.is_some())
     );
-    let duplicate = ipc::forward_hook(endpoint, credential()?, hook(), &options())?;
+    let duplicate = ipc::forward_hook(
+        endpoint,
+        credential()?,
+        hook(),
+        &options(),
+        ipc::PreReplyPolicy::Fresh,
+    )?;
     assert!(
         matches!(duplicate,se_core::ops::AnyOutput::HookClaude(ref value) if value.value.receipt.as_ref().is_some_and(|receipt|matches!(receipt.result,se_core::ops::hook::CaptureResult::Duplicate)))
     );

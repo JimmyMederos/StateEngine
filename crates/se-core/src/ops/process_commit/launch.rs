@@ -92,8 +92,10 @@ fn current_control<R: Snapshot>(
         "Restore the current create grant or use the owner's terminal.",
     )?;
     if current.retired {
-        return Err(super::super::process_plan::retired_agent_refusal(
+        return Err(super::super::agent_transfer::closed_refusal(
             "agent.launch",
+            &plan.agent.id,
+            cx.read,
         ));
     }
     if !current.processes.is_empty() {

@@ -139,6 +139,7 @@ fn resolve_captain_selector<R: Snapshot>(
                     .principal_retired(agent.clone())
                     .map_err(|e| store_error(&e))?
                 {
+                    super::agent_transfer::refuse_moved("captain.set", &agent, cx.read)?;
                     return Err(SeError::invalid(
                         "captain",
                         "an active (non-retired) project agent or me",

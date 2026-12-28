@@ -216,10 +216,20 @@ impl Kernel {
         cx: &mut Cx<'_, R>,
         terminal: &crate::admission::HumanTerminal,
     ) -> Result<PlanStep> {
-        use crate::{ops::AnyOp, ports::CustodyPlan};
         if let Some(step) = self.prepare_plan(&op, cx, terminal)? {
             return Ok(step);
         }
+        self.step(op, cx, terminal)
+    }
+
+    /// The step of an operation `prepare_plan` admitted.
+    fn step<R: Snapshot>(
+        &self,
+        op: crate::ops::AnyOp,
+        cx: &mut Cx<'_, R>,
+        terminal: &crate::admission::HumanTerminal,
+    ) -> Result<PlanStep> {
+        use crate::{ops::AnyOp, ports::CustodyPlan};
         match op {
             AnyOp::AtlasAsk(input) => plan_atlas_read(crate::ops::AtlasRead::Ask(input)),
             AnyOp::AtlasFind(input) => plan_atlas_read(crate::ops::AtlasRead::Find(input)),
@@ -279,6 +289,9 @@ impl Kernel {
             AnyOp::AgentCreate(input) => plan_agent_create(self, input, cx),
             AnyOp::AgentRename(input) => plan_agent_rename(self, input, cx),
             AnyOp::AgentConfigure(input) => plan_agent_configure(self, input, terminal, cx),
+            AnyOp::AgentExport(input) => plan_agent_export(self, &input, cx),
+            AnyOp::AgentMove(input) => crate::ops::agent_transfer::plan_move(self, input, cx),
+            AnyOp::AgentImport(input) => plan_agent_import(self, input, cx),
             AnyOp::MessageRead(input) => plan_message_read(self, input, cx),
             AnyOp::MessageAck(input) => plan_message_ack(self, input, cx),
             AnyOp::MessageDismiss(input) => plan_message_dismiss(self, input, cx),
@@ -347,6 +360,12 @@ impl Kernel {
             }
             Then::AgentConfigure(then) => {
                 Ok(crate::ops::agent::configure_committed(then, receipt, cx)?.into())
+            }
+            Then::AgentMove(then) => {
+                Ok(crate::ops::agent_transfer::move_committed(then, receipt, cx)?.into())
+            }
+            Then::AgentImport(then) => {
+                Ok(crate::ops::agent_transfer::import_committed(then, receipt, cx)?.into())
             }
             Then::Capture(then) => Ok(crate::ops::hook::committed(then, receipt, cx)?.into()),
             Then::MessageMark(then) => crate::ops::message_mark::committed(cx, then, receipt),

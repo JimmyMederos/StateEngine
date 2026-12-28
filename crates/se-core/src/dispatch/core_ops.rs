@@ -71,6 +71,7 @@ impl CoreOps for Kernel {
             }),
         };
         let key = input.idempotency_key;
+        crate::ops::agent_transfer::refuse_moved_write("working_state.set", &agent, &key, cx)?;
         let intent = serde_json::json!({"agent":agent,"text":input.text,"expect":input.expect});
         let event = self.event(
             EventBody::WorkingStateSet {

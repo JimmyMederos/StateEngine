@@ -41,7 +41,7 @@ pub fn forward(
     })?;
     let credential = execute::credential(cx, files).map_err(|e| policy.map_pre_reply(e))?;
     let timeout = bound.remaining().map_err(|e| policy.map_pre_reply(e))?;
-    crate::ipc::forward_hook_with_policy(
+    crate::ipc::forward_hook(
         &target,
         credential,
         input,

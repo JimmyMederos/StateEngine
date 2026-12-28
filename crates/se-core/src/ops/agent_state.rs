@@ -402,6 +402,7 @@ pub fn peer_rows(owner: &AnyOutput, caller: &AgentId) -> Read<Vec<PeerRow>> {
             .iter()
             .filter(|row| {
                 &row.id != caller
+                    && row.moved.is_none()
                     && (!row.ephemeral
                         || (!row.retired && row.created_by.as_deref() == Some(caller.as_str())))
             })

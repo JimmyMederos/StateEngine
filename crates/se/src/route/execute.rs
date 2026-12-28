@@ -1,10 +1,6 @@
 //! Concrete public CLI routing. Only a held native shared lease admits direct
 //! writes; a busy lease selects authenticated host forwarding, never fallback.
-use super::{
-    admit, direct,
-    files::{DirectLease, Files},
-    setup,
-};
+use super::{admit, direct, files::Files, setup};
 use crate::bootstrap::Bootstrap;
 use se_core::{
     dispatch::{CallFacts, Kernel},
@@ -354,7 +350,10 @@ fn dispatch_opened(
         RuntimeNeed::Host | RuntimeNeed::HostAutoStart
     );
     if op.meta().effect == Effect::Read && !host_required {
-        return dispatch_read(ctx, op, snapshot, diagnostic).map(ControlFlow::Break);
+        let file = super::agent_transfer::destination(cx, &op);
+        return dispatch_read(ctx, op, snapshot, diagnostic)
+            .and_then(|output| super::agent_transfer::save(file, output))
+            .map(ControlFlow::Break);
     }
     let identity = snapshot
         .info()
@@ -426,6 +425,10 @@ fn route_without_store(
         }
         op
     };
+    let mut op = op;
+    if let AnyOp::AgentImport(input) = &mut op {
+        super::agent_transfer::load(cx, input)?;
+    }
     if let AnyOp::DiagnosticBundle(input) = op {
         return super::diagnostic_bundle::execute(cx, input).map(ControlFlow::Break);
     }
@@ -766,39 +769,12 @@ fn dispatch_write(
         return super::hosted::forward(cx, files, reader, caller, op, selections, diagnostic)
             .map_err(|error| retry.attach(error));
     }
-    reader
-        .validate_identity()
-        .map_err(|e| setup::uncommitted_store(&e))?;
-    let lease = DirectLease::acquire(files, &cx.home.join("runtime.lock"), identity)
-        .map_err(|e| setup::uncommitted_store(&e))?;
-    let retry = super::startup_retry::Retry::capture(cx, &caller.admission, &op);
-    if let AnyOp::RuntimeUp(input) = op {
-        // Activation requires the host's exclusive lease, so the direct shared
-        // lease must be gone before spawning or rendezvousing with it.
-        drop(lease);
-        return super::runtime_control::up(cx, files, caller, input, diagnostic)
-            .map_err(|error| retry.attach(error));
+    if let AnyOp::AgentMove(input) = op {
+        return super::agent_transfer::relocate(ctx, input, |op| {
+            super::write::direct_or_forward(ctx, op, identity, diagnostic)
+        });
     }
-    let Some(lease) = lease else {
-        let target = setup::uncommitted(scope::require_present(
-            setup::uncommitted(endpoint(files))?,
-            "live runtime endpoint while the writer lease is busy",
-            "Wait for the current runtime to publish its endpoint, then retry with the original --key; do not remove runtime.lock or bypass its holder.",
-        ))?;
-        let forwarding = setup::uncommitted(forwarding_options(cx, files, &target))?;
-        return crate::ipc::forward(
-            &target,
-            setup::uncommitted(credential(cx, files))?,
-            op,
-            selections,
-            caller
-                .owner
-                .as_ref()
-                .map(|owner| owner.native_observation()),
-            &forwarding,
-        );
-    };
-    super::hosted::execute_direct(ctx.cx, ctx.files, ctx.caller, ctx.selections, op, lease)
+    super::write::direct_or_forward(ctx, op, identity, diagnostic)
 }
 
 pub(super) fn finish_read<T>(result: Result<T>, closed: Result<()>) -> Result<T> {

@@ -13,7 +13,9 @@ mod notification;
 mod revision;
 mod work_message;
 pub(crate) use revision::{expected, revision_for};
+pub(crate) mod moved;
 mod principal;
+pub(crate) use principal::validate_role;
 pub(crate) mod process;
 pub(crate) mod project;
 mod published_turn;
@@ -226,7 +228,10 @@ pub(crate) fn apply(
             work_message::mark(x, body)?
         }
         b @ WorkingStateSet { .. } => set_working_state(x, b)?,
-        SessionTurnPublished { turn, body } => published_turn::apply(c, header, seq, turn, body)?,
+        SessionTurnPublished { turn, body } => {
+            moved::refuse(&x, &turn.agent)?;
+            published_turn::apply(c, header, seq, turn, body)?
+        }
         b @ (SessionPrepared { .. }
         | SessionActivated { .. }
         | SessionEnded { .. }
@@ -331,6 +336,7 @@ fn recorded(
         | PrincipalRenamed { .. }
         | PrincipalRoleUpdated { .. }
         | AgentRetired { .. }
+        | AgentMoved { .. }
         | ProfileSaved { .. }
         | GrantRecorded { .. }) => principal::apply(&x, b, authority)?,
         b @ RuntimeOwnerEstablished { .. } => runtime_owner(x, b, authority.lease)?,
@@ -685,6 +691,7 @@ fn set_working_state(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> 
     else {
         return later("projection");
     };
+    moved::refuse(&x, &agent)?;
     if x.header.door != Door::Import
         && !matches!(&x.header.actor, Actor::Agent(actor) if actor == &agent)
         && !x.owner()?

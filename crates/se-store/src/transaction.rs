@@ -554,8 +554,9 @@ impl Engine {
         full: bool,
         maintenance: bool,
     ) -> StoreResult<CommitReceipt> {
-        if batch.events.is_empty() || batch.events.len() > 64 {
-            return Err(invalid("atomic batch needs 1..64 events"));
+        let (limit, _) = input::batch_limits(&batch);
+        if batch.events.is_empty() || batch.events.len() > limit {
+            return Err(invalid(format!("atomic batch needs 1..{limit} events")));
         }
         let (remote_launch, scope, actor) =
             self.validate_admission(&batch, info, recorded, maintenance)?;
@@ -693,6 +694,7 @@ fn security<T>(b: &EventBody<T>) -> bool {
             | ProjectMoved { .. }
             | ProjectRemoved { .. }
             | PrincipalRegistered { .. }
+            | AgentMoved { .. }
             | GrantRecorded { .. }
             | ProfileSaved { .. }
             | ErasureRequested { .. }

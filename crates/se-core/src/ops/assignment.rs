@@ -585,6 +585,7 @@ fn build_write<R: Snapshot>(
         captain.as_ref(),
         &assignee,
     )?;
+    super::agent_transfer::refuse_moved("assignment.write", &assignee, cx.read)?;
     let addressees = floor_addressees(
         input.action,
         &cx.admission.actor,

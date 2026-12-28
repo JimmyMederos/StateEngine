@@ -20,6 +20,7 @@ pub use remote::WatchRenderer;
 mod restore;
 mod stop;
 mod transcript;
+mod transfer;
 mod wake;
 mod write;
 
@@ -281,6 +282,9 @@ fn render_control_and_session(
         (HumanKind::AgentReceipt, AnyOutput::AgentCreate(v)) => {
             administration::agent(&v.value, out)
         }
+        (HumanKind::AgentExport, AnyOutput::AgentExport(v)) => transfer::export(&v.value, out),
+        (HumanKind::AgentMove, AnyOutput::AgentMove(v)) => transfer::moved(&v.value, out),
+        (HumanKind::AgentImport, AnyOutput::AgentImport(v)) => transfer::imported(&v.value, out),
         (HumanKind::Launch, AnyOutput::AgentLaunch(v)) => control::launch_at(&v.value, home, out),
         (HumanKind::Stop, AnyOutput::AgentStop(v)) => stop::output(&v.value, out),
         (HumanKind::Wake, AnyOutput::AgentWake(v)) => wake::output(&v.value, out),

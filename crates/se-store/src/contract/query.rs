@@ -195,8 +195,21 @@ pub struct ControlTarget {
     pub resume_session: Read<ProjectionRecord>,
     /// Newest process in any state, exited or ownership-released included.
     pub latest_process: Read<ProjectionRecord>,
-    /// True once `AgentRetired` has recorded `principals.retired_seq`.
+    /// True once `AgentRetired` or `AgentMoved` has recorded
+    /// `principals.retired_seq`.
     pub retired: bool,
+}
+/// Where the Owner moved a saved agent, recorded when it was closed here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentMove {
+    /// The Owner's own label for the home the agent went to.
+    pub to: String,
+    pub event: EventId,
+    pub recorded_at_us: i64,
+}
+/// Whether a move target is one readable line of at most 256 bytes.
+pub fn valid_move_target(to: &str) -> bool {
+    !to.trim().is_empty() && to.len() <= 256 && se_types::terminal::line(to) == to
 }
 /// Control facts and earlier project roots for provider launch planning.
 pub struct LaunchControlTarget {
@@ -246,7 +259,8 @@ pub struct EphemeralAgentRecord {
 /// after the selection, so a filtered page is short only at the end.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AgentSelection {
-    /// Include retired temporary agents.
+    /// Include retired temporary agents. Saved agents that were moved away
+    /// stay listed either way.
     pub include_retired: bool,
     /// Only temporary agents.
     pub only_temporary: bool,

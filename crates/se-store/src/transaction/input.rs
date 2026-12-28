@@ -50,6 +50,7 @@ pub(super) fn maintenance_only<T>(body: &EventBody<T>) -> bool {
         | PrincipalRenamed { .. }
         | PrincipalRoleUpdated { .. }
         | AgentRetired { .. }
+        | AgentMoved { .. }
         | AliasImported { .. }
         | ProfileSaved { .. }
         | GrantRecorded { .. }
@@ -96,6 +97,18 @@ pub(super) fn maintenance_only<T>(body: &EventBody<T>) -> bool {
         | LegacyRetained { .. } => false,
     }
 }
+/// Most events an ordinary operation commits.
+pub(super) const BATCH_MAX_EVENTS: usize = 64;
+/// Most events and materialized bytes this batch may hold. Only an agent
+/// import, whose whole history must commit together, has the larger ones.
+pub(super) fn batch_limits(batch: &AtomicBatch) -> (usize, usize) {
+    use crate::import::{AGENT_IMPORT_MAX_BYTES, AGENT_IMPORT_MAX_EVENTS, is_transfer};
+    if is_transfer(batch) {
+        (AGENT_IMPORT_MAX_EVENTS, AGENT_IMPORT_MAX_BYTES)
+    } else {
+        (BATCH_MAX_EVENTS, 2 * 1024 * 1024)
+    }
+}
 pub(crate) fn batch_sizes(batch: &AtomicBatch) -> StoreResult<(usize, usize)> {
     let mut resident = 0usize;
     let mut materialized = 0usize;
@@ -121,10 +134,11 @@ pub(crate) fn batch_sizes(batch: &AtomicBatch) -> StoreResult<(usize, usize)> {
             .saturating_add(inline.get())
             .saturating_add(staged.get());
     }
-    if batch.events.is_empty() || batch.events.len() > 64 || materialized > 2 * 1024 * 1024 {
+    let (events, bytes) = batch_limits(batch);
+    if batch.events.is_empty() || batch.events.len() > events || materialized > bytes {
         return Err(fail(
             StoreErrorCode::BodyTooLarge,
-            "batch exceeds 64 events or 2 MiB materialized bytes",
+            format!("batch exceeds {events} events or {bytes} materialized bytes"),
         ));
     }
     Ok((resident, materialized))

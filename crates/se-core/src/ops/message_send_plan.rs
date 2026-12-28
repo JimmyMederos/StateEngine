@@ -30,7 +30,11 @@ fn resolve_recipient<R: Snapshot>(
                 .principal_retired(agent.clone())
                 .map_err(|error| store_error(&error))?
             {
-                return Err(super::process_plan::retired_agent_refusal("message.send"));
+                return Err(super::agent_transfer::closed_refusal(
+                    "message.send",
+                    agent,
+                    cx.read,
+                ));
             }
         }
         return Ok(None);
@@ -81,7 +85,11 @@ fn resolve_recipient<R: Snapshot>(
                     .principal_retired(agent.clone())
                     .map_err(|error| store_error(&error))?
             {
-                return Err(super::process_plan::retired_agent_refusal("message.send"));
+                return Err(super::agent_transfer::closed_refusal(
+                    "message.send",
+                    agent,
+                    cx.read,
+                ));
             }
             Ok(Some(actor))
         }

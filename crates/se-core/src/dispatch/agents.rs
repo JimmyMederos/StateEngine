@@ -203,3 +203,25 @@ pub(super) fn plan_agent_configure<R: Snapshot>(
         then: crate::ports::Then::AgentConfigure(then),
     })
 }
+
+pub(super) fn plan_agent_export<R: Snapshot>(
+    kernel: &Kernel,
+    input: &crate::ops::AgentExport,
+    cx: &mut Cx<'_, R>,
+) -> Result<PlanStep> {
+    Ok(OpStep::Complete(
+        crate::ops::agent_transfer::export(input, kernel.observed_at()?, cx)?.into(),
+    ))
+}
+
+pub(super) fn plan_agent_import<R: Snapshot>(
+    kernel: &Kernel,
+    input: crate::ops::AgentImport,
+    cx: &mut Cx<'_, R>,
+) -> Result<PlanStep> {
+    let configuration = kernel
+        .configuration
+        .as_ref()
+        .ok_or_else(|| scope::missing_configuration("agent import"))?;
+    crate::ops::agent_transfer::plan_import(kernel, input, configuration, cx)
+}
