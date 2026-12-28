@@ -205,19 +205,23 @@ fn a_copy_that_will_not_go_is_named_beside_the_first_error() -> Check {
     Ok(())
 }
 
-#[cfg(unix)]
+/// The writer names a new log at once, so only the opened one can tell that it
+/// was removed.
 #[test]
 fn a_log_removed_while_it_is_opened_is_never_called_unsafe() -> Check {
-    use std::os::unix::fs::OpenOptionsExt;
     let home = Home::new()?;
     let files = NativeStateFiles::open(&home.0)?;
     let log = home.0.join(LOG);
+    // Small, so that the log is opened and measured as often as possible.
+    fs::write(home.0.join(DATABASE), b"a small database")?;
     let stop = AtomicBool::new(false);
     let (writer, read) = std::thread::scope(|scope| {
         let writer = scope.spawn(|| -> std::io::Result<()> {
             while !stop.load(Ordering::Relaxed) {
                 let mut options = File::options();
-                options.write(true).create_new(true).mode(0o600);
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
                 options.open(&log)?.write_all(&[7; 2 * LOG_HEADER])?;
                 fs::remove_file(&log)?;
             }
@@ -226,10 +230,14 @@ fn a_log_removed_while_it_is_opened_is_never_called_unsafe() -> Check {
         let until = Instant::now() + Duration::from_secs(1);
         let mut read = Ok(());
         while read.is_ok() && Instant::now() < until {
-            read = match log_generation(&files, &home.0) {
-                Err(error) if error.code != StoreErrorCode::Busy => Err(error),
-                Ok(_) | Err(_) => Ok(()),
-            };
+            read = [
+                log_generation(&files, &home.0).map(drop),
+                untouched::sidecar_bytes(&home.0, LOG).map(drop),
+                PrivateCopy::take(&home.0).and_then(PrivateCopy::remove),
+            ]
+            .into_iter()
+            .find(|read| matches!(read, Err(error) if error.code != StoreErrorCode::Busy))
+            .unwrap_or(Ok(()));
         }
         stop.store(true, Ordering::Relaxed);
         (writer.join(), read)
@@ -238,18 +246,63 @@ fn a_log_removed_while_it_is_opened_is_never_called_unsafe() -> Check {
     Ok(read?)
 }
 
-#[cfg(unix)]
+/// Let every account read `path`, which its home never allows.
+fn open_to_everyone(path: &Path) -> Check {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    }
+    #[cfg(windows)]
+    {
+        let granted = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .output()?;
+        assert!(granted.status.success(), "{granted:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn an_unsafe_log_is_refused_and_never_retried() -> Check {
-    use std::os::unix::fs::PermissionsExt;
     let home = Home::new()?;
     let log = home.0.join(LOG);
     fs::write(&log, [7; 2 * LOG_HEADER])?;
-    fs::set_permissions(&log, fs::Permissions::from_mode(0o644))?;
+    open_to_everyone(&log)?;
     let refused = PrivateCopy::take(&home.0)
         .err()
         .ok_or("the unsafe log was read")?;
     assert_eq!(refused.code, StoreErrorCode::Unreadable, "{refused:?}");
+    assert!(refused.cause.contains("LocationUnsafe"), "{refused:?}");
+    Ok(())
+}
+
+/// Only a removal under way makes a size that cannot be read worth a retry.
+#[test]
+fn a_log_that_cannot_be_measured_is_refused_and_never_retried() -> Check {
+    let home = Home::new()?;
+    let log = home.0.join(LOG);
+    let refused = |what: &str| -> Check {
+        let error = PrivateCopy::take(&home.0).err();
+        let error = error.ok_or_else(|| format!("{what} was read"))?;
+        assert_eq!(error.code, StoreErrorCode::Unreadable, "{what}: {error:?}");
+        Ok(())
+    };
+    fs::create_dir(&log)?;
+    refused("a folder")?;
+    fs::remove_dir(&log)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::symlink(home.0.join(DATABASE), &log)?;
+        refused("a link")?;
+        fs::set_permissions(&home.0, fs::Permissions::from_mode(0o600))?;
+        let closed = untouched::sidecar_bytes(&home.0, LOG).err();
+        fs::set_permissions(&home.0, fs::Permissions::from_mode(0o700))?;
+        let closed = closed.ok_or("a log in a closed home was measured")?;
+        assert_eq!(closed.code, StoreErrorCode::Unreadable, "{closed:?}");
+    }
     Ok(())
 }
 

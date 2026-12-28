@@ -5,7 +5,7 @@
 //! `immutable=1`, which never looks at them, and only while [`IdleHome`] keeps
 //! every host and direct writer out and no log holds newer changes. In every
 //! other case it opens a [`PrivateCopy`] made with plain read-only handles.
-use super::copy::{PrivateCopy, ended};
+use super::copy::{PrivateCopy, ended, moving};
 use super::*;
 use std::{fs::File, path::Path};
 
@@ -59,7 +59,8 @@ impl ReadMode {
     }
 }
 
-/// The length of one file in the home, zero when it is positively absent.
+/// The length of one file in the home, zero when it is positively absent. Busy
+/// means the file was being removed.
 pub(super) fn sidecar_bytes(home: &Path, name: &str) -> StoreResult<u64> {
     let path = home.join(name);
     match std::fs::symlink_metadata(&path) {
@@ -73,6 +74,16 @@ pub(super) fn sidecar_bytes(home: &Path, name: &str) -> StoreResult<u64> {
             StoreIoStage::Open,
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        // Windows calls a file denied while its removal is under way, too.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let again = se_proc::NativeStateFiles::open(home)
+                .and_then(|files| files.inspect_metadata(&path));
+            match again {
+                Ok(found) => Ok(found.map_or(0, |metadata| metadata.len())),
+                Err(again) if again.is_unlinked() => Err(moving(home)),
+                Err(_) => Err(io(error, &path, StoreIoStage::Open)),
+            }
+        }
         Err(error) => Err(io(error, &path, StoreIoStage::Open)),
     }
 }
