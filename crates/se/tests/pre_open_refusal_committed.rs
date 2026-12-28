@@ -336,12 +336,15 @@ fn pre_send_ipc_connect_refusal_reports_committed_no() -> Check {
         }
         #[cfg(target_os = "macos")]
         {
-            StartIdentity::MacOs { start_us: 1 }
+            StartIdentity::Macos {
+                start_seconds: 1,
+                start_micros: 0,
+            }
         }
         #[cfg(windows)]
         {
             StartIdentity::Windows {
-                creation_time_100ns: 1,
+                creation_filetime: std::num::NonZeroU64::new(1).ok_or("nonzero filetime")?,
             }
         }
     };
