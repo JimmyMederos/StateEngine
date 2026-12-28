@@ -55,15 +55,23 @@ impl PreReplyPolicy {
     pub(crate) fn map_pre_reply(self, error: SeError) -> SeError {
         match self {
             Self::Fresh => error,
-            Self::AfterAutostart => crate::route::setup::after_prior_write(error),
+            Self::AfterAutostart => after_prior_mutation(error),
         }
     }
 
     pub(crate) fn map_not_sent(self, error: SeError) -> SeError {
         match self {
             Self::Fresh => error.with_committed(se_types::ErrorCommitted::No),
-            Self::AfterAutostart => crate::route::setup::after_prior_write(error),
+            Self::AfterAutostart => after_prior_mutation(error),
         }
+    }
+}
+
+fn after_prior_mutation(error: SeError) -> SeError {
+    if error.committed() == se_types::ErrorCommitted::No {
+        error.with_committed(se_types::ErrorCommitted::Unknown)
+    } else {
+        error
     }
 }
 
@@ -703,11 +711,12 @@ impl SessionForwarder {
         {
             return Err(invalid("the expected session transport generation"));
         }
+        let generation = call.generation;
         let output = exchange_connected(
             &mut self.connection,
             call,
             ConnectedExchange {
-                generation: call.generation,
+                generation,
                 options,
                 budget,
                 started: Instant::now(),
@@ -779,42 +788,40 @@ fn full_wait_watch_operations_have_transport_headroom()
 fn autostart_policy_upgrades_pre_reply_no_without_overriding_yes() {
     use se_types::ErrorCommitted;
 
-    let connect_no = invalid("connect failed").with_committed(ErrorCommitted::No);
+    let connect_no = || invalid("connect failed").with_committed(ErrorCommitted::No);
     assert_eq!(
         PreReplyPolicy::Fresh
-            .map_pre_reply(connect_no.clone())
+            .map_pre_reply(connect_no())
             .committed(),
         ErrorCommitted::No
     );
     assert_eq!(
         PreReplyPolicy::AfterAutostart
-            .map_pre_reply(connect_no)
+            .map_pre_reply(connect_no())
             .committed(),
         ErrorCommitted::Unknown
     );
-    let not_sent = invalid("not sent");
+    let not_sent = || invalid("not sent");
     assert_eq!(
-        PreReplyPolicy::Fresh
-            .map_not_sent(not_sent.clone())
-            .committed(),
+        PreReplyPolicy::Fresh.map_not_sent(not_sent()).committed(),
         ErrorCommitted::No
     );
     assert_eq!(
         PreReplyPolicy::AfterAutostart
-            .map_not_sent(not_sent)
+            .map_not_sent(not_sent())
             .committed(),
         ErrorCommitted::Unknown
     );
-    let committed_yes = invalid("already committed").with_committed(ErrorCommitted::Yes);
+    let committed_yes = || invalid("already committed").with_committed(ErrorCommitted::Yes);
     assert_eq!(
         PreReplyPolicy::AfterAutostart
-            .map_pre_reply(committed_yes.clone())
+            .map_pre_reply(committed_yes())
             .committed(),
         ErrorCommitted::Yes
     );
     assert_eq!(
         PreReplyPolicy::AfterAutostart
-            .map_not_sent(committed_yes)
+            .map_not_sent(committed_yes())
             .committed(),
         ErrorCommitted::Yes
     );
