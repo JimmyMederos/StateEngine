@@ -622,6 +622,7 @@ fn post_mutation_unwitnessed_stays_partial_retryable() -> crate::runtime::test_s
 fn retried_commit_refreshes_fifo_eviction_order() -> crate::runtime::test_support::Check {
     use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
     use se_core::ops::stop_plan::stop_at_work_conflict;
+    use std::sync::atomic::AtomicBool;
     let f = super::live_work::tests::rooted_agent()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -630,11 +631,28 @@ fn retried_commit_refreshes_fifo_eviction_order() -> crate::runtime::test_suppor
         let host = prepared_host(&f, &rt).await?;
         let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
         let deadline = bound()?;
+        let busy = Arc::new(AtomicBool::new(true));
+        let busy_flag = busy.clone();
+        let k_out = sample_stop_output("retry-k", "stopped", true)?;
         assert!(
             coordinator
-                .supervise_fenced_classified("retry-k".into(), [7; 32], None, &deadline, |_, _| {
-                    async move { Err(stop_at_work_conflict(None, "busy")) }
-                })
+                .supervise_fenced_classified(
+                    "retry-k".into(),
+                    [7; 32],
+                    None,
+                    &deadline,
+                    move |_, _| {
+                        let busy_flag = busy_flag.clone();
+                        let k_out = k_out.clone();
+                        async move {
+                            if busy_flag.load(Ordering::Acquire) {
+                                Err(stop_at_work_conflict(None, "busy"))
+                            } else {
+                                Ok((k_out, ControlOutcome::Committed))
+                            }
+                        }
+                    },
+                )
                 .await
                 .is_err()
         );
@@ -648,15 +666,15 @@ fn retried_commit_refreshes_fifo_eviction_order() -> crate::runtime::test_suppor
                 })
                 .await?;
         }
-        let k_out = sample_stop_output("retry-k", "stopped", true)?;
+        busy.store(false, Ordering::Release);
         let settled = coordinator
-            .supervise_fenced_classified("retry-k".into(), [7; 32], None, &deadline, move |_, _| {
-                let k_out = k_out.clone();
-                async move { Ok((k_out, ControlOutcome::Committed)) }
+            .supervise_fenced_classified("retry-k".into(), [7; 32], None, &deadline, |_, _| async {
+                Err(error("unused", "retry runs retained closure"))
             })
             .await?;
         assert!(matches!(settled, AnyOutput::AgentStop(_)));
         // K's transition refreshed its FIFO sequence, so K stays retained and replays.
+        busy.store(true, Ordering::Release);
         let replayed = coordinator
             .supervise_fenced_classified("retry-k".into(), [7; 32], None, &deadline, |_, _| async {
                 Err(error("unused", "retry-k must replay committed receipt"))
