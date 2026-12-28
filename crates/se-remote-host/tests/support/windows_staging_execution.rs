@@ -1,5 +1,9 @@
-//! Run the encoded staging payload in native Windows PowerShell.
-use super::{check, powershell, prepare, publish, remove, tests::decode_windows, verify};
+//! Run the live fused Windows staging and accept transactions in native Windows PowerShell.
+use super::super::transactions::{
+    CACHE_PREPARED, VERIFY_FAILED, accept_windows, cached_windows, has_marker, publish_windows,
+    starts_with_marker,
+};
+use super::{check, powershell, remove, tests::decode_windows};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -82,39 +86,47 @@ fn refused(output: Output, marker: &str, path: &Path) {
 }
 
 #[test]
-fn native_staging_verifies_and_publishes_under_plain_and_unicode_profiles() -> Check {
+fn native_fused_staging_verifies_and_publishes_under_plain_and_unicode_profiles() -> Check {
     let original = b"fixture image bytes";
     let digest = se_types::hex_lower(&Sha256::digest(original));
     let corrupt = [b'x'; b"fixture image bytes".len()];
     for label in ["se-staging-plain", "se staging 雪 profile"] {
         let profile = Profile::new(label)?;
-        success(run(&profile.0, &prepare(DIRECTORY, true, false))?)?;
-        success(run(&profile.0, &prepare(DIRECTORY, true, false))?)?;
+
+        let miss = run(&profile.0, &cached_windows(DIRECTORY, IMAGE, &digest))?;
+        assert!(!miss.status.success(), "{miss:?}");
+        assert!(starts_with_marker(&miss.stdout, CACHE_PREPARED), "{miss:?}");
+
         let upload = profile.0.join(UPLOAD);
         for wrong in [&original[..4], &corrupt] {
             fs::write(&upload, wrong)?;
-            let result = run(&profile.0, &verify(UPLOAD, &digest, true, false))?;
+            let result = run(&profile.0, &publish_windows(UPLOAD, IMAGE, &digest))?;
             assert!(!result.status.success(), "{result:?}");
+            assert!(has_marker(&result.stdout, VERIFY_FAILED), "{result:?}");
             assert!(!profile.0.join(IMAGE).try_exists()?);
+            assert!(!upload.try_exists()?);
         }
+
         fs::write(&upload, original)?;
-        success(run(&profile.0, &verify(UPLOAD, &digest, true, false))?)?;
+        // FILE_SHARE_READ lets publish_windows hash the upload before hitting move-failed.
         let locked = fs::OpenOptions::new()
             .read(true)
-            .share_mode(0)
+            .share_mode(1)
             .open(&upload)?;
         refused(
-            run(&profile.0, &publish(UPLOAD, IMAGE, true))?,
+            run(&profile.0, &publish_windows(UPLOAD, IMAGE, &digest))?,
             "image-publish-refused:move-failed",
             &profile.0.join(IMAGE),
         );
         assert!(!profile.0.join(IMAGE).try_exists()?);
         drop(locked);
+        success(run(&profile.0, &remove(UPLOAD, true))?)?;
+        assert!(!upload.try_exists()?);
 
+        fs::write(&upload, original)?;
         fs::write(profile.0.join(SECOND), original)?;
-        success(run(&profile.0, &verify(SECOND, &digest, true, false))?)?;
-        let start = |upload| {
-            command(&profile.0, &publish(upload, IMAGE, true))
+        let start = |u| {
+            command(&profile.0, &publish_windows(u, IMAGE, &digest))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -123,27 +135,35 @@ fn native_staging_verifies_and_publishes_under_plain_and_unicode_profiles() -> C
         let second = start(SECOND);
         let first = first.wait_with_output()?;
         let second = second?.wait_with_output()?;
-        assert_ne!(first.status.success(), second.status.success());
-        let (loser, staged) = if first.status.success() {
-            (second, SECOND)
-        } else {
-            (first, UPLOAD)
-        };
-        refused(
-            loser,
-            "image-publish-refused:incumbent",
-            &profile.0.join(IMAGE),
-        );
+        success(first)?;
+        success(second)?;
+        assert!(!upload.try_exists()?);
+        assert!(!profile.0.join(SECOND).try_exists()?);
+
+        let hit = run(&profile.0, &cached_windows(DIRECTORY, IMAGE, &digest))?;
+        assert!(hit.status.success(), "{hit:?}");
+        assert!(starts_with_marker(&hit.stdout, CACHE_PREPARED), "{hit:?}");
         success(run(&profile.0, &check(IMAGE, true, false))?)?;
-        success(run(&profile.0, &verify(IMAGE, &digest, true, false))?)?;
-        success(run(&profile.0, &remove(staged, true))?)?;
-        assert!(!profile.0.join(staged).try_exists()?);
+
+        fs::write(profile.0.join(IMAGE), corrupt)?;
+        let tampered_cache = run(&profile.0, &cached_windows(DIRECTORY, IMAGE, &digest))?;
+        assert!(!tampered_cache.status.success(), "{tampered_cache:?}");
+        assert!(starts_with_marker(&tampered_cache.stdout, CACHE_PREPARED));
+        fs::write(&upload, original)?;
+        let tampered_pub = run(&profile.0, &publish_windows(UPLOAD, IMAGE, &digest))?;
+        assert!(!tampered_pub.status.success(), "{tampered_pub:?}");
+        assert!(
+            has_marker(&tampered_pub.stdout, VERIFY_FAILED),
+            "{tampered_pub:?}"
+        );
+        assert!(!upload.try_exists()?);
     }
     Ok(())
 }
 
 #[test]
-fn native_prepare_refuses_foreign_writable_and_reparse_directories() -> Check {
+fn native_fused_cache_refuses_foreign_writable_and_reparse_directories() -> Check {
+    let digest = "a".repeat(64);
     let profile = Profile::new("se staging unsafe 雪")?;
     let cache = profile.0.join(".stateengine-runtime");
     // Windows PowerShell can create AppData under USERPROFILE on startup.
@@ -151,12 +171,12 @@ fn native_prepare_refuses_foreign_writable_and_reparse_directories() -> Check {
     let blocker = profile.0.join("blocker.txt");
     fs::write(&blocker, b"not a directory")?;
     let missing = blocker.join("home");
-    refused(
-        run(&missing, &prepare(DIRECTORY, true, false))?,
-        "image-cache-refused:stat-failed",
-        &missing,
-    );
-    success(run(&profile.0, &prepare(DIRECTORY, true, false))?)?;
+    let out = run(&missing, &cached_windows(DIRECTORY, IMAGE, &digest))?;
+    assert!(!starts_with_marker(&out.stdout, CACHE_PREPARED), "{out:?}");
+    refused(out, "image-cache-refused:stat-failed", &missing);
+
+    let miss = run(&profile.0, &cached_windows(DIRECTORY, IMAGE, &digest))?;
+    assert!(starts_with_marker(&miss.stdout, CACHE_PREPARED), "{miss:?}");
     success(run(
         &profile.0,
         &powershell(
@@ -167,11 +187,13 @@ $a.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
 $i.SetAccessControl($a)"#,
         ),
     )?)?;
-    refused(
-        run(&profile.0, &prepare(DIRECTORY, true, false))?,
-        "image-cache-refused:foreign-write-access",
-        &cache,
+    let writable = run(&profile.0, &cached_windows(DIRECTORY, IMAGE, &digest))?;
+    assert!(
+        !starts_with_marker(&writable.stdout, CACHE_PREPARED),
+        "{writable:?}"
     );
+    refused(writable, "image-cache-refused:foreign-write-access", &cache);
+
     fs::remove_dir_all(&cache)?;
     let target = profile.0.join("junction-target");
     fs::create_dir(&target)?;
@@ -182,11 +204,44 @@ $i.SetAccessControl($a)"#,
 New-Item -ItemType Junction -Path (Join-Path $HOME '.stateengine-runtime') -Value (Join-Path $HOME 'junction-target') | Out-Null"#,
         ),
     )?)?;
-    refused(
-        run(&profile.0, &prepare(DIRECTORY, true, false))?,
-        "image-cache-refused:unsafe-path",
-        &cache,
+    let junction = run(&profile.0, &cached_windows(DIRECTORY, IMAGE, &digest))?;
+    assert!(
+        !starts_with_marker(&junction.stdout, CACHE_PREPARED),
+        "{junction:?}"
     );
+    refused(junction, "image-cache-refused:unsafe-path", &cache);
     assert!(!target.join("hash").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn native_fused_accept_verifies_and_passes_literal_args() -> Check {
+    let digest = "a".repeat(64);
+    let profile = Profile::new("se-accept-plain")?;
+    let miss = run(&profile.0, &cached_windows(DIRECTORY, IMAGE, &digest))?;
+    assert!(starts_with_marker(&miss.stdout, CACHE_PREPARED), "{miss:?}");
+
+    let missing_accept = accept_windows(".stateengine-runtime/hash/missing.exe", &["--json"])
+        .ok_or("accept_windows fits limit")?;
+    let missing_out = run(&profile.0, &missing_accept)?;
+    assert!(!missing_out.status.success(), "{missing_out:?}");
+    assert!(
+        starts_with_marker(&missing_out.stdout, VERIFY_FAILED),
+        "{missing_out:?}"
+    );
+
+    let helper_rel = ".stateengine-runtime/hash/echo.cmd";
+    fs::write(
+        profile.0.join(helper_rel),
+        "@echo off\r\necho ARG=%~1\r\nexit /b 7\r\n",
+    )?;
+    let accept_cmd =
+        accept_windows(helper_rel, &["lit$(id)'q`"]).ok_or("accept_windows fits limit")?;
+    let accept_out = run(&profile.0, &accept_cmd)?;
+    assert_eq!(accept_out.status.code(), Some(7), "{accept_out:?}");
+    assert!(
+        String::from_utf8_lossy(&accept_out.stdout).contains("ARG=lit$(id)'q`"),
+        "{accept_out:?}"
+    );
     Ok(())
 }

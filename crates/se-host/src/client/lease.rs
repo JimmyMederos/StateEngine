@@ -726,7 +726,7 @@ impl BlockingConnection {
             None
         };
         // Refuse malformed or oversized calls before reconnecting or sending.
-        let mut frame = wire::encode_call(&call)?;
+        let mut frame = wire::encode_call_for_peer(self.hello.capabilities.as_deref(), &mut call)?;
         // Renew before the first send, allowing the whole write stage before
         // the server's idle expiry. Never retry an incomplete exchange: its
         // operation may already have committed, with or without a reply.
@@ -768,7 +768,7 @@ impl BlockingConnection {
             call.authority = Some(crate::PresentedAuthority::Lease(se_types::Secret::new(
                 guest.secret.expose().to_vec(),
             )?));
-            frame = wire::encode_call(&call)?;
+            frame = wire::encode_call_for_peer(self.hello.capabilities.as_deref(), &mut call)?;
         }
         let mut stream = self.stream.take().ok_or_else(|| {
             SeError::invalid(

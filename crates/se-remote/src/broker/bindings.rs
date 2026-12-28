@@ -101,4 +101,42 @@ impl<B: Budget> RemoteBroker<B> {
         let client = Arc::clone(&connections.entries.get(&key).ok_or_else(poisoned)?.client);
         Ok(Binding { config, client })
     }
+
+    /// Seed an already-verified client from pairing; never bypasses `resolve()`.
+    #[cfg(feature = "remote")]
+    pub async fn seed_connection(
+        &self,
+        device: &MachineSession,
+        client: Arc<dyn RemoteClient>,
+    ) -> Result<()> {
+        let key = (*device.host.0.as_bytes(), device.grant.clone());
+        let extra = {
+            let mut map = self.connections.lock().map_err(|_| poisoned())?;
+            if self.closed.load(Ordering::Acquire) {
+                Some(client)
+            } else if let Some(c) = map.entries.get(&key) {
+                if c.device == device.device {
+                    c.client.set(client).err().map(|e| match e {
+                        tokio::sync::SetError::AlreadyInitializedError(v)
+                        | tokio::sync::SetError::InitializingError(v) => v,
+                    })
+                } else {
+                    Some(client)
+                }
+            } else {
+                map.entries.insert(
+                    key,
+                    CachedConnection {
+                        device: device.device.clone(),
+                        client: Arc::new(OnceCell::from(client)),
+                    },
+                );
+                None
+            }
+        };
+        if let Some(extra) = extra {
+            extra.close().await?;
+        }
+        Ok(())
+    }
 }

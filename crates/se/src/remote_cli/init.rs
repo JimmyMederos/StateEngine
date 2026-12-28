@@ -10,7 +10,7 @@ use se_host::{
     client::lease::Deadline,
     remote::{
         OwnerInput,
-        ssh::{prepare_image, run_verified_se_command, validate_destination},
+        ssh::{PreparedImage, prepare_image, run_verified_se_command, validate_destination},
     },
 };
 use se_types::{
@@ -356,18 +356,12 @@ async fn run_phases<H: OwnerCommands + Presentation + 'static>(
     progress: &mut dyn FnMut(se_host::remote::ssh::ImageProgress) -> Result<()>,
     report: &mut InitReport,
 ) {
-    let Some(dist_path) = stage_and_pair(host, context, args, cancelled, progress, report).await
+    let Some((dist_path, prepared)) =
+        stage_and_pair(host, context, args, cancelled, progress, report).await
     else {
         return;
     };
-    let initialized = init_remote_project(
-        &args.destination,
-        &dist_path,
-        &args.remote_path,
-        args.remote_home.as_deref(),
-        args.agent.as_deref(),
-    )
-    .await;
+    let initialized = init_remote_project(args, &dist_path, &prepared).await;
     let Some(remote) = report.settled(host, "init_remote_project", initialized) else {
         return;
     };
@@ -429,7 +423,7 @@ async fn stage_and_pair<H: OwnerCommands + Presentation + 'static>(
     cancelled: &Arc<AtomicBool>,
     progress: &mut dyn FnMut(se_host::remote::ssh::ImageProgress) -> Result<()>,
     report: &mut InitReport,
-) -> Option<std::path::PathBuf> {
+) -> Option<(std::path::PathBuf, PreparedImage)> {
     let prepared = pair::request(
         host,
         context,
@@ -449,7 +443,7 @@ async fn stage_and_pair<H: OwnerCommands + Presentation + 'static>(
 
     let dist_path = report.settled(host, "stage_image", args.distribution.to_local())?;
     let staged = prepare_image(&args.destination, &dist_path, cancelled, progress).await;
-    report.settled(host, "stage_image", staged)?;
+    let prepared = report.settled(host, "stage_image", staged)?;
     report.phase(
         "stage_image",
         "ok",
@@ -464,6 +458,7 @@ async fn stage_and_pair<H: OwnerCommands + Presentation + 'static>(
             alias: args.alias.clone(),
             distribution: args.distribution.clone(),
             remote_home: args.remote_home.clone(),
+            prepared_image: Some(prepared.clone()),
         },
         Arc::clone(cancelled),
     )
@@ -477,28 +472,30 @@ async fn stage_and_pair<H: OwnerCommands + Presentation + 'static>(
         if reused { "reused" } else { "ok" },
         format!("saved binding '{}' ({binding})", args.alias),
     );
-    Some(dist_path)
+    Some((dist_path, prepared))
 }
 
 async fn init_remote_project(
-    destination: &str,
+    args: &InitArgs,
     distribution: &Path,
-    remote_path: &str,
-    remote_home: Option<&str>,
-    agent: Option<&str>,
+    prepared: &PreparedImage,
 ) -> Result<RemoteProjectInit> {
-    let repo_flag = format!("--repo={remote_path}");
-    let agent_flag = agent.map(|worker| format!("--agent={worker}"));
+    let repo_flag = format!("--repo={}", args.remote_path);
+    let agent_flag = args
+        .agent
+        .as_deref()
+        .map(|worker| format!("--agent={worker}"));
     let mut init_args: Vec<&str> = Vec::with_capacity(6);
-    if let Some(home) = remote_home {
-        init_args.push("--home");
-        init_args.push(home);
+    if let Some(home) = args.remote_home.as_deref() {
+        init_args.extend(["--home", home]);
     }
     init_args.extend(["init", &repo_flag, "--json"]);
     if let Some(flag) = agent_flag.as_deref() {
         init_args.push(flag);
     }
-    let stdout = run_verified_se_command(destination, distribution, &init_args).await?;
+    let stdout =
+        run_verified_se_command(&args.destination, distribution, Some(prepared), &init_args)
+            .await?;
     parse_init_envelope(&stdout)
 }
 

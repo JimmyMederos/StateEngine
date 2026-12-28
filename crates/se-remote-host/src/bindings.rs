@@ -5,7 +5,15 @@ use se_store::StateFiles;
 use se_types::{Read, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{io::Read as _, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    io::Read as _,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -253,6 +261,7 @@ impl ProtectedBindings {
             alias: record.binding.alias.clone(),
             expected: record.binding.clone(),
             key,
+            published: None,
         }))
     }
 }
@@ -389,6 +398,23 @@ impl ProtectedBindings {
             }
         }
     }
+    /// Signer for `remote add` verification: uses `key` until `published` is set
+    /// after `save()`, then enforces `BoundCredential` on every reconnect.
+    pub fn staged_signer(
+        &self,
+        binding: SavedBinding,
+        key: ProtectedCredential,
+    ) -> (Arc<dyn CredentialSource>, Arc<AtomicBool>) {
+        let published = Arc::new(AtomicBool::new(false));
+        let signer = Arc::new(BoundCredential {
+            records: self.clone(),
+            alias: binding.alias.clone(),
+            expected: binding,
+            key,
+            published: Some(Arc::clone(&published)),
+        });
+        (signer, published)
+    }
 }
 
 /// A cached client never retains authority after disconnect or forget.
@@ -397,12 +423,20 @@ struct BoundCredential {
     alias: String,
     expected: SavedBinding,
     key: ProtectedCredential,
+    published: Option<Arc<AtomicBool>>,
 }
 impl CredentialSource for BoundCredential {
     fn credential_sha256(&self) -> [u8; 32] {
         self.key.credential_sha256()
     }
     fn credential(&self) -> Result<LinkSecret> {
+        if self
+            .published
+            .as_ref()
+            .is_some_and(|p| !p.load(Ordering::Acquire))
+        {
+            return self.key.credential();
+        }
         let record = scope::require_present(
             self.records.read(&self.alias)?,
             "machine connection",
