@@ -3,21 +3,21 @@
 //! Atomically latches conditional stop on in-process harness bindings and re-verifies
 //! live idle state, pending approvals, and pending mail on a fresh store snapshot
 //! immediately before submitting the fenced `StopRequested` CAS batch. Any pre-submit
-//! failure or definitely uncommitted (`ErrorCommitted::No`) refusal releases the harness
-//! latch and leaves `work.custody.key` untouched so ongoing mail delivery is never disabled.
+//! failure (`FencedCommitError::BeforeSubmit`) or definitely uncommitted post-submit
+//! refusal (`ErrorCommitted::No`) releases the harness latch and leaves `work.custody.key`
+//! untouched so ongoing mail delivery is never disabled.
 use super::super::{LaunchCoordinator, launch::Work, supervisor::Job};
 use super::outcome::StopOutcomeError;
-use crate::{client::lease::Deadline, harness::binding::LiveIdle};
+use crate::{
+    client::lease::Deadline, harness::binding::LiveIdle, runtime::store::FencedCommitError,
+};
 use se_core::ops::{
     process_commit,
     stop_plan::{StopEventFact, classify_stop_event, stop_at_work_conflict},
 };
 use se_store::{ProcessIdentityRecord, ProcessState, ProjectionRecord};
 use se_types::{AgentId, ErrorCommitted, IdempotencyKey, ProjectId, Result, SessionId};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 /// Durable `StopRequested` commit coordinates passed to `admit_stop_requested_guarded`.
 pub(in crate::process) struct StopRequestedCommit {
@@ -65,9 +65,8 @@ fn finish_stop_commit_result<T, L: ConditionalLatch>(
     work: &mut Work,
     stop_key: Option<IdempotencyKey>,
     is_if_idle: bool,
-    submitted: bool,
     latch_guard: &mut IdleStopLatchGuard<L>,
-    commit_result: Result<T>,
+    commit_result: std::result::Result<T, FencedCommitError>,
 ) -> std::result::Result<(), StopOutcomeError> {
     match commit_result {
         Ok(_) => {
@@ -77,10 +76,19 @@ fn finish_stop_commit_result<T, L: ConditionalLatch>(
             }
             Ok(())
         }
-        Err(err) => {
-            if submitted && err.committed() != ErrorCommitted::No {
-                // Batch was submitted and StopRequested may have committed durably;
-                // retain the conditional latch and custody key consistently.
+        Err(FencedCommitError::BeforeSubmit(err)) => {
+            // Guaranteed never handed to the SQLite writer: keep latch_guard armed
+            // so Drop releases the latch, and never install work.custody.key.
+            if is_if_idle && err.code() == se_types::Code::StateConflict {
+                Err(StopOutcomeError::Precondition(err))
+            } else {
+                Err(StopOutcomeError::from(err))
+            }
+        }
+        Err(FencedCommitError::AfterSubmit(err)) => {
+            if err.committed() != ErrorCommitted::No {
+                // Batch was handed to the writer and StopRequested may have committed
+                // durably; retain the conditional latch and custody key consistently.
                 latch_guard.disarm();
                 if let Some(key) = stop_key {
                     work.custody.key = Some(key);
@@ -88,7 +96,7 @@ fn finish_stop_commit_result<T, L: ConditionalLatch>(
             }
             if is_if_idle
                 && err.code() == se_types::Code::StateConflict
-                && (!submitted || err.committed() == ErrorCommitted::No)
+                && err.committed() == ErrorCommitted::No
             {
                 Err(StopOutcomeError::Precondition(err))
             } else {
@@ -206,8 +214,6 @@ impl LaunchCoordinator {
             Some(job) => self.latch_if_idle_binding(job, work)?,
             None => IdleStopLatchGuard::arm(None),
         };
-        let planned = Arc::new(AtomicBool::new(false));
-        let planned_tx = Arc::clone(&planned);
         let request = resolved_key.clone();
         let guard_job = if_idle_job.cloned();
         let guard_approvals = Arc::clone(&self.approvals);
@@ -217,7 +223,7 @@ impl LaunchCoordinator {
         let guard_session = work.meta.session.clone();
         let commit_result = self
             .store
-            .commit_fenced(
+            .commit_fenced_phased(
                 work.admission.clone(),
                 deadline,
                 &work.custody.fence,
@@ -232,7 +238,7 @@ impl LaunchCoordinator {
                             &guard_session,
                         )?;
                     }
-                    let batch = process_commit::advance(
+                    process_commit::advance(
                         kernel,
                         process_commit::ProcessChange {
                             request,
@@ -242,9 +248,7 @@ impl LaunchCoordinator {
                             edge: (from, ProcessState::StopRequested),
                         },
                         cx,
-                    )?;
-                    planned_tx.store(true, Ordering::Release);
-                    Ok(batch)
+                    )
                 },
             )
             .await;
@@ -252,7 +256,6 @@ impl LaunchCoordinator {
             work,
             stop_key,
             if_idle_job.is_some(),
-            planned.load(Ordering::Acquire),
             &mut latch_guard,
             commit_result,
         )
@@ -337,7 +340,9 @@ mod tests {
         Fixture, bound, coordinator_options, prepared_host, release_host,
     };
     use se_store::Snapshot;
-    use se_types::{LifecycleId, Named, Read, SeError};
+    use se_types::{Code, LifecycleId, Named, Read, SeError};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     struct TestLatch(Arc<AtomicBool>);
     impl ConditionalLatch for TestLatch {
@@ -403,66 +408,68 @@ mod tests {
         drop(cancelled_guard);
         assert!(!cancelled_latch.load(Ordering::Acquire));
 
-        // 2. Pre-submit Unknown (submitted = false): releases latch on drop, leaves key unset.
+        // 2. BeforeSubmit Unknown: releases latch on drop, leaves key unset.
         work.custody.key = None;
         let (pre_unknown_latch, mut pre_unknown_guard) = armed_test_latch();
         let pre_unknown = finish_stop_commit_result::<(), _>(
             work,
             Some(key.clone()),
             true,
-            false,
             &mut pre_unknown_guard,
-            Err(SeError::invalid("read pool", "deadline").with_committed(ErrorCommitted::Unknown)),
+            Err(FencedCommitError::BeforeSubmit(
+                SeError::invalid("read pool", "deadline").with_committed(ErrorCommitted::Unknown),
+            )),
         );
         drop(pre_unknown_guard);
         assert!(matches!(pre_unknown, Err(StopOutcomeError::Execution(_))));
         assert!(!pre_unknown_latch.load(Ordering::Acquire));
         assert!(work.custody.key.is_none());
 
-        // 3. Post-submit ErrorCommitted::No StateConflict: Precondition, releases latch, key unset.
+        // 3. AfterSubmit ErrorCommitted::No StateConflict: Precondition, releases latch, key unset.
         let (no_latch, mut no_guard) = armed_test_latch();
         let pre = finish_stop_commit_result::<(), _>(
             work,
             Some(key.clone()),
             true,
-            true,
             &mut no_guard,
-            Err(stop_at_work_conflict(
+            Err(FencedCommitError::AfterSubmit(stop_at_work_conflict(
                 Some(work.meta.session.clone()),
                 "late turn",
-            )),
+            ))),
         );
         drop(no_guard);
         assert!(matches!(pre, Err(StopOutcomeError::Precondition(_))));
         assert!(!no_latch.load(Ordering::Acquire));
         assert!(work.custody.key.is_none());
 
-        // 4. Post-submit Unknown (submitted = true): keeps latch set and installs custody key.
+        // 4. AfterSubmit Unknown: keeps latch set and installs custody key.
         let (unk_latch, mut unk_guard) = armed_test_latch();
         let unk = finish_stop_commit_result::<(), _>(
             work,
             Some(key.clone()),
             true,
-            true,
             &mut unk_guard,
-            Err(SeError::invalid("post-commit", "uncertain")
-                .with_committed(ErrorCommitted::Unknown)),
+            Err(FencedCommitError::AfterSubmit(
+                SeError::invalid("post-commit", "uncertain")
+                    .with_committed(ErrorCommitted::Unknown),
+            )),
         );
         drop(unk_guard);
         assert!(matches!(unk, Err(StopOutcomeError::Execution(_))));
         assert!(unk_latch.load(Ordering::Acquire));
         assert_eq!(work.custody.key.as_ref(), Some(key));
 
-        // 5. Post-submit Yes (submitted = true): keeps latch set and installs custody key.
+        // 5. AfterSubmit Yes: keeps latch set and installs custody key.
         work.custody.key = None;
         let (yes_latch, mut yes_guard) = armed_test_latch();
         let yes = finish_stop_commit_result::<(), _>(
             work,
             Some(key.clone()),
             true,
-            true,
             &mut yes_guard,
-            Err(SeError::invalid("post-commit", "committed").with_committed(ErrorCommitted::Yes)),
+            Err(FencedCommitError::AfterSubmit(
+                SeError::invalid("post-commit", "committed").with_committed(ErrorCommitted::Yes),
+            )),
         );
         drop(yes_guard);
         assert!(matches!(yes, Err(StopOutcomeError::Execution(_))));
@@ -472,8 +479,7 @@ mod tests {
         // 6. Ok(()): disarms guard (latch stays set) and installs custody key.
         work.custody.key = None;
         let (ok_latch, mut ok_guard) = armed_test_latch();
-        let ok =
-            finish_stop_commit_result(work, Some(key.clone()), true, true, &mut ok_guard, Ok(()));
+        let ok = finish_stop_commit_result(work, Some(key.clone()), true, &mut ok_guard, Ok(()));
         drop(ok_guard);
         assert!(ok.is_ok());
         assert!(ok_latch.load(Ordering::Acquire));
@@ -539,7 +545,7 @@ mod tests {
                 ));
                 assert!(work.custody.key.is_none());
 
-                // Real commit_fenced refusal leaves custody key unset.
+                // Real commit_fenced_phased refusal leaves custody key unset.
                 assert!(
                     coordinator
                         .admit_stop_requested_guarded(
@@ -560,6 +566,74 @@ mod tests {
 
                 assert_real_latch_lifecycle_cases(work, &key);
             }
+            assert!(coordinator.shutdown(&bound()?).await?.complete);
+            drop(coordinator);
+            release_host(&f, host).await
+        })
+    }
+
+    #[test]
+    fn deadline_expiry_after_planning_returns_before_submit_and_releases_latch()
+    -> crate::runtime::test_support::Check {
+        let f = crate::process::live_work::tests::rooted_agent()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let coordinator =
+                LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+            let admission = coordinator.owner_project_admission(&f.project);
+            let mut work = sample_commit_work(&f, admission.clone())?;
+            let key = IdempotencyKey::new("deadline-after-plan")?;
+            let planned_ok = Arc::new(AtomicBool::new(false));
+            let planned_flag = Arc::clone(&planned_ok);
+            let short = Deadline::new(Duration::from_millis(25), Arc::new(AtomicBool::new(false)))?;
+            let res = coordinator
+                .store
+                .commit_fenced_phased(admission, &short, &None, move |_kernel, cx| {
+                    std::thread::sleep(Duration::from_millis(60));
+                    planned_flag.store(true, Ordering::Release);
+                    Ok(se_store::AtomicBatch {
+                        expected_incarnation: 0,
+                        admission: cx.admission.clone(),
+                        request: None,
+                        events: Vec::new(),
+                        import_checkpoint: None,
+                        delegated: None,
+                    })
+                })
+                .await;
+            let err = match res {
+                Err(FencedCommitError::BeforeSubmit(err)) => err,
+                Err(FencedCommitError::AfterSubmit(err)) => {
+                    return Err(format!("expected BeforeSubmit, got AfterSubmit({err})").into());
+                }
+                Ok(_) => return Err("expired deadline must not commit".into()),
+            };
+            assert_eq!(err.code(), Code::DeadlineExceeded);
+            // Wait briefly for the blocking closure thread to finish storing planned_ok.
+            for _ in 0..20 {
+                if planned_ok.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(planned_ok.load(Ordering::Acquire));
+
+            let (latch, mut guard) = armed_test_latch();
+            let outcome = finish_stop_commit_result::<(), _>(
+                &mut work,
+                Some(key),
+                true,
+                &mut guard,
+                Err(FencedCommitError::BeforeSubmit(err)),
+            );
+            drop(guard);
+            assert!(matches!(outcome, Err(StopOutcomeError::Execution(_))));
+            assert!(!latch.load(Ordering::Acquire));
+            assert!(work.custody.key.is_none());
+
             assert!(coordinator.shutdown(&bound()?).await?.complete);
             drop(coordinator);
             release_host(&f, host).await
