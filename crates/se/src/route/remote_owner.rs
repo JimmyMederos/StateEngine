@@ -26,11 +26,11 @@ pub(crate) fn execute_bounded(
     if matches!(setup, setup::Setup::Absent(_)) && input.is_bootstrap() {
         bootstrap_default_workspace(cx)?;
         bootstrapped = true;
-        setup = setup::inspect_phase(&cx.home, Some(bound))?;
+        setup = setup::inspect_phase(&cx.home, Some(bound)).map_err(setup::after_prior_write)?;
     }
-    let pre_bootstrap = |result| {
+    let pre_bootstrap = |result: Result<_>| {
         if bootstrapped {
-            result
+            result.map_err(setup::after_prior_write)
         } else {
             setup::uncommitted(result)
         }
@@ -64,26 +64,36 @@ pub(crate) fn execute_bounded(
     })())?;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let mut diagnostic = |_: &str| Ok(());
+    let guard_bootstrapped = |error: SeError| {
+        if bootstrapped {
+            setup::after_prior_write(error)
+        } else {
+            error
+        }
+    };
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let endpoint = autostart::endpoint(cx, &files, bound, &mut diagnostic)?;
+    let endpoint =
+        autostart::endpoint(cx, &files, bound, &mut diagnostic).map_err(guard_bootstrapped)?;
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let endpoint = scope::require_present(
-        execute::endpoint(&files)?,
+        execute::endpoint(&files).map_err(guard_bootstrapped)?,
         "remote control host",
         "Start the existing native host before remote setup on this platform.",
-    )?;
-    restore_image_caches(cx, &endpoint, bound)?;
+    )
+    .map_err(guard_bootstrapped)?;
+    restore_image_caches(cx, &endpoint, bound).map_err(guard_bootstrapped)?;
     let output = crate::ipc::forward_owner(
         &endpoint,
-        execute::credential(cx, &files)?,
+        execute::credential(cx, &files).map_err(guard_bootstrapped)?,
         input,
         owner.native_observation(),
         &ClientOptions {
             expected_generation: Some(endpoint.generation),
-            timeout: bound.remaining()?,
+            timeout: bound.remaining().map_err(guard_bootstrapped)?,
             cancelled: bound.cancelled(),
         },
-    )?;
+    )
+    .map_err(guard_bootstrapped)?;
     if bootstrap
         && let Err(error) = se_proc::native_ipc::publish_remote_image_cache(
             &cx.home,

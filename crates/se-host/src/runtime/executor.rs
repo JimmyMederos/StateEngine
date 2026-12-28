@@ -77,7 +77,10 @@ pub fn execute(
                 .await?
         {
             prior_write |= updated.published;
-            admitted.kernel = admitted.kernel.with_configuration(updated.config)?;
+            admitted.kernel = admitted
+                .kernel
+                .with_configuration(updated.config)
+                .map_err(|error| guard_prior_write(prior_write, error))?;
         }
         run_with_prior_write(context, admitted, deadline, prior_write).await
     }
@@ -217,7 +220,7 @@ async fn complete(
         .await
         .map_err(|error| {
             if prior_write {
-                error
+                guard_prior_write(true, error)
             } else {
                 error.with_committed(se_types::ErrorCommitted::No)
             }
@@ -229,14 +232,15 @@ async fn complete(
             let planner = super::planning::Planner::new(&planning_context);
             let phase = checked_pooled_phase(&reader, generation).map_err(|error| {
                 if prior_write {
-                    error
+                    guard_prior_write(true, error)
                 } else {
                     error.with_committed(se_types::ErrorCommitted::No)
                 }
             })?;
             super::long_read::run(turn, || planner.prepare(phase, admitted, plan_deadline))
         })
-        .await?;
+        .await
+        .map_err(|error| guard_prior_write(prior_write, error))?;
     prepared
         .execute_with_prior_write(
             context,
@@ -247,6 +251,15 @@ async fn complete(
             prior_write,
         )
         .await
+        .map_err(|error| guard_prior_write(prior_write, error))
+}
+
+fn guard_prior_write(prior_write: bool, error: SeError) -> SeError {
+    if prior_write && error.committed() == se_types::ErrorCommitted::No {
+        error.with_committed(se_types::ErrorCommitted::Unknown)
+    } else {
+        error
+    }
 }
 
 pub(super) async fn finish(

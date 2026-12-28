@@ -22,6 +22,16 @@ pub(super) use recovery::{quarantine, require_no_prior_store_metadata};
 pub(crate) fn uncommitted<T>(result: Result<T>) -> Result<T> {
     result.map_err(|error| error.with_committed(se_types::ErrorCommitted::No))
 }
+/// After a prior write (such as `config.toml` publication or workspace
+/// bootstrap), never let a later refusal's default `committed: "no"` hide
+/// that mutation, while preserving `committed: "yes"` verbatim.
+pub(crate) fn after_prior_write(error: SeError) -> SeError {
+    if error.committed() == se_types::ErrorCommitted::No {
+        error.with_committed(se_types::ErrorCommitted::Unknown)
+    } else {
+        error
+    }
+}
 pub(crate) fn uncommitted_store(error: &se_store::StoreError) -> SeError {
     store_error(error).with_committed(se_types::ErrorCommitted::No)
 }

@@ -80,6 +80,13 @@ pub fn execute<S: DirectStore>(
         prior_write,
     } = call;
     let operation = op.meta().name;
+    let guard_prior_write = |error: SeError| {
+        if prior_write && error.committed() == se_types::ErrorCommitted::No {
+            error.with_committed(se_types::ErrorCommitted::Unknown)
+        } else {
+            error
+        }
+    };
     let step = plan(
         store,
         DirectCall {
@@ -90,7 +97,8 @@ pub fn execute<S: DirectStore>(
             selections,
             prior_write,
         },
-    )?;
+    )
+    .map_err(guard_prior_write)?;
     match step {
         OpStep::Complete(output) => Ok(Outcome::Complete(output)),
         OpStep::Custody(plan) => Ok(Outcome::Custody(plan)),
@@ -105,9 +113,14 @@ pub fn execute<S: DirectStore>(
             } else {
                 Vec::new()
             };
-            let receipt = store
-                .append(batch, lease)
-                .map_err(|error| write_error(&error, operation, key.as_ref(), &natural_events))?;
+            let receipt = store.append(batch, lease).map_err(|error| {
+                guard_prior_write(write_error(
+                    &error,
+                    operation,
+                    key.as_ref(),
+                    &natural_events,
+                ))
+            })?;
             let committed_events = receipt.events.clone();
             let continuation = (|| {
                 let mut snapshot = store

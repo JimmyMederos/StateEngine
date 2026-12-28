@@ -320,7 +320,7 @@ pub(super) fn execute_direct(
     let kernel_result = se_core::dispatch::Kernel::new(base_facts)
         .and_then(|k| k.with_configuration(configuration));
     let kernel = (if config_published {
-        kernel_result
+        kernel_result.map_err(super::setup::after_prior_write)
     } else {
         super::setup::uncommitted(kernel_result)
     })?
