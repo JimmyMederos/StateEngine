@@ -283,7 +283,7 @@ fn prepared_image_capability_and_legacy_wire_compatibility() -> Check {
     let legacy_caps = vec![se_host::CAPABILITY_IPC_CAPABILITIES.to_owned()];
     for caps in [None, Some(legacy_caps.as_slice())] {
         let mut call = make_call()?;
-        let wire = se_host::client::lease::encode_call_for_peer(caps, &mut call)?;
+        let wire = se_host::client::wire::encode_call_for_peer(caps, &mut call)?;
         let json: serde_json::Value = serde_json::from_slice(&wire.as_bytes()[4..])?;
         require(
             json["request"]["input"]["input"]
@@ -299,7 +299,7 @@ fn prepared_image_capability_and_legacy_wire_compatibility() -> Check {
         se_host::CAPABILITY_REMOTE_PREPARED_IMAGE.to_owned(),
     ];
     let mut modern_call = make_call()?;
-    let modern_wire = se_host::client::lease::encode_call_for_peer(
+    let modern_wire = se_host::client::wire::encode_call_for_peer(
         Some(modern_caps.as_slice()),
         &mut modern_call,
     )?;

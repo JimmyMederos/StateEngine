@@ -174,32 +174,6 @@ fn native_connect(
     deadline.remaining()?;
     Ok(stream)
 }
-/// Encode an IPC call for a negotiated host, stripping optional request fields
-/// that an older host without the matching capability would reject.
-pub fn encode_call_for_peer(
-    capabilities: Option<&[String]>,
-    call: &mut crate::IpcEnvelope,
-) -> Result<super::wire::WireBytes> {
-    #[cfg(feature = "remote")]
-    {
-        // Rolling-upgrade compatibility: older running hosts use
-        // `deny_unknown_fields` on `OwnerInput::Add` and reject `prepared_image`.
-        let supports_prepared = capabilities.is_some_and(|caps| {
-            caps.iter()
-                .any(|cap| cap == crate::CAPABILITY_REMOTE_PREPARED_IMAGE)
-        });
-        if !supports_prepared
-            && let crate::IpcRequest::RemoteOwner(owner) = &mut call.request
-            && let crate::remote::OwnerInput::Add { prepared_image, .. } = owner.as_mut()
-        {
-            *prepared_image = None;
-        }
-    }
-    #[cfg(not(feature = "remote"))]
-    let _ = capabilities;
-    super::wire::encode_call(call)
-}
-
 impl crate::client::BlockingIpcClient {
     pub fn connect_authenticated(
         endpoint: &crate::EndpointRecord,
@@ -740,7 +714,7 @@ impl BlockingConnection {
             None
         };
         // Refuse malformed or oversized calls before reconnecting or sending.
-        let mut frame = encode_call_for_peer(self.hello.capabilities.as_deref(), &mut call)?;
+        let mut frame = wire::encode_call_for_peer(self.hello.capabilities.as_deref(), &mut call)?;
         // Renew before the first send, allowing the whole write stage before
         // the server's idle expiry. Never retry an incomplete exchange: its
         // operation may already have committed, with or without a reply.
@@ -782,7 +756,7 @@ impl BlockingConnection {
             call.authority = Some(crate::PresentedAuthority::Lease(se_types::Secret::new(
                 guest.secret.expose().to_vec(),
             )?));
-            frame = encode_call_for_peer(self.hello.capabilities.as_deref(), &mut call)?;
+            frame = wire::encode_call_for_peer(self.hello.capabilities.as_deref(), &mut call)?;
         }
         let mut stream = self.stream.take().ok_or_else(|| {
             SeError::invalid(
