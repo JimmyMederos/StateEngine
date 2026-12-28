@@ -182,7 +182,7 @@ fn assert_stop_conflict(
 
 fn verify_host_advertises_stop_if_idle(home: &Path) -> Check {
     let endpoint = decode_endpoint(&fs::read(home.join("endpoint.json"))?)?;
-    let key_bytes = fs::read(home.join("runtime.key"))?;
+    let key_bytes = fs::read(home.join("credential"))?;
     let secret = se_types::Secret::new(key_bytes)?;
     let opts = ClientOptions {
         expected_generation: Some(endpoint.generation),
@@ -192,7 +192,7 @@ fn verify_host_advertises_stop_if_idle(home: &Path) -> Check {
     let limit = NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or("reply limit")?;
     let conn = BlockingIpcClient::connect_authenticated_preferring_capabilities(
         &endpoint,
-        ClientCredential::Owner(secret),
+        ClientCredential::Machine(secret),
         limit,
         &opts,
         vec![CAPABILITY_IPC_CAPABILITIES.into()],
@@ -704,7 +704,11 @@ fn agent_stop_if_idle_external_seat_busy_vs_idle() -> Check {
         }),
         Some("s-ext-idle"),
     )?;
-    assert_eq!(ext_idle.value["result"], "unwitnessed", "{ext_idle:?}");
+    assert_eq!(
+        ext_idle.value["result"], "unwitnessed",
+        "{}",
+        ext_idle.value
+    );
 
     let _ = ipc_owner_external(
         &home,
