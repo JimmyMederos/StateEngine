@@ -79,6 +79,7 @@ pub fn publish_file(args: &[OsString]) -> Result<i32> {
                 next_step: "Preserve the existing path and resolve the conflict before \
                                retrying the installation"
                     .into(),
+                stop_conflict: None,
             }),
         )
         .with_cause(error)),
@@ -89,6 +90,7 @@ pub fn publish_file(args: &[OsString]) -> Result<i32> {
                 next_step: "Preserve the reported paths and retry after install or uninstall \
                             finishes"
                     .into(),
+                stop_conflict: None,
             },
         ))
         .with_cause(error)),
@@ -163,6 +165,7 @@ fn native(error: se_proc::StateFileError) -> SeError {
                 next_step:
                     "Preserve the reported paths and retry after install or uninstall finishes"
                         .into(),
+                stop_conflict: None,
             },
         ))
     })

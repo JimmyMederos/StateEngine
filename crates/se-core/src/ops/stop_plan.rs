@@ -14,70 +14,137 @@ pub struct ControlAgent {
     pub expected: Option<ExpectedLifecycle>,
     /// Optimistic-concurrency precondition from `AgentStop::expected_session_id`.
     pub expected_session_id: Option<SessionId>,
+    /// Conditional idle-only precondition from `AgentStop::if_idle`.
+    pub if_idle: bool,
 }
 
 /// Refusal returned when `agent.stop`'s `expected_session_id` does not match.
-pub fn expected_session_conflict(reason: &str) -> SeError {
+pub fn expected_session_conflict(reason: &str, current: Option<SessionId>) -> SeError {
+    let reason_text = match &current {
+        Some(session) => format!("{reason} (current session: {session})"),
+        None => reason.into(),
+    };
     SeError::new(se_types::Detail::StateConflict(
         se_types::details::StateConflict {
             subject: "agent.stop".into(),
-            reason: reason.into(),
+            reason: reason_text,
             next_step:
                 "Inspect the agent with `agent.list` or `agent.show` to read its current session ID before stopping."
                     .into(),
+            stop_conflict: Some(Box::new(se_types::StopConflict {
+                reason: se_types::StopConflictReason::AnotherSession,
+                session_id: current,
+            })),
         },
     ))
     .with_committed(se_types::ErrorCommitted::No)
+}
+
+/// Refusal returned when `agent.stop` with `if_idle: true` finds the target at
+/// work or cannot prove its live activity is idle.
+pub fn stop_at_work_conflict(current: Option<SessionId>, cause: &str) -> SeError {
+    let reason = match &current {
+        Some(session) => format!("session {session} is at work: {cause}"),
+        None => format!("the agent is at work: {cause}"),
+    };
+    SeError::new(se_types::Detail::StateConflict(
+        se_types::details::StateConflict {
+            subject: "agent.stop".into(),
+            reason,
+            next_step:
+                "Wait until the session is idle and retry, or omit --if-idle to stop it now."
+                    .into(),
+            stop_conflict: Some(Box::new(se_types::StopConflict {
+                reason: se_types::StopConflictReason::AtWork,
+                session_id: current,
+            })),
+        },
+    ))
+    .with_committed(se_types::ErrorCommitted::No)
+}
+
+/// Extract a live session ID from a control snapshot, if one is recorded.
+pub fn live_session_id(control: &ControlTarget) -> Option<SessionId> {
+    control
+        .sessions
+        .iter()
+        .find_map(|head| match &head.current.body {
+            EventBody::SessionPrepared { session, .. }
+            | EventBody::SessionActivated { session, .. } => Some(session.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            control
+                .processes
+                .iter()
+                .find_map(|head| match &head.current.body {
+                    EventBody::ProcessRegistered { identity, .. }
+                    | EventBody::ProcessTransition { identity, .. } => identity.session.clone(),
+                    _ => None,
+                })
+        })
 }
 
 /// Verify `expected` matches the target agent's live work, or its latest ended
 /// session when nothing is live. Refuses with `StateConflict` on any mismatch.
 pub fn check_expected_session(expected: &SessionId, control: &ControlTarget) -> Result<()> {
     if !control.sessions.is_empty() || !control.processes.is_empty() {
-        let foreign_session = control
-            .sessions
-            .iter()
-            .any(|head| match &head.current.body {
+        let mut mismatch = false;
+        let mut foreign_id = None;
+        for head in &control.sessions {
+            match &head.current.body {
                 EventBody::SessionPrepared { session, .. }
-                | EventBody::SessionActivated { session, .. } => session != expected,
-                _ => true,
-            });
-        let foreign_process = control
-            .processes
-            .iter()
-            .any(|head| match &head.current.body {
+                | EventBody::SessionActivated { session, .. } => {
+                    if session != expected {
+                        mismatch = true;
+                        foreign_id.get_or_insert_with(|| session.clone());
+                    }
+                }
+                _ => mismatch = true,
+            }
+        }
+        for head in &control.processes {
+            match &head.current.body {
                 EventBody::ProcessRegistered { identity, .. }
                 | EventBody::ProcessTransition { identity, .. } => {
-                    identity.session.as_ref() != Some(expected)
+                    if identity.session.as_ref() != Some(expected) {
+                        mismatch = true;
+                        if foreign_id.is_none() {
+                            foreign_id = identity.session.clone();
+                        }
+                    }
                 }
-                _ => true,
-            });
-        if foreign_session || foreign_process {
+                _ => mismatch = true,
+            }
+        }
+        if mismatch {
             return Err(expected_session_conflict(
                 "the agent is running a different session than expected_session_id",
+                foreign_id,
             ));
         }
         return Ok(());
     }
     match &control.latest_session {
         se_types::Read::Present { value } => {
-            let matches = matches!(
-                &value.current.body,
+            let actual = match &value.current.body {
                 EventBody::SessionPrepared { session, .. }
-                    | EventBody::SessionActivated { session, .. }
-                    | EventBody::SessionEnded { session, .. }
-                    | EventBody::SessionRevoked { session, .. }
-                    if session == expected
-            );
-            if !matches {
+                | EventBody::SessionActivated { session, .. }
+                | EventBody::SessionEnded { session, .. }
+                | EventBody::SessionRevoked { session, .. } => Some(session.clone()),
+                _ => None,
+            };
+            if actual.as_ref() != Some(expected) {
                 return Err(expected_session_conflict(
                     "the agent's latest session differs from expected_session_id",
+                    actual,
                 ));
             }
             Ok(())
         }
         se_types::Read::Absent { .. } => Err(expected_session_conflict(
             "the agent has no recorded session matching expected_session_id",
+            None,
         )),
         se_types::Read::Unknown { what } => {
             Err(scope::unreadable("stop session precondition", what))
@@ -124,6 +191,7 @@ impl ExpectedLifecycle {
                     next_step:
                         "Ask the Owner of that machine to run se stop AGENT in a terminal there."
                             .into(),
+                    stop_conflict: None,
                 },
             ))
             .with_committed(se_types::ErrorCommitted::No));
@@ -145,6 +213,7 @@ impl ExpectedLifecycle {
                         subject: "scoped stop".into(),
                         reason: "the recorded lifecycle has no exit record, and newer work now runs on this agent".into(),
                         next_step: "Ask the Owner of that machine to run se stop AGENT in a terminal there and check its processes.".into(),
+                        stop_conflict: None,
                     },
                 ))
                 .with_committed(se_types::ErrorCommitted::No)),
@@ -327,6 +396,7 @@ pub fn control<R: Snapshot>(
         control,
         expected: None,
         expected_session_id: None,
+        if_idle: false,
     })
 }
 pub fn plan<R: Snapshot>(input: AgentStop, cx: &mut Cx<'_, R>) -> Result<StopPlan> {
@@ -367,6 +437,7 @@ pub fn plan<R: Snapshot>(input: AgentStop, cx: &mut Cx<'_, R>) -> Result<StopPla
         )?;
         let mut target = control(project, agent, cx)?;
         target.expected_session_id = input.expected_session_id.clone();
+        target.if_idle = input.if_idle;
         vec![target]
     } else if matches!(cx.admission.scope, Scope::Project(_)) {
         agents(projects[0].clone(), cx)?

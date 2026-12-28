@@ -22,6 +22,7 @@ pub fn endpoint_recovery_error(directory: &std::path::Path, reason: &str) -> SeE
                 directory.join("runtime.lock").display(),
                 directory.join("endpoint.json").display()
             ),
+            stop_conflict: None,
         },
     ))
 }

@@ -59,6 +59,7 @@ fn principal_name_conflict(
             subject: format!("principal name {name}"),
             reason: "this name belongs to an existing human in the selected project".into(),
             next_step: "Choose another name for the new agent.".into(),
+            stop_conflict: None,
         }))
         .with_committed(se_types::ErrorCommitted::No)
         .with_cause(error.clone());
@@ -176,6 +177,7 @@ fn conflict(ctx: Fallback) -> Detail {
         subject: ctx.subject,
         reason: ctx.reason,
         next_step: ctx.next_step,
+        stop_conflict: None,
     })
 }
 

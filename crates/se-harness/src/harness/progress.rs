@@ -38,6 +38,9 @@ impl Progress {
     pub fn offered(&mut self) {
         self.enter(Phase::Active);
     }
+    pub fn is_at_work(&self) -> bool {
+        matches!(self.phase, Phase::Active | Phase::RetryingAuthentication)
+    }
     pub fn event(&mut self) {
         if matches!(self.phase, Phase::Active | Phase::RetryingAuthentication) {
             self.enter(Phase::Active);

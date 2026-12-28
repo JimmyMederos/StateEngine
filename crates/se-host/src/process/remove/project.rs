@@ -86,6 +86,7 @@ impl LaunchCoordinator {
                     input: AgentStop {
                         target_agent_id: None,
                         expected_session_id: None,
+                        if_idle: false,
                         idempotency_key: stop_key,
                         owner_agent: None,
                         all: true,

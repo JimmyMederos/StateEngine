@@ -250,6 +250,7 @@ impl LaunchCoordinator {
                 "session {session} ended or was revoked before agent {target} started, so it was not started"
             ),
             next_step: "Reconnect or relaunch the calling agent, then start the work again with a new key.".into(),
+            stop_conflict: None,
         })))
     }
 

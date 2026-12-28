@@ -183,6 +183,39 @@ impl Completion {
     pub fn has_pending_approvals(&self) -> bool {
         self.approvals.lock().is_ok_and(|a| a.has_pending())
     }
+    pub fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        use crate::harness::binding::LiveIdle;
+        let Ok(failure) = self.failure.lock() else {
+            return LiveIdle::Uncertain("Claude stream failure state is unreadable");
+        };
+        if failure.is_some() {
+            return LiveIdle::Uncertain("Claude stream reported a protocol failure");
+        }
+        drop(failure);
+        let Ok(approvals) = self.approvals.lock() else {
+            return LiveIdle::Uncertain("Claude approval state is unreadable");
+        };
+        if approvals.has_pending() {
+            return LiveIdle::AtWork("pending tool approval awaits a decision");
+        }
+        drop(approvals);
+        let Ok(pending) = self.pending.lock() else {
+            return LiveIdle::Uncertain("Claude completion state is unreadable");
+        };
+        if let Some(obs) = pending.as_ref()
+            && !obs.completed
+        {
+            return LiveIdle::AtWork("active turn in progress");
+        }
+        drop(pending);
+        let Ok(progress) = self.progress.lock() else {
+            return LiveIdle::Uncertain("Claude progress state is unreadable");
+        };
+        if progress.is_at_work() {
+            return LiveIdle::AtWork("active turn in progress");
+        }
+        LiveIdle::Idle
+    }
     pub(super) fn begin_approval_response(
         &self,
         harness_request_id: &str,

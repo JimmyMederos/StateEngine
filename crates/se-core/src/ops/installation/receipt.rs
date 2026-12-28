@@ -158,7 +158,7 @@ fn check_outcomes(plan: &ValidatedUninstallPlan, effects: &UninstallEffects) -> 
             .map(|directory| directory.path.clone()),
         effects.directories.len(),
     ) {
-        return Err(SeError::new(Detail::StateConflict(details::StateConflict {subject:"uninstall readback".into(),reason:"each exact planned file and directory requires its own outcome, including unreadable or conflicting paths".into(),next_step:"Read each owned path and retry without discarding unresolved outcomes.".into()})));
+        return Err(SeError::new(Detail::StateConflict(details::StateConflict {subject:"uninstall readback".into(),reason:"each exact planned file and directory requires its own outcome, including unreadable or conflicting paths".into(),next_step:"Read each owned path and retry without discarding unresolved outcomes.".into(), stop_conflict: None})));
     }
     if plan.path_edits().iter().any(|edit| {
         !effects
@@ -171,6 +171,7 @@ fn check_outcomes(plan: &ValidatedUninstallPlan, effects: &UninstallEffects) -> 
                 subject: "uninstall PATH readback".into(),
                 reason: "a planned PATH edit has no reported outcome".into(),
                 next_step: "Inspect each recorded PATH target before retrying uninstall.".into(),
+                stop_conflict: None,
             },
         )));
     }

@@ -20,6 +20,17 @@ pub mod binding {
         pub capture_failure: Option<SeError>,
     }
 
+    /// Non-consuming live activity state used by conditional `agent.stop` (`if_idle`).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum LiveIdle {
+        /// Confirmed idle right now (no active turn, no pending approval/form, no stream failure).
+        Idle,
+        /// Confirmed at work, with a short factual cause.
+        AtWork(&'static str),
+        /// Activity cannot be proved idle (attended terminal, unreadable state, or failed stream).
+        Uncertain(&'static str),
+    }
+
     #[derive(Clone, Copy)]
     pub enum Signal {
         Interrupt,
@@ -87,6 +98,7 @@ pub mod binding {
         fn provider(&self) -> se_types::Provider;
         fn arm(&self, wake: &Arc<Notify>) -> se_types::Result<()>;
         fn observe(&self, capture: bool) -> Observation;
+        fn live_idle(&self) -> LiveIdle;
         fn stop_policy(&self) -> StopPolicy;
         fn start_initial(&self, _cx: crate::CallContext) -> crate::HostFuture<'_, ()> {
             Box::pin(async { Ok(()) })
@@ -397,6 +409,11 @@ impl HarnessBinding {
     #[cfg(feature = "listener")]
     pub fn observe(&self, capture: bool) -> binding::Observation {
         self.value.observe(capture)
+    }
+
+    #[cfg(feature = "listener")]
+    pub fn live_idle(&self) -> binding::LiveIdle {
+        self.value.live_idle()
     }
 
     #[cfg(feature = "listener")]

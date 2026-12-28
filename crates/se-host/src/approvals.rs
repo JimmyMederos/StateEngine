@@ -351,6 +351,19 @@ impl ApprovalRegistry {
         }
     }
 
+    /// True if any pending or in-flight tool approval exists for this exact session.
+    pub(crate) fn has_pending_for_session(
+        &self,
+        project_id: &ProjectId,
+        agent_id: &AgentId,
+        session_id: &SessionId,
+    ) -> Result<bool> {
+        let guard = self.state.lock().map_err(|_| poisoned())?;
+        Ok(guard.entries.values().any(|entry| {
+            &entry.view.project_id == project_id && entry.belongs_to(session_id, agent_id)
+        }))
+    }
+
     pub(crate) fn for_agent(
         &self,
         agent_id: &AgentId,

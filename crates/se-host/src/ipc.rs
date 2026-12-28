@@ -162,6 +162,9 @@ pub const CAPABILITY_MCP_NO_ROLE: &str = "mcp.no_role";
 pub const CAPABILITY_ATLAS_ASK: &str = "atlas.ask";
 /// Host accepts optional `prepared_image` metadata on `OwnerInput::Add`.
 pub const CAPABILITY_REMOTE_PREPARED_IMAGE: &str = "remote.prepared_image";
+/// `agent.stop` accepts `if_idle: true` to atomically refuse stopping an agent that is at work,
+/// and `state-conflict` refusals on conditional `agent.stop` carry structured `stop_conflict` detail.
+pub const CAPABILITY_AGENT_STOP_IF_IDLE: &str = "agent.stop_if_idle";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
@@ -192,6 +195,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_MCP_NO_ROLE,
     CAPABILITY_ATLAS_ASK,
     CAPABILITY_REMOTE_PREPARED_IMAGE,
+    CAPABILITY_AGENT_STOP_IF_IDLE,
 ];
 
 pub struct ClientHello {

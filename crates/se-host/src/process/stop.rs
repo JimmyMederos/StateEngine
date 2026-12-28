@@ -2,6 +2,8 @@
 //! credential/file retirement and native release. An incomplete witness keeps
 //! the supervisor and its obligations live.
 mod completion;
+pub(super) mod if_idle;
+pub(super) mod outcome;
 use super::*;
 use super::{
     launch::Work,
@@ -133,6 +135,7 @@ impl LaunchCoordinator {
                     subject: "remote stop".into(),
                     reason: "this session's stop was already admitted and its exit is not yet observed".into(),
                     next_step: "Repeat this stop later to observe the exit, or ask the Owner of that machine to run se stop AGENT in a terminal there.".into(),
+                    stop_conflict: None,
                 },
             )));
         }

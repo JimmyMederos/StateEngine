@@ -14,6 +14,7 @@ use std::{
 use tokio::sync::{oneshot, watch};
 
 mod live;
+pub(crate) use live::ExternalAgentIdleState;
 mod orphans;
 pub(crate) use orphans::SeatWatch;
 

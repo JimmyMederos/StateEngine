@@ -649,6 +649,14 @@ impl AdapterBinding for Arc<Binding> {
             ..Default::default()
         }
     }
+    fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        use crate::harness::binding::LiveIdle;
+        match self.diagnostics.lock() {
+            Ok(diagnostics) if diagnostics.failure.is_none() => LiveIdle::Idle,
+            Ok(_) => LiveIdle::Uncertain("Grapt stream reported a failure"),
+            Err(_) => LiveIdle::Uncertain("Grapt stream diagnostics are unreadable"),
+        }
+    }
     fn stop_policy(&self) -> StopPolicy {
         StopPolicy {
             signal: Some(Signal::Interrupt),

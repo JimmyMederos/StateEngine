@@ -720,6 +720,7 @@ mod tests {
                 lifecycle: plan.lifecycle,
             }),
             expected_session_id: None,
+            if_idle: false,
         };
         let stop = StopPlan {
             input: serde_json::from_value(

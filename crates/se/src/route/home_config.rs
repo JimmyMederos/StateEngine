@@ -282,6 +282,7 @@ pub(super) fn forward_live(
             subject: subject.into(),
             reason: "another setup or removal holds this home's lease".into(),
             next_step: format!("Wait for that operation to finish, then retry {command}"),
+            stop_conflict: None,
         }))
         .with_committed(se_types::ErrorCommitted::No),
     )

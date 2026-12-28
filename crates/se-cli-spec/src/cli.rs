@@ -364,7 +364,8 @@ fn input_command_agent(name: &str, c: Command) -> Command {
             .arg(positional("agent", 1, false).conflicts_with("all").help("Saved agent name or ID to stop"))
             .arg(toggle("all").conflicts_with("release").help("Stop every running agent in this project"))
             .arg(toggle("release").help("Also release the stopped agent's reserved resources; one target only"))
-            .arg(value("expected_session").long("expected-session").conflicts_with("all").help("Refuse with state-conflict unless this exact session is the target's session")),
+            .arg(value("expected_session").long("expected-session").conflicts_with("all").help("Refuse with state-conflict unless this exact session is the target's session"))
+            .arg(toggle("if_idle").long("if-idle").conflicts_with_all(["all", "release"]).help("Refuse with state-conflict unless the target session is idle")),
         "agent.wake" => c.arg(
             positional("agent", 1, true).help("Running saved agent whose pending mail to offer"),
         ),

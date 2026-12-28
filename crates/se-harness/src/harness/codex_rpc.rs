@@ -701,6 +701,9 @@ impl AdapterBinding for Arc<Binding> {
         }
         observed
     }
+    fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        Binding::live_idle(self)
+    }
     fn pending_approvals(&self) -> Result<Vec<crate::harness::binding::PendingApproval>> {
         let state = self.state.lock().map_err(|_| poisoned())?;
         Ok(state.pending_approvals.list())

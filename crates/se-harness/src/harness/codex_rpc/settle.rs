@@ -85,6 +85,7 @@ pub(super) fn fork_refused(reason: &str) -> SeError {
                 "the thread is still loaded in the login's shared Codex app-server after a failed or unfinished turn, so it cannot take this launch's credentials, and continuing it as a fork failed: {reason}"
             ),
             next_step: "Launch without --resume to start a fresh conversation. To resume this one, first make sure the login's shared Codex app-server has stopped: run se down in the StateEngine home that started it and wait for it to finish; if StateEngine did not start it, ask whoever runs it to confirm it has stopped. Then resume.".into(),
+            stop_conflict: None,
         },
     ))
 }

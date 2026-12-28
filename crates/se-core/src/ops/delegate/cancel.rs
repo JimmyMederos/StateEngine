@@ -66,6 +66,7 @@ pub fn plan_cancel<R: Snapshot>(
                 None => format!("temporary agent {target} records no creating session"),
             },
             next_step: "Read the agent with se agent show or agent.list; cancel it only if its creator_session_id is the session you mean, or omit the expectation.".into(),
+            stop_conflict: None,
         }))
         .with_committed(se_types::ErrorCommitted::No));
     }

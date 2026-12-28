@@ -257,6 +257,7 @@ pub(crate) fn live_pending_conflict() -> se_types::SeError {
             subject: LAUNCH_CUSTODY.into(),
             reason: "The original host is still alive and launch custody has not finished publication or retirement; owner admission remains withheld.".into(),
             next_step: "Wait one second, then retry the same command with its original request key. If this persists, inspect the original host; do not delete custody records.".into(),
+            stop_conflict: None,
         },
     ))
     .with_retry(se_types::Retry::After(std::time::Duration::from_secs(1)))

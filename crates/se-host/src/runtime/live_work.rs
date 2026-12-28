@@ -196,6 +196,7 @@ pub(super) fn refusal(context: &ExecutionContext, live: &[LiveWork]) -> SeError 
             described.join("; ")
         ),
         next_step: "Stop these agents, revoke these seats or let the requests finish, then try again. An unconditional se down ends all of them.".into(),
+        stop_conflict: None,
     }))
     .with_committed(se_types::ErrorCommitted::No)
 }

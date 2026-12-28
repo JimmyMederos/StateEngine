@@ -1,6 +1,7 @@
 //! Stop requests keep their exact admitted selection and continue after caller
 //! disconnect. One target's failure cannot suppress independent target results.
-use super::cold_stop::{already_stopped, empty_row, fill_embedded_retired, lifecycle_busy};
+use super::cold_stop::{already_stopped, empty_row, fill_embedded_retired};
+use super::stop::outcome::{StopOutcomeError, finalize_stop_row, lock_timeout_error};
 pub(super) use super::cold_stop::{fill_stopped, refusal_detail};
 use super::supervisor::Job;
 use super::*;
@@ -189,12 +190,23 @@ impl LaunchCoordinator {
         let ctx = StopTargetCtx {
             expected: target.expected.clone(),
             expected_session_id: target.expected_session_id.clone(),
+            if_idle: target.if_idle,
             key,
             release,
             admission,
             fence,
             deadline,
         };
+        let _idle_guards = ctx
+            .if_idle
+            .then(|| {
+                self.acquire_if_idle_guards(
+                    &target.target.project.id,
+                    &target.target.agent.id,
+                    ctx.expected_session_id.as_ref(),
+                )
+            })
+            .transpose()?;
         let retained = self.stop_job(&target);
         let mut row = empty_row(target, &self.options.home);
         let mut external = Vec::new();
@@ -233,6 +245,16 @@ impl LaunchCoordinator {
         if let Some(expected_session) = &ctx.expected_session_id {
             se_core::ops::stop_plan::check_expected_session(expected_session, &current)
                 .map_err(StopOutcomeError::Precondition)?;
+        }
+        if ctx.if_idle {
+            self.check_if_idle_before_stop(
+                &row.target.project.id,
+                &row.target.agent.id,
+                ctx.expected_session_id.as_ref(),
+                &current,
+                matches!(&retained, Ok(Some(_))),
+            )
+            .map_err(StopOutcomeError::Precondition)?;
         }
         let unsettled = ctx.expected.is_some()
             && matches!(&retained, Ok(Some(job)) if own_stop_unfinished(job));
@@ -334,10 +356,15 @@ impl LaunchCoordinator {
             return Err(StopOutcomeError::Precondition(
                 se_core::ops::stop_plan::expected_session_conflict(
                     "the agent is running a different session than expected_session_id",
+                    Some(job.session.clone()),
                 ),
             ));
         }
-        let admitted_here = if ctx.release {
+        if ctx.if_idle {
+            self.check_if_idle_job_ready(&job)
+                .map_err(StopOutcomeError::Precondition)?;
+        }
+        let admitted_here = if ctx.release || ctx.if_idle {
             None
         } else {
             self.interrupt_startup(
@@ -357,7 +384,7 @@ impl LaunchCoordinator {
                 job.lock(),
             )
             .await
-            .map_err(|_| StopOutcomeError::from(lifecycle_busy(admitted_here.is_some())))?
+            .map_err(|_| lock_timeout_error(ctx.if_idle, &job.session, admitted_here.is_some()))?
         };
         let work = locked.control()?;
         if ctx
@@ -367,6 +394,7 @@ impl LaunchCoordinator {
         {
             let conflict = se_core::ops::stop_plan::expected_session_conflict(
                 "the agent is running a different session than expected_session_id",
+                Some(work.meta.session.clone()),
             );
             return Err(if admitted_here.is_some() {
                 StopOutcomeError::Execution(conflict)
@@ -399,6 +427,11 @@ impl LaunchCoordinator {
             }
             self.retire_capture(work, ctx.deadline).await?;
             return Ok(self.fill_exited(row, work, true, ctx.deadline).await?);
+        }
+        if ctx.if_idle {
+            self.check_if_idle_work(&job, work, ctx.expected_session_id.as_ref(), &ctx.admission, ctx.deadline)
+                .await
+                .map_err(StopOutcomeError::Precondition)?;
         }
         self.stop_and_finish(
             work,
@@ -629,6 +662,7 @@ fn own_stop_unfinished(job: &Job) -> bool {
 struct StopTargetCtx<'a> {
     expected: Option<se_core::ops::stop_plan::ExpectedLifecycle>,
     expected_session_id: Option<se_types::SessionId>,
+    if_idle: bool,
     key: &'a IdempotencyKey,
     release: bool,
     admission: Admission,
@@ -636,148 +670,3 @@ struct StopTargetCtx<'a> {
     deadline: &'a Deadline,
 }
 
-enum StopOutcomeError {
-    Precondition(SeError),
-    Execution(SeError),
-}
-
-impl From<SeError> for StopOutcomeError {
-    fn from(error: SeError) -> Self {
-        Self::Execution(error)
-    }
-}
-
-fn finalize_stop_row(
-    mut row: AgentStopResult,
-    result: std::result::Result<(), StopOutcomeError>,
-    external: &[super::embedded_stop::EmbeddedRetirement],
-) -> Result<AgentStopResult> {
-    if let Err(error) = result {
-        let error = match error {
-            StopOutcomeError::Precondition(error) => return Err(error),
-            StopOutcomeError::Execution(error) => error,
-        };
-        let cx = se_types::RenderCx {
-            project: Some(&row.target.project.id),
-            agent: Some(&row.target.agent.id),
-            commands: None,
-        };
-        row.witness.detail = Some(refusal_detail(&error, &cx));
-        row.population_reason = Some(
-            "Native closure or retained cleanup is incomplete; an empty diagnostic list proves nothing."
-                .into(),
-        );
-    }
-    if !external.is_empty() {
-        let detail = external
-            .iter()
-            .map(|binding| {
-                format!(
-                    "Engine binding {} retired; jobs in {} were not stopped",
-                    binding.session, binding.service
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        row.witness.detail = Some(match row.witness.detail.take() {
-            Some(previous) => format!("{previous}; {detail}"),
-            None => detail.clone(),
-        });
-        row.population = "unknown".into();
-        row.population_reason = Some(detail);
-    }
-    Ok(row)
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use se_core::ops::agent_stop::{StopCapture, StopResume, StopTarget, StopWitness};
-    use se_types::{AgentId, Code, Named, ProjectId, Provider};
-
-    fn sample_stop_row() -> Result<AgentStopResult> {
-        Ok(AgentStopResult {
-            target: StopTarget {
-                project: Named {
-                    id: ProjectId::from_parts(1_700_000_000_000, [0x11; 10])?,
-                    name: "demo".into(),
-                },
-                agent: Named {
-                    id: AgentId::from_parts(1_700_000_000_000, [0x22; 10])?,
-                    name: "worker".into(),
-                },
-                session_id: None,
-                launch_id: None,
-                provider: Provider::Claude,
-                process: None,
-            },
-            result: "unwitnessed".into(),
-            event_id: None,
-            method: None,
-            witness: StopWitness {
-                state: "unwitnessed".into(),
-                method: None,
-                observed_at: None,
-                detail: None,
-            },
-            population: "unknown".into(),
-            population_reason: None,
-            ownership_release: None,
-            remaining: Vec::new(),
-            enumeration: "unavailable".into(),
-            remaining_descendants: Vec::new(),
-            capture: StopCapture {
-                flushed: false,
-                last_event_id: None,
-            },
-            resume: StopResume {
-                state: "unavailable".into(),
-                reason: None,
-                conversation_id: None,
-                provider: Provider::Claude,
-                model: None,
-                command: String::new(),
-                argv: Vec::new(),
-            },
-        })
-    }
-
-    #[test]
-    fn finalize_stop_row_promotes_only_precondition_errors() -> Result<()> {
-        let precond = se_core::ops::stop_plan::expected_session_conflict(
-            "the agent is running a different session than expected_session_id",
-        );
-        let err = finalize_stop_row(
-            sample_stop_row()?,
-            Err(StopOutcomeError::Precondition(precond)),
-            &[],
-        )
-        .err()
-        .ok_or_else(|| SeError::invalid("test", "precondition error must promote to Err"))?;
-        assert_eq!(err.code(), Code::StateConflict);
-
-        let busy_after_interrupt = finalize_stop_row(
-            sample_stop_row()?,
-            Err(StopOutcomeError::from(lifecycle_busy(true))),
-            &[],
-        )?;
-        assert_eq!(busy_after_interrupt.result, "unwitnessed");
-        let detail = busy_after_interrupt
-            .witness
-            .detail
-            .as_deref()
-            .unwrap_or_default();
-        assert!(
-            detail.contains("the startup stop was recorded"),
-            "unexpected detail: {detail}"
-        );
-
-        let busy_without_interrupt = finalize_stop_row(
-            sample_stop_row()?,
-            Err(StopOutcomeError::from(lifecycle_busy(false))),
-            &[],
-        )?;
-        assert_eq!(busy_without_interrupt.result, "unwitnessed");
-        assert!(busy_without_interrupt.witness.detail.is_some());
-        Ok(())
-    }
-}

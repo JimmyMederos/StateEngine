@@ -266,6 +266,27 @@ fn exchange_output_bounded(
     {
         selections.remove("folder");
     }
+    let asks_stop_if_idle = matches!(
+        &call.request,
+        IpcRequest::Operation(raw)
+            if raw.name == "agent.stop"
+                && raw
+                    .arguments
+                    .get("if_idle")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+    );
+    let host_supports_stop_if_idle = connection
+        .negotiated()
+        .capabilities
+        .as_deref()
+        .is_some_and(|caps| caps.iter().any(|c| c == se_host::CAPABILITY_AGENT_STOP_IF_IDLE));
+    if asks_stop_if_idle && !host_supports_stop_if_idle {
+        return Err(SeError::invalid(
+            "--if-idle",
+            "a running host that supports agent.stop_if_idle; restart the host with `se down` and `se up`",
+        ));
+    }
     exchange_connected(
         &mut connection,
         endpoint.generation,

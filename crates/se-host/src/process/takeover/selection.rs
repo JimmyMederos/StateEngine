@@ -63,6 +63,7 @@ pub(super) fn refuse_live_external_seat(plan: &LaunchPlan, home: &std::path::Pat
             subject: plan.agent.name.clone(),
             reason: "a live external seat holds this agent, and --force does not end it".into(),
             next_step,
+            stop_conflict: None,
         },
     )))
 }

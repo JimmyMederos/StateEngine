@@ -18,6 +18,9 @@ pub struct AgentStop {
     /// Refuse the stop with `state-conflict` unless this exact session is the target's session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_session_id: Option<SessionId>,
+    /// Refuse the stop with `state-conflict` unless the target session is currently idle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_idle: bool,
     pub idempotency_key: IdempotencyKey,
     #[serde(skip)]
     #[schemars(skip)]
@@ -38,11 +41,18 @@ impl Validate for AgentStop {
             && (self.release
                 || self.owner_agent.is_some()
                 || self.target_agent_id.is_some()
-                || self.expected_session_id.is_some())
+                || self.expected_session_id.is_some()
+                || self.if_idle)
         {
             return Err(SeError::invalid(
                 "stop selection",
-                "one target, or --all without --release or --expected-session",
+                "one target, or --all without --release, --expected-session or --if-idle",
+            ));
+        }
+        if self.release && self.if_idle {
+            return Err(SeError::invalid(
+                "stop selection",
+                "--if-idle cannot be combined with --release",
             ));
         }
         Ok(())

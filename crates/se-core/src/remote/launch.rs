@@ -58,6 +58,7 @@ pub fn admit_source_launch<R: Snapshot>(
             subject: "remote launch".into(),
             reason: "a temporary agent, or one whose registration is unreadable, cannot launch remote agents".into(),
             next_step: "Return your result to the parent agent; a saved agent with remote access can launch it.".into(),
+            stop_conflict: None,
         }))
         .with_committed(se_types::ErrorCommitted::No));
     }

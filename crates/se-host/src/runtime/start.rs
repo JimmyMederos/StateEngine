@@ -584,6 +584,7 @@ fn acquire_runtime_lease(
                                     subject: "runtime lease".into(),
                                     reason: "Another writer holds the runtime lease".into(),
                                     next_step: "Use se status for this data home; use the existing host or retry se up after it stops".into(),
+                                    stop_conflict: None,
                                 },
                             ))
                             .with_committed(se_types::ErrorCommitted::No));

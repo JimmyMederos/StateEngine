@@ -42,6 +42,7 @@ impl RefusingIo {
             subject: "windows endpoint review fixture".into(),
             reason: format!("provider {op} is refused in endpoint custody tests"),
             next_step: "Use local-socket endpoint methods only.".into(),
+            stop_conflict: None,
         }))
     }
 }

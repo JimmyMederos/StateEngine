@@ -47,6 +47,7 @@ pub(super) fn authenticate(
                     subject: cx.home.join("runtime.lock").display().to_string(),
                     reason: format!("the published runtime endpoint could not be authenticated: {error}"),
                     next_step: "Run se up again for this same data home; a released lease starts the replacement host and re-adopts the preserved provider. If it refuses again, run se down for this same home before retrying; the endpoint and saved conversations are preserved.".into(),
+                    stop_conflict: None,
                 },
             ))
             .with_cause(error)
@@ -84,5 +85,6 @@ pub(super) fn after_recovery(
         subject: cx.home.display().to_string(),
         reason: format!("Retained stale endpoint {} as {retained_path}, but the runtime startup response could not be completed: {error}", cx.home.join("endpoint.json").display()),
         next_step: "Keep the retained endpoint record and run se status for this same home before retrying se up; use se down first if another host is running.".into(),
+        stop_conflict: None,
     })).with_cause(error)
 }

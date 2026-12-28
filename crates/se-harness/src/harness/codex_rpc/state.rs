@@ -89,6 +89,28 @@ impl Binding {
             .clone()
             .ok_or_else(|| SeError::invalid("Codex binding", "the actual initialized thread"))
     }
+    pub fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        use crate::harness::binding::LiveIdle;
+        let Ok(state) = self.state.lock() else {
+            return LiveIdle::Uncertain("Codex session state is unreadable");
+        };
+        if state.failure.is_some() {
+            return LiveIdle::Uncertain("Codex session stream reported a failure");
+        }
+        if state.restoring {
+            return LiveIdle::AtWork("Codex session restoration is in progress");
+        }
+        if state.pending_approvals.has_pending() {
+            return LiveIdle::AtWork("pending tool approval awaits a decision");
+        }
+        if state.active_turn.is_some() || state.progress.is_at_work() {
+            return LiveIdle::AtWork("active turn in progress");
+        }
+        if state.end_expected() {
+            return LiveIdle::Uncertain("Codex session transport is closing");
+        }
+        LiveIdle::Idle
+    }
     pub fn active_turn(&self) -> Result<Option<String>> {
         let state = self.state.lock().map_err(|_| poisoned())?;
         if let Some(error) = &state.failure {
