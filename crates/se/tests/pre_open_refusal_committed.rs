@@ -403,13 +403,27 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
     let repo = root.join("repo");
     init_test_home(&home, &repo, true)?;
 
-    let mut send_yes = se_command(&home);
-    send_yes.args(["--key", "k-replay-yes", "msg", "send", "main", "first"]);
-    let _ = run_json_ok(&mut send_yes)?;
+    let mut rename_yes = se_command(&home);
+    rename_yes.args([
+        "--key",
+        "k-replay-yes",
+        "agent",
+        "rename",
+        "main",
+        "worker-a",
+    ]);
+    let _ = run_json_ok(&mut rename_yes)?;
 
-    let mut send_unknown = se_command(&home);
-    send_unknown.args(["--key", "k-replay-unknown", "msg", "send", "main", "second"]);
-    let _ = run_json_ok(&mut send_unknown)?;
+    let mut rename_unknown = se_command(&home);
+    rename_unknown.args([
+        "--key",
+        "k-replay-unknown",
+        "agent",
+        "rename",
+        "worker-a",
+        "worker-b",
+    ]);
+    let _ = run_json_ok(&mut rename_unknown)?;
 
     let db = rusqlite::Connection::open(home.join("state.db"))?;
     let yes_seq: i64 = db.query_row(
@@ -417,8 +431,11 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
         [],
         |row| row.get(0),
     )?;
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS events_no_update; DROP TRIGGER IF EXISTS operation_events_no_delete;",
+    )?;
     db.execute(
-        "UPDATE events SET body_json = '{corrupt' WHERE seq = ?",
+        "UPDATE events SET kind = 'corrupted.kind' WHERE seq = ?",
         [yes_seq],
     )?;
     db.execute(
@@ -428,7 +445,14 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
     drop(db);
 
     let mut replay_yes = se_command(&home);
-    replay_yes.args(["--key", "k-replay-yes", "msg", "send", "main", "first"]);
+    replay_yes.args([
+        "--key",
+        "k-replay-yes",
+        "agent",
+        "rename",
+        "main",
+        "worker-a",
+    ]);
     let yes_err = run_json_refusal(&mut replay_yes)?;
     assert_eq!(
         yes_err["committed"], "yes",
@@ -436,7 +460,14 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
     );
 
     let mut replay_unknown = se_command(&home);
-    replay_unknown.args(["--key", "k-replay-unknown", "msg", "send", "main", "second"]);
+    replay_unknown.args([
+        "--key",
+        "k-replay-unknown",
+        "agent",
+        "rename",
+        "worker-a",
+        "worker-b",
+    ]);
     let unknown_err = run_json_refusal(&mut replay_unknown)?;
     assert_eq!(
         unknown_err["committed"], "unknown",
