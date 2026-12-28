@@ -298,7 +298,7 @@ fn projects_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()
                 "  {}: {} — {} agents running, {} unread for owner",
                 terminal::line(&project.name),
                 terminal::line(project.root.as_deref().unwrap_or("root unreadable")),
-                count(project.agents_running),
+                agent_counts(project.agents_running, project.agents_total),
                 count(project.owner_unread)
             )?;
             for error in &project.errors {
@@ -622,6 +622,15 @@ fn count(value: Option<u64>) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+fn agent_counts(running: Option<u64>, total: Option<u64>) -> String {
+    match (running, total) {
+        (Some(running), Some(total)) => format!("{running}/{total}"),
+        (None, Some(total)) => format!("unknown/{total}"),
+        (Some(running), None) => format!("{running}/unknown"),
+        (None, None) => "unknown".into(),
+    }
+}
+
 pub(super) fn assignments(
     value: &se_core::ops::AssignmentPage,
     out: &mut impl Write,
@@ -767,5 +776,14 @@ mod tests {
         assert!(rendered.contains("Launch your first agent: se launch main --detach"));
         assert!(!rendered.contains("--home"));
         Ok(())
+    }
+
+    #[test]
+    fn agent_counts_formats_known_and_unknown_pairs() {
+        assert_eq!(agent_counts(Some(0), Some(0)), "0/0");
+        assert_eq!(agent_counts(Some(1), Some(3)), "1/3");
+        assert_eq!(agent_counts(None, Some(3)), "unknown/3");
+        assert_eq!(agent_counts(Some(1), None), "1/unknown");
+        assert_eq!(agent_counts(None, None), "unknown");
     }
 }
