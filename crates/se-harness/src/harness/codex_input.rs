@@ -372,7 +372,8 @@ pub(crate) fn verify_recovered_approvals_reviewer(result: &Value) -> Result<()> 
         .map_or_else(|| "nothing".to_owned(), Value::to_string);
     Err(policy_mismatch(&format!(
         "approvalsReviewer: expected \"{USER_APPROVALS_REVIEWER}\", provider echoed {echoed}"
-    )))
+    ))
+    .with_recovery_reason(se_types::RecoveryPendingReason::ReviewerNotPerson))
 }
 
 pub fn turn(
@@ -587,4 +588,28 @@ pub fn provider_environment() -> Vec<(OsString, OsString)> {
                 || name.starts_with("LC_")
         })
         .collect()
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn reviewer_only_blocks_a_policy_that_can_ask() -> Result<()> {
+        for (policy, reviewer) in [("never", "auto"), ("on-request", "user")] {
+            verify_recovered_approvals_reviewer(&json!({
+                "approvalPolicy": policy,
+                "approvalsReviewer": reviewer,
+            }))?;
+        }
+        let refused = verify_recovered_approvals_reviewer(&json!({
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "auto",
+        }));
+        assert_eq!(
+            refused.err().and_then(|error| error.recovery_reason()),
+            Some(se_types::RecoveryPendingReason::ReviewerNotPerson)
+        );
+        Ok(())
+    }
 }

@@ -203,7 +203,7 @@ fn observe_for(home: &Path, output: &mut StatusOutput, kind: Kind) {
         Ok(Some(files)) => files,
         Ok(None) => return,
         Err(error) => {
-            output.pending.push(PendingFact { what: format!("{name} adoption registration"), since: None,
+            output.pending.push(PendingFact { recovery: None, what: format!("{name} adoption registration"), since: None,
                 detail: format!("Adoption registration is unreadable: {error}. Restore access to this data home's protected registration before repeating adoption setup.") });
             return;
         }
@@ -239,6 +239,7 @@ fn observe_for(home: &Path, output: &mut StatusOutput, kind: Kind) {
                 refusal: Some(reason),
                 ..
             })) => output.pending.push(PendingFact {
+                recovery: None,
                 what: format!("{name} adoption {}", action.name()),
                 since: Some(observed_at.clone()),
                 detail: format!(
@@ -249,6 +250,7 @@ fn observe_for(home: &Path, output: &mut StatusOutput, kind: Kind) {
             }),
             Ok(_) => (),
             Err(error) => output.pending.push(PendingFact {
+                recovery: None,
                 what: format!("{name} adoption {} observation", action.name()),
                 since: None,
                 detail: format!("Adoption outcome is unreadable: {error}. {}", remedy()),
@@ -302,6 +304,7 @@ fn codex_pending(
                 }
             };
     Some(PendingFact {
+        recovery: None,
         what: "Codex adoption hook execution".into(),
         since: None,
         detail,

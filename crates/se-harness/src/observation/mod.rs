@@ -2,8 +2,9 @@
 //! are copied first; native reads run only after the caller closes its snapshot.
 use crate::model::SessionIdentity;
 use se_core::ops::{AgentRow, ConversationView, ResumeCommand, SessionView};
+use se_core::ops::{PendingFact, PendingRecovery, RecoveryNextAction, RecoveryPending};
 use se_store::{ProcessIdentityRecord, SourceEvidence};
-use se_types::{ProjectId, Read, Result, SeError};
+use se_types::{ProjectId, Read, RecoveryPendingReason, Result, SeError};
 use std::time::Instant;
 mod approval;
 mod background;
@@ -27,6 +28,11 @@ enum ResumeHarness {
     Changed,
 }
 
+struct ControlFailure {
+    reason: RecoveryPendingReason,
+    detail: String,
+}
+
 pub struct AgentObservationPlan {
     project: ProjectId,
     /// The command home and the reader for its protected machine identity.
@@ -36,7 +42,8 @@ pub struct AgentObservationPlan {
     process: Read<ProcessIdentityRecord>,
     recorded_exit: RecordedExit,
     capture: Read<SourceEvidence>,
-    control_failure: Option<String>,
+    control_failure: Option<ControlFailure>,
+    recovery_actions: Option<std::result::Result<Vec<RecoveryNextAction>, String>>,
     status_attention: bool,
     setup_expired: bool,
     setup_retryable: bool,
@@ -79,6 +86,7 @@ impl AgentObservationPlan {
             recorded_exit,
             capture,
             control_failure: None,
+            recovery_actions: None,
             status_attention: false,
             setup_expired: false,
             setup_retryable: false,
@@ -154,9 +162,19 @@ fn launch_command(plan: &AgentObservationPlan, fresh: bool) -> Option<se_core::o
     }
 }
 fn apply_control_failure(plan: &mut AgentObservationPlan) {
-    let Some(reason) = &plan.control_failure else {
+    let Some(failure) = &plan.control_failure else {
         return;
     };
+    let reason = &failure.detail;
+    let inventory = plan.recovery_actions.take().unwrap_or_else(|| {
+        Err("Final capture failed after the control snapshot closed. Refresh status to check recovery actions.".into())
+    });
+    let stop_offered = inventory
+        .as_ref()
+        .is_ok_and(|actions| actions.contains(&RecoveryNextAction::Stop));
+    let recovery = RecoveryPending::new(failure.reason, inventory);
+    plan.row.session.recovery = Some(recovery.clone());
+    plan.row.resume.recovery = Some(recovery);
     plan.row.session.state = "recovery-pending".into();
     plan.row.resume.ready = false;
     plan.row.resume.mode = "reconcile".into();
@@ -170,15 +188,20 @@ fn apply_control_failure(plan: &mut AgentObservationPlan) {
             Some(&plan.project),
         )),
     };
-    let remedy = stop.map_or_else(
-        || se_core::ops::AgentCommand::HOME_UNAVAILABLE.into(),
-        |stop| {
-            format!(
-                "Run `{}` to reconcile exact native ownership before resuming.",
-                stop.command
-            )
-        },
-    );
+    let remedy = if !stop_offered {
+        "Check the current control inventory before attempting to stop or replace this session."
+            .into()
+    } else {
+        stop.map_or_else(
+            || se_core::ops::AgentCommand::HOME_UNAVAILABLE.into(),
+            |stop| {
+                format!(
+                    "Run `{}` to reconcile exact native ownership before resuming.",
+                    stop.command
+                )
+            },
+        )
+    };
     plan.row.resume.reason = Some(format!(
         "Agent {} ({}) session {}: {reason}. Preserve the original provider and session; restore its protected custody/session records. {remedy}",
         plan.row.name,
@@ -247,6 +270,7 @@ fn apply_resume_and_setup(plan: &mut AgentObservationPlan) {
         plan.row.resume.command = command.as_ref().map(|command| command.command.clone());
         plan.row.resume.argv = command.map(|command| command.argv);
     } else if live
+        && plan.control_failure.is_none()
         && plan.row.provider == se_config::config_policy::Provider::Claude
         && plan.row.session.surface.as_deref() == Some("window")
         && plan.row.session.recorded_state.as_deref() == Some("prepared")
@@ -283,7 +307,7 @@ pub fn observe_agent(
     }
     apply_control_failure(&mut plan);
     apply_resume_and_setup(&mut plan);
-    let pending = approval::observe(&plan, deadline);
+    let pending = recovery_attention(&plan).or_else(|| approval::observe(&plan, deadline));
     Ok(AgentObservation {
         identity: plan.identity,
         agent: plan.row.id,
@@ -293,6 +317,20 @@ pub fn observe_agent(
         pending,
     })
 }
+fn recovery_attention(plan: &AgentObservationPlan) -> Option<PendingFact> {
+    if !plan.status_attention {
+        return None;
+    }
+    let session_id = plan.identity.as_ref()?.session.clone();
+    let advice = plan.row.session.recovery.clone()?;
+    Some(PendingFact {
+        what: format!("session recovery {session_id}"),
+        detail: plan.row.resume.reason.clone()?,
+        since: None,
+        recovery: Some(PendingRecovery { session_id, advice }),
+    })
+}
+
 fn invalid(reason: &str) -> SeError {
     SeError::invalid("agent session observation", reason)
 }
@@ -315,6 +353,8 @@ fn bound(deadline: Instant) -> Result<()> {
 // Keep a malformed or unreadable agent local to its row. Other agents and the
 // finite page's continuation remain available to both hosted and CLI readers.
 fn degrade(row: &mut AgentRow, error: &SeError) {
+    row.session.recovery = None;
+    row.resume.recovery = None;
     row.session.state = "unknown".into();
     row.session.end_reason = None;
     row.session.process = None;

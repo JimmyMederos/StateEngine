@@ -5,7 +5,7 @@ use super::{live_work::Operation, *};
 use crate::{client::lease::Deadline, harness::grapt_process::ImagePair};
 use se_core::ops::{
     AnyOutput, LaunchReply,
-    agent_launch::{LaunchPlan, TakeoverJob, TakeoverReport},
+    agent_launch::{LaunchPlan, TakeoverGate, TakeoverJob, TakeoverReport, takeover_gate},
     process_commit::phase_key,
 };
 use se_store::{Admission, EventBody};
@@ -142,7 +142,10 @@ impl LaunchCoordinator {
         plan: LaunchPlan,
         admission: &Admission,
         deadline: &Deadline,
-    ) -> Result<LaunchPlan> {
+    ) -> Result<(LaunchPlan, bool)> {
+        if plan.replayed {
+            return Ok((plan, false));
+        }
         // A confirmed selection skips startup-recovered exit settlement, and reconciliation
         // retires only stale or expired external bindings. A live external
         // seat is refused before the selection fence, so a confirmation
@@ -151,26 +154,43 @@ impl LaunchCoordinator {
         let plan = self
             .reconcile_external_before_launch(plan, admission, deadline)
             .await?;
-        selection::refuse_live_external_seat(&plan, &self.options.home)?;
+        // Settlement can replan after a same-key launch committed. Its
+        // successor is the result to replay, never a takeover target.
+        if plan.replayed {
+            return Ok((plan, false));
+        }
+        let takeover = match takeover_gate(&plan.control) {
+            TakeoverGate::ExternalSeat => {
+                return Err(selection::live_external_seat_error(
+                    &plan,
+                    &self.options.home,
+                ));
+            }
+            TakeoverGate::NoWork => false,
+            TakeoverGate::RetrySetup => true,
+            TakeoverGate::Confirmation => {
+                if !plan.input.override_live {
+                    return Err(self.confirm_relaunch(&plan, admission, deadline).await);
+                }
+                true
+            }
+        };
         self.require_force_selection(&plan)?;
-        Ok(plan)
+        Ok((plan, takeover))
     }
 
     pub async fn launch(
         self: &Arc<Self>,
-        mut plan: LaunchPlan,
+        plan: LaunchPlan,
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<LaunchReply> {
         let _live = self.admit_operation(Operation::launch(&plan))?;
         self.harness_for(plan.profile.provider)?;
-        if !plan.replayed {
-            plan = self
-                .settle_before_launch(plan, &admission, deadline)
-                .await?;
-        }
-        if plan.replayed || (plan.control.processes.is_empty() && plan.control.sessions.is_empty())
-        {
+        let (mut plan, takeover) = self
+            .settle_before_launch(plan, &admission, deadline)
+            .await?;
+        if !takeover {
             let images = self
                 .preflight_relaunch(&mut plan, &admission, deadline)
                 .await?;
@@ -188,11 +208,6 @@ impl LaunchCoordinator {
                     None,
                 )
                 .await;
-        }
-        let expired_window = matches!(&plan.control.latest_session, se_types::Read::Present { value }
-            if se_core::ops::agent_launch::retryable_attended_setup(value));
-        if !plan.input.override_live && !expired_window {
-            return Err(self.confirm_relaunch(&plan, &admission, deadline).await);
         }
         let original_conversation = plan.conversation.clone();
         let images = self

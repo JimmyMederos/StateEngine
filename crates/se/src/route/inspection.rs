@@ -130,6 +130,7 @@ fn describe(cx: &Bootstrap, output: &mut AnyOutput, schema: StoreSchema, retired
     };
     if let Err(error) = retired {
         status.value.pending.push(PendingFact {
+            recovery: None,
             what: "private copy".into(),
             since: None,
             detail: told(&error),
@@ -138,7 +139,7 @@ fn describe(cx: &Bootstrap, output: &mut AnyOutput, schema: StoreSchema, retired
     report_schema(cx, &mut status.value, Some(schema));
     // A status of every project never asks the host, with or without the flag.
     if status.value.runtime.state == "running" && !cx.selections.status_all {
-        status.value.pending.push(PendingFact {
+        status.value.pending.push(PendingFact { recovery: None,
             what: "running host".into(),
             since: None,
             detail: "A --read-only status does not ask the running host, so its Atlas index, resource use and live provider activity are not reported.".into(),
@@ -157,7 +158,7 @@ fn report_schema(cx: &Bootstrap, output: &mut StatusOutput, schema: Option<Store
         Some(SchemaFit::Unsupported) => SchemaCompatibility::Unsupported,
     });
     if let Some(fault) = &cx.config_fault {
-        output.pending.push(PendingFact {
+        output.pending.push(PendingFact { recovery: None,
             what: "configuration".into(),
             since: None,
             detail: format!(
@@ -194,6 +195,7 @@ fn unreadable_schema(cx: &Bootstrap, schema: StoreSchema, idle: bool) -> Result<
         };
     }
     output.pending.push(PendingFact {
+        recovery: None,
         what: "projects".into(),
         since: None,
         detail: reason,
@@ -201,7 +203,7 @@ fn unreadable_schema(cx: &Bootstrap, schema: StoreSchema, idle: bool) -> Result<
     if idle {
         output.runtime.state = "stopped".into();
     } else {
-        output.pending.push(PendingFact {
+        output.pending.push(PendingFact { recovery: None,
             what: "runtime observation".into(),
             since: None,
             detail: "This se cannot check the recorded runtime owner in this store's schema, so it does not say whether a host is running.".into(),

@@ -43,6 +43,7 @@ fn acp_row(
         model: None,
         profile: "default".into(),
         session: SessionView {
+            recovery: None,
             state: "running".into(),
             recorded_state: Some("activated".into()),
             end_reason: None,
@@ -68,6 +69,7 @@ fn acp_row(
             state: "saved".into(),
         },
         resume: ResumeCommand {
+            recovery: None,
             ready: false,
             mode: "running".into(),
             reason: None,
@@ -217,6 +219,7 @@ fn stuck_warning_silence_and_resume_fallback_render_cleanly() -> Check {
         });
     }
     stuck.resume = ResumeCommand {
+        recovery: None,
         ready: false,
         mode: "unavailable".into(),
         reason: Some("No captured conversation is available.".into()),

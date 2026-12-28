@@ -128,5 +128,5 @@ fn merge(
     }
 }
 fn unavailable() -> ResumeCommand {
-    ResumeCommand { ready: false, mode: "unknown".into(), reason: Some("The original conversation is retained when available; no provider resume command was independently verified. Runtime shutdown completion does not imply resume readiness.".into()), command: None, argv: None }
+    ResumeCommand { recovery: None, ready: false, mode: "unknown".into(), reason: Some("The original conversation is retained when available; no provider resume command was independently verified. Runtime shutdown completion does not imply resume readiness.".into()), command: None, argv: None }
 }

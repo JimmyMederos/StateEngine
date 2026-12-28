@@ -6,6 +6,16 @@ pub(crate) fn name(value: ProcessState) -> &'static str {
     value.as_str()
 }
 
+/// Auxiliary facts for a process transition. An omitted reason preserves
+/// the original record on stores written before recovery classification.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct TransitionFacts {
+    pub from: ProcessState,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_reason: Option<se_types::RecoveryPendingReason>,
+}
+
 pub(crate) fn body(
     c: &Connection,
     seq: i64,
@@ -27,14 +37,14 @@ pub(crate) fn body(
             initial: to,
         });
     }
-    let facts = super::facts(c, seq)?;
+    let facts: TransitionFacts = serde_json::from_value(super::facts(c, seq)?).map_err(invalid)?;
     let scope = crate::identity::scope_key(c, scope, false)?;
     Ok(EventBody::ProcessTransition {
         process: value.record.clone(),
         expected: Expected::Revision(super::revision(
             expected.ok_or_else(|| invalid("process expected revision absent"))?,
         )?),
-        from: super::field(&facts, "from")?,
+        from: facts.from,
         to,
         observation: crate::identity::wire(
             c,
@@ -44,7 +54,8 @@ pub(crate) fn body(
         )?
         .parse()
         .map_err(invalid)?,
-        outcome: super::field(&facts, "outcome")?,
+        outcome: facts.outcome,
+        recovery_reason: facts.recovery_reason,
         containment: value.containment.clone(),
         identity: value,
     })
@@ -329,4 +340,21 @@ fn containment_fact(
         },
         _ => return Err(invalid("containment state")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_transition_keeps_its_original_facts() -> std::result::Result<(), serde_json::Error> {
+        let legacy = serde_json::json!({
+            "from": ProcessState::Lost,
+            "outcome": "provider_refused"
+        });
+        let facts: TransitionFacts = serde_json::from_value(legacy.clone())?;
+        assert_eq!(facts.recovery_reason, None);
+        assert_eq!(serde_json::to_value(facts)?, legacy);
+        Ok(())
+    }
 }

@@ -77,7 +77,10 @@ fn target(socket: &Path, listen: &Metadata, user: u32) -> Result<PathBuf> {
     Ok(target)
 }
 fn socket_metadata(path: &Path, user: u32) -> Result<Metadata> {
-    let value = metadata(path)?.ok_or_else(|| failure("actual socket is absent"))?;
+    let value = metadata(path)?.ok_or_else(|| {
+        failure("actual socket is absent")
+            .with_recovery_reason(se_types::RecoveryPendingReason::ProviderGone)
+    })?;
     if !value.file_type().is_socket() || value.uid() != user || value.mode() & 0o7777 != 0o600 {
         return Err(failure(
             "actual endpoint must be a current-owner mode-0600 Unix socket",
@@ -136,7 +139,10 @@ fn validate(
         return Err(failure("launch record names a different session"));
     }
     let parent = original(socket, &value)?;
-    let listen = metadata(socket)?.ok_or_else(|| failure("listen leaf is absent"))?;
+    let listen = metadata(socket)?.ok_or_else(|| {
+        failure("listen leaf is absent")
+            .with_recovery_reason(se_types::RecoveryPendingReason::ProviderGone)
+    })?;
     let target = target(socket, &listen, parent.uid())?;
     let target_parent = private_parent(
         target

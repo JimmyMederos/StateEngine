@@ -232,6 +232,7 @@ impl<S: Snapshot, F: Fn(ReadScope) -> StoreResult<S>> Summaries<'_, F> {
     ) -> ChiefStatusSummary {
         let admission = self.within(Scope::Project(home_id.clone()));
         let mut summary = ChiefStatusSummary {
+            recovery: None,
             home_id,
             agent_id: chief.agent.clone(),
             name: chief.name,
@@ -350,6 +351,7 @@ fn apply_chief_observation(
     .and_then(|obs| obs.apply(&mut row))
     {
         Ok(()) => {
+            summary.recovery = row.session.recovery;
             summary.state = row.session.state;
             summary.session_id = row.session.session_id;
         }
