@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn recovered_idle_job_passes_readiness_while_recover_provider_and_mail_pending_refuse()
     -> crate::runtime::test_support::Check {
-        let f = super::super::super::live_work::tests::rooted_agent()?;
+        let f = crate::process::live_work::tests::rooted_agent()?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
