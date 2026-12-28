@@ -125,6 +125,10 @@ def connection(stream, number, codex_home, saved):
                     continue
                 result = policy | {'thread': policy['thread'] |
                                    {'turns': [], 'status': {'type': 'idle'}}}
+                if (codex_home / 'reviewer-reconnect').is_file():
+                    result.update(approvalPolicy='on-request', approvalsReviewer='guardian_subagent')
+                if (codex_home / 'unexpected-reconnect').is_file():
+                    result['thread']['id'] = 17
                 recovered = {
                     'connection': number, 'helper_pid': os.getpid(), 'native_pid': os.getppid(),
                     'thread_id': thread, 'session': session,

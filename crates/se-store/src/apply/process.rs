@@ -2,7 +2,7 @@
 use super::*;
 mod console;
 mod release;
-use crate::codec::process::{name, state};
+use crate::codec::process::{TransitionFacts, name, state};
 pub(super) fn revision(c: &Connection, event: &NewEvent) -> StoreResult<u64> {
     let (id, want) = match &event.body {
         EventBody::ProcessRegistered { identity, .. } => (&identity.record, Expected::Absent),
@@ -325,6 +325,20 @@ fn encode_identity(c: &Connection, instance: &RecordedIdentity) -> StoreResult<I
         }),
     }
 }
+fn validate_registration(initial: ProcessState) -> StoreResult<()> {
+    match initial {
+        ProcessState::Reserved | ProcessState::Starting | ProcessState::Running => Ok(()),
+        ProcessState::LeaderExited
+        | ProcessState::StopRequested
+        | ProcessState::StopUnproved
+        | ProcessState::Exited
+        | ProcessState::Lost
+        | ProcessState::Historical => Err(invalid_transition(
+            "process registration requires a reservation, prepared scope or witnessed running process",
+        )),
+    }
+}
+
 pub(super) fn apply(
     c: &Connection,
     h: &EventHeader,
@@ -341,17 +355,10 @@ pub(super) fn apply(
     }
     let p = project_id(c, &h.scope, false)?;
     let scope = scope_key(c, &h.scope, false)?;
-    let (identity, to, expected_revision, observation, outcome, from) = match body {
+    let (identity, to, expected_revision, observation, transition) = match body {
         EventBody::ProcessRegistered { identity, initial } => {
-            if !matches!(
-                initial,
-                ProcessState::Reserved | ProcessState::Starting | ProcessState::Running
-            ) {
-                return Err(invalid_transition(
-                    "wave-1 registration requires a reservation, prepared scope or witnessed running process",
-                ));
-            }
-            (identity, initial, None, None, None, None)
+            validate_registration(initial)?;
+            (identity, initial, None, None, None)
         }
         EventBody::ProcessTransition {
             process,
@@ -361,10 +368,13 @@ pub(super) fn apply(
             to,
             observation,
             outcome,
+            recovery_reason,
             containment,
         } => {
             if process != identity.record
                 || !legal(from, to)
+                || (recovery_reason.is_some()
+                    && !matches!(to, ProcessState::StopUnproved | ProcessState::Lost))
                 || outcome.is_empty()
                 || outcome.len() > 16384
                 || codec::encode(&containment)? != codec::encode(&identity.containment)?
@@ -382,8 +392,11 @@ pub(super) fn apply(
                 to,
                 Some(expected.value.get()),
                 Some(observation),
-                Some(outcome),
-                Some(from),
+                Some(TransitionFacts {
+                    from,
+                    outcome,
+                    recovery_reason,
+                }),
             )
         }
         _ => return Err(invalid("process apply dispatch")),
@@ -391,15 +404,15 @@ pub(super) fn apply(
     shape(&identity, to)?;
     let id = key(c, "lifecycle", identity.record.as_str(), &scope, true)?;
     let (principal, target) = verify_actor_and_session(c, h, (&p, &scope), &identity, authority)?;
-    if let Some(from) = from {
+    if let Some(facts) = &transition {
         verify_transition(
             c,
             h,
             (&p, &id, rev),
-            (from, to),
+            (facts.from, to),
             lease,
             &identity,
-            outcome.as_deref(),
+            Some(&facts.outcome),
         )?;
     }
     let cols = encode_identity(c, &identity.instance)?;
@@ -415,8 +428,9 @@ pub(super) fn apply(
         .map(|e| key(c, "event", e.as_str(), &scope, false))
         .transpose()?;
     c.execute("INSERT INTO process_data(event_seq,process_id,principal_id,target_session_id,root_identity,identity_state,identity_cause,machine_id,boot_identity,pid,birth_identity,executable,argv_sha256,custody_version,custody,containment,containment_cause,containment_unknown_reason,containment_observed_at_us,containment_probe,state,expected_revision,observation_event) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",crate::sql_value::sql_params![seq,id,principal,target,root,cols.state,cols.cause,cols.machine,cols.boot,cols.pid,cols.birth,cols.executable,cols.argv,identity.custody.format_version,identity.custody.record,contain.kind,contain.cause,contain.unknown,contain.observed,contain.probe,name(to),expected_revision,observation]).map_err(sql)?;
-    if let Some(from) = from {
-        codec::aux(c, seq, serde_json::json!({"from":from,"outcome":outcome}))?;
+    if let Some(facts) = transition {
+        let from = facts.from;
+        codec::aux(c, seq, serde_json::to_value(facts).map_err(invalid)?)?;
         let released = from == ProcessState::StopUnproved && to == ProcessState::StopUnproved;
         let changed = c.execute("UPDATE processes SET revision=?,last_seq=?,state=?,ownership_released=? WHERE project_id=? AND process_id=? AND revision=? AND state=? AND ownership_released=0",crate::sql_value::sql_params![rev,seq,name(to),released,p,id,rev-1,name(from)]).map_err(sql)?;
         if changed != 1 {

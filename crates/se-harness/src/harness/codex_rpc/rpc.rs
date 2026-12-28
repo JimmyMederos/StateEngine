@@ -1,6 +1,7 @@
 //! Correlated bidirectional RPC. Every request ID is fresh; a timed-out write
 //! remains uncertain and never causes an automatic retry of user input.
 use super::*;
+use se_types::RecoveryPendingReason;
 use tokio::sync::oneshot;
 
 /// The numeric code is provider classification; the diagnostic is presentation.
@@ -90,7 +91,8 @@ impl Binding {
                 let error = incompatible(
                     "RPC write timed out; acceptance is unknown",
                     "Preserve the original input and native binding; do not resend blindly.",
-                );
+                )
+                .with_recovery_reason(RecoveryPendingReason::ProviderSilent);
                 self.fail(error.body.clone().into());
                 return Err(error.into());
             }
@@ -100,13 +102,13 @@ impl Binding {
             Ok(Err(_)) => Err(se_core::scope::unreadable(
                 "Codex RPC response",
                 "the retained dispatcher closed before a correlated response",
-            ).into()),
+            ).with_recovery_reason(RecoveryPendingReason::ProviderGone).into()),
             Err(_) => Err(se_core::scope::unreadable(
                 "Codex RPC response",
                 &format!(
                     "request {id} timed out; its original input remains uncertain and is not automatically retried"
                 ),
-            ).into()),
+            ).with_recovery_reason(RecoveryPendingReason::ProviderSilent).into()),
         }
     }
     pub(super) async fn notify(&self, method: &str, params: Value, cx: &CallContext) -> Result<()> {
@@ -124,6 +126,7 @@ impl Binding {
                 "RPC notification write timed out",
                 "Inspect the original provider binding.",
             )
+            .with_recovery_reason(RecoveryPendingReason::ProviderSilent)
         })?
     }
 }
@@ -170,7 +173,8 @@ pub(super) async fn read(
                             let next_step = category.next_step("Codex");
                             RequestFailure {
                                 code: Some(failure.code),
-                                error: incompatible(&reason, &next_step),
+                                error: incompatible(&reason, &next_step)
+                                    .with_recovery_reason(RecoveryPendingReason::ProviderRefused),
                             }
                         }));
                         Ok(())
@@ -204,7 +208,7 @@ pub(super) async fn read(
         };
         if let Err(error) = result {
             if ended {
-                binding.ended(error);
+                binding.ended(error.with_recovery_reason(RecoveryPendingReason::ProviderGone));
             } else {
                 binding.fail(error);
             }

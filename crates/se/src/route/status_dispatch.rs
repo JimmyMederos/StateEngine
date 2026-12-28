@@ -158,6 +158,26 @@ fn merge_status_pending(
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         let _ = operation;
+        // Direct and hosted reads can describe the same recovery with
+        // different diagnostics. Keep the direct snapshot's action decision.
+        if let Some(incoming) = &pending.recovery
+            && let Some(local) = target.iter_mut().find(|known| {
+                known
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|current| current.session_id == incoming.session_id)
+            })
+        {
+            if local
+                .recovery
+                .as_ref()
+                .is_some_and(|current| current.advice == incoming.advice)
+            {
+                local.what.clone_from(&pending.what);
+                local.detail.clone_from(&pending.detail);
+            }
+            continue;
+        }
         if !target.iter().any(|known| {
             known.what == pending.what
                 && known.since == pending.since

@@ -16,6 +16,42 @@ pub struct ControlAgent {
     pub expected_session_id: Option<SessionId>,
 }
 
+/// Ordinary stop cannot choose among several unreleased lifecycles.
+pub fn single_lifecycle(control: &ControlTarget) -> bool {
+    control.processes.len() <= 1
+}
+
+/// Actions selectable against this exact session in the admitted snapshot.
+/// A forced takeover may cover several lifecycles. Stop is narrower.
+pub fn recovery_actions(
+    control: &ControlTarget,
+    session: &SessionId,
+) -> Vec<super::RecoveryNextAction> {
+    use super::{
+        RecoveryNextAction,
+        agent_launch::{TakeoverGate, takeover_gate},
+    };
+    let mut actions = Vec::new();
+    if !matches!(&control.profile, se_types::Read::Present { value }
+        if matches!(value.current.body, EventBody::ProfileSaved { .. }))
+    {
+        return actions;
+    }
+    if single_lifecycle(control) && check_expected_session(session, control).is_ok() {
+        actions.push(RecoveryNextAction::Stop);
+    }
+    match takeover_gate(control) {
+        TakeoverGate::Confirmation | TakeoverGate::RetrySetup if !control.retired => {
+            actions.push(RecoveryNextAction::ForcedLaunch);
+        }
+        TakeoverGate::NoWork
+        | TakeoverGate::ExternalSeat
+        | TakeoverGate::Confirmation
+        | TakeoverGate::RetrySetup => {}
+    }
+    actions
+}
+
 /// Refusal returned when `agent.stop`'s `expected_session_id` does not match.
 pub fn expected_session_conflict(reason: &str) -> SeError {
     SeError::new(se_types::Detail::StateConflict(

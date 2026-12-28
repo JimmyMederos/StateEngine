@@ -121,6 +121,13 @@ async fn resume_recovered_thread(
             &context(cx.generation, deadline.remaining()?),
         )
         .await?;
+    if response.get("thread").is_none_or(Value::is_null) {
+        return Err(SeError::invalid(
+            "Codex restart thread",
+            "the original conversation is absent",
+        )
+        .with_recovery_reason(se_types::RecoveryPendingReason::ProviderGone));
+    }
     if response.pointer("/thread/id").and_then(Value::as_str) != Some(conversation.as_str()) {
         return Err(SeError::invalid(
             "Codex restart thread",

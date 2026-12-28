@@ -38,7 +38,7 @@ pub fn prepare_agent_observation<S: Snapshot>(
 }
 type SessionProcess = (
     Read<se_store::ProcessIdentityRecord>,
-    Option<String>,
+    Option<ControlFailure>,
     RecordedExit,
 );
 
@@ -70,8 +70,12 @@ fn resolve_session_process<S: Snapshot>(
                 EventBody::ProcessTransition {
                     to: se_store::ProcessState::StopUnproved | se_store::ProcessState::Lost,
                     outcome,
+                    recovery_reason,
                     ..
-                } => Some(outcome.clone()),
+                } => Some(ControlFailure {
+                    reason: recovery_reason.unwrap_or(RecoveryPendingReason::Unknown),
+                    detail: outcome.clone(),
+                }),
                 _ => None,
             };
             let identity = match value.current.body {
@@ -163,8 +167,24 @@ fn prepare<S: Snapshot>(
         read,
     )
     .unwrap_or_else(|error| unreadable("committed conversation capture", error));
+    // Native observation can also discover final capture debt on an
+    // activated session. Only carry the decision across the SQL boundary.
+    let recovery_actions = if control_failure.is_some()
+        || matches!(head.current.body, EventBody::SessionActivated { .. })
+    {
+        let control = scope::require_present(
+            read.control_target(row.id.clone())
+                .map_err(|error| store_error(&error))?,
+            "session recovery inventory",
+            "Refresh the original session and its control permissions.",
+        )?;
+        se_core::ops::stop_plan::recovery_actions(&control, &session)
+    } else {
+        Vec::new()
+    };
     Ok(AgentObservationPlan {
         control_failure,
+        recovery_actions,
         setup_expired: se_core::ops::agent_launch::expired_attended_setup(&head),
         setup_retryable: se_core::ops::agent_launch::retryable_attended_setup(&head),
         recorded_provider: Some(session_provider),

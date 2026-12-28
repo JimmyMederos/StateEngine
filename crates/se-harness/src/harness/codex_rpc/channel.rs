@@ -3,6 +3,8 @@
 use super::*;
 #[cfg(any(unix, windows))]
 use futures_util::{SinkExt, StreamExt};
+#[cfg(any(unix, windows))]
+use se_types::RecoveryPendingReason;
 use std::num::NonZeroU32;
 #[cfg(any(unix, windows))]
 use tokio_tungstenite::{
@@ -52,7 +54,8 @@ pub(super) async fn open(
                         return Err(se_core::scope::unreadable(
                             "Codex private listener readiness",
                             &error.to_string(),
-                        ));
+                        )
+                        .with_recovery_reason(RecoveryPendingReason::ProviderGone));
                     }
                     tokio::time::sleep_until(
                         (tokio::time::Instant::now() + Duration::from_millis(25)).min(until),
@@ -83,8 +86,21 @@ pub(super) async fn open(
                 "private WebSocket handshake timed out",
                 "Retry after repairing the owned listener.",
             )
+            .with_recovery_reason(RecoveryPendingReason::ProviderSilent)
         })?
-        .map_err(|e| se_core::scope::unreadable("Codex WebSocket Upgrade", &e.to_string()))?;
+        .map_err(|e| {
+            use tokio_tungstenite::tungstenite::Error;
+            let error = se_core::scope::unreadable("Codex WebSocket Upgrade", &e.to_string());
+            match e {
+                Error::Http(_) => {
+                    error.with_recovery_reason(RecoveryPendingReason::ProviderRefused)
+                }
+                Error::ConnectionClosed | Error::AlreadyClosed | Error::Io(_) => {
+                    error.with_recovery_reason(RecoveryPendingReason::ProviderGone)
+                }
+                _ => error,
+            }
+        })?;
         let (write, read) = socket.split();
         return Ok((Sender::Socket(write), Receiver::Socket(read)));
     }
@@ -167,12 +183,14 @@ impl Sender {
                             "RPC write deadline; acceptance is unknown",
                             "Retain the original input identity; do not resend blindly.",
                         )
+                        .with_recovery_reason(RecoveryPendingReason::ProviderSilent)
                     })?
                     .map_err(|e| {
                         se_core::scope::unreadable(
                             "Codex RPC write; acceptance is unknown",
                             &e.to_string(),
                         )
+                        .with_recovery_reason(RecoveryPendingReason::ProviderGone)
                     })
             }
         }

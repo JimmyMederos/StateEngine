@@ -313,6 +313,7 @@ fn observe_runtime(
 /// A fact this status could not establish, since no known time.
 fn unknown(what: &str, detail: String) -> PendingFact {
     PendingFact {
+        recovery: None,
         what: what.into(),
         since: None,
         detail,

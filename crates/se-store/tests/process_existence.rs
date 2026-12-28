@@ -77,6 +77,7 @@ fn exited_reservations_still_count_as_process_records() -> Check {
             from: ProcessState::Reserved,
             to: ProcessState::Exited,
             observation: registered.primary_event,
+            recovery_reason: None,
             outcome: "reservation ended without creating a child".into(),
             containment: ContainmentFact::NotLaunched,
         }],

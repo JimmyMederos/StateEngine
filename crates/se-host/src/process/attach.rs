@@ -587,6 +587,7 @@ impl LaunchCoordinator {
                 .with_detach(plan.input.detach)
         });
         ResumeCommand {
+            recovery: None,
             ready: resume.is_some(),
             mode: "resume".into(),
             reason: resume.is_none().then(|| {

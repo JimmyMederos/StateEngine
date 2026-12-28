@@ -21,28 +21,14 @@ fn sessions(plan: &LaunchPlan) -> Vec<se_types::SessionId> {
         .collect()
 }
 
-/// A live external seat holds this agent.
-fn live_external_seat(plan: &LaunchPlan) -> bool {
-    plan.control.sessions.iter().any(|head| {
-        matches!(
-            head.current.body,
-            EventBody::SessionPrepared { .. } | EventBody::SessionActivated { .. }
-        ) && matches!(
-            &head.original.as_deref().unwrap_or(&head.current).body,
-            EventBody::SessionPrepared {
-                surface: Some(se_store::SessionSurface::External),
-                ..
-            }
-        )
-    })
-}
-
 /// A live external seat is refused before any confirmation or `--force`
 /// path: those stop native and embedded work only, so the remedy is the
 /// exact command that revokes the seat.
 pub(super) fn refuse_live_external_seat(plan: &LaunchPlan, home: &std::path::Path) -> Result<()> {
     use se_core::ops::AgentCommand;
-    if !live_external_seat(plan) {
+    if se_core::ops::agent_launch::takeover_gate(&plan.control)
+        != se_core::ops::agent_launch::TakeoverGate::ExternalSeat
+    {
         return Ok(());
     }
     // The Chief of Staff's home is never a --project choice.

@@ -5,7 +5,7 @@ use super::{live_work::Operation, *};
 use crate::{client::lease::Deadline, harness::grapt_process::ImagePair};
 use se_core::ops::{
     AnyOutput, LaunchReply,
-    agent_launch::{LaunchPlan, TakeoverJob, TakeoverReport},
+    agent_launch::{LaunchPlan, TakeoverGate, TakeoverJob, TakeoverReport, takeover_gate},
     process_commit::phase_key,
 };
 use se_store::{Admission, EventBody};
@@ -168,8 +168,8 @@ impl LaunchCoordinator {
                 .settle_before_launch(plan, &admission, deadline)
                 .await?;
         }
-        if plan.replayed || (plan.control.processes.is_empty() && plan.control.sessions.is_empty())
-        {
+        let gate = takeover_gate(&plan.control);
+        if plan.replayed || gate == TakeoverGate::NoWork {
             let images = self
                 .preflight_relaunch(&mut plan, &admission, deadline)
                 .await?;
@@ -188,9 +188,7 @@ impl LaunchCoordinator {
                 )
                 .await;
         }
-        let expired_window = matches!(&plan.control.latest_session, se_types::Read::Present { value }
-            if se_core::ops::agent_launch::retryable_attended_setup(value));
-        if !plan.input.override_live && !expired_window {
+        if !plan.input.override_live && gate == TakeoverGate::Confirmation {
             return Err(self.confirm_relaunch(&plan, &admission, deadline).await);
         }
         let original_conversation = plan.conversation.clone();

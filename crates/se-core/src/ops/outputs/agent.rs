@@ -4,8 +4,24 @@ use se_config::config_policy::Provider;
 use se_types::{AgentId, Read, SessionId};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryNextAction {
+    Stop,
+    ForcedLaunch,
+}
+
+/// The current session control gate, independent of the human remedy.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecoveryPending {
+    pub recovery_reason: se_types::RecoveryPendingReason,
+    pub allowed_next_actions: Vec<RecoveryNextAction>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SessionView {
+    #[serde(flatten, default)]
+    pub recovery: Option<RecoveryPending>,
     pub state: String,
     /// Immutable session projection state, separate from current native life.
     pub recorded_state: Option<String>,
@@ -41,6 +57,8 @@ pub struct ConversationView {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ResumeCommand {
+    #[serde(flatten, default)]
+    pub recovery: Option<RecoveryPending>,
     pub ready: bool,
     pub mode: String,
     pub reason: Option<String>,
@@ -357,5 +375,32 @@ pub fn containment_cause_description(code: &str) -> &str {
         "cgroup-unreadable" => "The OS containment configuration cannot be read.",
         "scope-create-failed" => "The OS could not create the containment scope.",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn older_and_current_session_rows_round_trip() -> Result<(), serde_json::Error> {
+        let mut session = crate::ops::unobserved_session();
+        let old = serde_json::to_value(&session)?;
+        assert!(old.get("recovery_reason").is_none());
+        assert!(old.get("allowed_next_actions").is_none());
+        let decoded: SessionView = serde_json::from_value(old)?;
+        assert!(decoded.recovery.is_none());
+
+        session.state = "recovery-pending".into();
+        session.recovery = Some(RecoveryPending {
+            recovery_reason: se_types::RecoveryPendingReason::Unknown,
+            allowed_next_actions: vec![],
+        });
+        let wire = serde_json::to_value(&session)?;
+        assert_eq!(wire["recovery_reason"], "unknown");
+        assert_eq!(wire["allowed_next_actions"], serde_json::json!([]));
+        let decoded: SessionView = serde_json::from_value(wire)?;
+        assert_eq!(decoded.recovery, session.recovery);
+        Ok(())
     }
 }

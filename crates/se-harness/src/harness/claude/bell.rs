@@ -200,7 +200,7 @@ pub fn pending_status(home: &Path, output: &mut se_core::ops::StatusOutput) {
             }
         }
         if !description.contains("armed;") {
-            output.pending.push(se_core::ops::PendingFact { what:"attended mail wake".into(), since:None,
+            output.pending.push(se_core::ops::PendingFact { recovery: None, what:"attended mail wake".into(), since:None,
                 detail:format!("{} ({}): {description} Ask this agent to read its StateEngine inbox; a running window does not prove automatic delivery.",agent.name,agent.id) });
         }
     }

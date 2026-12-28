@@ -12,7 +12,7 @@ use se_core::ops::process_commit;
 use se_core::scope::{require_present, unreadable};
 use se_proc::{CheckpointKind, ProcessRuntime, RecoveryOutcome};
 use se_store::{Actor, Admission, EventBody, OwnerGuardProcess, ProcessState, Scope, Snapshot};
-use se_types::{Read, Result};
+use se_types::{Read, RecoveryPendingReason, Result};
 
 #[derive(Default)]
 pub struct Reconciliation {
@@ -176,11 +176,30 @@ impl LaunchCoordinator {
             Some(recovered.record.guarantee),
             &self.options.epoch.owner.fields().boot,
         )?;
+        // A second restart does not retry an unproved stop. Keep its cause
+        // even when the new host can observe the root again.
+        let recovery_reason = if failure.is_some() || recovered.state == ProcessState::StopRequested
+        {
+            Some(RecoveryPendingReason::OwnershipUnproved)
+        } else if stopping {
+            let EventBody::ProcessTransition {
+                recovery_reason, ..
+            } = &recovered.previous.current.body
+            else {
+                return Err(error("recovery", "missing stop transition"));
+            };
+            *recovery_reason
+        } else {
+            None
+        };
         self.commit_reconcile(
             recovered.previous,
             identity,
             target,
-            "successor host verified and retained native custody".into(),
+            process_commit::Reconciliation {
+                detail: "successor host verified and retained native custody".into(),
+                recovery_reason,
+            },
             work.admission.clone(),
             deadline,
         )
@@ -258,6 +277,24 @@ impl LaunchCoordinator {
         };
         Ok((previous, outcome))
     }
+    fn monitor_recovered_exit(
+        self: &Arc<Self>,
+        mut work: Work,
+        witness: se_proc::StopWitness,
+        report: &mut Reconciliation,
+    ) -> Result<()> {
+        work.custody.mark_reconciled(witness.clone());
+        work.custody.method =
+            Some(crate::reboot::exit_reason(&witness, "native-reconciliation").into());
+        // Trusted capture opens at listener publication. Keep the
+        // exited lifecycle until its monitor can capture the tail;
+        // startup must not retire it behind the readiness fence.
+        let job = self.retain_recovered(work)?;
+        self.spawn_monitor(&job, "recovered exit monitor")?;
+        report.exited = report.exited.saturating_add(1);
+        Ok(())
+    }
+
     async fn reconcile_one(
         self: &Arc<Self>,
         retained: OwnerGuardProcess,
@@ -297,7 +334,10 @@ impl LaunchCoordinator {
                 self.mark_recovery_unproved(
                     previous,
                     retained.identity,
-                    error.to_string(),
+                    process_commit::Reconciliation {
+                        detail: error.to_string(),
+                        recovery_reason: Some(RecoveryPendingReason::Unknown),
+                    },
                     admission,
                     deadline,
                 )
@@ -324,15 +364,7 @@ impl LaunchCoordinator {
                     .await;
             }
             Ok(RecoveryOutcome::Exited(witness)) => {
-                work.custody.mark_reconciled((*witness).clone());
-                work.custody.method =
-                    Some(crate::reboot::exit_reason(&witness, "native-reconciliation").into());
-                // Trusted capture opens at listener publication. Keep the
-                // exited lifecycle until its monitor can capture the tail;
-                // startup must not retire it behind the readiness fence.
-                let job = self.retain_recovered(work)?;
-                self.spawn_monitor(&job, "recovered exit monitor")?;
-                report.exited = report.exited.saturating_add(1);
+                self.monitor_recovered_exit(work, *witness, report)?;
                 return Ok(());
             }
             Ok(RecoveryOutcome::Unproved { error, .. }) => format!("StopUnproved: {error:?}"),
@@ -349,7 +381,10 @@ impl LaunchCoordinator {
         self.mark_recovery_unproved(
             previous,
             retained.identity,
-            reason.clone(),
+            process_commit::Reconciliation {
+                detail: reason.clone(),
+                recovery_reason: Some(RecoveryPendingReason::OwnershipUnproved),
+            },
             admission,
             deadline,
         )
@@ -404,7 +439,7 @@ impl LaunchCoordinator {
         previous: se_store::ProjectionRecord,
         identity: se_store::ProcessIdentityRecord,
         target: ProcessState,
-        reason: String,
+        reason: process_commit::Reconciliation,
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<()> {
@@ -419,7 +454,7 @@ impl LaunchCoordinator {
         &self,
         previous: se_store::ProjectionRecord,
         identity: se_store::ProcessIdentityRecord,
-        reason: String,
+        reason: process_commit::Reconciliation,
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<()> {

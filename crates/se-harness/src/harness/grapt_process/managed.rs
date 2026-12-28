@@ -366,9 +366,10 @@ impl Harness for GraptHarness {
         _cx: CallContext,
     ) -> HostFuture<'a, HarnessBinding> {
         Box::pin(async move {
-            let binding = request
-                .retained
-                .ok_or_else(|| unreadable("Grapt provider recovery", "original binding absent"))?;
+            let binding = request.retained.ok_or_else(|| {
+                unreadable("Grapt provider recovery", "original binding absent")
+                    .with_recovery_reason(se_types::RecoveryPendingReason::ProviderGone)
+            })?;
             Ok(GraptHarness::recover(self, bound(binding)?.managed.clone()))
         })
     }

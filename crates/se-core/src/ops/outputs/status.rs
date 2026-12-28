@@ -93,9 +93,17 @@ fn unavailable_history() -> String {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct PendingFact {
+    #[serde(flatten, default)]
+    pub recovery: Option<PendingRecovery>,
     pub what: String,
     pub since: Option<String>,
     pub detail: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PendingRecovery {
+    pub session_id: SessionId,
+    #[serde(flatten)]
+    pub advice: super::RecoveryPending,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectSummary {
@@ -110,6 +118,8 @@ pub struct ProjectSummary {
 /// distinct from repository `ProjectSummary` rows and never part of `projects`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ChiefStatusSummary {
+    #[serde(flatten, default)]
+    pub recovery: Option<super::RecoveryPending>,
     pub home_id: ProjectId,
     pub agent_id: AgentId,
     pub name: String,

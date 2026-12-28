@@ -63,6 +63,7 @@ fn transition(
         from,
         to,
         observation,
+        recovery_reason: None,
         outcome: "outside observation retained".into(),
         containment: i.containment.clone(),
     })
@@ -102,22 +103,33 @@ fn typed_process_registration_and_stop_transitions_roundtrip() -> Check {
         (4, ProcessState::StopUnproved, ProcessState::StopRequested),
         (5, ProcessState::StopRequested, ProcessState::Exited),
     ] {
+        let mut event = transition(&i, rev, from, to, first.primary_event.clone())?;
+        let reason = (to == ProcessState::StopUnproved)
+            .then_some(se_types::RecoveryPendingReason::OwnershipUnproved);
+        if let EventBody::ProcessTransition {
+            recovery_reason, ..
+        } = &mut event
+        {
+            *recovery_reason = reason;
+        }
         wait(client.submit(f.batch(
             f.owner_project(),
             Some(request(&format!("fixture-store_process-106-{}", serial()))?),
-            vec![transition(&i, rev, from, to, first.primary_event.clone())?],
+            vec![event],
         )?)?)??;
         let current = head(&f, i.record.clone())?;
         assert_eq!(current.revision.value.get(), rev + 1);
         let EventBody::ProcessTransition {
             identity,
             to: actual,
+            recovery_reason,
             ..
         } = current.current.body
         else {
             return Err("process head lost transition kind".into());
         };
         assert_eq!(actual, to);
+        assert_eq!(recovery_reason, reason);
         assert_eq!(identity.record, i.record);
         assert_eq!(identity.custody.record, i.custody.record);
         assert!(matches!(
