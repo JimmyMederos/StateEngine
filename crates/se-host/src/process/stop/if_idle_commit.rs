@@ -28,30 +28,30 @@ pub(in crate::process) struct StopRequestedCommit {
 /// unless explicitly disarmed after `StopRequested` commits or may have committed.
 struct IdleStopLatchGuard {
     binding: Option<crate::harness::HarnessBinding>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     armed: bool,
 }
 
 impl IdleStopLatchGuard {
     fn arm(binding: Option<crate::harness::HarnessBinding>) -> Self {
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         let armed = binding.is_some();
         Self {
             binding,
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             armed,
         }
     }
 
     fn disarm(&mut self) {
         self.binding = None;
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         {
             self.armed = false;
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn arm_for_test() -> Self {
         Self {
             binding: None,
@@ -59,7 +59,7 @@ impl IdleStopLatchGuard {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn is_armed(&self) -> bool {
         self.armed
     }
