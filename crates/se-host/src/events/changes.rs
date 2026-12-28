@@ -29,6 +29,7 @@ pub(super) fn event_kinds(wanted: &[EventStreamKind]) -> Vec<EventKind> {
             EventKind::ProfileSaved,
             EventKind::GrantRecorded,
             EventKind::AgentRetired,
+            EventKind::AgentMoved,
             EventKind::SessionActivated,
             EventKind::SessionEnded,
             EventKind::SessionRevoked,
@@ -118,6 +119,7 @@ fn changed(change: &StoredChange) -> Option<Changed> {
             reason,
             final_session,
         } => retired(change, agent, reason, final_session.as_ref()),
+        EventBody::AgentMoved { agent, to, .. } => moved(change, agent, to),
         EventBody::SessionActivated { session, .. } => seat_change(change, session, "connected"),
         EventBody::SessionEnded { session, .. } => seat_change(change, session, "ended"),
         EventBody::SessionRevoked { session, .. } => seat_change(change, session, "revoked"),
@@ -192,6 +194,10 @@ fn retired(
 ) -> Option<Changed> {
     let facts = json!({ "change": "retired", "reason": reason, "session_id": session });
     agent_change(change, agent, session, facts)
+}
+
+fn moved(change: &StoredChange, agent: &AgentId, to: &str) -> Option<Changed> {
+    agent_change(change, agent, None, json!({ "change": "moved", "to": to }))
 }
 
 fn named(project: &ProjectId, action: &str, name: &str) -> Option<Changed> {

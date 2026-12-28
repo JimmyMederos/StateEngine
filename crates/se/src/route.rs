@@ -4,6 +4,7 @@
 pub(crate) mod admit;
 #[path = "route/adoption.rs"]
 pub(crate) mod adoption;
+mod agent_transfer;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "route/autostart.rs"]
 pub(crate) mod autostart;
@@ -63,6 +64,7 @@ mod status_dispatch;
 #[path = "route/uninstall.rs"]
 pub mod uninstall;
 mod watch_targets;
+mod write;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use runtime_control::foreground;

@@ -214,7 +214,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
   "maximum_reply_bytes": 262144,
   "package_version": "0.1.3",
   "store_id": "store_01...",
-  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice", "agent.change_harness", "agent.role", "errors.committed", "init.no_config_write", "mcp.no_role", "atlas.ask", "agent.stop_if_idle"]
+  "capabilities": ["ipc.capabilities", "events.subscribe", "session.publish_turn", "session.activity", "tool_approvals", "tool_approvals.bound", "tool_approvals.acp_exact", "project.init_options", "agent.external_config", "session.preconditions", "agent.temporary_external", "external.parent_cascade", "session.provenance", "mcp.msg_wait", "delegation.harness_allow", "ipc.owner_queries", "events.live_updates", "agent.list_filters", "host.always_on", "acp.elicitation_form", "remote.approvals", "remote.helper_notice", "agent.change_harness", "agent.role", "agent.transfer", "errors.committed", "init.no_config_write", "mcp.no_role", "atlas.ask", "agent.stop_if_idle"]
 }
 ```
 
@@ -257,6 +257,7 @@ If authentication and admission succeed, the host replies with `ServerHello` (or
     - `"remote.helper_notice"`: An agent that delegates to a paired machine receives a completion notice from its own host (see [Endings of remote helpers](#endings-of-remote-helpers-remotehelper_notice)).
     - `"agent.change_harness"`: The Owner can atomically update a saved agent's harness, model, reasoning effort, permission profile, and/or role with `agent.configure` (with optimistic preconditions `expected_harness`, `expected_model`, `expected_profile`), and conversation resume is isolated across harness switches (see [Saved-agent reconfiguration](#saved-agent-reconfiguration-agentchange_harness)).
     - `"agent.role"`: Saved agents support a first-class `role` on `agent.create`, `config.get`/`config.set agent.<AGENT>.role`, and `agent.configure`, preserved across renames, reported on receipts/status/list/context, and delivered in every managed start's instructions (see [Saved-agent roles](#saved-agent-roles-agentrole)).
+    - `"agent.transfer"`: The Owner can carry one saved agent between data homes with `agent.export`, `agent.import` and `agent.move` (see [Carrying an agent between homes](#carrying-an-agent-between-homes-agenttransfer)).
     - `"errors.committed"`: Every `se.error/v1` error envelope carries `committed: "no" | "yes" | "unknown"` classifying whether a store write committed (`"yes"` only when a store commit is guaranteed, `"no"` only for pre-commit refusals, `"unknown"` for ambiguous/transport/timeout/partial failures; older hosts omit the field and clients should default it to `"unknown"`).
     - `"init.no_config_write"`: `project.init` accepts `no_config_write: true` to register a project and initial agent without creating or modifying home `config.toml` (refused if `preset` is also set or if an unconfigured catalog harness would require adding a `[harnesses.*]` entry).
     - `"mcp.no_role"`: `se mcp --stdio --as <agent>` accepts `--no-role` to omit the agent's saved role from MCP `initialize` instructions while keeping seat identity and project instructions intact.
@@ -456,7 +457,7 @@ Both need an Owner's connection: an `owner_proof` caller outside every StateEngi
 { "kind": "operation", "input": { "name": "project.status", "arguments": { "all": true, "limit": 50, "cursor": null }, "key": null } }
 ```
 
-- `all` *(`bool`, default `false`)*: adds `projects`, one page of registered projects, to the output. Each row has `id`, `name`, `root`, `agents_running`, `agents_total`, `owner_unread` and `errors`. `agents_running` counts all running unretired agents (including active temporary helpers); `agents_total` counts lasting (non-temporary) agents. A count that cannot be read is `null` and says why in `errors`; it is never `0`.
+- `all` *(`bool`, default `false`)*: adds `projects`, one page of registered projects, to the output. Each row has `id`, `name`, `root`, `agents_running`, `agents_total`, `owner_unread` and `errors`. `agents_running` counts all running unretired agents (including active temporary helpers); `agents_total` counts lasting (non-temporary) agents, without any that moved to another home. A count that cannot be read is `null` and says why in `errors`; it is never `0`.
 - `limit` *(`1..=100`, default `100`)*: the most projects in this page.
 - `cursor`: the `next` of the previous page. `next` is `null` on the last page.
 - `limit` outside its range, and `limit` or `cursor` without `all`, are refused with `usage-invalid-value`. A malformed cursor, or one from another read or data home, is refused with `cursor-invalid`; the list never silently starts over.
@@ -951,5 +952,28 @@ The same check runs for `agent.create`, `agent.launch` and `delegate.start` agai
 - The Owner can read and update a saved agent's role via `config.get`/`config.set agent.<AGENT>.role` (`""` or `"null"` clears it) or atomically via `agent.configure`. Agent callers receive `owner-required`.
 - Role updates are recorded as `principal.role_updated`, emit `agent.changed` (`change: "config"`), and are preserved across `agent.rename`.
 - The latest saved role appears on `agent.create`, `agent.rename`, and `agent.configure` receipts, `agent.show`, `agent.list`, and `session.context`, and is included in the start instructions of every managed launch even when no `[projects.<name>].instructions_file` is configured.
+
+### Carrying an agent between homes (`agent.transfer`)
+
+Three Owner-only operations carry one saved agent from one data home to another. None of them starts a process.
+
+- `agent.export` (`agent`) reads one saved agent and returns `se.agent-export/v1`: `bundle`, its `bytes` and `sha256` as a file, `sessions`, `turns`, `omitted`, `redacted`, `warnings`, and `through`, the position this copy had read. The reply holds the whole bundle, so negotiate a `maximum_reply_bytes` of 1,048,576: the default of 262,144 refuses the reply for a larger bundle.
+- `agent.move` (`agent`, `to`, `through`, `idempotency_key`) closes that agent in this home. `to` is the Owner's own label for the other home, and `through` comes from the export the move is based on. It refuses with `state-conflict` and `committed: "no"` while the agent has a live session or process, while it holds open assignments, when it changed after `through`, and when it is already closed. Forgetting one of its turns is such a change. The same key for another agent or another `to` refuses with `idempotency-key-reused`. Write the bundle somewhere safe before you call it. The reply is `se.agent-move/v1`.
+- `agent.import` (`bundle`, optional `name` and `profile`, `idempotency_key`) recreates the agent in the selected project under a new ID. Everything commits in one transaction or nothing does. A name that is taken refuses with `agent-name-conflict`, or `state-conflict` when a person has it, and `committed: "no"`. The same key with the same bundle, `name` and `profile` returns the agent it already created (`outcome: "existing"`); with anything else it refuses with `idempotency-key-reused`. The reply is `se.agent-import/v1`.
+
+After a move, `agent.list`, `agent.show` and `project.status` report the agent with `moved: {to, moved_at}` and `resume.mode: "moved"`. Launches, external claims, messages and assignments to it, and changes to its settings, note, name or turns refuse with `committed: "no"` and name the other home. Its history stays readable. The change is recorded as `agent.moved` and sent as `agent.changed` with `change: "moved"`.
+
+A bundle is one JSON object, `schema: "se.agent-bundle/v1"`, of at most 983,040 bytes, 2,000 turns and 200 conversations:
+
+- `source`: project and agent IDs and names where it came from, and when it was exported. Labels only; they admit nothing.
+- `agent`: name, role, provider, harness, model, effort, provider overrides, permission profile and what it allowed, `external` and `can_create`.
+- `working_note`: the saved note and when it was saved.
+- `history`: `sessions`, `turns` with their speaker and original time, and `omitted`, which counts the turns left behind as `older`, `oversized`, `erased` or `unreadable`. The newest turns are kept.
+
+It never holds credentials, leases, process IDs, paths of this home, messages, assignments, or anything of another agent. Text shaped like a credential is removed from every field and counted in `redacted`. A setting that held one is left out, and a text the removal made too long is cut; `warnings` says so.
+
+`agent.move` and `agent.import` need store schema 24. Until a host has upgraded the store they refuse with `state-conflict` and `committed: "no"`.
+
+An import reports what it could not keep in `unsupported`, as `{path, reason, count}`: fields this version does not know, and conversations or turns of a provider or speaker it does not know. At most 64 are named; a last entry, `(more)`, counts the rest. Every object of the format has to be a JSON object: a list of bare values in its place refuses. It reports what the new home still needs in `warnings`, such as a harness that is not set up or a permission profile that is not defined there. Permissions always come from the profile as this home defines it; an undefined one is saved as read-only and refuses to launch until the Owner chooses another. A bundle of another major version, or for an unknown provider, refuses before anything is written.
 
 See [docs/OPS.md](OPS.md) for the complete operation inventory and [docs/USING.md](USING.md) for external seat workflows (`se agent add <name> --external`, `se external approve`, `se msg wait`).

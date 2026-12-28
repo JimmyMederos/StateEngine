@@ -301,7 +301,10 @@ fn apply_session_turn(
             "turn requires its active consented provider/agent binding",
         ));
     }
-    if (evidence.path.is_none() && !matches!(backend, Provider::Grapt | Provider::Acp))
+    // An imported turn names no file here: its transcript stayed where it was.
+    if (evidence.path.is_none()
+        && !matches!(backend, Provider::Grapt | Provider::Acp)
+        && h.door != Door::Import)
         || vendor_ref.is_empty()
         || vendor_ref.len() > 4096
         || evidence.incarnation.is_empty()

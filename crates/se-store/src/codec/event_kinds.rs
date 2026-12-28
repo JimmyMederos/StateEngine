@@ -46,6 +46,7 @@ macro_rules! aux_codec {
             "agent.retired" => AgentRetired {
                 agent: agent, reason, final_session: optional_session
             }
+            "agent.moved" => AgentMoved { agent: agent, to, through }
             "profile.saved" => ProfileSaved { agent: agent, profile, expected }
             "grant.recorded" => GrantRecorded { principal: actor, key: grant, active, expected }
             "credential.issued" => CredentialIssued {

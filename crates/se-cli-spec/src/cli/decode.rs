@@ -106,6 +106,7 @@ fn decode_leaf(
     decode_session(name, m)?
         .or(decode_meta(name, m, path)?)
         .or(agent::decode(name, m, common, key)?)
+        .or(super::transfer::decode(name, m, key)?)
         .or(super::config::decode(name, m, common, key)?)
         .or(decode_project(name, m, path, key)?)
         .or(decode_store(name, m, key)?)

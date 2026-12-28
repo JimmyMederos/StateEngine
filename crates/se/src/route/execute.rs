@@ -1,10 +1,6 @@
 //! Concrete public CLI routing. Only a held native shared lease admits direct
 //! writes; a busy lease selects authenticated host forwarding, never fallback.
-use super::{
-    admit, direct,
-    files::{DirectLease, Files},
-    setup,
-};
+use super::{admit, direct, files::Files, setup};
 use crate::bootstrap::Bootstrap;
 use se_core::{
     dispatch::{CallFacts, Kernel},
@@ -14,7 +10,7 @@ use se_core::{
     store_error::store_error,
 };
 use se_host::client::{ClientOptions, lease::ClientCredential};
-use se_store::{DirectStore, Snapshot, SqliteFactory, StateFiles, StoreFactory, StoreOptions};
+use se_store::{Snapshot, SqliteFactory, StateFiles};
 use se_types::{AgentId, EventId, MessageId, Read, Result, SeError, Secret};
 use std::{
     io::Read as _,
@@ -338,7 +334,10 @@ fn dispatch_opened(
         RuntimeNeed::Host | RuntimeNeed::HostAutoStart
     );
     if op.meta().effect == Effect::Read && !host_required {
-        return dispatch_read(ctx, op, snapshot, diagnostic).map(ControlFlow::Break);
+        let file = super::agent_transfer::destination(cx, &op);
+        return dispatch_read(ctx, op, snapshot, diagnostic)
+            .and_then(|output| super::agent_transfer::save(file, output))
+            .map(ControlFlow::Break);
     }
     let identity = snapshot
         .info()
@@ -410,6 +409,10 @@ fn route_without_store(
         }
         op
     };
+    let mut op = op;
+    if let AnyOp::AgentImport(input) = &mut op {
+        super::agent_transfer::load(cx, input)?;
+    }
     if let AnyOp::DiagnosticBundle(input) = op {
         return super::diagnostic_bundle::execute(cx, input).map(ControlFlow::Break);
     }
@@ -681,116 +684,12 @@ fn dispatch_write(
         return super::hosted::forward(cx, files, reader, caller, op, selections, diagnostic)
             .map_err(|error| retry.attach(error));
     }
-    reader.validate_identity().map_err(|e| store_error(&e))?;
-    let lease = DirectLease::acquire(files, &cx.home.join("runtime.lock"), identity)
-        .map_err(|e| store_error(&e))?;
-    let retry = super::startup_retry::Retry::capture(cx, &caller.admission, &op);
-    if let AnyOp::RuntimeUp(input) = op {
-        // Activation requires the host's exclusive lease, so the direct shared
-        // lease must be gone before spawning or rendezvousing with it.
-        drop(lease);
-        return super::runtime_control::up(cx, files, caller, input, diagnostic)
-            .map_err(|error| retry.attach(error));
+    if let AnyOp::AgentMove(input) = op {
+        return super::agent_transfer::relocate(ctx, input, |op| {
+            super::write::direct_or_forward(ctx, op, identity, diagnostic)
+        });
     }
-    let Some(lease) = lease else {
-        let target = scope::require_present(
-            endpoint(files)?,
-            "live runtime endpoint while the writer lease is busy",
-            "Wait for the current runtime to publish its endpoint, then retry with the original --key; do not remove runtime.lock or bypass its holder.",
-        )?;
-        let forwarding = forwarding_options(cx, files, &target)?;
-        return crate::ipc::forward(
-            &target,
-            credential(cx, files)?,
-            op,
-            selections,
-            caller
-                .owner
-                .as_ref()
-                .map(|owner| owner.native_observation()),
-            &forwarding,
-        );
-    };
-    execute_direct(ctx, op, lease)
-}
-
-/// Execute under the direct writer lease, naming a committed operation when
-/// the store close fails after COMMIT.
-fn execute_direct(
-    ctx: RouteContext<'_>,
-    op: AnyOp,
-    lease: DirectLease<&Files>,
-) -> Result<AnyOutput> {
-    let RouteContext {
-        cx,
-        caller,
-        selections,
-        ..
-    } = ctx;
-    let store_options = StoreOptions {
-        state_directory: cx.home.clone(),
-        busy_timeout: Duration::from_millis(250),
-    };
-    let mut store = scope::require_present(
-        SqliteFactory::open_direct(&store_options, &lease).map_err(|e| store_error(&e))?,
-        "initialized direct store",
-        "Restore access to the initialized store in this same data home before retrying with the original --key; do not recreate or replace the store.",
-    )?;
-    let harness_prep = match &op {
-        AnyOp::AgentCreate(input) => input.harness.as_deref().map(|h| (h, input.provider)),
-        AnyOp::AgentConfigure(input) => input.harness.as_deref().map(|h| (h, None)),
-        _ => None,
-    };
-    let configuration = if let Some((harness, provider)) = harness_prep
-        && matches!(caller.admission.actor, se_store::Actor::Human(_))
-        && caller.admission.session.is_none()
-    {
-        super::harness_setup::prepare_direct_agent_harness(cx, ctx.files, harness, provider)?
-    } else {
-        cx.config.value.clone()
-    };
-    // The same data home the host binds for its own writes.
-    let kernel = Kernel::new(facts()?)?
-        .with_configuration(configuration)?
-        .with_config_origin(cx.config.origin.label())
-        .with_command_home(&cx.home);
-    let operation_name = op.meta().name;
-    let result = direct::execute(
-        &mut store,
-        &lease,
-        &caller.admission,
-        &caller.terminal,
-        &kernel,
-        op,
-        selections,
-    );
-    let closed = store.close().map_err(|e| store_error(&e));
-    match result {
-        Ok(outcome) => {
-            if let Err(error) = closed {
-                return Err(match &outcome {
-                    direct::Outcome::Committed {
-                        key,
-                        natural_events,
-                        events,
-                        ..
-                    } => direct::committed_failure(
-                        operation_name,
-                        key.as_ref(),
-                        natural_events,
-                        events,
-                        error,
-                    ),
-                    _ => error,
-                });
-            }
-            outcome.into_output()
-        }
-        Err(error) => Err(match closed {
-            Ok(()) => error,
-            Err(close) => error.with_cause(close),
-        }),
-    }
+    super::write::direct_or_forward(ctx, op, identity, diagnostic)
 }
 
 pub(super) fn finish_read<T>(result: Result<T>, closed: Result<()>) -> Result<T> {

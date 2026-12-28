@@ -491,6 +491,7 @@ pub(super) fn resume_advice(
             "running" => {
                 "Continue in the current agent, or stop it before reopening its conversation."
             }
+            "moved" => "Its history stays readable here with `se history`.",
             "reconcile" => "Complete the recovery step above before reopening this conversation.",
             _ => "Inspect `se history` or launch without `--resume` to start a fresh conversation.",
         };

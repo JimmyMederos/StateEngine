@@ -17,6 +17,7 @@ mod decode;
 mod help;
 mod read_only;
 mod runtime;
+mod transfer;
 pub use decode::{from_matches, from_matches_with_key};
 pub use read_only::{HomeAccess, NOT_READ_ONLY};
 
@@ -423,7 +424,7 @@ fn input_command_agent(name: &str, c: Command) -> Command {
             .arg(value("expected-harness").help("Refuse with state-conflict unless the saved harness matches"))
             .arg(value("expected-model").help("Refuse with state-conflict unless the saved model matches (empty string matches unset)"))
             .arg(value("expected-profile").help("Refuse with state-conflict unless the saved permission profile matches")),
-        _ => c,
+        _ => transfer::input_command(name, c),
     }
 }
 fn input_command_message(name: &str, c: Command) -> Command {

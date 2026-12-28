@@ -111,6 +111,7 @@ pub fn classify_stop_event<T>(body: &EventBody<T>) -> StopEventFact<'_> {
         | EventBody::PrincipalRenamed { .. }
         | EventBody::PrincipalRoleUpdated { .. }
         | EventBody::AgentRetired { .. }
+        | EventBody::AgentMoved { .. }
         | EventBody::AliasImported { .. }
         | EventBody::ProfileSaved { .. }
         | EventBody::GrantRecorded { .. }

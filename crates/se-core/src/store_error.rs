@@ -8,7 +8,7 @@ pub fn store_error(error: &StoreError) -> SeError {
         existing,
     } = &error.detail
     {
-        return principal_name_conflict(error, project, name, existing);
+        return principal_name_conflict(project, name, existing).with_cause(error.clone());
     }
     if let se_store::StoreDetail::LeftBehind { directory, first } = &error.detail {
         let mut without = error.clone();
@@ -21,6 +21,10 @@ pub fn store_error(error: &StoreError) -> SeError {
         next_step: error.remedy.text.clone(),
     };
     let mut mapped = SeError::new(mapped_detail(error, ctx)).with_cause(error.clone());
+    if error.code == C::InvalidTransition {
+        // Refused inside the transaction that is then rolled back.
+        mapped = mapped.with_committed(se_types::ErrorCommitted::No);
+    }
     if matches!(error.code, C::EventInvalid | C::BodyTooLarge) && !error.remedy.text.is_empty() {
         mapped.body = mapped.body.with_remedy(error.remedy.clone());
     }
@@ -48,8 +52,9 @@ fn left_behind(mut error: SeError, directory: &std::path::Path) -> SeError {
     error
 }
 
-fn principal_name_conflict(
-    error: &StoreError,
+/// A taken name refuses the same way whether it is found before a write is
+/// planned or by the write itself.
+pub(crate) fn principal_name_conflict(
     project: &se_types::ProjectId,
     name: &str,
     existing: &se_store::Actor,
@@ -61,12 +66,11 @@ fn principal_name_conflict(
             next_step: "Choose another name for the new agent.".into(),
             stop_conflict: None,
         }))
-        .with_committed(se_types::ErrorCommitted::No)
-        .with_cause(error.clone());
+        .with_committed(se_types::ErrorCommitted::No);
     };
     let command = match se_types::Argv::from_op(&ExistingAgent { project, agent }) {
         Ok(argv) => se_types::Cmd::Se { argv },
-        Err(cause) => return cause.with_cause(error.clone()),
+        Err(cause) => return cause,
     };
     SeError::from(
         se_types::ErrorBody::new(Detail::AgentNameConflict(details::AgentNameConflict {
@@ -79,7 +83,6 @@ fn principal_name_conflict(
             command: Some(command),
         }),
     )
-    .with_cause(error.clone())
 }
 
 struct Fallback {

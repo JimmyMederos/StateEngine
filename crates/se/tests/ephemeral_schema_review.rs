@@ -29,7 +29,7 @@ fn version(f: &Fixture) -> Result<u32, Box<dyn std::error::Error>> {
     Ok(database(f)?.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
-/// Undo exactly what schemas 17 through 23 add, leaving a schema-16 store with data.
+/// Undo exactly what schemas 17 through 24 add, leaving a schema-16 store with data.
 fn schema_sixteen(f: &Fixture) -> Check {
     seed(f)?;
     database(f)?.execute_batch(

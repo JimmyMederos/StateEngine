@@ -75,6 +75,12 @@ def run(fixture):
     assert "peers" not in owner, "the owner status carries a peer list"
     print("ok 3 - the owner status has no peer list", flush=True)
 
+    fixture.ok("--key", key(), "--project", fixture.project, "agent", "export", peer["id"],
+               "--output", str(fixture.root / "reviewer.json"), "--move-to", "another home")
+    peers = fixture.rpc("stateengine_status", {})["structuredContent"]["peers"]
+    assert peers == {"state": "present", "value": []}, f"a peer that moved away is still listed: {peers}"
+    print("ok 4 - a peer that moved to another home is no longer listed", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -82,12 +88,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     fixture = Fixture(args.se, args.output)
-    print("1..4", flush=True)
+    print("1..5", flush=True)
     try:
         run(fixture)
     finally:
         fixture.close()
-    print("ok 4 - witnessed shutdown and outside provider exit", flush=True)
+    print("ok 5 - witnessed shutdown and outside provider exit", flush=True)
 
 
 if __name__ == "__main__":

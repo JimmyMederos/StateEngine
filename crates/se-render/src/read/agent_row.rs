@@ -36,6 +36,9 @@ pub(crate) fn order_with_children(items: &[AgentRow]) -> Vec<(&'static str, &Age
 }
 
 pub(crate) fn agent_badge(agent: &AgentRow) -> &'static str {
+    if agent.moved.is_some() {
+        return " [moved]";
+    }
     match (agent.ephemeral, agent.retired) {
         (true, true) => " [temp, retired]",
         (true, false) => " [temp]",

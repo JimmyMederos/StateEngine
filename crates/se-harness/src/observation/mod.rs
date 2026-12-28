@@ -288,26 +288,13 @@ pub fn observe_agent(
     mut plan: AgentObservationPlan,
     deadline: Instant,
 ) -> Result<AgentObservation> {
-    // An external seat's reconnect advice is not a managed resume: provider
-    // capture never replaces it. Managed sessions keep the capture check.
-    let bridge =
-        se_core::ops::agent_status::advises_external_bridge(&plan.row.session, &plan.row.resume);
-    let observed = (|| {
-        bound(deadline)?;
-        if plan.identity.is_some() && !matches!(&plan.process, Read::Unreadable { .. }) {
-            native::observe(&mut plan, deadline)?;
-            if !bridge {
-                capture::observe(&mut plan, deadline)?;
-            }
-        }
-        Ok(())
-    })();
-    if let Err(error) = observed {
-        degrade(&mut plan.row, &error);
-    }
-    apply_control_failure(&mut plan);
-    apply_resume_and_setup(&mut plan);
-    let pending = recovery_attention(&plan).or_else(|| approval::observe(&plan, deadline));
+    // A move closes the local session. Historical setup or control failures
+    // cannot offer a new launch, recovery action or approval in this home.
+    let pending = if plan.row.moved.is_some() {
+        None
+    } else {
+        observe_local(&mut plan, deadline)
+    };
     Ok(AgentObservation {
         identity: plan.identity,
         agent: plan.row.id,
@@ -317,6 +304,30 @@ pub fn observe_agent(
         pending,
     })
 }
+
+fn observe_local(plan: &mut AgentObservationPlan, deadline: Instant) -> Option<PendingFact> {
+    // An external seat's reconnect advice is not a managed resume: provider
+    // capture never replaces it. Managed sessions keep the capture check,
+    // except where a moved or imported agent has nothing here to resume.
+    let settled = se_core::ops::agent_status::advice_is_settled(&plan.row);
+    let observed = (|| {
+        bound(deadline)?;
+        if plan.identity.is_some() && !matches!(&plan.process, Read::Unreadable { .. }) {
+            native::observe(plan, deadline)?;
+            if !settled {
+                capture::observe(plan, deadline)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = observed {
+        degrade(&mut plan.row, &error);
+    }
+    apply_control_failure(plan);
+    apply_resume_and_setup(plan);
+    recovery_attention(plan).or_else(|| approval::observe(plan, deadline))
+}
+
 fn recovery_attention(plan: &AgentObservationPlan) -> Option<PendingFact> {
     if !plan.status_attention {
         return None;
@@ -387,5 +398,82 @@ fn missing<T, U>(read: Read<T>) -> Read<U> {
             reason,
             error,
         },
+    }
+}
+
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    /// The row at the SQL boundary already says where the agent went.
+    fn moved_plan(session: SessionView) -> Check<AgentObservationPlan> {
+        let row = serde_json::from_value(json!({
+            "id": se_types::AgentId::from_parts(1, [1; 10])?,
+            "name": "mover", "provider": "claude", "profile": "default",
+            "session": session, "conversation": {"state": "unverifiable"},
+            "moved": {"to": "laptop", "moved_at": "2026-01-01T00:00:00Z"},
+            "resume": {"ready": false, "mode": "moved", "reason": "continue on laptop"}
+        }))?;
+        Ok(AgentObservationPlan::new(
+            ProjectId::from_parts(1, [2; 10])?,
+            row,
+            Read::Unknown {
+                what: "historical process".into(),
+            },
+            RecordedExit::Other,
+            Read::Absent {
+                checked: "no local capture".into(),
+            },
+        )
+        .with_status_attention())
+    }
+
+    fn preserves_move(plan: AgentObservationPlan) -> Check {
+        let mut row = plan.row.clone();
+        let session = serde_json::to_value(&row.session)?;
+        let resume = serde_json::to_value(&row.resume)?;
+        let observation = observe_agent(plan, Instant::now() + Duration::from_secs(5))?;
+        assert!(observation.pending().is_none());
+        observation.apply(&mut row)?;
+        assert_eq!(serde_json::to_value(row.resume)?, resume);
+        assert_eq!(serde_json::to_value(row.session)?, session);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_claude_setup_cannot_relaunch_a_moved_agent() -> Check {
+        let mut session = se_core::ops::unobserved_session();
+        session.session_id = Some(se_types::SessionId::from_parts(1, [3; 10])?);
+        session.surface = Some("window".into());
+        session.recorded_state = Some("revoked".into());
+        session.state = "stopped".into();
+        session.process_state = Read::Present {
+            value: "exited".into(),
+        };
+        let mut plan = moved_plan(session)?;
+        plan.setup_expired = true;
+        plan.setup_retryable = true;
+        preserves_move(plan)
+    }
+
+    #[test]
+    fn owner_released_stop_unproved_cannot_recover_a_moved_agent() -> Check {
+        let mut session = se_core::ops::unobserved_session();
+        session.session_id = Some(se_types::SessionId::from_parts(1, [4; 10])?);
+        session.recorded_state = Some("ended".into());
+        session.process_state = Read::Present {
+            value: "stop-unproved".into(),
+        };
+        let mut plan = moved_plan(session)?;
+        plan.control_failure = Some(ControlFailure {
+            reason: RecoveryPendingReason::OwnershipUnproved,
+            detail: "stop could not be proved before owner release".into(),
+        });
+        plan.recovery_actions = Some(Ok(Vec::new()));
+        preserves_move(plan)
     }
 }

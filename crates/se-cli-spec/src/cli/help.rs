@@ -46,7 +46,7 @@ fn remote_command(name: &str) -> Option<&'static str> {
 }
 
 pub(super) fn command(name: &str) -> Option<&'static str> {
-    if let Some(summary) = remote_command(name) {
+    if let Some(summary) = remote_command(name).or_else(|| super::transfer::help(name)) {
         return Some(summary);
     }
     Some(match name {

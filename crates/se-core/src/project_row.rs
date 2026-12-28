@@ -218,6 +218,7 @@ fn row_event<T>(body: &EventBody<T>) -> RowEvent<'_> {
         | PrincipalRenamed { .. }
         | PrincipalRoleUpdated { .. }
         | AgentRetired { .. }
+        | AgentMoved { .. }
         | AliasImported { .. }
         | ProfileSaved { .. }
         | GrantRecorded { .. }

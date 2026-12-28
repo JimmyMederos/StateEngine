@@ -11,6 +11,8 @@ pub enum Then {
     AgentCreate(crate::ops::agent::AgentCreateThen),
     AgentRename(crate::ops::agent::AgentRenameThen),
     AgentConfigure(crate::ops::agent::AgentConfigureThen),
+    AgentMove(crate::ops::agent_transfer::AgentMoveThen),
+    AgentImport(crate::ops::agent_transfer::AgentImportThen),
     ProjectMove(crate::ops::project::ProjectMoveThen),
     Capture(crate::ops::hook::CaptureThen),
     MessageSend(MessageSendThen),
