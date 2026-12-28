@@ -100,7 +100,7 @@
     "crates/se-core/src/ops/outputs": 1399,
     "crates/se-remote-host/src/listener": 1241,
     "crates/se-harness/src/process_io": 1219,
-    "crates/se-store/src/transaction": 1152,
+    "crates/se-store/src/transaction": 1171,
     "crates/se-harness/src/harness/claude_harness": 1413,
     "crates/se-custody/src/checkpoint": 1129,
     "crates/se/src/installer": 1127,
