@@ -1,7 +1,6 @@
 //! Stop outcome classification: pre-mutation precondition errors promote to top-level
 //! `SeError`, while execution/settling failures remain recorded on the target row.
 use super::super::cold_stop::{lifecycle_busy, refusal_detail};
-use super::super::embedded_stop::EmbeddedRetirement;
 use se_core::ops::agent_stop::AgentStopResult;
 use se_types::{Result, SeError};
 

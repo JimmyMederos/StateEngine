@@ -1,7 +1,6 @@
 //! Configured ACP executables use the same native launch lifecycle as stock harnesses.
 use super::*;
 use crate::acp::{CapturedMessage, Session};
-use crate::harness::binding::{AdapterBinding, Observation, StopPolicy};
 use se_config::config_policy::{
     ConfigFile, Provider, ResolvedProfile,
     harness::{Driver, InvocationSettings},

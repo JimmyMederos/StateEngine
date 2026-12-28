@@ -1,5 +1,6 @@
 //! `AdapterBinding` implementation for ACP and Pi RPC protocol bindings.
 use super::*;
+use crate::harness::binding::{AdapterBinding, Observation, StopPolicy};
 
 impl AdapterBinding for Arc<Binding> {
     fn as_any(&self) -> &dyn std::any::Any {

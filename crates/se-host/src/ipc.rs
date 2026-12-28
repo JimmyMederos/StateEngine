@@ -544,6 +544,7 @@ mod legacy_compat_tests {
     #[test]
     fn downgrade_legacy_languages_strips_named_only() -> Result<()> {
         assert!(crate::HOST_CAPABILITIES.contains(&crate::CAPABILITY_ATLAS_ASK));
+        assert!(crate::HOST_CAPABILITIES.contains(&crate::CAPABILITY_AGENT_STOP_IF_IDLE));
         assert!(crate::HOST_CAPABILITIES.len() <= 32);
 
         let project = se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?;

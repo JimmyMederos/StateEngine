@@ -41,7 +41,10 @@ impl LaunchCoordinator {
                 "a launch or takeover is in progress",
             ));
         };
-        let external_lock = self.capability_admission.external.agent_lock(project, agent)?;
+        let external_lock = self
+            .capability_admission
+            .external
+            .agent_lock(project, agent)?;
         let Ok(external_guard) = external_lock.try_lock_owned() else {
             return Err(self.busy_conflict_with_session(
                 project,
@@ -64,7 +67,6 @@ impl LaunchCoordinator {
         })
     }
 
-    /// Best-effort session lookup when refusing due to lock contention or an in-flight launch.
     fn busy_conflict_with_session(
         &self,
         project: &ProjectId,
@@ -124,45 +126,7 @@ impl LaunchCoordinator {
                     "external seat registry is unreadable",
                 )
             })?;
-        match ext_state {
-            ExternalAgentIdleState::PendingClaim => {
-                return Err(stop_at_work_conflict(
-                    live_session_id(current),
-                    "a pending external claim awaits approval",
-                ));
-            }
-            ExternalAgentIdleState::PendingRevocation { session_id } => {
-                check_expected_match(expected_session_id, &session_id)?;
-                return Err(stop_at_work_conflict(
-                    Some(session_id),
-                    "external seat revocation is in progress",
-                ));
-            }
-            ExternalAgentIdleState::Settling { session_id } => {
-                check_expected_match(expected_session_id, &session_id)?;
-                return Err(stop_at_work_conflict(
-                    Some(session_id),
-                    "external seat cleanup is in progress",
-                ));
-            }
-            ExternalAgentIdleState::Active { session_id, busy } => {
-                check_expected_match(expected_session_id, &session_id)?;
-                if busy {
-                    return Err(stop_at_work_conflict(
-                        Some(session_id),
-                        "the active external seat reports working activity",
-                    ));
-                }
-            }
-            ExternalAgentIdleState::None => {
-                if let Some(session_id) = live_external_store_session(current) {
-                    return Err(stop_at_work_conflict(
-                        Some(session_id),
-                        "live external seat activity cannot be verified",
-                    ));
-                }
-            }
-        }
+        check_external_idle_state(ext_state, expected_session_id, current)?;
         for rec in &current.sessions {
             if let Some((session, _)) = process_commit::embedded_session(rec) {
                 return Err(stop_at_work_conflict(
@@ -205,6 +169,14 @@ impl LaunchCoordinator {
         admission: &Admission,
         deadline: &Deadline,
     ) -> Result<()> {
+        self.check_work_phase_and_mail(job, work)?;
+        self.check_work_binding_and_approvals(work, deadline)
+            .await?;
+        self.check_work_store_state(work, expected_session_id, admission, deadline)
+            .await
+    }
+
+    fn check_work_phase_and_mail(&self, job: &Job, work: &Work) -> Result<()> {
         let session = Some(work.meta.session.clone());
         if self.has_in_flight_launch(&work.meta.project.id, &work.meta.agent.id)? {
             return Err(stop_at_work_conflict(
@@ -246,6 +218,15 @@ impl LaunchCoordinator {
                 "live session stream failed; cannot verify idle state",
             ));
         }
+        Ok(())
+    }
+
+    async fn check_work_binding_and_approvals(
+        &self,
+        work: &Work,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        let session = Some(work.meta.session.clone());
         match self.approvals.has_pending_for_session(
             &work.meta.project.id,
             &work.meta.agent.id,
@@ -301,12 +282,9 @@ impl LaunchCoordinator {
                     "Grapt control handle is unavailable",
                 ));
             };
-            let control = managed
-                .current()
-                .map(|c| c.control.clone())
-                .map_err(|_| {
-                    stop_at_work_conflict(session.clone(), "Grapt control state is unreadable")
-                })?;
+            let control = managed.current().map(|c| c.control.clone()).map_err(|_| {
+                stop_at_work_conflict(session.clone(), "Grapt control state is unreadable")
+            })?;
             match control.is_idle(deadline).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -323,7 +301,16 @@ impl LaunchCoordinator {
                 }
             }
         }
-        // Final durable verification under the lock before committing StopRequested.
+        Ok(())
+    }
+
+    async fn check_work_store_state(
+        &self,
+        work: &Work,
+        expected_session_id: Option<&SessionId>,
+        admission: &Admission,
+        deadline: &Deadline,
+    ) -> Result<()> {
         let agent = work.meta.agent.id.clone();
         let expected = expected_session_id.cloned();
         let lifecycle = work.meta.lifecycle.clone();
@@ -363,8 +350,10 @@ impl LaunchCoordinator {
                     }
                 };
                 match state {
-                    ProcessState::Running | ProcessState::Exited => Ok(()),
-                    ProcessState::Starting => Err(stop_at_work_conflict(
+                    ProcessState::Running | ProcessState::Exited | ProcessState::Historical => {
+                        Ok(())
+                    }
+                    ProcessState::Reserved | ProcessState::Starting => Err(stop_at_work_conflict(
                         Some(session_for_read),
                         "process is still starting",
                     )),
@@ -374,9 +363,59 @@ impl LaunchCoordinator {
                             "a stop is already in progress",
                         ))
                     }
+                    ProcessState::LeaderExited | ProcessState::Lost => Err(stop_at_work_conflict(
+                        Some(session_for_read),
+                        "live process state is uncertain; cannot verify idle state",
+                    )),
                 }
             })
             .await
+    }
+}
+
+fn check_external_idle_state(
+    ext_state: ExternalAgentIdleState,
+    expected_session_id: Option<&SessionId>,
+    current: &ControlTarget,
+) -> Result<()> {
+    match ext_state {
+        ExternalAgentIdleState::PendingClaim => Err(stop_at_work_conflict(
+            live_session_id(current),
+            "a pending external claim awaits approval",
+        )),
+        ExternalAgentIdleState::PendingRevocation { session_id } => {
+            check_expected_match(expected_session_id, &session_id)?;
+            Err(stop_at_work_conflict(
+                Some(session_id),
+                "external seat revocation is in progress",
+            ))
+        }
+        ExternalAgentIdleState::Settling { session_id } => {
+            check_expected_match(expected_session_id, &session_id)?;
+            Err(stop_at_work_conflict(
+                Some(session_id),
+                "external seat cleanup is in progress",
+            ))
+        }
+        ExternalAgentIdleState::Active { session_id, busy } => {
+            check_expected_match(expected_session_id, &session_id)?;
+            if busy {
+                return Err(stop_at_work_conflict(
+                    Some(session_id),
+                    "the active external seat reports working activity",
+                ));
+            }
+            Ok(())
+        }
+        ExternalAgentIdleState::None => {
+            if let Some(session_id) = live_external_store_session(current) {
+                return Err(stop_at_work_conflict(
+                    Some(session_id),
+                    "live external seat activity cannot be verified",
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
