@@ -57,7 +57,7 @@ fn leaf(control: &Path) -> Result<Option<std::fs::Metadata>> {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum ObservedControl {
+enum Leaf {
     #[cfg(unix)]
     Link {
         dev: u64,
@@ -66,22 +66,44 @@ pub(super) enum ObservedControl {
     Socket(se_harness::LocalSocketId),
 }
 
+pub(super) struct ObservedControl {
+    directory: se_harness::SocketDirectory,
+    leaf: Leaf,
+}
+
 pub(super) fn observe_control(control: &Path) -> Result<Option<ObservedControl>> {
-    let Some(entry) = leaf(control)? else {
+    let parent = control
+        .parent()
+        .ok_or_else(|| se_types::SeError::invalid("Codex control socket", "parent"))?;
+    let directory = match se_harness::SocketDirectory::open(parent) {
+        Ok(pin) => pin,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(refusal("Codex control directory", parent, e, true)),
+    };
+    let Some(_entry) = leaf(control)? else {
         return Ok(None);
     };
+    let socket = || {
+        se_harness::LocalSocketId::local_socket(control)
+            .map(Leaf::Socket)
+            .map_err(|e| refusal("Codex control socket", control, e, false))
+    };
     #[cfg(unix)]
-    if entry.file_type().is_symlink() {
+    let leaf = if _entry.file_type().is_symlink() {
         use std::os::unix::fs::MetadataExt;
-        return Ok(Some(ObservedControl::Link {
-            dev: entry.dev(),
-            ino: entry.ino(),
-        }));
-    }
-    let _ = entry;
-    se_harness::LocalSocketId::local_socket(control)
-        .map(|id| Some(ObservedControl::Socket(id)))
-        .map_err(|e| refusal("Codex control socket", control, e, false))
+        Leaf::Link {
+            dev: _entry.dev(),
+            ino: _entry.ino(),
+        }
+    } else {
+        socket()?
+    };
+    #[cfg(windows)]
+    let leaf = socket()?;
+    directory
+        .check()
+        .map_err(|e| refusal("Codex control directory", parent, e, true))?;
+    Ok(Some(ObservedControl { directory, leaf }))
 }
 
 /// Remove a verified dead control-socket entry. Both symlinks (Codex 0.177+)
@@ -89,17 +111,22 @@ pub(super) fn observe_control(control: &Path) -> Result<Option<ObservedControl>>
 /// (when supplied) through the final removal step.
 fn remove_stale_socket(
     control: &Path,
-    expected: Option<ObservedControl>,
+    expected: Option<&ObservedControl>,
     bound: &se_proc::native_ipc::IpcIoBound,
 ) -> Result<()> {
+    if let Some(pin) = expected {
+        pin.directory
+            .check()
+            .map_err(|e| refusal("Codex control directory", control, e, true))?;
+    }
     match leaf(control)? {
         None => Ok(()),
         Some(entry) if entry.file_type().is_symlink() => {
-            let expected_link = match expected {
+            let expected_link = match expected.map(|pin| pin.leaf) {
                 None => None,
                 #[cfg(unix)]
-                Some(ObservedControl::Link { dev, ino }) => Some((dev, ino)),
-                Some(ObservedControl::Socket(_)) => {
+                Some(Leaf::Link { dev, ino }) => Some((dev, ino)),
+                Some(Leaf::Socket(_)) => {
                     return Err(refusal(
                         "Codex control socket",
                         control,
@@ -108,15 +135,24 @@ fn remove_stale_socket(
                     ));
                 }
             };
-            se_proc::native_ipc::remove_socket_link(control, expected_link, bound)
+            #[cfg(unix)]
+            let result = se_proc::native_ipc::remove_socket_link_in(
+                control,
+                expected_link,
+                expected.map(|pin| pin.directory.unix_identity()),
+                bound,
+            );
+            #[cfg(windows)]
+            let result = se_proc::native_ipc::remove_socket_link(control, expected_link, bound);
+            result
                 .map(drop)
                 .map_err(|e| refusal("Codex control socket", control, e, false))
         }
         Some(_) => {
-            let id = match expected {
+            let id = match expected.map(|pin| pin.leaf) {
                 None => se_harness::LocalSocketId::local_socket(control)
                     .map_err(|e| refusal("Codex control socket", control, e, false))?,
-                Some(ObservedControl::Socket(exp)) => {
+                Some(Leaf::Socket(exp)) => {
                     let current = se_harness::LocalSocketId::local_socket(control)
                         .map_err(|e| refusal("Codex control socket", control, e, false))?;
                     if current != exp {
@@ -130,7 +166,7 @@ fn remove_stale_socket(
                     exp
                 }
                 #[cfg(unix)]
-                Some(ObservedControl::Link { .. }) => {
+                Some(Leaf::Link { .. }) => {
                     return Err(refusal(
                         "Codex control socket",
                         control,
@@ -142,9 +178,13 @@ fn remove_stale_socket(
             #[cfg(unix)]
             se_proc::native_ipc::probe_socket_dead(control, bound)
                 .map_err(|e| refusal("Codex control socket", control, e, false))?;
-            id.remove_local_socket_if(control, || bound.remaining().map(|_| ()))
-                .map(drop)
-                .map_err(|e| refusal("Codex control socket", control, e, false))
+            let allowed = || bound.remaining().map(|_| ());
+            match expected {
+                Some(pin) => pin.directory.remove_socket(control, id, allowed),
+                None => id.remove_local_socket_if(control, allowed),
+            }
+            .map(drop)
+            .map_err(|e| refusal("Codex control socket", control, e, false))
         }
     }
 }
@@ -239,7 +279,7 @@ pub(super) fn retire_control_socket(
     expected: ObservedControl,
     bound: &se_proc::native_ipc::IpcIoBound,
 ) {
-    if let Err(err) = remove_stale_socket(control, Some(expected), bound) {
+    if let Err(err) = remove_stale_socket(control, Some(&expected), bound) {
         diagnostic!(
             "Codex control socket {} not removed on retirement: {}",
             control.display(),
@@ -248,8 +288,7 @@ pub(super) fn retire_control_socket(
         return;
     }
     if let Some(parent) = control.parent()
-        && let Err(e) =
-            se_harness::LocalSocketId::directory(parent).and_then(|id| id.remove_directory(parent))
+        && let Err(e) = expected.directory.remove_empty()
         && e.kind() != std::io::ErrorKind::NotFound
     {
         diagnostic!(
@@ -503,6 +542,28 @@ async fn wait_socket(
 mod tests {
     use std::os::unix::{fs::symlink, net::UnixListener};
     #[test]
+    fn empty_control_directory_in_a_replaced_home_survives_retirement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::test_directory::private_directory()?;
+        let home = root.join("state");
+        let control = home.join("cs/key/s");
+        let bound = se_proc::native_ipc::IpcIoBound {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        super::prepare_control_socket(&control, &bound)?;
+        drop(UnixListener::bind(&control)?);
+        let observed = super::observe_control(&control)?.ok_or("socket absent")?;
+        std::fs::rename(&home, root.join("original"))?;
+        let replacement = home.join("cs/key");
+        se_proc::NativeStateFiles::create(&replacement)?;
+        super::retire_control_socket(&control, observed, &bound);
+        assert!(replacement.is_dir());
+        assert!(root.join("original/cs/key/s").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn a_stale_codex_control_link_goes_and_live_or_plain_entries_stay()
     -> Result<(), Box<dyn std::error::Error>> {
         let home = crate::test_directory::private_directory()?;
@@ -528,7 +589,7 @@ mod tests {
         symlink(home.join("other-dead-target"), &replacement)?;
         std::fs::rename(&replacement, &control)?;
         assert!(
-            super::remove_stale_socket(&control, Some(obs2), &b).is_err(),
+            super::remove_stale_socket(&control, Some(&obs2), &b).is_err(),
             "remove_stale_socket itself must refuse a dead replacement link"
         );
         assert!(

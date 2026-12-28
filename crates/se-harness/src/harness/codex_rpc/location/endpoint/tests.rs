@@ -87,7 +87,12 @@ fn direct_and_stock_alias_are_pinned_and_retired_without_removing_vendor_parent(
             f.socket
         );
         prepare(&f.socket, &f.record, &f.value.session)?;
-        retire(&f.socket, &f.record, &f.value)?;
+        retire(
+            &launch_directory(&f.record)?,
+            &f.socket,
+            &f.record,
+            &f.value,
+        )?;
         assert!(metadata(&f.socket)?.is_none());
         assert!(metadata(&f.target)?.is_none());
         assert!(
@@ -113,7 +118,12 @@ fn recovery_requires_the_original_session_and_endpoint_journal() -> Check {
     assert!(CodexHarness::retained_socket(&f.record, &f.value.session).is_err());
     assert!(metadata(&sidecar(&f.record))?.is_none());
     std::fs::rename(held, sidecar(&f.record))?;
-    retire(&f.socket, &f.record, &f.value)?;
+    retire(
+        &launch_directory(&f.record)?,
+        &f.socket,
+        &f.record,
+        &f.value,
+    )?;
     f.cleanup()
 }
 #[test]
@@ -124,18 +134,39 @@ fn substituted_socket_or_non_stock_alias_refuses_without_removing_the_leaf() -> 
     let displaced = f.target.with_extension("original");
     std::fs::rename(&f.target, &displaced)?;
     let listener = UnixListener::bind(&f.target)?;
-    assert!(retire(&f.socket, &f.record, &f.value).is_err());
+    assert!(
+        retire(
+            &launch_directory(&f.record)?,
+            &f.socket,
+            &f.record,
+            &f.value
+        )
+        .is_err()
+    );
     assert!(f.target.exists());
     drop(listener);
     std::fs::remove_file(&f.target)?;
     std::fs::rename(displaced, &f.target)?;
-    retire(&f.socket, &f.record, &f.value)?;
+    retire(
+        &launch_directory(&f.record)?,
+        &f.socket,
+        &f.record,
+        &f.value,
+    )?;
     f.cleanup()?;
     let f = Fixture::new(true)?;
     std::fs::remove_file(&f.socket)?;
     symlink(f.target.with_extension("foreign"), &f.socket)?;
     assert!(prepare(&f.socket, &f.record, &f.value.session).is_err());
-    assert!(retire(&f.socket, &f.record, &f.value).is_err());
+    assert!(
+        retire(
+            &launch_directory(&f.record)?,
+            &f.socket,
+            &f.record,
+            &f.value
+        )
+        .is_err()
+    );
     assert!(metadata(&f.socket)?.is_some());
     assert!(f.target.exists());
     f.cleanup()?;
@@ -145,7 +176,12 @@ fn substituted_socket_or_non_stock_alias_refuses_without_removing_the_leaf() -> 
 fn failed_readiness_cleans_owned_alias_after_vendor_removes_target() -> Check {
     let f = Fixture::new(true)?;
     std::fs::remove_file(&f.target)?;
-    retire(&f.socket, &f.record, &f.value)?;
+    retire(
+        &launch_directory(&f.record)?,
+        &f.socket,
+        &f.record,
+        &f.value,
+    )?;
     assert!(metadata(&f.socket)?.is_none());
     assert!(
         f.target
@@ -155,4 +191,27 @@ fn failed_readiness_cleans_owned_alias_after_vendor_removes_target() -> Check {
     );
     f.cleanup()?;
     Ok(())
+}
+
+#[test]
+fn swapped_launch_directory_cannot_donate_an_endpoint_journal() -> Check {
+    let f = Fixture::new(false)?;
+    prepare(&f.socket, &f.record, &f.value.session)?;
+    let original = launch_directory(&f.record)?;
+    let journal = sidecar(&f.record);
+    let bytes = std::fs::read(&journal)?;
+    let moved = f.root.with_extension("moved");
+    std::fs::rename(&*f.root, &moved)?;
+    let replacement = se_proc::NativeStateFiles::create(&f.root)?;
+    let mut staging = replacement.create_staging(&f.root)?;
+    staging.file.write_all(&bytes)?;
+    drop(staging.file);
+    replacement.publish_no_replace(&staging.path, &journal)?;
+    assert!(retire(&original, &f.socket, &f.record, &f.value).is_err());
+    assert_eq!(std::fs::read(&journal)?, bytes);
+    drop(replacement);
+    std::fs::remove_file(journal)?;
+    std::fs::remove_dir(&*f.root)?;
+    std::fs::rename(moved, &*f.root)?;
+    f.cleanup()
 }

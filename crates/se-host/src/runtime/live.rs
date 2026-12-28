@@ -12,32 +12,25 @@ pub(super) enum Tick {
     Idle,
     CatchUp,
     OwnershipFault,
-    HomeLost,
 }
 pub(super) struct Timers {
     pub idle: Timer,
     pub catch_up: Timer,
     pub fault: Timer,
-    home: Timer,
 }
 impl Timers {
     pub(super) fn new(
         idle: Timer,
         activity: Option<watch::Receiver<u32>>,
         fault: Arc<super::tasks::OwnershipFault>,
-        host: &super::HostedRuntime,
     ) -> Self {
         Self {
-            home: Box::pin(watch_home(host.lease.clone(), host.blocking_pool())),
             idle,
             catch_up: timer(activity),
             fault: Box::pin(async move { fault.wait().await }),
         }
     }
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Tick> {
-        if self.home.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Tick::HomeLost);
-        }
         if self.fault.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Tick::OwnershipFault);
         }
@@ -132,69 +125,86 @@ impl super::AdmissionContext {
     }
 }
 
-enum Observation {
-    Displaced,
-    Armed(home::Watch),
-    Retry,
-}
-
-async fn watch_home(lease: Arc<super::HostLease>, pool: super::BlockingPool) {
+/// A joined supervisor task owns every subscription through cancellation.
+/// An existing watch never enters the pool admission queue. Failed admission
+/// therefore cannot drop the native worker on a Tokio thread.
+pub(super) async fn watch_home(
+    lease: Arc<super::HostLease>,
+    pool: super::BlockingPool,
+    mut stopped: watch::Receiver<Option<crate::client::lease::Deadline>>,
+) -> se_types::Result<()> {
     let mut watch = None;
+    let mut failure = None;
     let mut retry = se_types::Backoff::new(Duration::from_secs(1), Duration::from_secs(8));
     loop {
         let pin = lease.clone();
+        let arm = watch.is_none() && failure.is_none();
         let observed = async {
             let bound = super::serve::options(Duration::from_secs(5))?;
             pool.run_owned(&bound, move || {
                 // Subscribe before observing so no rename can slip between
                 // the initial check and the first wait.
-                let armed = match watch {
-                    Some(watch) => Ok(watch),
-                    None => home::Watch::arm(pin.files.0.root()),
+                let armed = if arm {
+                    home::Watch::arm(pin.files.0.watch_root())
+                } else {
+                    Ok(None)
                 };
-                Ok(match (armed, pin.files.0.root_displaced()) {
-                    (_, Ok(true)) => Observation::Displaced,
-                    (Ok(armed), Ok(false)) => Observation::Armed(armed),
-                    (Err(_), Ok(false)) | (_, Err(_)) => Observation::Retry,
-                })
+                Ok((armed, pin.files.0.root_displaced()))
             })
             .await
         }
         .await;
-        watch = None;
+        let mut confirmed = false;
+        if let Ok((armed, probe)) = observed {
+            match armed {
+                Ok(Some(source)) => watch = Some(source),
+                Ok(None) => (),
+                Err(error) => failure = Some(error),
+            }
+            match probe {
+                Ok(true) => {
+                    lease
+                        .home
+                        .lost
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+                Ok(false) => confirmed = true,
+                Err(_) => (),
+            }
+        }
         let request = lease.home.requested.notified();
         tokio::pin!(request);
         request.as_mut().enable();
-        match observed {
-            Ok(Observation::Displaced) => {
-                lease
-                    .home
-                    .lost
-                    .store(true, std::sync::atomic::Ordering::Release);
-                return;
+        if confirmed && let Some(armed) = &mut watch {
+            retry.succeeded();
+            let changed = tokio::select! {
+                _ = stopped.changed() => break,
+                () = &mut request => continue,
+                result = armed.changed() => result,
+            };
+            // Native stream retirement may join a worker or callback.
+            // Rebuild the watched edges even when a retarget still resolves
+            // to the same home, since a later move may use different names.
+            if let Some(old) = watch.take()
+                && let Err(error) = old.close(&pool.handle()).await
+            {
+                failure = Some(error);
             }
-            Ok(Observation::Armed(mut armed)) => {
-                let changed = tokio::select! {
-                    () = &mut request => Ok(()),
-                    result = armed.changed() => result,
-                };
-                if changed.is_ok() {
-                    retry.succeeded();
-                    watch = Some(armed);
-                    continue;
-                }
-                // Native stream retirement may join a worker or callback.
-                if let Err(error) = pool.handle().spawn_blocking(move || drop(armed)).await {
-                    diagnostic!("Home watcher retirement failed: {error}");
-                }
+            if changed.is_ok() {
+                continue;
             }
-            Ok(Observation::Retry) | Err(_) => (),
         }
         tokio::select! {
+            _ = stopped.changed() => break,
             () = &mut request => (),
             () = tokio::time::sleep(retry.failed()) => (),
         }
     }
+    if let Some(armed) = watch {
+        armed.close(&pool.handle()).await?;
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -232,16 +242,17 @@ mod tests {
         let moved = root.with_extension("moved");
         std::fs::rename(root, &moved)?;
         let refused = context.open_phase().is_err();
+        let (_stop, stopped) = watch::channel(None);
         let result = rt.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(1),
-                watch_home(host.lease.clone(), host.blocking_pool()),
+                watch_home(host.lease.clone(), host.blocking_pool(), stopped),
             )
             .await
         });
         std::fs::rename(moved, root)?;
         assert!(refused);
-        result?;
+        result??;
         assert!(context.home_lost());
         let report = rt.block_on(host.drain_storage(&fixture::bound()?))?;
         assert!(report.writer_joined && report.pending.is_empty());

@@ -116,11 +116,40 @@ fn deny_parent_temporarily(f: &Fixture) -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn idle_ancestor_rename() -> Check {
+    let root = directory::private_directory()?;
+    let mut fixture = Fixture::new(&root)?;
+    let ancestor = root.join("outer");
+    fixture.state = ancestor.join("inner/state");
+    let (host, _, _) = start(&mut fixture)?;
+    let log = stderr(&fixture)?;
+    // Let startup reads and the last background checkpoint settle. The
+    // listener receives no requests after readiness.
+    std::thread::sleep(Duration::from_secs(2));
+    let since = Instant::now();
+    fs::rename(&ancestor, root.join("moved"))?;
+    exited(log, &host, since)
+}
+
 fn run(mut f: Fixture) -> Check {
+    #[cfg(target_os = "linux")]
+    idle_ancestor_rename()?;
     let replacement_root = directory::private_directory()?;
     let mut replacement = Fixture::new(&replacement_root)?;
     replacement.init_agent()?;
-    replacement.ok(&["down"])?;
+    let clean = ForegroundHost::start(replacement.command(&[]), &replacement.state)?;
+    let stop = replacement.ok(&["down"])?;
+    assert_eq!(stop["complete"], true);
+    assert!(stop.get("already_down").is_none());
+    clean.wait()?;
+    drop(clean);
+    for name in ["state.db-wal", "state.db-shm"] {
+        assert!(
+            !replacement.state.join(name).try_exists()?,
+            "clean close left {name}"
+        );
+    }
     for name in ["runtime.lock", "state.db", "credential"] {
         assert!(replacement.state.join(name).is_file());
     }

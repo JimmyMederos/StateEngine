@@ -10,11 +10,21 @@ impl NativeStateFiles {
     /// This probe does not confer authority to open any state file.
     pub fn root_displaced(&self) -> io::Result<bool> {
         let held = crate::observe_file_revision_for(&self.directory.file, true)?.object_key();
-        #[cfg(windows)]
-        let root = &self.directory.resolved_root;
-        #[cfg(unix)]
-        let root = &self.root;
+        let root = self.watch_root();
         displaced(root, held, |path| observe(path, path == root))
+    }
+
+    /// Subscribe to the same name we probe, including the retained verbatim
+    /// Windows prefix for paths beyond the legacy length limit.
+    pub fn watch_root(&self) -> &Path {
+        #[cfg(windows)]
+        {
+            &self.directory.resolved_root
+        }
+        #[cfg(unix)]
+        {
+            &self.root
+        }
     }
 }
 
@@ -53,7 +63,7 @@ fn observe(path: &Path, leaf: bool) -> io::Result<(NativeObjectKey, bool)> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::*;
     // Keep the protected directory's existing delete-sharing guard. The
-    // short-lived probe takes no additional pin and never traverses a junction.
+    // short-lived probe takes no additional pin and never traverses a junction at the root leaf.
     let file = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)

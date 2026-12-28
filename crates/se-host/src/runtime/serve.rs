@@ -37,6 +37,7 @@ enum ConnectionEnd {
     Cancelled,
     Stop(Box<AuthorizedStop>),
     CatchUp(Result<()>),
+    Home(Result<()>),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Atlas(Result<()>),
 }
@@ -113,12 +114,10 @@ impl HostedRuntime {
                 &runtime,
             );
         }
-        let mut timers = super::live::Timers::new(
-            idle,
-            activity,
-            self.execution.ownership_fault.clone(),
-            &self,
-        );
+        let monitor = super::live::watch_home(self.lease.clone(), self.blocking_pool(), cancelled);
+        supervisor.spawn(async move { Ok(ConnectionEnd::Home(monitor.await)) });
+        let mut timers =
+            super::live::Timers::new(idle, activity, self.execution.ownership_fault.clone());
         let mut outcome = loop {
             let event = event(
                 &mut listener,
@@ -140,12 +139,6 @@ impl HostedRuntime {
         outcome
             .fence_and_join(supervisor.tasks, &shutdown, requested_by)
             .await;
-        #[cfg(any(windows, target_os = "macos"))]
-        if let Err(error) = runtime.spawn_blocking(move || drop(timers)).await {
-            outcome.failure.get_or_insert_with(|| {
-                se_core::scope::unreadable("home watcher retirement", &error.to_string())
-            });
-        }
         outcome
     }
     /// Only an automatically started host with a known activity count may exit
@@ -225,10 +218,6 @@ async fn event(
         }
         if let Poll::Ready(tick) = timers.poll(cx) {
             return Poll::Ready(match tick {
-                super::live::Tick::HomeLost => {
-                    diagnostic!("State home was removed or replaced. Shutting down.");
-                    Event::LocalStop
-                }
                 super::live::Tick::Idle => Event::IdleExpired,
                 super::live::Tick::CatchUp => Event::CatchUp,
                 super::live::Tick::OwnershipFault => Event::OwnershipFault,

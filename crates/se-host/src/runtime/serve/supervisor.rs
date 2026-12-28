@@ -171,6 +171,10 @@ impl Supervisor {
     ) -> Option<End> {
         match joined {
             Ok(Ok(ConnectionEnd::Stop(stop))) => return self.stop(host, stop),
+            Ok(Ok(ConnectionEnd::Home(result))) => {
+                diagnostic!("State home was removed or replaced. Shutting down.");
+                return Some((result.err(), None));
+            }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Ok(Ok(ConnectionEnd::Atlas(result))) => {
                 if let Err(error) = result {

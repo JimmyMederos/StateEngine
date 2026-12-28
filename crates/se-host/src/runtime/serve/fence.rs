@@ -46,6 +46,9 @@ impl HostServeExit {
                 Ok(Ok(ConnectionEnd::Atlas(Err(error)))) => {
                     self.failure.get_or_insert(error);
                 }
+                Ok(Ok(ConnectionEnd::Home(Err(error)))) => {
+                    self.failure.get_or_insert(error);
+                }
                 Ok(Ok(ConnectionEnd::CatchUp(Err(error)))) => self.runtime.failed_connection(error),
                 Err(error) => {
                     self.failure.get_or_insert_with(|| {

@@ -628,6 +628,16 @@ impl HostStore for SqliteHost {
                 "clean-close checkpoint is pinned by another reader",
             ));
         }
+        // Only a successful clean close on the original name may let
+        // SQLite retire its WAL and shared-memory files on last close.
+        self.require_checkpoint_home(lease)?;
+        self.engine
+            .db
+            .set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                false,
+            )
+            .map_err(sql)?;
         self.engine.db.close().map_err(|(_, error)| sql(error))?;
         if start.elapsed() >= deadline {
             return Err(fail(

@@ -2,9 +2,10 @@
   "comment": "File counts per crate src/ directory and per src/ directory at depth one and two. A crate's src/ itself counts only the files directly in it; a depth one or two directory counts its nested files too (same aggregation as the line budgets). Budget = files at ratchet establishment plus the larger of 5 percent or 3 files, so a folder may only grow slowly or be split. A directory without an entry falls back to default_directory_files, which the test pins at 12; stale entries are refused.",
   "default_directory_files": 12,
   "directories": {
-    "crates/se-host/src/runtime/live": 1,
+    "crates/se-local-socket/src/identity": 1,
+    "crates/se-host/src/runtime/live": 2,
     "crates/se-host/src/process/codex_server": 4,
-    "crates/se-host/src/runtime": 103,
+    "crates/se-host/src/runtime": 104,
     "crates/se-core/src/ops": 114,
     "crates/se-host/src/process": 75,
     "crates/se-host/src/remote": 30,

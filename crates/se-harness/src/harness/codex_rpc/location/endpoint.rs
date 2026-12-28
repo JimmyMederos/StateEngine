@@ -91,19 +91,19 @@ fn socket_metadata(path: &Path, user: u32) -> Result<Metadata> {
 fn sidecar(record: &Path) -> PathBuf {
     record.with_file_name("codex-endpoint.json")
 }
-fn read_record(record: &Path) -> Result<Record> {
-    let mut file = se_proc::OwnedFile::open(record)
+fn read_record(files: &se_proc::NativeStateFiles, record: &Path) -> Result<Record> {
+    let mut file = files
+        .owned_file(record)
         .map_err(native_error)?
         .ok_or_else(|| failure("original launch record is absent"))?;
     serde_json::from_slice(&file.read(8192).map_err(native_error)?)
         .map_err(|e| failure(&e.to_string()))
 }
-fn publish(path: &Path, endpoint: &Endpoint) -> Result<()> {
+fn publish(files: &se_proc::NativeStateFiles, path: &Path, endpoint: &Endpoint) -> Result<()> {
     let bytes = serde_json::to_vec(endpoint).map_err(|e| failure(&e.to_string()))?;
     let parent = path
         .parent()
         .ok_or_else(|| failure("missing journal parent"))?;
-    let files = se_proc::NativeStateFiles::open(parent).map_err(native_error)?;
     let mut staged = files.create_staging(parent).map_err(native_error)?;
     // Publication flushes the staged data before moving its name.
     staged
@@ -114,7 +114,8 @@ fn publish(path: &Path, endpoint: &Endpoint) -> Result<()> {
     files
         .publish_no_replace(&staged.path, path)
         .map_err(native_error)?;
-    let mut witness = se_proc::OwnedFile::open(path)
+    let mut witness = files
+        .owned_file(path)
         .map_err(native_error)?
         .ok_or_else(|| failure("endpoint journal disappeared after publication"))?;
     if witness.read(8192).map_err(native_error)? != bytes {
@@ -123,18 +124,26 @@ fn publish(path: &Path, endpoint: &Endpoint) -> Result<()> {
     Ok(())
 }
 pub(super) fn prepare(socket: &Path, record: &Path, session: &se_types::SessionId) -> Result<()> {
-    validate(socket, record, session, true)
+    validate(&launch_directory(record)?, socket, record, session, true)
 }
 pub(super) fn recover(socket: &Path, record: &Path, session: &se_types::SessionId) -> Result<()> {
-    validate(socket, record, session, false)
+    validate(&launch_directory(record)?, socket, record, session, false)
 }
+fn launch_directory(record: &Path) -> Result<se_proc::NativeStateFiles> {
+    let parent = record
+        .parent()
+        .ok_or_else(|| failure("missing journal parent"))?;
+    se_proc::NativeStateFiles::open(parent).map_err(native_error)
+}
+
 fn validate(
+    files: &se_proc::NativeStateFiles,
     socket: &Path,
     record: &Path,
     session: &se_types::SessionId,
     publish_new: bool,
 ) -> Result<()> {
-    let value = read_record(record)?;
+    let value = read_record(files, record)?;
     if &value.session != session {
         return Err(failure("launch record names a different session"));
     }
@@ -158,14 +167,14 @@ fn validate(
         parent_identity: identity(&target_parent),
     };
     let path = sidecar(record);
-    if let Some(mut file) = se_proc::OwnedFile::open(&path).map_err(native_error)? {
+    if let Some(mut file) = files.owned_file(&path).map_err(native_error)? {
         let pinned: Endpoint = serde_json::from_slice(&file.read(8192).map_err(native_error)?)
             .map_err(|e| failure(&e.to_string()))?;
         if pinned != endpoint {
             return Err(failure("endpoint incarnation differs from its journal"));
         }
     } else if publish_new {
-        publish(&path, &endpoint)?;
+        publish(files, &path, &endpoint)?;
     } else {
         return Err(failure(
             "the original endpoint identity journal is absent; no new custody was inferred",
@@ -237,20 +246,51 @@ fn check(socket: &Path, value: &Record, endpoint: &Endpoint) -> Result<()> {
     }
     Ok(())
 }
-fn remove(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(failure(&e.to_string())),
+fn remove_alias(socket: &Path, value: &Record, expected: (u64, u64)) -> Result<()> {
+    let bound = se_proc::native_ipc::IpcIoBound {
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    se_proc::native_ipc::remove_socket_link_in(
+        socket,
+        Some(expected),
+        Some((value.device, value.inode)),
+        &bound,
+    )
+    .map_err(native_error)?;
+    Ok(())
+}
+
+fn remove_target(path: &Path, endpoint: &Endpoint) -> Result<()> {
+    let Some(_) = metadata(path)? else {
+        return Ok(());
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| failure("missing target parent"))?;
+    let directory = crate::SocketDirectory::open(parent).map_err(native_error)?;
+    let (device, inode) = endpoint.parent_identity;
+    if directory.identity() != crate::LocalSocketId::unix(device, inode) {
+        return Err(failure("target parent changed before removal"));
     }
+    let (device, inode) = endpoint.target_identity;
+    directory
+        .remove_socket(path, crate::LocalSocketId::unix(device, inode), || Ok(()))
+        .map_err(native_error)?;
     if metadata(path)?.is_some() {
         return Err(failure("removed endpoint leaf reappeared"));
     }
     Ok(())
 }
-pub(super) fn retire(socket: &Path, record: &Path, value: &Record) -> Result<()> {
+
+pub(super) fn retire(
+    files: &se_proc::NativeStateFiles,
+    socket: &Path,
+    record: &Path,
+    value: &Record,
+) -> Result<()> {
     let path = sidecar(record);
-    let Some(mut file) = se_proc::OwnedFile::open(&path).map_err(native_error)? else {
+    let Some(mut file) = files.owned_file(&path).map_err(native_error)? else {
         // Readiness may have failed before endpoint publication. The original
         // private directory and stock hash association still bound this leaf.
         if let Some(listen) = metadata(socket)? {
@@ -266,11 +306,11 @@ pub(super) fn retire(socket: &Path, record: &Path, value: &Record) -> Result<()>
                 if metadata(socket)?.as_ref().map(identity) != Some(identity(&listen)) {
                     return Err(failure("listen leaf changed before removal"));
                 }
-                remove(socket)?;
+                remove_alias(socket, value, identity(&listen))?;
                 return Ok(());
             }
-            prepare(socket, record, &value.session)?;
-            return retire(socket, record, value);
+            validate(files, socket, record, &value.session, true)?;
+            return retire(files, socket, record, value);
         }
         return Ok(());
     };
@@ -278,9 +318,9 @@ pub(super) fn retire(socket: &Path, record: &Path, value: &Record) -> Result<()>
     let endpoint: Endpoint = serde_json::from_slice(&bytes).map_err(|e| failure(&e.to_string()))?;
     check(socket, value, &endpoint)?;
     let target = endpoint.target.to_local()?;
-    remove(&target)?;
+    remove_target(&target, &endpoint)?;
     if target != socket {
-        remove(socket)?;
+        remove_alias(socket, value, endpoint.listen_identity)?;
     }
     file.remove(Sha256::digest(&bytes).into())
         .map_err(native_error)

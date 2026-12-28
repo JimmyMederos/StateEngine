@@ -489,7 +489,11 @@ impl LaunchCoordinator {
                         if pin.check_home().map_err(|e| error("Codex home", e))? {
                             return Ok(None);
                         }
-                        observe_control(&c_obs)
+                        let observed = observe_control(&c_obs)?;
+                        if pin.check_home().map_err(|e| error("Codex home", e))? {
+                            return Ok(None);
+                        }
+                        Ok(observed)
                     })
                     .await;
                 check_retirement(c, observed).await

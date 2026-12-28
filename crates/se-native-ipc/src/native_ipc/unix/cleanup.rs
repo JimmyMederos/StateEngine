@@ -132,8 +132,27 @@ pub fn remove_socket_link(
     expected_dev_ino: Option<(u64, u64)>,
     bound: &IpcIoBound,
 ) -> IpcNativeResult<bool> {
+    remove_socket_link_in(path, expected_dev_ino, None, bound)
+}
+
+/// Retirement also proves the held parent is the directory the caller
+/// observed before releasing the server record or endpoint journal.
+pub fn remove_socket_link_in(
+    path: &Path,
+    expected_dev_ino: Option<(u64, u64)>,
+    expected_parent: Option<(u64, u64)>,
+    bound: &IpcIoBound,
+) -> IpcNativeResult<bool> {
     check(bound)?;
     let (parent, directory, name) = held_leaf(path)?;
+    if let Some(expected) = expected_parent
+        && stamp(&directory)? != expected
+    {
+        return Err(refuse(
+            IpcNativeErrorCode::PeerChanged,
+            "IPC socket link parent changed",
+        ));
+    }
     let Some(observed) = entry_identity(&directory, &name, true)? else {
         return Ok(false);
     };
