@@ -252,7 +252,9 @@ fn prepared_image_capability_and_legacy_wire_compatibility() -> Check {
     let legacy_add = OwnerInput::Add {
         destination: "example.org".into(),
         alias: "box".into(),
-        distribution: se_types::NativePath::from_local(std::path::Path::new("/usr/local/bin/se"))?,
+        distribution: se_types::NativePath::from_local(std::path::PathBuf::from(
+            "/usr/local/bin/se",
+        ))?,
         remote_home: None,
         prepared_image: None,
     };
