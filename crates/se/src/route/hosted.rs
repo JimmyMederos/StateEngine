@@ -326,12 +326,14 @@ pub(super) fn execute_direct(
     let result = super::direct::execute(
         &mut store,
         &lease,
-        &caller.admission,
-        &caller.terminal,
-        &kernel,
-        op,
-        selections,
-        config_published,
+        super::direct::DirectCall {
+            admission: &caller.admission,
+            terminal: &caller.terminal,
+            kernel: &kernel,
+            op,
+            selections,
+            prior_write: config_published,
+        },
     );
     let closed = store
         .close()

@@ -55,27 +55,41 @@ impl Outcome {
         }
     }
 }
+/// Inputs for one synchronous direct route under a held runtime lease.
+pub struct DirectCall<'a> {
+    pub admission: &'a Admission,
+    pub terminal: &'a HumanTerminal,
+    pub kernel: &'a Kernel,
+    pub op: AnyOp,
+    pub selections: &'a se_core::ops::CliSelections,
+    pub prior_write: bool,
+}
 /// A custody result carries no store read lease. The caller must release its
 /// direct shared runtime lease before activating or forwarding to a host.
 pub fn execute<S: DirectStore>(
     store: &mut S,
     lease: &dyn RuntimeLease,
-    admission: &Admission,
-    terminal: &HumanTerminal,
-    kernel: &Kernel,
-    op: AnyOp,
-    selections: &se_core::ops::CliSelections,
-    prior_write: bool,
+    call: DirectCall<'_>,
 ) -> Result<Outcome> {
-    let operation = op.meta().name;
-    let step = plan(
-        store,
+    let DirectCall {
         admission,
         terminal,
         kernel,
         op,
         selections,
         prior_write,
+    } = call;
+    let operation = op.meta().name;
+    let step = plan(
+        store,
+        DirectCall {
+            admission,
+            terminal,
+            kernel,
+            op,
+            selections,
+            prior_write,
+        },
     )?;
     match step {
         OpStep::Complete(output) => Ok(Outcome::Complete(output)),
@@ -141,13 +155,16 @@ pub fn execute<S: DirectStore>(
 
 fn plan<S: ReadStore>(
     store: &S,
-    admission: &Admission,
-    terminal: &HumanTerminal,
-    kernel: &Kernel,
-    op: AnyOp,
-    selections: &se_core::ops::CliSelections,
-    prior_write: bool,
+    call: DirectCall<'_>,
 ) -> Result<OpStep<AnyOutput, Then, CustodyPlan>> {
+    let DirectCall {
+        admission,
+        terminal,
+        kernel,
+        op,
+        selections,
+        prior_write,
+    } = call;
     let mut snapshot = store.snapshot(read_scope(admission)).map_err(|e| {
         let error = store_error(&e);
         if prior_write {

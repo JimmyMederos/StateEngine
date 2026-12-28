@@ -432,15 +432,18 @@ fn definite_direct_append_cannot_become_an_unreadable_or_unknown_write() -> Chec
         occurred_at_us: 1_700_000_000_000_000,
         door: Door::Cli,
     })?;
+    let selections = Default::default();
     let outcome = direct::execute(
         &mut failing,
         &*lease,
-        &admission,
-        &terminal,
-        &kernel,
-        op,
-        &Default::default(),
-        false,
+        direct::DirectCall {
+            admission: &admission,
+            terminal: &terminal,
+            kernel: &kernel,
+            op,
+            selections: &selections,
+            prior_write: false,
+        },
     );
     if failing.events.is_empty() {
         return Err(format!("fixture never reached append: {:?}", outcome.err()).into());

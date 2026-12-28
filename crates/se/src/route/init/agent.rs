@@ -106,15 +106,18 @@ fn run_direct(
             reason: reason.into(),
         }
     };
+    let selections = CliSelections::default();
     match crate::route::direct::execute(
         setup.store,
         setup.lease,
-        admission,
-        &terminal,
-        &kernel,
-        op,
-        &CliSelections::default(),
-        true,
+        crate::route::direct::DirectCall {
+            admission,
+            terminal: &terminal,
+            kernel: &kernel,
+            op,
+            selections: &selections,
+            prior_write: true,
+        },
     )? {
         crate::route::direct::Outcome::Complete(output) => Ok(output),
         crate::route::direct::Outcome::Committed { output, .. } => {
