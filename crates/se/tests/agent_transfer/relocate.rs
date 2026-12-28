@@ -1,7 +1,12 @@
 //! `--move-to` leaves exactly one home where the agent can run.
 use crate::{home::*, owner_ipc::*};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
 
 /// Protects: a moved agent refuses everything that would run or change it and
 /// says where it went, while its history and settings stay readable.
@@ -168,6 +173,48 @@ fn refuses_everything(home: &Home) -> Check {
     Ok(())
 }
 
+/// Keep the real stdio bridge connected until revocation. On macOS only
+/// the host's own executable can prove its image for an external claim.
+struct Bridge(Child);
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        // Child::wait closes the piped stdin first, letting the bridge exit.
+        if let Err(error) = self.0.wait() {
+            eprintln!("could not reap the external bridge: {error}");
+        }
+    }
+}
+
+const VISITOR_BRIDGE: &[&str] = &["mcp", "--stdio", "--as", "visitor"];
+
+fn claim_visitor(home: &Home) -> Fallible<Bridge> {
+    let mut command = Command::new(image(home.root.path()));
+    isolate(&mut command, home.root.path());
+    let mut bridge = Bridge(
+        command
+            .current_dir(&home.repo)
+            .arg("--home")
+            .arg(&home.home)
+            .args(VISITOR_BRIDGE)
+            .stdin(Stdio::piped())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while home.agent("visitor")?["external_seat"]["state"] != "active" {
+        if let Some(status) = bridge.0.try_wait()? {
+            return Err(
+                format!("external bridge exited before claiming the seat: {status}").into(),
+            );
+        }
+        if Instant::now() >= deadline {
+            return Err("external bridge did not claim the seat".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(bridge)
+}
+
 /// Protects: a live external seat blocks the move; once moved, the seat can
 /// never be claimed again.
 #[test]
@@ -182,7 +229,6 @@ fn a_moved_external_seat_cannot_be_claimed() -> Check {
         "--external",
     ])?;
     home.up()?;
-    let project = home.project.parse()?;
     let file = home.file("visitor.json");
     let relocate = [
         "agent",
@@ -193,16 +239,30 @@ fn a_moved_external_seat_cannot_be_claimed() -> Check {
         "--move-to",
         "laptop",
     ];
-    let seat = open_external_seat_on_home(&home.home, &project, "visitor")?;
+    let seat = claim_visitor(&home)?;
     blocked(&home, &relocate, &file)?;
 
     home.json(&["external", "revoke", "visitor"])?;
     drop(seat);
     home.json(&relocate)?;
-    let Err(refused) = open_external_seat_on_home(&home.home, &project, "visitor") else {
-        return Err("a moved seat was claimed".into());
-    };
-    assert!(refused.to_string().contains("laptop"), "{refused}");
+    let (ok, out, err) = run_se_with_path(
+        home.root.path(),
+        &home.home,
+        &home.repo,
+        None,
+        VISITOR_BRIDGE,
+    )?;
+    assert!(!ok && err.contains("laptop"), "{out}{err}");
+
+    // Also check a non-se client where mapped-image pinning is supported.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let project = home.project.parse()?;
+        let Err(refused) = open_external_seat_on_home(&home.home, &project, "visitor") else {
+            return Err("a moved seat was claimed".into());
+        };
+        assert!(refused.to_string().contains("laptop"), "{refused}");
+    }
     Ok(())
 }
 

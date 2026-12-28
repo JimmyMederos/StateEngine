@@ -3,17 +3,20 @@
 #[path = "../../../test-support/provider_home.rs"]
 mod provider_home;
 
+#[cfg(not(target_os = "macos"))]
+use se_host::external::{
+    ExternalClaimApproved, ExternalClaimBootstrap, ExternalClaimOpenOutput, ExternalRequest,
+};
 use se_host::{
     EndpointRecord, IpcEnvelope, IpcRequest, RawOperation,
     client::{
         BlockingConnection, BlockingIpcClient, ClientOptions, endpoint::decode_endpoint,
         lease::ClientCredential, presence::OwnerPresence, wire::DEFAULT_REPLY_BYTES,
     },
-    external::{
-        ExternalClaimApproved, ExternalClaimBootstrap, ExternalClaimOpenOutput, ExternalRequest,
-    },
 };
-use se_types::{IdempotencyKey, NativePath, ProjectId, Secret};
+use se_types::{IdempotencyKey, Secret};
+#[cfg(not(target_os = "macos"))]
+use se_types::{NativePath, ProjectId};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -273,6 +276,7 @@ pub(crate) fn ipc_owner_op(
     )
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn ipc_owner_external(
     home: &Path,
     request: ExternalRequest,
@@ -282,6 +286,7 @@ pub(crate) fn ipc_owner_external(
 
 /// Claim a seat and approve it as the Owner. The seat lives as long as the
 /// returned connection.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn open_external_seat_on_home(
     home: &Path,
     project: &ProjectId,
