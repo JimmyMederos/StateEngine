@@ -677,17 +677,22 @@ mod idle_binding_tests {
 
     #[test]
     fn verify_idle_pair_rejects_rebind_required_missing_coords_and_drift() -> Result<()> {
-        let ready = sample_binding(NoticeStatus::Ready, Some("tgt-1"), Some("bind-1"));
+        let bind_a = "a".repeat(64);
+        let bind_b = "b".repeat(64);
+        let ready = sample_binding(NoticeStatus::Ready, Some("tgt-1"), Some(&bind_a));
         NoticeBinding::verify_idle_pair("conv-1", &ready, &ready)?;
 
-        let rebind = sample_binding(NoticeStatus::RebindRequired, Some("tgt-1"), Some("bind-1"));
+        let rebind = sample_binding(NoticeStatus::RebindRequired, Some("tgt-1"), Some(&bind_a));
         assert!(NoticeBinding::verify_idle_pair("conv-1", &rebind, &ready).is_err());
         assert!(NoticeBinding::verify_idle_pair("conv-1", &ready, &rebind).is_err());
 
-        let missing = sample_binding(NoticeStatus::Ready, None, Some("bind-1"));
+        let missing = sample_binding(NoticeStatus::Ready, None, Some(&bind_a));
         assert!(NoticeBinding::verify_idle_pair("conv-1", &missing, &missing).is_err());
 
-        let drifted = sample_binding(NoticeStatus::Ready, Some("tgt-1"), Some("bind-2"));
+        let malformed = sample_binding(NoticeStatus::Ready, Some("tgt-1"), Some("short"));
+        assert!(NoticeBinding::verify_idle_pair("conv-1", &malformed, &malformed).is_err());
+
+        let drifted = sample_binding(NoticeStatus::Ready, Some("tgt-1"), Some(&bind_b));
         assert!(NoticeBinding::verify_idle_pair("conv-1", &ready, &drifted).is_err());
         Ok(())
     }
