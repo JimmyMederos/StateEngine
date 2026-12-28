@@ -508,7 +508,8 @@ fn verify_same_key_replay_and_reuse(f: &ManagedFixture, prior_session: &str) -> 
     )
     .err()
     .ok_or("reusing stop key with different if_idle must refuse")?;
-    assert_eq!(reused.code(), Code::IdempotencyKeyReused);
+    assert_eq!(reused.code(), Code::UsageInvalidValue);
+    assert_eq!(reused.committed(), ErrorCommitted::No);
 
     let still_s3 = run_se_json(
         f.root.path(),
