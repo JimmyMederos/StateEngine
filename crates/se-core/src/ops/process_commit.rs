@@ -294,11 +294,20 @@ pub fn advance<R: Snapshot>(
             from: change.edge.0,
             to: change.edge.1,
             observation: change.previous.current.header.event,
+            recovery_reason: (change.edge.1 == ProcessState::StopUnproved)
+                .then_some(se_types::RecoveryPendingReason::OwnershipUnproved),
             outcome: change.phase.into(),
             containment,
         }],
         cx,
     )
+}
+
+/// The diagnostic stays readable by older hosts. A classified failure is
+/// stored separately and never inferred from the wording.
+pub struct Reconciliation {
+    pub detail: String,
+    pub recovery_reason: Option<se_types::RecoveryPendingReason>,
 }
 
 /// Publish reconciliation under successor ownership. Lost is an internal
@@ -308,7 +317,7 @@ pub fn reconcile<R: Snapshot>(
     previous: se_store::ProjectionRecord,
     identity: ProcessIdentityRecord,
     target: ProcessState,
-    reason: String,
+    reason: Reconciliation,
     cx: &Cx<'_, R>,
 ) -> Result<AtomicBatch> {
     let from = match previous.current.body {
@@ -352,6 +361,7 @@ pub fn reconcile<R: Snapshot>(
             from,
             to: ProcessState::Lost,
             observation,
+            recovery_reason: None,
             outcome: "successor host reconciling retained custody".into(),
             containment: identity.containment.clone(),
         });
@@ -376,7 +386,8 @@ pub fn reconcile<R: Snapshot>(
         from: current,
         to: target,
         observation,
-        outcome: reason,
+        recovery_reason: reason.recovery_reason,
+        outcome: reason.detail,
         containment: identity.containment,
     });
     batch(

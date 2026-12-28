@@ -265,7 +265,7 @@ impl LaunchCoordinator {
             fill_embedded_retired(row, external);
             return Ok(None);
         }
-        if current.processes.len() > 1 {
+        if !se_core::ops::stop_plan::single_lifecycle(&current) {
             return Err(StopOutcomeError::from(error(
                 "stop lifecycle inventory",
                 "more than one unreleased lifecycle belongs to this agent; retain the full inventory for owner reconciliation",

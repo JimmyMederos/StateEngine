@@ -89,7 +89,36 @@ fn refuse_expired(
     if replayed {
         return Ok(ephemeral);
     }
-    let lifetime = match &ephemeral {
+    if control.retired {
+        return Err(retired_agent_refusal("agent.launch"));
+    }
+    if launch_expired(
+        registration,
+        ephemeral.as_ref(),
+        created_by.as_ref(),
+        delegation_ttl,
+        kernel.facts()?.occurred_at_us,
+    ) {
+        return Err(
+            SeError::new(Detail::StateConflict(se_types::details::StateConflict {
+                subject: "agent.launch".into(),
+                reason: "the agent's launch lifetime has expired".into(),
+                next_step: "Start a new child for this work.".into(),
+            }))
+            .with_committed(se_types::ErrorCommitted::No),
+        );
+    }
+    Ok(ephemeral)
+}
+
+pub(super) fn launch_expired(
+    registration: &se_store::StoredEvent,
+    ephemeral: Option<&se_store::EphemeralSpec>,
+    created_by: Option<&Actor>,
+    delegation_ttl: Option<u32>,
+    now_us: i64,
+) -> bool {
+    let lifetime = match ephemeral {
         // Counts idle time only, so the host's sweep decides it, not this age.
         Some(spec) if spec.idle_ttl => None,
         Some(spec) => {
@@ -105,18 +134,9 @@ fn refuse_expired(
         } else {
             super::receipt::event_time(registration)
         };
-        if kernel.facts()?.occurred_at_us.saturating_sub(created) >= ttl_us {
-            return Err(
-                SeError::new(Detail::StateConflict(se_types::details::StateConflict {
-                    subject: "agent.launch".into(),
-                    reason: "the agent's launch lifetime has expired".into(),
-                    next_step: "Start a new child for this work.".into(),
-                }))
-                .with_committed(se_types::ErrorCommitted::No),
-            );
-        }
+        return now_us.saturating_sub(created) >= ttl_us;
     }
-    Ok(ephemeral)
+    false
 }
 
 fn recheck_delegated_launch(

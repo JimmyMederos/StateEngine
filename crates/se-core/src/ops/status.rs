@@ -32,6 +32,7 @@ pub fn pending_mail(output: &mut StatusOutput) {
         };
         let noun = if count == 1 { "message" } else { "messages" };
         output.pending.push(PendingFact {
+            recovery: None,
             what: "unread agent mail".into(),
             since: None,
             detail: format!(

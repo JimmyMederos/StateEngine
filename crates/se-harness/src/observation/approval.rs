@@ -19,6 +19,7 @@ pub(super) fn observe(plan: &AgentObservationPlan, deadline: Instant) -> Option<
     };
     match denied(plan, evidence, deadline) {
         Ok(Some(since)) => Some(PendingFact {
+            recovery: None,
             what: "Claude permissions".into(),
             since,
             detail: format!(
@@ -28,6 +29,7 @@ pub(super) fn observe(plan: &AgentObservationPlan, deadline: Instant) -> Option<
         }),
         Ok(None) => None,
         Err(error) => Some(PendingFact {
+            recovery: None,
             what: "Claude permission observation".into(),
             since: None,
             detail: format!(

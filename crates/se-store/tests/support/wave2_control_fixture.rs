@@ -41,6 +41,7 @@ pub(super) fn transition(
         from,
         to,
         observation,
+        recovery_reason: None,
         outcome: "independent store boundary observation".into(),
         containment: i.containment.clone(),
     })

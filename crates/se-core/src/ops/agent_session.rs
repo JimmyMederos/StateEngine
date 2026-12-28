@@ -122,6 +122,7 @@ pub(super) fn read<R: Snapshot>(
                     state: "unverifiable".into(),
                 },
                 ResumeCommand {
+                    recovery: None,
                     ready: false,
                     mode: "unavailable".into(),
                     reason: Some(error.to_string()),
@@ -134,6 +135,7 @@ pub(super) fn read<R: Snapshot>(
 }
 pub fn unobserved_session() -> SessionView {
     SessionView {
+        recovery: None,
         state: "unknown".into(),
         recorded_state: None,
         end_reason: None,
@@ -269,6 +271,7 @@ fn never_launched<R: Snapshot>(agent: &AgentId, cx: &mut Cx<'_, R>) -> Result<Vi
             state: "none".into(),
         },
         ResumeCommand {
+            recovery: None,
             ready: false,
             mode: "new".into(),
             reason: Some("No provider conversation has been recorded for this agent.".into()),
@@ -346,6 +349,7 @@ fn resume_advice(
         };
         let command = super::AgentCommand::launch(agent, None, project, true);
         ResumeCommand {
+            recovery: None,
             ready: false,
             mode: "new".into(),
             reason: Some(fresh.into()),
@@ -354,6 +358,7 @@ fn resume_advice(
         }
     } else {
         ResumeCommand {
+            recovery: None,
             ready: false,
             mode: "resume".into(),
             reason: Some(reason.into()),

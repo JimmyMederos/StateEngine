@@ -47,6 +47,16 @@ def owned_rows(root):
     return rows
 
 
+REASONS = {
+    "refused": "provider_refused",
+    "slow": "provider_silent",
+    "reviewer": "reviewer_not_person",
+    "gone": "provider_gone",
+    "ownership": "ownership_unproved",
+    "unexpected": "unknown",
+}
+
+
 class Judge:
     def __init__(self, args):
         self.args = args
@@ -69,6 +79,7 @@ class Judge:
         self.calls = 0
         self.stopped = []
         self.identities = []
+        self.displaced = None
         source = self.root / "provider.rs"
         helper_source = Path(__file__).with_name("codex_recovery_provider.py").resolve(strict=True)
         # Keep the helper for the whole native lifecycle, independently of the
@@ -94,7 +105,8 @@ class Judge:
 
     def call(self, *args, timeout=100):
         self.calls += 1
-        r = run_provider_command(subprocess.run, [str(self.args.se.resolve()), "--home", str(self.home), "--json", *args],
+        home = [] if args[:1] == ("schema",) else ["--home", str(self.home)]
+        r = run_provider_command(subprocess.run, [str(self.args.se.resolve()), *home, "--json", *args],
                            environment=self.env, fixture=self.root, cwd=self.root / "repo", stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=timeout)
         prefix = self.root / f"call-{self.calls:02}"
@@ -120,6 +132,32 @@ class Judge:
         self.result.setdefault("signals", []).append({"identity": current, "signal": int(sig)})
         os.kill(identity["pid"], sig)
 
+    def verify_recovery(self, launched):
+        project = ("--project", self.project)
+        status = self.ok(*project, "status")
+        listed = self.ok(*project, "agent", "list")["items"][0]
+        shown = self.ok(*project, "agent", "show", self.agent)["agent"]["value"]
+        expected = REASONS[self.args.scenario]
+        actions = ["stop", "forced_launch"]
+        for row in (status["agents"]["items"][0], listed, shown):
+            assert row["session"]["session_id"] == launched["session_id"], row
+            assert row["session"]["state"] == "recovery-pending", row
+            assert row["resume"]["mode"] == "reconcile" and row["resume"]["reason"], row
+            for view in (row["session"], row["resume"]):
+                assert view["recovery_reason"] == expected, view
+                assert view["allowed_next_actions"] == actions, view
+        pending, = [item for item in status["pending"]
+                    if item.get("session_id") == launched["session_id"]]
+        assert pending["recovery_reason"] == expected and pending["detail"], pending
+        assert pending["allowed_next_actions"] == actions, pending
+
+    def restore_record(self):
+        if self.displaced:
+            original, held = self.displaced
+            assert not original.exists()
+            held.rename(original)
+            self.displaced = None
+
     def run(self):
         # Record supported public flags before using them.
         for args in (("--help",), ("init", "--help"), ("launch", "--help"), ("up", "--help")):
@@ -139,6 +177,16 @@ class Judge:
         self.result["initial_launch"] = launched
         if launched["state"] != "running":
             raise AssertionError("initial provider did not reach running")
+        current = self.ok("--project", self.project, "agent", "show", self.agent)["agent"]["value"]
+        for view in (current["session"], current["resume"]):
+            assert "recovery_reason" not in view and "allowed_next_actions" not in view, view
+        if self.args.scenario == "crash":
+            for op in ("agent.list", "agent.show", "project.status"):
+                schema = self.ok("schema", op)["ops"][0]["output"]
+                encoded = json.dumps(schema)
+                for token in (*REASONS.values(), "recovery_reason", "allowed_next_actions",
+                              "stop", "forced_launch"):
+                    assert json.dumps(token) in encoded, (op, token)
         rows = owned_rows(self.root)
         runtimes = [r for r in rows if "--stateengine-private-runtime-bootstrap" in r["argv"]]
         providers = [r for r in rows if r["image"] == str(self.args.codex.resolve())]
@@ -166,6 +214,16 @@ class Judge:
             time.sleep(0.05)
         if live(runtime) or not all(live(row) for row in (provider, agent_process)):
             raise AssertionError("the agent and its provider did not survive the runtime exit")
+        if self.args.scenario in ("reviewer", "unexpected"):
+            (self.root / "codex" / f"{self.args.scenario}-reconnect").touch()
+        if self.args.scenario in ("gone", "ownership"):
+            # Withhold a single original record until the host has committed
+            # its observation. Cleanup puts back the same inode.
+            name = "codex-runtime.json" if self.args.scenario == "gone" else "codex-endpoint.json"
+            record, = self.home.rglob(name)
+            held = self.root / "held-record"
+            record.rename(held)
+            self.displaced = record, held
         if self.args.scenario == "refused":
             # The original provider stays live and answers, but refuses to reopen.
             (self.root / "codex" / "refuse-reconnect").write_text("")
@@ -212,18 +270,42 @@ class Judge:
                 if (self.root / "repo/provider-refused.json").exists():
                     session = (self.ok("--project", self.project, "status")
                                ["agents"]["items"][0]["session"])
-                    if session["state"] != "running":
+                    if session["state"] == "recovery-pending":
                         self.result["refused_conclusion"] = {
                             "state": session["state"],
                             "process_state": session["process_state"]["value"],
                             "liveness": session["liveness"]["value"],
                         }
                         break
+            elif self.args.scenario in REASONS:
+                session = self.ok("--project", self.project, "status")["agents"]["items"][0]["session"]
+                if session["state"] == "recovery-pending":
+                    break
             elif (self.root / "repo/provider-reconnect.json").exists():
                 break
             time.sleep(0.25)
         self.result["original_provider_alive_after_recovery"] = live(provider)
         self.result["after_recovery"] = owned_rows(self.root)
+        self.restore_record()
+        if self.args.scenario in REASONS:
+            self.verify_recovery(launched)
+        if self.args.scenario == "reviewer":
+            # A second host sees an already unproved stop. Its custody read
+            # must preserve the original reason without another provider echo.
+            original = self.ok("--project", self.project, "agent", "show", self.agent)["agent"]["value"]
+            original_detail = original["resume"]["reason"]
+            (self.root / "codex" / "reviewer-reconnect").unlink()
+            restarted, = [r for r in owned_rows(self.root)
+                          if "--stateengine-private-runtime-bootstrap" in r["argv"]]
+            self.signal(restarted, signal.SIGKILL)
+            end = time.monotonic() + 5
+            while live(restarted) and time.monotonic() < end:
+                time.sleep(0.05)
+            assert not live(restarted)
+            self.ok("up")
+            self.verify_recovery(launched)
+            restarted_row = self.ok("--project", self.project, "agent", "show", self.agent)["agent"]["value"]
+            assert restarted_row["resume"]["reason"] == original_detail
         if self.args.scenario == "slow":
             if not all(live(row) for row in (provider, agent_process)):
                 raise AssertionError("recovery ended a slow but still-live agent or provider")
@@ -245,6 +327,10 @@ class Judge:
             self.result["provider_refused"] = json.loads(
                 (self.root / "repo/provider-refused.json").read_text())
             self.force_takeover(launched, provider, helper, agent_process, shared)
+        elif self.args.scenario in REASONS:
+            stopped = self.ok("--project", self.project, "stop", self.agent)
+            assert stopped["complete"] and not live(agent_process), stopped
+            self.result["passed"] = True
         else:
             if not all(live(row) for row in (provider, helper, agent_process)):
                 raise AssertionError("recovery stopped the original provider without explicit consent")
@@ -298,6 +384,7 @@ class Judge:
         self.result["passed"] = True
 
     def cleanup(self):
+        self.restore_record()
         for process in self.stopped:
             if live(process):
                 self.signal(process, signal.SIGCONT)
@@ -334,7 +421,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--se", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--scenario", choices=("crash", "slow", "refused"), required=True)
+    parser.add_argument("--scenario", choices=("crash", *REASONS), required=True)
     args = parser.parse_args()
     judge = Judge(args)
     try:

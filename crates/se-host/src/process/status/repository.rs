@@ -32,6 +32,7 @@ impl LaunchCoordinator {
             Ok(false) => return Ok(()),
             Err(error) => {
                 status.value.pending.push(PendingFact {
+                    recovery: None,
                     what: "repository state".into(),
                     since: None,
                     detail: format!("Git state could not be read: {error}"),
@@ -43,6 +44,7 @@ impl LaunchCoordinator {
             match fresh_view(&root, deadline.at()) {
                 Ok(git) => project.git = git,
                 Err(error) => status.value.pending.push(PendingFact {
+                    recovery: None,
                     what: "repository state".into(),
                     since: None,
                     detail: format!("Git state could not be read: {error}"),
@@ -61,6 +63,7 @@ impl LaunchCoordinator {
                 Ok(value) => project.git = Some(watched_view(value)?),
                 Err(reason) => {
                     status.value.pending.push(PendingFact {
+                        recovery: None,
                         what: "repository watch".into(),
                         since: None,
                         detail: format!(
@@ -72,6 +75,7 @@ impl LaunchCoordinator {
                         match fresh_view(&root, deadline.at()) {
                             Ok(git) => project.git = git,
                             Err(error) => status.value.pending.push(PendingFact {
+                                recovery: None,
                                 what: "repository state".into(),
                                 since: None,
                                 detail: format!("Git state could not be read: {error}"),
