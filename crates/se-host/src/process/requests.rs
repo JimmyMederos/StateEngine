@@ -293,7 +293,7 @@ fn evictable_control_key(controls: &BTreeMap<String, Arc<Control>>) -> Option<St
         .find(|(_, c)| {
             matches!(
                 c.ready.borrow().as_ref(),
-                Some(Err(body)) if body.committed == se_types::ErrorCommitted::No
+                Some(Err(body)) if body.committed() == se_types::ErrorCommitted::No
             )
         })
         .or_else(|| {
