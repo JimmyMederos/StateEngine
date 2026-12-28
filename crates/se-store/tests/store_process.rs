@@ -888,3 +888,47 @@ fn ownership_release_is_bound_to_the_current_owner_epoch() -> Check {
     drop(wait_drained(owner.drain(DRAIN_DEADLINE))??);
     Ok(())
 }
+
+#[test]
+fn recovery_reason_requires_an_unresolved_transition() -> Check {
+    let f = Fixture::new()?;
+    let (host, lease) = host(&f)?;
+    let owner = host.start_writer(options(256)?, lease.clone())?;
+    let client = owner.client();
+    let i = identity(&f, true)?;
+    let first = wait(client.submit(f.batch(
+        f.owner_project(),
+        Some(request("recovery-state-register")?),
+        vec![registration(&i, ProcessState::Running)],
+    )?)?)??;
+    let lost = wait(client.submit(f.batch(
+        f.owner_project(),
+        Some(request("recovery-state-lost")?),
+        vec![transition(
+            &i,
+            1,
+            ProcessState::Running,
+            ProcessState::Lost,
+            first.primary_event.clone(),
+        )?],
+    )?)?)??;
+    for to in [ProcessState::Running, ProcessState::Exited] {
+        let mut event = transition(&i, 2, ProcessState::Lost, to, lost.primary_event.clone())?;
+        let EventBody::ProcessTransition {
+            recovery_reason, ..
+        } = &mut event
+        else {
+            return Err("expected a process transition".into());
+        };
+        *recovery_reason = Some(se_types::RecoveryPendingReason::ProviderGone);
+        let rejected = wait(client.submit(f.batch(
+            f.owner_project(),
+            Some(request(&format!("recovery-state-refuse-{}", to.as_str()))?),
+            vec![event],
+        )?)?)?;
+        assert!(matches!(rejected, Err(error) if error.code == StoreErrorCode::InvalidTransition));
+        assert_eq!(head(&f, i.record.clone())?.revision.value.get(), 2);
+    }
+    drop(wait_drained(owner.drain(DRAIN_DEADLINE))??);
+    Ok(())
+}

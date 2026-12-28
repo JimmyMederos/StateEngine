@@ -43,7 +43,7 @@ pub struct AgentObservationPlan {
     recorded_exit: RecordedExit,
     capture: Read<SourceEvidence>,
     control_failure: Option<ControlFailure>,
-    recovery_actions: Vec<RecoveryNextAction>,
+    recovery_actions: Option<std::result::Result<Vec<RecoveryNextAction>, String>>,
     status_attention: bool,
     setup_expired: bool,
     setup_retryable: bool,
@@ -86,7 +86,7 @@ impl AgentObservationPlan {
             recorded_exit,
             capture,
             control_failure: None,
-            recovery_actions: Vec::new(),
+            recovery_actions: None,
             status_attention: false,
             setup_expired: false,
             setup_retryable: false,
@@ -166,10 +166,13 @@ fn apply_control_failure(plan: &mut AgentObservationPlan) {
         return;
     };
     let reason = &failure.detail;
-    let recovery = RecoveryPending {
-        recovery_reason: failure.reason,
-        allowed_next_actions: std::mem::take(&mut plan.recovery_actions),
-    };
+    let inventory = plan.recovery_actions.take().unwrap_or_else(|| {
+        Err("Final capture failed after the control snapshot closed. Refresh status to check recovery actions.".into())
+    });
+    let stop_offered = inventory
+        .as_ref()
+        .is_ok_and(|actions| actions.contains(&RecoveryNextAction::Stop));
+    let recovery = RecoveryPending::new(failure.reason, inventory);
     plan.row.session.recovery = Some(recovery.clone());
     plan.row.resume.recovery = Some(recovery);
     plan.row.session.state = "recovery-pending".into();
@@ -185,15 +188,20 @@ fn apply_control_failure(plan: &mut AgentObservationPlan) {
             Some(&plan.project),
         )),
     };
-    let remedy = stop.map_or_else(
-        || se_core::ops::AgentCommand::HOME_UNAVAILABLE.into(),
-        |stop| {
-            format!(
-                "Run `{}` to reconcile exact native ownership before resuming.",
-                stop.command
-            )
-        },
-    );
+    let remedy = if !stop_offered {
+        "Check the current control inventory before attempting to stop or replace this session."
+            .into()
+    } else {
+        stop.map_or_else(
+            || se_core::ops::AgentCommand::HOME_UNAVAILABLE.into(),
+            |stop| {
+                format!(
+                    "Run `{}` to reconcile exact native ownership before resuming.",
+                    stop.command
+                )
+            },
+        )
+    };
     plan.row.resume.reason = Some(format!(
         "Agent {} ({}) session {}: {reason}. Preserve the original provider and session; restore its protected custody/session records. {remedy}",
         plan.row.name,

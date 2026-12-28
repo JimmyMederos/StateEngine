@@ -292,6 +292,8 @@ class Judge:
         if self.args.scenario == "reviewer":
             # A second host sees an already unproved stop. Its custody read
             # must preserve the original reason without another provider echo.
+            original = self.ok("--project", self.project, "agent", "show", self.agent)["agent"]["value"]
+            original_detail = original["resume"]["reason"]
             (self.root / "codex" / "reviewer-reconnect").unlink()
             restarted, = [r for r in owned_rows(self.root)
                           if "--stateengine-private-runtime-bootstrap" in r["argv"]]
@@ -302,6 +304,8 @@ class Judge:
             assert not live(restarted)
             self.ok("up")
             self.verify_recovery(launched)
+            restarted_row = self.ok("--project", self.project, "agent", "show", self.agent)["agent"]["value"]
+            assert restarted_row["resume"]["reason"] == original_detail
         if self.args.scenario == "slow":
             if not all(live(row) for row in (provider, agent_process)):
                 raise AssertionError("recovery ended a slow but still-live agent or provider")

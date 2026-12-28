@@ -142,7 +142,10 @@ impl LaunchCoordinator {
         plan: LaunchPlan,
         admission: &Admission,
         deadline: &Deadline,
-    ) -> Result<LaunchPlan> {
+    ) -> Result<(LaunchPlan, bool)> {
+        if plan.replayed {
+            return Ok((plan, false));
+        }
         // A confirmed selection skips startup-recovered exit settlement, and reconciliation
         // retires only stale or expired external bindings. A live external
         // seat is refused before the selection fence, so a confirmation
@@ -151,26 +154,38 @@ impl LaunchCoordinator {
         let plan = self
             .reconcile_external_before_launch(plan, admission, deadline)
             .await?;
-        selection::refuse_live_external_seat(&plan, &self.options.home)?;
+        let takeover = match takeover_gate(&plan.control) {
+            TakeoverGate::ExternalSeat => {
+                return Err(selection::live_external_seat_error(
+                    &plan,
+                    &self.options.home,
+                ));
+            }
+            TakeoverGate::NoWork => false,
+            TakeoverGate::RetrySetup => true,
+            TakeoverGate::Confirmation => {
+                if !plan.input.override_live {
+                    return Err(self.confirm_relaunch(&plan, admission, deadline).await);
+                }
+                true
+            }
+        };
         self.require_force_selection(&plan)?;
-        Ok(plan)
+        Ok((plan, takeover))
     }
 
     pub async fn launch(
         self: &Arc<Self>,
-        mut plan: LaunchPlan,
+        plan: LaunchPlan,
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<LaunchReply> {
         let _live = self.admit_operation(Operation::launch(&plan))?;
         self.harness_for(plan.profile.provider)?;
-        if !plan.replayed {
-            plan = self
-                .settle_before_launch(plan, &admission, deadline)
-                .await?;
-        }
-        let gate = takeover_gate(&plan.control);
-        if plan.replayed || gate == TakeoverGate::NoWork {
+        let (mut plan, takeover) = self
+            .settle_before_launch(plan, &admission, deadline)
+            .await?;
+        if !takeover {
             let images = self
                 .preflight_relaunch(&mut plan, &admission, deadline)
                 .await?;
@@ -188,9 +203,6 @@ impl LaunchCoordinator {
                     None,
                 )
                 .await;
-        }
-        if !plan.input.override_live && gate == TakeoverGate::Confirmation {
-            return Err(self.confirm_relaunch(&plan, &admission, deadline).await);
         }
         let original_conversation = plan.conversation.clone();
         let images = self

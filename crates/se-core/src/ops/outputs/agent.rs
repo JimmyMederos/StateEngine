@@ -15,12 +15,66 @@ pub enum RecoveryNextAction {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecoveryPending {
     pub recovery_reason: se_types::RecoveryPendingReason,
-    pub allowed_next_actions: Vec<RecoveryNextAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_next_actions: Option<Vec<RecoveryNextAction>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_actions_error: Option<String>,
+}
+
+// Serde's flattened Option treats any decoding error as absence. Read each
+// optional key explicitly so an unfamiliar wire value is a typed error.
+#[derive(Deserialize)]
+pub(super) struct RecoveryFields {
+    recovery_reason: Option<se_types::RecoveryPendingReason>,
+    allowed_next_actions: Option<Vec<RecoveryNextAction>>,
+    recovery_actions_error: Option<String>,
+}
+
+impl RecoveryFields {
+    pub(super) fn decode<E: serde::de::Error>(self) -> Result<Option<RecoveryPending>, E> {
+        match (
+            self.recovery_reason,
+            self.allowed_next_actions,
+            self.recovery_actions_error,
+        ) {
+            (None, None, None) => Ok(None),
+            (Some(reason), Some(actions), None) => {
+                Ok(Some(RecoveryPending::new(reason, Ok(actions))))
+            }
+            (Some(reason), None, Some(error)) => Ok(Some(RecoveryPending::new(reason, Err(error)))),
+            _ => Err(E::custom(
+                "expected a recovery reason and either actions or an inventory error",
+            )),
+        }
+    }
+}
+
+impl RecoveryPending {
+    pub fn new(
+        recovery_reason: se_types::RecoveryPendingReason,
+        actions: Result<Vec<RecoveryNextAction>, String>,
+    ) -> Self {
+        let (allowed_next_actions, recovery_actions_error) = match actions {
+            Ok(actions) => (Some(actions), None),
+            Err(error) => (None, Some(error)),
+        };
+        Self {
+            recovery_reason,
+            allowed_next_actions,
+            recovery_actions_error,
+        }
+    }
+
+    pub(super) fn optional<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        RecoveryFields::deserialize(deserializer)?.decode()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SessionView {
-    #[serde(flatten, default)]
+    #[serde(flatten, default, deserialize_with = "RecoveryPending::optional")]
     pub recovery: Option<RecoveryPending>,
     pub state: String,
     /// Immutable session projection state, separate from current native life.
@@ -57,7 +111,7 @@ pub struct ConversationView {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ResumeCommand {
-    #[serde(flatten, default)]
+    #[serde(flatten, default, deserialize_with = "RecoveryPending::optional")]
     pub recovery: Option<RecoveryPending>,
     pub ready: bool,
     pub mode: String,
@@ -383,6 +437,18 @@ mod recovery_tests {
     use super::*;
 
     #[test]
+    fn unknown_recovery_values_are_not_absence() -> Result<(), serde_json::Error> {
+        let mut value = serde_json::to_value(crate::ops::unobserved_session())?;
+        value["recovery_reason"] = serde_json::json!("new_reason");
+        value["allowed_next_actions"] = serde_json::json!(["stop"]);
+        assert!(serde_json::from_value::<SessionView>(value.clone()).is_err());
+        value["recovery_reason"] = serde_json::json!("unknown");
+        value["allowed_next_actions"] = serde_json::json!(["new_action"]);
+        assert!(serde_json::from_value::<SessionView>(value).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn older_and_current_session_rows_round_trip() -> Result<(), serde_json::Error> {
         let mut session = crate::ops::unobserved_session();
         let old = serde_json::to_value(&session)?;
@@ -394,7 +460,8 @@ mod recovery_tests {
         session.state = "recovery-pending".into();
         session.recovery = Some(RecoveryPending {
             recovery_reason: se_types::RecoveryPendingReason::Unknown,
-            allowed_next_actions: vec![],
+            allowed_next_actions: Some(vec![]),
+            recovery_actions_error: None,
         });
         let wire = serde_json::to_value(&session)?;
         assert_eq!(wire["recovery_reason"], "unknown");

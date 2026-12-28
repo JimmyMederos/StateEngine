@@ -24,13 +24,8 @@ fn sessions(plan: &LaunchPlan) -> Vec<se_types::SessionId> {
 /// A live external seat is refused before any confirmation or `--force`
 /// path: those stop native and embedded work only, so the remedy is the
 /// exact command that revokes the seat.
-pub(super) fn refuse_live_external_seat(plan: &LaunchPlan, home: &std::path::Path) -> Result<()> {
+pub(super) fn live_external_seat_error(plan: &LaunchPlan, home: &std::path::Path) -> SeError {
     use se_core::ops::AgentCommand;
-    if se_core::ops::agent_launch::takeover_gate(&plan.control)
-        != se_core::ops::agent_launch::TakeoverGate::ExternalSeat
-    {
-        return Ok(());
-    }
     // The Chief of Staff's home is never a --project choice.
     let chief = plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome;
     let project = (!chief).then_some(&plan.project.id);
@@ -44,13 +39,11 @@ pub(super) fn refuse_live_external_seat(plan: &LaunchPlan, home: &std::path::Pat
             AgentCommand::HOME_UNAVAILABLE
         ),
     };
-    Err(SeError::new(Detail::StateConflict(
-        details::StateConflict {
-            subject: plan.agent.name.clone(),
-            reason: "a live external seat holds this agent, and --force does not end it".into(),
-            next_step,
-        },
-    )))
+    SeError::new(Detail::StateConflict(details::StateConflict {
+        subject: plan.agent.name.clone(),
+        reason: "a live external seat holds this agent, and --force does not end it".into(),
+        next_step,
+    }))
 }
 
 fn confirmation(plan: &LaunchPlan, home: &std::path::Path, reason: String) -> Result<SeError> {

@@ -20,6 +20,24 @@ pub struct Reconciliation {
     pub exited: u32,
     pub unproved: Vec<String>,
 }
+fn retained_failure(
+    previous: &se_store::ProjectionRecord,
+) -> Option<process_commit::Reconciliation> {
+    if let EventBody::ProcessTransition {
+        to: ProcessState::StopUnproved | ProcessState::Lost,
+        outcome,
+        recovery_reason,
+        ..
+    } = &previous.current.body
+    {
+        return Some(process_commit::Reconciliation {
+            detail: outcome.clone(),
+            recovery_reason: *recovery_reason,
+        });
+    }
+    None
+}
+
 struct RecoveredProcess {
     previous: se_store::ProjectionRecord,
     process: se_proc::OwnedProcess,
@@ -178,28 +196,29 @@ impl LaunchCoordinator {
         )?;
         // A second restart does not retry an unproved stop. Keep its cause
         // even when the new host can observe the root again.
-        let recovery_reason = if failure.is_some() || recovered.state == ProcessState::StopRequested
-        {
-            Some(RecoveryPendingReason::OwnershipUnproved)
+        let result = if let Some(error) = &failure {
+            process_commit::Reconciliation {
+                detail: error.to_string(),
+                recovery_reason: Some(RecoveryPendingReason::OwnershipUnproved),
+            }
         } else if stopping {
-            let EventBody::ProcessTransition {
-                recovery_reason, ..
-            } = &recovered.previous.current.body
-            else {
-                return Err(error("recovery", "missing stop transition"));
-            };
-            *recovery_reason
+            retained_failure(&recovered.previous).unwrap_or_else(|| {
+                process_commit::Reconciliation {
+                    detail: "The previous stop has no exit witness.".into(),
+                    recovery_reason: Some(RecoveryPendingReason::OwnershipUnproved),
+                }
+            })
         } else {
-            None
+            process_commit::Reconciliation {
+                detail: "successor host verified and retained native custody".into(),
+                recovery_reason: None,
+            }
         };
         self.commit_reconcile(
             recovered.previous,
             identity,
             target,
-            process_commit::Reconciliation {
-                detail: "successor host verified and retained native custody".into(),
-                recovery_reason,
-            },
+            result,
             work.admission.clone(),
             deadline,
         )
@@ -331,13 +350,15 @@ impl LaunchCoordinator {
                 work
             }
             Err(error) => {
+                let failure =
+                    retained_failure(&previous).unwrap_or_else(|| process_commit::Reconciliation {
+                        detail: error.to_string(),
+                        recovery_reason: Some(RecoveryPendingReason::Unknown),
+                    });
                 self.mark_recovery_unproved(
                     previous,
                     retained.identity,
-                    process_commit::Reconciliation {
-                        detail: error.to_string(),
-                        recovery_reason: Some(RecoveryPendingReason::Unknown),
-                    },
+                    failure,
                     admission,
                     deadline,
                 )

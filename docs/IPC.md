@@ -505,9 +505,23 @@ against a replacement. `forced_launch` selects `agent.launch` with `force: true`
 (CLI `launch --force`). This explicitly authorizes replacing the selected work
 and stopping managed jobs. An ordinary launch can return
 `launch-confirmation-required`. A live external seat blocks forced takeover.
-An empty list means neither action is offered for this snapshot.
+For the Chief of Staff, use `chief.stop` or `chief.launch` with `force: true`
+(CLI `se chief stop` or `se chief launch --force`). These commands select the
+coordination home directly.
 
-The host rechecks authority, selection, native custody and provider readiness
+An empty list means neither recovery action is offered for this snapshot.
+This includes a live external seat, a caller without control permission and
+a session whose native ownership was released. After `stop --release`, another
+stop can only replay the incomplete release receipt. Ordinary launch can
+proceed without takeover when there is no live work. Retired agents and
+temporary agents past their launch lifetime cannot be forcibly relaunched.
+
+If the control inventory could not be read, `allowed_next_actions` is omitted
+and `recovery_actions_error` describes the problem. The session's reason and
+native liveness remain available. Refresh status before choosing an action.
+Older hosts may omit both fields.
+
+The host rechecks authority, delegation limits, selection, native custody and provider readiness
 when executing a request. An offered action can still fail, for example if
 the session changed or its original transcript remains unavailable. Refresh
 status after a failure. Recovery reasons are saved with process transition

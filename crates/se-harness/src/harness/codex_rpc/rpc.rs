@@ -200,15 +200,15 @@ pub(super) async fn read(
             Ok(Some((wire::Message::Request { id, method, params }, _))) => {
                 handle_server_request(&binding, generation, id, method, params).await
             }
-            Ok(None) => Err(se_core::scope::unreadable(
-                "Codex RPC",
-                "provider connection closed",
-            )),
+            Ok(None) => Err(
+                se_core::scope::unreadable("Codex RPC", "provider connection closed")
+                    .with_recovery_reason(RecoveryPendingReason::ProviderGone),
+            ),
             Err(error) => Err(error),
         };
         if let Err(error) = result {
             if ended {
-                binding.ended(error.with_recovery_reason(RecoveryPendingReason::ProviderGone));
+                binding.ended(error);
             } else {
                 binding.fail(error);
             }

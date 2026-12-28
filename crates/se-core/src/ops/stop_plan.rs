@@ -26,28 +26,47 @@ pub fn single_lifecycle(control: &ControlTarget) -> bool {
 pub fn recovery_actions(
     control: &ControlTarget,
     session: &SessionId,
+    now_us: i64,
 ) -> Vec<super::RecoveryNextAction> {
     use super::{
         RecoveryNextAction,
         agent_launch::{TakeoverGate, takeover_gate},
     };
-    let mut actions = Vec::new();
+    let gate = takeover_gate(control);
+    match gate {
+        // After an ownership release, ordinary launch needs no takeover.
+        TakeoverGate::NoWork | TakeoverGate::ExternalSeat => return Vec::new(),
+        TakeoverGate::Confirmation | TakeoverGate::RetrySetup => {}
+    }
     if !matches!(&control.profile, se_types::Read::Present { value }
         if matches!(value.current.body, EventBody::ProfileSaved { .. }))
     {
-        return actions;
+        return Vec::new();
     }
+    let mut actions = Vec::new();
     if single_lifecycle(control) && check_expected_session(session, control).is_ok() {
         actions.push(RecoveryNextAction::Stop);
     }
-    match takeover_gate(control) {
-        TakeoverGate::Confirmation | TakeoverGate::RetrySetup if !control.retired => {
-            actions.push(RecoveryNextAction::ForcedLaunch);
-        }
-        TakeoverGate::NoWork
-        | TakeoverGate::ExternalSeat
-        | TakeoverGate::Confirmation
-        | TakeoverGate::RetrySetup => {}
+    let registration = control
+        .principal
+        .original
+        .as_deref()
+        .unwrap_or(&control.principal.current);
+    if !control.retired
+        && let EventBody::PrincipalRegistered {
+            ephemeral,
+            created_by,
+            ..
+        } = &registration.body
+        && !process_plan::launch_expired(
+            registration,
+            ephemeral.as_ref(),
+            created_by.as_ref(),
+            None,
+            now_us,
+        )
+    {
+        actions.push(RecoveryNextAction::ForcedLaunch);
     }
     actions
 }
@@ -414,4 +433,235 @@ pub fn plan<R: Snapshot>(input: AgentStop, cx: &mut Cx<'_, R>) -> Result<StopPla
         projects,
         targets,
     })
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::ops::RecoveryNextAction::{ForcedLaunch, Stop};
+    use se_store::{
+        CommitDurability, Consent, ContainmentFact, Door, EphemeralSpec, EventHeader, Expected,
+        LeaseIdentity, LeaseMode, NativeCustody, PermissionProfile, PrincipalKind,
+        ProcessIdentityRecord, ProcessState, Profile, Provider, RecordedIdentity, Revision,
+        RootIdentityState, SessionHarness, SessionSurface, StorePosition, StoredEvent, StoredText,
+        WriterMode,
+    };
+    use se_types::{EventId, HumanId, Read, StoreId};
+    const EPOCH: u64 = 1_700_000_000_000;
+    const CREATED: i64 = 1_700_000_000_000_000;
+
+    fn record(n: u8, body: EventBody<StoredText>) -> Result<ProjectionRecord> {
+        let origin = StoreId::from_parts(EPOCH, [1; 10])?;
+        let revision = Revision {
+            value: std::num::NonZeroU64::MIN,
+        };
+        let position = StorePosition::new_internal(origin.clone(), 1, u64::from(n))
+            .map_err(|error| store_error(&error))?;
+        let writer = WriterMode::from_lease(&LeaseIdentity {
+            store: Some(origin.clone()),
+            generation: 1,
+            mode: LeaseMode::Host,
+        });
+        let current = StoredEvent {
+            header: EventHeader {
+                event: EventId::from_parts(EPOCH, [n; 10])?,
+                scope: Scope::Project(ProjectId::from_parts(EPOCH, [3; 10])?),
+                actor: Actor::Human(HumanId::from_parts(EPOCH, [4; 10])?),
+                session: None,
+                origin,
+                door: Door::Host,
+                occurred_at_us: CREATED,
+                cause: None,
+                supersedes: None,
+            },
+            revision,
+            position,
+            recorded_at_us: CREATED,
+            recorded_incarnation: 1,
+            writer,
+            durability: CommitDurability::Full,
+            body,
+            erased_fields: Vec::new(),
+        };
+        Ok(ProjectionRecord {
+            revision,
+            original: None,
+            current,
+        })
+    }
+
+    fn target(surface: SessionSurface) -> Result<(ControlTarget, SessionId)> {
+        let agent = AgentId::from_parts(EPOCH, [2; 10])?;
+        let session = SessionId::from_parts(EPOCH, [5; 10])?;
+        let principal = record(
+            1,
+            EventBody::PrincipalRegistered {
+                principal: Actor::Agent(agent.clone()),
+                kind: PrincipalKind::Agent,
+                owner: HumanId::from_parts(EPOCH, [4; 10])?,
+                created_by: None,
+                name: "helper".into(),
+                role: String::new(),
+                ephemeral: None,
+                expected: Expected::Absent,
+            },
+        )?;
+        let profile = record(
+            2,
+            EventBody::ProfileSaved {
+                agent: agent.clone(),
+                profile: Profile {
+                    provider_settings: Default::default(),
+                    provider: Provider::Codex,
+                    harness: None,
+                    model: None,
+                    permission: PermissionProfile::ReadOnly,
+                    named_profile: "read-only".into(),
+                    effort: None,
+                    external: surface == SessionSurface::External,
+                },
+                expected: Expected::Absent,
+            },
+        )?;
+        let active = record(
+            3,
+            EventBody::SessionPrepared {
+                session: session.clone(),
+                agent,
+                provider: Provider::Codex,
+                harness: SessionHarness::Recorded(None),
+                surface: Some(surface),
+                native_ref: String::new(),
+                consent: Consent::Suppressed,
+                generation: 1,
+                expected: Expected::Absent,
+            },
+        )?;
+        let control = ControlTarget {
+            principal,
+            profile: Read::Present { value: profile },
+            sessions: vec![active.clone()],
+            processes: Vec::new(),
+            latest_session: Read::Present {
+                value: active.clone(),
+            },
+            resume_session: Read::Present { value: active },
+            latest_process: Read::Absent {
+                checked: "no active process".into(),
+            },
+            retired: false,
+        };
+        Ok((control, session))
+    }
+
+    #[test]
+    fn release_and_external_seat_offer_neither_action() -> Result<()> {
+        let (mut control, session) = target(SessionSurface::Headless)?;
+        control.sessions.clear();
+        control.latest_session = Read::Present {
+            value: record(
+                4,
+                EventBody::SessionEnded {
+                    session: session.clone(),
+                    expected: Expected::Revision(Revision {
+                        value: std::num::NonZeroU64::MIN,
+                    }),
+                    reason: StoredText::Present("ownership released".into()),
+                    final_turn: None,
+                    final_cursor: None,
+                },
+            )?,
+        };
+        assert!(check_expected_session(&session, &control).is_ok());
+        assert!(recovery_actions(&control, &session, CREATED).is_empty());
+        let (external, session) = target(SessionSurface::External)?;
+        assert!(recovery_actions(&external, &session, CREATED).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_and_expiry_block_only_replacement() -> Result<()> {
+        let (mut control, session) = target(SessionSurface::Headless)?;
+        control.retired = true;
+        assert_eq!(recovery_actions(&control, &session, CREATED), [Stop]);
+        control.retired = false;
+        if let EventBody::PrincipalRegistered { ephemeral, .. } =
+            &mut control.principal.current.body
+        {
+            *ephemeral = Some(EphemeralSpec {
+                one_shot: false,
+                ttl_seconds: 60,
+                idle_ttl: false,
+                worktree: None,
+            });
+        }
+        let expiration = CREATED + 60_000_000;
+        assert_eq!(
+            recovery_actions(&control, &session, expiration - 1),
+            [Stop, ForcedLaunch]
+        );
+        assert_eq!(recovery_actions(&control, &session, expiration), [Stop]);
+        control.profile = Read::Absent {
+            checked: "missing profile".into(),
+        };
+        assert!(recovery_actions(&control, &session, CREATED).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_lifecycles_and_a_different_session_preclude_scoped_stop() -> Result<()> {
+        let (mut control, session) = target(SessionSurface::Headless)?;
+        let other = SessionId::from_parts(EPOCH, [6; 10])?;
+        assert_eq!(recovery_actions(&control, &other, CREATED), [ForcedLaunch]);
+        for n in [4, 5] {
+            let identity = ProcessIdentityRecord {
+                record: LifecycleId::from_parts(EPOCH, [n; 10])?,
+                principal: Actor::Agent(AgentId::from_parts(EPOCH, [2; 10])?),
+                session: Some(session.clone()),
+                root_identity: RootIdentityState::Unpublished,
+                instance: RecordedIdentity::Absent {
+                    reason: "unpublished".into(),
+                },
+                custody: NativeCustody {
+                    format_version: 1,
+                    record: vec![n],
+                },
+                containment: ContainmentFact::NotLaunched,
+            };
+            control.processes.push(record(
+                n,
+                EventBody::ProcessRegistered {
+                    identity: Box::new(identity),
+                    initial: ProcessState::Starting,
+                },
+            )?);
+        }
+        assert!(check_expected_session(&session, &control).is_ok());
+        assert_eq!(
+            recovery_actions(&control, &session, CREATED),
+            [ForcedLaunch]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chief_uses_the_same_session_gate_and_home_scoped_commands() -> Result<()> {
+        let (control, session) = target(SessionSurface::Headless)?;
+        let home = std::path::Path::new("test-home");
+        for action in recovery_actions(&control, &session, CREATED) {
+            let verb = match action {
+                Stop => "stop",
+                ForcedLaunch => "launch",
+            };
+            let cmd = crate::ops::AgentCommand::chief(verb, home, None)
+                .ok_or_else(|| SeError::invalid("home", "a printable test home"))?;
+            assert!(cmd.argv.windows(2).any(|pair| pair == ["chief", verb]));
+            assert!(!cmd.argv.iter().any(|arg| arg == "--project"));
+        }
+        assert_eq!(
+            recovery_actions(&control, &session, CREATED),
+            [Stop, ForcedLaunch]
+        );
+        Ok(())
+    }
 }

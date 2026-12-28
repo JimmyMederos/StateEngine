@@ -32,12 +32,11 @@ impl LaunchCoordinator {
             diagnostic!("{reason}");
             let reason = process_commit::Reconciliation {
                 detail: reason,
-                recovery_reason: Some(error.recovery_reason().unwrap_or_else(
-                    || match error.code() {
-                        se_types::Code::ProviderCliNotFound => RecoveryPendingReason::ProviderGone,
-                        _ => RecoveryPendingReason::Unknown,
-                    },
-                )),
+                recovery_reason: Some(
+                    error
+                        .recovery_reason()
+                        .unwrap_or(RecoveryPendingReason::Unknown),
+                ),
             };
             work.cleanup.failure = Some(error.body);
             let diagnostic = match deadline.stage(std::time::Duration::from_secs(2)) {
@@ -134,16 +133,7 @@ impl LaunchCoordinator {
                 },
                 super::super::launch_util::call(self.store.generation, deadline)?,
             )
-            .await
-            .map_err(|error| {
-                if error.recovery_reason().is_none()
-                    && error.code() == se_types::Code::DeadlineExceeded
-                {
-                    error.with_recovery_reason(RecoveryPendingReason::ProviderSilent)
-                } else {
-                    error
-                }
-            })?;
+            .await?;
         let confirmed: Result<()> = async {
             self.verify_provider_birth(
                 process,

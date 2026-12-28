@@ -169,19 +169,11 @@ fn prepare<S: Snapshot>(
     .unwrap_or_else(|error| unreadable("committed conversation capture", error));
     // Native observation can also discover final capture debt on an
     // activated session. Only carry the decision across the SQL boundary.
-    let recovery_actions = if control_failure.is_some()
-        || matches!(head.current.body, EventBody::SessionActivated { .. })
-    {
-        let control = scope::require_present(
-            read.control_target(row.id.clone())
-                .map_err(|error| store_error(&error))?,
-            "session recovery inventory",
-            "Refresh the original session and its control permissions.",
-        )?;
-        se_core::ops::stop_plan::recovery_actions(&control, &session)
-    } else {
-        Vec::new()
-    };
+    let capture_debt = matches!(head.current.body, EventBody::SessionActivated { .. })
+        && (matches!(capture, Read::Unreadable { .. })
+            || matches!(&row.session.process_state, Read::Present { value } if value == "exited" || value == "leader-exited"));
+    let recovery_actions = (control_failure.is_some() || capture_debt)
+        .then(|| recovery_inventory(read.control_target(row.id.clone()), &session));
     Ok(AgentObservationPlan {
         control_failure,
         recovery_actions,
@@ -197,6 +189,41 @@ fn prepare<S: Snapshot>(
         )
     })
 }
+fn recovery_inventory(
+    target: se_store::StoreResult<Read<se_store::ControlTarget>>,
+    session: &se_types::SessionId,
+) -> std::result::Result<Vec<RecoveryNextAction>, String> {
+    use se_store::StoreErrorCode;
+    let inventory = match target {
+        Err(error)
+            if matches!(
+                error.code,
+                StoreErrorCode::CreatorControlRefused | StoreErrorCode::ScopeMismatch
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(store_error(&error).to_string()),
+        Ok(read) => read,
+    };
+    let control = scope::require_present(
+        inventory,
+        "session recovery inventory",
+        "Refresh the original session and its control permissions.",
+    )
+    .map_err(|e| e.to_string())?;
+    if let Read::Unreadable { reason, .. } | Read::Unknown { what: reason } = &control.profile {
+        return Err(reason.clone());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?;
+    let now_us = i64::try_from(now.as_micros()).map_err(|error| error.to_string())?;
+    Ok(se_core::ops::stop_plan::recovery_actions(
+        &control, session, now_us,
+    ))
+}
+
 enum OutcomeCheck {
     Clean,
     AcpCrashLostLiveSource(Read<SourceEvidence>),
@@ -482,5 +509,35 @@ pub fn resume_source<S: Snapshot>(
     )? {
         Read::Present { value } => Ok(value.path),
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use se_store::{StoreErrorCode, contract_error::fail};
+
+    #[test]
+    fn unreadable_inventory_is_distinct_from_a_visibility_refusal() -> Result<()> {
+        let session = se_types::SessionId::from_parts(1_700_000_000_000, [1; 10])?;
+        for code in [
+            StoreErrorCode::CreatorControlRefused,
+            StoreErrorCode::ScopeMismatch,
+        ] {
+            assert_eq!(
+                recovery_inventory(Err(fail(code, "no control")), &session),
+                Ok(Vec::new())
+            );
+        }
+        let inventory = recovery_inventory(
+            Err(fail(StoreErrorCode::Unreadable, "control unavailable")),
+            &session,
+        );
+        let advice = RecoveryPending::new(RecoveryPendingReason::ProviderRefused, inventory);
+        let wire = serde_json::to_value(advice).map_err(|e| invalid(&e.to_string()))?;
+        assert!(wire.get("allowed_next_actions").is_none());
+        assert!(wire["recovery_actions_error"].is_string());
+        assert_eq!(wire["recovery_reason"], "provider_refused");
+        Ok(())
     }
 }

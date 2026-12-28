@@ -160,19 +160,13 @@ fn merge_status_pending(
         let _ = operation;
         // Direct and hosted reads can describe the same recovery with
         // different diagnostics. Keep the direct snapshot's action decision.
-        if let Some(incoming) = &pending.recovery
-            && let Some(local) = target.iter_mut().find(|known| {
-                known
-                    .recovery
-                    .as_ref()
-                    .is_some_and(|current| current.session_id == incoming.session_id)
-            })
-        {
-            if local
-                .recovery
-                .as_ref()
-                .is_some_and(|current| current.advice == incoming.advice)
-            {
+        if let Some(incoming) = &pending.recovery {
+            if let Some(local) = target.iter_mut().find(|known| {
+                known.recovery.as_ref().is_some_and(|current| {
+                    current.session_id == incoming.session_id
+                        && current.advice.recovery_reason == incoming.advice.recovery_reason
+                })
+            }) {
                 local.what.clone_from(&pending.what);
                 local.detail.clone_from(&pending.detail);
             }
@@ -347,4 +341,62 @@ pub(super) fn dispatch(
         output = super::session_observation::merge_runtime_observation(output, live)?;
     }
     super::status::finish(cx, reader, output, &caller.admission)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use se_core::ops::{
+        PendingFact, PendingRecovery, ProjectStatus, RecoveryNextAction, RecoveryPending,
+    };
+    use se_types::{RecoveryPendingReason, SessionId};
+
+    fn pending(id: u8, detail: &str) -> Result<PendingFact> {
+        Ok(PendingFact {
+            what: detail.into(),
+            detail: detail.into(),
+            since: None,
+            recovery: Some(PendingRecovery {
+                session_id: SessionId::from_parts(1_700_000_000_000, [id; 10])?,
+                advice: RecoveryPending::new(
+                    RecoveryPendingReason::ProviderRefused,
+                    Ok(vec![RecoveryNextAction::Stop]),
+                ),
+            }),
+        })
+    }
+
+    #[test]
+    fn stale_host_recovery_cannot_restore_a_cleared_session() -> Result<()> {
+        let mut direct = vec![pending(1, "current")?];
+        let operation = AnyOp::ProjectStatus(ProjectStatus::default());
+        merge_status_pending(&mut direct, &[pending(2, "stale")?], &operation);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].detail, "current");
+        Ok(())
+    }
+
+    #[test]
+    fn matched_host_diagnostic_keeps_the_direct_action_decision() -> Result<()> {
+        let mut direct = vec![pending(1, "snapshot")?];
+        let mut host = pending(1, "task diagnostic")?;
+        if let Some(recovery) = &mut host.recovery {
+            recovery.advice.allowed_next_actions = Some(vec![]);
+        }
+        merge_status_pending(
+            &mut direct,
+            &[host],
+            &AnyOp::ProjectStatus(ProjectStatus::default()),
+        );
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].detail, "task diagnostic");
+        assert!(
+            direct[0].recovery.as_ref().is_some_and(|item| item
+                .advice
+                .allowed_next_actions
+                .as_deref()
+                == Some(&[RecoveryNextAction::Stop]))
+        );
+        Ok(())
+    }
 }
