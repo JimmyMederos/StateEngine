@@ -19,8 +19,9 @@ use std::time::Instant;
 mod greeting;
 mod reply;
 
+use reply::ReplyCommitKind;
 pub(crate) use reply::encode_executed;
-use reply::{ReplyCommitKind, envelope};
+pub(super) use reply::{encode_output, envelope};
 
 pub enum AcceptedPeer {
     Operation(Box<HostedConnection>),
@@ -273,23 +274,34 @@ impl HostedRouter {
             })
             .await?;
         let reply_kind = match &route {
-            Ok(RouteChoice::Core(call)) => match &call.admitted.input {
-                HostedInput::Operation(op)
-                    if matches!(
-                        op.as_ref(),
-                        se_core::ops::AnyOp::ProjectStatus(_)
-                            | se_core::ops::AnyOp::AgentShow(_)
-                            | se_core::ops::AnyOp::AgentList(_)
-                    ) =>
-                {
-                    ReplyCommitKind::ReadWithReconcile
+            Ok(RouteChoice::Core(call)) => match call.as_ref() {
+                RoutedCall::Prepared(prepared) => {
+                    if prepared.is_pure_read() {
+                        ReplyCommitKind::PureRead
+                    } else {
+                        ReplyCommitKind::Mutating
+                    }
                 }
-                HostedInput::Operation(op)
-                    if op.meta().effect == se_core::registry::Effect::Read =>
-                {
-                    ReplyCommitKind::PureRead
-                }
-                HostedInput::Operation(_) | HostedInput::Capture(_) => ReplyCommitKind::Mutating,
+                RoutedCall::Deferred { admitted, .. } => match &admitted.input {
+                    HostedInput::Operation(op)
+                        if matches!(
+                            op.as_ref(),
+                            se_core::ops::AnyOp::ProjectStatus(_)
+                                | se_core::ops::AnyOp::AgentShow(_)
+                                | se_core::ops::AnyOp::AgentList(_)
+                        ) =>
+                    {
+                        ReplyCommitKind::ReadWithReconcile
+                    }
+                    HostedInput::Operation(op)
+                        if op.meta().effect == se_core::registry::Effect::Read =>
+                    {
+                        ReplyCommitKind::PureRead
+                    }
+                    HostedInput::Operation(_) | HostedInput::Capture(_) => {
+                        ReplyCommitKind::Mutating
+                    }
+                },
             },
             _ => ReplyCommitKind::Mutating,
         };

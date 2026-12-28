@@ -114,6 +114,12 @@ impl Planner {
     }
 }
 impl PreparedCall {
+    pub(super) fn is_pure_read(&self) -> bool {
+        match &self.0 {
+            Prepared::Plan(plan, _) => plan.read_only,
+            Prepared::ExpiredAtlasHook => true,
+        }
+    }
     pub(super) async fn execute(
         self,
         context: ExecutionContext,

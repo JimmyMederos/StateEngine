@@ -24,7 +24,7 @@ pub(super) struct Planned {
     terminal: HumanTerminal,
     operation: &'static str,
     natural_key: Option<String>,
-    read_only: bool,
+    pub(super) read_only: bool,
 }
 /// The plan fields the commit arm consumes after the step is dispatched.
 struct CommitFields {
