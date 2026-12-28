@@ -35,7 +35,12 @@ impl LaunchCoordinator {
         if se_harness::observation::busy(state.meta.provider, &self.native, state.process.clone()) {
             return Some(now + interval);
         }
-        if let Err(error) = self.send_nudge(state, attempts, deadline).await {
+        if let Err(error) = self.send_nudge(state, attempts, deadline).await
+            && !self
+                .capability_admission
+                .confirm_home_loss(&self.store.pool, deadline)
+                .await
+        {
             mail::diagnostic::report(state, &error);
         }
         Some(now + interval)

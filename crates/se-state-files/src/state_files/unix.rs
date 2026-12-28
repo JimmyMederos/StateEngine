@@ -19,7 +19,7 @@ use std::{
 };
 
 pub(super) struct Directory {
-    file: File,
+    pub(super) file: File,
     identity: (u64, u64),
     retained: Option<RetainedParent>,
 }

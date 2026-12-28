@@ -124,9 +124,23 @@ impl CodexHarness {
     /// Called only after native scope exit, including cold cleanup. No recursive
     /// removal, path reconstruction from provider output, or permission repair.
     pub fn retire_socket(&self, session: &se_types::SessionId) -> Result<()> {
-        let path = self.directory(session)?.join("codex-runtime.json");
-        let Some(mut owned) = se_proc::OwnedFile::open(&path).map_err(native_error)? else {
-            return self.verify_planned_rendezvous(session);
+        let state = se_proc::NativeStateFiles::open(&self.state_home).map_err(native_error)?;
+        self.retire_socket_in(&state, session)
+    }
+
+    /// Host retirement uses the original state lease even during shutdown.
+    pub fn retire_socket_in(
+        &self,
+        state: &se_proc::NativeStateFiles,
+        session: &se_types::SessionId,
+    ) -> Result<()> {
+        let directory = self.directory(session)?;
+        let Some(launch) = state.child_directory(&directory).map_err(native_error)? else {
+            return Ok(());
+        };
+        let path = directory.join("codex-runtime.json");
+        let Some(mut owned) = launch.owned_file(&path).map_err(native_error)? else {
+            return self.verify_planned_rendezvous(&launch, session);
         };
         let bytes = owned.read(8192).map_err(native_error)?;
         let value: Record = serde_json::from_slice(&bytes)
@@ -143,12 +157,13 @@ impl CodexHarness {
         drop(owned);
         let socket = value.socket.to_local()?;
         #[cfg(unix)]
-        retire_endpoint(&socket, &path, &value)?;
+        retire_endpoint(&launch, &socket, &path, &value)?;
         #[cfg(windows)]
-        crate::codex_endpoint::retire(&socket, &path, session)?;
+        crate::codex_endpoint::retire(&launch, &socket, &path, session)?;
         #[cfg(not(any(unix, windows)))]
         let _ = socket;
-        se_proc::OwnedFile::open(&path)
+        launch
+            .owned_file(&path)
             .map_err(native_error)?
             .ok_or_else(|| {
                 se_core::scope::unreadable(
@@ -159,12 +174,16 @@ impl CodexHarness {
             .remove(Sha256::digest(&bytes).into())
             .map_err(native_error)
     }
-    fn verify_planned_rendezvous(&self, session: &se_types::SessionId) -> Result<()> {
+    fn verify_planned_rendezvous(
+        &self,
+        state: &se_proc::NativeStateFiles,
+        session: &se_types::SessionId,
+    ) -> Result<()> {
         // A durable plan precedes creation. If creation was interrupted
         // before its incarnation record, absence and unproved custody are
         // different outcomes; never call a remaining directory removed.
         let plan = self.directory(session)?.join("codex-plan.json");
-        if let Some(mut file) = se_proc::OwnedFile::open(&plan).map_err(native_error)? {
+        if let Some(mut file) = state.owned_file(&plan).map_err(native_error)? {
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Planned {
@@ -201,44 +220,33 @@ impl CodexHarness {
     }
 }
 #[cfg(unix)]
-fn retire_endpoint(socket: &Path, path: &Path, value: &Record) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
+fn retire_endpoint(
+    launch: &se_proc::NativeStateFiles,
+    socket: &Path,
+    path: &Path,
+    value: &Record,
+) -> Result<()> {
     let parent = socket
         .parent()
         .ok_or_else(|| SeError::invalid("Codex socket", "a private parent"))?;
-    let directory = match std::fs::symlink_metadata(parent) {
-        Ok(metadata) => Some(metadata),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(se_core::scope::unreadable(
-                "Codex rendezvous cleanup",
-                &e.to_string(),
-            ));
-        }
-    };
-    if let Some(metadata) = &directory {
-        let _pin = se_proc::NativeStateFiles::open(parent).map_err(native_error)?;
-        if metadata.dev() != value.device
-            || metadata.ino() != value.inode
-            || socket.file_name().is_none_or(|name| name != "s")
-        {
-            return Err(se_core::scope::unreadable(
-                "Codex socket cleanup",
-                "recorded directory incarnation differs; preserve the replacement",
-            ));
-        }
-    }
-    endpoint::retire(socket, path, value)?;
-    if directory.is_some() {
-        match se_proc::remove_empty_directory(parent).map_err(native_error)? {
-            se_proc::DirectoryRemoval::Removed | se_proc::DirectoryRemoval::AlreadyAbsent => (),
-            _ => {
+    let directory = match crate::SocketDirectory::open(parent) {
+        Ok(pin) => {
+            if pin.identity() != crate::LocalSocketId::unix(value.device, value.inode)
+                || socket.file_name().is_none_or(|name| name != "s")
+            {
                 return Err(se_core::scope::unreadable(
-                    "Codex rendezvous cleanup",
-                    "the exact directory remains nonempty",
+                    "Codex socket cleanup",
+                    "recorded directory incarnation differs; preserve the replacement",
                 ));
             }
+            Some(pin)
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(native_error(e)),
+    };
+    endpoint::retire(launch, socket, path, value)?;
+    if let Some(pin) = directory {
+        pin.remove_empty().map_err(native_error)?;
     }
     Ok(())
 }

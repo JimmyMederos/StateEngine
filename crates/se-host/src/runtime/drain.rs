@@ -93,8 +93,32 @@ impl HostedRuntime {
             return Ok(report);
         }
         self.execution.pending_writes.clear()?;
-        self.checkpoint_and_clean_close(deadline, &mut report)
-            .await?;
+        if self.lease.home_lost() {
+            // The joined writer reported its original open connection's head.
+            // Neither a checkpoint nor a backup was attempted at the old name.
+            let permit = self.execution.blocking.admit_owned(deadline).await?;
+            let Lifecycle::Joined {
+                host: Some(host),
+                flush,
+            } = std::mem::replace(&mut self.lifecycle, Lifecycle::Poisoned(None))
+            else {
+                return Err(se_core::scope::unreadable(
+                    "displaced writer",
+                    "joined connection missing",
+                ));
+            };
+            self.lifecycle = Lifecycle::Poisoned(Some(flush));
+            self.execution
+                .blocking
+                .run_admitted_owned(permit, move || {
+                    host.close_displaced().map_err(|error| store_error(&error))
+                })
+                .await?;
+            self.lifecycle = Lifecycle::Drained(Box::new(report.clone()));
+        } else {
+            self.checkpoint_and_clean_close(deadline, &mut report)
+                .await?;
+        }
         Ok(report)
     }
     async fn begin_drain(&mut self, deadline: &Deadline) -> Result<()> {
@@ -118,8 +142,15 @@ impl HostedRuntime {
     }
     async fn join_writer(&mut self, deadline: &Deadline) -> Result<()> {
         let drain_budget = deadline.remaining()?;
-        self.lifecycle
-            .advance(|writer| Lifecycle::Joining(Box::pin(writer.drain(drain_budget))));
+        let lost = self.lease.home_lost();
+        self.lifecycle.advance(|writer| {
+            let join = if lost {
+                writer.drain_displaced(drain_budget)
+            } else {
+                writer.drain(drain_budget)
+            };
+            Lifecycle::Joining(Box::pin(join))
+        });
         if let Lifecycle::Joining(wait) = &mut self.lifecycle {
             self.lifecycle = match super::pool::within(deadline, wait.as_mut()).await? {
                 Ok(drained) => Lifecycle::Joined {

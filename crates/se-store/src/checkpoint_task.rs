@@ -10,7 +10,6 @@ use crate::transaction::checkpoint::{probe, wal_checkpoint as checkpoint};
 use crate::{error::*, *};
 use rusqlite::Connection;
 use std::{
-    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -212,8 +211,7 @@ impl CheckpointTask {
     /// writer's lease is carried so every tick re-checks the gate the writer
     /// itself is bound by.
     pub(crate) fn spawn(
-        path: PathBuf,
-        timeout: Duration,
+        reader: SqliteReader,
         context: BackupContext,
         lease: Arc<dyn RuntimeLease>,
         gate: crate::transaction::checkpoint::Gate,
@@ -223,17 +221,7 @@ impl CheckpointTask {
         let (task_status, task_closed) = (status.clone(), closed.clone());
         let handle = std::thread::Builder::new()
             .name("se-store-checkpoint".into())
-            .spawn(move || {
-                run(
-                    path,
-                    timeout,
-                    context,
-                    lease,
-                    task_closed,
-                    task_status,
-                    gate,
-                )
-            })
+            .spawn(move || run(reader, context, lease, task_closed, task_status, gate))
             .map_err(invalid)?;
         Ok(Self {
             handle: Some(handle),
@@ -308,8 +296,7 @@ impl Drop for CheckpointTask {
     }
 }
 fn run(
-    path: PathBuf,
-    timeout: Duration,
+    reader: SqliteReader,
     context: BackupContext,
     lease: Arc<dyn RuntimeLease>,
     closed: Arc<AtomicBool>,
@@ -324,7 +311,35 @@ fn run(
         // the flag set would bypass every wait. Keep the request locally
         // until the gate admits a copy, including during writer traffic.
         copy |= status.copy.swap(false, Ordering::AcqRel);
-        let connection = crate::connection::connect(&path, true, timeout).and_then(|db| {
+        match lease.checkpoint_allowed() {
+            Ok(true) => {}
+            Ok(false) => {
+                // Keep the debt on the old writer. Never open a replacement
+                // database to service it. Shutdown interrupts this backoff.
+                status.owe();
+                retry = Some(failures.failed());
+                continue;
+            }
+            Err(error) => {
+                status.set(Maint::Failed(fail(
+                    StoreErrorCode::Unreadable,
+                    error.to_string(),
+                )));
+                retry = status.retry_delay(&mut failures);
+                continue;
+            }
+        }
+        let connection = connection::connect_checked(&reader.path, true, reader.timeout, |db| {
+            // Verify the actual open handle and its name before reading the
+            // header, then the lease before any writable configuration.
+            connection::explicit_checkpoints(db)?;
+            reader.validate_connection(db, true)?;
+            db.busy_timeout(BACKOFF).map_err(sql)?;
+            let (store, state) = connection::lease_state(db)?;
+            connection::validate_lease_state(&store, state, &lease.identity()?, LeaseMode::Host)?;
+            reader.validate_connection(db, true)
+        })
+        .and_then(|db| {
             db.busy_timeout(BACKOFF).map_err(sql)?;
             Ok(db)
         });

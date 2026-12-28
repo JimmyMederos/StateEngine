@@ -50,6 +50,14 @@ impl LaunchCoordinator {
         fence: &crate::runtime::store::StopFence,
         deadline: &Deadline,
     ) -> Result<Option<se_types::EventId>> {
+        // After displacement the host is fenced and cannot commit to the
+        // old store. Interrupt readiness only, keeping native allocation owned.
+        if self.stopping.load(std::sync::atomic::Ordering::Acquire)
+            && self.capability_admission.home_lost()
+        {
+            job.wake.request_startup_stop();
+            return Ok(None);
+        }
         loop {
             if job.ready.borrow().is_some() {
                 return Ok(None);

@@ -164,7 +164,7 @@ pub(crate) fn with_phase<T>(
 
 impl AdmissionContext {
     pub(crate) fn admission_phase(&self) -> Result<se_store::ReadPhase> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let phase = self.open_phase()?;
         check_phase(phase, |pin| self.check_generation(pin)).map(|(pin, ())| pin)
     }
 

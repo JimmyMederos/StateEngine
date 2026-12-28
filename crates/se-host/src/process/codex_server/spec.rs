@@ -129,59 +129,7 @@ impl crate::process::LaunchCoordinator {
         owner: &Arc<se_proc::OwnedProcess>,
         deadline: &Deadline,
     ) -> se_types::Result<se_proc::StopWitness> {
-        use se_proc::{ProcessRuntime, StopDispatch, StopObservation};
-        use std::time::Duration;
-        let native = self.native.clone();
-        let process = owner.clone();
-        let generation = self.options.epoch.generation;
-        let at = deadline.at();
-        // Already exited: its exit is the witness. Otherwise one stop request.
-        let first: std::result::Result<se_proc::StopAttempt, se_proc::StopWitness> = self
-            .store
-            .pool
-            .run_owned(deadline, move || {
-                if let StopObservation::Complete(witness) = native
-                    .witness_exit(&process)
-                    .map_err(|e| super::error("Codex shared server exit", e))?
-                {
-                    return Ok(Err(*witness));
-                }
-                let prepared = native
-                    .prepare_stop(&process, generation, at)
-                    .map_err(|e| super::error("Codex shared server stop", e))?;
-                native
-                    .request_stop(prepared)
-                    .map(Ok)
-                    .map_err(|e| super::error("Codex shared server stop", e))
-            })
-            .await?;
-        let mut attempt = match first {
-            Err(witness) => return Ok(witness),
-            Ok(attempt) => attempt,
-        };
-        attempt
-            .dispatch
-            .map_err(|e| super::error("Codex shared server stop", e))?;
-        loop {
-            let native = self.native.clone();
-            let (ticket, observed) = self
-                .store
-                .pool
-                .run_owned(deadline, move || {
-                    let observed = native
-                        .witness_stop(&attempt.ticket)
-                        .map_err(|e| super::error("Codex shared server exit", e))?;
-                    Ok((attempt.ticket, observed))
-                })
-                .await?;
-            if let StopObservation::Complete(witness) = observed {
-                return Ok(*witness);
-            }
-            attempt = se_proc::StopAttempt {
-                ticket,
-                dispatch: Ok(StopDispatch::Requested),
-            };
-            tokio::time::sleep(deadline.remaining()?.min(Duration::from_millis(25))).await;
-        }
+        self.stop_retained_scope(owner, deadline, "Codex shared server")
+            .await
     }
 }

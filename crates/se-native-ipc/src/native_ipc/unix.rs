@@ -4,7 +4,9 @@ use super::linux as process;
 use super::macos as process;
 use super::*;
 mod cleanup;
-pub use cleanup::{NativeUnixSocketCleanup, probe_socket_dead, remove_socket_link};
+pub use cleanup::{
+    NativeUnixSocketCleanup, probe_socket_dead, remove_socket_link, remove_socket_link_in,
+};
 mod paths;
 pub use paths::UnixSocketPaths;
 #[cfg(target_os = "macos")]

@@ -53,41 +53,89 @@ impl LaunchCoordinator {
         work: &mut Work,
         deadline: &Deadline,
     ) -> Result<bool> {
-        let home = self.options.home.clone();
+        let lease = self.capability_admission.lease()?;
         let meta = work.meta.clone();
         let reader = self.store.reader.clone();
         let generation = self.store.generation;
-        let (pin, files, initial_task) = self.store.pool.run_owned(deadline, move || {
-            if let Some(restored) = files::restore(&home,&meta)? { return Ok((Some(restored.pin),restored.files,restored.initial_task)); }
-            // C1 can precede publication of the cleanup manifest. Only the
-            // exact protected pin may have been published in that interval.
-            let directory=files::directory(&home,&meta.session)?;
-            match std::fs::read_dir(&directory) {
-                Ok(entries) => for (count,entry) in entries.enumerate() {
-                    let entry=entry.map_err(|e|error("launch cleanup inventory",e))?;
-                    if count>=16 {
-                        return Err(error("launch cleanup inventory", "finite recovery bound exceeded; preserve the original inventory"));
+        let (pin, files, initial_task) = self
+            .store
+            .pool
+            .run_owned(deadline, move || {
+                let state = &lease.files.0;
+                if let Some(restored) = files::restore(state, &meta)? {
+                    return Ok((Some(restored.pin), restored.files, restored.initial_task));
+                }
+                // C1 can precede publication of the cleanup manifest. Only the
+                // exact protected pin may have been published in that interval.
+                let directory = files::directory(state.root(), &meta.session)?;
+                let Some(held) = state
+                    .child_directory(&directory)
+                    .map_err(|e| error("launch cleanup inventory", e))?
+                else {
+                    return Ok((None, Vec::new(), false));
+                };
+                let entries = held
+                    .list_names(&directory)
+                    .map_err(|e| error("launch cleanup inventory", e))?;
+                if entries.len() > 16 {
+                    return Err(error(
+                        "launch cleanup inventory",
+                        "finite recovery bound exceeded; preserve the original inventory",
+                    ));
+                }
+                for entry in entries {
+                    if entry.file_name().is_none_or(|name| name != "pin")
+                        && !files::retain_recovery_artifact(&held, &entry)?
+                    {
+                        return Err(error(
+                            "launch cleanup inventory",
+                            "unmanifested files remain; preserve them for owner reconciliation",
+                        ));
                     }
-                    if entry.file_name()!="pin" && !files::retain_recovery_artifact(&entry.path())? {
-                        return Err(error("launch cleanup inventory", "unmanifested files remain; preserve them for owner reconciliation"));
-                    }
-                },
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok((None,Vec::new(),false)),
-                Err(e) => return Err(error("launch cleanup inventory",e)),
-            }
-            let state=se_proc::NativeStateFiles::open(&home).map_err(|e|error("retained pin state",e))?;
-            if state.readback(&directory.join("pin")).map_err(|e|error("retained pin presence",e))?.is_none() { return Ok((None,Vec::new(),false)); }
-            let secret=se_proc::read_session_pin(&state,meta.session.as_str()).map_err(|e|error("retained launch pin",e))?;
-            use sha2::{Digest,Sha256};
-            let digest=Sha256::digest(secret.expose()).into();
-            crate::runtime::executor::with_phase(reader.read_phase().map_err(store_error)?, |phase| {
-                let owner=se_core::scope::require_present(phase.runtime_owner().map_err(|e|se_core::store_error::store_error(&e))?,"pin recovery generation","Keep current writer ownership.")?;
-                if owner.generation!=generation { return Err(error("pin recovery generation","owner changed")); }
-                let credential=se_core::scope::require_present(phase.credential(digest).map_err(|e|se_core::store_error::store_error(&e))?,"retained session pin","Keep its exact committed credential hash.")?;
-                if credential.session!=meta.session || credential.agent!=meta.agent.id || credential.project!=meta.project.id || credential.purpose!="session" { return Err(error("retained pin credential","identity differs")); }
-                Ok((Some(digest),Vec::new(),false))
+                }
+                if state
+                    .readback(&directory.join("pin"))
+                    .map_err(|e| error("retained pin presence", e))?
+                    .is_none()
+                {
+                    return Ok((None, Vec::new(), false));
+                }
+                let secret = se_proc::read_session_pin(state, meta.session.as_str())
+                    .map_err(|e| error("retained launch pin", e))?;
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(secret.expose()).into();
+                crate::runtime::executor::with_phase(
+                    reader.read_phase().map_err(store_error)?,
+                    |phase| {
+                        let owner = se_core::scope::require_present(
+                            phase
+                                .runtime_owner()
+                                .map_err(|e| se_core::store_error::store_error(&e))?,
+                            "pin recovery generation",
+                            "Keep current writer ownership.",
+                        )?;
+                        if owner.generation != generation {
+                            return Err(error("pin recovery generation", "owner changed"));
+                        }
+                        let credential = se_core::scope::require_present(
+                            phase
+                                .credential(digest)
+                                .map_err(|e| se_core::store_error::store_error(&e))?,
+                            "retained session pin",
+                            "Keep its exact committed credential hash.",
+                        )?;
+                        if credential.session != meta.session
+                            || credential.agent != meta.agent.id
+                            || credential.project != meta.project.id
+                            || credential.purpose != "session"
+                        {
+                            return Err(error("retained pin credential", "identity differs"));
+                        }
+                        Ok((Some(digest), Vec::new(), false))
+                    },
+                )
             })
-        }).await?;
+            .await?;
         work.cleanup.pin_hash = pin;
         work.cleanup.pin_file_hash = pin;
         work.cleanup.files = files;

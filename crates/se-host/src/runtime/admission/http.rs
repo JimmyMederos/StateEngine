@@ -72,7 +72,7 @@ impl AdmissionContext {
         credential: se_store::RecordId,
         after: Option<&se_types::Cursor>,
     ) -> Result<crate::http::mail::Page> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let phase = self.open_phase()?;
         let admission = Admission {
             scope: Scope::Project(project.clone()),
             actor: Actor::Agent(agent.clone()),

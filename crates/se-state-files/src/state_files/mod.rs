@@ -9,6 +9,7 @@ use std::{
 pub mod effects;
 mod metadata;
 mod permissions;
+mod root_identity;
 pub use metadata::NativeMetadataPin;
 mod profile;
 pub use profile::NativeProfileFiles;
