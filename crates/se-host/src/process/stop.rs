@@ -108,9 +108,7 @@ impl LaunchCoordinator {
         if let Some(witness) = self.graceful_stop(work, deadline).await? {
             return Ok(witness);
         }
-        self.forced_stop_native(work, deadline)
-            .await
-            .map_err(outcome::StopOutcomeError::from)
+        self.forced_stop_native(work, deadline).await
     }
     async fn forced_stop_native(
         &self,
