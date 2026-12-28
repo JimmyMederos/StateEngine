@@ -82,7 +82,7 @@ impl AdmissionContext {
         // Only the Owner outside every managed agent tree may open a claim. This
         // runs before any cwd, project or seat lookup and before a pending slot
         // is taken, so a managed agent learns nothing and holds no slot.
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let phase = self.open_phase()?;
         crate::runtime::executor::with_phase(phase, |phase| {
             self.check_generation(phase)
                 .and_then(|()| self.owner_peer(phase, peer, OwnerInventoryMode::Write))

@@ -65,10 +65,13 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<Option<Record>> {
         let path = path.to_owned();
+        let lease = self.capability_admission.lease()?;
         let directory = self.options.home.join("codex-servers");
         self.store
             .pool
-            .run_owned(deadline, move || read_record(&directory, &path))
+            .run_owned(deadline, move || {
+                read_record(&lease.files.0, &directory, &path)
+            })
             .await
     }
 
@@ -79,6 +82,7 @@ impl LaunchCoordinator {
         record: &Record,
         deadline: &Deadline,
     ) -> Result<()> {
+        let lease = self.capability_admission.lease()?;
         let bytes = serde_json::to_vec(record).map_err(|e| error("Codex server record", e))?;
         let path = path.to_owned();
         self.store
@@ -87,12 +91,15 @@ impl LaunchCoordinator {
                 let directory = path
                     .parent()
                     .ok_or_else(|| error("Codex server record", "a parent directory"))?;
-                let files = se_proc::NativeStateFiles::create(directory)
+                let files = &lease.files.0;
+                files
+                    .prepare_directory(directory)
                     .map_err(|e| error("Codex server record directory", e))?;
                 // An existing record is replaced against the exact bytes read
                 // back here; a first record is published without replacing.
-                if let Some(mut current) =
-                    se_proc::OwnedFile::open(&path).map_err(|e| error("Codex server record", e))?
+                if let Some(mut current) = files
+                    .owned_file(&path)
+                    .map_err(|e| error("Codex server record", e))?
                 {
                     let expected = current
                         .sha256()
@@ -128,12 +135,17 @@ pub(super) fn checkpoint_source(checkpoint: &Checkpoint) -> Result<CheckpointSou
     })
 }
 
-pub(super) fn remove_record(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(refusal(path, &format!("the record cannot be removed: {e}"))),
+pub(super) fn remove_record(files: &se_proc::NativeStateFiles, path: &Path) -> Result<()> {
+    if let Some(mut owned) = files
+        .owned_file(path)
+        .map_err(|e| refusal(path, &e.to_string()))?
+    {
+        let digest = owned.sha256().map_err(|e| refusal(path, &e.to_string()))?;
+        owned
+            .remove(digest)
+            .map_err(|e| refusal(path, &e.to_string()))?;
     }
+    Ok(())
 }
 
 pub(super) fn refusal(path: &Path, reason: &str) -> se_types::SeError {
@@ -156,10 +168,11 @@ impl LaunchCoordinator {
 
     /// Every record under the state home, whichever login each names.
     pub(super) async fn codex_records(&self, deadline: &Deadline) -> Result<Vec<PathBuf>> {
+        let lease = self.capability_admission.lease()?;
         let directory = self.options.home.join("codex-servers");
         self.store
             .pool
-            .run_owned(deadline, move || list_records(&directory))
+            .run_owned(deadline, move || list_records(&lease.files.0, &directory))
             .await
     }
 }
@@ -167,8 +180,15 @@ impl LaunchCoordinator {
 /// Read one record strictly: a protected regular file opened without following
 /// links, read within its size bound, decodable, valid custody, and named by
 /// its own login. Absent is `None`; anything unreadable refuses.
-fn read_record(directory: &Path, path: &Path) -> Result<Option<Record>> {
-    match open_directory(directory)? {
+fn read_record(
+    root: &se_proc::NativeStateFiles,
+    directory: &Path,
+    path: &Path,
+) -> Result<Option<Record>> {
+    match root
+        .child_directory(directory)
+        .map_err(|e| unreadable(path, &e.to_string()))?
+    {
         Some(files) => read_record_in(&files, directory, path),
         None => Ok(None),
     }
@@ -245,16 +265,25 @@ fn open_directory(directory: &Path) -> Result<Option<se_proc::NativeStateFiles>>
 /// directory its server was given, and the runtime's own unpublished
 /// staging, replacement and directory-creation siblings, which hold no
 /// published custody. Anything else is preserved and refuses.
-fn list_records(directory: &Path) -> Result<Vec<PathBuf>> {
-    Ok(listed(directory)?
-        .map(|(_, paths)| paths)
-        .unwrap_or_default())
+fn list_records(root: &se_proc::NativeStateFiles, directory: &Path) -> Result<Vec<PathBuf>> {
+    match root
+        .child_directory(directory)
+        .map_err(|e| unreadable(directory, &e.to_string()))?
+    {
+        Some(files) => paths_in(&files, directory),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn listed(directory: &Path) -> Result<Option<(se_proc::NativeStateFiles, Vec<PathBuf>)>> {
     let Some(files) = open_directory(directory)? else {
         return Ok(None);
     };
+    let paths = paths_in(&files, directory)?;
+    Ok(Some((files, paths)))
+}
+
+fn paths_in(files: &se_proc::NativeStateFiles, directory: &Path) -> Result<Vec<PathBuf>> {
     // Names come from the held, verified directory, never a second lookup of
     // its pathname, so an empty listing is that directory's own.
     let names = files
@@ -301,7 +330,7 @@ fn listed(directory: &Path) -> Result<Option<(se_proc::NativeStateFiles, Vec<Pat
             ));
         }
     }
-    Ok(Some((files, paths)))
+    Ok(paths)
 }
 
 /// A record that cannot be read is unreadable custody, wherever it is read.

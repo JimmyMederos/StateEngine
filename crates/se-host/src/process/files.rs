@@ -6,7 +6,25 @@ use se_proc::NativeStateFiles;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
-pub(super) use se_grapt_service::retain_recovery_artifact;
+pub(super) fn retain_recovery_artifact(
+    state: &NativeStateFiles,
+    path: &std::path::Path,
+) -> Result<bool> {
+    if !path
+        .file_name()
+        .is_some_and(NativeStateFiles::is_recovery_artifact)
+    {
+        return Ok(false);
+    }
+    state
+        .owned_file(path)
+        .map_err(|e| error("retained recovery file", e))?
+        .ok_or_else(|| error("retained recovery file", "listed file disappeared"))?
+        .read(1024 * 1024)
+        .map_err(|e| error("retained recovery file", e))?;
+    Ok(true)
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -97,13 +115,14 @@ pub(super) struct RestoredFiles {
     pub files: Vec<(PathBuf, [u8; 32])>,
 }
 pub(super) fn restore(
-    home: &std::path::Path,
+    state: &NativeStateFiles,
     meta: &super::owned::LifecycleMetadata,
 ) -> Result<Option<RestoredFiles>> {
-    let directory = directory(home, &meta.session)?;
+    let directory = directory(state.root(), &meta.session)?;
     let path = directory.join("custody.json");
-    let Some(mut owned) =
-        se_proc::OwnedFile::open(&path).map_err(|e| error("retained launch manifest", e))?
+    let Some(mut owned) = state
+        .owned_file(&path)
+        .map_err(|e| error("retained launch manifest", e))?
     else {
         return Ok(None);
     };

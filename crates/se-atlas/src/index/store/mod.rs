@@ -185,7 +185,14 @@ fn open_connection_flags(path: &Path, access: OpenFlags) -> Result<Connection> {
     );
     let flags =
         access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_EXRESCODE | symlink_guard;
-    Ok(Connection::open_with_flags(&target, flags)?)
+    let db = Connection::open_with_flags(&target, flags)?;
+    // Atlas can outlive its directory name. Only explicit checkpoints
+    // may touch the WAL, including when a reader is the last handle.
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
+    Ok(db)
 }
 
 /// Build an empty store in a fresh epoch file and point readers at it; the

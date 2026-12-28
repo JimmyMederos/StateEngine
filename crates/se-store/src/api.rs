@@ -25,6 +25,11 @@ impl From<ControlTarget> for ControlledAgentStatus {
 pub trait RuntimeLease: Send + Sync {
     fn identity(&self) -> StoreResult<LeaseIdentity>;
     fn files(&self) -> &dyn StateFiles;
+    /// A long-lived host can withdraw the name before background SQLite
+    /// maintenance opens it. Short-lived leases have no displacement watch.
+    fn checkpoint_allowed(&self) -> std::io::Result<bool> {
+        Ok(true)
+    }
 }
 /// Native adapter owned by se-proc and wired by the CLI/host, never by request JSON.
 /// Every path stays in the held per-user state directory. No shell or ambient umask.

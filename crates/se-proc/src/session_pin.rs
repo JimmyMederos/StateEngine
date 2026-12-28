@@ -168,7 +168,7 @@ impl<'a> SessionPinRemoval<'a> {
         let file = if state.readback(&path)?.is_none() {
             None
         } else {
-            Some(OwnedFile::open(&path)?.ok_or_else(|| {
+            Some(state.owned_file(&path)?.ok_or_else(|| {
                 failure(
                     StateFileErrorCode::SourceChanged,
                     "session pin disappeared before removal custody",

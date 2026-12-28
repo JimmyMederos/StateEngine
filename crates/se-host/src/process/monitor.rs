@@ -442,7 +442,13 @@ impl LaunchCoordinator {
             } else {
                 retry.at = None;
             }
-            mail::diagnostic::report(state, &error);
+            if !self
+                .capability_admission
+                .confirm_home_loss(&self.store.pool, deadline)
+                .await
+            {
+                mail::diagnostic::report(state, &error);
+            }
         } else {
             retry.at = None;
             retry.backoff.succeeded();

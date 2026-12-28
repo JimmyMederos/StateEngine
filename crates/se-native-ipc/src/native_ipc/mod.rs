@@ -39,7 +39,7 @@ mod windows_security;
 #[cfg(unix)]
 pub use unix::{
     NativeUnixEndpoint, NativeUnixSocketCleanup, NativeUnixStream, UnixSocketPaths,
-    probe_socket_dead, remove_socket_link,
+    probe_socket_dead, remove_socket_link, remove_socket_link_in,
 };
 #[cfg(windows)]
 pub use windows::{NativePipeReservation, NativePipeStream};

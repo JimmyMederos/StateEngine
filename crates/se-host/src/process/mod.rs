@@ -34,7 +34,7 @@ pub mod pty_attach;
 pub mod pty_bridge;
 mod pty_launch;
 #[cfg(unix)]
-mod reactor;
+pub(crate) mod reactor;
 mod readiness;
 mod recovery;
 mod release;
@@ -250,7 +250,7 @@ impl LaunchCoordinator {
                 coordinator.arm_ephemeral_ttl(ephemeral::SWEEP_RETRY_INTERVAL);
             }
         }
-        coordinator.watch_codex_server();
+        coordinator.watch_codex_server()?;
         Ok((coordinator, report))
     }
     /// Called once, after loopback listener publication selected its actual
