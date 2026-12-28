@@ -574,6 +574,7 @@ fn verify_pending_tool_approval(f: &ManagedFixture) -> Check {
         "agent.stop",
         json!({
             "target_agent_id": f.worker_id,
+            "expected_session_id": s4,
             "if_idle": true,
             "idempotency_key": "s-apr-busy",
         }),

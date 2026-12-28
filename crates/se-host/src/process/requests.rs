@@ -121,12 +121,7 @@ impl LaunchCoordinator {
             Ok((control.clone(), retry))
         } else {
             if controls.len() >= 128
-                && let Some(old) = controls
-                    .iter()
-                    .find(|(_, c)| {
-                        c.ready.borrow().is_some() && !c.retryable.load(Ordering::Acquire)
-                    })
-                    .map(|(k, _)| k.clone())
+                && let Some(old) = evictable_control_key(&controls)
             {
                 controls.remove(&old);
             }
@@ -288,6 +283,27 @@ impl Drop for Attempt {
     }
 }
 
+/// Select a finished entry to evict when the control registry reaches its cap.
+/// Prefer pre-mutation refusals (`ErrorCommitted::No`) before completed receipts
+/// so repeated conditional-stop polls cannot exhaust registry capacity or evict
+/// committed receipts; never evict in-flight or partially committed entries.
+fn evictable_control_key(controls: &BTreeMap<String, Arc<Control>>) -> Option<String> {
+    controls
+        .iter()
+        .find(|(_, c)| {
+            matches!(
+                c.ready.borrow().as_ref(),
+                Some(Err(body)) if body.committed == se_types::ErrorCommitted::No
+            )
+        })
+        .or_else(|| {
+            controls
+                .iter()
+                .find(|(_, c)| c.ready.borrow().is_some() && !c.retryable.load(Ordering::Acquire))
+        })
+        .map(|(k, _)| k.clone())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn shutdown_releases_the_caller_but_joins_the_retained_control()
@@ -332,6 +348,105 @@ fn shutdown_releases_the_caller_but_joins_the_retained_control()
         tokio::time::timeout(Duration::from_secs(1), release.wait()).await?;
         assert!(coordinator.shutdown(&deadline).await?.complete);
         assert!(finished.load(Ordering::Acquire));
+        drop(coordinator);
+        release_host(&f, host).await
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn sample_completed_stop(key: &str) -> Result<AnyOutput> {
+    use se_core::ops::StopResult;
+    use se_types::IdempotencyKey;
+    Ok(AnyOutput::from(StopResult {
+        idempotency_key: IdempotencyKey::new(key)?,
+        receipt: "seat-stop/v1".into(),
+        scope: "agent".into(),
+        result: "stopped".into(),
+        complete: true,
+        event_id: None,
+        target: None,
+        method: None,
+        witness: None,
+        population: None,
+        population_reason: None,
+        ownership_release: None,
+        remaining: None,
+        enumeration: None,
+        remaining_descendants: Vec::new(),
+        capture: None,
+        resume: None,
+        stops: None,
+    }))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn pre_mutation_refusals_do_not_exhaust_registry_or_evict_completed_receipts()
+-> crate::runtime::test_support::Check {
+    use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
+    use se_core::ops::stop_plan::stop_at_work_conflict;
+    use se_types::{Code, ErrorCommitted};
+    let f = super::live_work::tests::rooted_agent()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let host = prepared_host(&f, &rt).await?;
+        let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+        let deadline = bound()?;
+        let completed_out = sample_completed_stop("completed-stop")?;
+        let _ = coordinator
+            .supervise_control("completed-stop".into(), [1; 32], &deadline, move |_| {
+                let out = completed_out.clone();
+                async move { Ok(out) }
+            })
+            .await?;
+
+        let busy = Arc::new(AtomicBool::new(true));
+        for idx in 0..140u32 {
+            let busy_flag = busy.clone();
+            let key = format!("refused-{idx}");
+            let ok_out = sample_completed_stop(&key)?;
+            let err = coordinator
+                .supervise_control(key, [2; 32], &deadline, move |_| {
+                    let busy_flag = busy_flag.clone();
+                    let ok_out = ok_out.clone();
+                    async move {
+                        if busy_flag.load(Ordering::Acquire) {
+                            Err(stop_at_work_conflict(None, "active turn"))
+                        } else {
+                            Ok(ok_out)
+                        }
+                    }
+                })
+                .await
+                .err()
+                .ok_or("busy conditional stop must refuse")?;
+            assert_eq!(err.code(), Code::StateConflict);
+            assert_eq!(err.committed(), ErrorCommitted::No);
+        }
+
+        // Completed receipt was not displaced by the 140 pre-mutation refusals.
+        let replayed = coordinator
+            .supervise_control("completed-stop".into(), [1; 32], &deadline, |_| async {
+                Err(error("unexpected rerun", "completed receipt was evicted"))
+            })
+            .await?;
+        assert!(matches!(replayed, AnyOutput::AgentStop(_)));
+
+        // Retrying a retained pre-mutation refusal with identical options succeeds once idle.
+        busy.store(false, Ordering::Release);
+        let settled = coordinator
+            .supervise_control("refused-139".into(), [2; 32], &deadline, |_| async {
+                Err(error(
+                    "unused closure",
+                    "retry should reuse original attempt",
+                ))
+            })
+            .await?;
+        assert!(matches!(settled, AnyOutput::AgentStop(_)));
+
+        assert!(coordinator.shutdown(&deadline).await?.complete);
         drop(coordinator);
         release_host(&f, host).await
     })
