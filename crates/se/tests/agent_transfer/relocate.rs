@@ -31,6 +31,7 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
         "{live}"
     );
     assert!(home.agent("mover")?["moved"].is_null());
+    assert_eq!(lasting(&home)?, json!(1));
 
     home.json(&["stop", "mover"])?;
     let said = home.said("mover")?;
@@ -42,6 +43,8 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
     );
     assert_eq!(moved["export"]["turns"], said.len());
     let written = fs::read(&file)?;
+    // It no longer counts among the agents that live in this project.
+    assert_eq!(lasting(&home)?, json!(0));
 
     // The same request again reports the same move and writes nothing.
     let again = home.json(&relocate)?;
@@ -79,6 +82,12 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
         1
     );
     Ok(())
+}
+
+/// How many lasting agents the project reports in `se status --all`.
+fn lasting(home: &Home) -> Fallible<Value> {
+    let status = home.json(&["status", "--all"])?;
+    Ok(status["projects"]["items"][0]["agents_total"].clone())
 }
 
 /// Refused because the agent is live: nothing written, no file left.

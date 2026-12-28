@@ -295,10 +295,10 @@ fn projects_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()
         for project in projects.items() {
             writeln!(
                 out,
-                "  {}: {} — {} agents running, {} unread for owner",
+                "  {}: {} — {}, {} unread for owner",
                 terminal::line(&project.name),
                 terminal::line(project.root.as_deref().unwrap_or("root unreadable")),
-                count(project.agents_running),
+                agent_counts(project.agents_running, project.agents_total),
                 count(project.owner_unread)
             )?;
             for error in &project.errors {
@@ -623,6 +623,19 @@ fn count(value: Option<u64>) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+fn agent_counts(running: Option<u64>, total: Option<u64>) -> String {
+    let running = match running {
+        Some(1) => "1 agent running".into(),
+        Some(count) => format!("{count} agents running"),
+        None => "unknown agents running".into(),
+    };
+    let total = match total {
+        Some(count) => format!("{count} lasting"),
+        None => "unknown lasting".into(),
+    };
+    format!("{running}, {total}")
+}
+
 pub(super) fn assignments(
     value: &se_core::ops::AssignmentPage,
     out: &mut impl Write,
@@ -768,5 +781,30 @@ mod tests {
         assert!(rendered.contains("Launch your first agent: se launch main --detach"));
         assert!(!rendered.contains("--home"));
         Ok(())
+    }
+
+    #[test]
+    fn agent_counts_formats_known_and_unknown_pairs() {
+        assert_eq!(
+            agent_counts(Some(0), Some(0)),
+            "0 agents running, 0 lasting"
+        );
+        assert_eq!(agent_counts(Some(1), Some(1)), "1 agent running, 1 lasting");
+        assert_eq!(
+            agent_counts(Some(3), Some(1)),
+            "3 agents running, 1 lasting"
+        );
+        assert_eq!(
+            agent_counts(None, Some(3)),
+            "unknown agents running, 3 lasting"
+        );
+        assert_eq!(
+            agent_counts(Some(1), None),
+            "1 agent running, unknown lasting"
+        );
+        assert_eq!(
+            agent_counts(None, None),
+            "unknown agents running, unknown lasting"
+        );
     }
 }
