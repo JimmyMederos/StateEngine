@@ -115,12 +115,35 @@ impl Drop for TempHome {
         if self.cleaned {
             return;
         }
-        if self.host_started
-            && let Ok(mut cmd) = self.cmd(&self.outside, &["down"], None)
-        {
-            let _ = cmd.output();
+        let mut errors = Vec::new();
+        if self.host_started {
+            match self.cmd(&self.outside, &["down"], None) {
+                Ok(mut cmd) => match cmd.output() {
+                    Ok(output) if output.status.success() => (),
+                    Ok(output) => errors.push(format!(
+                        "fallback `se down` failed ({:?}): {}",
+                        output.status.code(),
+                        String::from_utf8_lossy(&output.stderr)
+                    )),
+                    Err(error) => errors.push(format!("fallback `se down` failed: {error}")),
+                },
+                Err(error) => errors.push(format!("fallback `se down` setup failed: {error}")),
+            }
         }
-        let _ = fs::remove_dir_all(&self.root);
+        if let Err(error) = fs::remove_dir_all(&self.root) {
+            errors.push(format!(
+                "fallback remove_dir_all({}) failed: {error}",
+                self.root.display()
+            ));
+        }
+        if !errors.is_empty() {
+            let joined = errors.join("; ");
+            eprintln!("TempHome fallback cleanup failed: {joined}");
+            assert!(
+                std::thread::panicking(),
+                "TempHome fallback cleanup failed: {joined}"
+            );
+        }
     }
 }
 
@@ -181,16 +204,67 @@ fn install_poison_git(root: &Path) -> Result<(PathBuf, PathBuf), Fault> {
     }
     #[cfg(windows)]
     {
-        let git = bin.join("git.cmd");
+        let source = root.join("poison_git.rs");
         fs::write(
-            &git,
+            &source,
             format!(
-                "@echo off\r\necho invoked>>\"{}\"\r\nexit /b 99\r\n",
-                marker.display()
+                "use std::{{fs::OpenOptions, io::Write, process}};\n\
+                 fn main() {{\n\
+                     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open({:?}) {{\n\
+                         let _ = writeln!(f, \"invoked\");\n\
+                     }}\n\
+                     process::exit(99);\n\
+                 }}\n",
+                marker
             ),
         )?;
+        let binary = bin.join("git.exe");
+        let rustc = env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+        let output = Command::new(rustc)
+            .args(["--edition=2024", "-C", "debuginfo=0"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "failed to compile Windows poison git.exe: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
     }
     Ok((bin, marker))
+}
+
+fn clear_marker(marker: &Path) -> Check {
+    match fs::remove_file(marker) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Positive control: prove the poisoned `git` shim intercepts real `se status`
+/// inside a `.git` repository before asserting `status --all` never triggers it.
+fn verify_poison_git_control(
+    fx: &TempHome,
+    repo: &Path,
+    poison_bin: &Path,
+    marker: &Path,
+) -> Check {
+    clear_marker(marker)?;
+    let _output = fx
+        .cmd(repo, &["status", "--json"], Some(poison_bin))?
+        .output()?;
+    assert!(
+        marker.exists(),
+        "positive control failed: single-project `se status` in {} did not trip poisoned git shim",
+        repo.display()
+    );
+    clear_marker(marker)?;
+    assert!(!marker.exists(), "marker remained after reset");
+    Ok(())
 }
 
 struct TestLease {
@@ -516,6 +590,8 @@ fn stopped_and_read_only_status_all_counts_lasting_agents_in_git_repos_without_i
     seed_mixed_stopped_agents(&fx.home, &project_id, &owner)?;
 
     let (poison_bin, git_marker) = install_poison_git(&fx.root)?;
+    verify_poison_git_control(&fx, &alpha, &poison_bin, &git_marker)?;
+
     // Query both from outside any repo and from inside a real `.git` repo.
     assert_status_all_counts(&fx, &fx.outside, &poison_bin, 0, 2)?;
     assert_status_all_counts(&fx, &alpha, &poison_bin, 0, 2)?;
@@ -617,12 +693,15 @@ for raw in sys.stdin:
             )?;
         }
 
-        fx.json(&alpha, &["up"], None)?;
+        // Install the poisoned `git` shim before starting the live host so any
+        // host-side repository probe during `status --all` is intercepted too.
+        let (poison_bin, git_marker) = install_poison_git(&fx.root)?;
+        fx.json(&alpha, &["up"], Some(&poison_bin))?;
         fx.host_started = true;
         fx.json(
             &alpha,
             &["launch", "runner", "--detach", "--task", "hold"],
-            None,
+            Some(&poison_bin),
         )?;
         // Add two temporary helpers: keep one running and retire the other.
         for role in ["active-helper", "retired-helper"] {
@@ -639,20 +718,23 @@ for raw in sys.stdin:
                     "--task",
                     "hold",
                 ],
-                None,
+                Some(&poison_bin),
             )?;
             if role == "retired-helper" {
                 let name = delegated["name"].as_str().ok_or("helper name missing")?;
-                fx.json(&alpha, &["delegate", "cancel", name], None)?;
+                fx.json(&alpha, &["delegate", "cancel", name], Some(&poison_bin))?;
             }
         }
 
-        let (poison_bin, git_marker) = install_poison_git(&fx.root)?;
+        // Positive control proves the shim catches single-project `se status`,
+        // then clears the marker before testing `se status --all`.
+        verify_poison_git_control(&fx, &alpha, &poison_bin, &git_marker)?;
+
         // Live home: `alpha` has 3 lasting agents (2 running: `runner` + active helper).
         assert_status_all_counts(&fx, &fx.outside, &poison_bin, 2, 3)?;
         assert_status_all_counts(&fx, &alpha, &poison_bin, 2, 3)?;
         // Stopped home: lasting totals persist and running drops to 0.
-        fx.json(&fx.outside, &["down"], None)?;
+        fx.json(&fx.outside, &["down"], Some(&poison_bin))?;
         fx.host_started = false;
         assert_status_all_counts(&fx, &fx.outside, &poison_bin, 0, 3)?;
         assert!(
