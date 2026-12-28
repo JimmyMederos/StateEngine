@@ -528,7 +528,7 @@ fn serve_one_live_config_call(
     stream.write_all(auth::encode_challenge(&challenge)?.as_bytes())?;
     stream.flush()?;
 
-    let mut read_frame = |s: &mut std::os::unix::net::UnixStream| -> std::io::Result<Vec<u8>> {
+    let read_frame = |s: &mut std::os::unix::net::UnixStream| -> std::io::Result<Vec<u8>> {
         let mut len_buf = [0u8; 4];
         s.read_exact(&mut len_buf)?;
         let len = u32::from_be_bytes(len_buf) as usize;
