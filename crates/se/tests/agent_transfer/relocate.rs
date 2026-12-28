@@ -31,7 +31,8 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
         "{live}"
     );
     assert!(home.agent("mover")?["moved"].is_null());
-    assert_eq!(lasting(&home)?, json!(1));
+    // Both the initial agent from `se init` and the live mover count.
+    assert_eq!(lasting(&home)?, json!(2));
 
     home.json(&["stop", "mover"])?;
     let said = home.said("mover")?;
@@ -43,8 +44,8 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
     );
     assert_eq!(moved["export"]["turns"], said.len());
     let written = fs::read(&file)?;
-    // It no longer counts among the agents that live in this project.
-    assert_eq!(lasting(&home)?, json!(0));
+    // Only the initial agent still counts here.
+    assert_eq!(lasting(&home)?, json!(1));
 
     // The same request again reports the same move and writes nothing.
     let again = home.json(&relocate)?;
