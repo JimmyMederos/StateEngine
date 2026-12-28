@@ -178,10 +178,21 @@ impl Control {
             Arc::new(connector),
         ) {
             Ok(broker) => broker.seed_connection(&binding.paired, connected).await,
-            Err(_) => connected.close().await,
+            Err(install_error) => {
+                diagnostic!(
+                    "Remote broker install skipped after saving '{}': {}",
+                    se_types::terminal::line(&binding.alias),
+                    install_error.body
+                );
+                connected.close().await
+            }
         };
-        if let Err(_post_save_cleanup) = seed {
-            // Saved binding remains authoritative; the next call reconnects cleanly.
+        if let Err(cleanup_error) = seed {
+            diagnostic!(
+                "Post-save remote client seed/close failed for '{}': {}",
+                se_types::terminal::line(&binding.alias),
+                cleanup_error.body
+            );
         }
         Ok(())
     }

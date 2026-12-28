@@ -84,7 +84,7 @@ pub(crate) fn harden_unix_upload(upload: &str, apple: bool) -> String {
 
 /// The identity checks a staged or published image must hold before it is
 /// executed: a regular account-owned file without foreign write access. The
-/// digest is a separate, heavier proof; see `verify`.
+/// digest is a separate, heavier proof; see `verify_unix`.
 fn unix_identity(path: &str, apple: bool) -> String {
     let (stat, mode) = if apple {
         ("stat -f", "%Lp")

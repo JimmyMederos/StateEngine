@@ -86,7 +86,7 @@ fn refused(output: Output, marker: &str, path: &Path) {
 }
 
 #[test]
-fn native_fused_staging_verifies_publishes_and_accepts_under_plain_and_unicode_profiles() -> Check {
+fn native_fused_staging_verifies_and_publishes_under_plain_and_unicode_profiles() -> Check {
     let original = b"fixture image bytes";
     let digest = se_types::hex_lower(&Sha256::digest(original));
     let corrupt = [b'x'; b"fixture image bytes".len()];
@@ -108,9 +108,10 @@ fn native_fused_staging_verifies_publishes_and_accepts_under_plain_and_unicode_p
         }
 
         fs::write(&upload, original)?;
+        // FILE_SHARE_READ lets publish_windows hash the upload before hitting move-failed.
         let locked = fs::OpenOptions::new()
             .read(true)
-            .share_mode(0)
+            .share_mode(1)
             .open(&upload)?;
         refused(
             run(&profile.0, &publish_windows(UPLOAD, IMAGE, &digest))?,

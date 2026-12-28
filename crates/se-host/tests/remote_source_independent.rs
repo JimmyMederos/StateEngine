@@ -240,7 +240,7 @@ fn staged_signer_enforces_saved_binding_custody_after_publication() -> Check {
 }
 
 /// Protects: rolling-upgrade compatibility for `OwnerInput::Add { prepared_image }`
-/// and capability advertisement in `HOST_CAPABILITIES`.
+/// across the shared IPC send encoder and capability advertisement in `HOST_CAPABILITIES`.
 #[test]
 fn prepared_image_capability_and_legacy_wire_compatibility() -> Check {
     assert!(
@@ -249,19 +249,66 @@ fn prepared_image_capability_and_legacy_wire_compatibility() -> Check {
     );
     assert!(se_host::HOST_CAPABILITIES.len() <= se_host::MAX_CAPABILITIES);
 
-    let legacy_add = OwnerInput::Add {
-        destination: "example.org".into(),
-        alias: "box".into(),
-        distribution: se_types::NativePath::from_local(std::path::PathBuf::from(
-            "/usr/local/bin/se",
-        ))?,
-        remote_home: None,
-        prepared_image: None,
+    let make_call = || -> Check<se_host::IpcEnvelope> {
+        Ok(se_host::IpcEnvelope {
+            version: se_types::API_VERSION,
+            request_id: 1,
+            generation: se_types::Generation(1),
+            authority: None,
+            presence: None,
+            cli_selections: None,
+            request: se_host::IpcRequest::RemoteOwner(Box::new(OwnerInput::Add {
+                destination: "example.org".into(),
+                alias: "box".into(),
+                distribution: se_types::NativePath::from_local(std::path::PathBuf::from(
+                    "/usr/local/bin/se",
+                ))?,
+                remote_home: None,
+                prepared_image: Some(ssh::PreparedImage {
+                    digest: se_types::Sha256::from_bytes([7; 32]),
+                    platform: ssh::RemotePlatform::LinuxX86_64,
+                    stamp: Some(ssh::FileStamp {
+                        size: 4096,
+                        modified_secs: 1_700_000_000,
+                        modified_nanos: 0,
+                        unix_inode: Some((1, 2)),
+                    }),
+                }),
+            })),
+        })
     };
-    let encoded = serde_json::to_value(&legacy_add)?;
+
+    // Legacy host without `remote.prepared_image` (and older host with `capabilities: None`):
+    // shared encoder must strip `prepared_image` before serializing the wire frame.
+    let legacy_caps = vec![se_host::CAPABILITY_IPC_CAPABILITIES.to_owned()];
+    for caps in [None, Some(legacy_caps.as_slice())] {
+        let mut call = make_call()?;
+        let wire = se_host::client::lease::encode_call_for_peer(caps, &mut call)?;
+        let json: serde_json::Value = serde_json::from_slice(&wire.as_bytes()[4..])?;
+        require(
+            json["request"]["input"]["input"]
+                .get("prepared_image")
+                .is_none(),
+            "legacy host wire frame must omit prepared_image when capability is absent",
+        )?;
+    }
+
+    // Modern host advertising `remote.prepared_image`: shared encoder preserves `prepared_image`.
+    let modern_caps = vec![
+        se_host::CAPABILITY_IPC_CAPABILITIES.to_owned(),
+        se_host::CAPABILITY_REMOTE_PREPARED_IMAGE.to_owned(),
+    ];
+    let mut modern_call = make_call()?;
+    let modern_wire = se_host::client::lease::encode_call_for_peer(
+        Some(modern_caps.as_slice()),
+        &mut modern_call,
+    )?;
+    let modern_json: serde_json::Value = serde_json::from_slice(&modern_wire.as_bytes()[4..])?;
     require(
-        encoded["input"].get("prepared_image").is_none(),
-        "omitted prepared_image must not appear on the wire for older hosts",
+        modern_json["request"]["input"]["input"]
+            .get("prepared_image")
+            .is_some(),
+        "modern host wire frame must preserve prepared_image when capability is advertised",
     )?;
     Ok(())
 }
