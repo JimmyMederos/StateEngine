@@ -157,19 +157,18 @@ impl LaunchCoordinator {
     /// after the witnessed exit runs under the host's own cleanup custody.
     async fn stop_and_finish(
         &self,
+        ctx: &StopTargetCtx<'_>,
+        job: &Job,
         work: &mut super::launch::Work,
-        if_idle_job: Option<&Job>,
-        key: &IdempotencyKey,
-        admission: Admission,
-        fence: &crate::runtime::store::StopFence,
         admitted_here: Option<se_types::EventId>,
-        deadline: &Deadline,
     ) -> std::result::Result<(), StopOutcomeError> {
-        work.custody.key = Some(key.clone());
-        work.admission = admission;
-        work.custody.fence = fence.clone();
+        work.custody.key = Some(ctx.key.clone());
+        work.admission = ctx.admission.clone();
+        work.custody.fence = ctx.fence.clone();
         work.custody.admitted_here = admitted_here;
-        let witness = self.stop_native_guarded(work, if_idle_job, deadline).await;
+        let witness = self
+            .stop_native_guarded(work, ctx.if_idle.then_some(job), ctx.deadline)
+            .await;
         // Restore host custody on every outcome: a failed attempt must not
         // leave its request admission or fence on the retained job.
         work.custody.admitted_here = None;
@@ -177,7 +176,7 @@ impl LaunchCoordinator {
         work.custody.fence = None;
         let witness = witness?;
         work.custody.record_witness(witness.clone());
-        self.finish(work, witness, deadline)
+        self.finish(work, witness, ctx.deadline)
             .await
             .map_err(StopOutcomeError::from)
     }
@@ -491,16 +490,7 @@ impl LaunchCoordinator {
             .await
             .map_err(StopOutcomeError::Precondition)?;
         }
-        self.stop_and_finish(
-            work,
-            ctx.if_idle.then_some(job),
-            ctx.key,
-            ctx.admission.clone(),
-            ctx.fence,
-            admitted_here,
-            ctx.deadline,
-        )
-        .await?;
+        self.stop_and_finish(ctx, job, work, admitted_here).await?;
         self.settle(job);
         Ok(self.fill_exited(row, work, false, ctx.deadline).await?)
     }
