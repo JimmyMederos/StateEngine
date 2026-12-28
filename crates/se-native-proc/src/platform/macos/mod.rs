@@ -432,15 +432,11 @@ impl Scope {
             }
             return Ok(Progress::Pending);
         }
-        let ProcessRead::Present(live) = crate::read_process(machine.clone(), child.pid)? else {
-            return Err(input(
-                "launch",
-                "child exited before final executable could be observed; retain checkpoint for cleanup",
-            ));
-        };
-        if live.identity.boot != pre.boot || live.identity.start != pre.start {
-            return Err(changed(&pre, Some(&live.identity)));
-        }
+        let live = super::launch_image(
+            &pre,
+            crate::read_process(machine.clone(), child.pid),
+            || Ok(child.peek_status()?.is_some()),
+        )?;
         child.root = Some(live.identity.clone());
         self.scope = ScopeIdentity::MacOsTracked {
             process_group: child.pid,

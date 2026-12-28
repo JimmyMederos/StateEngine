@@ -6,15 +6,23 @@ use std::time::{Duration, Instant};
 
 mod follow;
 
-/// Bounded cold-handshake warm-up budget for a freshly started client door
-/// connecting to a contended host. Ordinary refusal paths still use HELLO_TIMEOUT.
-pub const COLD_HELLO_BUDGET: Duration = Duration::from_secs(35);
 const COLD_HELLO_ATTEMPTS: usize = 3;
 const COLD_HELLO_PAUSE: Duration = Duration::from_millis(50);
 pub use se_harness::{
     CALL_TIMEOUT, CLIENT_PEER_PROOF_TIMEOUT, Deadline, HELLO_TIMEOUT, IDLE_TIMEOUT,
     LIFECYCLE_TIMEOUT, LONG_POLL_TIMEOUT, PEER_PROOF_TIMEOUT, WRITE_TIMEOUT,
 };
+
+pub use se_harness::deadline::{CLIENT_LAUNCH_TIMEOUT, COLD_HELLO_BUDGET, LAUNCH_TIMEOUT};
+
+/// Only untyped wire requests and lost-reply recovery use operation names.
+pub(crate) fn is_launch(name: &str) -> bool {
+    se_core::ops::client::LAUNCH_NAMES.contains(&name)
+}
+
+pub(crate) fn launch_request(request: &crate::IpcRequest) -> bool {
+    matches!(request, crate::IpcRequest::Operation(op) if is_launch(&op.name))
+}
 
 #[cfg(unix)]
 type NativeStream = se_proc::native_ipc::NativeUnixStream;
@@ -572,7 +580,11 @@ impl BlockingConnection {
         options: &ClientOptions,
         progress: &mut ExchangeProgress,
     ) -> Result<crate::OperationOutput> {
-        let deadline = Deadline::from_options(options)?;
+        let deadline = if launch_request(&call.request) {
+            Deadline::from_launch_options(options)?
+        } else {
+            Deadline::from_options(options)?
+        };
         self.exchange_with_deadline(call, options, deadline, progress)
     }
     #[cfg(feature = "remote")]

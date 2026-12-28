@@ -289,6 +289,7 @@ impl LaunchCoordinator {
         Coordinator {
             host: self,
             services: &self.grapt_services,
+            launch_shutdown: &self.preflight,
             native: &self.native,
             io: &self.io,
             grapt_harness: &self.grapt,

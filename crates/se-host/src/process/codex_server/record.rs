@@ -353,6 +353,105 @@ mod tests {
         Ok(format!("{refused:?}"))
     }
 
+    /// Hold back the first post-authorization poll until this exact child
+    /// is a zombie. The only durable record then names the pre-exec root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_exit_before_image_keeps_root_for_shutdown_without_a_server_slot() -> Check {
+        use crate::runtime::test_support::{
+            Fixture, bound, coordinator_options, prepared_host, release_host, seed,
+        };
+        let f = Fixture::new()?;
+        seed(&f)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let host = rt.block_on(prepared_host(&f, &rt))?;
+        let coordinator = rt.block_on(LaunchCoordinator::open(
+            &host,
+            coordinator_options()?,
+            &bound()?,
+        ))?;
+        let path = coordinator.codex_record(&f.home);
+        let server = ServerLaunch {
+            executable: std::fs::canonicalize("/bin/false")?,
+            prefix: Vec::new(),
+            environment: Vec::new(),
+            windows_sandbox: None,
+        };
+        let deadline = bound()?;
+        let (owner, mut record, ticket) = rt.block_on(coordinator.begin_codex_server(
+            &f.home,
+            &f.home.join("control/socket"),
+            &path,
+            server,
+            &deadline,
+        ))?;
+        let native = &coordinator.native;
+        let root = loop {
+            deadline.remaining()?;
+            match native.poll_launch(&ticket).map_err(|e| format!("{e:?}"))? {
+                LaunchProgress::AwaitingExecCommit(root) => break *root,
+                LaunchProgress::Pending => std::thread::sleep(Duration::from_millis(1)),
+                LaunchProgress::Started(_) => return Err("exec preceded authorization".into()),
+                LaunchProgress::Failed(failure) => {
+                    return Err(format!("{:?}", failure.error).into());
+                }
+            }
+        };
+        let child = root.pre_exec.clone();
+        record.checkpoint = coordinator.codex_checkpoint(CheckpointKind::Root(root))?;
+        rt.block_on(coordinator.save_codex_record(&path, &record, &deadline))?;
+        native
+            .authorize_exec(&ticket)
+            .map_err(|e| format!("{e:?}"))?;
+        loop {
+            deadline.remaining()?;
+            match se_proc::read_process_until(child.machine.clone(), child.pid, deadline.at())
+                .map_err(|e| format!("{e:?}"))?
+            {
+                se_proc::ProcessRead::ExitedRecord { boot, start, .. } => {
+                    assert_eq!((boot, start), (child.boot, child.start));
+                    break;
+                }
+                se_proc::ProcessRead::Present(_) => std::thread::sleep(Duration::from_millis(1)),
+                se_proc::ProcessRead::Absent { .. } => return Err("lost retained child".into()),
+            }
+        }
+        let failure = rt
+            .block_on(coordinator.finish_codex_launch(&path, record, ticket, &deadline))
+            .err()
+            .ok_or("unobserved image reported started")?;
+        drop(owner);
+        let saved = rt
+            .block_on(coordinator.read_codex_record(&path, &deadline))?
+            .ok_or("lost root checkpoint")?;
+        assert!(
+            matches!(saved.checkpoint.checkpoint, CheckpointKind::Root(root) if root.pre_exec.pid == child.pid)
+        );
+        assert!(coordinator.codex_server.slot.try_lock()?.is_empty());
+        let drain = rt.block_on(coordinator.shutdown(&bound()?))?;
+        assert!(drain.complete, "{:?}", drain.pending);
+        assert!(
+            rt.block_on(coordinator.codex_records(&bound()?))?
+                .is_empty()
+        );
+        drop(coordinator);
+        rt.block_on(release_host(&f, host))?;
+        assert_eq!(
+            failure.code(),
+            se_types::Code::ProviderIncompatible,
+            "{failure}"
+        );
+        assert!(
+            failure
+                .body
+                .message()
+                .contains("exited before opening its control socket")
+        );
+        Ok(())
+    }
+
     #[test]
     fn scratch_and_staging_beside_the_records_are_not_custody() -> Check {
         let home = crate::test_directory::private_directory()?;

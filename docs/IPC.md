@@ -455,7 +455,7 @@ Both need an Owner's connection: an `owner_proof` caller outside every StateEngi
 { "kind": "operation", "input": { "name": "project.status", "arguments": { "all": true, "limit": 50, "cursor": null }, "key": null } }
 ```
 
-- `all` *(`bool`, default `false`)*: adds `projects`, one page of registered projects, to the output. Each row has `id`, `name`, `root`, `agents_running`, `owner_unread` and `errors`. A count that cannot be read is `null` and says why in `errors`; it is never `0`.
+- `all` *(`bool`, default `false`)*: adds `projects`, one page of registered projects, to the output. Each row has `id`, `name`, `root`, `agents_running`, `agents_total`, `owner_unread` and `errors`. `agents_running` counts all running unretired agents (including active temporary helpers); `agents_total` counts lasting (non-temporary) agents. A count that cannot be read is `null` and says why in `errors`; it is never `0`.
 - `limit` *(`1..=100`, default `100`)*: the most projects in this page.
 - `cursor`: the `next` of the previous page. `next` is `null` on the last page.
 - `limit` outside its range, and `limit` or `cursor` without `all`, are refused with `usage-invalid-value`. A malformed cursor, or one from another read or data home, is refused with `cursor-invalid`; the list never silently starts over.

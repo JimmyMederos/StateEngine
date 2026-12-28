@@ -3,13 +3,13 @@
 use super::{admit::Caller, execute, files::Files};
 use crate::bootstrap::Bootstrap;
 use se_core::{
-    ops::{AnyOp, AnyOutput, CliSelections},
+    ops::{AnyOp, AnyOutput, CliSelections, client::CallBudget},
     registry::RuntimeNeed,
     scope,
 };
 use se_host::client::{
     ClientOptions,
-    lease::{ClientCredential, Deadline},
+    lease::{self, ClientCredential, Deadline},
 };
 use se_types::{Read, Result, SeError};
 use std::sync::Arc;
@@ -23,56 +23,67 @@ fn forward_once<R: se_store::ReadStore>(
     selections: &CliSelections,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<AnyOutput> {
-    let (target, credential, options) = super::setup::uncommitted((|| {
-        let options = execute::options();
-        let bound = Deadline::from_options(&options)?;
-        let automatic = operation.meta().runtime == RuntimeNeed::HostAutoStart;
-        let target = if automatic {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            {
-                super::autostart::endpoint(cx, files, &bound, diagnostic)?
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-            {
-                let _ = diagnostic;
-                return Err(SeError::new(se_types::Detail::RuntimeNotRunning(
-                    se_types::details::RuntimeNotRunning {
-                        op: operation.meta().name.into(),
-                        reason: "native automatic host startup is unavailable on this platform"
-                            .into(),
-                    },
-                )));
-            }
+    let options = execute::options();
+    let bound = super::setup::uncommitted(Deadline::from_options(&options))?;
+    let automatic = operation.meta().runtime == RuntimeNeed::HostAutoStart;
+    // Automatic startup may retain a stale endpoint or launch a host daemon, so
+    // only the non-automatic read-only preparation path may stamp committed: no.
+    let target = if automatic {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            super::autostart::endpoint(cx, files, &bound, diagnostic)?
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = diagnostic;
+            return Err(SeError::new(se_types::Detail::RuntimeNotRunning(
+                se_types::details::RuntimeNotRunning {
+                    op: operation.meta().name.into(),
+                    reason: "native automatic host startup is unavailable on this platform".into(),
+                },
+            )));
+        }
+    } else {
+        super::setup::uncommitted(running_endpoint(files, operation.meta().name))?
+    };
+    let pre_send = |result| {
+        if automatic {
+            result
         } else {
-            running_endpoint(files, operation.meta().name)?
-        };
-        // Bootstrap has its own se-up budget before any operation is submitted.
-        // The ensuing call still gets the ordinary bounded IPC budget; a slow
-        // but successful bootstrap must not leave just milliseconds for custody.
-        // Forgetting rewrites the store and replaces its backups, which grows with its size.
-        let bound = if matches!(operation, AnyOp::StoreForget(_)) {
-            se_host::lifecycle_bound::erasure_deadline(&cx.home)?
-        } else if automatic {
-            Deadline::from_options(&options)?
-        } else {
-            bound
-        };
+            super::setup::uncommitted(result)
+        }
+    };
+    // Bootstrap has its own se-up budget before any operation is submitted.
+    // The ensuing call still gets its bounded IPC budget; a slow
+    // but successful bootstrap must not leave just milliseconds for custody.
+    // Forgetting rewrites the store and replaces its backups, which grows with its size.
+    let bound = pre_send(match operation.call_budget() {
+        CallBudget::Erasure => se_host::lifecycle_bound::erasure_deadline(&cx.home),
+        CallBudget::Launch => Deadline::new(lease::CLIENT_LAUNCH_TIMEOUT, options.cancelled),
+        CallBudget::Ordinary | CallBudget::Watch | CallBudget::MailWait(_) => {
+            if automatic {
+                Deadline::from_options(&options)
+            } else {
+                Ok(bound)
+            }
+        }
+    })?;
+    pre_send(
         se_proc::native_ipc::restore_image_hint(
             &files.0,
             target.image_sha256,
             cx.session.is_none().then_some(&target.epoch.owner),
             &bound.native_bound(),
         )
-        .map_err(cache_error)?;
-        let credential = execute::credential(cx, files)?;
-        let options = bound_options(target.generation, &bound)?;
-        Ok((target, credential, options))
-    })())?;
+        .map_err(cache_error),
+    )?;
     let remove_all = matches!(&operation, AnyOp::ProjectRemove(input) if input.all);
+    let credential = pre_send(execute::credential(cx, files))?;
     let observation = caller
         .owner
         .as_ref()
         .map(|owner| owner.native_observation());
+    let options = pre_send(bound_options(target.generation, &bound))?;
     let output = match operation {
         AnyOp::ClientWatch(i) if i.follow => {
             cx.watch

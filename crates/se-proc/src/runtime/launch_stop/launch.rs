@@ -145,7 +145,11 @@ impl NativeProcessRuntime {
         });
         match result {
             Ok(()) => LaunchStart::Pending {
-                ticket: LaunchTicket { key: key.clone() },
+                ticket: LaunchTicket {
+                    key: key.clone(),
+                    #[cfg(target_os = "linux")]
+                    image_grace: Default::default(),
+                },
                 process: OwnedProcess { key },
             },
             Err(e) => {
@@ -186,7 +190,12 @@ impl NativeProcessRuntime {
                     exec_observed: root,
                 })));
             }
-            if Instant::now() >= s.deadline {
+            let deadline = s.deadline;
+            if Instant::now() >= deadline {
+                #[cfg(target_os = "linux")]
+                if let Some((_, original)) = ticket.image_grace.pending() {
+                    return Err(original.clone());
+                }
                 return Err(error(
                     ProcErrorCode::LaunchTimedOut,
                     ProcErrorDetail::Input {
@@ -195,7 +204,13 @@ impl NativeProcessRuntime {
                     },
                 ));
             }
-            match s.native()?.poll(&self.inner.config.machine)? {
+            match s.native()?.poll(
+                &self.inner.config.machine,
+                #[cfg(target_os = "linux")]
+                &ticket.image_grace,
+                #[cfg(target_os = "linux")]
+                deadline,
+            )? {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Progress::Pending => Ok(LaunchProgress::Pending),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]

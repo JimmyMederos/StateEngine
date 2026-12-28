@@ -125,6 +125,7 @@ impl LaunchCoordinator {
                 &plan.project.id,
                 &plan.agent.id,
                 deadline,
+                Some(&self.preflight),
             )
             .await?;
             // Always replan after expiry/revocation reconciliation so launch evaluates a
