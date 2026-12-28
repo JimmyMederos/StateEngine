@@ -89,9 +89,6 @@ fn refuse_expired(
     if replayed {
         return Ok(ephemeral);
     }
-    if control.retired {
-        return Err(retired_agent_refusal("agent.launch"));
-    }
     if launch_expired(
         registration,
         ephemeral.as_ref(),
