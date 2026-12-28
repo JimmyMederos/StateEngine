@@ -473,82 +473,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_errors_keeps_hostname_resolution_failures_explicit() {
+    async fn read_errors_keeps_hostname_resolution_failures_explicit() -> Check {
         let bytes = b"ssh: Could not resolve hostname ghost: Name or service not known\n";
-        let error = match read_errors("ghost", tokio::io::BufReader::new(&bytes[..])).await {
-            Ok(tail) => panic!(
-                "expected hostname resolution refusal, got tail {:?}",
-                tail.tail
-            ),
-            Err(error) => error,
+        let Err(error) = read_errors("ghost", tokio::io::BufReader::new(&bytes[..])).await else {
+            return Err("expected hostname resolution refusal".into());
         };
-        match error.body.detail() {
-            Detail::ListenerUnavailable(detail) => {
-                assert!(detail.reason.contains("ghost"), "{}", detail.reason);
-                assert!(!detail.reason.contains("off"), "{}", detail.reason);
-                assert!(
-                    !detail.next_step.contains("powered on"),
-                    "{}",
-                    detail.next_step
-                );
-            }
-            other => panic!("expected listener-unavailable, got {other:?}"),
-        }
+        let Detail::ListenerUnavailable(d) = error.body.detail() else {
+            return Err(format!(
+                "expected listener-unavailable, got {:?}",
+                error.body.detail()
+            )
+            .into());
+        };
+        assert!(
+            d.reason.contains("ghost")
+                && !d.reason.contains("off")
+                && !d.next_step.contains("powered on")
+        );
+        Ok(())
     }
 
     #[tokio::test]
     async fn exit_refusal_distinguishes_all_ssh_failure_classes_and_non_255_exits() -> Check {
-        for (stderr, exit_code, expect_reason, forbid_off) in [
+        for (stderr, expect_reason, forbid_off) in [
             (
                 "ssh: connect to host sleeper port 22: Connection timed out\n",
-                Some(255),
                 "powered off or unreachable",
                 false,
             ),
             (
                 "ssh: connect to host sleeper port 22: Connection refused\n",
-                Some(255),
                 "refused the SSH connection",
                 true,
             ),
             (
                 "banner exchange: Connection to 127.0.0.1 port 22: Connection refused\n",
-                Some(255),
                 "refused the SSH connection",
                 true,
             ),
             (
                 "user@sleeper: Permission denied (publickey).\n",
-                Some(255),
                 "SSH authentication was refused",
                 true,
             ),
             (
                 "Host key verification failed.\n",
-                Some(255),
                 "SSH host key verification failed",
                 true,
             ),
             (
                 "ssh: Could not resolve hostname ghost: Name or service not known\n",
-                Some(255),
                 "could not resolve the host name",
                 true,
             ),
             (
                 "channel 2: open failed: administratively prohibited: open failed\n",
-                Some(255),
                 "administratively prohibited",
                 true,
             ),
-            ("", Some(255), "powered off or unreachable", false),
+            ("", "powered off or unreachable", false),
         ] {
             let mut diag = Diagnostics::start(std::io::Cursor::new(stderr.as_bytes().to_vec()));
             let error = diag
-                .exit_refusal("sleeper", 2345, exit_code)
+                .exit_refusal("sleeper", 2345, Some(255))
                 .await
                 .ok_or_else(|| format!("expected refusal for {stderr:?}"))?;
-            let Detail::ListenerUnavailable(detail) = error.body.detail() else {
+            let Detail::ListenerUnavailable(d) = error.body.detail() else {
                 return Err(format!(
                     "expected listener-unavailable, got {:?}",
                     error.body.detail()
@@ -556,20 +546,14 @@ mod tests {
                 .into());
             };
             assert!(
-                detail.reason.contains(expect_reason),
+                d.reason.contains(expect_reason),
                 "stderr={stderr:?} reason={}",
-                detail.reason
+                d.reason
             );
             if forbid_off {
                 assert!(
-                    !detail.reason.contains("off or unreachable"),
-                    "stderr={stderr:?} reason={}",
-                    detail.reason
-                );
-                assert!(
-                    !detail.next_step.contains("powered on"),
-                    "stderr={stderr:?} next_step={}",
-                    detail.next_step
+                    !d.reason.contains("off or unreachable") && !d.next_step.contains("powered on"),
+                    "stderr={stderr:?}"
                 );
             }
             diag.close().await?;
@@ -647,11 +631,9 @@ mod tests {
         unresolved.extend_from_slice(
             b"ssh: Could not resolve hostname ghost: Name or service not known\n",
         );
-        let error = match read_errors("ghost", tokio::io::BufReader::new(&unresolved[..])).await {
-            Ok(summary) => {
-                return Err(format!("expected hostname refusal, got {:?}", summary.tail).into());
-            }
-            Err(error) => error,
+        let Err(error) = read_errors("ghost", tokio::io::BufReader::new(&unresolved[..])).await
+        else {
+            return Err("expected hostname refusal".into());
         };
         let Detail::ListenerUnavailable(detail) = error.body.detail() else {
             return Err(format!(

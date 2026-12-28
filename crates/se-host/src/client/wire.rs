@@ -323,6 +323,32 @@ pub fn encode_call(call: &crate::IpcEnvelope) -> Result<WireBytes> {
     )
 }
 
+/// Encode an IPC call for a negotiated host, stripping optional request fields
+/// that an older host without the matching capability would reject.
+pub fn encode_call_for_peer(
+    capabilities: Option<&[String]>,
+    call: &mut crate::IpcEnvelope,
+) -> Result<WireBytes> {
+    #[cfg(feature = "remote")]
+    {
+        // Rolling-upgrade compatibility: older running hosts use
+        // `deny_unknown_fields` on `OwnerInput::Add` and reject `prepared_image`.
+        let supports_prepared = capabilities.is_some_and(|caps| {
+            caps.iter()
+                .any(|cap| cap == crate::CAPABILITY_REMOTE_PREPARED_IMAGE)
+        });
+        if !supports_prepared
+            && let crate::IpcRequest::RemoteOwner(owner) = &mut call.request
+            && let crate::remote::OwnerInput::Add { prepared_image, .. } = owner.as_mut()
+        {
+            *prepared_image = None;
+        }
+    }
+    #[cfg(not(feature = "remote"))]
+    let _ = capabilities;
+    encode_call(call)
+}
+
 pub fn decode_call(payload: &[u8]) -> Result<crate::IpcEnvelope> {
     let wire: CallWire = decode_json(payload, MAX_FRAME_BYTES)?;
     super::endpoint::validate_selections(

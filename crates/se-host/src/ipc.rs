@@ -160,6 +160,8 @@ pub const CAPABILITY_INIT_NO_CONFIG_WRITE: &str = "init.no_config_write";
 pub const CAPABILITY_MCP_NO_ROLE: &str = "mcp.no_role";
 /// Host accepts `CliSelections.folder` and expanded `Language::Named` variants on Atlas IPC replies.
 pub const CAPABILITY_ATLAS_ASK: &str = "atlas.ask";
+/// Host accepts optional `prepared_image` metadata on `OwnerInput::Add`.
+pub const CAPABILITY_REMOTE_PREPARED_IMAGE: &str = "remote.prepared_image";
 pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_IPC_CAPABILITIES,
     crate::events::EVENTS_SUBSCRIBE_CAPABILITY,
@@ -189,6 +191,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_INIT_NO_CONFIG_WRITE,
     CAPABILITY_MCP_NO_ROLE,
     CAPABILITY_ATLAS_ASK,
+    CAPABILITY_REMOTE_PREPARED_IMAGE,
 ];
 
 pub struct ClientHello {

@@ -175,6 +175,7 @@ pub(super) fn decode(name: &str, m: &ArgMatches) -> Result<Input> {
                     .map_err(|_| invalid("a readable native distribution path"))?,
             )?,
             remote_home: None,
+            prepared_image: None,
         },
         "disable" => OwnerInput::Disable,
         "__accept" => OwnerInput::Bootstrap {

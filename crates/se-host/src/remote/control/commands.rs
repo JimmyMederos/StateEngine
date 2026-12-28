@@ -62,12 +62,14 @@ impl Control {
                 alias,
                 distribution,
                 remote_home,
+                prepared_image,
             } => {
                 let req = add::AddRequest {
                     destination,
                     alias,
                     distribution,
                     remote_home,
+                    prepared_image,
                 };
                 self.add(router, owner, req, deadline).await?
             }
@@ -119,17 +121,13 @@ impl Control {
                     .await?
             }
             OwnerInput::LocalPairingPermissions { after, change } => {
-                self.source_permissions(
-                    router,
-                    owner,
-                    ssh::PermissionsRequest {
-                        permissions: self.security.host(),
-                        after,
-                        change,
-                    },
-                    deadline,
-                )
-                .await?
+                let req = ssh::PermissionsRequest {
+                    permissions: self.security.host(),
+                    after,
+                    change,
+                };
+                self.source_permissions(router, owner, req, deadline)
+                    .await?
             }
             OwnerInput::Disable => self.disable(router, owner, deadline).await?,
             OwnerInput::Grants { after, limit } => {
