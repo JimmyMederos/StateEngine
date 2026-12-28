@@ -38,6 +38,28 @@ impl HostedListener {
         self.listener.accept(cancelled).await
     }
 
+    /// Close the listener without retiring endpoint.json by its lost name.
+    /// A Unix socket inside that home has also lost its name. External runtime
+    /// sockets still require their ordinary identity-checked removal.
+    pub(super) async fn close_displaced(
+        self,
+        blocking: &BlockingPool,
+        home: &std::path::Path,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        if let IpcEndpoint::UnixSocket(path) = &self.endpoint().address
+            && path.to_local()?.starts_with(home)
+        {
+            drop(self);
+            return Ok(());
+        }
+        #[cfg(windows)]
+        let _home = home;
+        self.listener
+            .close_joined(blocking, &super::shutdown::cleanup_deadline()?)
+            .await
+    }
+
     pub(crate) async fn finish_transport(
         self,
         blocking: &BlockingPool,

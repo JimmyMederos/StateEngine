@@ -150,6 +150,14 @@ impl LaunchCoordinator {
         // binding durably before any interruption, even with an empty inbox;
         // failed native closure must never reopen external admission.
         self.revoke_credentials(work, deadline).await?;
+        self.stop_owned(work, deadline).await
+    }
+
+    pub(super) async fn stop_owned(
+        &self,
+        work: &mut Work,
+        deadline: &Deadline,
+    ) -> Result<se_proc::StopWitness> {
         if let Some(witness) = self.graceful_stop(work, deadline).await? {
             return Ok(witness);
         }

@@ -20,6 +20,12 @@ pub struct HostShutdown {
     pub errors: Vec<SeError>,
 }
 impl HostServeExit {
+    /// The fence already computed the final deadline. Reuse it without
+    /// consulting files that may now belong to another generation.
+    pub fn shutdown_deadline(&self) -> Option<&Deadline> {
+        self.runtime.shutdown_deadline.as_ref()
+    }
+
     /// Accepted tasks are already fenced and joined by serve. Drain errors and
     /// a disconnected stop client cannot skip transport or publication cleanup.
     /// Replies precede transport join because their channel is itself an instance.
@@ -33,15 +39,16 @@ impl HostServeExit {
         // Leave part of the original request clock for per-agent facts, the
         // reply and protected close receipt even if native cleanup times out.
         let work_deadline = work_deadline(&drain_deadline);
-        let stages = Stages::start();
-        let errors: Vec<_> = self.failure.take().into_iter().collect();
-        let mut unresolved = Unresolved {
-            pending: errors.iter().map(ToString::to_string).collect(),
-            errors,
-        };
+        let mut unresolved = Unresolved::new(self.failure.take());
         let remote_closed = self
             .close_remote_transports(&work_deadline, &mut unresolved)
             .await;
+        if self.runtime.lease.home_lost() {
+            return self
+                .finish_displaced(&work_deadline, remote_closed, unresolved)
+                .await;
+        }
+        let stages = Stages::start();
         let before = self.resume_inventory(&work_deadline, &mut unresolved).await;
         let agents_stopped = self
             .stop_native(
@@ -125,6 +132,33 @@ impl HostServeExit {
             errors: unresolved.errors,
         }
     }
+    /// No durable inventory or stop receipt can be read from a new home.
+    /// Keep the same fence, native custody, writer and transport joins.
+    async fn finish_displaced(
+        mut self,
+        work: &Deadline,
+        remote_closed: bool,
+        mut unresolved: Unresolved,
+    ) -> HostShutdown {
+        let stopped = self.stop_native(None, work, work, &mut unresolved).await;
+        let storage = self
+            .drain(stopped, stopped && remote_closed, work, &mut unresolved)
+            .await;
+        self.record_writes(&storage, &mut unresolved);
+        let closed = self
+            .listener
+            .close_displaced(&self.runtime.blocking_pool(), &self.runtime.state_directory)
+            .await;
+        HostShutdown {
+            runtime: self.runtime,
+            storage,
+            transport_closed: unresolved.closed(closed) && remote_closed,
+            endpoint_retired: false,
+            pending: unresolved.pending,
+            errors: unresolved.errors,
+        }
+    }
+
     /// Remote control, its mail source and forwards each close within the work
     /// clock; any one still open withholds storage drain and transport closure.
     async fn close_remote_transports(&self, work: &Deadline, unresolved: &mut Unresolved) -> bool {
@@ -189,6 +223,9 @@ impl HostServeExit {
         if !custody_complete {
             unresolved.pending.push("Native custody shutdown is incomplete or its observer is unavailable; retain the lease and writer.".into());
             return false;
+        }
+        if self.runtime.lease.home_lost() {
+            return true;
         }
         match facts::remaining(&self.runtime, drain).await {
             Ok(false) => true,
@@ -281,7 +318,8 @@ impl HostServeExit {
         match self.runtime.drain_storage(work).await {
             Ok(report) => {
                 unresolved.pending.extend(report.pending.iter().cloned());
-                if !matches!(report.backup, Read::Present { .. }) {
+                if !self.runtime.lease.home_lost() && !matches!(report.backup, Read::Present { .. })
+                {
                     unresolved
                         .pending
                         .push("Storage clean-close backup remains pending.".into());
@@ -390,6 +428,13 @@ struct Unresolved {
     errors: Vec<SeError>,
 }
 impl Unresolved {
+    fn new(failure: Option<SeError>) -> Self {
+        Self {
+            pending: failure.iter().map(ToString::to_string).collect(),
+            errors: failure.into_iter().collect(),
+        }
+    }
+
     fn fail(&mut self, note: String, error: SeError) {
         self.pending.push(note);
         self.errors.push(error);

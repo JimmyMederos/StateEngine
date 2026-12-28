@@ -113,8 +113,12 @@ impl HostedRuntime {
                 &runtime,
             );
         }
-        let mut timers =
-            super::live::Timers::new(idle, activity, self.execution.ownership_fault.clone());
+        let mut timers = super::live::Timers::new(
+            idle,
+            activity,
+            self.execution.ownership_fault.clone(),
+            &self,
+        );
         let mut outcome = loop {
             let event = event(
                 &mut listener,
@@ -215,6 +219,10 @@ async fn event(
         }
         if let Poll::Ready(tick) = timers.poll(cx) {
             return Poll::Ready(match tick {
+                super::live::Tick::HomeLost => {
+                    diagnostic!("State home was removed or replaced. Shutting down.");
+                    Event::LocalStop
+                }
                 super::live::Tick::Idle => Event::IdleExpired,
                 super::live::Tick::CatchUp => Event::CatchUp,
                 super::live::Tick::OwnershipFault => Event::OwnershipFault,
@@ -518,7 +526,7 @@ async fn serve_external_exchange(
 fn shutdown_bound(
     stop: Option<&AuthorizedStop>,
     requested_by: Option<std::time::Instant>,
-    state: &std::path::Path,
+    host: &HostedRuntime,
 ) -> Result<Deadline> {
     let timeout = match (stop, requested_by) {
         (Some(stop), _) => {
@@ -531,7 +539,8 @@ fn shutdown_bound(
         (None, Some(at)) => at
             .saturating_duration_since(std::time::Instant::now())
             .max(std::time::Duration::from_micros(1)),
-        (None, None) => crate::lifecycle_bound::shutdown_timeout(state),
+        (None, None) if host.lease.home_lost() => CALL_TIMEOUT,
+        (None, None) => crate::lifecycle_bound::shutdown_timeout(&host.state_directory),
     };
     crate::lifecycle_bound::deadline(timeout)
 }

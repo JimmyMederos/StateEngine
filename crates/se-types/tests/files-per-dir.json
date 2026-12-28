@@ -8,7 +8,7 @@
     "crates/se-host/src/remote": 30,
     "crates/se-harness/src/harness": 58,
     "crates/se/src/route": 58,
-    "crates/se-state-files/src/state_files": 41,
+    "crates/se-state-files/src/state_files": 42,
     "crates/se-atlas/src/index": 76,
     "crates/se-atlas/src/index/extract": 56,
     "crates/se-atlas/src/index/store": 13,

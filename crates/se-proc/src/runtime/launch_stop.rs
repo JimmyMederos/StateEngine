@@ -14,6 +14,28 @@ use std::{
     time::Instant,
 };
 
+impl NativeProcessRuntime {
+    /// References to this runtime's still-owned scopes for final shutdown.
+    /// No discovery by PID or saved record. Every use revalidates the slot,
+    /// lifecycle and generation, including after a concurrent release.
+    pub fn shutdown_scopes(&self, generation: GenerationId) -> ProcResult<Vec<OwnedProcess>> {
+        let slots = self
+            .inner
+            .slots
+            .lock()
+            .map_err(|_| input("shutdown custody", "native slot registry is poisoned"))?;
+        Ok(slots
+            .iter()
+            .filter_map(|(lifecycle, entry)| {
+                let slot = entry.owned()?;
+                Some(OwnedProcess {
+                    key: self.inner.reference(&slot, lifecycle.clone(), generation),
+                })
+            })
+            .collect())
+    }
+}
+
 impl ProcessRuntime for NativeProcessRuntime {
     fn open(config: HostConfig) -> ProcResult<Self> {
         if config.limits.max_lifecycles == 0

@@ -431,7 +431,7 @@ fn final_local_path(file: &File, path: &Path) -> Result<PathBuf> {
 }
 
 pub(super) struct Directory {
-    file: File,
+    pub(super) file: File,
     identity: Identity,
     resolved_root: PathBuf,
     layout: Layout,

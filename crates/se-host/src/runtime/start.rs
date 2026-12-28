@@ -48,6 +48,7 @@ pub struct HostLease {
     pub(crate) files: Files,
     identity: se_store::LeaseIdentity,
     _lock: Arc<File>,
+    pub(super) home: super::live::HomeWatch,
 }
 impl HostLease {
     pub(crate) fn store_id(&self) -> Option<String> {
@@ -60,6 +61,9 @@ impl HostLease {
 impl RuntimeLease for HostLease {
     fn identity(&self) -> se_store::StoreResult<se_store::LeaseIdentity> {
         Ok(self.identity.clone())
+    }
+    fn checkpoint_allowed(&self) -> std::io::Result<bool> {
+        self.check_home().map(|lost| !lost)
     }
     fn files(&self) -> &dyn StateFiles {
         &self.files
@@ -278,6 +282,7 @@ fn prepare(
             mode: se_store::LeaseMode::Host,
         },
         _lock: lock,
+        home: Default::default(),
     });
     let peer =
         se_proc::native_ipc::observe_ipc_self().map_err(crate::client::lease::native_error)?;

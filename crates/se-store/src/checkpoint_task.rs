@@ -324,6 +324,24 @@ fn run(
         // the flag set would bypass every wait. Keep the request locally
         // until the gate admits a copy, including during writer traffic.
         copy |= status.copy.swap(false, Ordering::AcqRel);
+        match lease.checkpoint_allowed() {
+            Ok(true) => {}
+            Ok(false) => {
+                // Keep the debt on the old writer. Never open a replacement
+                // database to service it. Shutdown interrupts this backoff.
+                status.owe();
+                retry = Some(failures.failed());
+                continue;
+            }
+            Err(error) => {
+                status.set(Maint::Failed(fail(
+                    StoreErrorCode::Unreadable,
+                    error.to_string(),
+                )));
+                retry = status.retry_delay(&mut failures);
+                continue;
+            }
+        }
         let connection = crate::connection::connect(&path, true, timeout).and_then(|db| {
             db.busy_timeout(BACKOFF).map_err(sql)?;
             Ok(db)

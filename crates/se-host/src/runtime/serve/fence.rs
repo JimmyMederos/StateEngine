@@ -17,17 +17,14 @@ impl HostServeExit {
         // Waiting for the next request is cancellable; an admitted request owns
         // its execution and reply until completion. Charge that join against the
         // same shutdown budget used by storage drain, rather than renewing it.
-        self.runtime.shutdown_deadline = match shutdown_bound(
-            self.stop.as_deref(),
-            requested_by,
-            &self.runtime.state_directory,
-        ) {
-            Ok(deadline) => Some(deadline),
-            Err(error) => {
-                self.failure.get_or_insert(error);
-                None
-            }
-        };
+        self.runtime.shutdown_deadline =
+            match shutdown_bound(self.stop.as_deref(), requested_by, &self.runtime) {
+                Ok(deadline) => Some(deadline),
+                Err(error) => {
+                    self.failure.get_or_insert(error);
+                    None
+                }
+            };
         shutdown.send_replace(self.runtime.shutdown_deadline.clone());
         // A launch call can itself be waiting for readiness. Request its
         // authorized FULL stop before joining that call, while the writer is

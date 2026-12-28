@@ -388,6 +388,9 @@ impl LaunchCoordinator {
                 let Some(current) = coordinator.upgrade() else {
                     return;
                 };
+                if current.capability_admission.home_lost() {
+                    return;
+                }
                 let retired = async {
                     let deadline = Deadline::idle()?.stage(Duration::from_secs(30))?;
                     current.retire_idle_codex_server(&deadline).await

@@ -180,6 +180,15 @@ impl LaunchCoordinator {
         if work.meta.provider == se_store::Provider::Grapt {
             self.grapt_client_closed(work, &witness, deadline).await?;
         }
+        self.release_owned(work, witness, deadline).await
+    }
+
+    pub(in crate::process) async fn release_owned(
+        &self,
+        work: &mut Work,
+        witness: se_proc::StopWitness,
+        deadline: &Deadline,
+    ) -> Result<()> {
         if !work.custody.reconciled() {
             let native = self.native.clone();
             let process = work.process.clone().ok_or_else(|| {
@@ -214,6 +223,27 @@ impl LaunchCoordinator {
         work.wake.event.notify_one();
         Ok(())
     }
+    pub(in crate::process) async fn close_transport(
+        &self,
+        work: &mut Work,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        if let Some(binding) = &work.binding {
+            self.harness_for(work.meta.provider)?
+                .close_binding(binding, call(self.store.generation, deadline)?)
+                .await?;
+        }
+        if let owned::Launch::Fresh(start) = &mut work.launch
+            && let Some(transport) = &start.pending_transport
+        {
+            self.io
+                .close(transport, call(self.store.generation, deadline)?)
+                .await?;
+            start.pending_transport = None;
+        }
+        Ok(())
+    }
+
     pub(in crate::process) async fn retire_files(
         &self,
         work: &mut Work,
@@ -239,19 +269,7 @@ impl LaunchCoordinator {
         if !work.cleanup.known {
             self.restore_cleanup(work, deadline).await?;
         }
-        if let Some(binding) = &work.binding {
-            self.harness_for(work.meta.provider)?
-                .close_binding(binding, call(self.store.generation, deadline)?)
-                .await?;
-        }
-        if let owned::Launch::Fresh(start) = &mut work.launch
-            && let Some(transport) = &start.pending_transport
-        {
-            self.io
-                .close(transport, call(self.store.generation, deadline)?)
-                .await?;
-            start.pending_transport = None;
-        }
+        self.close_transport(work, deadline).await?;
         let home = self.options.home.clone();
         let session = work.meta.session.clone();
         let codex = self.codex.clone();
