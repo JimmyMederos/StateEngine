@@ -730,7 +730,7 @@ fn dispatch_write(
             &forwarding,
         );
     };
-    direct::execute_direct(ctx.cx, ctx.files, ctx.caller, ctx.selections, op, lease)
+    super::hosted::execute_direct(ctx.cx, ctx.files, ctx.caller, ctx.selections, op, lease)
 }
 
 pub(super) fn finish_read<T>(result: Result<T>, closed: Result<()>) -> Result<T> {

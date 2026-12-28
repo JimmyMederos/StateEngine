@@ -440,6 +440,7 @@ fn definite_direct_append_cannot_become_an_unreadable_or_unknown_write() -> Chec
         &kernel,
         op,
         &Default::default(),
+        false,
     );
     if failing.events.is_empty() {
         return Err(format!("fixture never reached append: {:?}", outcome.err()).into());
