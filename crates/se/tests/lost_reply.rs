@@ -133,11 +133,16 @@ fn retained_client(
         let options = options_with_timeout(10_000);
         let mut retained =
             ipc::session::SessionForwarder::connect(&endpoint, &credential, &options)?;
-        let lost = retained.forward(&credential, op.clone(), &options);
+        let lost = retained.forward(
+            &credential,
+            op.clone(),
+            &options,
+            ipc::PreReplyPolicy::Fresh,
+        );
         // A post-send loss is not an idle lease: the same retained client must
         // keep the first write uncertain and refuse to reuse its consumed pipe.
         let next = retained
-            .forward(&credential, op, &options)
+            .forward(&credential, op, &options, ipc::PreReplyPolicy::Fresh)
             .err()
             .ok_or_else(|| se_types::SeError::invalid("lost reply", "no implicit replay"))?;
         assert!(
@@ -297,6 +302,7 @@ fn lost_post_commit_reply_keeps_the_generated_key_and_replay_resolves_one_effect
         assert_eq!(replay["revision"], 1);
         let cx = LostReplyCx { f: &f, router: &router, endpoint: &endpoint, session_key: &session_key, reader: &reader };
         let (late, late_fact) = run_late_and_conflict_checks(&cx, &mut listener, &op).await?;
+        verify_session_forwarder_autostart_policy(&cx, &mut listener).await?;
         drop(router);
         let finished = se_host::HostServeExit { runtime, listener, stop:None, failure:None, failed_connections:Some(0), last_connection_error:None }.finish(&bound()?).await;
         assert!(finished.transport_closed && finished.endpoint_retired, "fixture did not retire its exact listener");
@@ -537,5 +543,69 @@ fn uncertain_transport_and_decode_keep_public_cause_and_original_key() -> se_typ
             }
         }
     }
+    Ok(())
+}
+
+async fn verify_session_forwarder_autostart_policy(
+    cx: &LostReplyCx<'_>,
+    listener: &mut se_host::HostedListener,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = cx.endpoint.clone();
+    let credential = copy_secret(cx.session_key)?;
+    let conflict_op =
+        se_core::ops::AnyOp::WorkingStateSet(serde_json::from_value(serde_json::json!({
+            "text": "should conflict after revision 1",
+            "expect": "absent",
+            "idempotency_key": "session-autostart-conflict",
+        }))?);
+    let client_thread = std::thread::spawn(move || -> se_types::Result<()> {
+        let mut forwarder = ipc::session::SessionForwarder::connect(
+            &endpoint,
+            &credential,
+            &options_with_timeout(10_000),
+        )?;
+        let expired = options_with_timeout(0);
+        let fresh_err = forwarder
+            .forward(
+                &credential,
+                conflict_op.clone(),
+                &expired,
+                ipc::PreReplyPolicy::Fresh,
+            )
+            .err()
+            .ok_or_else(|| se_types::SeError::invalid("fresh expired", "deadline error"))?;
+        assert_eq!(fresh_err.committed(), se_types::ErrorCommitted::No);
+        let autostart_err = forwarder
+            .forward(
+                &credential,
+                conflict_op.clone(),
+                &expired,
+                ipc::PreReplyPolicy::AfterAutostart,
+            )
+            .err()
+            .ok_or_else(|| se_types::SeError::invalid("autostart expired", "deadline error"))?;
+        assert_eq!(autostart_err.committed(), se_types::ErrorCommitted::Unknown);
+        let host_refusal = forwarder
+            .forward(
+                &credential,
+                conflict_op,
+                &options_with_timeout(10_000),
+                ipc::PreReplyPolicy::AfterAutostart,
+            )
+            .err()
+            .ok_or_else(|| se_types::SeError::invalid("host refusal", "state conflict"))?;
+        assert_eq!(host_refusal.code(), se_types::Code::StateConflict);
+        assert_eq!(host_refusal.committed(), se_types::ErrorCommitted::No);
+        Ok(())
+    });
+    let mut exchange = receive(listener, cx.router).await?;
+    let outcome = cx
+        .router
+        .execute_call(exchange.take_call()?, &bound()?)
+        .await;
+    drop(exchange.reply(outcome, &bound()?).await?);
+    client_thread
+        .join()
+        .map_err(|_| "session autostart policy client panicked")??;
     Ok(())
 }

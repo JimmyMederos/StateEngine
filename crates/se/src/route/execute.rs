@@ -471,8 +471,6 @@ fn route_without_store(
     Ok(ControlFlow::Continue(op))
 }
 
-/// A read that needs no host: plan it on the finite snapshot, then merge a
-/// live runtime observation when the output asks for one.
 fn read_outcome<T>(host_contacted: bool, result: Result<T>) -> Result<T> {
     if host_contacted {
         result.map_err(setup::after_prior_write)
@@ -481,6 +479,8 @@ fn read_outcome<T>(host_contacted: bool, result: Result<T>) -> Result<T> {
     }
 }
 
+/// A read that needs no host: plan it on the finite snapshot, then merge a
+/// live runtime observation when the output asks for one.
 fn dispatch_read(
     ctx: RouteContext<'_>,
     op: AnyOp,

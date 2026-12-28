@@ -123,11 +123,12 @@ impl SessionForwarder {
         secret: &se_types::Secret,
         op: AnyOp,
         options: &ClientOptions,
+        policy: PreReplyPolicy,
     ) -> Result<AnyOutput> {
         self.request_id = self
             .request_id
             .checked_add(1)
-            .ok_or_else(|| invalid("an unexhausted request sequence"))?;
+            .ok_or_else(|| policy.map_pre_reply(invalid("an unexhausted request sequence")))?;
         let budget = ExchangeBudget::for_operation(&op);
         let expected = op.meta().family.schema();
         let keyed = op
@@ -137,28 +138,34 @@ impl SessionForwarder {
             op,
             &CliSelections::default(),
             self.connection.negotiated().generation,
-        )?;
+        )
+        .map_err(|error| policy.map_pre_reply(error))?;
         call.request_id = self.request_id;
         call.cli_selections = None;
         call.authority = Some(
             if let Some(ticket) = self.connection.negotiated().lease.as_ref() {
                 if let Some(hash) = self.source_hash {
                     if <[u8; 32]>::from(Sha256::digest(secret.expose())) != hash {
-                        return Err(invalid("the original renewed session credential"));
+                        return Err(policy
+                            .map_pre_reply(invalid("the original renewed session credential")));
                     }
                 } else if secret.expose() != ticket.secret.expose() {
-                    return Err(invalid("the original guest ticket"));
+                    return Err(policy.map_pre_reply(invalid("the original guest ticket")));
                 }
-                se_host::PresentedAuthority::Lease(clone_secret(&ticket.secret)?)
+                se_host::PresentedAuthority::Lease(
+                    clone_secret(&ticket.secret).map_err(|error| policy.map_pre_reply(error))?,
+                )
             } else {
-                se_host::PresentedAuthority::Session(clone_secret(secret)?)
+                se_host::PresentedAuthority::Session(
+                    clone_secret(secret).map_err(|error| policy.map_pre_reply(error))?,
+                )
             },
         );
         if options
             .expected_generation
             .is_some_and(|expected| expected != call.generation)
         {
-            return Err(invalid("the expected session transport generation"));
+            return Err(policy.map_pre_reply(invalid("the expected session transport generation")));
         }
         let generation = call.generation;
         let output = exchange_connected(
@@ -170,7 +177,7 @@ impl SessionForwarder {
                 budget,
                 started: Instant::now(),
                 keyed: keyed.as_ref(),
-                policy: PreReplyPolicy::Fresh,
+                policy,
             },
         )?;
         decode(output, &expected).map_err(|error| uncertain(keyed.as_ref(), error))

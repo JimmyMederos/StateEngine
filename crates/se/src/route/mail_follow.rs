@@ -22,7 +22,7 @@ pub(crate) fn run(
         stderr.flush()
     };
     let prepared = prepare(cx, operation, &mut diagnostic);
-    let (mut connection, call, options) = match prepared {
+    let (mut connection, call, options, policy) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             return crate::render::error::write(
@@ -35,7 +35,8 @@ pub(crate) fn run(
         }
     };
     let mut sink_error = None;
-    let result = connection.follow_mail(call, &options, |output| {
+    let mut progress = se_host::client::lease::ExchangeProgress::NotSent;
+    let result = connection.follow_mail(call, &options, &mut progress, |output| {
         let rendered = render(output, cx.json, stdout);
         match rendered {
             Ok(()) => Ok(()),
@@ -59,6 +60,13 @@ pub(crate) fn run(
     match result {
         Ok(()) => Ok(0),
         Err(error) => {
+            let error = match progress {
+                se_host::client::lease::ExchangeProgress::ReplyReceived => error,
+                se_host::client::lease::ExchangeProgress::NotSent
+                | se_host::client::lease::ExchangeProgress::SendAttempted => {
+                    policy.map_pre_reply(error)
+                }
+            };
             crate::render::error::write(&error, &Default::default(), cx.json, stdout, stderr)
         }
     }
@@ -68,7 +76,12 @@ fn prepare(
     cx: &Bootstrap,
     operation: AnyOp,
     diagnostic: &mut dyn FnMut(&str) -> io::Result<()>,
-) -> Result<(BlockingConnection, se_host::IpcEnvelope, ClientOptions)> {
+) -> Result<(
+    BlockingConnection,
+    se_host::IpcEnvelope,
+    ClientOptions,
+    crate::ipc::PreReplyPolicy,
+)> {
     if let AnyOp::MessageList(input) = &operation
         && input.newest
     {
@@ -142,7 +155,7 @@ fn prepare(
         &options,
     )
     .map_err(|e| policy.map_pre_reply(e))?;
-    Ok((connection, call, options))
+    Ok((connection, call, options, policy))
 }
 
 fn render(output: se_host::OperationOutput, json: bool, stdout: &mut impl Write) -> io::Result<()> {

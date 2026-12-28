@@ -18,6 +18,7 @@ pub struct Backend {
     home: Option<PathBuf>,
     client: Option<crate::ipc::session::SessionForwarder>,
     warmed: bool,
+    guest_started_host: bool,
     managed_hash: Option<[u8; 32]>,
     /// Bound principal per capability digest. The credential's project and
     /// agent binding is fixed for the credential's life, so one authenticated
@@ -32,6 +33,7 @@ impl Backend {
             home,
             client: None,
             warmed: false,
+            guest_started_host: false,
             managed_hash: None,
             principals: HashMap::new(),
         }
@@ -65,13 +67,17 @@ impl Backend {
             return Ok(supplied);
         }
         if std::env::var_os("SE_SESSION").is_none() {
-            self.ensure_guest(Instant::now())?;
+            let started_host = self.ensure_guest(Instant::now())?;
+            self.guest_started_host |= started_host;
+            let policy = crate::ipc::PreReplyPolicy::from_autostart(self.guest_started_host);
             return self
                 .client
                 .as_ref()
                 .and_then(crate::ipc::session::SessionForwarder::guest_ticket)
                 .map(|ticket| Some(Arc::clone(&ticket.secret)))
-                .ok_or_else(|| invalid_capability("host did not issue a guest ticket"));
+                .ok_or_else(|| {
+                    policy.map_pre_reply(invalid_capability("host did not issue a guest ticket"))
+                });
         }
         let home = crate::bootstrap::state_home(self.home.clone())?;
         let secret = crate::bootstrap::session_input(&home)?
@@ -85,7 +91,9 @@ impl Backend {
         Ok(Some(Arc::new(secret)))
     }
     fn drop_leased(&mut self) {
-        self.client.take_if(|client| client.is_leased());
+        if self.client.take_if(|client| client.is_leased()).is_some() {
+            self.guest_started_host = false;
+        }
     }
     /// A fresh authenticated read on every call: the contract is liveness, so
     /// this deliberately does not read the principal memo. During launch, a
@@ -149,11 +157,11 @@ impl Backend {
         secret: &Secret,
         operation: &AnyOp,
         started: Instant,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // An incomplete exchange consumed the retained channel; rediscover.
         self.client.take_if(|client| client.is_consumed());
         if self.client.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let cold = !self.warmed;
         let mut started_host = false;
@@ -190,7 +198,7 @@ impl Backend {
         .map_err(|e| crate::ipc::PreReplyPolicy::from_autostart(started_host).map_pre_reply(e))?;
         self.client = Some(connected);
         self.warmed = true;
-        Ok(())
+        Ok(started_host)
     }
 
     pub fn call(&mut self, secret: &Secret, operation: AnyOp) -> Result<serde_json::Value> {
@@ -211,10 +219,12 @@ impl Backend {
     fn call_once(&mut self, secret: &Secret, operation: AnyOp) -> Result<serde_json::Value> {
         let mut options = crate::route::execute::options();
         let started = Instant::now();
-        self.ensure_client(secret, &operation, started)?;
+        let started_host = std::mem::take(&mut self.guest_started_host)
+            | self.ensure_client(secret, &operation, started)?;
+        let policy = crate::ipc::PreReplyPolicy::from_autostart(started_host);
         // Discovery/authentication consume this call's original budget too.
         options.timeout = crate::ipc::mcp_timeout(&operation);
-        charge_elapsed(&mut options, started)?;
+        charge_elapsed(&mut options, started).map_err(|e| policy.map_pre_reply(e))?;
         let guest_project = self.client.as_ref().and_then(|client| {
             client.guest_ticket().and_then(|ticket| {
                 (ticket.secret.expose() == secret.expose()).then(|| ticket.project.clone())
@@ -223,15 +233,20 @@ impl Backend {
         let first = self
             .client
             .as_mut()
-            .ok_or_else(|| se_types::SeError::invalid("MCP IPC", "the retained session channel"))?
-            .forward(secret, operation.clone(), &options);
+            .ok_or_else(|| {
+                policy.map_pre_reply(se_types::SeError::invalid(
+                    "MCP IPC",
+                    "the retained session channel",
+                ))
+            })?
+            .forward(secret, operation.clone(), &options, policy);
         let output = match first {
             Err(error)
                 if guest_project.is_some()
                     && operation.meta().effect == se_core::registry::Effect::Read
                     && error.code() == se_types::Code::IpcUnavailable =>
             {
-                self.reconnect_guest(guest_project.as_ref(), operation, started)?
+                self.reconnect_guest(guest_project.as_ref(), operation, started, started_host)?
             }
             Err(error) if expired_session(&error) && std::env::var_os("SE_SESSION").is_some() => {
                 self.client = None;
@@ -239,13 +254,15 @@ impl Backend {
                     endpoint,
                     mut options,
                     ..
-                } = discover_endpoint(self.home.clone(), None, started, None)?;
+                } = discover_endpoint(self.home.clone(), None, started, None)
+                    .map_err(|e| policy.map_pre_reply(e))?;
                 let mut client = crate::ipc::session::SessionForwarder::connect_renewed(
                     &endpoint, secret, &options, false,
-                )?;
+                )
+                .map_err(|e| policy.map_pre_reply(e))?;
                 options.timeout = crate::ipc::mcp_timeout(&operation);
-                charge_elapsed(&mut options, started)?;
-                let output = client.forward(secret, operation, &options)?;
+                charge_elapsed(&mut options, started).map_err(|e| policy.map_pre_reply(e))?;
+                let output = client.forward(secret, operation, &options, policy)?;
                 self.client = Some(client);
                 output
             }
@@ -263,24 +280,34 @@ impl Backend {
         project: Option<&ProjectId>,
         operation: AnyOp,
         started: Instant,
+        prior_started: bool,
     ) -> Result<se_core::ops::AnyOutput> {
         self.client = None;
-        self.ensure_guest(started)?;
-        let missing = || invalid_capability("host did not issue a replacement guest ticket");
+        self.guest_started_host = false;
+        let started_host = prior_started
+            | self.ensure_guest(started).map_err(|e| {
+                crate::ipc::PreReplyPolicy::from_autostart(prior_started).map_pre_reply(e)
+            })?;
+        let policy = crate::ipc::PreReplyPolicy::from_autostart(started_host);
+        let missing = || {
+            policy.map_pre_reply(invalid_capability(
+                "host did not issue a replacement guest ticket",
+            ))
+        };
         let client = self.client.as_mut().ok_or_else(missing)?;
         let ticket = client.guest_ticket().ok_or_else(missing)?;
         if Some(&ticket.project) != project {
-            return Err(invalid_capability(
+            return Err(policy.map_pre_reply(invalid_capability(
                 "the registered project changed during reconnect",
-            ));
+            )));
         }
         let replacement = Arc::clone(&ticket.secret);
         let mut options = crate::route::execute::options();
-        charge_elapsed(&mut options, started)?;
-        client.forward(&replacement, operation, &options)
+        charge_elapsed(&mut options, started).map_err(|e| policy.map_pre_reply(e))?;
+        client.forward(&replacement, operation, &options, policy)
     }
 
-    fn ensure_guest(&mut self, started: Instant) -> Result<()> {
+    fn ensure_guest(&mut self, started: Instant) -> Result<bool> {
         self.client.take_if(|client| client.is_consumed());
         if self
             .client
@@ -288,7 +315,7 @@ impl Backend {
             .and_then(crate::ipc::session::SessionForwarder::guest_ticket)
             .is_some()
         {
-            return Ok(());
+            return Ok(false);
         }
         let op = AnyOp::ProjectStatus(ProjectStatus::default());
         let mut started_host = false;
@@ -313,7 +340,7 @@ impl Backend {
             })?,
         );
         self.warmed = true;
-        Ok(())
+        Ok(started_host)
     }
 }
 struct DiscoveredEndpoint {
