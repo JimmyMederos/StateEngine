@@ -10,6 +10,7 @@
 //!   seat active; reporting `idle` passes the `if_idle` guard
 #![cfg(target_os = "linux")]
 
+#[allow(dead_code)]
 #[path = "support/owner_ipc.rs"]
 mod owner_ipc;
 
@@ -388,7 +389,10 @@ fn verify_idle_stop_and_already_stopped(f: &ManagedFixture, wrong_session: &str)
     )
 }
 
-fn verify_active_turn_and_idempotency(f: &ManagedFixture, wrong_session: &str) -> Check {
+fn verify_active_turn_refusal(
+    f: &ManagedFixture,
+    wrong_session: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
     fs::write(f.gate.join("mode"), "hold")?;
     let _ = fs::remove_file(f.gate.join("turn_started"));
     let _ = fs::remove_file(f.gate.join("release_turn"));
@@ -468,8 +472,10 @@ fn verify_active_turn_and_idempotency(f: &ManagedFixture, wrong_session: &str) -
     let stopped_s2 = wait_for_stop_if_idle_success(f, None, "s-retry-same-key")?;
     assert_eq!(stopped_s2["result"], "stopped", "{stopped_s2}");
     assert_eq!(stopped_s2["target"]["session_id"], s2, "{stopped_s2}");
+    Ok(s2)
+}
 
-    // Same-key replay after a new busy session starts returns s2's receipt without touching s3.
+fn verify_same_key_replay_and_reuse(f: &ManagedFixture, prior_session: &str) -> Check {
     let _ = fs::remove_file(f.gate.join("turn_started"));
     let _ = fs::remove_file(f.gate.join("release_turn"));
     let s3 = launch_worker(f, Some("second held turn"), "l-busy-3")?;
@@ -487,7 +493,7 @@ fn verify_active_turn_and_idempotency(f: &ManagedFixture, wrong_session: &str) -
         Some("s-retry-same-key"),
     )?;
     assert_eq!(replayed.value["result"], "stopped");
-    assert_eq!(replayed.value["target"]["session_id"], s2);
+    assert_eq!(replayed.value["target"]["session_id"], prior_session);
 
     let reused = ipc_owner_op(
         &f.home,
@@ -517,6 +523,11 @@ fn verify_active_turn_and_idempotency(f: &ManagedFixture, wrong_session: &str) -
     let stopped_s3 = wait_for_stop_if_idle_success(f, Some(&s3), "s-stop-s3")?;
     assert_eq!(stopped_s3["result"], "stopped");
     Ok(())
+}
+
+fn verify_active_turn_and_idempotency(f: &ManagedFixture, wrong_session: &str) -> Check {
+    let s2 = verify_active_turn_refusal(f, wrong_session)?;
+    verify_same_key_replay_and_reuse(f, &s2)
 }
 
 fn verify_pending_tool_approval(f: &ManagedFixture) -> Check {
@@ -594,6 +605,122 @@ fn agent_stop_if_idle_managed_active_turn_approval_and_preconditions() -> Check 
     verify_pending_tool_approval(&f)
 }
 
+fn verify_busy_external_seat_refusals(
+    root: &Path,
+    home: &Path,
+    repo: &Path,
+    project_id: &str,
+    agent_id: &str,
+    ext_session: &str,
+) -> Check {
+    let wrong_session = SessionId::from_parts(1_700_000_000_000, [0x99; 10])?.to_string();
+    let ext_busy = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": agent_id,
+            "if_idle": true,
+            "idempotency_key": "s-ext-busy",
+        }),
+        Some("s-ext-busy"),
+    )
+    .err()
+    .ok_or("agent.stop if_idle on busy external seat must refuse")?;
+    assert_stop_conflict(&ext_busy, StopConflictReason::AtWork, Some(ext_session))?;
+
+    let show_busy = run_se_json(root, home, repo, None, &["agent", "show", "main"])?;
+    assert_eq!(
+        show_busy["agent"]["value"]["external_seat"]["state"],
+        "active"
+    );
+    assert_eq!(
+        show_busy["agent"]["value"]["external_seat"]["activity"],
+        "busy"
+    );
+
+    let ext_wrong = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": agent_id,
+            "expected_session_id": wrong_session,
+            "if_idle": true,
+            "idempotency_key": "s-ext-wrong",
+        }),
+        Some("s-ext-wrong"),
+    )
+    .err()
+    .ok_or("wrong expected_session_id on busy external seat must refuse")?;
+    assert_stop_conflict(
+        &ext_wrong,
+        StopConflictReason::AnotherSession,
+        Some(ext_session),
+    )
+}
+
+fn verify_idle_and_revoked_external_seat(
+    home: &Path,
+    project_id: &str,
+    parsed_project: &ProjectId,
+    agent_id: &str,
+    seat_session: &SessionId,
+    witness: se_host::client::BlockingConnection,
+) -> Check {
+    let ext_session = seat_session.to_string();
+    let _ = ipc_owner_external(
+        home,
+        ExternalRequest::SessionActivity {
+            project: Some(parsed_project.clone()),
+            agent: Some("main".into()),
+            session_id: Some(seat_session.clone()),
+            state: ActivityState::Idle,
+        },
+    )?;
+    let ext_idle = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": agent_id,
+            "expected_session_id": ext_session,
+            "if_idle": true,
+            "idempotency_key": "s-ext-idle",
+        }),
+        Some("s-ext-idle"),
+    )?;
+    assert_eq!(
+        ext_idle.value["result"], "unwitnessed",
+        "{}",
+        ext_idle.value
+    );
+
+    let _ = ipc_owner_external(
+        home,
+        ExternalRequest::Revoke {
+            project: Some(parsed_project.clone()),
+            agent: "main".into(),
+        },
+    )?;
+    drop(witness);
+
+    let ext_ended = ipc_owner_op(
+        home,
+        Some(project_id),
+        "agent.stop",
+        json!({
+            "target_agent_id": agent_id,
+            "expected_session_id": ext_session,
+            "if_idle": true,
+            "idempotency_key": "s-ext-ended",
+        }),
+        Some("s-ext-ended"),
+    )?;
+    assert_eq!(ext_ended.value["result"], "already-stopped");
+    Ok(())
+}
+
 #[test]
 fn agent_stop_if_idle_external_seat_busy_vs_idle() -> Check {
     let root = TempRoot::new("stop-if-idle-ext")?;
@@ -626,7 +753,6 @@ fn agent_stop_if_idle_external_seat_busy_vs_idle() -> Check {
     let parsed_project: ProjectId = project_id.parse()?;
     let (witness, seat) = open_external_seat_on_home(&home, &parsed_project, "main")?;
     let ext_session = seat.session_id.to_string();
-    let wrong_session = SessionId::from_parts(1_700_000_000_000, [0x99; 10])?.to_string();
 
     let _ = ipc_owner_external(
         &home,
@@ -637,100 +763,20 @@ fn agent_stop_if_idle_external_seat_busy_vs_idle() -> Check {
             state: ActivityState::Busy,
         },
     )?;
-
-    let ext_busy = ipc_owner_op(
+    verify_busy_external_seat_refusals(
+        root.path(),
         &home,
-        Some(&project_id),
-        "agent.stop",
-        json!({
-            "target_agent_id": agent_id,
-            "if_idle": true,
-            "idempotency_key": "s-ext-busy",
-        }),
-        Some("s-ext-busy"),
+        &repo,
+        &project_id,
+        &agent_id,
+        &ext_session,
+    )?;
+    verify_idle_and_revoked_external_seat(
+        &home,
+        &project_id,
+        &parsed_project,
+        &agent_id,
+        &seat.session_id,
+        witness,
     )
-    .err()
-    .ok_or("agent.stop if_idle on busy external seat must refuse")?;
-    assert_stop_conflict(&ext_busy, StopConflictReason::AtWork, Some(&ext_session))?;
-
-    let show_busy = run_se_json(root.path(), &home, &repo, None, &["agent", "show", "main"])?;
-    assert_eq!(
-        show_busy["agent"]["value"]["external_seat"]["state"],
-        "active"
-    );
-    assert_eq!(
-        show_busy["agent"]["value"]["external_seat"]["activity"],
-        "busy"
-    );
-
-    let ext_wrong = ipc_owner_op(
-        &home,
-        Some(&project_id),
-        "agent.stop",
-        json!({
-            "target_agent_id": agent_id,
-            "expected_session_id": wrong_session,
-            "if_idle": true,
-            "idempotency_key": "s-ext-wrong",
-        }),
-        Some("s-ext-wrong"),
-    )
-    .err()
-    .ok_or("wrong expected_session_id on busy external seat must refuse")?;
-    assert_stop_conflict(
-        &ext_wrong,
-        StopConflictReason::AnotherSession,
-        Some(&ext_session),
-    )?;
-
-    let _ = ipc_owner_external(
-        &home,
-        ExternalRequest::SessionActivity {
-            project: Some(parsed_project.clone()),
-            agent: Some("main".into()),
-            session_id: Some(seat.session_id.clone()),
-            state: ActivityState::Idle,
-        },
-    )?;
-    let ext_idle = ipc_owner_op(
-        &home,
-        Some(&project_id),
-        "agent.stop",
-        json!({
-            "target_agent_id": agent_id,
-            "expected_session_id": ext_session,
-            "if_idle": true,
-            "idempotency_key": "s-ext-idle",
-        }),
-        Some("s-ext-idle"),
-    )?;
-    assert_eq!(
-        ext_idle.value["result"], "unwitnessed",
-        "{}",
-        ext_idle.value
-    );
-
-    let _ = ipc_owner_external(
-        &home,
-        ExternalRequest::Revoke {
-            project: Some(parsed_project),
-            agent: "main".into(),
-        },
-    )?;
-    drop(witness);
-
-    let ext_ended = ipc_owner_op(
-        &home,
-        Some(&project_id),
-        "agent.stop",
-        json!({
-            "target_agent_id": agent_id,
-            "expected_session_id": ext_session,
-            "if_idle": true,
-            "idempotency_key": "s-ext-ended",
-        }),
-        Some("s-ext-ended"),
-    )?;
-    assert_eq!(ext_ended.value["result"], "already-stopped");
-    Ok(())
 }
