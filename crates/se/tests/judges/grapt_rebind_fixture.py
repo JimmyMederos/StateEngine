@@ -1,7 +1,10 @@
 """Launch a native contract fixture, restart it, and reconcile uncertain mail."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import json
+import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -85,6 +88,52 @@ def force_with_version_switch(f, prefix, images, profile):
     assert service_executable == images / 'secode-server', registration
 
 
+def shutdown_before_ready(f, images):
+    (images / 'hold-ready').touch()
+
+    def recorded_service():
+        pid = read_json(images / 'waiting-pid')
+        for path in (f.home / 'secode').glob('*.json'):
+            service = (read_json(path) or {}).get('service') or {}
+            checkpoint = service.get('checkpoint', {})
+            if pid and checkpoint.get('kind') == 'process':
+                assert checkpoint['value']['root']['pid'] == pid
+                return pid
+        return None
+
+    # Before client exec, owner IPC must withhold admission because caller
+    # ancestry is not yet provable. Use the foreground host's local drain.
+    f.close()
+    command = [str(f.se), '--home', str(f.home), 'up', '--foreground', '--json']
+    with (f.root / 'foreground.log').open('wb') as log:
+        host = subprocess.Popen(command, cwd=f.repo, env=f.env, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log)
+    endpoint = f.home / 'endpoint.json'
+    try:
+        wait_value('foreground host', lambda: endpoint.exists(), timeout=30)
+        assert f.ok('status')['runtime']['process']['pid'] == host.pid
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(launch, f, images)
+            pid = wait_value('live service checkpoint', recorded_service, timeout=20)
+            assert not pending.done() and not exited(pid)
+            assert not list((f.home / 'secode-profiles').glob('*/profile/serve-ready.json'))
+            actual = Path(f'/proc/{host.pid}/cmdline').read_bytes().split(b'\0')[:-1]
+            assert actual == [os.fsencode(arg) for arg in command]
+            started = time.monotonic()
+            host.send_signal(signal.SIGINT)
+            status = host.wait(timeout=75)
+            elapsed = time.monotonic() - started
+            refused = pending.result(timeout=5)
+            assert elapsed < 15, ('shutdown waited for launch readiness', elapsed)
+            assert status == 0, (f.root / 'foreground.log').read_text()
+            assert refused.returncode != 0 and b'commit-outcome-unknown' not in refused.stdout, refused
+            assert not endpoint.exists() and exited(pid), 'service survived host shutdown'
+    finally:
+        if host.poll() is None:
+            f.close()
+            host.wait(timeout=35)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--se', type=Path, required=True)
@@ -92,6 +141,7 @@ def main():
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--versioned', action='store_true')
     parser.add_argument('--force-pair', action='store_true')
+    parser.add_argument('--shutdown-before-ready', action='store_true')
     args = parser.parse_args()
     version = 'b' * 40
     prefix = args.root / 'images'
@@ -128,6 +178,10 @@ def main():
     closed = False
     original_exited = False
     try:
+        if args.shutdown_before_ready:
+            shutdown_before_ready(f, images)
+            closed = True
+            return
         launched = launch(f, images)
         assert launched.returncode == 0, (launched.stdout, launched.stderr)
         profile = wait_value('private profile', lambda: next(iter((f.home / 'secode-profiles').glob('*/profile')), None))

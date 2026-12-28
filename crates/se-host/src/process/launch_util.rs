@@ -75,12 +75,12 @@ impl LaunchCoordinator {
             kind: harness.kind(),
             command: command.executable.clone(),
         };
-        harness
-            .probe_direct(
+        self.preflight
+            .readiness(harness.probe_direct(
                 request,
                 qualification,
                 call(self.store.generation, deadline)?,
-            )
+            ))
             .await?;
         Ok(command)
     }
@@ -125,8 +125,9 @@ impl LaunchCoordinator {
             kind: harness.kind(),
             command: image,
         };
-        match harness
-            .probe_direct(probe, stamp, call(self.store.generation, deadline)?)
+        match self
+            .preflight
+            .readiness(harness.probe_direct(probe, stamp, call(self.store.generation, deadline)?))
             .await
         {
             Ok(_) => Ok(false),

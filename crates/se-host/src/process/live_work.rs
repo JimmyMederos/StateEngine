@@ -181,6 +181,52 @@ pub(super) mod tests {
         Ok(plans)
     }
 
+    #[test]
+    fn shutdown_interrupts_queued_launch_and_delegation_without_unlocking_the_owner() -> Check {
+        let f = rooted_agent()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let coordinator =
+                LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+            {
+                let deadline = bound()?;
+                let admission = coordinator.owner_project_admission(&f.project);
+                let key = "queued-delegation".parse()?;
+                let _agent = coordinator
+                    .lock_agent_launch(&f.project, &f.a, &deadline)
+                    .await?;
+                let _request = coordinator
+                    .lock_delegation(&admission, &key, &deadline)
+                    .await?;
+                let queued = async {
+                    tokio::join!(
+                        coordinator.lock_agent_launch(&f.project, &f.a, &deadline),
+                        coordinator.lock_delegation(&admission, &key, &deadline)
+                    )
+                };
+                tokio::pin!(queued);
+                // Poll both waiters into the queues before firing shutdown.
+                tokio::select! { biased;
+                    _ = &mut queued => return Err("competing locks acquired".into()),
+                    () = std::future::ready(()) => {}
+                }
+                coordinator.stop_startups(&deadline).await?;
+                let (agent, request) = tokio::time::timeout(Duration::from_secs(1), queued).await?;
+                for result in [agent, request] {
+                    assert_eq!(
+                        result.err().ok_or("acquired after shutdown")?.code(),
+                        se_types::Code::Cancelled
+                    );
+                }
+            }
+            drop(coordinator);
+            release_host(&f, host).await
+        })
+    }
+
     /// Protects: a launch, a delegation and a cancellation are live work before
     /// they have any job. A conditional stop spares each one; once they are
     /// over it closes the coordinator, which then takes on no other.

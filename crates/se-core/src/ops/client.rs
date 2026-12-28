@@ -1,4 +1,4 @@
-//! The native human viewer uses the same bounded records as a remote client.
+//! Client call budgets and the bounded records shared by local and remote viewers.
 use super::inputs::Validate;
 use schemars::JsonSchema;
 use se_types::{Result, SeError, remote::RemoteWatch};
@@ -34,4 +34,67 @@ impl Validate for ClientWatchCall {
         }
         Ok(())
     }
+}
+
+/// The operation selects a budget. Each transport supplies its own deadlines.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallBudget {
+    Ordinary,
+    Launch,
+    Watch,
+    MailWait(u64),
+    Erasure,
+}
+
+// Keep the wire names and the exhaustive typed match together. A new
+// operation must choose a budget even if it has no CLI or MCP exposure.
+macro_rules! call_budgets {
+    (launch: [$($launch:ident),+], ordinary: [$($ordinary:ident),+ $(,)?]) => {
+        pub const LAUNCH_NAMES: &[&str] = &[$(super::$launch::META.name),+];
+
+        impl super::AnyOp {
+            pub fn call_budget(&self) -> CallBudget {
+                use super::AnyOp::*;
+                match self {
+                    $($launch(_))|+ => CallBudget::Launch,
+                    ClientWatch(_) | RemoteWatch(_) => CallBudget::Watch,
+                    MessageWait(input) => CallBudget::MailWait(input.bounded_timeout_seconds()),
+                    StoreForget(_) => CallBudget::Erasure,
+                    // Remote handoffs keep the ordinary 30s call bound. The local
+                    // supervisor's provider startup budget applies only on this host.
+                    RemoteLaunch(_) | RemoteDelegate(_) => CallBudget::Ordinary,
+                    #[cfg(feature = "import")]
+                    ImportNode(_) => CallBudget::Ordinary,
+                    $($ordinary(_))|+ => CallBudget::Ordinary,
+                }
+            }
+        }
+    };
+}
+
+call_budgets! {
+    launch: [AgentLaunch, DelegateStart, ChiefLaunch, ChiefResume],
+    ordinary: [
+        AtlasAugment, AtlasAsk, AtlasFind, AtlasInspect,
+        AtlasRefs, AtlasImpact, AtlasChanges, AtlasMap,
+        AtlasCoverage, AtlasOutline, AtlasTrace, AtlasCallers,
+        AtlasCalls, RemotePrepareSend, RemoteList, RemoteAtlas,
+        RemoteStop, RemoteSend, MetaVersion, MetaHelp,
+        MetaGuide, MetaSchema, IdentityWhoami, ProjectInit,
+        CaptainSet, CaptainClear, AssignmentWrite, AssignmentList,
+        ChiefInit, ChiefShow, ChiefAttach, ChiefRevoke,
+        ChiefStatus, ChiefStop, ChiefSend, ChiefAssign,
+        ChiefWake, ChiefInbox, ChiefRead, ChiefDismiss,
+        ChiefEscalate, CaptainShow, ProjectMove, WorktreeRemove,
+        DiagnosticBundle, DoctorInspect, DoctorRepair, ProjectStatus,
+        EventRead, HistoryList, HistorySearch, MessageSend,
+        MessageRead, MessageAck, MessageDismiss, MessageList,
+        MessageInbox, WorkingStateGet, SessionPublishTurn, WorkingStateSet,
+        HookClaude, RuntimeUp, RuntimeDown, Uninstall,
+        AgentCreate, AgentRename, AgentConfigure, Resume,
+        HandoffExport, SessionContext, AgentList, AgentStop,
+        AgentWake, DelegateCancel, StoreRestore, ProjectRemove,
+        AgentShow, ConfigGet, ConfigSet, HarnessAdd,
+        DelegationSet, HarnessList, ConfigList,
+    ]
 }

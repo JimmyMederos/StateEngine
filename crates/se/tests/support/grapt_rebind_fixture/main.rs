@@ -186,7 +186,18 @@ fn main_impl() -> Check {
             println!("{}", registration(&profile(&args)?)?);
             Ok(())
         }
-        Some("serve-service") => server::serve(profile(&args)?, false),
+        Some("serve-service") => {
+            let marker = env::current_exe()?.with_file_name("hold-ready");
+            if marker.try_exists()? {
+                fs::write(
+                    marker.with_file_name("waiting-pid"),
+                    std::process::id().to_string(),
+                )?;
+                std::thread::park_timeout(Duration::from_secs(80));
+                return Err("fixture never received shutdown".into());
+            }
+            server::serve(profile(&args)?, false)
+        }
         Some("retire-service") => retire_service(&args),
         Some("fixture-restart") => server::serve(profile(&args)?, true),
         Some("run") => run_client(&args),
