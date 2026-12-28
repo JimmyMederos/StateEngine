@@ -11,12 +11,38 @@ use std::{
     pin::Pin,
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 use tokio::sync::watch;
 
 const MAX_CONTROLS_PER_CLASS: usize = 128;
+
+/// Explicit algebraic retention class for a finished supervised control request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ControlOutcome {
+    /// Finished and committed (non-retryable receipt). Pruned FIFO only when
+    /// committed receipts exceed `MAX_CONTROLS_PER_CLASS`; never displaced by polls.
+    Committed,
+    /// Finished with a real partial/unproved mutation, unknown commit status, or
+    /// pending successor launch. Retryable and never evicted until settled.
+    PartialRetryable,
+    /// Finished with zero durable mutation (`ErrorCommitted::No` refusal or a
+    /// read-only unwitnessed external-seat stop). Retryable and pruned FIFO in
+    /// its own bounded uncommitted class without displacing committed receipts.
+    UncommittedPoll,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ControlPhase {
+    InFlight,
+    Finished(ControlOutcome),
+}
+
+struct ControlMeta {
+    phase: ControlPhase,
+    seq: u64,
+}
 
 #[derive(Default)]
 struct ControlsInner {
@@ -43,36 +69,34 @@ impl Controls {
         Ok(())
     }
 
+    fn next_seq(&self) -> u64 {
+        self.0.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn prune_finished(&self) {
         let Ok(mut controls) = self.0.entries.lock() else {
             return;
         };
-        prune_class(&mut controls, true);
-        prune_class(&mut controls, false);
+        prune_class(&mut controls, ControlOutcome::UncommittedPoll);
+        prune_class(&mut controls, ControlOutcome::Committed);
     }
 }
 
-/// Bound finished entries in each class separately so uncommitted polls
-/// (`ErrorCommitted::No` refusals and zero-mutation `unwitnessed` external stops)
-/// can never displace committed stop receipts or exhaust admission capacity.
-fn prune_class(controls: &mut BTreeMap<String, Arc<Control>>, uncommitted: bool) {
+/// Bound finished entries in each class separately by transition sequence so
+/// uncommitted polls can never displace committed stop receipts or exhaust
+/// admission capacity, and a retried key that commits refreshes its FIFO position.
+fn prune_class(controls: &mut BTreeMap<String, Arc<Control>>, target: ControlOutcome) {
     loop {
         let mut count = 0usize;
         let mut oldest: Option<(u64, String)> = None;
         for (key, control) in controls.iter() {
-            if control.ready.borrow().is_none() {
+            let Ok(meta) = control.meta.lock() else {
                 continue;
-            }
-            let is_uncommitted = control.evictable.load(Ordering::Acquire);
-            let matches_class = if uncommitted {
-                is_uncommitted
-            } else {
-                !is_uncommitted && !control.retryable.load(Ordering::Acquire)
             };
-            if matches_class {
+            if meta.phase == ControlPhase::Finished(target) {
                 count += 1;
-                if oldest.as_ref().is_none_or(|(seq, _)| control.seq < *seq) {
-                    oldest = Some((control.seq, key.clone()));
+                if oldest.as_ref().is_none_or(|(seq, _)| meta.seq < *seq) {
+                    oldest = Some((meta.seq, key.clone()));
                 }
             }
         }
@@ -88,15 +112,16 @@ fn prune_class(controls: &mut BTreeMap<String, Arc<Control>>, uncommitted: bool)
 
 /// Each attempt receives the boundary permit of the request that starts it, so
 /// a retry needing a new admission never reuses an earlier, revoked permit.
-type Retry = dyn Fn(Deadline, StopFence) -> Pin<Box<dyn Future<Output = Result<AnyOutput>> + Send>>
+type Retry = dyn Fn(
+        Deadline,
+        StopFence,
+    ) -> Pin<Box<dyn Future<Output = Result<(AnyOutput, ControlOutcome)>> + Send>>
     + Send
     + Sync;
 struct Control {
-    seq: u64,
     intent: [u8; 32],
     execute: Arc<Retry>,
-    retryable: AtomicBool,
-    evictable: AtomicBool,
+    meta: Mutex<ControlMeta>,
     ready: watch::Sender<Option<std::result::Result<AnyOutput, ErrorBody>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -166,26 +191,38 @@ impl LaunchCoordinator {
                     "the original operation, target and options",
                 ));
             }
-            let retry =
-                control.ready.borrow().is_some() && control.retryable.load(Ordering::Acquire);
+            let mut meta = control.meta.lock().map_err(|_| {
+                SeError::invalid("process request metadata", "an unpoisoned control slot")
+            })?;
+            let retry = matches!(
+                meta.phase,
+                ControlPhase::Finished(
+                    ControlOutcome::PartialRetryable | ControlOutcome::UncommittedPoll
+                )
+            );
             if retry {
                 // Clear under the registry lock: another caller joins this
                 // attempt instead of starting a second cleanup concurrently.
                 control.ready.send_replace(None);
-                control.retryable.store(false, Ordering::Release);
-                control.evictable.store(false, Ordering::Release);
+                meta.phase = ControlPhase::InFlight;
+                meta.seq = self.controls.next_seq();
             }
+            drop(meta);
             Ok((control.clone(), retry))
         } else {
-            // Only in-flight requests and non-evictable retryable cleanups count
+            // Only in-flight requests and post-mutation retryable cleanups count
             // toward live admission capacity; finished committed receipts are
             // never evicted to admit new polls.
             let active_or_partial = controls
                 .values()
                 .filter(|c| {
-                    c.ready.borrow().is_none()
-                        || (c.retryable.load(Ordering::Acquire)
-                            && !c.evictable.load(Ordering::Acquire))
+                    c.meta.lock().map_or(true, |m| {
+                        matches!(
+                            m.phase,
+                            ControlPhase::InFlight
+                                | ControlPhase::Finished(ControlOutcome::PartialRetryable)
+                        )
+                    })
                 })
                 .count();
             if active_or_partial >= MAX_CONTROLS_PER_CLASS {
@@ -194,13 +231,14 @@ impl LaunchCoordinator {
                     "finish retained requests before submitting more",
                 ));
             }
-            let seq = self.controls.0.next_seq.fetch_add(1, Ordering::Relaxed);
+            let seq = self.controls.next_seq();
             let control = Arc::new(Control {
-                seq,
                 intent,
                 execute,
-                retryable: AtomicBool::new(false),
-                evictable: AtomicBool::new(false),
+                meta: Mutex::new(ControlMeta {
+                    phase: ControlPhase::InFlight,
+                    seq,
+                }),
                 ready: watch::channel(None).0,
                 task: Mutex::new(None),
             });
@@ -217,12 +255,20 @@ impl LaunchCoordinator {
         deadline: &Deadline,
         execute: impl Fn(Deadline) -> F + Send + Sync + 'static,
     ) -> Result<AnyOutput> {
-        self.supervise_fenced(key, intent, None, deadline, move |deadline, _| {
-            execute(deadline)
+        let execute = Arc::new(execute);
+        self.supervise_fenced_classified(key, intent, None, deadline, move |deadline, _| {
+            let execute = Arc::clone(&execute);
+            async move {
+                let output = execute(deadline).await?;
+                let outcome = default_output_outcome(&output);
+                Ok((output, outcome))
+            }
         })
         .await
     }
-    pub(super) async fn supervise_fenced<F: Future<Output = Result<AnyOutput>> + Send + 'static>(
+    pub(super) async fn supervise_fenced_classified<
+        F: Future<Output = Result<(AnyOutput, ControlOutcome)>> + Send + 'static,
+    >(
         &self,
         key: String,
         intent: [u8; 32],
@@ -247,23 +293,29 @@ impl LaunchCoordinator {
                 (control.execute)(deadline.retained(), fence),
             );
             // Built before spawning: an abort before the first poll still drops it.
-            let attempt = Attempt(Some(owned));
             let controls = self.controls.clone();
+            let attempt = Attempt(Some((owned, controls)));
             let task = self.store.pool.handle().spawn(async move {
                 if let Some(previous) = previous
                     && let Err(failure) = previous.await
                 {
                     attempt.finish(
                         Err(error("retained request join", failure).body),
-                        true,
-                        false,
+                        ControlOutcome::PartialRetryable,
                     );
                     return;
                 }
-                let result = job.await;
-                let (retry, evictable) = classify_control_outcome(&result);
-                attempt.finish(result.map_err(|e| e.body), retry, evictable);
-                controls.prune_finished();
+                match job.await {
+                    Ok((output, outcome)) => attempt.finish(Ok(output), outcome),
+                    Err(err) => {
+                        let outcome = if err.committed() == ErrorCommitted::No {
+                            ControlOutcome::UncommittedPoll
+                        } else {
+                            ControlOutcome::PartialRetryable
+                        };
+                        attempt.finish(Err(err.body), outcome);
+                    }
+                }
             });
             *control
                 .task
@@ -321,26 +373,16 @@ impl LaunchCoordinator {
     }
 }
 
-/// Classify whether a finished control outcome is retryable and whether it left
-/// zero durable mutation so it belongs to the bounded uncommitted eviction class.
-fn classify_control_outcome(result: &Result<AnyOutput>) -> (bool, bool) {
-    match result {
-        Ok(AnyOutput::AgentStop(output)) => {
-            let retry = !output.value.complete;
-            let evictable = retry
-                && output.value.result == "unwitnessed"
-                && output.value.event_id.is_none()
-                && output.value.method.is_none()
-                && output.value.stops.is_none();
-            (retry, evictable)
-        }
+fn default_output_outcome(output: &AnyOutput) -> ControlOutcome {
+    match output {
+        AnyOutput::AgentStop(stop) if !stop.value.complete => ControlOutcome::PartialRetryable,
         // Rejoin the original successor job, retaining any achieved stop report.
-        Ok(AnyOutput::AgentLaunch(output)) => (
-            matches!(&output.value, se_core::ops::LaunchReply::Pending(_)),
-            false,
-        ),
-        Err(err) => (true, err.committed() == ErrorCommitted::No),
-        _ => (false, false),
+        AnyOutput::AgentLaunch(launch)
+            if matches!(&launch.value, se_core::ops::LaunchReply::Pending(_)) =>
+        {
+            ControlOutcome::PartialRetryable
+        }
+        _ => ControlOutcome::Committed,
     }
 }
 
@@ -349,26 +391,30 @@ fn classify_control_outcome(result: &Result<AnyOutput>) -> (bool, bool) {
 /// key can retry instead of waiting as if it were still running. A finished
 /// attempt has already given up this right, so it never writes into a later
 /// attempt for the same key.
-struct Attempt(Option<Arc<Control>>);
+struct Attempt(Option<(Arc<Control>, Controls)>);
 impl Attempt {
     fn finish(
         mut self,
         result: std::result::Result<AnyOutput, ErrorBody>,
-        retry: bool,
-        evictable: bool,
+        outcome: ControlOutcome,
     ) {
-        if let Some(control) = self.0.take() {
-            control.evictable.store(evictable, Ordering::Release);
-            control.retryable.store(retry, Ordering::Release);
+        if let Some((control, controls)) = self.0.take() {
+            if let Ok(mut meta) = control.meta.lock() {
+                meta.phase = ControlPhase::Finished(outcome);
+                meta.seq = controls.next_seq();
+            }
             control.ready.send_replace(Some(result));
+            controls.prune_finished();
         }
     }
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if let Some(control) = self.0.take() {
-            control.evictable.store(false, Ordering::Release);
-            control.retryable.store(true, Ordering::Release);
+        if let Some((control, controls)) = self.0.take() {
+            if let Ok(mut meta) = control.meta.lock() {
+                meta.phase = ControlPhase::Finished(ControlOutcome::PartialRetryable);
+                meta.seq = controls.next_seq();
+            }
             control.ready.send_replace(Some(Err(error(
                 "retained request join",
                 "the request task ended without publishing a result",
@@ -383,6 +429,7 @@ impl Drop for Attempt {
 fn shutdown_releases_the_caller_but_joins_the_retained_control()
 -> crate::runtime::test_support::Check {
     use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
     let f = super::live_work::tests::rooted_agent()?;
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -469,7 +516,6 @@ fn uncommitted_polls_never_evict_committed_receipts_or_wedge_capacity()
         let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
         let deadline = bound()?;
 
-        // Fill all 128 committed receipt slots.
         for idx in 0..128u32 {
             let key = format!("completed-{idx}");
             let out = sample_stop_output(&key, "stopped", true)?;
@@ -481,7 +527,6 @@ fn uncommitted_polls_never_evict_committed_receipts_or_wedge_capacity()
                 .await?;
         }
 
-        // Submit 140 fresh-key StateConflict (ErrorCommitted::No) polls.
         for idx in 0..140u32 {
             let err = coordinator
                 .supervise_control(format!("refused-{idx}"), [2; 32], &deadline, |_| async {
@@ -494,14 +539,13 @@ fn uncommitted_polls_never_evict_committed_receipts_or_wedge_capacity()
             assert_eq!(err.committed(), ErrorCommitted::No);
         }
 
-        // Submit 140 fresh-key idle external unwitnessed polls (complete=false, zero mutation).
         for idx in 0..140u32 {
             let key = format!("ext-unwitnessed-{idx}");
             let out = sample_stop_output(&key, "unwitnessed", false)?;
             let reply = coordinator
-                .supervise_control(key, [3; 32], &deadline, move |_| {
+                .supervise_fenced_classified(key, [3; 32], None, &deadline, move |_, _| {
                     let out = out.clone();
-                    async move { Ok(out) }
+                    async move { Ok((out, ControlOutcome::UncommittedPoll)) }
                 })
                 .await?;
             assert!(matches!(reply, AnyOutput::AgentStop(_)));
@@ -518,37 +562,107 @@ fn uncommitted_polls_never_evict_committed_receipts_or_wedge_capacity()
             assert!(matches!(replayed, AnyOutput::AgentStop(_)));
         }
 
-        // A retained pre-mutation refusal can still settle cleanly on identical-option retry.
-        let retry_busy = Arc::new(AtomicBool::new(true));
-        let retry_flag = retry_busy.clone();
-        let retry_out = sample_stop_output("retry-same-key", "stopped", true)?;
-        let err = coordinator
-            .supervise_control("retry-same-key".into(), [4; 32], &deadline, move |_| {
-                let retry_flag = retry_flag.clone();
-                let retry_out = retry_out.clone();
-                async move {
-                    if retry_flag.load(Ordering::Acquire) {
-                        Err(stop_at_work_conflict(None, "active turn"))
-                    } else {
-                        Ok(retry_out)
-                    }
-                }
-            })
-            .await
-            .err()
-            .ok_or("retry-same-key must refuse while busy")?;
-        assert_eq!(err.code(), Code::StateConflict);
-        retry_busy.store(false, Ordering::Release);
+        assert!(coordinator.shutdown(&deadline).await?.complete);
+        drop(coordinator);
+        release_host(&f, host).await
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn post_mutation_unwitnessed_stays_partial_retryable() -> crate::runtime::test_support::Check {
+    use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
+    use se_core::ops::stop_plan::stop_at_work_conflict;
+    let f = super::live_work::tests::rooted_agent()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let host = prepared_host(&f, &rt).await?;
+        let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+        let deadline = bound()?;
+        let post_mut_out = sample_stop_output("post-mut", "unwitnessed", false)?;
+        let _ = coordinator
+            .supervise_fenced_classified(
+                "post-mut".into(),
+                [9; 32],
+                None,
+                &deadline,
+                move |_, _| {
+                    let out = post_mut_out.clone();
+                    async move { Ok((out, ControlOutcome::PartialRetryable)) }
+                },
+            )
+            .await?;
+        for idx in 0..140u32 {
+            let _ = coordinator
+                .supervise_control(format!("poll-{idx}"), [8; 32], &deadline, |_| async {
+                    Err(stop_at_work_conflict(None, "busy"))
+                })
+                .await;
+        }
+        assert!(
+            coordinator
+                .controls
+                .0
+                .entries
+                .lock()
+                .map_err(|_| "poisoned")?
+                .contains_key("post-mut"),
+            "PartialRetryable post-mutation entry must never be evicted by polls"
+        );
+        assert!(coordinator.shutdown(&deadline).await?.complete);
+        drop(coordinator);
+        release_host(&f, host).await
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn retried_commit_refreshes_fifo_eviction_order() -> crate::runtime::test_support::Check {
+    use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
+    use se_core::ops::stop_plan::stop_at_work_conflict;
+    let f = super::live_work::tests::rooted_agent()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let host = prepared_host(&f, &rt).await?;
+        let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+        let deadline = bound()?;
+        assert!(
+            coordinator
+                .supervise_fenced_classified("retry-k".into(), [7; 32], None, &deadline, |_, _| {
+                    async move { Err(stop_at_work_conflict(None, "busy")) }
+                })
+                .await
+                .is_err()
+        );
+        for idx in 0..128u32 {
+            let key = format!("c-{idx}");
+            let out = sample_stop_output(&key, "stopped", true)?;
+            let _ = coordinator
+                .supervise_control(key, [6; 32], &deadline, move |_| {
+                    let out = out.clone();
+                    async move { Ok(out) }
+                })
+                .await?;
+        }
+        let k_out = sample_stop_output("retry-k", "stopped", true)?;
         let settled = coordinator
-            .supervise_control("retry-same-key".into(), [4; 32], &deadline, |_| async {
-                Err(error(
-                    "unused closure",
-                    "retry should reuse original attempt",
-                ))
+            .supervise_fenced_classified("retry-k".into(), [7; 32], None, &deadline, move |_, _| {
+                let k_out = k_out.clone();
+                async move { Ok((k_out, ControlOutcome::Committed)) }
             })
             .await?;
         assert!(matches!(settled, AnyOutput::AgentStop(_)));
-
+        // K's transition refreshed its FIFO sequence, so K stays retained and replays.
+        let replayed = coordinator
+            .supervise_fenced_classified("retry-k".into(), [7; 32], None, &deadline, |_, _| async {
+                Err(error("unused", "retry-k must replay committed receipt"))
+            })
+            .await?;
+        assert!(matches!(replayed, AnyOutput::AgentStop(_)));
         assert!(coordinator.shutdown(&deadline).await?.complete);
         drop(coordinator);
         release_host(&f, host).await

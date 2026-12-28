@@ -31,13 +31,14 @@ impl QualifiedControl {
         if session.is_empty() {
             return Err(binding_error("Grapt conversation id is absent"));
         }
-        self.binding(session, deadline).await?;
+        let before = self.binding(session, deadline).await?;
+        before.require_bound()?;
         self.control.require_idle(deadline).await?;
         self.control
             .require_no_pending_permissions(session, deadline)
             .await?;
-        self.binding(session, deadline).await?;
-        Ok(())
+        let after = self.binding(session, deadline).await?;
+        NoticeBinding::verify_idle_pair(session, &before, &after)
     }
 
     pub async fn binding(&self, session: &str, deadline: &Deadline) -> Result<NoticeBinding> {

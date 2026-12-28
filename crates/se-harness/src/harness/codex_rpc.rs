@@ -552,19 +552,27 @@ impl Harness for CodexHarness {
             // cannot witness work left on the shared server, and the terminal
             // clean and close must still be sent.
             let mut unconfirmed = Vec::new();
+            let skip_interrupt = binding.is_conditional_stop_latched();
             if let Some(turn) = &active {
-                let interrupt = input::interrupt(&conversation, turn)?;
-                if let Err(failure) = binding
-                    .request(
-                        "turn/interrupt",
-                        interrupt,
-                        &context(cx.generation, left() / 3),
-                    )
-                    .await
-                {
-                    unconfirmed.push(format!(
-                        "did not confirm it interrupted the running turn ({failure})"
-                    ));
+                if skip_interrupt {
+                    unconfirmed.push(
+                        "did not interrupt a turn that started after conditional idle-stop admission"
+                            .into(),
+                    );
+                } else {
+                    let interrupt = input::interrupt(&conversation, turn)?;
+                    if let Err(failure) = binding
+                        .request(
+                            "turn/interrupt",
+                            interrupt,
+                            &context(cx.generation, left() / 3),
+                        )
+                        .await
+                    {
+                        unconfirmed.push(format!(
+                            "did not confirm it interrupted the running turn ({failure})"
+                        ));
+                    }
                 }
             }
             // The login's app-server outlives this agent: leave its thread
@@ -703,6 +711,12 @@ impl AdapterBinding for Arc<Binding> {
     }
     fn live_idle(&self) -> crate::harness::binding::LiveIdle {
         Binding::live_idle(self)
+    }
+    fn try_latch_idle_stop(&self) -> crate::harness::binding::LiveIdle {
+        Binding::try_latch_idle_stop(self)
+    }
+    fn release_idle_stop_latch(&self) {
+        Binding::release_idle_stop_latch(self);
     }
     fn pending_approvals(&self) -> Result<Vec<crate::harness::binding::PendingApproval>> {
         let state = self.state.lock().map_err(|_| poisoned())?;

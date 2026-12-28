@@ -715,6 +715,68 @@ fn verify_captain_non_owner_stop_if_idle(f: &ManagedFixture) -> Check {
     Ok(())
 }
 
+fn verify_stale_settled_job_does_not_mask_live_idle_external_seat(f: &ManagedFixture) -> Check {
+    // Prior managed sessions on `worker` have settled jobs still retained in `self.jobs`.
+    // Enable external mode, claim a live idle external seat E1 on `worker`, and stop with
+    // `if_idle: true` WITHOUT `expected_session_id`: must report `unwitnessed` (`complete: false`),
+    // never `already-stopped` for the stale prior managed session.
+    let _ = run_se_json(
+        f.root.path(),
+        &f.home,
+        &f.repo,
+        None,
+        &["config", "set", "agent.worker.external", "true"],
+    )?;
+    let parsed_project: ProjectId = f.project_id.parse()?;
+    let (witness, seat) = open_external_seat_on_home(&f.home, &parsed_project, "worker")?;
+    let _ = ipc_owner_external(
+        &f.home,
+        ExternalRequest::SessionActivity {
+            project: Some(parsed_project.clone()),
+            agent: Some("worker".into()),
+            session_id: Some(seat.session_id.clone()),
+            state: ActivityState::Idle,
+        },
+    )?;
+
+    let stop_out = ipc_stop_if_idle(
+        &f.home,
+        &f.project_id,
+        &f.worker_id,
+        None,
+        "s-stale-job-vs-ext",
+    )?;
+    assert_eq!(
+        stop_out.value["result"], "unwitnessed",
+        "stale settled job must not mask live idle external seat as already-stopped: {}",
+        stop_out.value
+    );
+    assert_eq!(
+        stop_out.value["complete"], false,
+        "external unwitnessed stop must have complete=false: {}",
+        stop_out.value
+    );
+
+    let show = run_se_json(
+        f.root.path(),
+        &f.home,
+        &f.repo,
+        None,
+        &["agent", "show", "worker"],
+    )?;
+    assert_eq!(show["agent"]["value"]["external_seat"]["state"], "active");
+
+    let _ = ipc_owner_external(
+        &f.home,
+        ExternalRequest::Revoke {
+            project: Some(parsed_project),
+            agent: "worker".into(),
+        },
+    )?;
+    drop(witness);
+    Ok(())
+}
+
 #[test]
 fn agent_stop_if_idle_managed_active_turn_approval_and_preconditions() -> Check {
     let f = setup_managed_fixture()?;
@@ -722,7 +784,8 @@ fn agent_stop_if_idle_managed_active_turn_approval_and_preconditions() -> Check 
     verify_idle_stop_and_already_stopped(&f, &wrong_session)?;
     verify_active_turn_and_idempotency(&f, &wrong_session)?;
     verify_pending_tool_approval(&f)?;
-    verify_captain_non_owner_stop_if_idle(&f)
+    verify_captain_non_owner_stop_if_idle(&f)?;
+    verify_stale_settled_job_does_not_mask_live_idle_external_seat(&f)
 }
 
 fn verify_busy_external_seat_refusals(

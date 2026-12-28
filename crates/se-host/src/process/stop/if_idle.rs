@@ -9,6 +9,7 @@ use super::super::{
     owned::{Launch, SessionPhase},
     supervisor::Job,
 };
+use super::outcome::StopOutcomeError;
 use crate::{
     client::lease::Deadline, external::registry::ExternalAgentIdleState, harness::binding::LiveIdle,
 };
@@ -19,7 +20,9 @@ use se_core::ops::{
         live_session_id, stop_at_work_conflict,
     },
 };
-use se_store::{Admission, ControlTarget, ProcessState, Snapshot};
+use se_store::{
+    Admission, ControlTarget, ProcessIdentityRecord, ProcessState, ProjectionRecord, Snapshot,
+};
 use se_types::{AgentId, ProjectId, Result, SeError, SessionId};
 use std::sync::atomic::Ordering;
 use tokio::sync::OwnedMutexGuard;
@@ -202,6 +205,49 @@ impl LaunchCoordinator {
             }
         }
         Ok(())
+    }
+
+    /// Resolve a cold `if_idle` stop when no matching retained job is present,
+    /// preserving ownership-released `StopUnproved` recovery semantics and idle
+    /// external seat reporting without running `cold_stop_job` mutations.
+    pub(in crate::process) async fn resolve_if_idle_cold_job(
+        self: &std::sync::Arc<Self>,
+        current: &ControlTarget,
+        row: &mut se_core::ops::agent_stop::AgentStopResult,
+        deadline: &Deadline,
+    ) -> std::result::Result<Option<std::sync::Arc<Job>>, StopOutcomeError> {
+        use super::super::cold_stop::{
+            ColdIdleDisposition, already_stopped, cold_idle_disposition,
+        };
+        let cold_unreadable = || {
+            StopOutcomeError::from(se_core::scope::unreadable(
+                "cold stop custody",
+                "this host has no retained native reference; protected-record recovery is required before claiming an exit",
+            ))
+        };
+        if current.processes.is_empty() && current.sessions.is_empty() {
+            return match cold_idle_disposition(current)? {
+                ColdIdleDisposition::AlreadyStopped => {
+                    already_stopped(row, "No managed lifecycle or live session is active.")?;
+                    Ok(None)
+                }
+                ColdIdleDisposition::ReleasedOwnership => self
+                    .cold_stop_released_only(current, &row.target.project.id, deadline)
+                    .await
+                    .map_err(StopOutcomeError::from)?
+                    .map_or_else(|| Err(cold_unreadable()), |job| Ok(Some(job))),
+                ColdIdleDisposition::CannotVerify(cause) => Err(StopOutcomeError::Precondition(
+                    stop_at_work_conflict(None, cause),
+                )),
+            };
+        }
+        if current.processes.is_empty() && Self::all_live_sessions_external(current) {
+            return Err(cold_unreadable());
+        }
+        Err(StopOutcomeError::Precondition(stop_at_work_conflict(
+            live_session_id(current),
+            "live lifecycle has no retained harness binding; cannot verify idle state",
+        )))
     }
 
     /// Pre-lock readiness check so an in-flight startup or provider recovery refuses

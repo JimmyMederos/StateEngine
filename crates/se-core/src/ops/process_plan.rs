@@ -59,7 +59,7 @@ pub(crate) fn retired_agent_refusal(op: &str) -> SeError {
             reason: "this temporary agent is retired".into(),
             next_step: "This temporary agent is retired; export its history with se handoff export --from <agent> or start a new helper with se delegate --task <task> --handoff-from <agent>.".into(),
             stop_conflict: None,
-},
+        },
     ))
     .with_committed(se_types::ErrorCommitted::No)
 }

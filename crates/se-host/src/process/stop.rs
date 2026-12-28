@@ -3,6 +3,7 @@
 //! the supervisor and its obligations live.
 mod completion;
 pub(super) mod if_idle;
+pub(super) mod if_idle_commit;
 pub(super) mod outcome;
 use super::*;
 use super::{
@@ -94,14 +95,15 @@ impl LaunchCoordinator {
         work: &mut Work,
         deadline: &Deadline,
     ) -> Result<se_proc::StopWitness> {
-        self.stop_native_guarded(work, None, deadline)
+        self.stop_native_guarded(work, None, None, deadline)
             .await
             .map_err(outcome::StopOutcomeError::into_error)
     }
     pub(super) async fn stop_native_guarded(
         &self,
         work: &mut Work,
-        if_idle_job: Option<&supervisor::Job>,
+        if_idle_job: Option<&std::sync::Arc<supervisor::Job>>,
+        stop_key: Option<&se_types::IdempotencyKey>,
         deadline: &Deadline,
     ) -> std::result::Result<se_proc::StopWitness, outcome::StopOutcomeError> {
         // Recovery can prove exit without adopting a live native handle. Both
@@ -149,20 +151,18 @@ impl LaunchCoordinator {
                 },
             ))));
         }
-        if let Some(job) = if_idle_job {
-            self.recheck_work_live_idle_sync(job, work)
-                .map_err(outcome::StopOutcomeError::Precondition)?;
-        }
-        if from != ProcessState::StopRequested {
-            self.change(
-                work,
-                "stop-requested",
+        self.admit_stop_requested_guarded(
+            work,
+            if_idle_commit::StopRequestedCommit {
+                previous,
                 identity,
-                (from, ProcessState::StopRequested),
-                deadline,
-            )
-            .await?;
-        }
+                from,
+                stop_key: stop_key.cloned(),
+            },
+            if_idle_job,
+            deadline,
+        )
+        .await?;
         // Standalone takeover uses stop followed by launch. Close the old
         // binding durably before any interruption, even with an empty inbox;
         // failed native closure must never reopen external admission.

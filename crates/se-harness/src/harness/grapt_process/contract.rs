@@ -248,6 +248,32 @@ impl NoticeBinding {
         }
         Ok(())
     }
+    /// Verify two Grapt binding snapshots taken before and after an idle probe:
+    /// both must be bound to `session` on the same service incarnation with
+    /// unchanged target, binding, hold, and status coordinates.
+    pub fn verify_idle_pair(session: &str, before: &Self, after: &Self) -> Result<()> {
+        before.require_bound()?;
+        after.require_bound()?;
+        if before.session_id != session {
+            return Err(unreadable(
+                "Grapt current binding",
+                "binding session differs from expected conversation",
+            ));
+        }
+        before.service.require_same(&after.service)?;
+        if after.session_id != before.session_id
+            || after.target_id != before.target_id
+            || after.binding != before.binding
+            || after.hold_id != before.hold_id
+            || after.status != before.status
+        {
+            return Err(unreadable(
+                "Grapt current binding",
+                "target coordinates or binding changed during idle verification",
+            ));
+        }
+        Ok(())
+    }
     pub fn require_ready(&self) -> Result<(&str, &str)> {
         self.service.validate()?;
         match (&self.target_id, &self.binding, self.status) {
@@ -622,5 +648,48 @@ fn capture_settled(row: &Value, kind: &str) -> Result<bool> {
             )),
         },
         _ => Ok(true),
+    }
+}
+
+#[cfg(test)]
+mod idle_binding_tests {
+    use super::*;
+
+    fn sample_binding(
+        status: NoticeStatus,
+        target: Option<&str>,
+        bind: Option<&str>,
+    ) -> NoticeBinding {
+        NoticeBinding {
+            service: ServiceIdentity {
+                service_id: "svc-1".into(),
+                pid: 42,
+                started_at_ms: 1_700_000_000_000,
+                profile: "/tmp/grapt".into(),
+                version: "1.0.0".into(),
+            },
+            session_id: "conv-1".into(),
+            target_id: target.map(str::to_owned),
+            binding: bind.map(str::to_owned),
+            hold_id: None,
+            status,
+        }
+    }
+
+    #[test]
+    fn verify_idle_pair_rejects_rebind_required_missing_coords_and_drift() -> Result<()> {
+        let ready = sample_binding(NoticeStatus::Ready, Some("tgt-1"), Some("bind-1"));
+        NoticeBinding::verify_idle_pair("conv-1", &ready, &ready)?;
+
+        let rebind = sample_binding(NoticeStatus::RebindRequired, Some("tgt-1"), Some("bind-1"));
+        assert!(NoticeBinding::verify_idle_pair("conv-1", &rebind, &ready).is_err());
+        assert!(NoticeBinding::verify_idle_pair("conv-1", &ready, &rebind).is_err());
+
+        let missing = sample_binding(NoticeStatus::Ready, None, Some("bind-1"));
+        assert!(NoticeBinding::verify_idle_pair("conv-1", &missing, &missing).is_err());
+
+        let drifted = sample_binding(NoticeStatus::Ready, Some("tgt-1"), Some("bind-2"));
+        assert!(NoticeBinding::verify_idle_pair("conv-1", &ready, &drifted).is_err());
+        Ok(())
     }
 }
