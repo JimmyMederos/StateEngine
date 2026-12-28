@@ -142,6 +142,7 @@ impl<S: Snapshot, F: Fn(ReadScope) -> StoreResult<S>> Summaries<'_, F> {
         };
         let admission = self.within(Scope::Project(id.clone()));
         let (rows, unread) = self.counts(&admission, &mut errors);
+        let agents_total = rows.as_ref().map(count_lasting);
         let agents_running = rows.and_then(|rows| {
             count_running(rows, self.deadline, self.home)
                 .map_err(|error| errors.push(error.body))
@@ -152,6 +153,7 @@ impl<S: Snapshot, F: Fn(ReadScope) -> StoreResult<S>> Summaries<'_, F> {
             name,
             root,
             agents_running,
+            agents_total,
             owner_unread: unread,
             errors,
         })
@@ -269,7 +271,7 @@ fn prepare_running<S: Snapshot>(
     )?;
     if !page.window().complete() {
         return Err(scope::unreadable(
-            "project running-agent count",
+            "project agent counts",
             "The saved-agent page is incomplete; inspect this project's paginated agent list before trusting a total.",
         ));
     }
@@ -282,6 +284,12 @@ fn prepare_running<S: Snapshot>(
         })
         .collect()
 }
+fn count_lasting(rows: &Observed) -> u64 {
+    rows.iter()
+        .filter(|(row, _)| !row.ephemeral && !row.retired)
+        .count() as u64
+}
+
 fn count_running(rows: Observed, deadline: std::time::Instant, home: &Path) -> Result<u64> {
     let mut running = 0;
     for (mut row, plan) in rows {
