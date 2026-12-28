@@ -249,11 +249,11 @@ fn prepared_image_capability_and_legacy_wire_compatibility() -> Check {
     );
     assert!(se_host::HOST_CAPABILITIES.len() <= se_host::MAX_CAPABILITIES);
 
-    let make_call = || -> Check<se_host::IpcEnvelope> {
+    let make_call = || -> std::result::Result<se_host::IpcEnvelope, Box<dyn std::error::Error>> {
         Ok(se_host::IpcEnvelope {
             version: se_types::API_VERSION,
             request_id: 1,
-            generation: se_types::Generation(1),
+            generation: se_types::Generation::new(1)?,
             authority: None,
             presence: None,
             cli_selections: None,
@@ -285,10 +285,13 @@ fn prepared_image_capability_and_legacy_wire_compatibility() -> Check {
         let mut call = make_call()?;
         let wire = se_host::client::wire::encode_call_for_peer(caps, &mut call)?;
         let json: serde_json::Value = serde_json::from_slice(&wire.as_bytes()[4..])?;
+        let add_input = &json["request"]["input"]["input"];
         require(
-            json["request"]["input"]["input"]
-                .get("prepared_image")
-                .is_none(),
+            add_input.get("alias").and_then(serde_json::Value::as_str) == Some("box"),
+            "encoded RemoteOwner::Add frame must carry its add input fields",
+        )?;
+        require(
+            add_input.get("prepared_image").is_none(),
             "legacy host wire frame must omit prepared_image when capability is absent",
         )?;
     }
