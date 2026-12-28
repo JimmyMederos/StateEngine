@@ -17,6 +17,15 @@ mod recovery;
 mod space;
 pub(super) use recovery::{quarantine, require_no_prior_store_metadata};
 
+/// Mark an error returned strictly before any store, config, or state mutation
+/// begins as guaranteed uncommitted (`committed: "no"`).
+pub(crate) fn uncommitted<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|error| error.with_committed(se_types::ErrorCommitted::No))
+}
+pub(crate) fn uncommitted_store(error: &se_store::StoreError) -> SeError {
+    store_error(error).with_committed(se_types::ErrorCommitted::No)
+}
+
 /// CLI presentation adds literal home-bound commands without changing the cause
 /// or losing what the remedy already added to the error's own, such as a private
 /// copy to delete. Doing it again changes nothing.
@@ -247,6 +256,23 @@ fn inspect_with_files<T>(
     files: fn(&Path) -> StoreResult<Files>,
     bound: Option<&Deadline>,
 ) -> Result<Setup<(Files, T)>> {
+    uncommitted(inspect_with_files_inner(
+        home,
+        generated_at,
+        open,
+        missing_database,
+        files,
+        bound,
+    ))
+}
+fn inspect_with_files_inner<T>(
+    home: &Path,
+    generated_at: String,
+    open: impl FnOnce(&Files, &StoreOptions) -> StoreResult<Read<T>>,
+    missing_database: impl FnOnce(&Files) -> Result<()>,
+    files: fn(&Path) -> StoreResult<Files>,
+    bound: Option<&Deadline>,
+) -> Result<Setup<(Files, T)>> {
     match std::fs::symlink_metadata(home) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(missing(
@@ -267,7 +293,7 @@ fn inspect_with_files<T>(
     // Protection and directory identity are native facts, independent of DB bytes.
     // A lock or config alone does not establish initialization. Surviving
     // identity/state records prevent an absent DB becoming first-time setup.
-    let files = files(home).map_err(|e| store_error(&e))?;
+    let files = files(home).map_err(|e| unsafe_home_error(home, &e))?;
     let busy_timeout = Duration::from_millis(250);
     let maximum_wait = bound.map(Deadline::remaining).transpose()?;
     match open(
@@ -289,6 +315,81 @@ fn inspect_with_files<T>(
         }
         Read::Unknown { what } => Err(se_core::scope::unreadable("state store", &what)),
     }
+}
+/// Refine a pre-open `LocationUnsafe` refusal only when `home` is an empty,
+/// current-user-owned directory that has not been initialized yet. Non-empty,
+/// linked, or tampered homes keep the standard custody recovery text unchanged.
+fn unsafe_home_error(home: &Path, error: &se_store::StoreError) -> SeError {
+    let mut mapped = store_error(error);
+    if error.code != se_store::StoreErrorCode::LocationUnsafe {
+        return mapped;
+    }
+    let Some(next_step) = empty_unprotected_home_remedy(home, error) else {
+        return mapped;
+    };
+    if let se_types::Detail::StateConflict(detail) = mapped.body.detail() {
+        let mut detail = detail.clone();
+        detail.next_step = next_step;
+        mapped.body = mapped
+            .body
+            .with_detail(se_types::Detail::StateConflict(detail));
+    }
+    mapped
+}
+fn empty_unprotected_home_remedy(home: &Path, error: &se_store::StoreError) -> Option<String> {
+    let quoted_home = || {
+        se_core::ops::AgentCommand::home_argument(home)
+            .and_then(se_core::ops::AgentCommand::quoted_word)
+    };
+    #[cfg(windows)]
+    {
+        let _ = error;
+        if !se_proc::is_empty_unprotected_user_home(home) {
+            return None;
+        }
+        Some(match quoted_home() {
+            Some(home_arg) => format!(
+                "This directory is empty and has not been initialized yet. Run `se --home {home_arg} init` to initialize and protect it; nothing was written."
+            ),
+            None => "This directory is empty and has not been initialized yet. Run `se init` with this `--home` to initialize and protect it; nothing was written.".into(),
+        })
+    }
+    #[cfg(unix)]
+    {
+        if !is_empty_unprotected_unix_dir(home, error) {
+            return None;
+        }
+        Some(match quoted_home() {
+            Some(home_arg) => format!(
+                "This directory is empty and has not been initialized yet, and its permissions grant group or other access. Restrict it with `chmod 0700 {home_arg}`, then run `se --home {home_arg} init` to initialize it; nothing was written."
+            ),
+            None => "This directory is empty and has not been initialized yet, and its permissions grant group or other access. Restrict it to owner-only (`chmod 0700`), then run `se init` with this `--home` to initialize it; nothing was written.".into(),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (home, error, quoted_home);
+        None
+    }
+}
+#[cfg(unix)]
+fn is_empty_unprotected_unix_dir(home: &Path, error: &se_store::StoreError) -> bool {
+    if !error.cause.contains("grants group or other access")
+        || error.cause.contains("owner uid")
+        || error.cause.contains("not a directory")
+    {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(home) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Ok(mut entries) = std::fs::read_dir(home) else {
+        return false;
+    };
+    entries.next().is_none()
 }
 fn missing<T>(home: &Path, generated_at: String, checked: String) -> Setup<T> {
     Setup::Absent(Box::new(status::missing(
@@ -476,5 +577,33 @@ mod tests {
             "a full disk was wrapped in another"
         );
         Ok(())
+    }
+
+    #[test]
+    fn full_disk_diagnosis_preserves_pre_open_and_uncertain_commit_classification() {
+        let home = std::env::temp_dir().join("se-no-such-home");
+        let io_error = || {
+            failed(
+                StoreErrorCode::Unreadable,
+                StoreDetail::Io {
+                    path: "state.db".into(),
+                    opened_path: home.join("state.db").display().to_string(),
+                    stage: se_store::StoreIoStage::Open,
+                    sqlite_extended_code: Some(10),
+                    native_os_code: None,
+                },
+            )
+        };
+        let pre_open = recovery_remedy(
+            io_error().with_committed(se_types::ErrorCommitted::No),
+            &home,
+            |_| Some(0),
+        );
+        assert_eq!(pre_open.code(), se_types::Code::StoreDiskFull);
+        assert_eq!(pre_open.committed(), se_types::ErrorCommitted::No);
+
+        let uncertain = recovery_remedy(io_error(), &home, |_| Some(0));
+        assert_eq!(uncertain.code(), se_types::Code::StoreDiskFull);
+        assert_eq!(uncertain.committed(), se_types::ErrorCommitted::Unknown);
     }
 }

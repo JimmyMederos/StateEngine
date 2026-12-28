@@ -500,6 +500,18 @@ fn route(
     deadline: Deadline,
     admitted_at: Instant,
 ) -> Result<RouteChoice> {
+    route_inner(context, connection, wire, execution, deadline, admitted_at)
+        .map_err(|error| error.with_committed(se_types::ErrorCommitted::No))
+}
+
+fn route_inner(
+    context: &AdmissionContext,
+    connection: &HostedConnection,
+    wire: crate::IpcEnvelope,
+    execution: &ExecutionContext,
+    deadline: Deadline,
+    admitted_at: Instant,
+) -> Result<RouteChoice> {
     let scoped = RouteScope {
         context,
         connection,

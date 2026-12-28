@@ -17,8 +17,13 @@ async fn write_hello_error(
     error: &SeError,
     deadline: &Deadline,
 ) -> Result<()> {
-    let envelope =
-        se_types::ErrorEnvelope::new(error.body.clone(), &se_types::RenderCx::default())?;
+    let envelope = se_types::ErrorEnvelope::new(
+        error
+            .body
+            .clone()
+            .with_committed(se_types::ErrorCommitted::No),
+        &se_types::RenderCx::default(),
+    )?;
     send_refusal(stream, &auth::encode_hello_refusal(&envelope)?, deadline).await
 }
 
@@ -83,6 +88,7 @@ fn unavailable(reason: &str) -> SeError {
             reason: reason.into(),
         },
     ))
+    .with_committed(se_types::ErrorCommitted::No)
 }
 
 /// Project a host-side pre-challenge failure into a fixed allowlist of
@@ -97,6 +103,7 @@ fn peer_safe_prechallenge_error(error: &SeError) -> SeError {
         SeError::new(se_types::Detail::Cancelled(se_types::details::Cancelled {
             op: "local IPC handshake".into(),
         }))
+        .with_committed(se_types::ErrorCommitted::No)
     };
 
     if let Some(native) = error
@@ -241,6 +248,7 @@ mod tests {
             return Err(SeError::invalid("prechallenge refusal", "typed refusal"));
         };
         assert!(matches!(err.body.detail(), IpcUnavailable(_)));
+        assert_eq!(err.committed(), se_types::ErrorCommitted::No);
         let rendered = err.to_string();
         assert!(rendered.contains("native peer verification failed before challenge"));
         assert!(!rendered.contains("Windows"));
@@ -259,6 +267,7 @@ mod tests {
             });
             let public = peer_safe_prechallenge_error(&err);
             assert!(matches!(public.body.detail(), IpcUnavailable(_)));
+            assert_eq!(public.committed(), se_types::ErrorCommitted::No);
             let rendered = public.to_string();
             assert!(rendered.contains("match the runtime's Windows account and privilege level"));
             assert!(!rendered.contains("secret-host-op"));

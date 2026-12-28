@@ -77,6 +77,7 @@ fn unsafe_home_reports_native_custody_and_preserves_existing_state() -> Check {
             if json {
                 let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
                 assert_eq!(value["code"], "state-conflict");
+                assert_eq!(value["committed"], "no", "{value}");
             } else {
                 assert!(output.stdout.is_empty());
             }

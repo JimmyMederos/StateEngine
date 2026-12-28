@@ -421,6 +421,16 @@ fn authorize(
     observed_database: Option<&Target>,
     at: &str,
 ) -> Result<Option<PinnedStore>> {
+    crate::route::setup::uncommitted(authorize_inner(cx, id, root, observed_database, at))
+}
+
+fn authorize_inner(
+    cx: &Bootstrap,
+    id: &str,
+    root: &Target,
+    observed_database: Option<&Target>,
+    at: &str,
+) -> Result<Option<PinnedStore>> {
     if !matches!(id, "home.permissions" | "store.permissions") {
         return Err(refused(
             id,

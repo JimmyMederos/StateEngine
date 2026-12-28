@@ -36,11 +36,13 @@ pub(super) fn prepare(cx: &Bootstrap, input: &ProjectInit) -> Result<ConfigFile>
 }
 
 pub(super) fn list(cx: &Bootstrap) -> Result<AnyOutput> {
-    let config_file = match &cx.config.origin {
-        Origin::File(path) => Some(path.as_path()),
-        Origin::BuiltIn => None,
-    };
-    Ok(se_host::harness_setup::listing::list_harnesses(&cx.config.value, config_file)?.into())
+    super::setup::uncommitted((|| {
+        let config_file = match &cx.config.origin {
+            Origin::File(path) => Some(path.as_path()),
+            Origin::BuiltIn => None,
+        };
+        Ok(se_host::harness_setup::listing::list_harnesses(&cx.config.value, config_file)?.into())
+    })())
 }
 
 pub(super) fn prepare_direct_agent_harness(
@@ -117,42 +119,45 @@ pub(super) fn add(cx: &Bootstrap, input: HarnessAdd) -> Result<AnyOutput> {
             "se harness add",
         );
     };
-    home_config::authorize(cx, Some(&lease.files), "harness.add")?;
     let files = &lease.files;
-    let mut pin = se_proc::OwnedFile::open(&path)
-        .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
-    let (observed, prior) = home_config::load_observed_config(&mut pin)?;
-    home_config::observed_matches_bootstrap(&observed, cx)?;
-    let text = match &prior {
-        Some(bytes) => std::str::from_utf8(bytes)
-            .map_err(|_| SeError::invalid("configuration", "UTF-8 TOML"))?
-            .to_owned(),
-        None => toml::to_string_pretty(&observed)
-            .map_err(|e| scope::unreadable("configuration encoding", &e.to_string()))?,
-    };
-    let bytes = se_host::harness_setup::live::with_harness(&text, &input.name, &descriptor)?;
-    let updated: ConfigFile = toml::from_str(&bytes).map_err(|e| {
-        let mut error = scope::unreadable("harness configuration", &e.to_string());
-        error.body = error.body.with_remedy(se_types::Remedy {
-            text: format!(
-                "{} defines harnesses in a form a new section cannot join, such as harnesses = {{ ... }}. Rewrite each entry as its own [harnesses.NAME] section, then retry; nothing was written.",
-                path.display()
-            ),
-            command: Some(se_types::Cmd::Manual),
-        });
-        error
-    })?;
-    updated.validate()?;
-    let saved = updated
-        .harnesses
-        .get(&input.name)
-        .ok_or_else(|| scope::unreadable("harness configuration", "the new entry is absent"))?;
-    if identity(saved)? != identity(&descriptor)? {
-        return Err(scope::unreadable(
-            "harness configuration",
-            "the edited file decodes to a different descriptor; nothing was written",
-        ));
-    }
+    let (pin, prior, bytes) = super::setup::uncommitted((|| {
+        home_config::authorize(cx, Some(files), "harness.add")?;
+        let mut pin = se_proc::OwnedFile::open(&path)
+            .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
+        let (observed, prior) = home_config::load_observed_config(&mut pin)?;
+        home_config::observed_matches_bootstrap(&observed, cx)?;
+        let text = match &prior {
+            Some(bytes) => std::str::from_utf8(bytes)
+                .map_err(|_| SeError::invalid("configuration", "UTF-8 TOML"))?
+                .to_owned(),
+            None => toml::to_string_pretty(&observed)
+                .map_err(|e| scope::unreadable("configuration encoding", &e.to_string()))?,
+        };
+        let bytes = se_host::harness_setup::live::with_harness(&text, &input.name, &descriptor)?;
+        let updated: ConfigFile = toml::from_str(&bytes).map_err(|e| {
+            let mut error = scope::unreadable("harness configuration", &e.to_string());
+            error.body = error.body.with_remedy(se_types::Remedy {
+                text: format!(
+                    "{} defines harnesses in a form a new section cannot join, such as harnesses = {{ ... }}. Rewrite each entry as its own [harnesses.NAME] section, then retry; nothing was written.",
+                    path.display()
+                ),
+                command: Some(se_types::Cmd::Manual),
+            });
+            error
+        })?;
+        updated.validate()?;
+        let saved = updated
+            .harnesses
+            .get(&input.name)
+            .ok_or_else(|| scope::unreadable("harness configuration", "the new entry is absent"))?;
+        if identity(saved)? != identity(&descriptor)? {
+            return Err(scope::unreadable(
+                "harness configuration",
+                "the edited file decodes to a different descriptor; nothing was written",
+            ));
+        }
+        Ok((pin, prior, bytes))
+    })())?;
     home_config::publish_bytes(&path, pin, files, prior.as_deref(), bytes.as_bytes())?;
     Ok(HarnessAddOutput {
         name: input.name,

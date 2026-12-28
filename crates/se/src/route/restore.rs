@@ -149,34 +149,41 @@ fn run(
     input: &StoreRestore,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<RestoreResult> {
-    let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
     let options = StoreOptions {
         state_directory: cx.home.clone(),
         busy_timeout: Duration::from_secs(5),
     };
-    let live = observe_live(&cx.home, &files, diagnostic)?;
-    let observed = match &live {
-        Some(live) => owner::from_inventory(&live.inventory)?,
-        // Without a readable store, the provider custody kept beside it is
-        // still read; the terminal, session and provider checks below apply.
-        None => owner::without_store(&cx.home)?,
+    let (files, live, live_owners, request, backup) = setup::uncommitted((|| {
+        let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
+        let live = observe_live(&cx.home, &files, diagnostic)?;
+        let observed = match &live {
+            Some(live) => owner::from_inventory(&live.inventory)?,
+            // Without a readable store, the provider custody kept beside it is
+            // still read; the terminal, session and provider checks below apply.
+            None => owner::without_store(&cx.home)?,
+        };
+        // Only a confirmed restore needs the terminal; its preview changes nothing.
+        observed.authorize(
+            "store.restore",
+            observed.os_owner(),
+            cx.session.is_some(),
+            input.yes,
+        )?;
+        let request = request(input)?;
+        let live_owners = live
+            .as_ref()
+            .map(|live| sorted(live.inventory.owners.clone()))
+            .filter(|owners| !owners.is_empty());
+        if let Some(replayed) = replayed(input, &options, &request, live_owners.as_deref())? {
+            return Ok((files, live, live_owners, request, Err(replayed)));
+        }
+        Ok((files, live, live_owners, request, Ok(newest(&options)?)))
+    })())?;
+    let backup = match backup {
+        Ok(backup) => backup,
+        Err(replayed) => return Ok(replayed),
     };
-    // Only a confirmed restore needs the terminal; its preview changes nothing.
-    observed.authorize(
-        "store.restore",
-        observed.os_owner(),
-        cx.session.is_some(),
-        input.yes,
-    )?;
-    let request = request(input)?;
-    let live_owners = live
-        .as_ref()
-        .map(|live| sorted(live.inventory.owners.clone()))
-        .filter(|owners| !owners.is_empty());
-    if let Some(replayed) = replayed(input, &options, &request, live_owners.as_deref())? {
-        return Ok(replayed);
-    }
-    let Some(backup) = newest(&options)? else {
+    let Some(backup) = backup else {
         return Ok(refused(
             input,
             "No verified automatic backup exists in this home, so there is nothing to restore; nothing was changed.",

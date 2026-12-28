@@ -200,7 +200,9 @@ async fn complete(
     let plan_deadline = deadline.clone();
     let long_read = super::long_read::is_long(&admitted.input);
     // Dropped with this future when the caller leaves, which ends the read.
-    let turn = super::long_read::turn(&context.blocking, long_read, &deadline).await?;
+    let turn = super::long_read::turn(&context.blocking, long_read, &deadline)
+        .await
+        .map_err(|error| error.with_committed(se_types::ErrorCommitted::No))?;
     let (_waiting, turn) = turn.unzip();
     let turn = (turn, deadline.at());
     let (prepared, planning) =
@@ -209,7 +211,8 @@ async fn complete(
             let phase = checked_pooled_phase(&reader, generation)?;
             super::long_read::run(turn, || planner.prepare(phase, admitted, plan_deadline))
         })
-        .await?;
+        .await
+        .map_err(|error| error.with_committed(se_types::ErrorCommitted::No))?;
     prepared
         .execute(
             context,
@@ -237,17 +240,16 @@ pub(super) async fn finish(
         natural_key,
     } = planned;
     match step {
-        OpStep::Complete(output) => {
-            finish_complete(
-                context,
-                admission,
-                output,
-                observations,
-                deadline,
-                host_phases,
-            )
-            .await
-        }
+        OpStep::Complete(output) => finish_complete(
+            context,
+            admission,
+            output,
+            observations,
+            deadline,
+            host_phases,
+        )
+        .await
+        .map_err(|error| error.with_committed(se_types::ErrorCommitted::No)),
         OpStep::Commit { batch, then } => {
             finish_commit(
                 context,

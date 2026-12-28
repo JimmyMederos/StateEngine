@@ -447,11 +447,12 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
     {
         input.preset = Some(se_config::config_policy::Preset::Full);
     }
-    let (configuration, repository, adoption) = prepare_input(cx, &mut input, fresh_home)?;
+    let (configuration, repository, adoption) =
+        setup::uncommitted(prepare_input(cx, &mut input, fresh_home))?;
     let human_only = input.profile.as_deref().is_some_and(|profile| {
         se_core::ops::agent_config::profile_is_custom_bypass(profile, Some(&configuration))
     });
-    let mut lease = match acquire_setup_lease(cx, human_only)? {
+    let mut lease = match setup::uncommitted(acquire_setup_lease(cx, human_only))? {
         SetupLease::Direct(lease) => lease,
         SetupLease::LiveHost {
             files,

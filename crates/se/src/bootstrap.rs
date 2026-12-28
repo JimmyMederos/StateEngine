@@ -17,7 +17,9 @@ pub fn initialize_file_owner() -> Result<()> {
             subject: "process default file owner".into(),
             reason: error.to_string(),
             next_step: "Restore access to the current process token and retry the command; no store or configuration file has been opened".into(),
-        })).with_cause(error)
+        }))
+        .with_committed(se_types::ErrorCommitted::No)
+        .with_cause(error)
     })
 }
 
@@ -235,7 +237,8 @@ fn check_home_directory(home: &Path) -> Result<()> {
                 reason: "the selected path is a regular file, not a directory".into(),
                 next_step: next_step.into(),
             },
-        ))),
+        ))
+        .with_committed(se_types::ErrorCommitted::No)),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(unreadable(
@@ -447,5 +450,6 @@ fn unreadable(subject: &str, error: std::io::Error, next_step: &str) -> SeError 
         reason: error.to_string(),
         next_step: next_step.into(),
     }))
+    .with_committed(se_types::ErrorCommitted::No)
     .with_cause(error)
 }

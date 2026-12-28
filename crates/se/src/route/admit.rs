@@ -12,7 +12,10 @@ use sha2::{Digest, Sha256};
 /// A hook may reach C3 with a prepared credential, but a retired or superseded
 /// session must not start a host. This read grants no operation authority: the
 /// host still authenticates and admits the request on its own current pin.
-pub fn hook_session(cx: &Bootstrap, files: &Files, mut phase: ReadPhase) -> Result<()> {
+pub fn hook_session(cx: &Bootstrap, files: &Files, phase: ReadPhase) -> Result<()> {
+    super::setup::uncommitted(hook_session_inner(cx, files, phase))
+}
+fn hook_session_inner(cx: &Bootstrap, files: &Files, mut phase: ReadPhase) -> Result<()> {
     use se_store::EventBody;
     let secret = cx.session.as_ref().ok_or_else(|| {
         SeError::new(se_types::Detail::SessionRequired(
@@ -73,6 +76,13 @@ pub fn hook_session(cx: &Bootstrap, files: &Files, mut phase: ReadPhase) -> Resu
 /// Owner visibility is used only by the existing instructions resolver,
 /// after it checks the seat's launch lineage on that same pin.
 pub fn seat_initialization(
+    home: &std::path::Path,
+    secret: &se_types::Secret,
+    config: Option<&se_config::config_policy::ConfigFile>,
+) -> Result<se_mcp::Initialization> {
+    super::setup::uncommitted(seat_initialization_inner(home, secret, config))
+}
+fn seat_initialization_inner(
     home: &std::path::Path,
     secret: &se_types::Secret,
     config: Option<&se_config::config_policy::ConfigFile>,
@@ -213,6 +223,15 @@ pub fn observe_with_mode(
     mode: se_host::OwnerInventoryMode,
     bound: Option<&Deadline>,
 ) -> Result<Caller> {
+    super::setup::uncommitted(observe_with_mode_inner(cx, phase, files, mode, bound))
+}
+fn observe_with_mode_inner(
+    cx: &Bootstrap,
+    phase: &mut ReadPhase,
+    files: &Files,
+    mode: se_host::OwnerInventoryMode,
+    bound: Option<&Deadline>,
+) -> Result<Caller> {
     if let Some(secret) = &cx.session {
         let subject = ("session credential", &[CredentialState::Active][..]);
         let admission = session_caller(phase, files, secret, subject, |_, _| Ok(()))?.0;
@@ -271,6 +290,15 @@ pub fn observe_with_mode(
 /// project-selected read. A call forwarded to a running host is narrowed again
 /// by the host from the Owner's connection; neither side trusts the other's.
 pub fn narrow_to_seat(
+    reader: &se_store::SqliteReader,
+    caller: &mut Caller,
+    snapshot: se_store::SqliteSnapshot,
+    op: &se_core::ops::AnyOp,
+    seat: &str,
+) -> Result<se_store::SqliteSnapshot> {
+    super::setup::uncommitted(narrow_to_seat_inner(reader, caller, snapshot, op, seat))
+}
+fn narrow_to_seat_inner(
     reader: &se_store::SqliteReader,
     caller: &mut Caller,
     mut snapshot: se_store::SqliteSnapshot,

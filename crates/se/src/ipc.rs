@@ -287,6 +287,7 @@ fn exchange_connected(
                 op: call_operation(&call).into(),
                 deadline_ms: options.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
             }))
+            .with_committed(se_types::ErrorCommitted::No)
         })?;
     let exchange_options = ClientOptions {
         expected_generation: Some(generation),
@@ -295,14 +296,12 @@ fn exchange_connected(
     };
     let mut progress = ExchangeProgress::NotSent;
     let reply = budget.exchange(connection, call, &exchange_options, &mut progress);
-    let output = reply.map_err(|error| {
-        if progress == ExchangeProgress::SendAttempted {
-            uncertain(keyed, error)
-        } else {
-            // Definitely unsent and authoritative error replies keep their
-            // original classes, including confirmed-but-unreadable commits.
-            error
-        }
+    let output = reply.map_err(|error| match progress {
+        ExchangeProgress::SendAttempted => uncertain(keyed, error),
+        ExchangeProgress::NotSent => error.with_committed(se_types::ErrorCommitted::No),
+        // Authoritative error replies keep their original classes and commit
+        // classification, including confirmed-but-unreadable commits.
+        ExchangeProgress::ReplyReceived => error,
     })?;
     Ok(output)
 }
@@ -351,6 +350,7 @@ pub(crate) fn forward_owner(
                 op: call_operation(&call).into(),
                 deadline_ms: options.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
             }))
+            .with_committed(se_types::ErrorCommitted::No)
         })?;
     let exchange_options = ClientOptions {
         expected_generation: Some(endpoint.generation),
@@ -360,12 +360,10 @@ pub(crate) fn forward_owner(
     let mut progress = ExchangeProgress::NotSent;
     let output = connection
         .exchange_remote_owner_with_progress(call, &exchange_options, &mut progress)
-        .map_err(|error| {
-            if progress == ExchangeProgress::SendAttempted {
-                uncertain(key.as_ref(), error)
-            } else {
-                error
-            }
+        .map_err(|error| match progress {
+            ExchangeProgress::SendAttempted => uncertain(key.as_ref(), error),
+            ExchangeProgress::NotSent => error.with_committed(se_types::ErrorCommitted::No),
+            ExchangeProgress::ReplyReceived => error,
         })?;
     if let se_host::remote::OwnerOutput::Plain(plain) = &output
         && plain.schema != "stateengine.remote-control/v1"

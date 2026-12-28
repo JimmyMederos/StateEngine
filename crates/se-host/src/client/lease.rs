@@ -279,12 +279,32 @@ impl crate::client::BlockingIpcClient {
                         attempt,
                         started.elapsed(),
                         warmup_budget,
-                    ));
+                    )
+                    .with_committed(se_types::ErrorCommitted::No));
                 }
             }
         }
     }
     fn connect_before(
+        endpoint: &crate::EndpointRecord,
+        credential: ClientCredential,
+        maximum_reply_bytes: std::num::NonZeroU32,
+        options: &ClientOptions,
+        budget: &Deadline,
+        client_capabilities: Option<Vec<String>>,
+    ) -> Result<BlockingConnection> {
+        // Handshake errors always precede any request transmission.
+        Self::connect_before_inner(
+            endpoint,
+            credential,
+            maximum_reply_bytes,
+            options,
+            budget,
+            client_capabilities,
+        )
+        .map_err(|error| error.with_committed(se_types::ErrorCommitted::No))
+    }
+    fn connect_before_inner(
         endpoint: &crate::EndpointRecord,
         credential: ClientCredential,
         maximum_reply_bytes: std::num::NonZeroU32,

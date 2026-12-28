@@ -67,7 +67,8 @@ pub fn execute<S: DirectStore>(
     selections: &se_core::ops::CliSelections,
 ) -> Result<Outcome> {
     let operation = op.meta().name;
-    let step = plan(store, admission, terminal, kernel, op, selections)?;
+    let step = plan(store, admission, terminal, kernel, op, selections)
+        .map_err(|error| error.with_committed(se_types::ErrorCommitted::No))?;
     match step {
         OpStep::Complete(output) => Ok(Outcome::Complete(output)),
         OpStep::Custody(plan) => Ok(Outcome::Custody(plan)),

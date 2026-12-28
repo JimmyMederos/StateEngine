@@ -193,14 +193,14 @@ fn dispatch_with_cold_recovery(
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
     recover_cold: bool,
 ) -> Result<AnyOutput> {
-    let observation_deadline = super::session_observation::deadline()?;
+    let observation_deadline = setup::uncommitted(super::session_observation::deadline())?;
     let mut op = match route_without_store(cx, op, diagnostic)? {
         ControlFlow::Break(output) => return Ok(output),
         ControlFlow::Continue(op) => op,
     };
     let mut allow_immutable = true;
     loop {
-        let opened = match open_store_for_op(cx, &op, allow_immutable)? {
+        let opened = match setup::uncommitted(open_store_for_op(cx, &op, allow_immutable))? {
             ControlFlow::Break(output) => return Ok(output),
             ControlFlow::Continue(opened) => opened,
         };
@@ -269,7 +269,11 @@ fn dispatch_opened(
         return super::hook::forward(cx, &files, input, diagnostic).map(ControlFlow::Break);
     }
     let owner = if matches!(op, AnyOp::ProjectStatus(_)) {
-        Some(phase.runtime_owner().map_err(|e| store_error(&e))?)
+        Some(
+            phase
+                .runtime_owner()
+                .map_err(|e| setup::uncommitted_store(&e))?,
+        )
     } else {
         None
     };
@@ -279,7 +283,7 @@ fn dispatch_opened(
         Err(error) if matches!(op, AnyOp::RuntimeDown(_)) => {
             // Never wait on a pinned view of the launch. The next pass
             // repeats the complete owner and process-tree checks.
-            phase.close().map_err(|e| store_error(&e))?;
+            phase.close().map_err(|e| setup::uncommitted_store(&e))?;
             if super::runtime_control::retry_launch(&error, observation_deadline) {
                 return Ok(ControlFlow::Continue(op));
             }
@@ -289,8 +293,9 @@ fn dispatch_opened(
     };
     let mut snapshot = phase
         .into_snapshot(se_core::admission::read_scope(&caller.admission))
-        .map_err(|e| store_error(&e))?;
-    let selections = select_targets(cx, &reader, &mut snapshot, &mut caller, &mut op)?;
+        .map_err(|e| setup::uncommitted_store(&e))?;
+    let selections = select_targets(cx, &reader, &mut snapshot, &mut caller, &mut op)
+        .map_err(|e| e.with_committed(se_types::ErrorCommitted::No))?;
     let seat_without_session = cx
         .selections
         .act_as
@@ -319,7 +324,7 @@ fn dispatch_opened(
         if !sidecars_clean {
             return Ok(ControlFlow::Continue(op));
         }
-        let mut output = result?;
+        let mut output = setup::uncommitted(result)?;
         if held {
             super::status::complete_deferred_git(cx, &files, &mut output, None);
         }
@@ -338,13 +343,14 @@ fn dispatch_opened(
         RuntimeNeed::Host | RuntimeNeed::HostAutoStart
     );
     if op.meta().effect == Effect::Read && !host_required {
-        return dispatch_read(ctx, op, snapshot, diagnostic).map(ControlFlow::Break);
+        return setup::uncommitted(dispatch_read(ctx, op, snapshot, diagnostic))
+            .map(ControlFlow::Break);
     }
     let identity = snapshot
         .info()
         .direct_lease_identity(caller.admission.generation);
     // End the finite auth/selection pin before stdin, IPC, writer or custody work.
-    snapshot.close().map_err(|e| store_error(&e))?;
+    snapshot.close().map_err(|e| setup::uncommitted_store(&e))?;
     dispatch_write(ctx, op, identity, host_required, recover_cold, diagnostic)
         .map(ControlFlow::Break)
 }
@@ -681,9 +687,11 @@ fn dispatch_write(
         return super::hosted::forward(cx, files, reader, caller, op, selections, diagnostic)
             .map_err(|error| retry.attach(error));
     }
-    reader.validate_identity().map_err(|e| store_error(&e))?;
+    reader
+        .validate_identity()
+        .map_err(|e| setup::uncommitted_store(&e))?;
     let lease = DirectLease::acquire(files, &cx.home.join("runtime.lock"), identity)
-        .map_err(|e| store_error(&e))?;
+        .map_err(|e| setup::uncommitted_store(&e))?;
     let retry = super::startup_retry::Retry::capture(cx, &caller.admission, &op);
     if let AnyOp::RuntimeUp(input) = op {
         // Activation requires the host's exclusive lease, so the direct shared
@@ -693,15 +701,15 @@ fn dispatch_write(
             .map_err(|error| retry.attach(error));
     }
     let Some(lease) = lease else {
-        let target = scope::require_present(
-            endpoint(files)?,
+        let target = setup::uncommitted(scope::require_present(
+            setup::uncommitted(endpoint(files))?,
             "live runtime endpoint while the writer lease is busy",
             "Wait for the current runtime to publish its endpoint, then retry with the original --key; do not remove runtime.lock or bypass its holder.",
-        )?;
-        let forwarding = forwarding_options(cx, files, &target)?;
+        ))?;
+        let forwarding = setup::uncommitted(forwarding_options(cx, files, &target))?;
         return crate::ipc::forward(
             &target,
-            credential(cx, files)?,
+            setup::uncommitted(credential(cx, files))?,
             op,
             selections,
             caller
@@ -731,11 +739,12 @@ fn execute_direct(
         state_directory: cx.home.clone(),
         busy_timeout: Duration::from_millis(250),
     };
-    let mut store = scope::require_present(
-        SqliteFactory::open_direct(&store_options, &lease).map_err(|e| store_error(&e))?,
+    let mut store = setup::uncommitted(scope::require_present(
+        SqliteFactory::open_direct(&store_options, &lease)
+            .map_err(|e| setup::uncommitted_store(&e))?,
         "initialized direct store",
         "Restore access to the initialized store in this same data home before retrying with the original --key; do not recreate or replace the store.",
-    )?;
+    ))?;
     let harness_prep = match &op {
         AnyOp::AgentCreate(input) => input.harness.as_deref().map(|h| (h, input.provider)),
         AnyOp::AgentConfigure(input) => input.harness.as_deref().map(|h| (h, None)),
@@ -750,10 +759,11 @@ fn execute_direct(
         cx.config.value.clone()
     };
     // The same data home the host binds for its own writes.
-    let kernel = Kernel::new(facts()?)?
-        .with_configuration(configuration)?
-        .with_config_origin(cx.config.origin.label())
-        .with_command_home(&cx.home);
+    let kernel = setup::uncommitted(
+        Kernel::new(setup::uncommitted(facts())?).and_then(|k| k.with_configuration(configuration)),
+    )?
+    .with_config_origin(cx.config.origin.label())
+    .with_command_home(&cx.home);
     let operation_name = op.meta().name;
     let result = direct::execute(
         &mut store,

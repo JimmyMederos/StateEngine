@@ -14,7 +14,10 @@ pub fn read_native(event: HookEvent, input: &mut dyn Read) -> Result<ClaudeHookI
     input
         .take((limit + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|error| se_core::scope::unreadable("native hook stdin", &error.to_string()))?;
+        .map_err(|error| {
+            se_core::scope::unreadable("native hook stdin", &error.to_string())
+                .with_committed(se_types::ErrorCommitted::No)
+        })?;
     if bytes.len() > limit {
         return Err(SeError::too_large("hook stdin", limit, bytes.len()));
     }
