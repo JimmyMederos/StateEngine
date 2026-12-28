@@ -380,13 +380,29 @@ fn verify_idle_stop_and_already_stopped(f: &ManagedFixture, wrong_session: &str)
     .ok_or("mismatched expected_session_id + if_idle must refuse")?;
     assert_stop_conflict(&mismatch, StopConflictReason::AnotherSession, Some(&s1))?;
 
-    let cli_stopped = run_se_json(
-        f.root.path(),
-        &f.home,
-        &f.repo,
-        None,
-        &["stop", "worker", "--if-idle", "--expected-session", &s1],
-    )?;
+    // A freshly launched job starts with mail_pending=true until the monitor's first
+    // inbox check completes; retry only on that initial mail-sweep message.
+    let cli_deadline = Instant::now() + Duration::from_secs(5);
+    let cli_stopped = loop {
+        match run_se_json(
+            f.root.path(),
+            &f.home,
+            &f.repo,
+            None,
+            &["stop", "worker", "--if-idle", "--expected-session", &s1],
+        ) {
+            Ok(out) => break out,
+            Err(err)
+                if err
+                    .to_string()
+                    .contains("pending mail delivery awaits processing")
+                    && Instant::now() < cli_deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => return Err(err),
+        }
+    };
     assert_eq!(cli_stopped["result"], "stopped", "{cli_stopped}");
 
     let already = ipc_owner_op(
