@@ -197,6 +197,7 @@ mod tests {
     use super::*;
     use crate::process::owned::{LifecycleMetadata, SessionPhase};
     use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
+    use se_store::Snapshot;
     use se_types::{LifecycleId, Named, Read};
 
     #[test]

@@ -546,19 +546,19 @@ mod cold_idle_tests {
     use super::*;
     use se_proc::{
         Checkpoint, CheckpointKind, CheckpointPrincipal, ContainmentGuarantee, EntryMethod,
-        EnumerationExtent, HostInstanceId, LifecycleState, ProcessRecord, RemainingScope,
-        RootPublication, ScopeIdentity, UncontainedReason, UnwitnessedRelease,
+        EnumerationExtent, GenerationId, HostInstanceId, LifecycleState, Population, ProcessRecord,
+        RemainingScope, RootPublication, ScopeIdentity, UncontainedReason, UnwitnessedRelease,
     };
-    use se_types::{AgentId, GenerationId, LifecycleId};
+    use se_types::{AgentId, LifecycleId};
     use std::num::NonZeroU64;
 
     fn sample_checkpoint(released: bool) -> Result<Checkpoint> {
-        let me = se_proc::observe_self().map_err(|e| error("test self", e))?;
+        let me = se_proc::current_process_identity().map_err(|e| error("test self", e))?;
         let lifecycle = LifecycleId::from_parts(1_700_000_000_000, [9; 10])?;
-        let generation = GenerationId::new(1)?;
-        let scope = ScopeIdentity::LinuxProcessGroup {
-            pgid: me.pid,
-            root_pid: me.pid,
+        let generation = GenerationId::new(1).map_err(|e| error("test generation", e))?;
+        let scope = ScopeIdentity::LinuxTracked {
+            process_group: me.pid,
+            root: me.clone(),
         };
         let release = released.then(|| UnwitnessedRelease {
             lifecycle: lifecycle.clone(),
@@ -566,17 +566,20 @@ mod cold_idle_tests {
             revision: NonZeroU64::MIN,
             scope: scope.clone(),
             remaining: RemainingScope {
+                population: Population::Empty,
                 extent: EnumerationExtent::Complete,
                 known_live: Vec::new(),
+                observed_at_unix_ns: 1,
             },
             released_at_unix_ns: 1,
         });
         let record = ProcessRecord {
+            format_version: 1,
             lifecycle: lifecycle.clone(),
             host: HostInstanceId([5; 16]),
             owner: me.clone(),
             generation,
-            root: me.clone(),
+            root: me,
             macos_boot_session: None,
             scope,
             tracked_obligations: None,
@@ -596,7 +599,7 @@ mod cold_idle_tests {
             principal: CheckpointPrincipal::Agent(AgentId::from_parts(1_700_000_000_000, [8; 10])?),
             session: None,
             root_identity: RootPublication::Identified,
-            checkpoint: CheckpointKind::Process(Box::new(record)),
+            checkpoint: CheckpointKind::Process(record),
         })
     }
 

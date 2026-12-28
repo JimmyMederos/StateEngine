@@ -20,9 +20,7 @@ use se_core::ops::{
         live_session_id, stop_at_work_conflict,
     },
 };
-use se_store::{
-    Admission, ControlTarget, ProcessIdentityRecord, ProcessState, ProjectionRecord, Snapshot,
-};
+use se_store::{Admission, ControlTarget, ProcessState, Snapshot};
 use se_types::{AgentId, ProjectId, Result, SeError, SessionId};
 use std::sync::atomic::Ordering;
 use tokio::sync::OwnedMutexGuard;

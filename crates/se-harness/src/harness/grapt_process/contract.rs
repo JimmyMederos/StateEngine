@@ -662,11 +662,10 @@ mod idle_binding_tests {
     ) -> NoticeBinding {
         NoticeBinding {
             service: ServiceIdentity {
-                service_id: "svc-1".into(),
-                pid: 42,
-                started_at_ms: 1_700_000_000_000,
-                profile: "/tmp/grapt".into(),
-                version: "1.0.0".into(),
+                incarnation: "inc-1".into(),
+                service_instance: "svc-1".into(),
+                generation: 1,
+                registration_version: "1".into(),
             },
             session_id: "conv-1".into(),
             target_id: target.map(str::to_owned),
