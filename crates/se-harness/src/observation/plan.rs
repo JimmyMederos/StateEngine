@@ -106,6 +106,21 @@ fn prepare<S: Snapshot>(
     row: &AgentRow,
     read: &mut S,
 ) -> Result<AgentObservationPlan> {
+    // The saved row already holds the history and the destination. Do not
+    // reopen its old session for local process or capture advice.
+    if row.moved.is_some() {
+        return Ok(AgentObservationPlan::new(
+            project.clone(),
+            row.clone(),
+            Read::Unknown {
+                what: "The agent moved away before this process observation".into(),
+            },
+            RecordedExit::Other,
+            Read::Unknown {
+                what: "The agent moved away before this capture check".into(),
+            },
+        ));
+    }
     let Some(session) = row.session.session_id.clone() else {
         return Ok(AgentObservationPlan::new(
             project.clone(),

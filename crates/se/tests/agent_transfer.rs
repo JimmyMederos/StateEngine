@@ -15,7 +15,6 @@ mod home;
 mod home_reaper;
 #[path = "agent_transfer/import.rs"]
 mod import;
-#[allow(dead_code)]
 #[path = "support/owner_ipc.rs"]
 mod owner_ipc;
 #[path = "agent_transfer/privacy.rs"]
