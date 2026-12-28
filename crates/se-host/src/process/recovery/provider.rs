@@ -32,6 +32,14 @@ impl LaunchCoordinator {
                 *fault = Some(reason.clone());
             }
             diagnostic!("{reason}");
+            let reason = process_commit::Reconciliation {
+                detail: reason,
+                recovery_reason: Some(
+                    error
+                        .recovery_reason()
+                        .unwrap_or(RecoveryPendingReason::Unknown),
+                ),
+            };
             work.cleanup.failure = Some(error.body);
             let diagnostic = match deadline.stage(std::time::Duration::from_secs(2)) {
                 Ok(bound) => self.provider_recovery_failed(work, reason, &bound).await,
@@ -60,7 +68,7 @@ impl LaunchCoordinator {
     pub(in crate::process) async fn provider_recovery_failed(
         &self,
         work: &Work,
-        reason: String,
+        reason: process_commit::Reconciliation,
         deadline: &Deadline,
     ) -> Result<()> {
         let previous = self.head(work, deadline).await?;
@@ -88,27 +96,17 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         self.capture.wait_until_open(deadline).await?;
-        let process = work
-            .process
-            .clone()
-            .ok_or_else(|| error("provider recovery", "native owned process is absent"))?;
-        let native = self.native.clone();
-        let owned = process.clone();
-        let observed = self
-            .store
-            .pool
-            .run_owned(deadline, move || {
-                native
-                    .observe(&owned)
-                    .map_err(|e| error("provider recovery birth", e))
-            })
-            .await?;
-        if !matches!(observed.root, se_proc::ProcessObservation::Live(_)) {
-            return Err(error(
-                "provider recovery",
-                "the original native provider birth is no longer live; no connection was adopted",
-            ));
-        }
+        let process = work.process.clone().ok_or_else(|| {
+            error("provider recovery", "native owned process is absent")
+                .with_recovery_reason(RecoveryPendingReason::OwnershipUnproved)
+        })?;
+        self.verify_provider_birth(
+            process.clone(),
+            deadline,
+            "provider recovery birth",
+            "the original native provider birth is no longer live; no connection was adopted",
+        )
+        .await?;
         self.verify_retained_session(work, deadline).await?;
         if work.meta.provider == se_store::Provider::Grapt {
             self.restore_grapt_work(work, deadline).await?;
@@ -117,6 +115,13 @@ impl LaunchCoordinator {
             self.capture_progress(work, deadline).await?;
         }
         let identity = work.session_identity();
+        if matches!(work.meta.conversation, Read::Absent { .. }) {
+            return Err(error(
+                "provider recovery conversation",
+                "the original provider session is missing",
+            )
+            .with_recovery_reason(RecoveryPendingReason::ProviderGone));
+        }
         let conversation = se_core::scope::require_present(
             work.meta.conversation.clone(),
             "provider recovery conversation",
@@ -135,23 +140,14 @@ impl LaunchCoordinator {
                 super::super::launch_util::call(self.store.generation, deadline)?,
             )
             .await?;
-        let confirmed = async {
-            let native = self.native.clone();
-            let observed = self
-                .store
-                .pool
-                .run_owned(deadline, move || {
-                    native
-                        .observe(&process)
-                        .map_err(|e| error("provider recovered birth", e))
-                })
-                .await?;
-            if !matches!(observed.root, se_proc::ProcessObservation::Live(_)) {
-                return Err(error(
-                    "provider recovery",
-                    "the original provider exited during reconnect; no replacement was adopted",
-                ));
-            }
+        let confirmed: Result<()> = async {
+            self.verify_provider_birth(
+                process,
+                deadline,
+                "provider recovered birth",
+                "the original provider exited during reconnect; no replacement was adopted",
+            )
+            .await?;
             binding.arm(&work.wake.event)?;
             Ok(())
         }
@@ -184,6 +180,30 @@ impl LaunchCoordinator {
         self.capture_progress(work, deadline).await?;
         Ok(())
     }
+    async fn verify_provider_birth(
+        &self,
+        process: Arc<se_proc::OwnedProcess>,
+        deadline: &Deadline,
+        subject: &'static str,
+        exited: &'static str,
+    ) -> Result<()> {
+        let native = self.native.clone();
+        let observed = self
+            .store
+            .pool
+            .run_owned(deadline, move || {
+                native.observe(&process).map_err(|e| {
+                    error(subject, e).with_recovery_reason(RecoveryPendingReason::OwnershipUnproved)
+                })
+            })
+            .await?;
+        match observed.root {
+            se_proc::ProcessObservation::Live(_) => Ok(()),
+            se_proc::ProcessObservation::Exited { .. } => Err(error("provider recovery", exited)
+                .with_recovery_reason(RecoveryPendingReason::ProviderGone)),
+        }
+    }
+
     async fn verify_retained_session(&self, work: &Work, deadline: &Deadline) -> Result<()> {
         let expected = work.cleanup.pin_hash.ok_or_else(|| {
             error(

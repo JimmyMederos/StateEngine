@@ -445,6 +445,7 @@ pub enum EventBody<T> {
         to: ProcessState,
         observation: EventId,
         outcome: String,
+        recovery_reason: Option<se_types::RecoveryPendingReason>,
         containment: ContainmentFact,
     },
     WorkingStateSet {

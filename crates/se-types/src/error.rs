@@ -344,6 +344,10 @@ pub struct ErrorBody {
     /// used for post-commit failures or legacy envelopes that omitted `committed`.
     #[serde(skip)]
     committed_override: Option<ErrorCommitted>,
+    /// Local provenance survives dispatcher fan-out. Only a failed recovery
+    /// publishes it, on the process transition rather than every error.
+    #[serde(skip)]
+    recovery_reason: Option<crate::RecoveryPendingReason>,
 }
 impl ErrorBody {
     pub fn new(detail: Detail) -> Self {
@@ -357,6 +361,7 @@ impl ErrorBody {
             recovery: None,
             far: false,
             committed_override: None,
+            recovery_reason: None,
         }
     }
     pub fn with_retry(mut self, retry: Retry) -> Self {
@@ -460,6 +465,13 @@ impl SeError {
             limit_bytes: limit as u64,
             got_bytes: got as u64,
         }))
+    }
+    pub fn with_recovery_reason(mut self, reason: crate::RecoveryPendingReason) -> Self {
+        self.body.recovery_reason = Some(reason);
+        self
+    }
+    pub fn recovery_reason(&self) -> Option<crate::RecoveryPendingReason> {
+        self.body.recovery_reason
     }
     pub fn with_cause(mut self, cause: impl Error + Send + Sync + 'static) -> Self {
         self.cause = Some(Box::new(cause));

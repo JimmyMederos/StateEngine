@@ -74,9 +74,11 @@ pub(super) fn observe(plan: &mut AgentObservationPlan, deadline: Instant) -> Res
             if plan.row.session.state == "stopped"
                 && plan.row.session.recorded_state.as_deref() == Some("activated")
             {
-                plan.control_failure.get_or_insert_with(|| format!(
+                plan.control_failure.get_or_insert_with(|| ControlFailure {
+                    reason: RecoveryPendingReason::Unknown,
+                    detail: format!(
                     "Final transcript capture is pending: {reason}. Restore the original transcript and protected binding without replacing their native identity"
-                ));
+                )});
             }
             plan.row.conversation.state = "unverifiable".into();
             if plan.resume_harness == ResumeHarness::Changed {

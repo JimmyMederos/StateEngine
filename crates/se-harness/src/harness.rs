@@ -528,7 +528,7 @@ pub trait Harness: Send + Sync {
             Err(se_core::scope::unreadable(
                 "provider restart control",
                 "the original stdin stream cannot be reopened; preserve the session and use its exact public stop/resume command",
-            ))
+            ).with_recovery_reason(se_types::RecoveryPendingReason::ProviderGone))
         })
     }
     fn probe<'a>(

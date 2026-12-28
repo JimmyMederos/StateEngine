@@ -1,8 +1,13 @@
 //! Finite owner/self/creator stop selection. Cross-project owner work returns
 //! only registered project references; the host opens each admitted project
 //! snapshot separately, never promotes an agent to an owner.
+mod preconditions;
 use super::{AgentStop, agent_stop::StopTarget, inputs::Validate, process_plan};
 use crate::{commit::Cx, scope, store_error::store_error};
+pub use preconditions::{
+    StopEventFact, check_expected_session, classify_stop_event, expected_session_conflict,
+    live_session_id, stop_at_work_conflict,
+};
 use se_store::{Actor, ControlTarget, EventBody, ProjectionRecord, ReadBudget, Scope, Snapshot};
 use se_types::{AgentId, LifecycleId, Named, PageRequest, ProjectId, Result, SeError, SessionId};
 use std::{num::NonZeroU32, time::Duration};
@@ -18,254 +23,61 @@ pub struct ControlAgent {
     pub if_idle: bool,
 }
 
-/// Refusal returned when `agent.stop`'s `expected_session_id` does not match.
-pub fn expected_session_conflict(reason: &str, current: Option<SessionId>) -> SeError {
-    let reason_text = match &current {
-        Some(session) => format!("{reason} (current session: {session})"),
-        None => reason.into(),
+/// Ordinary stop cannot choose among several unreleased lifecycles.
+pub fn single_lifecycle(control: &ControlTarget) -> bool {
+    control.processes.len() <= 1
+}
+
+/// Actions selectable against this exact session in the admitted snapshot.
+/// A forced takeover may cover several lifecycles. Stop is narrower.
+pub fn recovery_actions(
+    control: &ControlTarget,
+    session: &SessionId,
+    now_us: i64,
+) -> Vec<super::RecoveryNextAction> {
+    use super::{
+        RecoveryNextAction,
+        agent_launch::{TakeoverGate, takeover_gate},
     };
-    SeError::new(se_types::Detail::StateConflict(
-        se_types::details::StateConflict {
-            subject: "agent.stop".into(),
-            reason: reason_text,
-            next_step:
-                "Inspect the agent with `agent.list` or `agent.show` to read its current session ID before stopping."
-                    .into(),
-            stop_conflict: Some(Box::new(se_types::StopConflict {
-                reason: se_types::StopConflictReason::AnotherSession,
-                session_id: current,
-            })),
-        },
-    ))
-    .with_committed(se_types::ErrorCommitted::No)
-}
-
-/// Refusal returned when `agent.stop` with `if_idle: true` finds the target at
-/// work or cannot prove its live activity is idle.
-pub fn stop_at_work_conflict(current: Option<SessionId>, cause: &str) -> SeError {
-    let reason = match &current {
-        Some(session) => format!("session {session} is at work: {cause}"),
-        None => format!("the agent is at work: {cause}"),
-    };
-    SeError::new(se_types::Detail::StateConflict(
-        se_types::details::StateConflict {
-            subject: "agent.stop".into(),
-            reason,
-            next_step:
-                "Wait until the session is idle and retry, or omit --if-idle to stop it now."
-                    .into(),
-            stop_conflict: Some(Box::new(se_types::StopConflict {
-                reason: se_types::StopConflictReason::AtWork,
-                session_id: current,
-            })),
-        },
-    ))
-    .with_committed(se_types::ErrorCommitted::No)
-}
-
-/// Classify the session or process lifecycle fact carried by an `EventBody`
-/// without catch-all wildcards so new lifecycle variants force compile-time review.
-pub enum StopEventFact<'a> {
-    LiveSession {
-        session: &'a SessionId,
-        external: bool,
-    },
-    EndedSession(&'a SessionId),
-    Process {
-        identity: &'a se_store::ProcessIdentityRecord,
-        state: se_store::ProcessState,
-    },
-    Other,
-}
-
-/// Exhaustively extract stop-relevant session or process facts from an `EventBody`.
-pub fn classify_stop_event<T>(body: &EventBody<T>) -> StopEventFact<'_> {
-    match body {
-        EventBody::SessionPrepared {
-            session, surface, ..
-        } => StopEventFact::LiveSession {
-            session,
-            external: *surface == Some(se_store::SessionSurface::External),
-        },
-        EventBody::SessionActivated { session, .. } => StopEventFact::LiveSession {
-            session,
-            external: false,
-        },
-        EventBody::SessionEnded { session, .. } | EventBody::SessionRevoked { session, .. } => {
-            StopEventFact::EndedSession(session)
-        }
-        EventBody::ProcessRegistered { identity, initial } => StopEventFact::Process {
-            identity,
-            state: *initial,
-        },
-        EventBody::ProcessTransition { identity, to, .. } => StopEventFact::Process {
-            identity,
-            state: *to,
-        },
-        EventBody::Recorded(_)
-        | EventBody::ChannelRecorded { .. }
-        | EventBody::RemoteSecurity { .. }
-        | EventBody::RemoteMessageAttributed { .. }
-        | EventBody::RemoteLaunchAttributed { .. }
-        | EventBody::RemoteDelegateAttributed { .. }
-        | EventBody::RemoteMailboxRecorded { .. }
-        | EventBody::ProjectCaptainChanged { .. }
-        | EventBody::CaptainMessageRouted { .. }
-        | EventBody::CoordinationHomeCreated { .. }
-        | EventBody::ChiefDesignated { .. }
-        | EventBody::ProjectAttached { .. }
-        | EventBody::ProjectAttachmentRevoked { .. }
-        | EventBody::ChiefDirectiveRouted { .. }
-        | EventBody::AssignmentOpened { .. }
-        | EventBody::AssignmentTransitioned { .. }
-        | EventBody::ProjectRegistered { .. }
-        | EventBody::ProjectUpdated { .. }
-        | EventBody::ProjectMoved { .. }
-        | EventBody::ProjectRemoved { .. }
-        | EventBody::PrincipalRegistered { .. }
-        | EventBody::PrincipalRenamed { .. }
-        | EventBody::PrincipalRoleUpdated { .. }
-        | EventBody::AgentRetired { .. }
-        | EventBody::AliasImported { .. }
-        | EventBody::ProfileSaved { .. }
-        | EventBody::GrantRecorded { .. }
-        | EventBody::CredentialIssued { .. }
-        | EventBody::CredentialActivated { .. }
-        | EventBody::CredentialRotated { .. }
-        | EventBody::CredentialRevoked { .. }
-        | EventBody::MessageSent { .. }
-        | EventBody::WorkMessageSent { .. }
-        | EventBody::MessageDelivered { .. }
-        | EventBody::MessageRead { .. }
-        | EventBody::MessageDismissed { .. }
-        | EventBody::MessageSuperseded { .. }
-        | EventBody::DecisionProposed { .. }
-        | EventBody::DecisionRatified { .. }
-        | EventBody::DecisionRejected { .. }
-        | EventBody::DecisionRetracted { .. }
-        | EventBody::DecisionSuperseded { .. }
-        | EventBody::SessionTurn { .. }
-        | EventBody::SessionTurnPublished { .. }
-        | EventBody::CaptureSource { .. }
-        | EventBody::CaptureProgress { .. }
-        | EventBody::CaptureVerified { .. }
-        | EventBody::CaptureFailed { .. }
-        | EventBody::CaptureSuppressed { .. }
-        | EventBody::WorkingStateSet { .. }
-        | EventBody::CursorRecorded { .. }
-        | EventBody::CursorAcknowledged { .. }
-        | EventBody::EffectRequested { .. }
-        | EventBody::EffectOffered { .. }
-        | EventBody::EffectSettled { .. }
-        | EventBody::IntegrationRecorded { .. }
-        | EventBody::RuntimeOwnerEstablished { .. }
-        | EventBody::RuntimeHandoverRecorded { .. }
-        | EventBody::BackupRecorded { .. }
-        | EventBody::ImportStarted { .. }
-        | EventBody::ImportProgress { .. }
-        | EventBody::ImportFinished { .. }
-        | EventBody::ImportUnreadable { .. }
-        | EventBody::LegacyRetained { .. }
-        | EventBody::TurnErased { .. }
-        | EventBody::MessageErased { .. }
-        | EventBody::ErasureRequested { .. }
-        | EventBody::ErasureCompleted { .. }
-        | EventBody::RecoveryRecorded { .. } => StopEventFact::Other,
+    let gate = takeover_gate(control);
+    match gate {
+        // After an ownership release, ordinary launch needs no takeover.
+        TakeoverGate::NoWork | TakeoverGate::ExternalSeat => return Vec::new(),
+        TakeoverGate::Confirmation | TakeoverGate::RetrySetup => {}
     }
-}
-
-/// Extract a live session ID from a control snapshot, if one is recorded.
-pub fn live_session_id(control: &ControlTarget) -> Option<SessionId> {
-    control
-        .sessions
-        .iter()
-        .find_map(|head| match classify_stop_event(&head.current.body) {
-            StopEventFact::LiveSession { session, .. } => Some(session.clone()),
-            StopEventFact::EndedSession(_)
-            | StopEventFact::Process { .. }
-            | StopEventFact::Other => None,
-        })
-        .or_else(|| {
-            control.processes.iter().find_map(|head| {
-                match classify_stop_event(&head.current.body) {
-                    StopEventFact::Process { identity, .. } => identity.session.clone(),
-                    StopEventFact::LiveSession { .. }
-                    | StopEventFact::EndedSession(_)
-                    | StopEventFact::Other => None,
-                }
-            })
-        })
-}
-
-/// Verify `expected` matches the target agent's live work, or its latest ended
-/// session when nothing is live. Refuses with `StateConflict` on any mismatch.
-pub fn check_expected_session(expected: &SessionId, control: &ControlTarget) -> Result<()> {
-    if !control.sessions.is_empty() || !control.processes.is_empty() {
-        let mut mismatch = false;
-        let mut foreign_id = None;
-        for head in &control.sessions {
-            match classify_stop_event(&head.current.body) {
-                StopEventFact::LiveSession { session, .. } => {
-                    if session != expected {
-                        mismatch = true;
-                        foreign_id.get_or_insert_with(|| session.clone());
-                    }
-                }
-                StopEventFact::EndedSession(_)
-                | StopEventFact::Process { .. }
-                | StopEventFact::Other => mismatch = true,
-            }
-        }
-        for head in &control.processes {
-            match classify_stop_event(&head.current.body) {
-                StopEventFact::Process { identity, .. } => {
-                    if identity.session.as_ref() != Some(expected) {
-                        mismatch = true;
-                        if foreign_id.is_none() {
-                            foreign_id = identity.session.clone();
-                        }
-                    }
-                }
-                StopEventFact::LiveSession { .. }
-                | StopEventFact::EndedSession(_)
-                | StopEventFact::Other => mismatch = true,
-            }
-        }
-        if mismatch {
-            return Err(expected_session_conflict(
-                "the agent is running a different session than expected_session_id",
-                foreign_id,
-            ));
-        }
-        return Ok(());
+    if !matches!(&control.profile, se_types::Read::Present { value }
+        if matches!(value.current.body, EventBody::ProfileSaved { .. }))
+    {
+        return Vec::new();
     }
-    match &control.latest_session {
-        se_types::Read::Present { value } => {
-            let actual = match classify_stop_event(&value.current.body) {
-                StopEventFact::LiveSession { session, .. }
-                | StopEventFact::EndedSession(session) => Some(session.clone()),
-                StopEventFact::Process { .. } | StopEventFact::Other => None,
-            };
-            if actual.as_ref() != Some(expected) {
-                return Err(expected_session_conflict(
-                    "the agent's latest session differs from expected_session_id",
-                    actual,
-                ));
-            }
-            Ok(())
-        }
-        se_types::Read::Absent { .. } => Err(expected_session_conflict(
-            "the agent has no recorded session matching expected_session_id",
+    let mut actions = Vec::new();
+    if single_lifecycle(control) && check_expected_session(session, control).is_ok() {
+        actions.push(RecoveryNextAction::Stop);
+    }
+    let registration = control
+        .principal
+        .original
+        .as_deref()
+        .unwrap_or(&control.principal.current);
+    if !control.retired
+        && let EventBody::PrincipalRegistered {
+            ephemeral,
+            created_by,
+            ..
+        } = &registration.body
+        && !process_plan::launch_expired(
+            registration,
+            ephemeral.as_ref(),
+            created_by.as_ref(),
             None,
-        )),
-        se_types::Read::Unknown { what } => {
-            Err(scope::unreadable("stop session precondition", what))
-        }
-        se_types::Read::Unreadable { reason, .. } => {
-            Err(scope::unreadable("stop session precondition", reason))
-        }
+            now_us,
+        )
+    {
+        actions.push(RecoveryNextAction::ForcedLaunch);
     }
+    actions
 }
+
 /// One recorded lifecycle. A stop scoped to it never touches later or other work.
 #[derive(Clone, Debug)]
 pub struct ExpectedLifecycle {
@@ -561,4 +373,235 @@ pub fn plan<R: Snapshot>(input: AgentStop, cx: &mut Cx<'_, R>) -> Result<StopPla
         projects,
         targets,
     })
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::ops::RecoveryNextAction::{ForcedLaunch, Stop};
+    use se_store::{
+        CommitDurability, Consent, ContainmentFact, Door, EphemeralSpec, EventHeader, Expected,
+        LeaseIdentity, LeaseMode, NativeCustody, PermissionProfile, PrincipalKind,
+        ProcessIdentityRecord, ProcessState, Profile, Provider, RecordedIdentity, Revision,
+        RootIdentityState, SessionHarness, SessionSurface, StorePosition, StoredEvent, StoredText,
+        WriterMode,
+    };
+    use se_types::{EventId, HumanId, Read, StoreId};
+    const EPOCH: u64 = 1_700_000_000_000;
+    const CREATED: i64 = 1_700_000_000_000_000;
+
+    fn record(n: u8, body: EventBody<StoredText>) -> Result<ProjectionRecord> {
+        let origin = StoreId::from_parts(EPOCH, [1; 10])?;
+        let revision = Revision {
+            value: std::num::NonZeroU64::MIN,
+        };
+        let position = StorePosition::new_internal(origin.clone(), 1, u64::from(n))
+            .map_err(|error| store_error(&error))?;
+        let writer = WriterMode::from_lease(&LeaseIdentity {
+            store: Some(origin.clone()),
+            generation: 1,
+            mode: LeaseMode::Host,
+        });
+        let current = StoredEvent {
+            header: EventHeader {
+                event: EventId::from_parts(EPOCH, [n; 10])?,
+                scope: Scope::Project(ProjectId::from_parts(EPOCH, [3; 10])?),
+                actor: Actor::Human(HumanId::from_parts(EPOCH, [4; 10])?),
+                session: None,
+                origin,
+                door: Door::Host,
+                occurred_at_us: CREATED,
+                cause: None,
+                supersedes: None,
+            },
+            revision,
+            position,
+            recorded_at_us: CREATED,
+            recorded_incarnation: 1,
+            writer,
+            durability: CommitDurability::Full,
+            body,
+            erased_fields: Vec::new(),
+        };
+        Ok(ProjectionRecord {
+            revision,
+            original: None,
+            current,
+        })
+    }
+
+    fn target(surface: SessionSurface) -> Result<(ControlTarget, SessionId)> {
+        let agent = AgentId::from_parts(EPOCH, [2; 10])?;
+        let session = SessionId::from_parts(EPOCH, [5; 10])?;
+        let principal = record(
+            1,
+            EventBody::PrincipalRegistered {
+                principal: Actor::Agent(agent.clone()),
+                kind: PrincipalKind::Agent,
+                owner: HumanId::from_parts(EPOCH, [4; 10])?,
+                created_by: None,
+                name: "helper".into(),
+                role: String::new(),
+                ephemeral: None,
+                expected: Expected::Absent,
+            },
+        )?;
+        let profile = record(
+            2,
+            EventBody::ProfileSaved {
+                agent: agent.clone(),
+                profile: Profile {
+                    provider_settings: Default::default(),
+                    provider: Provider::Codex,
+                    harness: None,
+                    model: None,
+                    permission: PermissionProfile::ReadOnly,
+                    named_profile: "read-only".into(),
+                    effort: None,
+                    external: surface == SessionSurface::External,
+                },
+                expected: Expected::Absent,
+            },
+        )?;
+        let active = record(
+            3,
+            EventBody::SessionPrepared {
+                session: session.clone(),
+                agent,
+                provider: Provider::Codex,
+                harness: SessionHarness::Recorded(None),
+                surface: Some(surface),
+                native_ref: String::new(),
+                consent: Consent::Suppressed,
+                generation: 1,
+                expected: Expected::Absent,
+            },
+        )?;
+        let control = ControlTarget {
+            principal,
+            profile: Read::Present { value: profile },
+            sessions: vec![active.clone()],
+            processes: Vec::new(),
+            latest_session: Read::Present {
+                value: active.clone(),
+            },
+            resume_session: Read::Present { value: active },
+            latest_process: Read::Absent {
+                checked: "no active process".into(),
+            },
+            retired: false,
+        };
+        Ok((control, session))
+    }
+
+    #[test]
+    fn release_and_external_seat_offer_neither_action() -> Result<()> {
+        let (mut control, session) = target(SessionSurface::Headless)?;
+        control.sessions.clear();
+        control.latest_session = Read::Present {
+            value: record(
+                4,
+                EventBody::SessionEnded {
+                    session: session.clone(),
+                    expected: Expected::Revision(Revision {
+                        value: std::num::NonZeroU64::MIN,
+                    }),
+                    reason: StoredText::Present("ownership released".into()),
+                    final_turn: None,
+                    final_cursor: None,
+                },
+            )?,
+        };
+        assert!(check_expected_session(&session, &control).is_ok());
+        assert!(recovery_actions(&control, &session, CREATED).is_empty());
+        let (external, session) = target(SessionSurface::External)?;
+        assert!(recovery_actions(&external, &session, CREATED).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_and_expiry_block_only_replacement() -> Result<()> {
+        let (mut control, session) = target(SessionSurface::Headless)?;
+        control.retired = true;
+        assert_eq!(recovery_actions(&control, &session, CREATED), [Stop]);
+        control.retired = false;
+        if let EventBody::PrincipalRegistered { ephemeral, .. } =
+            &mut control.principal.current.body
+        {
+            *ephemeral = Some(EphemeralSpec {
+                one_shot: false,
+                ttl_seconds: 60,
+                idle_ttl: false,
+                worktree: None,
+            });
+        }
+        let expiration = CREATED + 60_000_000;
+        assert_eq!(
+            recovery_actions(&control, &session, expiration - 1),
+            [Stop, ForcedLaunch]
+        );
+        assert_eq!(recovery_actions(&control, &session, expiration), [Stop]);
+        control.profile = Read::Absent {
+            checked: "missing profile".into(),
+        };
+        assert!(recovery_actions(&control, &session, CREATED).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_lifecycles_and_a_different_session_preclude_scoped_stop() -> Result<()> {
+        let (mut control, session) = target(SessionSurface::Headless)?;
+        let other = SessionId::from_parts(EPOCH, [6; 10])?;
+        assert_eq!(recovery_actions(&control, &other, CREATED), [ForcedLaunch]);
+        for n in [4, 5] {
+            let identity = ProcessIdentityRecord {
+                record: LifecycleId::from_parts(EPOCH, [n; 10])?,
+                principal: Actor::Agent(AgentId::from_parts(EPOCH, [2; 10])?),
+                session: Some(session.clone()),
+                root_identity: RootIdentityState::Unpublished,
+                instance: RecordedIdentity::Absent {
+                    reason: "unpublished".into(),
+                },
+                custody: NativeCustody {
+                    format_version: 1,
+                    record: vec![n],
+                },
+                containment: ContainmentFact::NotLaunched,
+            };
+            control.processes.push(record(
+                n,
+                EventBody::ProcessRegistered {
+                    identity: Box::new(identity),
+                    initial: ProcessState::Starting,
+                },
+            )?);
+        }
+        assert!(check_expected_session(&session, &control).is_ok());
+        assert_eq!(
+            recovery_actions(&control, &session, CREATED),
+            [ForcedLaunch]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chief_uses_the_same_session_gate_and_home_scoped_commands() -> Result<()> {
+        let (control, session) = target(SessionSurface::Headless)?;
+        let home = std::path::Path::new("test-home");
+        for action in recovery_actions(&control, &session, CREATED) {
+            let verb = match action {
+                Stop => "stop",
+                ForcedLaunch => "launch",
+            };
+            let cmd = crate::ops::AgentCommand::chief(verb, home, None)
+                .ok_or_else(|| SeError::invalid("home", "a printable test home"))?;
+            assert!(cmd.argv.windows(2).any(|pair| pair == ["chief", verb]));
+            assert!(!cmd.argv.iter().any(|arg| arg == "--project"));
+        }
+        assert_eq!(
+            recovery_actions(&control, &session, CREATED),
+            [Stop, ForcedLaunch]
+        );
+        Ok(())
+    }
 }

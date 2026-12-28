@@ -45,6 +45,16 @@ macro_rules! define_metadata {
                 $( $variant { $($field),+ } => ($kind, facts!($($field),+)), )*
                 $( $typed { $($key),+ $(, $($payload: _),+)? } => ($tag, facts!($($key),+)), )*
 
+                ProcessTransition {
+                    process, identity, expected, from, to, observation, outcome, containment,
+                    recovery_reason,
+                } => {
+                    let mut fields = facts!(process, identity, expected, from, to, observation, outcome, containment);
+                    if let Some(reason) = recovery_reason {
+                        fields["recovery_reason"] = json!(reason);
+                    }
+                    ("process.transition", fields)
+                }
                 PrincipalRegistered {
                     principal, kind, owner, created_by, name, role, ephemeral, expected,
                 } => {
