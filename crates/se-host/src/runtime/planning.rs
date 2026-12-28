@@ -241,7 +241,3 @@ fn generation_phase(
     })
     .map(|(phase, ())| phase)
 }
-
-#[cfg(test)]
-#[path = "read_phase_tests.rs"]
-pub(crate) mod read_phase_tests;

@@ -143,9 +143,10 @@ pub(crate) async fn prepare_init_configuration(
         }
         return Ok(configuration);
     }
+    let mut persisted_harness = false;
     if let Some(name) = input.harness.as_deref() {
         if !is_selectable_builtin(name) && !configuration.harnesses.contains_key(name) {
-            configuration = super::live::ensure_harness_for_owner(
+            let ensured = super::live::ensure_harness_for_owner(
                 context,
                 admission,
                 input.provider,
@@ -153,6 +154,8 @@ pub(crate) async fn prepare_init_configuration(
                 deadline,
             )
             .await?;
+            persisted_harness = ensured.published;
+            configuration = ensured.config;
         }
         if !is_selectable_builtin(name) && !configuration.harnesses.contains_key(name) {
             return Err(se_types::SeError::new(se_types::Detail::StateConflict(
@@ -175,7 +178,7 @@ pub(crate) async fn prepare_init_configuration(
         deadline,
     )
     .await?;
-    if persisted {
+    if persisted || persisted_harness {
         changed.push("persisted the setup configuration".into());
     }
     Ok(updated)

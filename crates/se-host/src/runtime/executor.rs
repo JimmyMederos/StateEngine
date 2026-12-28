@@ -734,3 +734,7 @@ pub(crate) use super::planning::check_generation;
 #[cfg(any(test, feature = "grapt", feature = "listener"))]
 pub(super) use super::planning::checked_phase;
 pub(crate) use super::planning::{check_phase, checked_pooled_phase, with_phase};
+
+#[cfg(test)]
+#[path = "read_phase_tests.rs"]
+pub(crate) mod read_phase_tests;

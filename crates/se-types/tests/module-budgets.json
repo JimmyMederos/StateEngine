@@ -4,7 +4,7 @@
   "default_crate_lines": 40000,
   "default_directory_lines": 2000,
   "crates": {
-    "se-host": 80802,
+    "se-host": 80805,
     "se-core": 39430,
     "se-store": 37933,
     "se": 32177,
@@ -71,7 +71,7 @@
     "crates/se-state-files/src/uninstall": 2109,
     "crates/se-host/src/ipc": 2165,
     "crates/se-host/src/events": 3008,
-    "crates/se-host/src/harness_setup": 2154,
+    "crates/se-host/src/harness_setup": 2157,
     "crates/se-host/src/http": 2247,
     "crates/se-store/src/codec": 2123,
     "crates/se-store/src/contract": 3151,
