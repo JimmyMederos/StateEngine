@@ -403,16 +403,17 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
     let repo = root.join("repo");
     init_test_home(&home, &repo, true)?;
 
-    let mut rename_yes = se_command(&home);
-    rename_yes.args([
-        "--key",
-        "k-replay-yes",
-        "agent",
-        "rename",
-        "main",
-        "worker-a",
-    ]);
-    let _ = run_json_ok(&mut rename_yes)?;
+    let mut send_cmd = se_command(&home);
+    send_cmd.args(["msg", "send", "main", "first"]);
+    let sent = run_json_ok(&mut send_cmd)?;
+    let msg_id = sent["message_id"]
+        .as_str()
+        .ok_or("msg send output missing message_id")?
+        .to_owned();
+
+    let mut dismiss_cmd = se_command(&home);
+    dismiss_cmd.args(["--as", "main", "msg", "dismiss", &msg_id]);
+    let _ = run_json_ok(&mut dismiss_cmd)?;
 
     let mut rename_unknown = se_command(&home);
     rename_unknown.args([
@@ -420,24 +421,17 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
         "k-replay-unknown",
         "agent",
         "rename",
+        "main",
         "worker-a",
-        "worker-b",
     ]);
     let _ = run_json_ok(&mut rename_unknown)?;
 
     let db = rusqlite::Connection::open(home.join("state.db"))?;
-    let yes_seq: i64 = db.query_row(
-        "SELECT oe.event_seq FROM operations o JOIN operation_events oe ON oe.operation_id = o.operation_id WHERE o.request_key = 'k-replay-yes' ORDER BY oe.ordinal LIMIT 1",
-        [],
-        |row| row.get(0),
-    )?;
-    db.execute_batch(
-        "DROP TRIGGER IF EXISTS events_no_update; DROP TRIGGER IF EXISTS operation_events_no_delete;",
-    )?;
-    db.execute(
-        "UPDATE events SET kind = 'corrupted.kind' WHERE seq = ?",
-        [yes_seq],
-    )?;
+    // Corrupt the messages projection kind while leaving the MessageDismissed
+    // operation receipt intact so operation_receipt returns Read::Present and
+    // the subsequent replay continuation inside message_mark::plan fails.
+    db.execute("UPDATE messages SET message_kind = 'corrupted-kind'", [])?;
+    db.execute_batch("DROP TRIGGER IF EXISTS operation_events_no_delete;")?;
     db.execute(
         "DELETE FROM operation_events WHERE operation_id IN (SELECT operation_id FROM operations WHERE request_key = 'k-replay-unknown')",
         [],
@@ -445,14 +439,7 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
     drop(db);
 
     let mut replay_yes = se_command(&home);
-    replay_yes.args([
-        "--key",
-        "k-replay-yes",
-        "agent",
-        "rename",
-        "main",
-        "worker-a",
-    ]);
+    replay_yes.args(["--as", "worker-a", "msg", "dismiss", &msg_id]);
     let yes_err = run_json_refusal(&mut replay_yes)?;
     assert_eq!(
         yes_err["committed"], "yes",
@@ -465,8 +452,8 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
         "k-replay-unknown",
         "agent",
         "rename",
+        "main",
         "worker-a",
-        "worker-b",
     ]);
     let unknown_err = run_json_refusal(&mut replay_unknown)?;
     assert_eq!(
