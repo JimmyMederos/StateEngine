@@ -131,7 +131,8 @@ fn retained_client(
     let credential = copy_secret(credential)?;
     Ok(std::thread::spawn(move || {
         let options = options_with_timeout(10_000);
-        let mut retained = ipc::SessionForwarder::connect(&endpoint, &credential, &options)?;
+        let mut retained =
+            ipc::session::SessionForwarder::connect(&endpoint, &credential, &options)?;
         let lost = retained.forward(&credential, op.clone(), &options);
         // A post-send loss is not an idle lease: the same retained client must
         // keep the first write uncertain and refuse to reuse its consumed pipe.

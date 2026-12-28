@@ -16,7 +16,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
 
 pub struct Backend {
     home: Option<PathBuf>,
-    client: Option<crate::ipc::SessionForwarder>,
+    client: Option<crate::ipc::session::SessionForwarder>,
     warmed: bool,
     managed_hash: Option<[u8; 32]>,
     /// Bound principal per capability digest. The credential's project and
@@ -69,7 +69,7 @@ impl Backend {
             return self
                 .client
                 .as_ref()
-                .and_then(crate::ipc::SessionForwarder::guest_ticket)
+                .and_then(crate::ipc::session::SessionForwarder::guest_ticket)
                 .map(|ticket| Some(Arc::clone(&ticket.secret)))
                 .ok_or_else(|| invalid_capability("host did not issue a guest ticket"));
         }
@@ -108,7 +108,7 @@ impl Backend {
         if let Some(ticket) = self
             .client
             .as_ref()
-            .and_then(crate::ipc::SessionForwarder::guest_ticket)
+            .and_then(crate::ipc::session::SessionForwarder::guest_ticket)
             && ticket.secret.expose() == secret.expose()
         {
             return Ok(McpPrincipal {
@@ -169,9 +169,9 @@ impl Backend {
             let mut options = discovered.options;
             let endpoint = discovered.endpoint;
             let attempt = if cold {
-                crate::ipc::SessionForwarder::connect_cold(&endpoint, secret, &options)
+                crate::ipc::session::SessionForwarder::connect_cold(&endpoint, secret, &options)
             } else {
-                crate::ipc::SessionForwarder::connect(&endpoint, secret, &options)
+                crate::ipc::session::SessionForwarder::connect(&endpoint, secret, &options)
             };
             match attempt {
                 Err(error) if expired_session(&error) && autostart => {
@@ -180,7 +180,9 @@ impl Backend {
                     if let Some(limit) = limit {
                         options.timeout = options.timeout.min(limit.remaining()?);
                     }
-                    crate::ipc::SessionForwarder::connect_renewed(&endpoint, secret, &options, cold)
+                    crate::ipc::session::SessionForwarder::connect_renewed(
+                        &endpoint, secret, &options, cold,
+                    )
                 }
                 other => other,
             }
@@ -238,7 +240,7 @@ impl Backend {
                     mut options,
                     ..
                 } = discover_endpoint(self.home.clone(), None, started, None)?;
-                let mut client = crate::ipc::SessionForwarder::connect_renewed(
+                let mut client = crate::ipc::session::SessionForwarder::connect_renewed(
                     &endpoint, secret, &options, false,
                 )?;
                 options.timeout = crate::ipc::mcp_timeout(&operation);
@@ -283,7 +285,7 @@ impl Backend {
         if self
             .client
             .as_ref()
-            .and_then(crate::ipc::SessionForwarder::guest_ticket)
+            .and_then(crate::ipc::session::SessionForwarder::guest_ticket)
             .is_some()
         {
             return Ok(());
@@ -299,7 +301,7 @@ impl Backend {
                         .cwd
                         .ok_or_else(|| invalid_capability("missing working directory"))?,
                 )?;
-                crate::ipc::SessionForwarder::connect_guest(
+                crate::ipc::session::SessionForwarder::connect_guest(
                     &discovered.endpoint,
                     cwd,
                     &discovered.options,

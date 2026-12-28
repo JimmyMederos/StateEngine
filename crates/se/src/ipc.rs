@@ -3,7 +3,7 @@
 use se_core::ops::{AnyOp, AnyOutput, CliSelections, client::CallBudget};
 pub use se_host::client::operation::{decode, operation, uncertain};
 #[path = "ipc/session.rs"]
-mod session;
+pub(crate) mod session;
 #[path = "ipc/watch.rs"]
 pub(crate) mod watch;
 use se_host::{
@@ -16,7 +16,6 @@ use se_host::{
     },
 };
 use se_types::{Detail, Result, SeError, details};
-pub use session::SessionForwarder;
 use sha2::{Digest, Sha256};
 use std::{num::NonZeroU32, path::Path, time::Instant};
 
