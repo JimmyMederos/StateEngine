@@ -211,10 +211,11 @@ struct DirectStoreHandle {
     direct: se_store::SqliteDirect,
     info: se_store::StoreInfo,
     lease: TestLease,
+    base_tick: u64,
 }
 
 impl DirectStoreHandle {
-    fn open(home: &Path) -> Result<Self, Fault> {
+    fn open(home: &Path, base_tick: u64) -> Result<Self, Fault> {
         se_proc::initialize_file_creation_owner()?;
         let options = StoreOptions {
             state_directory: home.to_path_buf(),
@@ -236,6 +237,7 @@ impl DirectStoreHandle {
             direct,
             info,
             lease,
+            base_tick,
         })
     }
 
@@ -249,7 +251,7 @@ impl DirectStoreHandle {
     ) -> Check {
         let mut events = Vec::with_capacity(bodies.len());
         for (index, body) in bodies.into_iter().enumerate() {
-            let tick = 1_700_000_000_500 + index as u64;
+            let tick = self.base_tick + index as u64;
             events.push(NewEvent {
                 header: EventHeader {
                     event: EventId::from_parts(tick, [43 + index as u8; 10])?,
@@ -299,7 +301,7 @@ impl DirectStoreHandle {
 }
 
 fn register_empty_project(home: &Path, owner: &HumanId, root: &Path) -> Check {
-    let mut store = DirectStoreHandle::open(home)?;
+    let mut store = DirectStoreHandle::open(home, 1_700_000_000_500)?;
     let project = ProjectId::from_parts(1_700_000_000_500, [42; 10])?;
     let path = NativePath::from_local(se_proc::canonicalize_path(root)?)?;
     let canonical_key = serde_json::to_vec(&path)?;
@@ -324,7 +326,7 @@ fn register_empty_project(home: &Path, owner: &HumanId, root: &Path) -> Check {
 }
 
 fn seed_mixed_stopped_agents(home: &Path, project: &ProjectId, owner: &HumanId) -> Check {
-    let mut store = DirectStoreHandle::open(home)?;
+    let mut store = DirectStoreHandle::open(home, 1_700_000_000_600)?;
     let saved_two = AgentId::from_parts(1_700_000_000_601, [1; 10])?;
     let temp_helper = AgentId::from_parts(1_700_000_000_602, [2; 10])?;
     let temp_external = AgentId::from_parts(1_700_000_000_603, [3; 10])?;
