@@ -29,8 +29,17 @@ const OP: &str = se_store::import::AGENT_IMPORT_OPERATION;
 /// Things not kept that are named one by one; the rest share a last entry, so
 /// the reply to a committed import always fits one message.
 const MAX_UNSUPPORTED: usize = 64;
-/// Longest part of each source label the reply repeats.
-const MAX_SOURCE_LABEL: usize = 256;
+/// Source labels and historical destination names share the reply budget.
+/// Reserve room for the ellipsis inside the byte limit.
+fn label(value: &str) -> String {
+    const LIMIT: usize = 256;
+    let mut clean = terminal::line(value).into_owned();
+    if clean.len() > LIMIT {
+        clean.truncate(clean.floor_char_boundary(LIMIT - '…'.len_utf8()));
+        clean.push('…');
+    }
+    clean
+}
 
 pub struct AgentImportThen {
     request: IdempotencyKey,
@@ -91,7 +100,6 @@ pub fn plan<R: Snapshot>(
     let agent = kernel.facts()?.agent.clone();
     let recreated = Recreated::new(kernel, &agent, history, cx)?;
     let unsupported = not_kept(unread, recreated.skipped);
-    let label = |value: &str| terminal::preview_line(value, MAX_SOURCE_LABEL, "…");
     let report = Report {
         source: ImportSource {
             project_id: label(&source.project_id),
@@ -465,6 +473,8 @@ pub fn committed<R: Snapshot>(
         unsupported,
         warnings,
     } = *then.report;
+    let mut project = ops::receipt::named_project(cx)?;
+    project.name = label(&project.name);
     Ok(AgentImportOutput {
         commit,
         outcome: match receipt.state {
@@ -473,7 +483,7 @@ pub fn committed<R: Snapshot>(
                 ImportOutcome::Existing
             }
         },
-        project: ops::receipt::named_project(cx)?,
+        project,
         agent: ops::AgentReceiptValue {
             harness: profile.harness,
             id: agent,
@@ -499,4 +509,13 @@ pub fn committed<R: Snapshot>(
         warnings,
         process_started: ops::NoProcessStarted,
     })
+}
+
+#[test]
+fn oversized_destination_name_fits_the_import_reply() {
+    let name = "界".repeat(300_000);
+    let preview = label(&name);
+    assert_eq!(preview, format!("{}…", "界".repeat(84)));
+    assert!(preview.len() <= 256);
+    assert_eq!(label(&"a".repeat(256)), "a".repeat(256));
 }

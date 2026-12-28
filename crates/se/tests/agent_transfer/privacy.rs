@@ -263,3 +263,42 @@ fn forget(home: &Home, event: &str) -> Check {
     }
     Ok(())
 }
+
+/// Distinct harness names can redact to one label in the same session.
+#[test]
+fn redacted_harnesses_keep_both_published_turns() -> Check {
+    let home = Home::new("harness-home")?;
+    let mut seed = bundle("writer");
+    seed["history"] = conversation(1, "start");
+    home.json(&["agent", "import", &save(&home, "seed.json", &seed)?])?;
+    let row = home.agent("writer")?;
+    for (key, second) in [("first", 1), ("second", 2)] {
+        let mut fields = published(key, second);
+        fields["harness"] = json!(format!("sk-synthetic{key}NotReal0000"));
+        fields["vendor_turn_id"] = json!("shared");
+        home.publish(&row, key, fields)?;
+    }
+    let file = home.file("writer.json");
+    home.json(&[
+        "agent",
+        "export",
+        "writer",
+        "--output",
+        &file,
+        "--move-to",
+        "other",
+    ])?;
+    let written = fs::read_to_string(&file)?;
+    assert!(!written.contains("sk-synthetic"));
+    let bundle: Value = serde_json::from_str(&written)?;
+    let turns = &bundle["history"]["turns"];
+    let first = &turns[1]["published"];
+    let second = &turns[2]["published"];
+    assert_eq!(first["harness"], second["harness"]);
+    assert_ne!(first["turn"], second["turn"]);
+    let other = Home::new("harness-copy")?;
+    let imported = other.json(&["agent", "import", &file])?;
+    assert_eq!(imported["turns"], 3);
+    assert_eq!(other.said("writer")?, home.said("writer")?);
+    Ok(())
+}

@@ -43,12 +43,7 @@ pub fn read<R: Snapshot>(
         .map_err(|_| SeError::invalid("export clock", "representable Unix microseconds"))?;
     let mut document = Bundle {
         schema: bundle::BUNDLE_SCHEMA.into(),
-        source: Source {
-            project_id: project.id.to_string(),
-            project: redaction.clean(project.name)?,
-            agent_id: agent.to_string(),
-            exported_at: ops::receipt::timestamp(now)?,
-        },
+        source: redaction.source(project, &agent, now)?,
         agent: settings,
         working_note,
         history: Default::default(),
@@ -294,6 +289,21 @@ pub(super) struct Redaction {
     shortened: u64,
 }
 impl Redaction {
+    /// Historical IDs may be owner-supplied labels, just like the name.
+    fn source(
+        &mut self,
+        project: se_types::Named<se_types::ProjectId>,
+        agent: &AgentId,
+        now: i64,
+    ) -> Result<Source> {
+        Ok(Source {
+            project_id: self.clean_within(project.id.into(), 512)?,
+            project: self.clean(project.name)?,
+            agent_id: self.clean_within(agent.to_string(), 512)?,
+            exported_at: ops::receipt::timestamp(now)?,
+        })
+    }
+
     pub fn clean(&mut self, text: String) -> Result<String> {
         let cleaned = se_types::redact::redact_credentials(&text)?;
         if cleaned == text {
@@ -343,4 +353,26 @@ impl Redaction {
             )
         })
     }
+}
+
+#[test]
+fn legacy_source_ids_are_redacted_in_the_bundle() -> Result<()> {
+    const SECRET: &str = "sk-syntheticNotReal0000";
+    struct Registry;
+    impl se_types::LegacyIdRegistry for Registry {
+        fn contains(&self, kind: se_types::IdKind, text: &str) -> Result<bool> {
+            Ok(kind == se_types::IdKind::AgentId && text == SECRET)
+        }
+    }
+    let project = se_types::Named {
+        id: se_types::ProjectId::from_legacy(SECRET)?,
+        name: "sample".into(),
+    };
+    let agent = AgentId::from_registered_legacy(SECRET, &Registry)?;
+    let mut redaction = Redaction::default();
+    let source = redaction.source(project, &agent, 1)?;
+    assert_eq!(source.project_id, "[redacted token]");
+    assert_eq!(source.agent_id, "[redacted token]");
+    assert_eq!(redaction.changed, 2);
+    Ok(())
 }

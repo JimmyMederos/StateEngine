@@ -19,8 +19,8 @@ use se_store::{
     EventBody, EventKind, HistoryDirection, HistoryQuery, Role, SessionHarness, Snapshot,
     StoredEvent, StoredText, TranscriptFilter, published_turn::PublishedTurn,
 };
-use se_types::{AgentId, EventId, Result, SessionId};
-use std::time::Duration;
+use se_types::{AgentId, Result, SessionId};
+use std::{collections::HashSet, time::Duration};
 
 /// Largest single turn a bundle holds, so one paste cannot displace a whole
 /// conversation.
@@ -58,6 +58,7 @@ impl Gathered {
             room: room.saturating_sub(COUNTS_BYTES),
             sessions: Vec::new(),
             turns: Vec::new(),
+            published_keys: HashSet::new(),
             omitted: OmittedTurns::default(),
             unlinked: 0,
             redaction,
@@ -212,6 +213,7 @@ struct Gatherer<'a> {
     sessions: Vec<Known>,
     /// Newest first until finished.
     turns: Vec<Turn>,
+    published_keys: HashSet<(SessionId, String, String)>,
     omitted: OmittedTurns,
     /// Nested turns whose parent conversation is not this agent's.
     unlinked: u64,
@@ -316,7 +318,7 @@ impl Gatherer<'_> {
                     .nesting
                     .as_ref()
                     .map(|nesting| nesting.parent_session.clone());
-                match self.published(*turn, prose, &event.header.event, at_us)? {
+                match self.published(*turn, prose, at_us)? {
                     Some(turn) => (session, parent, turn),
                     None => {
                         self.omitted.oversized += 1;
@@ -354,6 +356,13 @@ impl Gatherer<'_> {
             return Ok(Taken::Full);
         }
         self.room -= size;
+        if let Some(published) = &turn.published {
+            self.published_keys.insert((
+                session,
+                published.harness.clone(),
+                published.turn.clone(),
+            ));
+        }
         self.turns.push(turn);
         Ok(Taken::Kept)
     }
@@ -374,7 +383,6 @@ impl Gatherer<'_> {
         &mut self,
         turn: PublishedTurn,
         prose: Option<PublishedProse>,
-        event: &EventId,
         at_us: i64,
     ) -> Result<Option<Turn>> {
         use publish_turn::{
@@ -393,14 +401,22 @@ impl Gatherer<'_> {
             return Ok(None);
         }
         let redaction = &mut *self.redaction;
+        let harness = redaction.clean_within(turn.harness, MAX_HARNESS_BYTES)?;
         let before = redaction.changed;
-        let vendor_turn = redaction.clean(turn.vendor_turn)?;
-        let vendor_turn = if redaction.changed == before {
-            vendor_turn
-        } else {
-            // One conversation cannot hold two turns with the same ID.
-            format!("[redacted] {event}")
-        };
+        let mut vendor_turn = redaction.clean(turn.vendor_turn)?;
+        // One conversation cannot hold two turns with the same ID. Redaction
+        // can merge harness names too. Check even generated IDs against real
+        // ones before measuring the turn, and reserve only keys we keep.
+        let mut ordinal = self.turns.len();
+        if redaction.changed != before {
+            vendor_turn = format!("[redacted] turn {ordinal}");
+        }
+        let mut key = (turn.session, harness, vendor_turn);
+        while self.published_keys.contains(&key) {
+            ordinal += 1;
+            key.2 = format!("[redacted] turn {ordinal}");
+        }
+        let (_, harness, vendor_turn) = key;
         let nested = turn
             .nesting
             .map(|nesting| {
@@ -418,7 +434,7 @@ impl Gatherer<'_> {
             text: None,
             published: Some(Box::new(Published {
                 conversation: redaction.clean_within(turn.conversation, MAX_CONVERSATION_BYTES)?,
-                harness: redaction.clean_within(turn.harness, MAX_HARNESS_BYTES)?,
+                harness,
                 model_provider: redaction
                     .clean_within(turn.model_provider, MAX_MODEL_PROVIDER_BYTES)?,
                 model: redaction.clean_within(turn.model, MAX_MODEL_BYTES)?,

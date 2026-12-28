@@ -14,12 +14,14 @@ use se_core::{
     scope,
     store_error::store_error,
 };
-use se_native_path::dir_ops::{DirHandle, DirOpError, NodeId};
+#[cfg(windows)]
+use se_native_path::dir_ops::NodeId;
+use se_native_path::dir_ops::{DirHandle, DirOpError};
 use se_store::Snapshot as _;
 use se_types::{Detail, ErrorCommitted, Result, SeError, details, terminal};
+#[cfg(windows)]
 use sha2::{Digest as _, Sha256};
 use std::{
-    ffi::OsString,
     io::{self, Read as _},
     path::{Path, PathBuf},
 };
@@ -112,8 +114,8 @@ pub(super) fn save(path: Option<PathBuf>, mut output: AnyOutput) -> Result<AnyOu
 }
 
 /// `se agent export --move-to`: export, write the file, then close the agent
-/// through `commit`. A move that was refused leaves no file behind; one whose
-/// outcome is unknown keeps it and says so.
+/// through `commit`. Preflight refusals leave no file. After writing, keep the
+/// bundle if the outcome is unknown or removal cannot bind to the file.
 pub(super) fn relocate(
     ctx: RouteContext<'_>,
     mut input: AgentMove,
@@ -146,16 +148,9 @@ pub(super) fn relocate(
             "agent move",
             "the runtime answered with another output",
         )),
-        Err(error) if error.body.committed() == ErrorCommitted::No => Err(match file.remove() {
-            Ok(()) => error,
-            Err(left) => noting(
-                error,
-                &format!(
-                    "The bundle at {} could not be removed ({left}); delete it, or keep it as a copy.",
-                    shown(&path)
-                ),
-            ),
-        }),
+        Err(error) if error.body.committed() == ErrorCommitted::No => {
+            Err(file.refused(error, &path))
+        }
         Err(error) => Err(noting(
             error,
             &format!(
@@ -199,10 +194,16 @@ fn noting(error: SeError, note: &str) -> SeError {
     error.advise(&next)
 }
 
-/// A bundle file this command created, held so only that file is ever removed.
+/// Unix cannot bind unlinkat to the file we created. Even a last identity
+/// check leaves time for another file to take its place.
+#[cfg(unix)]
+struct BundleFile;
+
+/// Windows can delete through a handle verified against the created file.
+#[cfg(windows)]
 struct BundleFile {
     folder: DirHandle,
-    name: OsString,
+    name: std::ffi::OsString,
     id: NodeId,
     sha256: String,
 }
@@ -234,7 +235,7 @@ impl BundleFile {
             .map_err(|error| refuse(format!("its folder: {error}"), FOLDER))?;
         let folder = DirHandle::open_root(&parent)
             .map_err(|error| refuse(format!("its folder {}", folder_error(&error)), FOLDER))?;
-        let id = folder
+        let _created = folder
             .create_child_file_exclusive(name, bytes)
             .map_err(|error| {
                 if error.kind() == io::ErrorKind::AlreadyExists {
@@ -245,16 +246,47 @@ impl BundleFile {
                     "Free some space or name another place with --output. Delete the file if part of it was written.",
                 )
             })?;
+        #[cfg(unix)]
+        {
+            Ok(Self)
+        }
+        #[cfg(windows)]
         Ok(Self {
             folder,
             name: name.to_owned(),
-            id,
+            id: _created,
             sha256: hex_digest(bytes),
         })
     }
 
+    #[cfg(unix)]
+    fn refused(self, error: SeError, path: &Path) -> SeError {
+        noting(
+            error,
+            &format!(
+                "The move was refused. The bundle written to {} was left in place. Retry with a new --output path before importing elsewhere.",
+                shown(path)
+            ),
+        )
+    }
+
+    #[cfg(windows)]
+    fn refused(self, error: SeError, path: &Path) -> SeError {
+        match self.remove() {
+            Ok(()) => error,
+            Err(left) => noting(
+                error,
+                &format!(
+                    "The bundle at {} could not be removed ({left}). Check the file before retrying with a new --output path.",
+                    shown(path)
+                ),
+            ),
+        }
+    }
+
     /// Removes the file if it is still the one written here, by identity and
     /// content: a file system may give a new file a removed one's identity.
+    #[cfg(windows)]
     fn remove(self) -> std::result::Result<(), String> {
         let bytes = self
             .folder
@@ -276,6 +308,7 @@ impl BundleFile {
     }
 }
 
+#[cfg(windows)]
 fn hex_digest(bytes: &[u8]) -> String {
     se_types::hex_lower(&Sha256::digest(bytes))
 }
@@ -296,4 +329,21 @@ fn folder_error(error: &DirOpError) -> String {
         DirOpError::NotDir => "is not a folder".into(),
         DirOpError::Io(error) => format!("could not be opened: {error}"),
     }
+}
+
+/// A refusal after the write must preserve the copy and name it in the remedy.
+#[cfg(unix)]
+#[test]
+fn refused_move_retains_the_written_bundle() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    let path = std::env::temp_dir().join(format!("bundle-{}.json", uuid::Uuid::new_v4()));
+    let file = BundleFile::create(&path, b"copy")?;
+    let error = file.refused(SeError::invalid("move", "a current export"), &path);
+    let bytes = std::fs::read(&path)?;
+    std::fs::remove_file(&path)?;
+    assert_eq!(bytes, b"copy");
+    let remedy = error.body.remedy(&se_types::RenderCx::default())?;
+    assert!(remedy.text.contains(&shown(&path)));
+    assert!(remedy.text.contains("--output"));
+    Ok(())
 }
