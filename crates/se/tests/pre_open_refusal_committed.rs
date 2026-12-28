@@ -542,6 +542,7 @@ fn serve_one_live_config_call(
         epoch: endpoint.epoch.clone(),
         generation: endpoint.generation,
         maximum_reply_bytes: NonZeroU32::new(64 * 1024).ok_or("nonzero reply cap")?,
+        lease: None,
         package_version: Some(endpoint.package_version.clone()),
         store_id: None,
         capabilities: Some(vec![CAPABILITY_ERRORS_COMMITTED.into()]),
@@ -555,7 +556,10 @@ fn serve_one_live_config_call(
             version: endpoint.api,
             request_id: 1,
             generation: endpoint.generation,
-            result: IpcResult::Error(se_types::ErrorEnvelope::from_body(error.body)),
+            result: IpcResult::Error(se_types::ErrorEnvelope::new(
+                error.body,
+                &se_types::RenderCx::default(),
+            )?),
         };
         let bytes = wire::encode_response(&response, wire::MAX_FRAME_BYTES)?;
         stream.write_all(bytes.as_bytes())?;
@@ -584,7 +588,7 @@ fn live_config_read_preserves_unknown_on_post_send_drop_and_host_error() -> Chec
 
     let self_peer = se_proc::native_ipc::observe_ipc_self()?;
     let sock_path = home.join("ipc.sock");
-    let native_ep = se_proc::native_ipc::NativeEndpoint::bind(&sock_path)?;
+    let native_ep = se_proc::native_ipc::NativeUnixEndpoint::bind(&sock_path)?;
     let listener = native_ep.reactor_listener()?;
     listener.set_nonblocking(false)?;
 
@@ -618,13 +622,8 @@ fn live_config_read_preserves_unknown_on_post_send_drop_and_host_error() -> Chec
     let ep_clone = endpoint.clone();
     let server = std::thread::spawn(move || -> Result<(), String> {
         serve_one_live_config_call(&listener, &ep_clone, None).map_err(|e| e.to_string())?;
-        let host_err = se_types::SeError::new(se_types::Detail::SourceUnreadable(
-            se_types::details::SourceUnreadable {
-                source: "simulated host reply".into(),
-                reason: "post-commit host error".into(),
-            },
-        ))
-        .with_committed(ErrorCommitted::Yes);
+        let host_err = se_core::scope::unreadable("simulated host reply", "post-commit host error")
+            .with_committed(ErrorCommitted::Yes);
         serve_one_live_config_call(&listener, &ep_clone, Some(host_err))
             .map_err(|e| e.to_string())?;
         Ok(())
