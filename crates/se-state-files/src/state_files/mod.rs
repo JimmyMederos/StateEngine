@@ -65,7 +65,7 @@ impl StateFileError {
         })
     }
     /// The file's checks failed only because it had lost its last name: another
-    /// process removed it after it was opened here.
+    /// process removed it, or was removing it, while it was opened here.
     pub fn is_unlinked(&self) -> bool {
         self.source
             .as_ref()
@@ -73,21 +73,22 @@ impl StateFileError {
             .is_some_and(|source| source.is::<Unlinked>())
     }
 }
-/// The one observation behind [`StateFileError::is_unlinked`].
+const NO_NAME_LEFT: &str = "0 hard links on one name";
+/// What was observed behind [`StateFileError::is_unlinked`].
 #[derive(Debug)]
-struct Unlinked;
+struct Unlinked(&'static str);
 impl std::fmt::Display for Unlinked {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("0 hard links on one name")
+        out.write_str(self.0)
     }
 }
 impl std::error::Error for Unlinked {}
-fn unlinked(operation: &'static str, path: &Path) -> StateFileError {
+fn unlinked(operation: &'static str, path: &Path, observed: &'static str) -> StateFileError {
     StateFileError {
         code: StateFileErrorCode::LocationUnsafe,
         operation,
         path: path.to_owned(),
-        source: Some(io::Error::other(Unlinked)),
+        source: Some(io::Error::other(Unlinked(observed))),
     }
 }
 crate::native_error::native_error!(StateFileError, |error, out| {

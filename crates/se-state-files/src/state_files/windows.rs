@@ -128,7 +128,7 @@ fn metadata(file: &File, path: &Path, directory: bool, check_security: bool) -> 
         ));
     }
     if !directory && info.nNumberOfLinks == 0 {
-        return Err(unlinked("state file was removed", path));
+        return Err(unlinked("state file was removed", path, NO_NAME_LEFT));
     }
     if !directory && info.nNumberOfLinks != 1 {
         return Err(unsafe_path("state file has external hard links", path));
@@ -679,7 +679,7 @@ impl Directory {
                 Err(error) => return Err(error),
             }
         }
-        let _parent = match self.parent(path, root) {
+        let parent = match self.parent(path, root) {
             Ok(v) => v,
             Err(e)
                 if e.source
@@ -690,19 +690,11 @@ impl Directory {
             }
             Err(e) => return Err(e),
         };
-        let file = match open(&self.absolute(path, root)?, false, false, false) {
-            Ok(file) => file,
-            Err(e)
-                if e.source
-                    .as_ref()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-            {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-        metadata_for(&file, path, false, self.layout)?;
-        Ok(Some(file))
+        let file = relative::open_by_name(&parent, &self.absolute(path, root)?, path)?;
+        if let Some(file) = &file {
+            metadata_for(file, path, false, self.layout)?;
+        }
+        Ok(file)
     }
     pub fn publish(
         &self,

@@ -1,7 +1,7 @@
 //! Current-user protected DACL creation and handle-based readback. All native
 //! SID/ACE pointers come from retained aligned GetTokenInformation or
 //! LocalFree-owned GetSecurityInfo buffers, never caller-supplied bytes.
-use super::super::{Result, io_error, unsafe_path};
+use super::super::{NO_NAME_LEFT, Result, io_error, unlinked, unsafe_path};
 use super::last;
 use se_native_path::windows::{allocation::Allocation, sid::ProcessUser};
 use std::{
@@ -302,6 +302,14 @@ pub(crate) fn verify(
 ) -> Result<()> {
     verify_for(file, path, inherited_from_protected_parent, Layout::State)
 }
+/// Whether an open file has lost its last name.
+fn is_removed(file: &File, path: &Path) -> Result<bool> {
+    se_native_path::windows::file::file_information(file)
+        .map(|info| info.nNumberOfLinks == 0)
+        .map_err(|e| io_error("read pinned native file identity", path, e))
+}
+/// Never succeeds for a file whose inheritance cannot be proved. If the only
+/// reason is that the file was removed, the error says so.
 pub(in crate::state_files) fn verify_for(
     file: &File,
     path: &Path,
@@ -327,6 +335,7 @@ pub(in crate::state_files) fn verify_for(
     let count = dacl.len();
     let mut has_user = false;
     let mut has_system = false;
+    let mut removed = false;
     for index in 0..count {
         let entry = dacl
             .ace(index)
@@ -335,10 +344,18 @@ pub(in crate::state_files) fn verify_for(
         let inherited = u32::from(header.AceFlags) & INHERITED_ACE != 0;
         let allowed_flags = INHERITED_ACE | OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
         if u32::from(header.AceFlags) & !allowed_flags != 0
-            || (!protected && !inherited)
             || (inherited && !inherited_from_protected_parent)
         {
             return Err(unsafe_path("unexpected protection ACE", path));
+        }
+        // GetSecurityInfo marks an ACE as inherited by comparing it with the
+        // file's parent. NTFS moves a removed file that is still open to a
+        // system folder, so its ACEs lose the mark without having changed.
+        if !protected && !inherited && !removed {
+            removed = is_removed(file, path)?;
+            if !removed {
+                return Err(unsafe_path("unexpected protection ACE", path));
+            }
         }
         let ace = entry
             .allowed()
@@ -386,6 +403,7 @@ pub(in crate::state_files) fn verify_for(
             "exactly one current-user private ACE required",
             path,
         )),
+        _ if removed => Err(unlinked("state file was removed", path, NO_NAME_LEFT)),
         _ => Ok(()),
     }
 }
