@@ -97,6 +97,12 @@ impl Binding {
         if state.failure.is_some() {
             return LiveIdle::Uncertain("Codex session stream reported a failure");
         }
+        if state.end_expected() {
+            return LiveIdle::Uncertain("Codex session transport is closing");
+        }
+        if state.conversation.is_none() {
+            return LiveIdle::Uncertain("Codex thread is not established");
+        }
         if state.restoring {
             return LiveIdle::AtWork("Codex session restoration is in progress");
         }
@@ -106,8 +112,8 @@ impl Binding {
         if state.active_turn.is_some() || state.progress.is_at_work() {
             return LiveIdle::AtWork("active turn in progress");
         }
-        if state.end_expected() {
-            return LiveIdle::Uncertain("Codex session transport is closing");
+        if !state.pending.is_empty() {
+            return LiveIdle::AtWork("Codex RPC request is in flight");
         }
         LiveIdle::Idle
     }

@@ -10,7 +10,10 @@
 //!   seat active; reporting `idle` passes the `if_idle` guard
 #![cfg(target_os = "linux")]
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared support/owner_ipc.rs defines helpers reused across multiple integration tests"
+)]
 #[path = "support/owner_ipc.rs"]
 mod owner_ipc;
 
@@ -143,6 +146,32 @@ for raw in sys.stdin:
     Ok(script)
 }
 
+fn remove_if_present(path: &Path) -> Check {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn ipc_stop_if_idle(
+    home: &Path,
+    project_id: &str,
+    agent_id: &str,
+    expected_session: Option<&str>,
+    key: &str,
+) -> se_types::Result<se_host::OperationOutput> {
+    let mut args = json!({
+        "target_agent_id": agent_id,
+        "if_idle": true,
+        "idempotency_key": key,
+    });
+    if let Some(session) = expected_session {
+        args["expected_session_id"] = json!(session);
+    }
+    ipc_owner_op(home, Some(project_id), "agent.stop", args, Some(key))
+}
+
 fn wait_for_file(path: &Path, timeout: Duration) -> Check {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
@@ -217,15 +246,7 @@ fn wait_for_stop_if_idle_success(
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let mut args = json!({
-            "target_agent_id": f.worker_id,
-            "if_idle": true,
-            "idempotency_key": key,
-        });
-        if let Some(session) = expected_session {
-            args["expected_session_id"] = json!(session);
-        }
-        match ipc_owner_op(&f.home, Some(&f.project_id), "agent.stop", args, Some(key)) {
+        match ipc_stop_if_idle(&f.home, &f.project_id, &f.worker_id, expected_session, key) {
             Ok(out) => return Ok(out.value),
             Err(err) if err.code() == Code::StateConflict && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(40));
@@ -398,8 +419,8 @@ fn verify_active_turn_refusal(
     wrong_session: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     fs::write(f.gate.join("mode"), "hold")?;
-    let _ = fs::remove_file(f.gate.join("turn_started"));
-    let _ = fs::remove_file(f.gate.join("release_turn"));
+    remove_if_present(&f.gate.join("turn_started"))?;
+    remove_if_present(&f.gate.join("release_turn"))?;
     let s2 = launch_worker(f, Some("hold this turn"), "l-busy-2")?;
     wait_for_file(&f.gate.join("turn_started"), Duration::from_secs(10))?;
 
@@ -480,8 +501,8 @@ fn verify_active_turn_refusal(
 }
 
 fn verify_same_key_replay_and_reuse(f: &ManagedFixture, prior_session: &str) -> Check {
-    let _ = fs::remove_file(f.gate.join("turn_started"));
-    let _ = fs::remove_file(f.gate.join("release_turn"));
+    remove_if_present(&f.gate.join("turn_started"))?;
+    remove_if_present(&f.gate.join("release_turn"))?;
     let s3 = launch_worker(f, Some("second held turn"), "l-busy-3")?;
     wait_for_file(&f.gate.join("turn_started"), Duration::from_secs(10))?;
 
@@ -537,7 +558,7 @@ fn verify_active_turn_and_idempotency(f: &ManagedFixture, wrong_session: &str) -
 
 fn verify_pending_tool_approval(f: &ManagedFixture) -> Check {
     fs::write(f.gate.join("mode"), "approve")?;
-    let _ = fs::remove_file(f.gate.join("turn_started"));
+    remove_if_present(&f.gate.join("turn_started"))?;
     let s4 = launch_worker(f, Some("request tool approval"), "l-apr-4")?;
     wait_for_file(&f.gate.join("turn_started"), Duration::from_secs(10))?;
 
@@ -602,13 +623,106 @@ fn verify_pending_tool_approval(f: &ManagedFixture) -> Check {
     Ok(())
 }
 
+fn verify_captain_non_owner_stop_if_idle(f: &ManagedFixture) -> Check {
+    let _ = run_se_json(
+        f.root.path(),
+        &f.home,
+        &f.repo,
+        None,
+        &["agent", "add", "lead", "--external"],
+    )?;
+    let _ = run_se_json(
+        f.root.path(),
+        &f.home,
+        &f.repo,
+        None,
+        &["captain", "set", "lead"],
+    )?;
+    let parsed_project: ProjectId = f.project_id.parse()?;
+    let (_witness, seat) = open_external_seat_on_home(&f.home, &parsed_project, "lead")?;
+
+    fs::write(f.gate.join("mode"), "hold")?;
+    remove_if_present(&f.gate.join("turn_started"))?;
+    remove_if_present(&f.gate.join("release_turn"))?;
+    let s5 = launch_worker(f, Some("captain busy check"), "l-cap-5")?;
+    wait_for_file(&f.gate.join("turn_started"), Duration::from_secs(10))?;
+
+    let ep = decode_endpoint(&fs::read_to_string(f.home.join("endpoint.json"))?)?;
+    let opts = ClientOptions {
+        expected_generation: Some(ep.generation),
+        timeout: Duration::from_secs(15),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let mut cap_conn = BlockingIpcClient::connect_cold_authenticated(
+        &ep,
+        ClientCredential::ExternalSession(se_types::Secret::new(seat.capability.into_bytes())?),
+        NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or("non-zero reply bytes")?,
+        &opts,
+    )?;
+    assert!(
+        cap_conn
+            .negotiated()
+            .capabilities
+            .as_deref()
+            .is_some_and(|caps| caps.iter().any(|c| c == CAPABILITY_AGENT_STOP_IF_IDLE)),
+        "cold authenticated session handshake must advertise agent.stop_if_idle"
+    );
+
+    let send_captain_stop =
+        |conn: &mut se_host::client::BlockingConnection, req_id: u64, key: &str| {
+            conn.exchange(
+                se_host::IpcEnvelope {
+                    version: se_types::API_VERSION,
+                    request_id: req_id,
+                    generation: ep.generation,
+                    authority: None,
+                    presence: None,
+                    cli_selections: Some(json!({ "project": f.project_id })),
+                    request: se_host::IpcRequest::Operation(se_host::RawOperation {
+                        name: "agent.stop".into(),
+                        arguments: json!({
+                            "target_agent_id": f.worker_id,
+                            "expected_session_id": s5,
+                            "if_idle": true,
+                            "idempotency_key": key,
+                        }),
+                        key: Some(se_types::IdempotencyKey::new(key)?),
+                    }),
+                },
+                &opts,
+            )
+        };
+
+    let busy = send_captain_stop(&mut cap_conn, 1, "s-cap-stop")
+        .err()
+        .ok_or("captain agent.stop if_idle during active turn must refuse")?;
+    assert_stop_conflict(&busy, StopConflictReason::AtWork, Some(&s5))?;
+
+    fs::write(f.gate.join("release_turn"), "1")?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut req_id = 2u64;
+    let stopped = loop {
+        match send_captain_stop(&mut cap_conn, req_id, "s-cap-stop") {
+            Ok(out) => break out.value,
+            Err(err) if err.code() == Code::StateConflict && Instant::now() < deadline => {
+                req_id += 1;
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(err) => return Err(format!("captain stop if_idle failed: {err}").into()),
+        }
+    };
+    assert_eq!(stopped["result"], "stopped", "{stopped}");
+    Ok(())
+}
+
 #[test]
 fn agent_stop_if_idle_managed_active_turn_approval_and_preconditions() -> Check {
     let f = setup_managed_fixture()?;
     let wrong_session = SessionId::from_parts(1_700_000_000_000, [0x77; 10])?.to_string();
     verify_idle_stop_and_already_stopped(&f, &wrong_session)?;
     verify_active_turn_and_idempotency(&f, &wrong_session)?;
-    verify_pending_tool_approval(&f)
+    verify_pending_tool_approval(&f)?;
+    verify_captain_non_owner_stop_if_idle(&f)
 }
 
 fn verify_busy_external_seat_refusals(

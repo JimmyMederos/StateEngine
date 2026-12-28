@@ -19,6 +19,8 @@ impl LaunchCoordinator {
                 && self.restart_waiting(work, deadline).await
             {
                 work.launch = owned::Launch::RecoverProvider;
+                job.provider_recovering
+                    .store(true, std::sync::atomic::Ordering::Release);
                 work.cleanup.failure = Some(error.body);
                 return true;
             }
@@ -42,8 +44,12 @@ impl LaunchCoordinator {
             // The native exit watch is independent of provider control.
             // Check it immediately, then await its wake if the helper still
             // owes a result. Keep the control fault and never replay input.
+            job.provider_recovering
+                .store(false, std::sync::atomic::Ordering::Release);
             return work.initial_task_requester.is_some();
         }
+        job.provider_recovering
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Ok(mut fault) = job.fault.lock() {
             *fault = None;
         }

@@ -64,6 +64,17 @@ impl AdapterBinding for Arc<Binding> {
         result
     }
     fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        let Ok(initial) = self.initial.lock() else {
+            return crate::harness::binding::LiveIdle::Uncertain(
+                "ACP initial input state is unreadable",
+            );
+        };
+        if initial.is_some() {
+            return crate::harness::binding::LiveIdle::AtWork(
+                "initial task input has not started yet",
+            );
+        }
+        drop(initial);
         self.session.live_idle()
     }
     fn stop_policy(&self) -> StopPolicy {

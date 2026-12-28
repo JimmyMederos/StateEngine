@@ -45,6 +45,10 @@ impl CarriedTools {
     pub(super) fn snapshot(&self) -> BTreeMap<String, bool> {
         self.entries.clone()
     }
+
+    pub(super) fn has_open(&self) -> bool {
+        !self.entries.is_empty()
+    }
 }
 
 impl State {

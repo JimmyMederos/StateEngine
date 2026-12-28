@@ -158,17 +158,18 @@ impl LaunchCoordinator {
     async fn stop_and_finish(
         &self,
         work: &mut super::launch::Work,
+        if_idle_job: Option<&Job>,
         key: &IdempotencyKey,
         admission: Admission,
         fence: &crate::runtime::store::StopFence,
         admitted_here: Option<se_types::EventId>,
         deadline: &Deadline,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), StopOutcomeError> {
         work.custody.key = Some(key.clone());
         work.admission = admission;
         work.custody.fence = fence.clone();
         work.custody.admitted_here = admitted_here;
-        let witness = self.stop_native(work, deadline).await;
+        let witness = self.stop_native_guarded(work, if_idle_job, deadline).await;
         // Restore host custody on every outcome: a failed attempt must not
         // leave its request admission or fence on the retained job.
         work.custody.admitted_here = None;
@@ -176,7 +177,9 @@ impl LaunchCoordinator {
         work.custody.fence = None;
         let witness = witness?;
         work.custody.record_witness(witness.clone());
-        self.finish(work, witness, deadline).await
+        self.finish(work, witness, deadline)
+            .await
+            .map_err(StopOutcomeError::from)
     }
     async fn stop_target(
         self: &Arc<Self>,
@@ -247,12 +250,14 @@ impl LaunchCoordinator {
                 .map_err(StopOutcomeError::Precondition)?;
         }
         if ctx.if_idle {
+            let has_matching_unsettled_job =
+                matches!(&retained, Ok(Some(job)) if Self::job_matches_current(job, &current));
             self.check_if_idle_before_stop(
                 &row.target.project.id,
                 &row.target.agent.id,
                 ctx.expected_session_id.as_ref(),
                 &current,
-                matches!(&retained, Ok(Some(_))),
+                has_matching_unsettled_job,
             )
             .map_err(StopOutcomeError::Precondition)?;
         }
@@ -305,6 +310,24 @@ impl LaunchCoordinator {
     ) -> std::result::Result<Option<Arc<Job>>, StopOutcomeError> {
         let job = match retained? {
             Some(job) => Some(job),
+            None if ctx.if_idle => {
+                if current.processes.is_empty() && current.sessions.is_empty() {
+                    already_stopped(row, "No managed lifecycle or live session is active.")?;
+                    return Ok(None);
+                }
+                // External idle seats pass `check_if_idle_before_stop` and report
+                // `unwitnessed` without mutating or reconciling store custody.
+                if current.processes.is_empty() && Self::all_live_sessions_external(current) {
+                    None
+                } else {
+                    return Err(StopOutcomeError::Precondition(
+                        se_core::ops::stop_plan::stop_at_work_conflict(
+                            se_core::ops::stop_plan::live_session_id(current),
+                            "live lifecycle has no retained harness binding; cannot verify idle state",
+                        ),
+                    ));
+                }
+            }
             None => match &ctx.expected_session_id {
                 Some(expected_session)
                     if latest_process_is_other_or_absent(current, expected_session) =>
@@ -470,6 +493,7 @@ impl LaunchCoordinator {
         }
         self.stop_and_finish(
             work,
+            ctx.if_idle.then_some(job),
             ctx.key,
             ctx.admission.clone(),
             ctx.fence,

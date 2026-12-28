@@ -266,6 +266,21 @@ fn exchange_output_bounded(
     {
         selections.remove("folder");
     }
+    ensure_host_supports_stop_if_idle(&connection, &call)?;
+    exchange_connected(
+        &mut connection,
+        endpoint.generation,
+        call,
+        options,
+        budget,
+        started,
+        keyed.as_ref(),
+    )
+}
+fn ensure_host_supports_stop_if_idle(
+    connection: &se_host::client::BlockingConnection,
+    call: &IpcEnvelope,
+) -> Result<()> {
     let asks_stop_if_idle = matches!(
         &call.request,
         IpcRequest::Operation(raw)
@@ -287,20 +302,13 @@ fn exchange_output_bounded(
             });
     if asks_stop_if_idle && !host_supports_stop_if_idle {
         return Err(SeError::invalid(
-            "--if-idle",
+            "agent.stop if_idle",
             "a running host that supports agent.stop_if_idle; restart the host with `se down` and `se up`",
         ));
     }
-    exchange_connected(
-        &mut connection,
-        endpoint.generation,
-        call,
-        options,
-        budget,
-        started,
-        keyed.as_ref(),
-    )
+    Ok(())
 }
+
 fn exchange_connected(
     connection: &mut se_host::client::BlockingConnection,
     generation: se_types::Generation,
@@ -586,6 +594,7 @@ impl SessionForwarder {
         {
             return Err(invalid("the expected session transport generation"));
         }
+        ensure_host_supports_stop_if_idle(&self.connection, &call)?;
         let output = exchange_connected(
             &mut self.connection,
             call.generation,

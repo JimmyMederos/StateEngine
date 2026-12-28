@@ -24,6 +24,14 @@ pub(in crate::process) enum StopOutcomeError {
     Execution(SeError),
 }
 
+impl StopOutcomeError {
+    pub(in crate::process) fn into_error(self) -> SeError {
+        match self {
+            Self::Precondition(error) | Self::Execution(error) => error,
+        }
+    }
+}
+
 impl From<SeError> for StopOutcomeError {
     fn from(error: SeError) -> Self {
         Self::Execution(error)

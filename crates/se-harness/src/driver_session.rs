@@ -86,26 +86,7 @@ impl DriverSession {
         forward_sync!(self, observe())
     }
     pub fn live_idle(&self) -> crate::harness::binding::LiveIdle {
-        use crate::harness::binding::LiveIdle;
-        let Ok(observed) = self.observe() else {
-            return LiveIdle::Uncertain("protocol session state is unreadable");
-        };
-        if observed.failure.is_some() {
-            return LiveIdle::Uncertain("protocol session stream reported a failure");
-        }
-        if !observed.permissions.is_empty() {
-            return LiveIdle::AtWork("pending tool approval awaits a decision");
-        }
-        if observed.form_open {
-            return LiveIdle::AtWork("pending elicitation form awaits a response");
-        }
-        if observed.active_input.is_some() {
-            return LiveIdle::AtWork("active turn in progress");
-        }
-        if observed.cancelling {
-            return LiveIdle::AtWork("turn cancellation is in progress");
-        }
-        LiveIdle::Idle
+        forward_sync!(self, live_idle())
     }
     pub fn context(&self) -> Result<Option<crate::harness::context_usage::ContextUsage>> {
         forward_sync!(self, context())

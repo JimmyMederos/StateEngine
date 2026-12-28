@@ -15,6 +15,7 @@ pub struct Completion {
     pending: Mutex<Option<Observation>>,
     wake: Mutex<Option<Weak<Notify>>>,
     failure: Mutex<Option<se_types::ErrorBody>>,
+    stream_ended: std::sync::atomic::AtomicBool,
     context: Mutex<super::context::Context>,
     approvals: Mutex<super::approval::ClaudeApprovals>,
 }
@@ -153,7 +154,12 @@ impl Completion {
             wake.notify_one();
         }
     }
+    pub(super) fn mark_stream_ended(&self) {
+        self.stream_ended
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     pub(super) fn fail(&self, error: SeError) {
+        self.mark_stream_ended();
         if let Ok(mut progress) = self.progress.lock() {
             let category = crate::harness::failure_class::classify_se_error(&error);
             progress.terminal_with("failed", category);
@@ -185,6 +191,9 @@ impl Completion {
     }
     pub fn live_idle(&self) -> crate::harness::binding::LiveIdle {
         use crate::harness::binding::LiveIdle;
+        if self.stream_ended.load(std::sync::atomic::Ordering::Acquire) {
+            return LiveIdle::Uncertain("Claude output stream failed or ended");
+        }
         let Ok(failure) = self.failure.lock() else {
             return LiveIdle::Uncertain("Claude stream failure state is unreadable");
         };
@@ -318,6 +327,32 @@ mod tests {
                 .take()?
                 .is_some_and(|observed| !observed.completed)
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod live_idle_tests {
+    use super::*;
+    use crate::harness::binding::LiveIdle;
+
+    #[test]
+    fn live_idle_stays_uncertain_after_fail_and_take_or_stream_eof() -> Result<()> {
+        let completion = Completion::default();
+        assert_eq!(completion.live_idle(), LiveIdle::Idle);
+
+        completion.fail(SeError::invalid("Claude stream", "valid frame"));
+        assert!(matches!(completion.live_idle(), LiveIdle::Uncertain(_)));
+        assert!(completion.take().is_err());
+        assert!(
+            matches!(completion.live_idle(), LiveIdle::Uncertain(_)),
+            "take() must not clear sticky stream failure state"
+        );
+
+        let eof_completion = Completion::default();
+        assert_eq!(eof_completion.live_idle(), LiveIdle::Idle);
+        eof_completion.mark_stream_ended();
+        assert!(matches!(eof_completion.live_idle(), LiveIdle::Uncertain(_)));
         Ok(())
     }
 }

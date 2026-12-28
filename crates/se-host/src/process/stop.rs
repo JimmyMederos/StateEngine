@@ -94,6 +94,16 @@ impl LaunchCoordinator {
         work: &mut Work,
         deadline: &Deadline,
     ) -> Result<se_proc::StopWitness> {
+        self.stop_native_guarded(work, None, deadline)
+            .await
+            .map_err(outcome::StopOutcomeError::into_error)
+    }
+    pub(super) async fn stop_native_guarded(
+        &self,
+        work: &mut Work,
+        if_idle_job: Option<&supervisor::Job>,
+        deadline: &Deadline,
+    ) -> std::result::Result<se_proc::StopWitness, outcome::StopOutcomeError> {
         // Recovery can prove exit without adopting a live native handle. Both
         // explicit stop and host shutdown must retain that fresh proof while
         // retrying later capture, session or file cleanup.
@@ -130,14 +140,18 @@ impl LaunchCoordinator {
                 ProcessState::StopRequested | ProcessState::StopUnproved
             )
         {
-            return Err(se_types::SeError::new(se_types::Detail::StateConflict(
+            return Err(outcome::StopOutcomeError::from(se_types::SeError::new(se_types::Detail::StateConflict(
                 se_types::details::StateConflict {
                     subject: "remote stop".into(),
                     reason: "this session's stop was already admitted and its exit is not yet observed".into(),
                     next_step: "Repeat this stop later to observe the exit, or ask the Owner of that machine to run se stop AGENT in a terminal there.".into(),
                     stop_conflict: None,
                 },
-            )));
+            ))));
+        }
+        if let Some(job) = if_idle_job {
+            self.recheck_work_live_idle_sync(job, work)
+                .map_err(outcome::StopOutcomeError::Precondition)?;
         }
         if from != ProcessState::StopRequested {
             self.change(
@@ -156,6 +170,15 @@ impl LaunchCoordinator {
         if let Some(witness) = self.graceful_stop(work, deadline).await? {
             return Ok(witness);
         }
+        self.forced_stop_native(work, deadline)
+            .await
+            .map_err(outcome::StopOutcomeError::from)
+    }
+    async fn forced_stop_native(
+        &self,
+        work: &mut Work,
+        deadline: &Deadline,
+    ) -> Result<se_proc::StopWitness> {
         // Queue admission and identity-checked dispatch use the caller's clock.
         // The force interval measures exit after dispatch, not time waiting for
         // a worker on a slow or busy machine.

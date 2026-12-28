@@ -27,6 +27,19 @@ impl QualifiedControl {
         Ok(())
     }
 
+    pub async fn require_session_idle(&self, session: &str, deadline: &Deadline) -> Result<()> {
+        if session.is_empty() {
+            return Err(binding_error("Grapt conversation id is absent"));
+        }
+        self.binding(session, deadline).await?;
+        self.control.require_idle(deadline).await?;
+        self.control
+            .require_no_pending_permissions(session, deadline)
+            .await?;
+        self.binding(session, deadline).await?;
+        Ok(())
+    }
+
     pub async fn binding(&self, session: &str, deadline: &Deadline) -> Result<NoticeBinding> {
         let current = self.control.binding(session, deadline).await?;
         self.service.require_same(&current.service)?;
