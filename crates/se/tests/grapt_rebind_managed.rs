@@ -4,6 +4,11 @@
 mod directory;
 
 #[test]
+fn shutdown_interrupts_grapt_before_the_service_ready_receipt() -> Check {
+    managed_rebind(&["--shutdown-before-ready"])
+}
+
+#[test]
 fn managed_service_restart_reoffers_uncertain_mail_after_possession_proof() -> Check {
     managed_rebind(&[])
 }

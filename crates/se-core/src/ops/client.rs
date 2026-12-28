@@ -46,104 +46,55 @@ pub enum CallBudget {
     Erasure,
 }
 
-impl super::AnyOp {
-    pub fn call_budget(&self) -> CallBudget {
-        use super::AnyOp::*;
-        match self {
-            AgentLaunch(_) | DelegateStart(_) | ChiefLaunch(_) | ChiefResume(_) => {
-                CallBudget::Launch
+// Keep the wire names and the exhaustive typed match together. A new
+// operation must choose a budget even if it has no CLI or MCP exposure.
+macro_rules! call_budgets {
+    (launch: [$($launch:ident),+], ordinary: [$($ordinary:ident),+ $(,)?]) => {
+        pub const LAUNCH_NAMES: &[&str] = &[$(super::$launch::META.name),+];
+
+        impl super::AnyOp {
+            pub fn call_budget(&self) -> CallBudget {
+                use super::AnyOp::*;
+                match self {
+                    $($launch(_))|+ => CallBudget::Launch,
+                    ClientWatch(_) | RemoteWatch(_) => CallBudget::Watch,
+                    MessageWait(input) => CallBudget::MailWait(input.bounded_timeout_seconds()),
+                    StoreForget(_) => CallBudget::Erasure,
+                    // Remote handoffs keep the ordinary 30s call bound. The local
+                    // supervisor's provider startup budget applies only on this host.
+                    RemoteLaunch(_) | RemoteDelegate(_) => CallBudget::Ordinary,
+                    #[cfg(feature = "import")]
+                    ImportNode(_) => CallBudget::Ordinary,
+                    $($ordinary(_))|+ => CallBudget::Ordinary,
+                }
             }
-            ClientWatch(_) | RemoteWatch(_) => CallBudget::Watch,
-            MessageWait(input) => CallBudget::MailWait(input.bounded_timeout_seconds()),
-            StoreForget(_) => CallBudget::Erasure,
-            // Remote handoffs keep the ordinary 30s call bound. The local
-            // supervisor's provider startup budget applies only on this host.
-            RemoteLaunch(_) | RemoteDelegate(_) => CallBudget::Ordinary,
-            #[cfg(feature = "import")]
-            ImportNode(_) => CallBudget::Ordinary,
-            AtlasAugment(_)
-            | AtlasAsk(_)
-            | AtlasFind(_)
-            | AtlasInspect(_)
-            | AtlasRefs(_)
-            | AtlasImpact(_)
-            | AtlasChanges(_)
-            | AtlasMap(_)
-            | AtlasCoverage(_)
-            | AtlasOutline(_)
-            | AtlasTrace(_)
-            | AtlasCallers(_)
-            | AtlasCalls(_)
-            | RemotePrepareSend(_)
-            | RemoteList(_)
-            | RemoteAtlas(_)
-            | RemoteStop(_)
-            | RemoteSend(_)
-            | MetaVersion(_)
-            | MetaHelp(_)
-            | MetaGuide(_)
-            | MetaSchema(_)
-            | IdentityWhoami(_)
-            | ProjectInit(_)
-            | CaptainSet(_)
-            | CaptainClear(_)
-            | AssignmentWrite(_)
-            | AssignmentList(_)
-            | ChiefInit(_)
-            | ChiefShow(_)
-            | ChiefAttach(_)
-            | ChiefRevoke(_)
-            | ChiefStatus(_)
-            | ChiefStop(_)
-            | ChiefSend(_)
-            | ChiefAssign(_)
-            | ChiefWake(_)
-            | ChiefInbox(_)
-            | ChiefRead(_)
-            | ChiefDismiss(_)
-            | ChiefEscalate(_)
-            | CaptainShow(_)
-            | ProjectMove(_)
-            | WorktreeRemove(_)
-            | DiagnosticBundle(_)
-            | DoctorInspect(_)
-            | DoctorRepair(_)
-            | ProjectStatus(_)
-            | EventRead(_)
-            | HistoryList(_)
-            | HistorySearch(_)
-            | MessageSend(_)
-            | MessageRead(_)
-            | MessageAck(_)
-            | MessageDismiss(_)
-            | MessageList(_)
-            | MessageInbox(_)
-            | WorkingStateGet(_)
-            | SessionPublishTurn(_)
-            | WorkingStateSet(_)
-            | HookClaude(_)
-            | RuntimeUp(_)
-            | RuntimeDown(_)
-            | Uninstall(_)
-            | AgentCreate(_)
-            | AgentRename(_)
-            | AgentConfigure(_)
-            | Resume(_)
-            | HandoffExport(_)
-            | SessionContext(_)
-            | AgentList(_)
-            | AgentStop(_)
-            | AgentWake(_)
-            | DelegateCancel(_)
-            | StoreRestore(_)
-            | ProjectRemove(_)
-            | AgentShow(_)
-            | ConfigGet(_)
-            | ConfigSet(_)
-            | HarnessAdd(_)
-            | DelegationSet(_)
-            | HarnessList(_)
-            | ConfigList(_) => CallBudget::Ordinary,
         }
-    }
+    };
+}
+
+call_budgets! {
+    launch: [AgentLaunch, DelegateStart, ChiefLaunch, ChiefResume],
+    ordinary: [
+        AtlasAugment, AtlasAsk, AtlasFind, AtlasInspect,
+        AtlasRefs, AtlasImpact, AtlasChanges, AtlasMap,
+        AtlasCoverage, AtlasOutline, AtlasTrace, AtlasCallers,
+        AtlasCalls, RemotePrepareSend, RemoteList, RemoteAtlas,
+        RemoteStop, RemoteSend, MetaVersion, MetaHelp,
+        MetaGuide, MetaSchema, IdentityWhoami, ProjectInit,
+        CaptainSet, CaptainClear, AssignmentWrite, AssignmentList,
+        ChiefInit, ChiefShow, ChiefAttach, ChiefRevoke,
+        ChiefStatus, ChiefStop, ChiefSend, ChiefAssign,
+        ChiefWake, ChiefInbox, ChiefRead, ChiefDismiss,
+        ChiefEscalate, CaptainShow, ProjectMove, WorktreeRemove,
+        DiagnosticBundle, DoctorInspect, DoctorRepair, ProjectStatus,
+        EventRead, HistoryList, HistorySearch, MessageSend,
+        MessageRead, MessageAck, MessageDismiss, MessageList,
+        MessageInbox, WorkingStateGet, SessionPublishTurn, WorkingStateSet,
+        HookClaude, RuntimeUp, RuntimeDown, Uninstall,
+        AgentCreate, AgentRename, AgentConfigure, Resume,
+        HandoffExport, SessionContext, AgentList, AgentStop,
+        AgentWake, DelegateCancel, StoreRestore, ProjectRemove,
+        AgentShow, ConfigGet, ConfigSet, HarnessAdd,
+        DelegationSet, HarnessList, ConfigList,
+    ]
 }

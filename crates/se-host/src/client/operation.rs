@@ -105,23 +105,22 @@ fn invalid(expected: &str) -> SeError {
 #[cfg(test)]
 #[test]
 fn typed_and_wire_launch_budgets_agree() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    use se_core::ops::{CATALOGUE, client::CallBudget};
+    use se_core::ops::{
+        CATALOGUE,
+        client::{CallBudget, LAUNCH_NAMES},
+    };
     use serde_json::json;
     use std::collections::BTreeSet;
-    let input = json!({"task": "start", "idempotency_key": "launch-budget"});
-    let launches = [
-        AnyOp::AgentLaunch(serde_json::from_value(input.clone())?),
-        AnyOp::ChiefLaunch(serde_json::from_value(input.clone())?),
-        AnyOp::ChiefResume(serde_json::from_value(input.clone())?),
-        AnyOp::DelegateStart(serde_json::from_value(input)?),
-    ];
-    let typed: BTreeSet<_> = launches
-        .iter()
-        .map(|op| {
-            assert_eq!(op.call_budget(), CallBudget::Launch);
-            op.meta().name
-        })
-        .collect();
+
+    let mut typed = BTreeSet::new();
+    for name in LAUNCH_NAMES {
+        let op: AnyOp = serde_json::from_value(json!({
+            "op": name,
+            "input": {"task": "start", "idempotency_key": "launch-budget"},
+        }))?;
+        assert_eq!(op.call_budget(), CallBudget::Launch, "{name}");
+        assert!(typed.insert(op.meta().name), "duplicate operation {name}");
+    }
     let wire: BTreeSet<_> = CATALOGUE
         .iter()
         .map(|op| op.name)

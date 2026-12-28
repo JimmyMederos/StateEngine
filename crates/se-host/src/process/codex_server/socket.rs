@@ -463,7 +463,9 @@ async fn socket_or_exit(
 #[tokio::test(flavor = "current_thread")]
 async fn socket_wins_ties_and_survives_an_unavailable_exit_watch() -> Result<()> {
     use std::future::ready;
-    socket_or_exit(ready(Ok(())), ready(Ok(()))).await?;
+    for _ in 0..32 {
+        socket_or_exit(ready(Ok(())), ready(Ok(()))).await?;
+    }
     let later = async {
         tokio::task::yield_now().await;
         Ok(())

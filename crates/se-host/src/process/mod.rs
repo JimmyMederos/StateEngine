@@ -155,7 +155,8 @@ pub struct LaunchCoordinator {
     atlas: Arc<crate::atlas_runtime::read_port::AtlasOwnerPort>,
     proofs: PreparedRequestProofs,
     stopping: std::sync::atomic::AtomicBool,
-    /// Interrupt only pre-reservation probes and shared-server readiness.
+    /// Host shutdown interrupts reply waits and provider readiness, never
+    /// native allocation, accepted commits or retained cleanup.
     preflight: events::Wake,
     orphans: std::sync::Mutex<std::collections::BTreeSet<se_types::LifecycleId>>,
     ephemeral_ttl: Arc<ephemeral::TtlTimer>,

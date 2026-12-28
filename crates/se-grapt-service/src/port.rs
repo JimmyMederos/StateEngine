@@ -233,7 +233,7 @@ impl Wake {
         Ok(())
     }
 
-    /// Interrupt only pending lock acquisition and provider probes or handshakes.
+    /// Interrupt only lock waits, reply waits and provider readiness.
     /// The coordinator retains native custody, joins accepted effects and
     /// runs cleanup. Never wrap native allocation or an accepted store commit.
     pub async fn readiness<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {

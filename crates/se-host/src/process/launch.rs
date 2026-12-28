@@ -370,6 +370,7 @@ impl LaunchCoordinator {
             self.register_grapt(work, &plan.session, &request, &images, deadline)
                 .await?;
         }
+        self.preflight.require_startup()?;
         self.require_calling_seat(&plan.agent.id, &work.admission, deadline)
             .await?;
         let (io, identity, runtime, owner) = (
@@ -616,7 +617,9 @@ impl LaunchCoordinator {
                         );
                     }
                 }
-                LaunchProgress::Pending => wait(&work.wake, deadline).await?,
+                LaunchProgress::Pending => {
+                    self.preflight.readiness(wait(&work.wake, deadline)).await?
+                }
             }
         };
         self.commit_exec_observed(work, &record, deadline).await?;

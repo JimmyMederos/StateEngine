@@ -17,14 +17,7 @@ pub use se_harness::deadline::{CLIENT_LAUNCH_TIMEOUT, COLD_HELLO_BUDGET, LAUNCH_
 
 /// Only untyped wire requests and lost-reply recovery use operation names.
 pub(crate) fn is_launch(name: &str) -> bool {
-    use se_core::ops::{AgentLaunch, ChiefLaunch, ChiefResume, DelegateStart};
-    [
-        AgentLaunch::META.name,
-        DelegateStart::META.name,
-        ChiefLaunch::META.name,
-        ChiefResume::META.name,
-    ]
-    .contains(&name)
+    se_core::ops::client::LAUNCH_NAMES.contains(&name)
 }
 
 pub(crate) fn launch_request(request: &crate::IpcRequest) -> bool {
