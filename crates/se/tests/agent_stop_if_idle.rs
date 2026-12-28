@@ -647,7 +647,7 @@ fn verify_captain_non_owner_stop_if_idle(f: &ManagedFixture) -> Check {
     let s5 = launch_worker(f, Some("captain busy check"), "l-cap-5")?;
     wait_for_file(&f.gate.join("turn_started"), Duration::from_secs(10))?;
 
-    let ep = decode_endpoint(&fs::read_to_string(f.home.join("endpoint.json"))?)?;
+    let ep = decode_endpoint(&fs::read(f.home.join("endpoint.json"))?)?;
     let opts = ClientOptions {
         expected_generation: Some(ep.generation),
         timeout: Duration::from_secs(15),
