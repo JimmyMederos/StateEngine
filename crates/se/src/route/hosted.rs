@@ -3,7 +3,7 @@
 use super::{admit::Caller, execute, files::Files};
 use crate::bootstrap::Bootstrap;
 use se_core::{
-    ops::{AnyOp, AnyOutput, CliSelections},
+    ops::{AnyOp, AnyOutput, CliSelections, client::CallBudget},
     registry::RuntimeNeed,
     scope,
 };
@@ -48,14 +48,16 @@ fn forward_once<R: se_store::ReadStore>(
     // The ensuing call still gets its bounded IPC budget; a slow
     // but successful bootstrap must not leave just milliseconds for custody.
     // Forgetting rewrites the store and replaces its backups, which grows with its size.
-    let bound = if matches!(operation, AnyOp::StoreForget(_)) {
-        se_host::lifecycle_bound::erasure_deadline(&cx.home)?
-    } else if lease::is_launch(operation.meta().name) {
-        Deadline::new(lease::CLIENT_LAUNCH_TIMEOUT, options.cancelled)?
-    } else if automatic {
-        Deadline::from_options(&options)?
-    } else {
-        bound
+    let bound = match operation.call_budget() {
+        CallBudget::Erasure => se_host::lifecycle_bound::erasure_deadline(&cx.home)?,
+        CallBudget::Launch => Deadline::new(lease::CLIENT_LAUNCH_TIMEOUT, options.cancelled)?,
+        CallBudget::Ordinary | CallBudget::Watch | CallBudget::MailWait(_) => {
+            if automatic {
+                Deadline::from_options(&options)?
+            } else {
+                bound
+            }
+        }
     };
     se_proc::native_ipc::restore_image_hint(
         &files.0,

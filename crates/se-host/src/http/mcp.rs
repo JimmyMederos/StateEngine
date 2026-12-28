@@ -2,7 +2,7 @@
 //! bearer from the provider's protected per-launch config, rechecked by this
 //! host on every call and executed through the shared router.
 use crate::{HostedRouter, McpBackend, client::lease::Deadline};
-use se_core::project_row::ProjectRow;
+use se_core::{ops::client::CallBudget, project_row::ProjectRow};
 use se_types::{Result, Secret};
 use std::{sync::Arc, time::Duration};
 
@@ -125,14 +125,12 @@ impl McpBackend for HttpBackend<'_> {
             self.active_principal(Arc::clone(&capability)).await?;
         }
         use crate::client::lease;
-        let deadline = if let se_core::ops::AnyOp::MessageWait(ref input) = operation {
-            crate::runtime::serve::long_poll_options(Duration::from_secs(
-                input.bounded_timeout_seconds().saturating_add(10),
-            ))?
-        } else if lease::is_launch(operation.meta().name) {
-            Deadline::new(lease::LAUNCH_TIMEOUT, self.deadline.cancelled())?
-        } else {
-            self.deadline.clone()
+        let deadline = match operation.call_budget() {
+            CallBudget::MailWait(seconds) => crate::runtime::serve::long_poll_options(
+                Duration::from_secs(seconds.saturating_add(10)),
+            )?,
+            CallBudget::Launch => Deadline::new(lease::LAUNCH_TIMEOUT, self.deadline.cancelled())?,
+            CallBudget::Ordinary | CallBudget::Watch | CallBudget::Erasure => self.deadline.clone(),
         };
         self.router
             .mcp_call(capability, operation, &deadline)

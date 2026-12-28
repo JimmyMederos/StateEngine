@@ -267,8 +267,13 @@ impl LaunchCoordinator {
         self.set_codex_login(requester, &login, None)?;
         let require_verified = launch.windows_sandbox.is_some();
         let path = self.codex_record(&login);
-        let mut slot =
-            crate::runtime::pool::within(deadline, self.codex_server.slot.lock()).await?;
+        let mut slot = self
+            .preflight
+            .readiness(crate::runtime::pool::within(
+                deadline,
+                self.codex_server.slot.lock(),
+            ))
+            .await?;
         let deadline = &deadline.stage(READY)?;
         let initial = self.read_codex_record(&path, deadline).await?;
         let probe_control = resolve_control_socket(

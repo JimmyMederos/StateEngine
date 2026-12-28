@@ -157,6 +157,22 @@ class Judge:
         )
         config.write_text(text)
 
+        if self.args.exit_before_socket:
+            # Keep the real version probe and native launcher, but exit before
+            # the app-server opens a socket. Exclude host bootstrap from timing.
+            (self.root / "provider.py").write_text("raise SystemExit(17)\n")
+            self.ok("up")
+            started = time.monotonic()
+            reply = self.call("--project", project, "launch", alpha, "--detach")
+            elapsed = time.monotonic() - started
+            assert reply.returncode != 0, reply.stdout
+            error = json.loads(reply.stdout)
+            assert error["code"] == "provider-incompatible", error
+            assert "exited before opening its control socket" in error["message"], error
+            assert elapsed < 12, ("slow exit detection", elapsed, error)
+            self.ok("down")
+            return
+
         beta_data, _ = self.ok(
             "--project", project, "--key", str(uuid.uuid4()),
             "agent", "add", "Beta",
@@ -225,6 +241,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--se", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--exit-before-socket", action="store_true")
     judge = Judge(parser.parse_args())
     try:
         judge.run()

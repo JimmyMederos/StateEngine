@@ -1,6 +1,6 @@
 //! One synchronous call through the authenticated native client. Connection loss
 //! is returned to the caller with its existing operation key; this layer retries nothing.
-use se_core::ops::{AnyOp, AnyOutput, CliSelections};
+use se_core::ops::{AnyOp, AnyOutput, CliSelections, client::CallBudget};
 pub use se_host::client::operation::{decode, operation, uncertain};
 #[path = "ipc/watch.rs"]
 pub(crate) mod watch;
@@ -150,12 +150,10 @@ fn clone_secret(secret: &se_types::Secret) -> Result<se_types::Secret> {
 }
 
 pub(crate) fn mcp_timeout(op: &AnyOp) -> std::time::Duration {
-    if let AnyOp::MessageWait(input) = op {
-        std::time::Duration::from_secs(input.bounded_timeout_seconds().saturating_add(10))
-    } else if lease::is_launch(op.meta().name) {
-        lease::CLIENT_LAUNCH_TIMEOUT
-    } else {
-        lease::CALL_TIMEOUT
+    match op.call_budget() {
+        CallBudget::MailWait(seconds) => std::time::Duration::from_secs(seconds.saturating_add(10)),
+        CallBudget::Launch => lease::CLIENT_LAUNCH_TIMEOUT,
+        CallBudget::Ordinary | CallBudget::Watch | CallBudget::Erasure => lease::CALL_TIMEOUT,
     }
 }
 
@@ -170,16 +168,12 @@ enum ExchangeBudget {
 
 impl ExchangeBudget {
     fn for_operation(op: &AnyOp) -> Self {
-        if matches!(op, AnyOp::ClientWatch(_) | AnyOp::RemoteWatch(_)) {
-            Self::Watch
-        } else if matches!(op, AnyOp::MessageWait(_)) {
-            Self::LongPoll
-        } else if lease::is_launch(op.meta().name) {
-            Self::Launch
-        } else if matches!(op, AnyOp::StoreForget(_)) {
-            Self::Erasure
-        } else {
-            Self::Call
+        match op.call_budget() {
+            CallBudget::Watch => Self::Watch,
+            CallBudget::MailWait(_) => Self::LongPoll,
+            CallBudget::Launch => Self::Launch,
+            CallBudget::Erasure => Self::Erasure,
+            CallBudget::Ordinary => Self::Call,
         }
     }
 

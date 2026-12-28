@@ -68,8 +68,11 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<(ConfigPlan, ProviderInvocation)> {
         let provider = plan.details().provider;
-        let mut configuration = harness
-            .configuration(request, call(self.store.generation, deadline)?)
+        // Claude may run plugin and authentication probes at these two
+        // points. Never interrupt the shared server's native creation below.
+        let mut configuration = self
+            .preflight
+            .readiness(harness.configuration(request, call(self.store.generation, deadline)?))
             .await?;
         // A new launch is the one place a Codex agent's login is chosen; it is
         // recorded for the agent's life and every later reader uses the record.
@@ -85,8 +88,8 @@ impl LaunchCoordinator {
         let mut invocation = match &qualified.grapt {
             Some(images) => self.grapt.launch_invocation(request, images)?,
             None => {
-                harness
-                    .invocation(request, call(self.store.generation, deadline)?)
+                self.preflight
+                    .readiness(harness.invocation(request, call(self.store.generation, deadline)?))
                     .await?
             }
         };

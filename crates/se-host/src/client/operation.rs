@@ -101,3 +101,32 @@ pub fn uncertain(keyed: Option<&(String, se_types::IdempotencyKey)>, error: SeEr
 fn invalid(expected: &str) -> SeError {
     SeError::invalid("CLI IPC", expected)
 }
+
+#[cfg(test)]
+#[test]
+fn typed_and_wire_launch_budgets_agree() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use se_core::ops::{CATALOGUE, client::CallBudget};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    let input = json!({"task": "start", "idempotency_key": "launch-budget"});
+    let launches = [
+        AnyOp::AgentLaunch(serde_json::from_value(input.clone())?),
+        AnyOp::ChiefLaunch(serde_json::from_value(input.clone())?),
+        AnyOp::ChiefResume(serde_json::from_value(input.clone())?),
+        AnyOp::DelegateStart(serde_json::from_value(input)?),
+    ];
+    let typed: BTreeSet<_> = launches
+        .iter()
+        .map(|op| {
+            assert_eq!(op.call_budget(), CallBudget::Launch);
+            op.meta().name
+        })
+        .collect();
+    let wire: BTreeSet<_> = CATALOGUE
+        .iter()
+        .map(|op| op.name)
+        .filter(|name| super::lease::is_launch(name))
+        .collect();
+    assert_eq!(typed, wire);
+    Ok(())
+}

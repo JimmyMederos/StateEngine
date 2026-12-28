@@ -355,7 +355,9 @@ impl LaunchCoordinator {
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
             Arc::clone(locks.entry((project.clone(), agent.clone())).or_default())
         };
-        crate::runtime::pool::within(deadline, lock.lock_owned()).await
+        self.preflight
+            .readiness(crate::runtime::pool::within(deadline, lock.lock_owned()))
+            .await
     }
 
     /// Own one delegation request from creation through first launch and any
@@ -389,7 +391,9 @@ impl LaunchCoordinator {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
-        crate::runtime::pool::within(deadline, lock.lock_owned()).await
+        self.preflight
+            .readiness(crate::runtime::pool::within(deadline, lock.lock_owned()))
+            .await
     }
 
     /// Compose the process configuration from the runtime and requested options.

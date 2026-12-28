@@ -135,9 +135,13 @@ impl LaunchCoordinator {
         let live = Arc::clone(live);
         let receipt = tokio::spawn(async move {
             let _live = live;
-            let _create_guard =
-                crate::runtime::pool::within(&owned_deadline, this.delegate_create_lock.lock())
-                    .await?;
+            let _create_guard = this
+                .preflight
+                .readiness(crate::runtime::pool::within(
+                    &owned_deadline,
+                    this.delegate_create_lock.lock(),
+                ))
+                .await?;
             let fence = this.capability_admission.policy_fence(
                 this.options.configuration.clone(),
                 Box::new(move |live| {

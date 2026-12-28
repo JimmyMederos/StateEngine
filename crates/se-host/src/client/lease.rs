@@ -6,9 +6,6 @@ use std::time::{Duration, Instant};
 
 mod follow;
 
-/// Bounded cold-handshake warm-up budget for a freshly started client door
-/// connecting to a contended host. Ordinary refusal paths still use HELLO_TIMEOUT.
-pub const COLD_HELLO_BUDGET: Duration = Duration::from_secs(35);
 const COLD_HELLO_ATTEMPTS: usize = 3;
 const COLD_HELLO_PAUSE: Duration = Duration::from_millis(50);
 pub use se_harness::{
@@ -16,16 +13,18 @@ pub use se_harness::{
     LIFECYCLE_TIMEOUT, LONG_POLL_TIMEOUT, PEER_PROOF_TIMEOUT, WRITE_TIMEOUT,
 };
 
-/// Admission, qualification, launch and retained cleanup share this clock.
-/// Leave a minute for a cold image before the supervisor's cleanup reserve.
-pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(70);
-/// Client discovery/hello, request write and reply must fit outside host execution.
-pub const CLIENT_LAUNCH_TIMEOUT: Duration = LAUNCH_TIMEOUT
-    .saturating_add(COLD_HELLO_BUDGET)
-    .saturating_add(WRITE_TIMEOUT.saturating_mul(2));
+pub use se_harness::deadline::{CLIENT_LAUNCH_TIMEOUT, COLD_HELLO_BUDGET, LAUNCH_TIMEOUT};
 
-pub fn is_launch(name: &str) -> bool {
-    name == se_core::ops::AgentLaunch::META.name || name == se_core::ops::DelegateStart::META.name
+/// Only untyped wire requests and lost-reply recovery use operation names.
+pub(crate) fn is_launch(name: &str) -> bool {
+    use se_core::ops::{AgentLaunch, ChiefLaunch, ChiefResume, DelegateStart};
+    [
+        AgentLaunch::META.name,
+        DelegateStart::META.name,
+        ChiefLaunch::META.name,
+        ChiefResume::META.name,
+    ]
+    .contains(&name)
 }
 
 pub(crate) fn launch_request(request: &crate::IpcRequest) -> bool {
@@ -569,10 +568,7 @@ impl BlockingConnection {
         progress: &mut ExchangeProgress,
     ) -> Result<crate::OperationOutput> {
         let deadline = if launch_request(&call.request) {
-            Deadline::new(
-                options.timeout.min(CLIENT_LAUNCH_TIMEOUT),
-                options.cancelled.clone(),
-            )?
+            Deadline::from_launch_options(options)?
         } else {
             Deadline::from_options(options)?
         };

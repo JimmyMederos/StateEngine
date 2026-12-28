@@ -412,10 +412,7 @@ async fn server_exit(
             })
             .await?;
         if matches!(observed, StopObservation::Complete(_)) {
-            return Err(crate::codex_rpc::incompatible(
-                "the Codex app-server exited before opening its control socket",
-                "Check that the configured Codex app-server can start, then retry.",
-            ));
+            return Ok(());
         }
         changed.await;
     }
@@ -432,13 +429,46 @@ pub(super) async fn wait_served(
 ) -> Result<()> {
     coordinator
         .preflight
-        .readiness(async {
-            tokio::select! {
-                exit = server_exit(coordinator, owner, deadline) => exit,
-                ready = wait_socket(login, control, expected, require_verified, deadline) => ready,
-            }
-        })
+        .readiness(socket_or_exit(
+            wait_socket(login, control, expected, require_verified, deadline),
+            server_exit(coordinator, owner, deadline),
+        ))
         .await
+}
+
+async fn socket_or_exit(
+    socket: impl Future<Output = Result<()>>,
+    exit: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::pin!(socket);
+    tokio::select! {
+        biased;
+        ready = &mut socket => ready,
+        observed = exit => match observed {
+            Ok(()) => Err(crate::codex_rpc::incompatible(
+                "the Codex app-server exited before opening its control socket",
+                "Check that the configured Codex app-server can start, then retry.",
+            )),
+            Err(failure) => {
+                // Losing the early-exit witness proves nothing about liveness.
+                // Continue the original socket wait without renewing its clock.
+                diagnostic!("Codex server exit watch unavailable ({}). Waiting for the control socket.", failure.code().as_str());
+                socket.await
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn socket_wins_ties_and_survives_an_unavailable_exit_watch() -> Result<()> {
+    use std::future::ready;
+    socket_or_exit(ready(Ok(())), ready(Ok(()))).await?;
+    let later = async {
+        tokio::task::yield_now().await;
+        Ok(())
+    };
+    socket_or_exit(later, ready(Err(super::error("test watch", "unavailable")))).await
 }
 
 async fn wait_socket(

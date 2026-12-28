@@ -233,9 +233,9 @@ impl Wake {
         Ok(())
     }
 
-    /// Only provider handshake waits may be interrupted here. The coordinator
-    /// retains native custody, joins accepted effects, and runs normal cleanup;
-    /// this never wraps native allocation or an accepted store commit.
+    /// Interrupt only pending lock acquisition and provider probes or handshakes.
+    /// The coordinator retains native custody, joins accepted effects and
+    /// runs cleanup. Never wrap native allocation or an accepted store commit.
     pub async fn readiness<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
         use std::task::Poll;
         let mut future = std::pin::pin!(future);

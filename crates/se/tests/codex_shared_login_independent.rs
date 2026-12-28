@@ -10,12 +10,23 @@ mod directory;
 #[test]
 fn two_codex_agents_share_one_server_follow_relinked_login_and_retire_on_last_stop()
 -> Result<(), Box<dyn std::error::Error>> {
+    judge(&[])
+}
+
+#[test]
+fn codex_server_exit_before_socket_is_reported_promptly() -> Result<(), Box<dyn std::error::Error>>
+{
+    judge(&["--exit-before-socket"])
+}
+
+fn judge(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let home = directory::private_case_directory()?;
     let root = home.join("run");
     let script =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/judges/codex_shared_login_cli.py");
     let output = Command::new("python3")
         .arg(script)
+        .args(args)
         .args(["--se", env!("CARGO_BIN_EXE_se"), "--output"])
         .arg(&root)
         .output()?;

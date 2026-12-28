@@ -47,10 +47,13 @@ async fn output(stream: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
 /// the probe. Timeout/error kills only this direct child and awaits its exit
 /// before any retry or refusal returns.
 pub async fn probe(command: &Path, budget: Duration) -> Result<ProviderVersion> {
-    // Standalone checks retain their two short attempts. Launch qualification
-    // can spend its larger budget on a cold image without losing the retry.
-    let attempt = (budget / 2).clamp(MAX_ATTEMPT_BUDGET, DEFAULT_BUDGET);
-    probe_with_limits(command, budget, attempt).await
+    probe_with_limits(command, budget, attempt_limit(budget)).await
+}
+
+// Standalone checks retain their two short attempts. Launch qualification
+// can spend its larger budget on a cold image without losing the retry.
+fn attempt_limit(budget: Duration) -> Duration {
+    (budget / 2).clamp(MAX_ATTEMPT_BUDGET, DEFAULT_BUDGET)
 }
 
 async fn probe_with_limits(
@@ -289,6 +292,15 @@ mod common_tests {
     use std::{path::Path, time::Duration};
 
     type Check = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn cold_launch_scales_both_probe_attempts_without_extending_standalone_checks() {
+        for (total, limit) in [(30, 15), (50, 25), (60, 30), (90, 30)] {
+            let attempt = super::attempt_limit(Duration::from_secs(total));
+            assert_eq!(attempt, Duration::from_secs(limit));
+            assert!(attempt * 2 <= Duration::from_secs(total));
+        }
+    }
 
     #[test]
     fn attempt_deadlines_scales_reap_headroom_up_to_cap() {
