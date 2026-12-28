@@ -39,7 +39,7 @@ impl HostServeExit {
         // Leave part of the original request clock for per-agent facts, the
         // reply and protected close receipt even if native cleanup times out.
         let work_deadline = work_deadline(&drain_deadline);
-        let mut unresolved = Unresolved::new(self.failure.take());
+        let mut unresolved = Unresolved::take_from(&mut self);
         let remote_closed = self
             .close_remote_transports(&work_deadline, &mut unresolved)
             .await;
@@ -428,10 +428,16 @@ struct Unresolved {
     errors: Vec<SeError>,
 }
 impl Unresolved {
-    fn new(failure: Option<SeError>) -> Self {
+    fn take_from(exit: &mut HostServeExit) -> Self {
+        let errors: Vec<_> = exit
+            .failure
+            .take()
+            .into_iter()
+            .chain(exit.runtime.watcher_failures.drain(..))
+            .collect();
         Self {
-            pending: failure.iter().map(ToString::to_string).collect(),
-            errors: failure.into_iter().collect(),
+            pending: errors.iter().map(ToString::to_string).collect(),
+            errors,
         }
     }
 

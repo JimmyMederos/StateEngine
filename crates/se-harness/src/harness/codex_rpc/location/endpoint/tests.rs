@@ -215,3 +215,21 @@ fn swapped_launch_directory_cannot_donate_an_endpoint_journal() -> Check {
     std::fs::rename(moved, &*f.root)?;
     f.cleanup()
 }
+
+#[test]
+fn already_absent_alias_directory_does_not_strand_the_journal() -> Check {
+    let f = Fixture::new(true)?;
+    prepare(&f.socket, &f.record, &f.value.session)?;
+    let files = launch_directory(&f.record)?;
+    std::fs::remove_file(&f.socket)?;
+    let parent = f.socket.parent().ok_or("missing listen parent")?;
+    std::fs::remove_dir(parent)?;
+    retire_endpoint(&files, &f.socket, &f.record, &f.value)?;
+    assert!(!sidecar(&f.record).try_exists()?);
+    assert!(!f.target.try_exists()?);
+    assert!(!parent.try_exists()?);
+    drop(files);
+    std::fs::remove_file(&f.record)?;
+    std::fs::remove_dir(f.target.parent().ok_or("missing target parent")?)?;
+    Ok(())
+}

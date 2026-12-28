@@ -744,7 +744,7 @@ impl LaunchCoordinator {
                 records
                     .prepare_directory(&scratch)
                     .map_err(|e| error("Codex server temporary directory", e))?;
-                prepare_control_socket(&control_for_prep, &prep_bound)?;
+                prepare_control_socket(&lease.files.0, &control_for_prep, &prep_bound)?;
                 native
                     .prepare_launch(reservation, spec)
                     .map_err(super::prepare_error)

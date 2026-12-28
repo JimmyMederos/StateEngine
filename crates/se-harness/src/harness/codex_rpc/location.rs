@@ -159,7 +159,7 @@ impl CodexHarness {
         #[cfg(unix)]
         retire_endpoint(&launch, &socket, &path, &value)?;
         #[cfg(windows)]
-        crate::codex_endpoint::retire(&socket, &path, session)?;
+        crate::codex_endpoint::retire(&launch, &socket, &path, session)?;
         #[cfg(not(any(unix, windows)))]
         let _ = socket;
         launch

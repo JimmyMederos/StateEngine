@@ -4,7 +4,8 @@
 //! the socket leaf's identity and AF_UNIX tag when the launch first checks it.
 //! Removal compares and disposes through one handle; anything that changed is
 //! preserved and reported, never repaired.
-use se_local_socket::identity::ObjectId;
+use se_local_socket::identity::{DirectoryPin, ObjectId};
+use se_proc::NativeStateFiles;
 use se_types::{NativePath, Result, SeError, SessionId};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -56,8 +57,11 @@ fn beside(record: &Path, name: &str) -> Result<PathBuf> {
         .join(name))
 }
 
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<(T, Vec<u8>)>> {
-    let Some(mut file) = se_proc::OwnedFile::open(path).map_err(native)? else {
+fn read<T: serde::de::DeserializeOwned>(
+    files: &NativeStateFiles,
+    path: &Path,
+) -> Result<Option<(T, Vec<u8>)>> {
+    let Some(mut file) = files.owned_file(path).map_err(native)? else {
         return Ok(None);
     };
     let bytes = file.read(8192).map_err(native)?;
@@ -81,8 +85,8 @@ fn publish(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     files.publish_no_replace(&staged.path, path).map_err(native)
 }
 
-fn remove(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(file) = se_proc::OwnedFile::open(path).map_err(native)? {
+fn remove(files: &NativeStateFiles, path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(file) = files.owned_file(path).map_err(native)? {
         file.remove(Sha256::digest(bytes).into()).map_err(native)?;
     }
     Ok(())
@@ -112,11 +116,12 @@ pub(crate) fn record(socket: &Path, record: &Path, session: &SessionId) -> Resul
 
 /// The recorded directory, when it names this session and socket.
 fn recorded(
+    files: &NativeStateFiles,
     socket: &Path,
     record: &Path,
     session: &SessionId,
 ) -> Result<Option<(Directory, Vec<u8>)>> {
-    let Some((value, bytes)) = read::<Directory>(&beside(record, DIRECTORY)?)? else {
+    let Some((value, bytes)) = read::<Directory>(files, &beside(record, DIRECTORY)?)? else {
         return Ok(None);
     };
     if &value.session != session
@@ -128,8 +133,12 @@ fn recorded(
     Ok(Some((value, bytes)))
 }
 
-fn leaf(record: &Path, session: &SessionId) -> Result<Option<(ObjectId, Vec<u8>)>> {
-    let Some((pin, bytes)) = read::<Leaf>(&beside(record, LEAF)?)? else {
+fn leaf(
+    files: &NativeStateFiles,
+    record: &Path,
+    session: &SessionId,
+) -> Result<Option<(ObjectId, Vec<u8>)>> {
+    let Some((pin, bytes)) = read::<Leaf>(files, &beside(record, LEAF)?)? else {
         return Ok(None);
     };
     if &pin.session != session {
@@ -161,7 +170,13 @@ pub(crate) fn recover(socket: &Path, record: &Path, session: &SessionId) -> Resu
 }
 
 fn check(socket: &Path, record: &Path, session: &SessionId, publish_new: bool) -> Result<()> {
-    let (value, _) = recorded(socket, record, session)?
+    let files = NativeStateFiles::open(
+        record
+            .parent()
+            .ok_or_else(|| failure("missing launch directory"))?,
+    )
+    .map_err(native)?;
+    let (value, _) = recorded(&files, socket, record, session)?
         .ok_or_else(|| failure("the endpoint record is absent"))?;
     let parent = socket
         .parent()
@@ -175,7 +190,7 @@ fn check(socket: &Path, record: &Path, session: &SessionId, publish_new: bool) -
             error
         }
     })?;
-    match leaf(record, session)? {
+    match leaf(&files, record, session)? {
         Some((pinned, _)) if pinned == observed => Ok(()),
         Some(_) => Err(failure("the socket leaf was replaced since it was pinned")),
         None if publish_new => publish(
@@ -193,7 +208,12 @@ fn check(socket: &Path, record: &Path, session: &SessionId, publish_new: bool) -
 
 /// After native exit: remove only the pinned leaf and the recorded directory,
 /// each compared and disposed through one handle, then this module's records.
-pub(crate) fn retire(socket: &Path, record: &Path, session: &SessionId) -> Result<()> {
+pub(crate) fn retire(
+    files: &NativeStateFiles,
+    socket: &Path,
+    record: &Path,
+    session: &SessionId,
+) -> Result<()> {
     let parent = socket
         .parent()
         .ok_or_else(|| failure("missing listen parent"))?;
@@ -202,7 +222,7 @@ pub(crate) fn retire(socket: &Path, record: &Path, session: &SessionId) -> Resul
         Err(e) => return Err(native(e)),
         Ok(_) => true,
     };
-    let Some((value, directory_bytes)) = recorded(socket, record, session)? else {
+    let Some((value, directory_bytes)) = recorded(files, socket, record, session)? else {
         return if present {
             Err(failure(
                 "the directory remains without its endpoint record; it is preserved",
@@ -211,13 +231,20 @@ pub(crate) fn retire(socket: &Path, record: &Path, session: &SessionId) -> Resul
             Ok(())
         };
     };
-    let pinned = leaf(record, session)?;
+    let pinned = leaf(files, record, session)?;
     if present {
         // The directory is checked before anything inside it is removed.
-        same_directory(parent, &value)?;
+        let private = NativeStateFiles::open(parent).map_err(native)?;
+        let directory = DirectoryPin::open(parent).map_err(native)?;
+        if directory.identity().to_bytes() != value.directory {
+            return Err(failure(
+                "original private listen directory was replaced; it is preserved",
+            ));
+        }
         match &pinned {
             Some((pin, _)) => {
-                pin.remove_local_socket(socket)
+                directory
+                    .remove_socket(socket, *pin, || Ok(()))
                     .map_err(|e| failure(&format!("socket leaf: {e}")))?;
             }
             // A launch that failed before its first check left no pin. The
@@ -228,17 +255,57 @@ pub(crate) fn retire(socket: &Path, record: &Path, session: &SessionId) -> Resul
                 Err(e) => return Err(failure(&format!("socket leaf: {e}"))),
                 Ok(_) => {
                     ObjectId::local_socket(socket)
-                        .and_then(|id| id.remove_local_socket(socket))
+                        .and_then(|id| directory.remove_socket(socket, id, || Ok(())))
                         .map_err(|e| failure(&format!("unpinned socket leaf: {e}")))?;
                 }
             },
         }
-        ObjectId::from_bytes(value.directory)
-            .remove_directory(parent)
+        // The protected pin excludes rename during leaf discovery. Release
+        // its delete-sharing guard before disposing the verified directory.
+        drop(private);
+        directory
+            .remove_empty()
             .map_err(|e| failure(&format!("private listen directory: {e}")))?;
     }
     if let Some((_, bytes)) = pinned {
-        remove(&beside(record, LEAF)?, &bytes)?;
+        remove(files, &beside(record, LEAF)?, &bytes)?;
     }
-    remove(&beside(record, DIRECTORY)?, &directory_bytes)
+    remove(files, &beside(record, DIRECTORY)?, &directory_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swapped_launch_directory_cannot_donate_endpoint_journals()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = crate::test_directory::private_directory()?;
+        let launch = NativeStateFiles::create(&root.join("launch"))?;
+        let other = NativeStateFiles::create(&root.join("replacement"))?;
+        let listen = root.join("listen");
+        drop(NativeStateFiles::create(&listen)?);
+        let socket = listen.join("s");
+        let session = SessionId::from_parts(1_700_000_000_000, [1; 10])?;
+        // The Windows launch pin prevents renaming its directory. Supply a
+        // different directory's otherwise valid record under the original pin.
+        let replacement = other.root().join("codex-runtime.json");
+        record(&socket, &replacement, &session)?;
+        let leaf_path = beside(&replacement, LEAF)?;
+        publish(
+            &leaf_path,
+            &Leaf {
+                session: session.clone(),
+                leaf: [1; 32],
+            },
+        )?;
+        let journal = beside(&replacement, DIRECTORY)?;
+        let original = std::fs::read(&journal)?;
+        let pinned = std::fs::read(&leaf_path)?;
+        assert!(retire(&launch, &socket, &replacement, &session).is_err());
+        assert!(listen.is_dir());
+        assert_eq!(std::fs::read(journal)?, original);
+        assert_eq!(std::fs::read(leaf_path)?, pinned);
+        Ok(())
+    }
 }

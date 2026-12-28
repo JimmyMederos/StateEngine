@@ -638,7 +638,18 @@ impl HostStore for SqliteHost {
                 false,
             )
             .map_err(sql)?;
-        self.engine.db.close().map_err(|(_, error)| sql(error))?;
+        self.engine.db.close().map_err(|(db, error)| {
+            // A failed close returns a live connection. Its destructor will
+            // retry after the final name check, so restore explicit custody.
+            let mut failure = sql(error);
+            if let Err(restore) = connection::explicit_checkpoints(&db) {
+                failure.cause.push_str(&format!(
+                    "; could not restore explicit checkpoints: {}",
+                    restore.cause
+                ));
+            }
+            failure
+        })?;
         if start.elapsed() >= deadline {
             return Err(fail(
                 StoreErrorCode::BackupFailed,

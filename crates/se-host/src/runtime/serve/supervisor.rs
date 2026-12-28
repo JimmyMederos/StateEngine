@@ -173,7 +173,10 @@ impl Supervisor {
             Ok(Ok(ConnectionEnd::Stop(stop))) => return self.stop(host, stop),
             Ok(Ok(ConnectionEnd::Home(result))) => {
                 diagnostic!("State home was removed or replaced. Shutting down.");
-                return Some((result.err(), None));
+                if let Err(error) = result {
+                    host.watcher_failures.push(error);
+                }
+                return Some((None, None));
             }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Ok(Ok(ConnectionEnd::Atlas(result))) => {

@@ -247,6 +247,14 @@ fn check(socket: &Path, value: &Record, endpoint: &Endpoint) -> Result<()> {
     Ok(())
 }
 fn remove_alias(socket: &Path, value: &Record, expected: (u64, u64)) -> Result<()> {
+    let parent = socket
+        .parent()
+        .ok_or_else(|| failure("missing listen parent"))?;
+    // The provider may have removed the whole alias directory. A missing
+    // directory needs no unlink, whereas unreadable custody must still refuse.
+    if metadata(parent)?.is_none() {
+        return Ok(());
+    }
     let bound = se_proc::native_ipc::IpcIoBound {
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
         cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -86,6 +86,8 @@ pub struct HostedRuntime {
     pub(crate) shutdown_deadline: Option<Deadline>,
     pub(crate) lease: Arc<HostLease>,
     pub(crate) epoch: HostEpoch,
+    /// Worker handles carried by errors must survive an earlier serve failure.
+    pub(super) watcher_failures: Vec<SeError>,
     pub(crate) connection_failures: Option<u64>,
     pub(crate) last_connection_error: Option<se_types::ErrorBody>,
     pub(crate) fenced: Arc<std::sync::atomic::AtomicBool>,
@@ -477,6 +479,7 @@ fn launch(options: HostStart, blocking: BlockingPool, owned: Owned) -> Result<Ho
         shutdown_deadline: None,
         lease: owned.lease,
         epoch: options.epoch,
+        watcher_failures: Vec::new(),
         connection_failures: Some(0),
         last_connection_error: None,
         fenced: Arc::new(std::sync::atomic::AtomicBool::new(true)),
