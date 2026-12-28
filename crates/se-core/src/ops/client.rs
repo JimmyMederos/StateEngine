@@ -95,6 +95,7 @@ call_budgets! {
         HandoffExport, SessionContext, AgentList, AgentStop,
         AgentWake, DelegateCancel, StoreRestore, ProjectRemove,
         AgentShow, ConfigGet, ConfigSet, HarnessAdd,
-        DelegationSet, HarnessList, ConfigList,
+        DelegationSet, HarnessList, ConfigList, AgentExport,
+        AgentMove, AgentImport,
     ]
 }

@@ -343,6 +343,7 @@ fn project_roots_from_body(
         | EventBody::PrincipalRenamed { .. }
         | EventBody::PrincipalRoleUpdated { .. }
         | EventBody::AgentRetired { .. }
+        | EventBody::AgentMoved { .. }
         | EventBody::AliasImported { .. }
         | EventBody::ProfileSaved { .. }
         | EventBody::GrantRecorded { .. }

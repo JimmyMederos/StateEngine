@@ -5,7 +5,7 @@ pub(crate) struct Step {
     pub(crate) sql: &'static str,
     pub(crate) table_rebuild: bool,
 }
-pub(crate) const STEPS: [Step; 22] = [
+pub(crate) const STEPS: [Step; 23] = [
     Step {
         version: 2,
         sql: include_str!("../migrations/002.sql"),
@@ -114,6 +114,11 @@ pub(crate) const STEPS: [Step; 22] = [
     Step {
         version: 23,
         sql: include_str!("../migrations/023.sql"),
+        table_rebuild: false,
+    },
+    Step {
+        version: 24,
+        sql: include_str!("../migrations/024.sql"),
         table_rebuild: false,
     },
 ];

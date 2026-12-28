@@ -7,6 +7,33 @@ use windows_sys::Win32::{
     System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SYSTEM_MANDATORY_LABEL_ACE_TYPE},
 };
 
+/// A protected descriptor for a new file that this process's user owns and
+/// alone may open: it inherits nothing from the folder the file is created in.
+pub fn owner_only_descriptor() -> io::Result<Allocation> {
+    let user = super::sid::ProcessUser::current()
+        .map_err(|error| io::Error::new(error.source.kind(), error.source.to_string()))?;
+    let sid = user.text();
+    let sddl: Vec<u16> = format!("O:{sid}D:P(A;;FA;;;{sid})")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut raw = ptr::null_mut();
+    // SAFETY: owned terminated SDDL input and writable LocalFree-owned output.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut raw,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the native API returned a unique LocalFree allocation.
+    Ok(unsafe { Allocation::from_raw(raw) })
+}
+
 pub struct SecurityDescriptor {
     allocation: Allocation,
     pub owner: PSID,

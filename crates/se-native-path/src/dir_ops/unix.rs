@@ -283,7 +283,11 @@ impl DirHandle {
         Ok(buf)
     }
 
-    pub(super) fn create_child_file_exclusive(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn create_child_file_exclusive(
+        &self,
+        name: &OsStr,
+        bytes: &[u8],
+    ) -> io::Result<NodeId> {
         let cname = c_literal_name(name)?;
         let flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -294,9 +298,10 @@ impl DirHandle {
         }
         // SAFETY: `openat` succeeded and transferred one unique fd.
         let mut file = unsafe { File::from_raw_fd(raw) };
+        let created = fstat_fd(file.as_raw_fd())?;
         file.write_all(bytes)?;
         file.sync_data()?;
-        Ok(())
+        Ok(created.id)
     }
 
     pub(super) fn unlink_child_file(

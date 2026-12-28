@@ -159,6 +159,7 @@ fn title(kind: &str) -> &str {
         "principal.renamed" => "Identity renamed",
         "principal.role_updated" => "Identity role updated",
         "agent.retired" => "Temporary agent retired",
+        "agent.moved" => "Agent moved to another home",
         "profile.saved" => "Agent settings saved",
         "grant.recorded" => "Agent creation permission changed",
         "decision.proposed" => "Decision proposed",
@@ -275,6 +276,7 @@ fn summary_fields(kind: &str) -> &'static [(&'static str, &'static str)] {
             ("Reason", "/reason"),
             ("Final session", "/final_session"),
         ],
+        "agent.moved" => &[("Agent", "/agent/name"), ("Moved to", "/to")],
         "profile.saved" => &[
             ("Agent", "/agent/name"),
             ("Profile", "/profile/named_profile"),

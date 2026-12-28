@@ -35,7 +35,10 @@ fn roster_filter(selection: AgentSelection, schema: u32) -> String {
     let has_temporary = schema >= TEMPORARY_AGENTS_SCHEMA;
     let mut filter = String::from("project_id=? AND principal_kind='agent'");
     if !include_retired && has_temporary {
-        filter.push_str(" AND retired_seq IS NULL");
+        // A moved agent is a saved one: it stays listed, saying where it went.
+        filter.push_str(
+            " AND (retired_seq IS NULL OR EXISTS(SELECT 1 FROM events closed WHERE closed.seq=retired_seq AND closed.kind='agent.moved'))",
+        );
     }
     if only_temporary {
         filter.push_str(if has_temporary {

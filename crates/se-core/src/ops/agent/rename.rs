@@ -67,7 +67,10 @@ pub fn rename<R: Snapshot>(
     let agent = match replay_target(&input.idempotency_key, cx)? {
         Some(agent) => agent,
         None => match scope::selected_actor(cx, &input.agent)? {
-            Actor::Agent(agent) => agent,
+            Actor::Agent(agent) => {
+                ops::agent_transfer::refuse_moved("agent.rename", &agent, cx.read)?;
+                agent
+            }
             Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
                 return Err(SeError::invalid(
                     "agent selector",

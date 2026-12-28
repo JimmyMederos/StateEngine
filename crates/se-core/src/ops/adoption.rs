@@ -36,8 +36,10 @@ pub fn bind_provider<R: Snapshot>(
         .principal_retired(binding.agent.clone())
         .map_err(|e| store_error(&e))?
     {
-        return Err(super::process_plan::retired_agent_refusal(
+        return Err(super::agent_transfer::closed_refusal(
             "provider adoption",
+            &binding.agent,
+            cx.read,
         ));
     }
     match cx

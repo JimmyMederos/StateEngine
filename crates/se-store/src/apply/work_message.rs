@@ -74,12 +74,14 @@ pub(super) fn send(
         }
         // Retirement may never make held work unclosable, so only the floor
         // messages that settle a held assignment stay deliverable to its holder.
+        // A moved agent took nothing it could still settle, so nothing reaches it.
         let closing = matches!(
             (work.action, kind.as_str()),
             (se_types::WorkAction::Notify, "done") | (se_types::WorkAction::Return, "handoff")
         );
-        let held: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM assignments WHERE project_id=? AND assignee_id=? AND state IN ('open','working','blocked'))",crate::sql_value::sql_params![project,recipient],|row| row.get(0)).map_err(sql)?;
-        if !(held && closing) {
+        if closing && moved::holds_work(c, &project, &recipient)? {
+            moved::refuse(&x, agent)?;
+        } else {
             principal::refuse_retired(c, x.info, &project, &recipient)?;
         }
         c.execute("INSERT INTO message_deliveries(project_id,message_id,sent_seq,sender_id,recipient_id,message_kind,is_floor,revision) VALUES(?,?,?,?,?,?,1,?)",crate::sql_value::sql_params![project,message,seq,sender,recipient,kind,revision]).map_err(sql)?;

@@ -239,6 +239,7 @@ fn said(turn: &StoredEvent) -> Option<Said<'_>> {
         | EventBody::PrincipalRenamed { .. }
         | EventBody::PrincipalRoleUpdated { .. }
         | EventBody::AgentRetired { .. }
+        | EventBody::AgentMoved { .. }
         | EventBody::AliasImported { .. }
         | EventBody::ProfileSaved { .. }
         | EventBody::GrantRecorded { .. }

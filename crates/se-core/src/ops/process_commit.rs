@@ -44,7 +44,7 @@ pub fn phase_key(key: &IdempotencyKey, phase: &str) -> Result<IdempotencyKey> {
     )
     .parse()
 }
-fn revision(value: u64) -> Result<Expected> {
+pub(crate) fn revision(value: u64) -> Result<Expected> {
     Ok(Expected::Revision(Revision {
         value: NonZeroU64::new(value)
             .ok_or_else(|| scope::unreadable("lifecycle revision", "zero revision"))?,

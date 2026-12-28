@@ -61,6 +61,7 @@ pub use open::{
     IdleHome, MigrationPolicy, SchemaFit, SqliteDirect, SqliteFactory, SqliteHost, SqliteReader,
     StoreSchema, UntouchedStore,
 };
+pub use read::moved::AGENT_TRANSFER_SCHEMA;
 pub use read::{Changes, ChangesQuery, SqliteSnapshot, StoredChange};
 pub use read_phase::{ExternalSeatPage, ReadPhase};
 pub use read_phase_pool::{ReadConnectionIdentity, ReadPhasePool};

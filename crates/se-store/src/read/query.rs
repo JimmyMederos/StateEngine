@@ -171,6 +171,7 @@ pub(super) fn kind_name(k: EventKind) -> &'static str {
         EventKind::PrincipalRenamed => "principal.renamed",
         EventKind::PrincipalRoleUpdated => "principal.role_updated",
         EventKind::AgentRetired => "agent.retired",
+        EventKind::AgentMoved => "agent.moved",
         EventKind::AliasImported => "alias.imported",
         EventKind::ProfileSaved => "profile.saved",
         EventKind::GrantRecorded => "grant.recorded",

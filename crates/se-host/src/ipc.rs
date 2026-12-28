@@ -152,6 +152,9 @@ pub const CAPABILITY_AGENT_CHANGE_HARNESS: &str = "agent.change_harness";
 /// `config.set agent.<AGENT>.role` or `agent.configure`, preserved across
 /// renames, shown on status/list/receipts, and included in every managed start.
 pub const CAPABILITY_AGENT_ROLE: &str = "agent.role";
+/// `agent.export`, `agent.move` and `agent.import` carry one saved agent
+/// between data homes.
+pub const CAPABILITY_AGENT_TRANSFER: &str = "agent.transfer";
 /// Every `se.error/v1` envelope includes `committed: "no" | "yes" | "unknown"`.
 pub const CAPABILITY_ERRORS_COMMITTED: &str = "errors.committed";
 /// `project.init` accepts `no_config_write` to register a project without touching home `config.toml`.
@@ -187,6 +190,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     CAPABILITY_REMOTE_HELPER_NOTICE,
     CAPABILITY_AGENT_CHANGE_HARNESS,
     CAPABILITY_AGENT_ROLE,
+    CAPABILITY_AGENT_TRANSFER,
     CAPABILITY_ERRORS_COMMITTED,
     CAPABILITY_INIT_NO_CONFIG_WRITE,
     CAPABILITY_MCP_NO_ROLE,

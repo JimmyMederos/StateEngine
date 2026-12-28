@@ -39,6 +39,7 @@ pub(super) fn execute(
 ) -> StoreResult<()> {
     let start = Instant::now();
     let count = group.len();
+    let transfer = group.iter().any(|request| request.transfer);
     let mut replies = Vec::new();
     let mut batches = Vec::new();
     for r in group {
@@ -56,6 +57,9 @@ pub(super) fn execute(
         .and_then(|_| connection::info(&host.engine.db))
         .and_then(|i| crate::open::validate_lease(&i, lease, LeaseMode::Host))
         .and_then(|_| host.engine.group(batches, false));
+    if transfer {
+        shared.transfer_finished()?;
+    }
     shared.set_recovering(host.engine.poisoned)?;
     match result {
         Ok((results, phases)) => deliver(shared, replies, results, &phases, start, count)?,

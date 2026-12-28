@@ -10,6 +10,33 @@ pub use recorded::process_from_record;
 /// Reason reported when a saved agent's harness changed since its last session.
 pub const HARNESS_CHANGED_REASON: &str = "The agent's harness changed since its last session; launch without --resume to start a fresh conversation.";
 
+/// Reason reported when the latest conversation came from another data home,
+/// where the provider's own copy of it stayed.
+const IMPORTED_REASON: &str = "This conversation was imported without the provider's own copy; launch without --resume to start a fresh one with its history as context.";
+
+/// The state of a conversation whose provider copy is known to be missing.
+const NO_CONVERSATION: &str = "none";
+
+/// What the store alone tells about an agent's latest conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LatestConversation {
+    /// None was recorded, or its record could not be read.
+    None,
+    /// Recorded in another data home, where the provider's copy stayed: no
+    /// provider file or process here can add to that.
+    Imported,
+    Recorded,
+}
+impl LatestConversation {
+    pub(super) fn of(session: &SessionView, conversation: &ConversationView) -> Self {
+        match (&session.session_id, &conversation.id) {
+            (None, _) => Self::None,
+            (Some(_), None) if conversation.state == NO_CONVERSATION => Self::Imported,
+            (Some(_), None | Some(_)) => Self::Recorded,
+        }
+    }
+}
+
 /// Current and original saved profiles from a profile projection record.
 pub(crate) fn profile_history(
     saved: &se_store::ProjectionRecord,
@@ -205,12 +232,18 @@ fn read_inner<R: Snapshot>(
         profile,
         original_profile,
     );
-    let resume = resume_advice(agent, &cx.admission.scope, harness_changed, reason);
+    let imported = conversation.is_none() && first.header.door == se_store::Door::Import;
+    let (fresh, state) = match (harness_changed, imported) {
+        (true, _) => (Some(HARNESS_CHANGED_REASON), "unverifiable"),
+        (false, true) => (Some(IMPORTED_REASON), NO_CONVERSATION),
+        (false, false) => (None, "unverifiable"),
+    };
+    let resume = resume_advice(agent, &cx.admission.scope, fresh, reason);
     Ok((
         session,
         ConversationView {
             id: conversation,
-            state: "unverifiable".into(),
+            state: state.into(),
         },
         resume,
     ))
@@ -302,13 +335,14 @@ fn current_head<'a>(
     }
 }
 
+/// `fresh` is why the next launch cannot reopen the latest conversation.
 fn resume_advice(
     agent: &AgentId,
     scope: &se_store::Scope,
-    harness_changed: bool,
+    fresh: Option<&str>,
     reason: &str,
 ) -> ResumeCommand {
-    if harness_changed {
+    if let Some(fresh) = fresh {
         let project = match scope {
             se_store::Scope::Project(project) => Some(project),
             se_store::Scope::Registry => None,
@@ -318,7 +352,7 @@ fn resume_advice(
             recovery: None,
             ready: false,
             mode: "new".into(),
-            reason: Some(HARNESS_CHANGED_REASON.into()),
+            reason: Some(fresh.into()),
             command: Some(command.command),
             argv: Some(command.argv),
         }

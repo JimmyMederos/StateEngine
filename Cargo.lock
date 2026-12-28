@@ -1190,6 +1190,7 @@ dependencies = [
  "se-host",
  "se-local-socket",
  "se-mcp",
+ "se-native-path",
  "se-proc",
  "se-render",
  "se-repository",

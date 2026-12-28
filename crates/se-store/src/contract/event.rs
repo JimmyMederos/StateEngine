@@ -8,6 +8,7 @@ use se_types::{
 };
 
 mod body;
+mod moved;
 pub use body::{EventBody, EventKind, SessionHarness, SessionLifecycle};
 
 /// Kernel-observed incarnation which received a replacement session grant.

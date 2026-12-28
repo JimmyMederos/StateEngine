@@ -97,6 +97,7 @@ pub(super) fn public<R: Snapshot>(
         PrincipalRenamed { principal, name, .. } => ("principal.renamed", json!({"principal":receipt::actor_ref(read,principal)?,"name":name})),
         PrincipalRoleUpdated { principal, name, role, .. } => ("principal.role_updated", json!({"principal":receipt::actor_ref(read,principal)?,"name":name,"role":role})),
         AgentRetired { agent, reason, final_session } => ("agent.retired", json!({"agent":receipt::named_agent(read,agent)?,"reason":reason,"final_session":final_session})),
+        AgentMoved { agent, to, .. } => ("agent.moved", json!({"agent":receipt::named_agent(read,agent)?,"to":to})),
         ProfileSaved { agent, profile, .. } => ("profile.saved", json!({"agent":receipt::named_agent(read,agent)?,"profile":profile})),
         GrantRecorded { principal, key, active, .. } => ("grant.recorded", json!({"principal":receipt::actor_ref(read,principal)?,"key":key,"active":active})),
         DecisionProposed { decision, key, statement, rationale, prior, .. } => ("decision.proposed", json!({"decision_id":decision,"key":key,"statement":text(statement)?,"rationale":rationale.as_ref().map(text).transpose()?,"prior":prior})),
@@ -113,7 +114,9 @@ pub(super) fn public<R: Snapshot>(
         SessionTurn { session, provider, vendor_ref, role, text: body, evidence, .. } => {
             let source = match (event.header.door, provider, evidence.path.as_ref()) {
                 (se_store::Door::Hook, _, _) => "hook",
-                (se_store::Door::Import, _, _) => "node-import",
+                // A turn that came in an agent bundle names no file here.
+                (se_store::Door::Import, _, None) => "agent-import",
+                (se_store::Door::Import, _, Some(_)) => "node-import",
                 (se_store::Door::Host, se_store::Provider::Grapt, None) => "app-server",
                 _ => return Err(scope::unreadable("turn provenance", "this adapter cannot infer a capture source from an unlabelled legacy door")),
             };
