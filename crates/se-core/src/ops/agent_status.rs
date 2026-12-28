@@ -309,6 +309,7 @@ fn closed<R: Snapshot>(
 /// A moved agent has nothing to launch or resume here.
 fn moved_resume(moved: &super::agent_transfer::AgentMovedView) -> super::ResumeCommand {
     super::ResumeCommand {
+        recovery: None,
         ready: false,
         mode: "moved".into(),
         reason: Some(format!(
