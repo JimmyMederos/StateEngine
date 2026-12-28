@@ -5,7 +5,7 @@
   "default_directory_lines": 2000,
   "crates": {
     "se-host": 81979,
-    "se-core": 40233,
+    "se-core": 40232,
     "se-store": 37988,
     "se": 32007,
     "se-harness": 44141,
@@ -33,7 +33,7 @@
     "se-local-socket": 981
   },
   "directories": {
-    "crates/se-core/src/ops": 32743,
+    "crates/se-core/src/ops": 32742,
     "crates/se-host/src/runtime": 25510,
     "crates/se-host/src/process": 25028,
     "crates/se/src/route": 14213,

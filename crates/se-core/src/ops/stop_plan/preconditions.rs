@@ -88,8 +88,7 @@ pub fn classify_stop_event<T>(body: &EventBody<T>) -> StopEventFact<'_> {
             identity,
             state: *to,
         },
-        EventBody::Recorded(_)
-        | EventBody::ChannelRecorded { .. }
+        EventBody::ChannelRecorded { .. }
         | EventBody::RemoteSecurity { .. }
         | EventBody::RemoteMessageAttributed { .. }
         | EventBody::RemoteLaunchAttributed { .. }
