@@ -46,15 +46,46 @@ fn refused_setup(
         ),
     }
 }
+async fn run_verified_invocation(
+    destination: &str,
+    img: &super::image::Image,
+    args: &[&str],
+) -> Result<crate::ssh_transport::SshOutcome> {
+    let remote = img.remote();
+    let windows = img.windows();
+    // The upload's bytes were hash-verified at publication in this same
+    // pairing, and the promotion is a byte-preserving rename of that
+    // verified file inside a directory only the destination account can
+    // write: re-hashing here would re-prove bytes no network attacker can
+    // still reach, so the residual check is identity. The warm path keeps
+    // its full digest, re-proving bytes never seen in this run.
+    let command = if windows {
+        if let Some(fused) = image_commands::accept_windows(&remote, args) {
+            fused
+        } else {
+            let check = ssh(destination, staging::check(&remote, true, false)).await?;
+            if !check.success {
+                return Err(super::command::verification_error(&check.stdout));
+            }
+            build_remote_se_command(&remote, true, args)
+        }
+    } else {
+        let identity = staging::check(&remote, false, img.apple());
+        image_commands::accept(&identity, &posix_invocation(&remote, args))
+    };
+    ssh(destination, command).await
+}
+
 pub async fn connect(
     destination: &str,
     source: RemoteHostId,
     distribution: PathBuf,
     remote_home: Option<&str>,
+    prepared: Option<&PreparedImage>,
 ) -> Result<(BootstrapSession, String)> {
-    let image = super::image::describe(destination, &distribution).await?;
+    let image = super::image::reuse_or_describe(destination, &distribution, prepared).await?;
     let remote = image.remote();
-    let windows = image.windows;
+    let windows = image.windows();
     let source_hex = source.0.hex();
     let mut args = Vec::with_capacity(7);
     if let Some(home) = remote_home {
@@ -68,27 +99,10 @@ pub async fn connect(
         source_hex.as_str(),
         "--json",
     ]);
-    // The upload's bytes were hash-verified at publication in this same
-    // pairing, and the promotion is a byte-preserving rename of that
-    // verified file inside a directory only the destination account can
-    // write: re-hashing here would re-prove bytes no network attacker can
-    // still reach, so the residual check is identity. The warm path keeps
-    // its full digest, re-proving bytes never seen in this run.
-    let identity = staging::check(&remote, windows, image.apple);
-    let command = if windows {
-        let outcome = ssh(destination, identity).await?;
-        let (verified, detail) = (outcome.success, &outcome.stdout);
-        if !verified {
-            return Err(super::command::verification_error(detail));
-        }
-        build_remote_se_command(&remote, true, &args)
-    } else {
-        image_commands::accept(&identity, &posix_invocation(&remote, &args))
-    };
-    let outcome = ssh(destination, command).await?;
+    let outcome = run_verified_invocation(destination, &image, &args).await?;
     let bytes = outcome.stdout;
     if !outcome.success {
-        if bytes.starts_with(format!("{}\n", image_commands::VERIFY_FAILED).as_bytes()) {
+        if image_commands::starts_with_marker(&bytes, image_commands::VERIFY_FAILED) {
             return Err(super::command::verification_error(&bytes));
         }
         return Err(refused_setup(
@@ -162,12 +176,6 @@ pub fn powershell_single_quote(value: &str) -> String {
     out
 }
 
-fn powershell_b64_expr(value: &str) -> String {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let encoded = STANDARD.encode(value.as_bytes());
-    format!("[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))")
-}
-
 /// Build an injection-safe remote `se` invocation for Unix or Windows.
 /// Both executable path and arguments are passed as literal data (POSIX quoting
 /// inside an encoded script on Unix; Base64-decoded UTF-8 strings inside `-EncodedCommand` on
@@ -175,8 +183,11 @@ fn powershell_b64_expr(value: &str) -> String {
 /// out of argument boundaries).
 pub fn build_remote_se_command(remote_bin: &str, windows: bool, args: &[&str]) -> String {
     if windows {
-        let exe_expr = powershell_b64_expr(remote_bin);
-        let arg_exprs: Vec<String> = args.iter().map(|arg| powershell_b64_expr(arg)).collect();
+        let exe_expr = staging::powershell_b64_expr(remote_bin);
+        let arg_exprs: Vec<String> = args
+            .iter()
+            .map(|arg| staging::powershell_b64_expr(arg))
+            .collect();
         // A failed launch leaves LASTEXITCODE unset. Check the invocation
         // status before treating it as the native program's exit code.
         staging::powershell(&format!(
@@ -203,28 +214,14 @@ fn posix_invocation(remote_bin: &str, args: &[&str]) -> String {
 pub async fn run_verified_se_command(
     destination: &str,
     distribution: &std::path::Path,
+    prepared: Option<&PreparedImage>,
     args: &[&str],
 ) -> Result<Vec<u8>> {
     validate_destination(destination)?;
-    let img = super::image::describe(destination, distribution).await?;
-    let remote_bin = img.remote();
-    let windows = img.windows;
-    let identity = staging::check(&remote_bin, windows, img.apple);
-    let command = if windows {
-        let check = ssh(destination, identity).await?;
-        if !check.success {
-            return Err(super::command::verification_error(&check.stdout));
-        }
-        build_remote_se_command(&remote_bin, true, args)
-    } else {
-        image_commands::accept(&identity, &posix_invocation(&remote_bin, args))
-    };
-    let mut outcome = ssh(destination, command).await?;
+    let img = super::image::reuse_or_describe(destination, distribution, prepared).await?;
+    let mut outcome = run_verified_invocation(destination, &img, args).await?;
     if !outcome.success {
-        if outcome
-            .stdout
-            .starts_with(format!("{}\n", image_commands::VERIFY_FAILED).as_bytes())
-        {
+        if image_commands::starts_with_marker(&outcome.stdout, image_commands::VERIFY_FAILED) {
             return Err(super::command::verification_error(&outcome.stdout));
         }
         if let Ok(envelope) = serde_json::from_slice::<se_types::ErrorEnvelope>(&outcome.stdout) {
@@ -252,6 +249,13 @@ mod tests {
         assert!(error.body.far(), "peer body must be marked far-origin");
     }
 
+    fn listener_detail(error: &se_types::SeError) -> &se_types::details::ListenerUnavailable {
+        match error.body.detail() {
+            se_types::Detail::ListenerUnavailable(detail) => detail,
+            other => panic!("expected listener-unavailable, got {other:?}"),
+        }
+    }
+
     #[test]
     fn refused_setup_without_structured_body_never_falsely_claims_offline_host() {
         for (exit_code, stderr) in [
@@ -265,21 +269,10 @@ mod tests {
         ] {
             let error = refused_setup(exit_code, b"no structured body", stderr, None);
             assert!(!error.body.far());
-            let se_types::Detail::ListenerUnavailable(detail) = error.body.detail() else {
-                panic!(
-                    "expected listener-unavailable, got {:?}",
-                    error.body.detail()
-                );
-            };
+            let detail = listener_detail(&error);
             assert!(
-                !detail.reason.contains("off or unreachable"),
-                "exit={exit_code:?} stderr={stderr:?} reason={}",
-                detail.reason
-            );
-            assert!(
-                !detail.next_step.contains("powered on"),
-                "exit={exit_code:?} stderr={stderr:?} next_step={}",
-                detail.next_step
+                !detail.reason.contains("off or unreachable")
+                    && !detail.next_step.contains("powered on")
             );
         }
     }
@@ -293,45 +286,18 @@ mod tests {
             None,
         );
         assert!(!offline.body.far());
-        let se_types::Detail::ListenerUnavailable(detail) = offline.body.detail() else {
-            panic!(
-                "expected listener-unavailable, got {:?}",
-                offline.body.detail()
-            );
-        };
+        let detail = listener_detail(&offline);
         assert!(
-            detail.reason.contains("powered off or unreachable"),
-            "{}",
-            detail.reason
+            detail.reason.contains("powered off or unreachable")
+                && detail.reason.contains("host is down")
+                && detail.next_step.contains("powered on")
         );
-        assert!(detail.reason.contains("host is down"), "{}", detail.reason);
-        assert!(
-            detail.next_step.contains("powered on"),
-            "{}",
-            detail.next_step
-        );
-
         let auth = refused_setup(Some(255), b"", "Permission denied (publickey).", None);
-        let se_types::Detail::ListenerUnavailable(detail) = auth.body.detail() else {
-            panic!(
-                "expected listener-unavailable, got {:?}",
-                auth.body.detail()
-            );
-        };
+        let detail = listener_detail(&auth);
         assert!(
-            detail.reason.contains("SSH authentication was refused"),
-            "{}",
-            detail.reason
-        );
-        assert!(
-            !detail.reason.contains("off or unreachable"),
-            "{}",
-            detail.reason
-        );
-        assert!(
-            !detail.next_step.contains("powered on"),
-            "{}",
-            detail.next_step
+            detail.reason.contains("SSH authentication was refused")
+                && !detail.reason.contains("off or unreachable")
+                && !detail.next_step.contains("powered on")
         );
     }
 }
